@@ -651,6 +651,147 @@ pub fn compute_line_diff(old_text: &str, new_text: &str) -> (Vec<NoteDiffLine>, 
     (diff, added, removed)
 }
 
+fn summarize_board_change(old_text: &str, new_text: &str) -> Option<String> {
+    let new_val: Value = serde_json::from_str(new_text).ok()?;
+    let new_nodes = new_val.get("nodes").and_then(|v| v.as_array())?;
+    let new_conns = new_val
+        .get("connectors")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let new_strokes = new_val
+        .get("strokes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+
+    let old_val: Option<Value> = if old_text.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str(old_text).ok()
+    };
+
+    let Some(old) = old_val else {
+        let mut parts = Vec::new();
+        if !new_nodes.is_empty() {
+            parts.push(format!(
+                "{} node{}",
+                new_nodes.len(),
+                if new_nodes.len() == 1 { "" } else { "s" }
+            ));
+        }
+        if new_conns > 0 {
+            parts.push(format!(
+                "{new_conns} connector{}",
+                if new_conns == 1 { "" } else { "s" }
+            ));
+        }
+        if new_strokes > 0 {
+            parts.push(format!(
+                "{new_strokes} stroke{}",
+                if new_strokes == 1 { "" } else { "s" }
+            ));
+        }
+        return Some(if parts.is_empty() {
+            "Empty canvas".into()
+        } else {
+            format!("Canvas ({})", parts.join(", "))
+        });
+    };
+
+    let old_nodes = old
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    let old_conns = old
+        .get("connectors")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let old_strokes = old
+        .get("strokes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+
+    let old_map: BTreeMap<&str, &Value> = old_nodes
+        .iter()
+        .filter_map(|n| n.get("id").and_then(|id| id.as_str()).map(|id| (id, n)))
+        .collect();
+    let new_map: BTreeMap<&str, &Value> = new_nodes
+        .iter()
+        .filter_map(|n| n.get("id").and_then(|id| id.as_str()).map(|id| (id, n)))
+        .collect();
+
+    let added_nodes = new_map.keys().filter(|k| !old_map.contains_key(*k)).count();
+    let removed_nodes = old_map.keys().filter(|k| !new_map.contains_key(*k)).count();
+    let edited_nodes = new_map
+        .iter()
+        .filter(|(k, v)| old_map.get(*k).map(|ov| ov != *v).unwrap_or(false))
+        .count();
+
+    let mut parts: Vec<String> = Vec::new();
+    if added_nodes > 0 {
+        parts.push(format!(
+            "+{added_nodes} node{}",
+            if added_nodes == 1 { "" } else { "s" }
+        ));
+    }
+    if removed_nodes > 0 {
+        parts.push(format!(
+            "-{removed_nodes} node{}",
+            if removed_nodes == 1 { "" } else { "s" }
+        ));
+    }
+    if edited_nodes > 0 {
+        parts.push(format!(
+            "edited {edited_nodes} node{}",
+            if edited_nodes == 1 { "" } else { "s" }
+        ));
+    }
+    if new_conns != old_conns {
+        let delta = new_conns as isize - old_conns as isize;
+        let abs = delta.unsigned_abs();
+        parts.push(format!(
+            "{}{abs} connector{}",
+            if delta > 0 { "+" } else { "-" },
+            if abs == 1 { "" } else { "s" }
+        ));
+    }
+    if new_strokes != old_strokes {
+        let delta = new_strokes as isize - old_strokes as isize;
+        let abs = delta.unsigned_abs();
+        parts.push(format!(
+            "{}{abs} stroke{}",
+            if delta > 0 { "+" } else { "-" },
+            if abs == 1 { "" } else { "s" }
+        ));
+    }
+
+    if parts.is_empty() {
+        Some("Updated canvas".into())
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn summarize_change_for_path(
+    rel_str: &str,
+    old_text: &str,
+    new_text: &str,
+    diff: &[NoteDiffLine],
+    added: usize,
+    removed: usize,
+) -> String {
+    if is_board_path(Path::new(rel_str)) {
+        if let Some(board_summary) = summarize_board_change(old_text, new_text) {
+            return board_summary;
+        }
+    }
+    summarize_change(diff, added, removed)
+}
+
 fn summarize_change(diff: &[NoteDiffLine], added: usize, removed: usize) -> String {
     // Spot newly checked tasks for an extra-crisp SDD summary!
     for line in diff {
@@ -685,7 +826,14 @@ fn sync_external_disk_change(root: &Path, rel_str: &str, disk_content: &str) -> 
             return versions;
         }
         let (diff, added, removed) = compute_line_diff(&last.content, disk_content);
-        let summary = summarize_change(&diff, added, removed);
+        let summary = summarize_change_for_path(
+            rel_str,
+            &last.content,
+            disk_content,
+            &diff,
+            added,
+            removed,
+        );
 
         // Attribute to recently dispatched session if within 60 minutes
         let hints = load_dispatch_hints(root);
@@ -728,6 +876,12 @@ fn sync_external_disk_change(root: &Path, rel_str: &str, disk_content: &str) -> 
         save_versions(root, rel_str, versions.clone());
     } else if !disk_content.is_empty() {
         let line_count = disk_content.lines().count();
+        let initial_summary = if is_board_path(Path::new(rel_str)) {
+            summarize_board_change("", disk_content)
+                .unwrap_or_else(|| format!("Initial ({line_count} lines)"))
+        } else {
+            format!("Initial ({line_count} lines)")
+        };
         versions.push(StoredVersion {
             version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
             rel_path: rel_str.to_string(),
@@ -736,7 +890,7 @@ fn sync_external_disk_change(root: &Path, rel_str: &str, disk_content: &str) -> 
             author_label: "Initial version".into(),
             session_id: None,
             runtime: None,
-            summary: format!("Initial ({line_count} lines)"),
+            summary: initial_summary,
             added_lines: line_count,
             removed_lines: 0,
             content: disk_content.to_string(),
@@ -768,12 +922,17 @@ fn record_version(
     }
 
     // Coalesce rapid user keystroke auto-saves (keep baseline intact if > 1 version exists)
+    let coalesce_secs = if is_board_path(Path::new(rel_str)) {
+        4
+    } else {
+        USER_COALESCE_SECS
+    };
     if allow_coalesce && author_kind == "user" && versions.len() >= 2 {
         let can_coalesce = versions
             .last()
             .map(|last| {
                 last.author_kind == "user"
-                    && now.signed_duration_since(last.created_at).num_seconds() <= USER_COALESCE_SECS
+                    && now.signed_duration_since(last.created_at).num_seconds() <= coalesce_secs
             })
             .unwrap_or(false);
         if can_coalesce {
@@ -784,7 +943,9 @@ fn record_version(
                 last.created_at = now;
                 last.added_lines = added;
                 last.removed_lines = removed;
-                last.summary = custom_summary.unwrap_or_else(|| summarize_change(&diff, added, removed));
+                last.summary = custom_summary.unwrap_or_else(|| {
+                    summarize_change_for_path(rel_str, &prev_content, new_content, &diff, added, removed)
+                });
             }
             save_versions(root, rel_str, versions.clone());
             return versions;
@@ -793,7 +954,9 @@ fn record_version(
 
     let prev_content = versions.last().map(|v| v.content.as_str()).unwrap_or("");
     let (diff, added, removed) = compute_line_diff(prev_content, new_content);
-    let summary = custom_summary.unwrap_or_else(|| summarize_change(&diff, added, removed));
+    let summary = custom_summary.unwrap_or_else(|| {
+        summarize_change_for_path(rel_str, prev_content, new_content, &diff, added, removed)
+    });
 
     versions.push(StoredVersion {
         version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
@@ -2248,5 +2411,25 @@ mod tests {
         assert!(entries.iter().any(|e| e.rel_path == "specs/Auth.context"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn summarizes_canvas_board_deltas_semantically() {
+        let empty = r#"{"version":1,"viewport":{"x":0,"y":0,"zoom":1},"nodes":[],"connectors":[],"strokes":[]}"#;
+        let with_nodes = r#"{"version":1,"viewport":{"x":0,"y":0,"zoom":1},"nodes":[{"id":"n1","type":"sticky","x":10,"y":20,"w":200,"h":160,"text":"API","color":"amber"},{"id":"n2","type":"shape","x":300,"y":20,"w":180,"h":90,"text":"DB","color":"sky"}],"connectors":[{"id":"c1","fromId":"n1","toId":"n2"}],"strokes":[]}"#;
+        let edited = r#"{"version":1,"viewport":{"x":0,"y":0,"zoom":1},"nodes":[{"id":"n1","type":"sticky","x":50,"y":20,"w":200,"h":160,"text":"API v2","color":"amber"}],"connectors":[],"strokes":[{"id":"s1","color":"sky","width":4,"points":[[0,0],[10,10]]}]}"#;
+
+        assert_eq!(
+            summarize_board_change("", with_nodes).as_deref(),
+            Some("Canvas (2 nodes, 1 connector)")
+        );
+        assert_eq!(
+            summarize_board_change(empty, with_nodes).as_deref(),
+            Some("+2 nodes, +1 connector")
+        );
+        assert_eq!(
+            summarize_board_change(with_nodes, edited).as_deref(),
+            Some("-1 node, edited 1 node, -1 connector, +1 stroke")
+        );
     }
 }

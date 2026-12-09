@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
+import {
+  createHistoryStack,
+  recordHistoryEdit,
+  redoHistory,
+  undoHistory,
+  type HistoryStackState,
+} from '@/utils/historyStack';
 
 export type BoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type ShapeVariant = 'rect' | 'pill' | 'diamond' | 'circle';
@@ -43,12 +50,24 @@ export interface BoardState {
 
 export type DispatchSelectionMode = 'modal' | 'quick-send' | 'quick-note';
 
-const props = defineProps<{
-  modelValue: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    modelValue: string;
+    controlledHistory?: boolean;
+    canUndo?: boolean;
+    canRedo?: boolean;
+  }>(),
+  {
+    controlledHistory: false,
+    canUndo: false,
+    canRedo: false,
+  }
+);
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
+  (e: 'undo'): void;
+  (e: 'redo'): void;
   (
     e: 'dispatch-selection',
     payload: {
@@ -287,6 +306,30 @@ function parseBoardJson(raw: string): BoardState {
 // ---- Core Reactive Board State ----
 const board = reactive<BoardState>(parseBoardJson(props.modelValue));
 let lastEmittedJson = props.modelValue;
+const localHistory = ref<HistoryStackState>(createHistoryStack(props.modelValue));
+
+const effectiveCanUndo = computed(() =>
+  props.controlledHistory ? props.canUndo : localHistory.value.past.length > 0
+);
+const effectiveCanRedo = computed(() =>
+  props.controlledHistory ? props.canRedo : localHistory.value.future.length > 0
+);
+
+function applySerializedBoard(nextVal: string) {
+  const parsed = parseBoardJson(nextVal);
+  board.version = parsed.version;
+  board.viewport.x = parsed.viewport.x;
+  board.viewport.y = parsed.viewport.y;
+  board.viewport.zoom = parsed.viewport.zoom;
+  board.nodes = parsed.nodes;
+  board.connectors = parsed.connectors;
+  board.strokes = parsed.strokes;
+  clearSelection();
+  editingNodeId.value = null;
+  editingConnectorId.value = null;
+  pendingConnectorFromId.value = null;
+  closeContextMenu();
+}
 
 function emitBoardState() {
   const payload: BoardState = {
@@ -304,8 +347,39 @@ function emitBoardState() {
     })),
   };
   const serialized = JSON.stringify(payload, null, 2);
+  if (!props.controlledHistory) {
+    localHistory.value = recordHistoryEdit(localHistory.value, serialized, { coalesceMs: 0 });
+  }
   lastEmittedJson = serialized;
   emit('update:modelValue', serialized);
+}
+
+function triggerUndo() {
+  closeContextMenu();
+  if (props.controlledHistory) {
+    emit('undo');
+    return;
+  }
+  const res = undoHistory(localHistory.value);
+  if (!res) return;
+  localHistory.value = res.stack;
+  lastEmittedJson = res.value;
+  applySerializedBoard(res.value);
+  emit('update:modelValue', res.value);
+}
+
+function triggerRedo() {
+  closeContextMenu();
+  if (props.controlledHistory) {
+    emit('redo');
+    return;
+  }
+  const res = redoHistory(localHistory.value);
+  if (!res) return;
+  localHistory.value = res.stack;
+  lastEmittedJson = res.value;
+  applySerializedBoard(res.value);
+  emit('update:modelValue', res.value);
 }
 
 watch(
@@ -313,19 +387,10 @@ watch(
   (nextVal) => {
     if (nextVal === lastEmittedJson) return;
     lastEmittedJson = nextVal;
-    const parsed = parseBoardJson(nextVal);
-    board.version = parsed.version;
-    board.viewport.x = parsed.viewport.x;
-    board.viewport.y = parsed.viewport.y;
-    board.viewport.zoom = parsed.viewport.zoom;
-    board.nodes = parsed.nodes;
-    board.connectors = parsed.connectors;
-    board.strokes = parsed.strokes;
-    clearSelection();
-    editingNodeId.value = null;
-    editingConnectorId.value = null;
-    pendingConnectorFromId.value = null;
-    closeContextMenu();
+    if (!props.controlledHistory) {
+      localHistory.value = createHistoryStack(nextVal);
+    }
+    applySerializedBoard(nextVal);
   }
 );
 
@@ -616,7 +681,8 @@ function createNodeAt(
   worldX: number,
   worldY: number,
   autoEdit = true,
-  shapeOverride?: ShapeVariant
+  shapeOverride?: ShapeVariant,
+  skipEmit = false
 ): BoardNode {
   const shapeVariant = shapeOverride ?? activeShapeVariant.value;
   const defaults: Record<BoardNode['type'], { w: number; h: number; text: string; color: BoardColor }> = {
@@ -644,7 +710,9 @@ function createNodeAt(
   };
   board.nodes.push(node);
   selectSingleNode(node.id);
-  emitBoardState();
+  if (!skipEmit) {
+    emitBoardState();
+  }
   if (autoEdit) {
     focusNodeEditor(node.id);
   }
@@ -689,7 +757,7 @@ function onStagePointerDown(e: PointerEvent) {
   }
 
   if (activeTool.value === 'shape' || activeTool.value === 'section') {
-    const node = createNodeAt(activeTool.value, world.x, world.y, false);
+    const node = createNodeAt(activeTool.value, world.x, world.y, false, undefined, true);
     node.x = Math.round(world.x);
     node.y = Math.round(world.y);
     interaction.mode = 'create-drag';
@@ -1912,6 +1980,21 @@ function onKeyDown(e: KeyboardEvent) {
 
   const isMod = e.metaKey || e.ctrlKey;
 
+  if (isMod && !e.altKey && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.shiftKey) triggerRedo();
+    else triggerUndo();
+    return;
+  }
+
+  if (isMod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'y') {
+    e.preventDefault();
+    e.stopPropagation();
+    triggerRedo();
+    return;
+  }
+
   if (isMod && e.key === 'Enter' && totalSelectedCount.value > 0) {
     e.preventDefault();
     e.stopPropagation();
@@ -2583,8 +2666,45 @@ const uid = Math.random().toString(36).slice(2, 7);
       </div>
     </Transition>
 
-    <!-- Top-Right Zoom & Fit-to-View Controls -->
+    <!-- Top-Right Undo/Redo, Zoom & Fit-to-View Controls -->
     <div class="board-zoom-pill" @pointerdown.stop @dblclick.stop>
+      <button
+        type="button"
+        class="zoom-btn"
+        title="Undo (Ctrl+Z)"
+        aria-label="Undo"
+        :disabled="!effectiveCanUndo"
+        @click="triggerUndo"
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+          <path
+            d="M5.5 4.2 2.4 7.3l3.1 3.1M2.7 7.3h6.4a3.6 3.6 0 1 1 0 7.2H7.5"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="zoom-btn"
+        title="Redo (Ctrl+Shift+Z)"
+        aria-label="Redo"
+        :disabled="!effectiveCanRedo"
+        @click="triggerRedo"
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+          <path
+            d="M10.5 4.2 13.6 7.3l-3.1 3.1M13.3 7.3H6.9a3.6 3.6 0 1 0 0 7.2h1.6"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
+      <span class="zoom-sep" />
       <button type="button" class="zoom-btn" title="Zoom out" aria-label="Zoom out" @click="zoomBy(1 / 1.2)">
         −
       </button>
@@ -3899,11 +4019,16 @@ const uid = Math.random().toString(36).slice(2, 7);
   font-size: 11px;
 }
 
-.zoom-btn:hover,
+.zoom-btn:hover:not(:disabled),
 .zoom-readout:hover,
 .zoom-fit-btn:hover {
   background: var(--ae-bg-hover);
   color: var(--ae-text-primary);
+}
+
+.zoom-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .zoom-sep {

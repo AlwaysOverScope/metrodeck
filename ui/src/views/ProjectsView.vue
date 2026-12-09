@@ -11,10 +11,10 @@ import {
   renderMarkdown,
   slugifySelection,
   splitMarkdownBlocks,
-  toggleMarkdownCheckbox,
   type MarkdownBlock,
 } from '@/utils/markdown';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
+import AeObsidianEditor from '@/components/AeObsidianEditor.vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
@@ -202,36 +202,56 @@ function isContextPath(path: string): boolean {
 
 const isActiveBoard = computed(() => isBoardPath(activeNotePath.value));
 
-// Obsidian Live-Preview active block index & per-index ref map (avoids v-for unmount races)
-const activeBlockIdx = ref<number | null>(null);
-const blockRefs = new Map<number, HTMLTextAreaElement>();
-
-function setBlockRef(idx: number, el: unknown) {
-  if (el instanceof HTMLTextAreaElement) {
-    blockRefs.set(idx, el);
-    autoSizeTextarea(el);
-  } else {
-    blockRefs.delete(idx);
-  }
-}
-
-function getActiveBlockEl(idx?: number | null): HTMLTextAreaElement | null {
-  const targetIdx = idx ?? activeBlockIdx.value;
-  if (targetIdx === null || targetIdx === undefined) return null;
-  const mapped = blockRefs.get(targetIdx);
-  if (mapped && mapped.isConnected) return mapped;
-  return (
-    pageRef.value?.querySelector<HTMLTextAreaElement>(
-      `textarea.block-input[data-block-idx="${targetIdx}"]`
-    ) ?? null
-  );
-}
+// Shared Obsidian Live-Preview Editor ref (unified with SpecFlow)
+const obsidianEditorRef = ref<InstanceType<typeof AeObsidianEditor> | null>(null);
+const activeBlockIdx = computed<number | null>({
+  get: () => obsidianEditorRef.value?.getActiveBlockIdx() ?? null,
+  set: (val) => {
+    if (val === null) obsidianEditorRef.value?.blurBlock();
+    else obsidianEditorRef.value?.focusBlock(val, 'end');
+  },
+});
 const sourceEditorRef = ref<HTMLTextAreaElement | null>(null);
 const pageRef = ref<HTMLElement | null>(null);
 const stageRef = ref<HTMLElement | null>(null);
 const docElRef = ref<HTMLElement | null>(null);
 const marginColRef = ref<HTMLElement | null>(null);
 const canvasWrapRef = ref<HTMLElement | null>(null);
+
+function projectsBlockClass(_block: MarkdownBlock, idx: number): Record<string, boolean> {
+  return {
+    'live-block': true,
+    'live-block--anchored': blockBubbleStatus(idx) !== null,
+    'live-block--chewing': blockBubbleStatus(idx) === 'chewing',
+    'live-block--replied': blockBubbleStatus(idx) === 'replied',
+    'live-block--bubble-hover': isBlockHoveredByBubble(idx),
+  };
+}
+
+function handleObsidianModelUpdate(nextVal: string) {
+  activeContent.value = nextVal;
+  scheduleSave(nextVal);
+}
+
+function handleObsidianSelectionShortcut(payload: {
+  kind: 'quick-send' | 'quick-note' | 'dispatch';
+  text: string;
+  blockIdx: number;
+  start: number;
+  end: number;
+}) {
+  selectedText.value = payload.text;
+  selectionOffset.value = charOffsetForBlock(payload.blockIdx) + payload.start;
+  selectedBlockStart.value = payload.blockIdx;
+  selectedBlockEnd.value = payload.blockIdx;
+  if (payload.kind === 'quick-send') {
+    void quickSendToDefaultSession(payload.text, '', selectionOffset.value);
+  } else if (payload.kind === 'quick-note') {
+    openQuickNote(payload.text);
+  } else if (payload.kind === 'dispatch') {
+    openDispatchModal();
+  }
+}
 
 // Connected Line-to-Bubble Layout & Live Chewing State
 const bubbleReplyDrafts = reactive<Record<string, string>>({});
@@ -760,20 +780,6 @@ const checklistStats = computed(() => {
   return { total, done };
 });
 
-function autoSizeTextarea(el: HTMLTextAreaElement | null) {
-  if (!el) return;
-  el.style.height = '0px';
-  el.style.height = `${Math.max(24, el.scrollHeight)}px`;
-}
-
-function updateBlockText(blockIdx: number, newText: string) {
-  const list = blocks.value;
-  if (blockIdx < 0 || blockIdx >= list.length) return;
-  const nextParts = list.map((b, i) => (i === blockIdx ? newText : b.text));
-  activeContent.value = nextParts.join('\n');
-  scheduleSave(activeContent.value);
-}
-
 // Track pointer down so simple clicks always open the line for editing,
 // while intentional drag-selections (including dragging past a line's right/bottom edge)
 // or double/triple-click selections are never cleared or hijacked into canvas-tail clicks.
@@ -812,72 +818,13 @@ function isIntentionalSelectionGesture(e: MouseEvent): boolean {
 }
 
 function focusBlock(blockIdx: number, cursorPos?: number | 'end') {
-  const clamped = Math.max(0, Math.min(blocks.value.length - 1, blockIdx));
-  activeBlockIdx.value = clamped;
-  void nextTick(() => {
-    const el = getActiveBlockEl(clamped);
-    if (!el) return;
-    autoSizeTextarea(el);
-    const pos =
-      cursorPos === 'end' || cursorPos === undefined
-        ? el.value.length
-        : Math.max(0, Math.min(el.value.length, cursorPos));
-    el.focus();
-    try {
-      el.setSelectionRange(pos, pos);
-    } catch {
-      // ignore if browser disallows selection range on unfocused element
-    }
-    // WebKitGTK / Tauri safety net: ensure newly mounted textarea holds focus on next frame
-    requestAnimationFrame(() => {
-      if (activeBlockIdx.value === clamped && el.isConnected && document.activeElement !== el) {
-        el.focus();
-        try {
-          el.setSelectionRange(pos, pos);
-        } catch {
-          // ignore
-        }
-      }
-    });
-  });
-}
-
-function handleBlockInput(blockIdx: number, e: Event) {
-  const el = e.target as HTMLTextAreaElement;
-  updateBlockText(blockIdx, el.value);
-  autoSizeTextarea(el);
-}
-
-function handleBlockClick(blockIdx: number, e: MouseEvent) {
-  const target = e.target as HTMLElement | null;
-  // Clicking a rendered checkbox flips it directly without entering edit mode
-  if (target && target.classList.contains('md-task-checkbox')) {
-    const block = blocks.value[blockIdx];
-    if (block) {
-      activeContent.value = toggleMarkdownCheckbox(activeContent.value, block.startLine);
-      scheduleSave(activeContent.value);
-    }
-    return;
-  }
-  // Allow clicking rendered links without hijacking into edit mode
-  if (target?.closest('a.md-link')) {
-    return;
-  }
-  // Never steal focus or clear selection when user dragged or double/triple-clicked to select text
-  if (isIntentionalSelectionGesture(e)) {
-    return;
-  }
-  window.getSelection()?.removeAllRanges();
-  selectedText.value = '';
-  isAllDocSelected.value = false;
-  clearFloating();
-  focusBlock(blockIdx, 'end');
+  obsidianEditorRef.value?.focusBlock(blockIdx, cursorPos ?? 'end');
 }
 
 function handleCanvasEmptyClick(e?: MouseEvent) {
   // Never jump cursor to the bottom if the user was dragging/selecting from a line
   if (e && isIntentionalSelectionGesture(e)) return;
-  if (pointerDownInfo?.target?.closest('.live-block, textarea')) return;
+  if (pointerDownInfo?.target?.closest('.live-block, .ae-ed-block, textarea')) return;
   if (hasActiveTextareaSelection() || hasDomSelection()) return;
 
   window.getSelection()?.removeAllRanges();
@@ -893,243 +840,6 @@ function handleCanvasEmptyClick(e?: MouseEvent) {
     scheduleSave(activeContent.value);
     focusBlock(blocks.value.length - 1, 0);
   }
-}
-
-function handleBlockKeydown(blockIdx: number, e: KeyboardEvent) {
-  const el = e.target as HTMLTextAreaElement;
-  const block = blocks.value[blockIdx];
-  if (!block) return;
-  const isMod = e.metaKey || e.ctrlKey;
-  const start = el.selectionStart ?? 0;
-  const end = el.selectionEnd ?? 0;
-
-  // Progressive Ctrl/Cmd + A: 1st press selects current line; 2nd press selects entire document!
-  if (isMod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a') {
-    e.preventDefault();
-    const wholeLineAlreadySelected = el.value.length === 0 || (start === 0 && end === el.value.length);
-    if (!wholeLineAlreadySelected) {
-      isAllDocSelected.value = false;
-      el.setSelectionRange(0, el.value.length);
-      handleTextareaSelect(el, charOffsetForBlock(blockIdx));
-    } else {
-      selectEntireDocument();
-    }
-    return;
-  }
-
-  // Ctrl + Space with selection -> Instant Quick-Send to Default Session / Project Orchestrator!
-  if (e.ctrlKey && !e.metaKey && e.code === 'Space') {
-    const slice = el.value.slice(start, end).trim() || block.text.trim();
-    if (slice) {
-      e.preventDefault();
-      selectedText.value = slice;
-      selectionOffset.value = charOffsetForBlock(blockIdx) + start;
-      selectedBlockStart.value = blockIdx;
-      selectedBlockEnd.value = blockIdx;
-      void quickSendToDefaultSession(slice, '', charOffsetForBlock(blockIdx) + start);
-      return;
-    }
-  }
-
-  // Bare Space when text is highlighted -> Open inline extra-note bar instead of replacing passage with a space!
-  if (!e.ctrlKey && !e.metaKey && !e.altKey && e.code === 'Space' && end > start) {
-    const slice = el.value.slice(start, end).trim();
-    if (slice) {
-      e.preventDefault();
-      selectedText.value = slice;
-      selectionOffset.value = charOffsetForBlock(blockIdx) + start;
-      selectedBlockStart.value = blockIdx;
-      selectedBlockEnd.value = blockIdx;
-      openQuickNote(slice);
-      return;
-    }
-  }
-
-  // Cmd/Ctrl + Enter with selection -> Dispatch directly to Agent!
-  if (isMod && e.key === 'Enter') {
-    const slice = el.value.slice(start, end).trim() || block.text.trim();
-    if (slice) {
-      e.preventDefault();
-      selectedText.value = slice;
-      selectionOffset.value = charOffsetForBlock(blockIdx) + start;
-      openDispatchModal();
-      return;
-    }
-  }
-
-  // Inline Markdown wrap shortcuts
-  if (isMod && e.key.toLowerCase() === 'b') {
-    e.preventDefault();
-    wrapInActiveBlock(blockIdx, el, '**', '**', 'bold');
-    return;
-  }
-  if (isMod && e.key.toLowerCase() === 'i') {
-    e.preventDefault();
-    wrapInActiveBlock(blockIdx, el, '*', '*', 'italic');
-    return;
-  }
-  if (isMod && e.key.toLowerCase() === 'e') {
-    e.preventDefault();
-    wrapInActiveBlock(blockIdx, el, '`', '`', 'code');
-    return;
-  }
-  if (isMod && e.shiftKey && e.key.toLowerCase() === 'x') {
-    e.preventDefault();
-    const t = el.value;
-    const next = /^\s*[-*]\s+\[[ xX]\]\s*/.test(t)
-      ? t.replace(/^\s*[-*]\s+\[[ xX]\]\s*/, '')
-      : `- [ ] ${t}`;
-    updateBlockText(blockIdx, next);
-    focusBlock(blockIdx, 'end');
-    return;
-  }
-
-  // Tab indentation
-  if (e.key === 'Tab') {
-    e.preventDefault();
-    const val = el.value;
-    if (e.shiftKey) {
-      if (val.startsWith('  ')) {
-        updateBlockText(blockIdx, val.slice(2));
-        focusBlock(blockIdx, Math.max(0, start - 2));
-      }
-    } else {
-      const next = val.slice(0, start) + '  ' + val.slice(end);
-      updateBlockText(blockIdx, next);
-      focusBlock(blockIdx, start + 2);
-    }
-    return;
-  }
-
-  // Enter: split into next block (with smart list/checklist continuation!) unless inside multi-line code block
-  if (e.key === 'Enter' && !e.shiftKey && !isMod) {
-    if (block.kind === 'code') {
-      // Allow normal newlines inside fenced code blocks; if cursor is at very end after closing ```, exit to next block
-      const lines = el.value.split('\n');
-      if (lines.length >= 2 && /^```\s*$/.test(lines[lines.length - 1]) && start === el.value.length) {
-        e.preventDefault();
-        const parts = blocks.value.map((b) => b.text);
-        parts.splice(blockIdx + 1, 0, '');
-        activeContent.value = parts.join('\n');
-        scheduleSave(activeContent.value);
-        focusBlock(blockIdx + 1, 0);
-      }
-      return;
-    }
-
-    e.preventDefault();
-    const before = el.value.slice(0, start);
-    const after = el.value.slice(end);
-
-    // Smart checklist / bullet / numbered list continuation
-    const taskMatch = before.match(/^(\s*[-*]\s+)\[[ xX]\]\s?(.*)$/);
-    if (taskMatch) {
-      if (taskMatch[2].trim() === '' && after.trim() === '') {
-        updateBlockText(blockIdx, '');
-        focusBlock(blockIdx, 0);
-        return;
-      }
-      const nextPrefix = `${taskMatch[1]}[ ] `;
-      const parts = blocks.value.map((b) => b.text);
-      parts.splice(blockIdx, 1, before, nextPrefix + after);
-      activeContent.value = parts.join('\n');
-      scheduleSave(activeContent.value);
-      focusBlock(blockIdx + 1, nextPrefix.length);
-      return;
-    }
-
-    const bulletMatch = before.match(/^(\s*[-*+]\s+)(.*)$/);
-    if (bulletMatch) {
-      if (bulletMatch[2].trim() === '' && after.trim() === '') {
-        updateBlockText(blockIdx, '');
-        focusBlock(blockIdx, 0);
-        return;
-      }
-      const nextPrefix = bulletMatch[1];
-      const parts = blocks.value.map((b) => b.text);
-      parts.splice(blockIdx, 1, before, nextPrefix + after);
-      activeContent.value = parts.join('\n');
-      scheduleSave(activeContent.value);
-      focusBlock(blockIdx + 1, nextPrefix.length);
-      return;
-    }
-
-    const numMatch = before.match(/^(\s*)(\d+)\.\s+(.*)$/);
-    if (numMatch) {
-      if (numMatch[3].trim() === '' && after.trim() === '') {
-        updateBlockText(blockIdx, '');
-        focusBlock(blockIdx, 0);
-        return;
-      }
-      const nextPrefix = `${numMatch[1]}${Number(numMatch[2]) + 1}. `;
-      const parts = blocks.value.map((b) => b.text);
-      parts.splice(blockIdx, 1, before, nextPrefix + after);
-      activeContent.value = parts.join('\n');
-      scheduleSave(activeContent.value);
-      focusBlock(blockIdx + 1, nextPrefix.length);
-      return;
-    }
-
-    const parts = blocks.value.map((b) => b.text);
-    parts.splice(blockIdx, 1, before, after);
-    activeContent.value = parts.join('\n');
-    scheduleSave(activeContent.value);
-    focusBlock(blockIdx + 1, 0);
-    return;
-  }
-
-  // Backspace at offset 0 merges with previous block
-  if (e.key === 'Backspace' && start === 0 && end === 0 && blockIdx > 0) {
-    e.preventDefault();
-    const prevText = blocks.value[blockIdx - 1].text;
-    const mergedPos = prevText.length;
-    const parts = blocks.value.map((b) => b.text);
-    parts.splice(blockIdx - 1, 2, prevText + el.value);
-    activeContent.value = parts.join('\n');
-    scheduleSave(activeContent.value);
-    focusBlock(blockIdx - 1, mergedPos);
-    return;
-  }
-
-  // ArrowUp / ArrowDown seamlessly navigate across Obsidian blocks
-  if (e.key === 'ArrowUp' && !e.shiftKey && blockIdx > 0) {
-    const beforeCursor = el.value.slice(0, start);
-    if (!beforeCursor.includes('\n')) {
-      e.preventDefault();
-      focusBlock(blockIdx - 1, 'end');
-    }
-    return;
-  }
-
-  if (e.key === 'ArrowDown' && !e.shiftKey && blockIdx < blocks.value.length - 1) {
-    const afterCursor = el.value.slice(end);
-    if (!afterCursor.includes('\n')) {
-      e.preventDefault();
-      focusBlock(blockIdx + 1, 0);
-    }
-  }
-}
-
-function wrapInActiveBlock(
-  blockIdx: number,
-  el: HTMLTextAreaElement,
-  before: string,
-  after: string,
-  placeholder: string
-) {
-  const start = el.selectionStart ?? 0;
-  const end = el.selectionEnd ?? 0;
-  const val = el.value;
-  const inner = val.slice(start, end) || placeholder;
-  const next = val.slice(0, start) + before + inner + after + val.slice(end);
-  updateBlockText(blockIdx, next);
-  void nextTick(() => {
-    const cur = getActiveBlockEl(blockIdx);
-    if (!cur) return;
-    autoSizeTextarea(cur);
-    cur.focus();
-    cur.setSelectionRange(start + before.length, start + before.length + inner.length);
-  });
 }
 
 function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task') {
@@ -1151,26 +861,7 @@ function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task') 
     scheduleSave(activeContent.value);
     return;
   }
-
-  const idx = activeBlockIdx.value ?? blocks.value.length - 1;
-  const blk = blocks.value[idx];
-  if (!blk) return;
-  if (kind === 'h2') {
-    updateBlockText(idx, blk.text.startsWith('## ') ? blk.text.slice(3) : `## ${blk.text}`);
-    focusBlock(idx, 'end');
-  } else if (kind === 'task') {
-    updateBlockText(idx, blk.text.startsWith('- [ ] ') ? blk.text.slice(6) : `- [ ] ${blk.text}`);
-    focusBlock(idx, 'end');
-  } else {
-    const wrap = kind === 'bold' ? '**' : kind === 'italic' ? '*' : '`';
-    const curEl = getActiveBlockEl(idx);
-    if (curEl && activeBlockIdx.value === idx) {
-      wrapInActiveBlock(idx, curEl, wrap, wrap, kind);
-    } else {
-      updateBlockText(idx, `${blk.text}${wrap}${kind}${wrap}`);
-      focusBlock(idx, 'end');
-    }
-  }
+  obsidianEditorRef.value?.insertMarkdownHelper(kind);
 }
 
 function charOffsetForBlock(blockIdx: number): number {
@@ -3990,54 +3681,16 @@ const selectedWordCount = computed(() =>
                   </button>
                 </div>
 
-                <div class="live-blocks">
-                  <div
-                    v-for="(block, idx) in blocks"
-                    :key="`${activeNotePath}:${idx}`"
-                    :data-block-row-idx="idx"
-                    class="live-block"
-                    :class="[
-                      `live-block--${block.kind}`,
-                      {
-                        'live-block--editing': activeBlockIdx === idx,
-                        'live-block--anchored': blockBubbleStatus(idx) !== null,
-                        'live-block--chewing': blockBubbleStatus(idx) === 'chewing',
-                        'live-block--replied': blockBubbleStatus(idx) === 'replied',
-                        'live-block--bubble-hover': isBlockHoveredByBubble(idx),
-                      },
-                    ]"
-                  >
-                    <!-- Active Block: Seamless Inline Editor -->
-                    <textarea
-                      v-if="activeBlockIdx === idx"
-                      :ref="(el) => setBlockRef(idx, el)"
-                      :data-block-idx="idx"
-                      :value="block.text"
-                      rows="1"
-                      class="block-input"
-                      :class="`block-input--${block.kind}`"
-                      @click.stop
-                      @input="handleBlockInput(idx, $event)"
-                      @keydown="handleBlockKeydown(idx, $event)"
-                      @select="handleTextareaSelect($event.target as HTMLTextAreaElement, charOffsetForBlock(idx))"
-                      @mouseup.stop="handleTextareaSelect($event.target as HTMLTextAreaElement, charOffsetForBlock(idx), $event)"
-                      @keyup="handleTextareaSelect($event.target as HTMLTextAreaElement, charOffsetForBlock(idx), $event)"
-                    />
-
-                    <!-- Inactive Block: Instant Live Rendered Markdown -->
-                    <div
-                      v-else
-                      class="block-rendered md-prose"
-                      @click="handleBlockClick(idx, $event)"
-                    >
-                      <div v-if="block.text.trim()" v-html="renderMarkdown(block.text)" />
-                      <div v-else class="block-empty-line">&nbsp;</div>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Clickable empty tail area just like Obsidian -->
-                <div class="obsidian-tail" @click="handleCanvasEmptyClick($event)" />
+                <AeObsidianEditor
+                  ref="obsidianEditorRef"
+                  :model-value="activeContent"
+                  :doc-key="activeNotePath"
+                  :block-class="projectsBlockClass"
+                  :intercept-space-on-selection="true"
+                  @update:model-value="handleObsidianModelUpdate"
+                  @textarea-select="(p) => handleTextareaSelect(p.el, p.blockIdx >= 0 ? charOffsetForBlock(p.blockIdx) : 0, p.event)"
+                  @selection-shortcut="handleObsidianSelectionShortcut"
+                />
               </div>
 
               <!-- Connected Margin Bubbles Column -->
@@ -6136,7 +5789,7 @@ const selectedWordCount = computed(() =>
   to { stroke-dashoffset: 0; }
 }
 
-.live-block--anchored {
+:deep(.live-block--anchored) {
   border-radius: 6px;
   padding-left: 10px;
   padding-right: 8px;
@@ -6145,17 +5798,17 @@ const selectedWordCount = computed(() =>
   transition: background-color 180ms ease, box-shadow 180ms ease;
 }
 
-.live-block--chewing {
+:deep(.live-block--chewing) {
   background: color-mix(in srgb, var(--ae-accent-primary-soft) 65%, transparent);
   box-shadow: inset 2.5px 0 0 var(--ae-accent-primary);
 }
 
-.live-block--replied {
+:deep(.live-block--replied) {
   background: color-mix(in srgb, var(--ae-emerald-bg) 42%, transparent);
   box-shadow: inset 2.5px 0 0 var(--ae-emerald-fg);
 }
 
-.live-block--bubble-hover {
+:deep(.live-block--bubble-hover) {
   background: color-mix(in srgb, var(--ae-accent-primary-soft) 95%, transparent);
 }
 
