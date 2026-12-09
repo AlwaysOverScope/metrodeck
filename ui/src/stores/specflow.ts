@@ -24,21 +24,27 @@ import { toggleMarkdownCheckbox } from '@/utils/markdown';
 import {
   STATUS_META,
   computeSpecDiff,
+  contextPathForSpec,
   defaultSpecFlowState,
   defaultSpecMeta,
   doesCommentMatchBlock,
   extractChecklistGroups,
+  findTwinSpecForContext,
   isCommentAttachedToDoc,
+  isContextPath,
 } from '@/utils/specflow';
 
 export {
   STATUS_META,
   computeSpecDiff,
+  contextPathForSpec,
   defaultSpecFlowState,
   defaultSpecMeta,
   doesCommentMatchBlock,
   extractChecklistGroups,
+  findTwinSpecForContext,
   isCommentAttachedToDoc,
+  isContextPath,
 };
 
 const LOCAL_CACHE_PREFIX = 'metrodeck.specflow.v1.';
@@ -53,9 +59,15 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   const activeContent = ref<string>('');
   const activeContentLoadedPath = ref<string | null>(null);
   const contentDirty = ref(false);
+  const activeContextContent = ref<string>('');
+  const activeContextExists = ref(false);
+  const activeContextLoadedFor = ref<string | null>(null);
+  const contextDirty = ref(false);
   const loadingTree = ref(false);
   const loadingFile = ref(false);
+  const loadingContext = ref(false);
   const savingFile = ref(false);
+  const savingContext = ref(false);
   const exploringPath = ref<string | null>(null);
   const lastRouteBySpec = ref<Record<string, SpecRouteReceipt>>({});
   const transcriptsByAgent = ref<Record<string, AgentTranscriptResponse>>({});
@@ -64,6 +76,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   const lastError = ref<string | null>(null);
 
   let saveContentTimer: ReturnType<typeof setTimeout> | null = null;
+  let saveContextTimer: ReturnType<typeof setTimeout> | null = null;
   let saveStateTimer: ReturnType<typeof setTimeout> | null = null;
   let diskPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -82,7 +95,32 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   function displayNameForPath(path: string): string {
     const base = path.split('/').pop() || path;
-    return base.replace(/\.board\.json$/i, '').replace(/\.md$/i, '');
+    return base
+      .replace(/\.board\.json$/i, '')
+      .replace(/\.context$/i, '')
+      .replace(/\.md$/i, '');
+  }
+
+  const activeContextPath = computed<string | null>(() =>
+    activeSpecPath.value ? contextPathForSpec(activeSpecPath.value) : null
+  );
+
+  const contextPathsLowerSet = computed(() => {
+    const s = new Set<string>();
+    for (const entry of notesTree.value) {
+      if (entry.kind === 'file' && isContextPath(entry.rel_path)) {
+        s.add(entry.rel_path.toLowerCase());
+      }
+    }
+    return s;
+  });
+
+  function hasContextForSpec(specPath: string | null | undefined): boolean {
+    if (!specPath) return false;
+    if (specPath === activeSpecPath.value && activeContextExists.value) {
+      return activeContextContent.value.trim().length > 0;
+    }
+    return contextPathsLowerSet.value.has(contextPathForSpec(specPath).toLowerCase());
   }
 
   function ensureSpecMeta(specPath: string): SpecFlowSpecMeta {
@@ -158,7 +196,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   const activeSpecPathsSet = computed(() => {
     const s = new Set<string>();
     for (const entry of notesTree.value) {
-      if (entry.kind === 'file') {
+      if (entry.kind === 'file' && !isContextPath(entry.rel_path)) {
         const meta = state.value.specs[entry.rel_path];
         if (!meta?.archived) s.add(entry.rel_path);
       }
@@ -193,7 +231,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     let best: SpecFlowStatus = 'completed';
     const prefix = folderRelPath ? `${folderRelPath}/` : '';
     for (const entry of notesTree.value) {
-      if (entry.kind !== 'file') continue;
+      if (entry.kind !== 'file' || isContextPath(entry.rel_path)) continue;
       if (prefix && !entry.rel_path.startsWith(prefix)) continue;
       const meta = state.value.specs[entry.rel_path];
       if (meta?.archived) continue;
@@ -294,9 +332,12 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         }
       }
 
-      // Select first non-archived file if none selected or selection missing
+      // Select first non-archived spec/board file (never a twin .context file) if none selected or missing
       const availableFiles = notesTree.value.filter(
-        (e) => e.kind === 'file' && !state.value.specs[e.rel_path]?.archived
+        (e) =>
+          e.kind === 'file' &&
+          !isContextPath(e.rel_path) &&
+          !state.value.specs[e.rel_path]?.archived
       );
       if (
         !activeSpecPath.value ||
@@ -312,6 +353,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           activeSpecPath.value = null;
           activeContent.value = '';
           activeContentLoadedPath.value = null;
+          activeContextContent.value = '';
+          activeContextExists.value = false;
+          activeContextLoadedFor.value = null;
         }
       } else if (activeSpecPath.value) {
         await openSpec(activeSpecPath.value, true);
@@ -323,17 +367,74 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
+  async function loadContextForSpec(specPath: string, silent = false) {
+    if (!silent) loadingContext.value = true;
+    try {
+      const res = await app.getSpecFlowContext(specPath, projectId.value);
+      if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
+        activeContextContent.value = res.content ?? '';
+        activeContextExists.value = Boolean(res.exists);
+        activeContextLoadedFor.value = specPath;
+        contextDirty.value = false;
+      }
+    } catch {
+      // Fallback for older daemons without /api/v1/specflow/context
+      const ctxPath = contextPathForSpec(specPath);
+      const existsInTree = contextPathsLowerSet.value.has(ctxPath.toLowerCase());
+      if (existsInTree) {
+        try {
+          const file = await app.notesReadFile(ctxPath, projectId.value);
+          if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
+            activeContextContent.value = file.content ?? '';
+            activeContextExists.value = true;
+            activeContextLoadedFor.value = specPath;
+            contextDirty.value = false;
+          }
+          return;
+        } catch {
+          // ignore
+        }
+      }
+      if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
+        activeContextContent.value = '';
+        activeContextExists.value = false;
+        activeContextLoadedFor.value = specPath;
+        contextDirty.value = false;
+      }
+    } finally {
+      loadingContext.value = false;
+    }
+  }
+
   async function openSpec(relPath: string, silent = false) {
-    if (contentDirty.value && activeSpecPath.value && activeSpecPath.value !== relPath) {
-      await flushActiveContent();
+    // If someone passed a twin .context path, redirect cleanly to its owning spec if present
+    if (isContextPath(relPath)) {
+      const twin = findTwinSpecForContext(
+        relPath,
+        notesTree.value.filter((e) => e.kind === 'file').map((e) => e.rel_path)
+      );
+      if (twin) relPath = twin;
+    }
+    if (activeSpecPath.value && activeSpecPath.value !== relPath) {
+      if (contentDirty.value) await flushActiveContent();
+      if (contextDirty.value) await flushActiveContext();
     }
     activeSpecPath.value = relPath;
-    if (!silent) loadingFile.value = true;
+    if (!silent) {
+      loadingFile.value = true;
+      if (activeContextLoadedFor.value !== relPath) {
+        activeContextContent.value = '';
+        activeContextExists.value = false;
+      }
+    }
     try {
-      const res = await app.notesReadFile(relPath, projectId.value);
+      const [fileRes] = await Promise.all([
+        app.notesReadFile(relPath, projectId.value),
+        loadContextForSpec(relPath, silent),
+      ]);
       // Optimistic concurrency guard: only overwrite if user isn't mid-edit on the same file
       if (activeSpecPath.value === relPath && (!silent || !contentDirty.value)) {
-        activeContent.value = res.content ?? '';
+        activeContent.value = fileRes.content ?? '';
         activeContentLoadedPath.value = relPath;
         contentDirty.value = false;
       }
@@ -375,6 +476,82 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       lastError.value = e instanceof Error ? e.message : String(e);
     } finally {
       savingFile.value = false;
+    }
+  }
+
+  function updateActiveContext(next: string) {
+    activeContextContent.value = next;
+    activeContextExists.value = true;
+    contextDirty.value = true;
+    const path = activeSpecPath.value;
+    if (!path) return;
+    if (saveContextTimer) clearTimeout(saveContextTimer);
+    saveContextTimer = setTimeout(() => {
+      void flushActiveContext();
+    }, 550);
+  }
+
+  async function flushActiveContext() {
+    if (saveContextTimer) {
+      clearTimeout(saveContextTimer);
+      saveContextTimer = null;
+    }
+    const path = activeSpecPath.value;
+    if (!path || !contextDirty.value) return;
+    savingContext.value = true;
+    try {
+      const ctxPath = contextPathForSpec(path);
+      try {
+        await app.putSpecFlowContext({
+          spec_path: path,
+          content: activeContextContent.value,
+          mode: 'replace',
+          author_kind: 'user',
+          author_label: settings.operatorName || 'You',
+        });
+      } catch {
+        await app.notesWriteFile(ctxPath, activeContextContent.value, projectId.value);
+      }
+      activeContextExists.value = true;
+      contextDirty.value = false;
+      if (!contextPathsLowerSet.value.has(ctxPath.toLowerCase())) {
+        const tree = await app.notesList(projectId.value);
+        notesTree.value = tree.entries ?? [];
+      }
+    } catch (e) {
+      lastError.value = e instanceof Error ? e.message : String(e);
+    } finally {
+      savingContext.value = false;
+    }
+  }
+
+  async function clearActiveContext() {
+    const path = activeSpecPath.value;
+    if (!path) return;
+    if (saveContextTimer) {
+      clearTimeout(saveContextTimer);
+      saveContextTimer = null;
+    }
+    const ctxPath = contextPathForSpec(path);
+    savingContext.value = true;
+    try {
+      if (activeContextExists.value || contextPathsLowerSet.value.has(ctxPath.toLowerCase())) {
+        try {
+          await app.notesDeleteEntry(ctxPath, projectId.value);
+        } catch {
+          await app.notesWriteFile(ctxPath, '', projectId.value);
+        }
+      }
+      activeContextContent.value = '';
+      activeContextExists.value = false;
+      contextDirty.value = false;
+      const tree = await app.notesList(projectId.value);
+      notesTree.value = tree.entries ?? [];
+      app.addToast('info', 'Context cleared', `Cleared ${ctxPath}`);
+    } catch (e) {
+      lastError.value = e instanceof Error ? e.message : String(e);
+    } finally {
+      savingContext.value = false;
     }
   }
 
@@ -443,12 +620,17 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     notesTree.value = tree.entries ?? [];
     if (activeSpecPath.value === relPath) {
       const next = notesTree.value.find(
-        (e) => e.kind === 'file' && !state.value.specs[e.rel_path]?.archived
+        (e) =>
+          e.kind === 'file' &&
+          !isContextPath(e.rel_path) &&
+          !state.value.specs[e.rel_path]?.archived
       );
       if (next) await openSpec(next.rel_path);
       else {
         activeSpecPath.value = null;
         activeContent.value = '';
+        activeContextContent.value = '';
+        activeContextExists.value = false;
       }
     }
   }
@@ -488,12 +670,18 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
     if (activeSpecPath.value === specPath) {
       const next = notesTree.value.find(
-        (e) => e.kind === 'file' && e.rel_path !== specPath && !state.value.specs[e.rel_path]?.archived
+        (e) =>
+          e.kind === 'file' &&
+          !isContextPath(e.rel_path) &&
+          e.rel_path !== specPath &&
+          !state.value.specs[e.rel_path]?.archived
       );
       if (next) void openSpec(next.rel_path);
       else {
         activeSpecPath.value = null;
         activeContent.value = '';
+        activeContextContent.value = '';
+        activeContextExists.value = false;
       }
     }
     app.addToast('success', 'Shipped Contract', `"${displayNameForPath(specPath)}" archived for future verification.`);
@@ -663,7 +851,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     opts?: { intent?: 'explore' | 'build' | 'comment'; overrideAgentId?: string | null; label?: string }
   ): Promise<SpecRouteReceipt | null> {
     await flushActiveContent();
+    await flushActiveContext();
     const meta = ensureSpecMeta(specPath);
+    const ctxPath = contextPathForSpec(specPath);
     let chosen: { agent: AgentSessionSpec; reason: string; spawned: boolean };
 
     if (opts?.overrideAgentId) {
@@ -684,11 +874,17 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
     meta.status = 'chewing';
     const memContext = buildMemoryContextBlock();
+    const twoLayerRule = [
+      `Two-Layer SpecFlow Contract:`,
+      `- Layer 1 — Spec ("${specPath}"): Keep this document clean, concise, and easy for the user to tweak and keep iterating on. You may refine/fix actual spec requirements and toggle checkboxes (\`notes_check\` / \`notes_write\`), but DO NOT dump progress logs, exploration notes, codebase traces, or test output inside "${specPath}".`,
+      `- Layer 2 — Twin Context ("${ctxPath}"): Dump all exploration findings, codebase analysis, progress updates, test logs, and scratch reasoning here using \`specflow_context_write\` (supports \`mode: "append"\` or \`"replace"\`). Read prior exploration context first via \`specflow_context_read\`.`,
+    ].join('\n');
     const fullPrompt = [
-      `[SpecFlow · ${specPath}]`,
+      `[SpecFlow · ${specPath} (twin context: ${ctxPath})]`,
+      twoLayerRule,
       memContext ? `Project Memory & Contracts:\n${memContext}` : '',
       promptBody,
-      'Available SpecFlow MCP tools: `notes_read`, `notes_write`, `notes_check`, `specflow_comment_open`, `specflow_comment_reply`, `specflow_comment_close`, `specflow_memory_save`.',
+      'Available SpecFlow MCP tools: `notes_read`, `notes_write`, `notes_check`, `specflow_context_read`, `specflow_context_write`, `specflow_comment_open`, `specflow_comment_reply`, `specflow_comment_close`, `specflow_memory_save`.',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -746,14 +942,16 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           .join('\n')
       : '(No text delta since last check — re-verify existing claims & tests)';
 
+    const ctxPath = contextPathForSpec(specPath);
     const prompt = [
       `Run an automatic SpecFlow Explore sweep on "${specPath}" (${isFull ? 'initial sweep' : `${diff.length} changed line(s) since ${meta.last_explored_at}`}).`,
       `Diff since last Explore check:\n${diffSummary}`,
       `Instructions:`,
-      `1. Inspect the codebase for every changed item (especially ${checkedClaims.length} claimed-done [x] item(s)).`,
-      `2. Verify claims by running existing deterministic tests or creating deterministic tests (do NOT leave failing claims checked — if a test fails, uncheck it and open a comment card with the failure details).`,
-      `3. Update "${specPath}" directly via \`notes_write\` with concise verified findings/checklist updates, and save durable gotchas via \`specflow_memory_save\`.`,
-      `4. If anything is genuinely ambiguous or needs a user decision, open an anchored comment card via \`specflow_comment_open\` (you own the card and decide when to close it via \`specflow_comment_close\`).`,
+      `1. Read "${specPath}" and any prior twin context via \`specflow_context_read\`, then inspect the codebase for every changed item (especially ${checkedClaims.length} claimed-done [x] item(s)).`,
+      `2. Verify claims by running existing deterministic tests or creating deterministic tests (do NOT leave failing claims checked — if a test fails, uncheck it with \`notes_check\` and open a comment card with the failure details).`,
+      `3. Keep "${specPath}" clean and easy for the user to tweak: only flip verified checkboxes (\`notes_check\`) or refine/fix actual spec requirements (\`notes_write\`). Do NOT dump progress logs, file lists, or exploration notes into "${specPath}".`,
+      `4. Write all exploration findings, code pointers, verification runs, and progress context into the twin context file "${ctxPath}" via \`specflow_context_write\` (use \`mode: "append"\` to add a new sweep entry or \`"replace"\` to keep it well-organized), and save durable cross-spec gotchas via \`specflow_memory_save\`.`,
+      `5. If anything is genuinely ambiguous or needs a user decision, open an anchored comment card via \`specflow_comment_open\` (you own the card and decide when to close it via \`specflow_comment_close\`).`,
     ].join('\n\n');
 
     exploringPath.value = specPath;
@@ -813,8 +1011,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       meta.linked_agent_ids.unshift(ag.entity_id);
     }
     // Deliver directly to the owning agent so it decides how to respond / act / close
+    const ctxPath = contextPathForSpec(specPath);
     await app.promptAgent(ag.entity_id, {
-      prompt: `[SpecFlow Comment Card ${res.comment.id} on "${specPath}"]\nAnchored to: "${res.comment.anchor_label}"\nUser says: ${opts.text}\n\nThis comment card is open and owned by you. Reply using \`specflow_comment_reply\`, edit the doc with \`notes_write\` if needed, and call \`specflow_comment_close\` once you feel it is complete.`,
+      prompt: `[SpecFlow Comment Card ${res.comment.id} on "${specPath}" (twin context: "${ctxPath}")]\nAnchored to: "${res.comment.anchor_label}"\nUser says: ${opts.text}\n\nThis comment card is open and owned by you. Reply using \`specflow_comment_reply\`, refine "${specPath}" via \`notes_write\` only for clean spec fixes/requirements, dump any detailed exploration or progress notes into "${ctxPath}" via \`specflow_context_write\`, and call \`specflow_comment_close\` once you feel it is complete.`,
       source: 'specflow_comment',
       metadata: { spec_path: specPath, comment_id: res.comment.id },
     });
@@ -843,8 +1042,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       ? projectAgents.value.find((a) => a.entity_id === res.comment.agent_id)
       : null;
     if (owningAgent) {
+      const ctxPath = contextPathForSpec(specPath);
       await app.promptAgent(owningAgent.entity_id, {
-        prompt: `[SpecFlow Comment Reply · Card ${commentId} on "${specPath}"]\nAnchored to: "${res.comment.anchor_label}"\nUser replied: ${clean}\n\nDecide next steps: reply with \`specflow_comment_reply\`, update "${specPath}" via \`notes_write\` if needed, and call \`specflow_comment_close\` when complete.`,
+        prompt: `[SpecFlow Comment Reply · Card ${commentId} on "${specPath}" (twin context: "${ctxPath}")]\nAnchored to: "${res.comment.anchor_label}"\nUser replied: ${clean}\n\nDecide next steps: reply with \`specflow_comment_reply\`, update "${specPath}" via \`notes_write\` only for clean spec edits, put detailed exploration/progress logs into "${ctxPath}" via \`specflow_context_write\`, and call \`specflow_comment_close\` when complete.`,
         source: 'specflow_comment',
         metadata: { spec_path: specPath, comment_id: commentId },
       });
@@ -899,6 +1099,25 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         if (mi >= 0) mem.items.splice(mi, 1);
       }
       app.addToast('info', 'Reverted memory', `Removed from ${u.domain}.`);
+    } else if (u.kind === 'context' && u.prev_content !== undefined && u.prev_content !== null) {
+      const ctxPath = contextPathForSpec(specPath);
+      try {
+        await app.putSpecFlowContext({
+          spec_path: specPath,
+          content: u.prev_content,
+          mode: 'replace',
+          author_kind: 'user',
+          author_label: 'Restored',
+        });
+      } catch {
+        await app.notesWriteFile(ctxPath, u.prev_content, projectId.value);
+      }
+      if (activeSpecPath.value === specPath) {
+        activeContextContent.value = u.prev_content;
+        activeContextExists.value = u.prev_content.length > 0;
+        contextDirty.value = false;
+      }
+      app.addToast('info', 'Restored context', `Reverted ${ctxPath} to previous snapshot.`);
     } else if (u.prev_content !== undefined && u.prev_content !== null && activeSpecPath.value === specPath) {
       updateActiveContent(u.prev_content);
       await flushActiveContent();
@@ -965,6 +1184,14 @@ export const useSpecFlowStore = defineStore('specflow', () => {
             }
           }
         }
+        if (!contextDirty.value && activeSpecPath.value) {
+          const prevExists = activeContextExists.value;
+          await loadContextForSpec(activeSpecPath.value, true);
+          if (activeContextExists.value !== prevExists) {
+            const tree = await app.notesList(projectId.value);
+            notesTree.value = tree.entries ?? [];
+          }
+        }
       } catch {
         // silent background poll
       }
@@ -1009,12 +1236,19 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     state,
     notesTree,
     activeSpecPath,
+    activeContextPath,
     activeContent,
     activeContentLoadedPath,
     contentDirty,
+    activeContextContent,
+    activeContextExists,
+    activeContextLoadedFor,
+    contextDirty,
     loadingTree,
     loadingFile,
+    loadingContext,
     savingFile,
+    savingContext,
     exploringPath,
     lastRouteBySpec,
     transcriptsByAgent,
@@ -1028,6 +1262,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     activeDiffEntries,
     activeChecklistGroups,
     isBoardPath,
+    isContextPath,
+    contextPathForSpec,
+    hasContextForSpec,
     displayNameForPath,
     agentDisplayName,
     ensureSpecMeta,
@@ -1042,8 +1279,12 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     scheduleSaveState,
     loadProject,
     openSpec,
+    loadContextForSpec,
     updateActiveContent,
     flushActiveContent,
+    updateActiveContext,
+    flushActiveContext,
+    clearActiveContext,
     createSpecFile,
     createFolder,
     moveSpecToFolder,

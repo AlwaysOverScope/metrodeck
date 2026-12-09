@@ -21,6 +21,11 @@ import {
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
 import {
+  applyPendingSpawnRename,
+  reconcilePendingSpawnList,
+  type PendingSpawnEntry,
+} from '@/utils/pendingSpawn';
+import {
   buildQueuedPromptNormSet,
   isDuplicateQueuedTranscriptMessage,
   isLocalPendingRepresentedInQueue,
@@ -31,6 +36,11 @@ import {
   parseUserInterruptMarker,
   type InterruptKind,
 } from '@/utils/chatInterrupted';
+import {
+  formatPromptPreview,
+  parsePromptMessage,
+  type SpecialChatMessage,
+} from '@/utils/specialChatMessages';
 import { reconcileChatAgentStatus } from '@/utils/agentTurnStatus';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
@@ -79,6 +89,7 @@ import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
 import AeVmTerminalPane from '@/components/AeVmTerminalPane.vue';
 import AeBrowserPane from '@/components/AeBrowserPane.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
+import AeSpecialMessageCard from '@/components/AeSpecialMessageCard.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 import AeMcpEditorModal from '@/components/AeMcpEditorModal.vue';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
@@ -118,33 +129,22 @@ interface UnifiedSession {
   pending?: boolean;
 }
 
-/**
- * A session the user has asked for but the daemon has not confirmed yet. It is rendered in the
- * rail immediately so creating a session feels instant, then swapped for the real one.
- */
-interface PendingSpawn {
-  key: string;
-  label: string;
-  runtime: string;
-  projectId: string | null;
-  infraId: string | null;
-  hostId?: string;
-  sandboxId?: string;
-  createdAt: number;
-  /** Agent IDs that already existed, so an unnamed new arrival can still be matched. */
-  knownAgentIds: Set<string>;
-}
+type PendingSpawn = PendingSpawnEntry;
 
 const pendingSpawns = ref<PendingSpawn[]>([]);
+/** Maps recently resolved pending placeholder keys to their live daemon entity_id. */
+const resolvedPendingAgentIds = new Map<string, string>();
 /** Give up on a placeholder after this long and tell the user rather than spinning forever. */
 const PENDING_SPAWN_TIMEOUT_MS = 90_000;
 const PENDING_SPAWN_REFRESH_DELAYS_MS = [120, 600, 1600, 4000];
 
 function registerPendingSpawn(
-  init: Omit<PendingSpawn, 'key' | 'createdAt' | 'knownAgentIds'>
+  init: Omit<PendingSpawn, 'key' | 'createdAt' | 'knownAgentIds' | 'requestedLabel' | 'pendingRename'>
 ): PendingSpawn {
   const entry: PendingSpawn = {
     ...init,
+    requestedLabel: init.label,
+    pendingRename: null,
     key: `pending:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     createdAt: Date.now(),
     knownAgentIds: new Set(app.agents.map((a) => a.entity_id)),
@@ -416,7 +416,33 @@ async function submitRenameSession() {
   const s = renameTargetSession.value;
   const nextName = renameDraft.value.trim();
   if (!s || !nextName || renamingSession.value) return;
-  if (!s.entityId) {
+
+  // If the session is still spinning up, apply the rename immediately to the optimistic
+  // placeholder and persist it automatically the moment the daemon reports the live entity_id.
+  if (s.pending || (!s.entityId && s.key.startsWith('pending:'))) {
+    const res = applyPendingSpawnRename(pendingSpawns.value, s.key, nextName);
+    if (res.updated) {
+      pendingSpawns.value = res.list;
+      showRenameModal.value = false;
+      renameTargetSession.value = null;
+      app.addToast('success', 'Session renamed', nextName);
+      return;
+    }
+    const resolvedId = resolvedPendingAgentIds.get(s.key);
+    if (!resolvedId) {
+      app.addToast('warning', 'Session still starting', 'Try renaming again once it appears.');
+      return;
+    }
+    renameTargetSession.value = {
+      ...s,
+      key: `agent:${resolvedId}`,
+      entityId: resolvedId,
+      pending: false,
+    };
+  }
+
+  const targetEntityId = renameTargetSession.value?.entityId;
+  if (!targetEntityId) {
     app.addToast('danger', 'Rename unavailable', 'External sessions cannot be renamed from MetroDeck.');
     return;
   }
@@ -426,7 +452,7 @@ async function submitRenameSession() {
   }
   renamingSession.value = true;
   try {
-    const saved = await app.renameAgent(s.entityId, nextName);
+    const saved = await app.renameAgent(targetEntityId, nextName);
     const displayName = saved?.name || nextName;
     showRenameModal.value = false;
     renameTargetSession.value = null;
@@ -1176,23 +1202,36 @@ function openFeedTurnContextMenu(
     images?: string[];
     calls?: unknown[];
     thoughts?: unknown[];
+    specialMessage?: SpecialChatMessage;
   }
 ) {
   const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
   if (sel) return;
-  const cleanText =
-    item.role === 'user' ? parseUserMessageParts(item.text, item.images).text : item.text;
+  const isSpecial = Boolean(item.specialMessage);
+  const cleanText = isSpecial
+    ? item.specialMessage!.body || item.text
+    : item.role === 'user'
+      ? parseUserMessageParts(item.text, item.images).text
+      : item.text;
   const items: ContextMenuItem[] = [];
 
   if (cleanText) {
     items.push({
       id: 'copy-msg',
-      label: item.role === 'user' ? 'Copy Message' : 'Copy Response',
+      label: isSpecial
+        ? `Copy ${item.specialMessage!.badge}`
+        : item.role === 'user'
+          ? 'Copy Message'
+          : 'Copy Response',
       icon: 'copy',
       action: () =>
-        void copyTextWithToast(cleanText, item.role === 'user' ? 'Message' : 'Response', app.addToast),
+        void copyTextWithToast(
+          cleanText,
+          isSpecial ? item.specialMessage!.badge : item.role === 'user' ? 'Message' : 'Response',
+          app.addToast
+        ),
     });
-    if (item.role === 'user') {
+    if (item.role === 'user' && !isSpecial) {
       items.push({
         id: 'reuse-prompt',
         label: 'Reuse in Composer',
@@ -1256,7 +1295,11 @@ function openFeedTurnContextMenu(
 
   if (items.length === 0) return;
   openContextMenu(ev, {
-    title: item.role === 'user' ? 'Message' : activeSession.value?.runtime || 'Assistant',
+    title: isSpecial
+      ? item.specialMessage!.badge
+      : item.role === 'user'
+        ? 'Message'
+        : activeSession.value?.runtime || 'Assistant',
     items,
   });
 }
@@ -1370,38 +1413,52 @@ watch(
  */
 function reconcilePendingSpawns() {
   if (pendingSpawns.value.length === 0) return;
-  const now = Date.now();
-  const remaining: PendingSpawn[] = [];
-  // Two placeholders can share a name, so never let them resolve to the same session.
-  const claimed = new Set<string>();
-  let changed = false;
+  const { remaining, resolved, expired, changed } = reconcilePendingSpawnList(
+    pendingSpawns.value,
+    app.agents,
+    Date.now(),
+    PENDING_SPAWN_TIMEOUT_MS
+  );
 
-  for (const p of pendingSpawns.value) {
-    const sameProject = app.agents.filter(
-      (a) => (a.project_id ?? null) === p.projectId && !claimed.has(a.entity_id)
+  for (const { pending: p, agent: match, deferredRename } of resolved) {
+    resolvedPendingAgentIds.set(p.key, match.entity_id);
+    const liveKey = `agent:${match.entity_id}`;
+    if (selectedKey.value === p.key) {
+      selectedKey.value = liveKey;
+    }
+    if (renameTargetSession.value?.key === p.key) {
+      renameTargetSession.value = {
+        ...renameTargetSession.value,
+        key: liveKey,
+        entityId: match.entity_id,
+        pending: false,
+      };
+    }
+    if (deferredRename) {
+      const previousServerName = match.name;
+      // Apply optimistically right away so swapping placeholder -> real session never flickers.
+      match.name = deferredRename;
+      void app.renameAgent(match.entity_id, deferredRename).catch((err) => {
+        const live = app.agents.find((a) => a.entity_id === match.entity_id);
+        if (live && live.name === deferredRename) {
+          live.name = previousServerName;
+        }
+        app.addToast(
+          'warning',
+          'Could not save rename',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+    }
+  }
+
+  for (const p of expired) {
+    if (selectedKey.value === p.key) selectedKey.value = null;
+    app.addToast(
+      'warning',
+      'Session did not start',
+      `"${p.label}" never reported in — check the target machine.`
     );
-    const match =
-      sameProject.find((a) => (a.name ?? '').trim() === p.label) ??
-      sameProject.find((a) => !p.knownAgentIds.has(a.entity_id));
-    if (match) {
-      claimed.add(match.entity_id);
-      changed = true;
-      if (selectedKey.value === p.key) {
-        selectedKey.value = `agent:${match.entity_id}`;
-      }
-      continue;
-    }
-    if (now - p.createdAt > PENDING_SPAWN_TIMEOUT_MS) {
-      changed = true;
-      if (selectedKey.value === p.key) selectedKey.value = null;
-      app.addToast(
-        'warning',
-        'Session did not start',
-        `"${p.label}" never reported in — check the target machine.`
-      );
-      continue;
-    }
-    remaining.push(p);
   }
 
   if (changed) {
@@ -1787,7 +1844,9 @@ const isUserNearBottom = ref(true);
 const unseenMessagesCount = ref(0);
 const expandedToolKey = ref<string | null>(null);
 const expandedActivityIds = ref<Set<string>>(new Set());
-const sessionPreviews = reactive<Record<string, { role: string; snippet: string }>>({});
+const sessionPreviews = reactive<
+  Record<string, { role: string; snippet: string; prefix?: string }>
+>({});
 let transcriptTimer: ReturnType<typeof setTimeout> | null = null;
 let activeTranscriptAbort: AbortController | null = null;
 const inFlightPrefetches = new Set<string>();
@@ -1932,12 +1991,23 @@ function fingerprintTranscript(
 
 function extractLastBlockPreview(
   messages: TranscriptMessage[]
-): { role: string; snippet: string } | null {
+): { role: string; snippet: string; prefix?: string } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role === 'system') continue;
     const raw = (m.text || '').trim();
     if (!raw) continue;
+    if (m.role === 'user') {
+      const formatted = formatPromptPreview(raw);
+      if (formatted.text) {
+        return {
+          role: formatted.isSpecial ? 'special' : 'user',
+          prefix: formatted.prefix,
+          snippet: formatted.text.slice(0, 140),
+        };
+      }
+      continue;
+    }
     const firstLines = raw
       .split(/\r?\n/)
       .map((l) => l.replace(/^[#>*\-\s`]+/, '').trim())
@@ -1951,7 +2021,9 @@ function extractLastBlockPreview(
   return null;
 }
 
-function sessionPreviewFor(s: UnifiedSession): { role: string; snippet: string } | null {
+function sessionPreviewFor(
+  s: UnifiedSession
+): { role: string; snippet: string; prefix?: string } | null {
   const key = s.entityId || s.key;
   if (sessionPreviews[key]) return sessionPreviews[key];
   // Instant fallback from local durable eventLog before transcript fetch completes
@@ -1969,6 +2041,16 @@ function sessionPreviewFor(s: UnifiedSession): { role: string; snippet: string }
       (s.clawtreeName && ev.entity_id === s.clawtreeName);
     if (!matches) continue;
     const f = formatEventLine(ev);
+    if (f.kind === 'user' && f.text) {
+      const formatted = formatPromptPreview(f.text);
+      if (formatted.text) {
+        return {
+          role: formatted.isSpecial ? 'special' : 'user',
+          prefix: formatted.prefix,
+          snippet: formatted.text.slice(0, 140),
+        };
+      }
+    }
     const firstLines = (f.text || '')
       .split(/\r?\n/)
       .map((l) => l.replace(/^[#>*\-\s`]+/, '').trim())
@@ -2121,7 +2203,7 @@ interface SessionRowView {
   envBadge: { label: string; title: string; tone: 'win' | 'wsl' | 'vm' } | null;
   queuedCount: number;
   reviewCount: number;
-  preview: { role: string; snippet: string } | null;
+  preview: { role: string; snippet: string; prefix?: string } | null;
   previewLoading: boolean;
   skeletonWidth: string;
   timing: SessionResponseTiming | null;
@@ -2582,6 +2664,8 @@ interface CorrelatedTurnItem {
   queued?: boolean;
   images?: string[];
   interruptedKind?: InterruptKind;
+  specialMessage?: SpecialChatMessage;
+  systemNotice?: string;
 }
 
 function summarizeActivityCalls(calls: TranscriptToolCall[], hasThoughts = false): string {
@@ -2685,10 +2769,11 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
         }
         const attachedInterrupt = parsedInt.kind ?? pendingInterrupt?.kind;
         pendingInterrupt = null;
+        const parsedPrompt = parsePromptMessage(parsedInt.cleanText);
         items.push({
           id: msg.id,
           role: 'user',
-          text: parsedInt.cleanText,
+          text: parsedPrompt.cleanText,
           calls: [],
           thoughts: [],
           notes: [],
@@ -2697,6 +2782,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           queued: Boolean(msg.queued),
           images: msg.images,
           interruptedKind: attachedInterrupt,
+          specialMessage: parsedPrompt.special ?? undefined,
+          systemNotice: parsedPrompt.systemNotice ?? undefined,
         });
         continue;
       }
@@ -4192,7 +4279,7 @@ function onKeyDown(e: KeyboardEvent) {
       openSpawnModal();
       return;
     case 'r':
-      if (!activeSession.value?.entityId) return;
+      if (!activeSession.value || (!activeSession.value.entityId && !activeSession.value.pending)) return;
       e.preventDefault();
       openRenameModal(activeSession.value);
       return;
@@ -9133,7 +9220,13 @@ async function quickApproveSessionReview(approvalId: string) {
                       </span>
                     </template>
                     <template v-else-if="rowView(s.key).preview">
-                      <span v-if="rowView(s.key).preview?.role === 'user'" class="preview-you">You:</span>
+                      <span
+                        v-if="rowView(s.key).preview?.role === 'special' && rowView(s.key).preview?.prefix"
+                        class="preview-special"
+                      >
+                        {{ rowView(s.key).preview?.prefix }}:
+                      </span>
+                      <span v-else-if="rowView(s.key).preview?.role === 'user'" class="preview-you">You:</span>
                       <span class="session-row__preview-text">{{ rowView(s.key).preview?.snippet }}</span>
                     </template>
                     <span
@@ -10241,7 +10334,11 @@ async function quickApproveSessionReview(approvalId: string) {
               v-for="(item, itemIdx) in feedItems"
               :key="item.id"
               class="t3-turn"
-              :class="`t3-turn--${item.role === 'assistant' ? 'agent' : item.role}`"
+              :class="
+                item.specialMessage
+                  ? 't3-turn--special'
+                  : `t3-turn--${item.role === 'assistant' ? 'agent' : item.role}`
+              "
               @contextmenu="openFeedTurnContextMenu($event, item)"
             >
               <!-- Standalone Interrupted Event: compact non-bubble divider -->
@@ -10259,8 +10356,31 @@ async function quickApproveSessionReview(approvalId: string) {
                 </div>
               </template>
 
+              <!-- Non-User / Special Message (Code Review, Agent Message, Approval, Goal, System Notice) -->
+              <template v-else-if="item.specialMessage">
+                <div v-if="item.systemNotice" class="t3-attached-notice" role="status">
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" />
+                    <path d="M8 5.2v.4M8 7.4v3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  </svg>
+                  <span>{{ item.systemNotice }}</span>
+                </div>
+                <AeSpecialMessageCard
+                  :message="item.specialMessage"
+                  :timestamp="item.created_at ? formatTime(item.created_at) : null"
+                  :queued="item.queued"
+                />
+              </template>
+
               <!-- User Message: Clean right-aligned T3 Code pill -->
               <template v-else-if="item.role === 'user'">
+                <div v-if="item.systemNotice" class="t3-attached-notice" role="status">
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" />
+                    <path d="M8 5.2v.4M8 7.4v3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  </svg>
+                  <span>{{ item.systemNotice }}</span>
+                </div>
                 <div class="t3-user-bubble" :class="{ 't3-user-bubble--queued': item.queued }">
                   <div
                     v-if="item.interruptedKind"
@@ -15025,6 +15145,37 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-turn--user {
   align-items: flex-end;
+}
+
+.t3-turn--special {
+  align-items: stretch;
+}
+
+.t3-attached-notice {
+  align-self: stretch;
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 6px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.t3-attached-notice svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.preview-special {
+  color: var(--ae-violet-fg, #a78bfa);
+  font-weight: 600;
+  margin-right: 3px;
+  flex-shrink: 0;
 }
 
 .t3-user-bubble {

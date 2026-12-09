@@ -346,6 +346,38 @@ fn is_board_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn is_context_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase().ends_with(".context"))
+        .unwrap_or(false)
+}
+
+/// Derive the canonical twin `.context` relative path for any SpecFlow spec/note/board path.
+/// Examples:
+/// - `"Auth.md"` -> `"Auth.context"`
+/// - `"Backend/Auth.md"` -> `"Backend/Auth.context"`
+/// - `"Arch/Flow.board.json"` -> `"Arch/Flow.context"`
+/// - `"Auth.context"` -> `"Auth.context"`
+pub fn context_path_for_spec(raw_spec_path: &str) -> Result<String, String> {
+    let rel = sanitize_rel_path(raw_spec_path, true)?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let low = rel_str.to_ascii_lowercase();
+    if low.ends_with(".context") {
+        return Ok(rel_str);
+    }
+    let stem = if low.ends_with(".board.json") {
+        &rel_str[..rel_str.len() - ".board.json".len()]
+    } else if low.ends_with(".md") {
+        &rel_str[..rel_str.len() - ".md".len()]
+    } else if low.ends_with(".txt") {
+        &rel_str[..rel_str.len() - ".txt".len()]
+    } else {
+        rel_str.as_str()
+    };
+    Ok(format!("{stem}.context"))
+}
+
 /// Walk every component of `rel` under `root` and reject any symlink (file or directory) or
 /// non-normal path component so writes/mkdir/move/restore can never escape the notes vault.
 pub(crate) fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<PathBuf, String> {
@@ -418,7 +450,8 @@ fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, String> {
             .map(|e| e.eq_ignore_ascii_case("md"))
             .unwrap_or(false);
         let has_board = is_board_path(&rel);
-        if !has_md && !has_board {
+        let has_context = is_context_path(&rel);
+        if !has_md && !has_board && !has_context {
             let mut s = rel.into_os_string();
             s.push(".md");
             rel = PathBuf::from(s);
@@ -834,7 +867,8 @@ fn scan_notes_recursive(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Not
                 .and_then(|e| e.to_str())
                 .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt"))
                 .unwrap_or(false)
-                || is_board_path(&path);
+                || is_board_path(&path)
+                || is_context_path(&path);
             if !is_supported {
                 continue;
             }
@@ -1224,6 +1258,17 @@ pub fn delete_entry(
         fs::remove_dir_all(&canonical).map_err(|e| format!("remove folder: {e}"))?;
     } else {
         fs::remove_file(&canonical).map_err(|e| format!("remove note: {e}"))?;
+        // If deleting a spec/board (not a .context file itself), also remove its twin .context file if present.
+        if !is_context_path(&rel) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if let Ok(ctx_rel_str) = context_path_for_spec(&rel_str) {
+                if let Ok(ctx_full) = ensure_no_symlink_components(&root, Path::new(&ctx_rel_str)) {
+                    if ctx_full.is_file() {
+                        let _ = fs::remove_file(&ctx_full);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1322,6 +1367,33 @@ fn move_entry_in_root(
         if old_hist.is_file() {
             let new_hist = history_file_for(root, &dest_rel_str);
             let _ = fs::rename(old_hist, new_hist);
+        }
+        // If moving a spec/board (not a .context file itself), also move its twin .context file + history.
+        if !is_context_path(&from_rel) {
+            if let (Ok(old_ctx_rel), Ok(new_ctx_rel)) = (
+                context_path_for_spec(&from_str),
+                context_path_for_spec(&dest_rel_str),
+            ) {
+                if old_ctx_rel != new_ctx_rel {
+                    if let (Ok(old_ctx_full), Ok(new_ctx_full)) = (
+                        ensure_no_symlink_components(&canon_root, Path::new(&old_ctx_rel)),
+                        ensure_no_symlink_components(&canon_root, Path::new(&new_ctx_rel)),
+                    ) {
+                        if old_ctx_full.is_file() && !new_ctx_full.exists() {
+                            if let Some(parent) = new_ctx_full.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            if fs::rename(&old_ctx_full, &new_ctx_full).is_ok() {
+                                let old_ctx_hist = history_file_for(root, &old_ctx_rel);
+                                if old_ctx_hist.is_file() {
+                                    let new_ctx_hist = history_file_for(root, &new_ctx_rel);
+                                    let _ = fs::rename(old_ctx_hist, new_ctx_hist);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2133,6 +2205,47 @@ mod tests {
             assert!(move_entry_in_root(&root, "Scratchpad.md", "escape_link").is_err());
             let _ = fs::remove_dir_all(&outside_dir);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn twin_context_path_derivation_move_and_delete_stay_paired() {
+        assert_eq!(context_path_for_spec("Auth.md").unwrap(), "Auth.context");
+        assert_eq!(
+            context_path_for_spec("Backend/Auth.md").unwrap(),
+            "Backend/Auth.context"
+        );
+        assert_eq!(
+            context_path_for_spec("Arch/Flow.board.json").unwrap(),
+            "Arch/Flow.context"
+        );
+        assert_eq!(
+            context_path_for_spec("Auth.context").unwrap(),
+            "Auth.context"
+        );
+        assert_eq!(
+            sanitize_rel_path("Backend/Auth.context", true).unwrap(),
+            PathBuf::from("Backend/Auth.context")
+        );
+
+        let tmp = std::env::temp_dir().join(format!("ae_notes_ctx_test_{}", Uuid::now_v7()));
+        fs::create_dir_all(tmp.join("specs")).unwrap();
+        fs::write(tmp.join("Auth.md"), "# Auth Spec\n- [ ] Token refresh").unwrap();
+        fs::write(tmp.join("Auth.context"), "## Exploration\nFound auth.rs").unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+
+        // Moving Auth.md automatically moves its twin Auth.context
+        let moved = move_entry_in_root(&root, "Auth.md", "specs").unwrap();
+        assert_eq!(moved.rel_path, "specs/Auth.md");
+        assert!(root.join("specs/Auth.md").is_file());
+        assert!(root.join("specs/Auth.context").is_file());
+        assert!(!root.join("Auth.context").exists());
+
+        // Scan includes .context files
+        let mut entries = Vec::new();
+        scan_notes_recursive(&root, &root, 0, &mut entries);
+        assert!(entries.iter().any(|e| e.rel_path == "specs/Auth.context"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

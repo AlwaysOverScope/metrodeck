@@ -334,7 +334,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "notes_list",
-            "description": "List all Markdown spec notes, folders, and FigJam .board.json canvases in the project's .metrodeck/notes/ vault.",
+            "description": "List all Markdown spec notes, twin .context files, folders, and FigJam .board.json canvases in the project's .metrodeck/notes/ vault.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -344,7 +344,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "notes_read",
-            "description": "Read a spec note or board file from the project's .metrodeck/notes/ vault for broader context.",
+            "description": "Read a spec note, twin .context file, or board file from the project's .metrodeck/notes/ vault for broader context.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -355,7 +355,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "notes_write",
-            "description": "Update or create a Markdown spec note in the project's .metrodeck/notes/ vault (automatically versioned and attributed to this session). This REPLACES the whole file, so pass `base_version` from the `notes_read` you composed your content from: the write is then rejected if the user edited the note in the meantime, instead of silently discarding what they typed.",
+            "description": "Update or create a Markdown spec note in the project's .metrodeck/notes/ vault (automatically versioned and attributed to this session). This REPLACES the whole file, so pass `base_version` from the `notes_read` you composed your content from: the write is then rejected if the user edited the note in the meantime, instead of silently discarding what they typed. For SpecFlow specs, keep the .md spec clean (requirements, fixes, checklists only) — put exploration notes, progress logs, and brain dumps in the twin .context file using `specflow_context_write`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -996,6 +996,33 @@ fn specflow_mcp_tool_definitions() -> Vec<Value> {
                 "required": ["domain", "item"]
             }
         }),
+        json!({
+            "name": "specflow_context_read",
+            "description": "Read the twin .context brain-dump file paired with a SpecFlow spec (e.g., passing 'Auth.md' reads 'Auth.context'). Returns exists=false with empty content if none has been written yet.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec_path": { "type": "string", "description": "Relative path of the SpecFlow spec note or board, e.g. 'Auth.md' or 'Backend/Auth.md'." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["spec_path"]
+            }
+        }),
+        json!({
+            "name": "specflow_context_write",
+            "description": "Write or append exploration findings, codebase analysis, progress logs, test outputs, and agent brain dumps to the twin .context file for a SpecFlow spec (e.g., 'Auth.md' -> 'Auth.context') so the main .md spec stays clean and easy for the user to edit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec_path": { "type": "string", "description": "Relative path of the SpecFlow spec note or board, e.g. 'Auth.md'." },
+                    "content": { "type": "string", "description": "Markdown content to write or append into the twin .context file." },
+                    "mode": { "type": "string", "enum": ["append", "replace"], "description": "Use 'append' to add new findings/progress without erasing earlier context, or 'replace' (default) to rewrite/curate the full .context file." },
+                    "summary": { "type": "string", "description": "Optional short summary of this context update." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["spec_path", "content"]
+            }
+        }),
     ]
 }
 
@@ -1562,6 +1589,40 @@ async fn execute_mcp_tool_direct(
             };
             match crate::specflow::save_specflow_memory_item(state, &req) {
                 Ok(entry) => mcp_tool_ok(serde_json::to_value(entry).unwrap_or(Value::Null)),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "specflow_context_read" => {
+            let spec_path = args
+                .get("spec_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match crate::specflow::read_specflow_context(state, project_id.as_deref(), spec_path) {
+                Ok(resp) => mcp_tool_ok(serde_json::to_value(resp).unwrap_or(Value::Null)),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "specflow_context_write" => {
+            let req = crate::specflow::SpecFlowContextWriteRequest {
+                project_id,
+                spec_path: args
+                    .get("spec_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                content: args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                mode: args.get("mode").and_then(|v| v.as_str()).map(String::from),
+                author_kind: Some("session".into()),
+                author_label: Some(sender_label),
+                session_id: ctx.agent_id.clone(),
+                summary: args.get("summary").and_then(|v| v.as_str()).map(String::from),
+            };
+            match crate::specflow::write_specflow_context(state, &req) {
+                Ok(resp) => mcp_tool_ok(serde_json::to_value(resp).unwrap_or(Value::Null)),
                 Err(e) => mcp_tool_err(e),
             }
         }
@@ -3119,6 +3180,8 @@ mod tests {
         assert!(names.contains(&"notes_read"));
         assert!(names.contains(&"notes_write"));
         assert!(names.contains(&"notes_check"));
+        assert!(names.contains(&"specflow_context_read"));
+        assert!(names.contains(&"specflow_context_write"));
         assert!(names.contains(&"submit_code_review"));
         assert!(names.contains(&"get_review_status"));
         assert!(names.contains(&"git_list_resources"));

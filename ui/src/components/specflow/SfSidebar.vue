@@ -15,6 +15,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:mode', val: 'specs' | 'agents'): void;
   (e: 'select-spec', relPath: string): void;
+  (e: 'select-spec-context', relPath: string): void;
   (e: 'select-spec-activity', relPath: string): void;
   (e: 'select-agent', agentId: string): void;
   (e: 'open-quick-ask'): void;
@@ -107,7 +108,11 @@ const treeNodes = computed<TreeNode[]>(() => {
       .filter(([, m]) => m.archived)
       .map(([p]) => p)
   );
-  const visible = sf.notesTree.filter((e) => e.kind === 'folder' || !archived.has(e.rel_path));
+  const visible = sf.notesTree.filter(
+    (e) =>
+      e.kind === 'folder' ||
+      (!sf.isContextPath(e.rel_path) && !archived.has(e.rel_path))
+  );
   const map = new Map<string, TreeNode>();
   const roots: TreeNode[] = [];
 
@@ -685,6 +690,14 @@ function onDragEnd() {
             >
               <SfStatusIcon :status="sf.getSpecStatus(node.entry.rel_path)" :size="13" />
               <span class="sf-tree-label">{{ sf.displayNameForPath(node.entry.rel_path) }}</span>
+              <span
+                v-if="sf.hasContextForSpec(node.entry.rel_path)"
+                class="sf-doc-kind sf-doc-kind--ctx"
+                :title="`Open twin .context layer (${sf.contextPathForSpec(node.entry.rel_path)})`"
+                @click.stop="emit('select-spec-context', node.entry.rel_path)"
+              >
+                ctx
+              </span>
               <span
                 v-if="sf.isBoardPath(node.entry.rel_path)"
                 class="sf-doc-kind"
@@ -1376,6 +1389,16 @@ function onDragEnd() {
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.06);
   color: var(--ae-text-muted, #8a92a6);
+}
+
+.sf-doc-kind--ctx {
+  font-family: var(--ae-font-mono, monospace);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 16%, transparent);
+  color: var(--ae-accent-primary, #a59bff);
+}
+
+.sf-doc-kind--ctx:hover {
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 28%, transparent);
 }
 
 /* Working Team */

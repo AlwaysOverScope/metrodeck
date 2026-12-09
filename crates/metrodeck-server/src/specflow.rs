@@ -43,7 +43,8 @@ fn default_updated_at() -> String {
 
 /// Allowlist for files inside `<workspace>/.metrodeck/notes/` that participate in portable and
 /// multi-device sync. Explicitly permits `.specflow/state.json` (never arbitrary dotfiles or
-/// migration `.bak.json` files) alongside `.md` notes and `.board.json` spatial canvases.
+/// migration `.bak.json` files) alongside `.md` notes, `.context` twin brain-dump files, and
+/// `.board.json` spatial canvases.
 pub fn is_syncable_notes_rel_path(rel_path: &str) -> bool {
     let trimmed = rel_path.trim().trim_start_matches('/');
     if trimmed.is_empty()
@@ -60,7 +61,7 @@ pub fn is_syncable_notes_rel_path(rel_path: &str) -> bool {
         return false;
     }
     let low = trimmed.to_lowercase();
-    low.ends_with(".md") || low.ends_with(".board.json")
+    low.ends_with(".md") || low.ends_with(".context") || low.ends_with(".board.json")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,7 +239,7 @@ impl Default for SpecFlowCommentCard {
 #[serde(default)]
 pub struct SpecFlowAutoUpdate {
     pub id: String,
-    /// `"doc"` | `"memory"`
+    /// `"doc"` | `"memory"` | `"context"`
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
@@ -436,6 +437,45 @@ pub struct SpecFlowMemorySaveRequest {
     pub files: Option<String>,
     #[serde(default)]
     pub spec_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpecFlowContextQuery {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub spec_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpecFlowContextWriteRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub spec_path: String,
+    pub content: String,
+    /// `"replace"` (default) | `"append"`
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub author_kind: Option<String>,
+    #[serde(default)]
+    pub author_label: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpecFlowContextResponse {
+    pub ok: bool,
+    pub spec_path: String,
+    pub context_path: String,
+    pub exists: bool,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abs_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 fn specflow_state_path(notes_root: &Path) -> PathBuf {
@@ -819,6 +859,155 @@ pub fn save_specflow_memory_item(
     Ok(entry)
 }
 
+pub fn read_specflow_context(
+    state: &AppState,
+    project_id: Option<&str>,
+    spec_path: &str,
+) -> Result<SpecFlowContextResponse, String> {
+    let trimmed = spec_path.trim();
+    if trimmed.is_empty() {
+        return Err("spec_path is required".to_string());
+    }
+    let context_path = crate::notes::context_path_for_spec(trimmed)?;
+    match crate::notes::read_note(state, project_id, &context_path) {
+        Ok(file) => Ok(SpecFlowContextResponse {
+            ok: true,
+            spec_path: trimmed.to_string(),
+            context_path: file.rel_path,
+            exists: true,
+            content: file.content,
+            abs_path: Some(file.abs_path),
+            updated_at: file.updated_at.map(|dt| dt.to_rfc3339()),
+        }),
+        Err(e) if e.contains("not found in vault") => Ok(SpecFlowContextResponse {
+            ok: true,
+            spec_path: trimmed.to_string(),
+            context_path,
+            exists: false,
+            content: String::new(),
+            abs_path: None,
+            updated_at: None,
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn write_specflow_context(
+    state: &AppState,
+    req: &SpecFlowContextWriteRequest,
+) -> Result<SpecFlowContextResponse, String> {
+    let trimmed_spec = req.spec_path.trim();
+    if trimmed_spec.is_empty() {
+        return Err("spec_path is required".to_string());
+    }
+    let context_path = crate::notes::context_path_for_spec(trimmed_spec)?;
+    let existing = crate::notes::read_note(state, req.project_id.as_deref(), &context_path)
+        .ok()
+        .map(|f| f.content);
+    let prev_content = existing.clone().unwrap_or_default();
+
+    let mode = req
+        .mode
+        .as_deref()
+        .unwrap_or("replace")
+        .trim()
+        .to_ascii_lowercase();
+    let final_content = match mode.as_str() {
+        "append" => {
+            let chunk = req.content.trim_start_matches('\n');
+            if prev_content.trim().is_empty() {
+                chunk.to_string()
+            } else if chunk.trim().is_empty() {
+                prev_content.clone()
+            } else {
+                format!("{}\n\n{}", prev_content.trim_end(), chunk)
+            }
+        }
+        "replace" | "" => req.content.clone(),
+        other => {
+            return Err(format!(
+                "unsupported mode '{other}' (expected 'replace' or 'append')"
+            ))
+        }
+    };
+
+    let author_kind = req.author_kind.clone().unwrap_or_else(|| "session".into());
+    let author_label = req
+        .author_label
+        .clone()
+        .unwrap_or_else(|| {
+            if author_kind == "session" {
+                "Agent Session".into()
+            } else {
+                "You".into()
+            }
+        });
+    let file = crate::notes::write_note_with_meta(
+        state,
+        &crate::notes::WriteNoteRequest {
+            project_id: req.project_id.clone(),
+            path: context_path.clone(),
+            content: final_content.clone(),
+            author_kind: Some(author_kind.clone()),
+            author_label: Some(author_label.clone()),
+            session_id: req.session_id.clone(),
+            runtime: None,
+            summary: req.summary.clone(),
+            // Unguarded for now, matching this path's previous behaviour. `.context` writes have
+            // the same exposure as spec writes — an agent composing one while the user types can
+            // replace what they wrote — so this should carry the caller's base version once the
+            // `.context` API threads one through.
+            base_version: None,
+        },
+    )?;
+
+    // Record an undoable auto-update entry on the parent spec when an agent updates twin .context
+    if author_kind == "session" && prev_content != final_content {
+        if let Ok((_, mut sf)) = load_specflow_state(state, req.project_id.as_deref()) {
+            let spec = sf.specs.entry(trimmed_spec.to_string()).or_default();
+            let summary = req
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    if mode == "append" {
+                        format!("Appended to {}", file.rel_path)
+                    } else {
+                        format!("Updated {}", file.rel_path)
+                    }
+                });
+            let detail = format!("{} · {}", author_label, file.rel_path);
+            spec.auto_updates.insert(
+                0,
+                SpecFlowAutoUpdate {
+                    id: format!("au-{}", Uuid::new_v4().simple()),
+                    kind: "context".to_string(),
+                    domain: None,
+                    summary,
+                    detail,
+                    prev_content: Some(prev_content),
+                    at: Utc::now().to_rfc3339(),
+                },
+            );
+            let _ = save_specflow_state(state, req.project_id.as_deref(), sf);
+        }
+    } else {
+        crate::storage_sync::mark_storage_dirty("specflow_context_write");
+    }
+
+    Ok(SpecFlowContextResponse {
+        ok: true,
+        spec_path: trimmed_spec.to_string(),
+        context_path: file.rel_path,
+        exists: true,
+        content: file.content,
+        abs_path: Some(file.abs_path),
+        updated_at: file.updated_at.map(|dt| dt.to_rfc3339()),
+    })
+}
+
 pub async fn api_get_state(
     State(state): State<AppState>,
     Query(query): Query<SpecFlowQuery>,
@@ -882,6 +1071,33 @@ pub async fn api_save_memory(
         )
     })?;
     Ok(Json(json!({ "ok": true, "memory": entry })))
+}
+
+pub async fn api_get_context(
+    State(state): State<AppState>,
+    Query(query): Query<SpecFlowContextQuery>,
+) -> Result<Json<SpecFlowContextResponse>, (StatusCode, Json<Value>)> {
+    let resp = read_specflow_context(&state, query.project_id.as_deref(), &query.spec_path)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+    Ok(Json(resp))
+}
+
+pub async fn api_put_context(
+    State(state): State<AppState>,
+    Json(req): Json<SpecFlowContextWriteRequest>,
+) -> Result<Json<SpecFlowContextResponse>, (StatusCode, Json<Value>)> {
+    let resp = write_specflow_context(&state, &req).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
+    Ok(Json(resp))
 }
 
 #[cfg(test)]
@@ -1115,10 +1331,82 @@ mod tests {
 
         // Sync allowlist checks
         assert!(is_syncable_notes_rel_path("Spec.md"));
+        assert!(is_syncable_notes_rel_path("Spec.context"));
+        assert!(is_syncable_notes_rel_path("Arch/Flow.context"));
         assert!(is_syncable_notes_rel_path("Arch/Flow.board.json"));
         assert!(is_syncable_notes_rel_path(".specflow/state.json"));
         assert!(!is_syncable_notes_rel_path(".specflow/state.v0.bak.json"));
         assert!(!is_syncable_notes_rel_path(".env"));
         assert!(!is_syncable_notes_rel_path("../escape.md"));
+    }
+
+    #[test]
+    fn twin_context_read_write_append_and_auto_update_history() {
+        let (state, dir) = test_state();
+        crate::notes::write_note(&state, None, "Feature.md", "# Feature\n- [ ] Ship it").unwrap();
+
+        // Missing twin context returns exists=false cleanly
+        let initial = read_specflow_context(&state, None, "Feature.md").unwrap();
+        assert!(!initial.exists);
+        assert_eq!(initial.context_path, "Feature.context");
+        assert!(initial.content.is_empty());
+
+        // Write initial exploration brain dump
+        let first = write_specflow_context(
+            &state,
+            &SpecFlowContextWriteRequest {
+                project_id: None,
+                spec_path: "Feature.md".to_string(),
+                content: "## Exploration\nInspected routes/mod.rs".to_string(),
+                mode: Some("replace".to_string()),
+                author_kind: Some("session".to_string()),
+                author_label: Some("rust-core".to_string()),
+                session_id: Some("ag-1".to_string()),
+                summary: Some("Initial codebase scan".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(first.exists);
+        assert_eq!(first.context_path, "Feature.context");
+        assert!(first.content.contains("routes/mod.rs"));
+
+        // Append additional progress findings without touching Feature.md
+        let appended = write_specflow_context(
+            &state,
+            &SpecFlowContextWriteRequest {
+                project_id: None,
+                spec_path: "Feature.md".to_string(),
+                content: "## Test Run\nAll 12 tests passed".to_string(),
+                mode: Some("append".to_string()),
+                author_kind: Some("session".to_string()),
+                author_label: Some("rust-core".to_string()),
+                session_id: Some("ag-1".to_string()),
+                summary: None,
+            },
+        )
+        .unwrap();
+        assert!(appended.content.contains("routes/mod.rs"));
+        assert!(appended.content.contains("All 12 tests passed"));
+
+        // Main spec file remains completely untouched and clean
+        let spec_file = crate::notes::read_note(&state, None, "Feature.md").unwrap();
+        assert_eq!(spec_file.content, "# Feature\n- [ ] Ship it");
+
+        // Auto-updates recorded with kind = "context"
+        let (_, sf) = load_specflow_state(&state, None).unwrap();
+        let updates = &sf.specs["Feature.md"].auto_updates;
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].kind, "context");
+        assert_eq!(
+            updates[0].prev_content.as_deref(),
+            Some("## Exploration\nInspected routes/mod.rs")
+        );
+
+        // Deleting Feature.md also deletes twin Feature.context
+        crate::notes::delete_entry(&state, None, "Feature.md").unwrap();
+        let after_del = read_specflow_context(&state, None, "Feature.md").unwrap();
+        assert!(!after_del.exists);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
