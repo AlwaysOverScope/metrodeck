@@ -556,12 +556,16 @@ pub async fn spawn_agent(
             .filter(|s| !s.trim().is_empty() && s != "local-pc")
     };
 
+    // Fall back to the Infra that *is* this machine before the `local-default` placeholder.
+    // That placeholder is not a real host, so sessions recorded against it show up in the
+    // Agents tab as though they lived somewhere other than where they are running.
     let host_id = req
         .host_id
         .clone()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| target_infra_id.clone())
-        .unwrap_or_else(|| "local-default".into());
+        .or_else(|| crate::self_host::self_infra_id(state))
+        .unwrap_or_else(|| crate::self_host::LOCAL_DEFAULT_HOST_ID.into());
     let mut sandbox_id = req
         .sandbox_id
         .clone()

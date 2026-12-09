@@ -1185,7 +1185,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
         <!-- INBOX DRAWER -->
         <template v-if="activeDrawer === 'inbox'">
           <div
-            v-if="allTeamInteractivePrompts.length === 0 && app.pendingApprovals.length === 0"
+            v-if="allTeamInteractivePrompts.length === 0 && app.activeProjectPendingApprovals.length === 0"
             class="sf-drawer-empty"
           >
             All clear — no pending tool permissions or approvals.
@@ -1217,7 +1217,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
           </div>
 
           <AeApprovalCard
-            v-for="ap in app.pendingApprovals"
+            v-for="ap in app.activeProjectPendingApprovals"
             :key="ap.id"
             :item="ap"
             compact
