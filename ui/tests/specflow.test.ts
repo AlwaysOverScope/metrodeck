@@ -9,6 +9,14 @@ import {
   isCommentAttachedToDoc,
   isContextPath,
 } from '../src/utils/specflow.ts';
+import {
+  applyServerUndoToStack,
+  createHistoryStack,
+  recordHistoryBoundary,
+  recordHistoryEdit,
+  redoHistory,
+  undoHistory,
+} from '../src/utils/historyStack.ts';
 import type { SpecFlowCommentCard } from '../src/types/specflow.ts';
 
 function makeComment(
@@ -125,4 +133,53 @@ test('twin .context path helpers pair specs, boards, and nested folders consiste
   assert.equal(findTwinSpecForContext('Auth.context', files), 'Auth.md');
   assert.equal(findTwinSpecForContext('Arch/Flow.context', files), 'Arch/Flow.board.json');
   assert.equal(findTwinSpecForContext('Orphan.context', files), null);
+});
+
+test('HistoryStack supports discrete canvas undo/redo, prose coalescing, boundaries, and server fallback redo', () => {
+  // Discrete edits (canvas actions, coalesceMs = 0)
+  let s = createHistoryStack('v0');
+  s = recordHistoryEdit(s, 'v1', { coalesceMs: 0, now: 100 });
+  s = recordHistoryEdit(s, 'v2', { coalesceMs: 0, now: 120 });
+  assert.equal(s.past.length, 2);
+
+  const u1 = undoHistory(s)!;
+  assert.equal(u1.value, 'v1');
+  const u2 = undoHistory(u1.stack)!;
+  assert.equal(u2.value, 'v0');
+  assert.equal(undoHistory(u2.stack), null);
+
+  const r1 = redoHistory(u2.stack)!;
+  assert.equal(r1.value, 'v1');
+  const r2 = redoHistory(r1.stack)!;
+  assert.equal(r2.value, 'v2');
+  assert.equal(redoHistory(r2.stack), null);
+
+  // Branching edit after undo clears future
+  const u3 = undoHistory(r2.stack)!;
+  const branched = recordHistoryEdit(u3.stack, 'v1-branch', { coalesceMs: 0, now: 200 });
+  assert.equal(branched.future.length, 0);
+  assert.equal(branched.present, 'v1-branch');
+
+  // Prose coalescing preserves initial baseline in past[0], merges rapid typing, splits after pause
+  let p = createHistoryStack('hello');
+  p = recordHistoryEdit(p, 'hello w', { coalesceMs: 800, now: 1000 });
+  p = recordHistoryEdit(p, 'hello wo', { coalesceMs: 800, now: 1200 });
+  p = recordHistoryEdit(p, 'hello world', { coalesceMs: 800, now: 1400 });
+  assert.deepEqual(p.past, ['hello']);
+  assert.equal(p.present, 'hello world');
+  p = recordHistoryEdit(p, 'hello world!', { coalesceMs: 800, now: 3000 });
+  assert.deepEqual(p.past, ['hello', 'hello world']);
+
+  // External/restore boundary never coalesces with adjacent typing
+  p = recordHistoryBoundary(p, 'agent edited');
+  assert.deepEqual(p.past, ['hello', 'hello world', 'hello world!']);
+  p = recordHistoryEdit(p, 'agent edited + user', { coalesceMs: 800, now: 3010 });
+  assert.deepEqual(p.past, ['hello', 'hello world', 'hello world!', 'agent edited']);
+
+  // Server fallback undo after reload still enables redo
+  let reloaded = createHistoryStack('persisted-v2');
+  reloaded = applyServerUndoToStack(reloaded, 'persisted-v1');
+  assert.equal(reloaded.present, 'persisted-v1');
+  const redone = redoHistory(reloaded)!;
+  assert.equal(redone.value, 'persisted-v2');
 });

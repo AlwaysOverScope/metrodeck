@@ -7,6 +7,7 @@ import { STATUS_META, useSpecFlowStore } from '@/stores/specflow';
 import SfSidebar from '@/components/specflow/SfSidebar.vue';
 import SfSpecEditor from '@/components/specflow/SfSpecEditor.vue';
 import SfActivityFeed from '@/components/specflow/SfActivityFeed.vue';
+import SfHistoryDrawer from '@/components/specflow/SfHistoryDrawer.vue';
 import SfStatusIcon from '@/components/specflow/SfStatusIcon.vue';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
@@ -37,7 +38,7 @@ const agentComposer = ref('');
 const agentSending = ref(false);
 
 // Slide-over drawer
-const activeDrawer = ref<'inbox' | 'contracts' | 'memory' | 'routing' | null>(null);
+const activeDrawer = ref<'inbox' | 'contracts' | 'memory' | 'routing' | 'history' | null>(null);
 const newMemDomain = ref('Core & Backend');
 const newMemItem = ref('');
 
@@ -73,6 +74,15 @@ const activeSpecPath = computed(() => sf.activeSpecPath);
 const activeContextPath = computed(() => sf.activeContextPath);
 const activeHasContext = computed(() => sf.hasContextForSpec(activeSpecPath.value));
 const activeIsBoard = computed(() => sf.isBoardPath(activeSpecPath.value));
+const historyTarget = computed<'doc' | 'context'>(() =>
+  activeSubView.value === 'context' ? 'context' : 'doc'
+);
+const historyFilePath = computed<string | null>(() =>
+  historyTarget.value === 'context' ? activeContextPath.value : activeSpecPath.value
+);
+const canUndoActive = computed(() => sf.canUndoPath(historyFilePath.value));
+const canRedoActive = computed(() => sf.canRedoPath(historyFilePath.value));
+const activeVersionCount = computed(() => sf.getVersionCount(historyFilePath.value));
 const activeMeta = computed(() =>
   activeSpecPath.value ? sf.getSpecMeta(activeSpecPath.value) : null
 );
@@ -177,12 +187,48 @@ watch(activeSpecPath, () => {
   overflowOpen.value = false;
 });
 
+function isNonEditorInput(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.classList.contains('sf-block-input') || target.classList.contains('sf-raw-source')) {
+    return false;
+  }
+  const tag = target.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+}
+
 function handleKeydown(ev: KeyboardEvent) {
   const isMod = ev.metaKey || ev.ctrlKey;
   if (isMod && ev.key.toLowerCase() === 'k') {
     ev.preventDefault();
     quickAskOpen.value = !quickAskOpen.value;
     return;
+  }
+  if (
+    isMod &&
+    !ev.altKey &&
+    sidebarMode.value === 'specs' &&
+    activeSpecPath.value &&
+    activeSubView.value !== 'activity' &&
+    !fullscreenCommentId.value &&
+    !quickAskOpen.value &&
+    !createModal.value &&
+    !moveModalOpen.value &&
+    !shipModal.value &&
+    !newAgentModal.value &&
+    !isNonEditorInput(ev.target)
+  ) {
+    const key = ev.key.toLowerCase();
+    if (key === 'z') {
+      ev.preventDefault();
+      if (ev.shiftKey) void handleRedoActive();
+      else void handleUndoActive();
+      return;
+    }
+    if (key === 'y' && !ev.shiftKey) {
+      ev.preventDefault();
+      void handleRedoActive();
+      return;
+    }
   }
   if (ev.key === 'Escape') {
     if (quickAskOpen.value) quickAskOpen.value = false;
@@ -193,6 +239,24 @@ function handleKeydown(ev: KeyboardEvent) {
     else if (overflowOpen.value) overflowOpen.value = false;
     else if (fullscreenCommentId.value) fullscreenCommentId.value = null;
     else if (activeDrawer.value) activeDrawer.value = null;
+  }
+}
+
+async function handleUndoActive() {
+  const ok = await sf.undoTarget(historyTarget.value);
+  if (ok && activeDrawer.value === 'history' && historyFilePath.value) {
+    setTimeout(() => {
+      if (historyFilePath.value) void sf.fetchHistoryForPath(historyFilePath.value);
+    }, 650);
+  }
+}
+
+async function handleRedoActive() {
+  const ok = await sf.redoTarget(historyTarget.value);
+  if (ok && activeDrawer.value === 'history' && historyFilePath.value) {
+    setTimeout(() => {
+      if (historyFilePath.value) void sf.fetchHistoryForPath(historyFilePath.value);
+    }, 650);
   }
 }
 
@@ -242,7 +306,7 @@ function handleSelectAgent(agentId: string) {
   void sf.refreshAgentTranscript(agentId);
 }
 
-function toggleDrawer(drawer: 'inbox' | 'contracts' | 'memory' | 'routing') {
+function toggleDrawer(drawer: 'inbox' | 'contracts' | 'memory' | 'routing' | 'history') {
   activeDrawer.value = activeDrawer.value === drawer ? null : drawer;
 }
 
@@ -721,8 +785,75 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
               </div>
             </div>
 
-            <!-- Right: Explore + Overflow Menu -->
+            <!-- Right: Undo/Redo, History, Explore + Overflow Menu -->
             <div v-if="activeSpecPath" class="sf-topbar__right">
+              <div
+                v-if="activeSubView !== 'activity'"
+                class="sf-history-group"
+                role="group"
+                aria-label="Undo, Redo, and Version History"
+              >
+                <button
+                  type="button"
+                  class="sf-icon-square"
+                  title="Undo (Ctrl+Z)"
+                  aria-label="Undo"
+                  :disabled="!canUndoActive || sf.restoringHistory"
+                  @click="handleUndoActive"
+                >
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                    <path
+                      d="M5.5 4.2 2.4 7.3l3.1 3.1M2.7 7.3h6.4a3.6 3.6 0 1 1 0 7.2H7.5"
+                      stroke="currentColor"
+                      stroke-width="1.4"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="sf-icon-square"
+                  title="Redo (Ctrl+Shift+Z)"
+                  aria-label="Redo"
+                  :disabled="!canRedoActive || sf.restoringHistory"
+                  @click="handleRedoActive"
+                >
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                    <path
+                      d="M10.5 4.2 13.6 7.3l-3.1 3.1M13.3 7.3H6.9a3.6 3.6 0 1 0 0 7.2h1.6"
+                      stroke="currentColor"
+                      stroke-width="1.4"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="sf-hist-toggle-btn"
+                  :class="{ 'is-active': activeDrawer === 'history' }"
+                  title="Version History & Restore"
+                  aria-label="Version History"
+                  @click="toggleDrawer('history')"
+                >
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                    <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.35" />
+                    <path
+                      d="M8 4.8V8.2L10.4 9.6"
+                      stroke="currentColor"
+                      stroke-width="1.35"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                  <span class="sf-hist-toggle-lbl">History</span>
+                  <span v-if="activeVersionCount > 0" class="sf-hist-badge mono">
+                    {{ activeVersionCount }}
+                  </span>
+                </button>
+              </div>
+
               <button
                 type="button"
                 class="sf-explore-btn"
@@ -1004,7 +1135,12 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
             <div v-else-if="activeIsBoard" class="sf-canvas-wrap">
               <AeCanvasBoard
                 :model-value="sf.activeContent"
+                :controlled-history="true"
+                :can-undo="sf.canUndoPath(activeSpecPath)"
+                :can-redo="sf.canRedoPath(activeSpecPath)"
                 @update:model-value="sf.updateActiveContent"
+                @undo="handleUndoActive"
+                @redo="handleRedoActive"
                 @dispatch-selection="handleCanvasDispatch"
               />
             </div>
@@ -1238,9 +1374,16 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
     </section>
 
     <!-- ================================================================
-         RIGHT SLIDE-OVER DRAWERS (INBOX / CONTRACTS / MEMORY / ROUTING)
+         RIGHT SLIDE-OVER DRAWERS (HISTORY / INBOX / CONTRACTS / MEMORY / ROUTING)
          ================================================================ -->
-    <aside v-if="activeDrawer" class="sf-drawer">
+    <SfHistoryDrawer
+      v-if="activeDrawer === 'history'"
+      :target="historyTarget"
+      :file-path="historyFilePath"
+      @close="activeDrawer = null"
+      @open-agent="handleSelectAgent"
+    />
+    <aside v-else-if="activeDrawer" class="sf-drawer">
       <header class="sf-drawer__head">
         <span class="sf-drawer__title">
           {{
@@ -1770,6 +1913,51 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.sf-history-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sf-hist-toggle-btn {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.1));
+  background: transparent;
+  color: var(--ae-text-secondary, #b5bccb);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.sf-hist-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-hist-toggle-btn.is-active {
+  border-color: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 48%, transparent);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 16%, transparent);
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-hist-badge {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ae-text-muted, #9aa3b8);
+}
+
+.sf-icon-square:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .sf-mobile-nav-btn {
@@ -2664,6 +2852,10 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
 
   .sf-topbar {
     grid-template-columns: auto 1fr auto;
+  }
+
+  .sf-hist-toggle-lbl {
+    display: none;
   }
 }
 </style>
