@@ -2743,6 +2743,16 @@ fn project_auto_clone_lock(project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+fn project_auto_clone_failure_backoff(
+) -> &'static std::sync::Mutex<HashMap<(String, String), (std::time::Instant, String)>> {
+    static BACKOFF: OnceLock<
+        std::sync::Mutex<HashMap<(String, String), (std::time::Instant, String)>>,
+    > = OnceLock::new();
+    BACKOFF.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+const AUTO_CLONE_FAILURE_BACKOFF_SECS: u64 = 60;
+
 /// Ensures a synced project with a linked remote Git URL has a local bare+worktree clone on THIS
 /// host (`state.config.workspaces_dir/<slug>`), cloning lazily on first access without mutating
 /// the synced `workspace_seed` / `git_local_path` metadata stored in Google Drive.
@@ -2756,6 +2766,18 @@ pub async fn ensure_project_repo_cloned_for_host(
     let Some(remote_url) = extract_project_remote_url(project) else {
         return Ok(None);
     };
+
+    // Short negative-cache backoff so broken/unauthenticated remote URLs do not block repeated
+    // session spawns back-to-back with failing `git clone --bare` network attempts.
+    let cache_key = (project.id.clone(), remote_url.clone());
+    if let Ok(guard) = project_auto_clone_failure_backoff().lock() {
+        if let Some((failed_at, err_msg)) = guard.get(&cache_key) {
+            if failed_at.elapsed() < std::time::Duration::from_secs(AUTO_CLONE_FAILURE_BACKOFF_SECS)
+            {
+                return Err(err_msg.clone());
+            }
+        }
+    }
 
     let lock = project_auto_clone_lock(&project.id);
     let _guard = lock.lock().await;
@@ -2799,15 +2821,28 @@ pub async fn ensure_project_repo_cloned_for_host(
         "auto-cloning synced Git repository onto host"
     );
 
-    let cloned = clone_into_bare_worktree(
+    match clone_into_bare_worktree(
         &target_root,
         &remote_url,
         Some(default_branch),
         default_branch,
         bundle.as_ref(),
     )
-    .await?;
-    Ok(Some(cloned.worktree_dir))
+    .await
+    {
+        Ok(cloned) => {
+            if let Ok(mut guard) = project_auto_clone_failure_backoff().lock() {
+                guard.remove(&cache_key);
+            }
+            Ok(Some(cloned.worktree_dir))
+        }
+        Err(err) => {
+            if let Ok(mut guard) = project_auto_clone_failure_backoff().lock() {
+                guard.insert(cache_key, (std::time::Instant::now(), err.clone()));
+            }
+            Err(err)
+        }
+    }
 }
 
 /// If `dir` is a Clawtree-style `.bare` worktree parent (`<root>/.bare` + `<root>/.git`),

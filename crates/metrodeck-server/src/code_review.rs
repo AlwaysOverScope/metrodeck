@@ -632,19 +632,55 @@ pub async fn provision_session_worktree(
     let Ok(repo) = resolve_repo_for_project(project, None).await else {
         return Ok(None);
     };
-    // Unborn repo (0 commits) cannot spawn linked worktrees off HEAD yet — fall back gracefully.
-    if run_git(&repo, &["rev-parse", "--verify", "HEAD"]).await.is_err() {
-        return Ok(None);
-    }
+    // Combine HEAD verification, current branch lookup, and ref snapshot in parallel so worktree
+    // provisioning avoids 6 sequential `git` process forks on every agent start.
+    let (head_check, refs_out, origin_head_out) = tokio::join!(
+        run_git(&repo, &["rev-parse", "--verify", "--abbrev-ref", "HEAD"]),
+        run_git(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"],
+        ),
+        run_git(&repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]),
+    );
 
-    let cur_branch = run_git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .await
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "HEAD".into());
-    let base_branch = detect_base_branch(&repo, None, &cur_branch).await;
-    let start_ref = if git_ref_exists(&repo, &format!("refs/heads/{base_branch}")).await {
+    // Unborn repo (0 commits) cannot spawn linked worktrees off HEAD yet — fall back gracefully.
+    let Ok(cur_branch_raw) = head_check else {
+        return Ok(None);
+    };
+    let cur_branch = cur_branch_raw.trim().to_string();
+    let refs: std::collections::HashSet<String> = refs_out
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let base_branch = origin_head_out
+        .ok()
+        .and_then(|sym| sym.trim().strip_prefix("origin/").map(str::to_string))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ["main", "master"].into_iter().find_map(|cand| {
+                if refs.contains(&format!("refs/heads/{cand}"))
+                    || refs.contains(&format!("refs/remotes/origin/{cand}"))
+                {
+                    Some(cand.to_string())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            if !cur_branch.is_empty() && cur_branch != "HEAD" {
+                cur_branch.clone()
+            } else {
+                "main".to_string()
+            }
+        });
+
+    let start_ref = if refs.contains(&format!("refs/heads/{base_branch}")) {
         base_branch.clone()
-    } else if git_ref_exists(&repo, &format!("refs/remotes/origin/{base_branch}")).await {
+    } else if refs.contains(&format!("refs/remotes/origin/{base_branch}")) {
         format!("origin/{base_branch}")
     } else {
         "HEAD".to_string()
@@ -673,7 +709,7 @@ pub async fn provision_session_worktree(
     } else {
         format!("ae/{slug}-{short}")
     };
-    if git_ref_exists(&repo, &format!("refs/heads/{branch}")).await {
+    if refs.contains(&format!("refs/heads/{branch}")) {
         let extra = &Uuid::new_v4().simple().to_string()[..4];
         branch = format!("{branch}-{extra}");
     }
