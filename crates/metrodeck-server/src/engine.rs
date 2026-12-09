@@ -521,6 +521,38 @@ pub fn unique_session_name_for_project(
     deduplicate_session_name(requested, &existing)
 }
 
+/// Returns `true` when the requested `target_infra_id` is the machine this daemon is already
+/// running on AND the session runs natively in `SharedHost` mode without targeting a specific
+/// VM/container environment (`sandbox_id`).
+///
+/// In that case `ae-daemon` spawns the tmux/ACP session directly on this machine with zero
+/// remote HTTP round-trips or OIDC JWT dependencies against a co-located `ae-infra` control plane.
+pub(crate) fn is_self_shared_host_target(
+    target_infra_id: Option<&str>,
+    self_infra_id: Option<&str>,
+    explicit_sandbox_id: Option<&str>,
+    allocation_mode: Option<metrodeck_protocol::SessionAllocationMode>,
+) -> bool {
+    let Some(tid) = target_infra_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(sid) = self_infra_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if tid != sid {
+        return false;
+    }
+    let has_explicit_env = explicit_sandbox_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "host-default")
+        .is_some();
+    if has_explicit_env {
+        return false;
+    }
+    allocation_mode.unwrap_or(metrodeck_protocol::SessionAllocationMode::SharedHost)
+        == metrodeck_protocol::SessionAllocationMode::SharedHost
+}
+
 /// Integration (never the host OS user's personal `~/.claude`, `~/.gemini`, or shell env).
 pub async fn spawn_agent(
     state: &AppState,
@@ -556,6 +588,27 @@ pub async fn spawn_agent(
             .filter(|s| !s.trim().is_empty() && s != "local-pc")
     };
 
+    let self_infra_id = crate::self_host::self_infra_id(state);
+    let target_infra_spec = target_infra_id
+        .as_deref()
+        .and_then(|iid| state.store.get_managed_infra(iid).ok());
+    let target_alloc_override = target_infra_spec.as_ref().and_then(|inf| {
+        linked_project.as_ref().and_then(|p| {
+            p.infra_bindings
+                .iter()
+                .find(|b| b.infra_id == inf.id)
+                .and_then(|b| b.allocation_mode)
+        })
+    });
+    let target_effective_alloc = target_alloc_override
+        .or_else(|| target_infra_spec.as_ref().map(|inf| inf.allocation_mode));
+    let target_is_self_shared_host = is_self_shared_host_target(
+        target_infra_id.as_deref(),
+        self_infra_id.as_deref(),
+        req.sandbox_id.as_deref(),
+        target_effective_alloc,
+    );
+
     // Fall back to the Infra that *is* this machine before the `local-default` placeholder.
     // That placeholder is not a real host, so sessions recorded against it show up in the
     // Agents tab as though they lived somewhere other than where they are running.
@@ -564,7 +617,7 @@ pub async fn spawn_agent(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| target_infra_id.clone())
-        .or_else(|| crate::self_host::self_infra_id(state))
+        .or_else(|| self_infra_id.clone())
         .unwrap_or_else(|| crate::self_host::LOCAL_DEFAULT_HOST_ID.into());
     let mut sandbox_id = req
         .sandbox_id
@@ -577,11 +630,14 @@ pub async fn spawn_agent(
         .get_host(&host_id)
         .map(|h| !matches!(h.provider, metrodeck_protocol::HostProviderKind::Local))
         .unwrap_or(false);
-    let target_infra_is_remote = target_infra_id
-        .as_deref()
-        .and_then(|iid| state.store.get_managed_infra(iid).ok())
-        .map(|inf| inf.mode != metrodeck_protocol::ManagedInfraMode::LocalHosted)
-        .unwrap_or(target_infra_id.is_some());
+    let target_infra_is_remote = if target_is_self_shared_host {
+        false
+    } else {
+        target_infra_spec
+            .as_ref()
+            .map(|inf| inf.mode != metrodeck_protocol::ManagedInfraMode::LocalHosted)
+            .unwrap_or(target_infra_id.is_some())
+    };
     let is_remote_target = target_infra_is_remote || target_host_is_remote;
 
     let looks_like_local_pc_path = |s: &str| -> bool {
@@ -669,68 +725,82 @@ pub async fn spawn_agent(
         }
     };
 
-    if let Some(ref infra_id) = target_infra_id {
-        // If this target Infra (or a companion node on the same host) is a live peer `ae-daemon`,
-        // spawn directly on that peer so the session runs natively there and appears across all devices!
-        if let Some(peer) =
-            crate::peer_federation::find_peer_for_target_infra(state, infra_id).await
-        {
-            let mut peer_req = req.clone();
-            peer_req.workspace_seed = effective_workspace_seed.clone();
-            return crate::peer_federation::spawn_agent_on_peer(state, &peer, peer_req).await;
-        }
-        if let Ok(infra) = state.store.get_managed_infra(infra_id) {
-            if infra.mode != metrodeck_protocol::ManagedInfraMode::LocalHosted {
-                let reachable = crate::infra_registry::verify_infra_online_fast(state, &infra).await;
-                if !reachable {
-                    let healthy_fallbacks: Vec<String> = linked_project
-                        .as_ref()
-                        .map(|p| {
-                            p.infra_bindings
-                                .iter()
-                                .filter(|b| b.infra_id != infra.id)
-                                .filter_map(|b| state.store.get_managed_infra(&b.infra_id).ok())
-                                .filter(|m| m.health != metrodeck_protocol::HealthState::Offline)
-                                .map(|m| m.name)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let hint = if healthy_fallbacks.is_empty() {
-                        "Reconnect the Infra in Settings -> Infra or switch to Local Daemon.".to_string()
-                    } else {
+    if !target_is_self_shared_host {
+        if let Some(ref infra_id) = target_infra_id {
+            // If this target Infra (or a companion node on the same host) is a live peer `ae-daemon`,
+            // spawn directly on that peer so the session runs natively there and appears across all devices!
+            if let Some(peer) =
+                crate::peer_federation::find_peer_for_target_infra(state, infra_id).await
+            {
+                let mut peer_req = req.clone();
+                peer_req.workspace_seed = effective_workspace_seed.clone();
+                return crate::peer_federation::spawn_agent_on_peer(state, &peer, peer_req).await;
+            }
+            if let Some(infra) = target_infra_spec.as_ref() {
+                if infra.mode != metrodeck_protocol::ManagedInfraMode::LocalHosted {
+                    let format_offline_err = || {
+                        let healthy_fallbacks: Vec<String> = linked_project
+                            .as_ref()
+                            .map(|p| {
+                                p.infra_bindings
+                                    .iter()
+                                    .filter(|b| b.infra_id != infra.id)
+                                    .filter_map(|b| state.store.get_managed_infra(&b.infra_id).ok())
+                                    .filter(|m| m.health != metrodeck_protocol::HealthState::Offline)
+                                    .map(|m| m.name)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let hint = if healthy_fallbacks.is_empty() {
+                            "Reconnect the Infra in Settings -> Infra or switch to Local Daemon.".to_string()
+                        } else {
+                            format!(
+                                "Healthy fallback Infra(s) available on this project: {}.",
+                                healthy_fallbacks.join(", ")
+                            )
+                        };
                         format!(
-                            "Healthy fallback Infra(s) available on this project: {}.",
-                            healthy_fallbacks.join(", ")
+                            "infra_offline: Infra '{}' ({}) is currently disconnected. {}",
+                            infra.name, infra.endpoint, hint
                         )
                     };
-                    return Err(format!(
-                        "infra_offline: Infra '{}' ({}) is currently disconnected. {}",
-                        infra.name, infra.endpoint, hint
-                    ));
-                }
 
-                // Provision environment (or reuse user-selected VM/environment) & session handle on the remote `ae-infra`
-                let alloc_override = linked_project.as_ref().and_then(|p| {
-                    p.infra_bindings
-                        .iter()
-                        .find(|b| b.infra_id == infra.id)
-                        .and_then(|b| b.allocation_mode)
-                });
-                let rt_label = format!("{:?}", req.runtime).to_lowercase();
-                let (env_id, rem_sess) = crate::infra_registry::remote_infra_provision_session(
-                    state,
-                    &infra,
-                    &req.name,
-                    &rt_label,
-                    req.project_id.as_deref(),
-                    alloc_override,
-                    req.sandbox_id.as_deref().filter(|s| !s.trim().is_empty()),
-                    effective_workspace_seed.as_deref(),
-                )
-                .await?;
-                sandbox_id = env_id.clone();
-                provisioned_env_id = Some(env_id);
-                provisioned_remote_sess_id = rem_sess;
+                    // Skip the redundant `GET /infra/v1/info` pre-flight round-trip when the Infra
+                    // is already marked healthy; `remote_infra_provision_session` will surface
+                    // `infra_unreachable:` directly if the box went down since the last heartbeat.
+                    if infra.health == metrodeck_protocol::HealthState::Offline {
+                        let reachable =
+                            crate::infra_registry::verify_infra_online_fast(state, infra).await;
+                        if !reachable {
+                            return Err(format_offline_err());
+                        }
+                    }
+
+                    // Provision environment (or reuse user-selected VM/environment) & session handle on the remote `ae-infra`
+                    let rt_label = format!("{:?}", req.runtime).to_lowercase();
+                    let (env_id, rem_sess) =
+                        match crate::infra_registry::remote_infra_provision_session(
+                            state,
+                            infra,
+                            &req.name,
+                            &rt_label,
+                            req.project_id.as_deref(),
+                            target_alloc_override,
+                            req.sandbox_id.as_deref().filter(|s| !s.trim().is_empty()),
+                            effective_workspace_seed.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(e) if e.starts_with("infra_unreachable:") => {
+                                return Err(format_offline_err());
+                            }
+                            Err(e) => return Err(e),
+                        };
+                    sandbox_id = env_id.clone();
+                    provisioned_env_id = Some(env_id);
+                    provisioned_remote_sess_id = rem_sess;
+                }
             }
         }
     }
@@ -746,68 +816,11 @@ pub async fn spawn_agent(
     let resolved_integration_id = cred_bundle.as_ref().map(|b| b.integration_id.clone());
     let resolved_provider = cred_bundle.as_ref().map(|b| b.provider.clone());
 
-    // Also resolve isolated GitHub/GitLab credentials so agents can push, pull, and fetch!
-    let git_bundle = state
-        .integrations
-        .resolve_git_credentials(preferred_git_integration, true)
-        .ok()
-        .flatten();
-
-    let mut lockai_mounts: Vec<LockAiMount> = cred_bundle
-        .as_ref()
-        .map(|b| {
-            b.read_only_mounts
-                .iter()
-                .map(|m| LockAiMount {
-                    source: m.source.clone(),
-                    target: m.target.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut lockai_env = cred_bundle
-        .as_ref()
-        .map(|b| b.env.clone())
-        .unwrap_or_default();
-
-    if let Some(ref gb) = git_bundle {
-        for m in &gb.read_only_mounts {
-            if !lockai_mounts.iter().any(|existing| existing.target == m.target) {
-                lockai_mounts.push(LockAiMount {
-                    source: m.source.clone(),
-                    target: m.target.clone(),
-                });
-            }
-        }
-        for (k, v) in &gb.env {
-            lockai_env.insert(k.clone(), v.clone());
-        }
-    }
-
-    // Inject ONLY explicitly authorized `ScopedAgentEnv` project secrets (owned + cross-project shared).
-    // `HostBrokerOnly` & `SshAgentForward` secrets (like VM SSH private keys) NEVER enter agent env!
-    // Protect Claude OAuth sessions: if the resolved Claude integration uses OAuth (i.e. did NOT
-    // supply an `ANTHROPIC_API_KEY`), never let a project secret inject `ANTHROPIC_API_KEY` and
-    // accidentally hijack OAuth billing/auth.
-    let claude_uses_oauth = matches!(req.runtime, AgentRuntime::Claude)
-        && !lockai_env.contains_key("ANTHROPIC_API_KEY");
-    if let Some(pid) = req.project_id.as_deref() {
-        for (k, v) in crate::secrets::resolve_scoped_agent_env_for_project(state, pid).await {
-            if claude_uses_oauth && k.eq_ignore_ascii_case("ANTHROPIC_API_KEY") {
-                tracing::debug!(
-                    agent_id = %entity_id,
-                    "skipping project ANTHROPIC_API_KEY secret because Claude session uses OAuth"
-                );
-                continue;
-            }
-            lockai_env.entry(k).or_insert(v);
-        }
-    }
-
     let mut lockai_session_id = None;
     let mut initial_status = EntityStatus::Idle;
 
-    // If a configured `lock-ai` host is reachable, create the sandbox & interactive shell session live.
+    // If a configured `lock-ai` host is reachable, resolve mounts/env and create the sandbox live.
+    // Skip git/secret env resolution completely when no legacy `HostSpec` exists for this host_id.
     if let Ok(host) = state.store.get_host(&host_id) {
         let host_token = host.resolved_api_token();
         if state
@@ -816,6 +829,63 @@ pub async fn spawn_agent(
             .health_with_token(&host.lockai_endpoint, host_token)
             .await
         {
+            let git_bundle = state
+                .integrations
+                .resolve_git_credentials(preferred_git_integration, true)
+                .ok()
+                .flatten();
+
+            let mut lockai_mounts: Vec<LockAiMount> = cred_bundle
+                .as_ref()
+                .map(|b| {
+                    b.read_only_mounts
+                        .iter()
+                        .map(|m| LockAiMount {
+                            source: m.source.clone(),
+                            target: m.target.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut lockai_env = cred_bundle
+                .as_ref()
+                .map(|b| b.env.clone())
+                .unwrap_or_default();
+
+            if let Some(ref gb) = git_bundle {
+                for m in &gb.read_only_mounts {
+                    if !lockai_mounts.iter().any(|existing| existing.target == m.target) {
+                        lockai_mounts.push(LockAiMount {
+                            source: m.source.clone(),
+                            target: m.target.clone(),
+                        });
+                    }
+                }
+                for (k, v) in &gb.env {
+                    lockai_env.insert(k.clone(), v.clone());
+                }
+            }
+
+            // Inject ONLY explicitly authorized `ScopedAgentEnv` project secrets (owned + cross-project shared).
+            // `HostBrokerOnly` & `SshAgentForward` secrets (like VM SSH private keys) NEVER enter agent env!
+            // Protect Claude OAuth sessions: if the resolved Claude integration uses OAuth (i.e. did NOT
+            // supply an `ANTHROPIC_API_KEY`), never let a project secret inject `ANTHROPIC_API_KEY` and
+            // accidentally hijack OAuth billing/auth.
+            let claude_uses_oauth = matches!(req.runtime, AgentRuntime::Claude)
+                && !lockai_env.contains_key("ANTHROPIC_API_KEY");
+            if let Some(pid) = req.project_id.as_deref() {
+                for (k, v) in crate::secrets::resolve_scoped_agent_env_for_project(state, pid).await {
+                    if claude_uses_oauth && k.eq_ignore_ascii_case("ANTHROPIC_API_KEY") {
+                        tracing::debug!(
+                            agent_id = %entity_id,
+                            "skipping project ANTHROPIC_API_KEY secret because Claude session uses OAuth"
+                        );
+                        continue;
+                    }
+                    lockai_env.entry(k).or_insert(v);
+                }
+            }
+
             let _ = state
                 .hosts
                 .lockai()
@@ -1024,17 +1094,23 @@ pub async fn spawn_agent(
         )
         .map_err(|e| e.to_string())?;
 
+    // Dispatch any initial prompt asynchronously so `spawn_agent` returns the live session
+    // handle immediately rather than blocking the HTTP response on runtime startup.
     if let Some(prompt) = req.initial_prompt {
-        let _ = prompt_agent(
-            state,
-            &entity_id,
-            PromptAgentRequest {
-                prompt,
-                source: Some("spawn_initial".into()),
-                metadata: Default::default(),
-            },
-        )
-        .await;
+        let bg_state = state.clone();
+        let bg_agent_id = entity_id.clone();
+        tokio::spawn(async move {
+            let _ = prompt_agent(
+                &bg_state,
+                &bg_agent_id,
+                PromptAgentRequest {
+                    prompt,
+                    source: Some("spawn_initial".into()),
+                    metadata: Default::default(),
+                },
+            )
+            .await;
+        });
     }
 
     Ok((spec, ev.seq))
@@ -7292,5 +7368,135 @@ for line in sys.stdin:
                 && sent_prompt.contains("Rebase onto main after fixing"),
             "unexpected prompt sent to agent: {sent_prompt}"
         );
+    }
+
+    #[test]
+    fn self_shared_host_target_detection() {
+        use metrodeck_protocol::SessionAllocationMode;
+
+        // Matching self infra with SharedHost (or default None) and no explicit VM sandbox runs locally.
+        assert!(is_self_shared_host_target(
+            Some("homelab-1"),
+            Some("homelab-1"),
+            None,
+            Some(SessionAllocationMode::SharedHost),
+        ));
+        assert!(is_self_shared_host_target(
+            Some("homelab-1"),
+            Some("homelab-1"),
+            Some("host-default"),
+            None,
+        ));
+
+        // Explicit VM/container sandbox or VM allocation modes must still provision via `ae-infra`.
+        assert!(!is_self_shared_host_target(
+            Some("homelab-1"),
+            Some("homelab-1"),
+            Some("env-vm-123"),
+            Some(SessionAllocationMode::SharedHost),
+        ));
+        assert!(!is_self_shared_host_target(
+            Some("homelab-1"),
+            Some("homelab-1"),
+            None,
+            Some(SessionAllocationMode::VmPerSession),
+        ));
+        assert!(!is_self_shared_host_target(
+            Some("homelab-1"),
+            Some("homelab-1"),
+            None,
+            Some(SessionAllocationMode::VmPerTenant),
+        ));
+
+        // Different remote infra or unknown self infra never short-circuits.
+        assert!(!is_self_shared_host_target(
+            Some("remote-box"),
+            Some("homelab-1"),
+            None,
+            Some(SessionAllocationMode::SharedHost),
+        ));
+        assert!(!is_self_shared_host_target(
+            Some("homelab-1"),
+            None,
+            None,
+            Some(SessionAllocationMode::SharedHost),
+        ));
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_self_control_plane_shared_host_bypasses_remote_infra_http() {
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Register a ControlPlane infra bound to 127.0.0.1 (so `self_infra_id` identifies it as
+        // THIS machine) on an unreachable port with OIDC auth — reproducing the Panascais homelab
+        // failure where an expired OIDC JWT on co-located `:8430` blocked local SharedHost spawns.
+        let now = Utc::now();
+        state
+            .store
+            .upsert_managed_infra(metrodeck_protocol::ManagedInfraSpec {
+                id: "homelab-self".into(),
+                name: "homelab".into(),
+                mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
+                endpoint: "http://127.0.0.1:1".into(),
+                endpoints: vec![],
+                connectivity: metrodeck_protocol::InfraConnectivityMode::default(),
+                auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+                oidc: None,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                drivers: vec!["local".into()],
+                has_credentials: true,
+                health: metrodeck_protocol::HealthState::Healthy,
+                version: None,
+                last_seen_at: Some(now),
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: false,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: Default::default(),
+                tags: vec![],
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let (spec, _seq) = spawn_agent(
+            &state,
+            SpawnAgentRequest {
+                name: "panascais-claude".into(),
+                runtime: AgentRuntime::Custom("shell".into()),
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: Some("homelab-self".into()),
+                infra_id: Some("homelab-self".into()),
+                sandbox_id: None,
+                project_id: None,
+                integration_id: None,
+                workspace_seed: None,
+                initial_prompt: None,
+                yolo: false,
+                permission_mode: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                mcp_ids: vec![],
+                worktree_mode: metrodeck_protocol::WorktreeMode::Shared,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+            },
+        )
+        .await
+        .expect("self SharedHost control_plane spawn must run locally without calling :8430");
+
+        assert_eq!(spec.infra_id.as_deref(), Some("homelab-self"));
+        assert_eq!(spec.host_id, "homelab-self");
+        assert!(spec.environment_id.is_none());
     }
 }
