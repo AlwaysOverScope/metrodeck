@@ -388,6 +388,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                             session_id: req.requester_entity_id.clone(),
                             runtime: runtime_str,
                             summary: req.args.get("summary").and_then(|v| v.as_str()).map(String::from),
+                        base_version: None,
                         },
                     )
                     .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))

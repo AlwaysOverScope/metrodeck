@@ -70,6 +70,29 @@ watch(
   }
 );
 
+// The document can be replaced underneath the user: a background poll pulls agent writes every
+// few seconds and swaps `modelValue` wholesale. That remounts the block being edited, so focus
+// and the caret are lost and typing appears to do nothing. Re-focus the active block after an
+// external swap so the editor stays usable.
+watch(
+  () => props.modelValue,
+  () => {
+    const idx = activeBlockIdx.value;
+    if (idx === null) return;
+    void nextTick(() => {
+      const el = blockEls.get(idx);
+      if (!el || el === document.activeElement) return;
+      const pos = el.value.length;
+      el.focus();
+      try {
+        el.setSelectionRange(pos, pos);
+      } catch {
+        // ignore
+      }
+    });
+  }
+);
+
 function setBlockRef(idx: number, el: unknown) {
   if (el instanceof HTMLTextAreaElement) blockEls.set(idx, el);
   else blockEls.delete(idx);
@@ -167,10 +190,17 @@ function updateBlockMarkdown(blockIdx: number, nextLine: string) {
 }
 
 function focusBlock(blockIdx: number, cursorPos: number | 'end' = 'end') {
-  const clamped = Math.max(0, Math.min(blocks.value.length - 1, blockIdx));
-  activeBlockIdx.value = clamped;
+  // Do NOT clamp against `blocks.value` here. Callers emit `update:modelValue` and then focus
+  // the block that edit creates, but the prop has not round-tripped yet, so `blocks` is still
+  // the pre-edit list. Clamping now collapses idx+1 back onto the current line whenever the
+  // edit happens on the last block — i.e. every Enter at the end of a checklist.
+  const target = Math.max(0, blockIdx);
+  activeBlockIdx.value = target;
   void nextTick(() => {
     const apply = () => {
+      // Clamp once the new content has actually rendered.
+      const clamped = Math.max(0, Math.min(blocks.value.length - 1, target));
+      if (activeBlockIdx.value !== clamped) activeBlockIdx.value = clamped;
       const el = blockEls.get(clamped);
       if (!el) return;
       autoSize(el);
@@ -1002,6 +1032,10 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
   line-height: 1.68;
   color: var(--ae-text-primary);
 }
+.sf-block-rendered .sf-task-row,
+.sf-block-rendered .sf-bullet-row {
+  padding: 0;
+}
 .sf-placeholder {
   color: var(--ae-text-muted);
   opacity: 0.7;
@@ -1039,6 +1073,10 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
 .sf-edit-row {
   display: flex;
   align-items: flex-start;
+  /* Matches `.sf-block-rendered`'s padding so a row occupies the same box whether it is being
+     edited or rendered; otherwise the checkbox and its text shift relative to each other and
+     the checkbox appears to jump when focus leaves the line. */
+  padding: 2px 0;
   gap: 8px;
 }
 .sf-bullet-dot {
