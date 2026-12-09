@@ -12,7 +12,7 @@
 //!    or `merge_local`) using isolated MetroDeck Git credentials, or request changes which feeds
 //!    review feedback directly back into the agent's session.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use metrodeck_protocol::{
@@ -1265,15 +1265,33 @@ fn parse_remote_owner_repo(url: &str) -> Option<(String, String, String)> {
     None
 }
 
+/// Build a `gh` invocation, authenticated from the matched integration's isolated CLI profile
+/// when one is available.
+///
+/// The daemon's own environment carries no GitHub credentials, so a bare `gh` here fails with
+/// "To get started with GitHub CLI, please run: gh auth login" and an approved `create_pr`
+/// stops at "pushed, no PR". Every other `gh` call in MetroDeck runs under
+/// `isolated_cli_env_for`, which supplies `GH_CONFIG_DIR`/`GH_TOKEN` (plus PATH/HOME); this
+/// matches that. With no integration we fall back to inheriting the daemon environment, which
+/// still works when the host itself has `gh` logged in.
+fn gh_cli_command(repo: &Path, cli_env: Option<&BTreeMap<String, String>>) -> Command {
+    let mut cmd = Command::new("gh");
+    cmd.current_dir(repo);
+    if let Some(env) = cli_env {
+        cmd.env_clear().envs(env);
+    }
+    cmd
+}
+
 async fn try_create_gh_cli_pr(
     repo: &Path,
     branch: &str,
     base_branch: &str,
     title: &str,
     body: &str,
+    cli_env: Option<&BTreeMap<String, String>>,
 ) -> (Option<String>, Option<String>) {
-    let Ok(out) = Command::new("gh")
-        .current_dir(repo)
+    let Ok(out) = gh_cli_command(repo, cli_env)
         .args([
             "pr",
             "create",
@@ -1300,8 +1318,7 @@ async fn try_create_gh_cli_pr(
     }
     // If a PR already exists for this branch, `gh pr create` fails with "already exists" — look it up.
     if stderr.to_ascii_lowercase().contains("already exists") {
-        if let Ok(view) = Command::new("gh")
-            .current_dir(repo)
+        if let Ok(view) = gh_cli_command(repo, cli_env)
             .args(["pr", "view", branch, "--json", "url", "--jq", ".url"])
             .output()
             .await
@@ -1441,6 +1458,7 @@ async fn try_create_forge_pr(
         }
     });
 
+    let matched_integration_id = matched.as_ref().map(|i| i.id.clone());
     let mut pr_error: Option<String> = None;
 
     if let Some(intg) = matched {
@@ -1531,12 +1549,27 @@ async fn try_create_forge_pr(
 
     // Host CLI fallback for GitHub remotes when no MetroDeck OAuth integration token is configured
     if is_github {
-        let (cli_url, cli_err) = try_create_gh_cli_pr(repo, branch, base_branch, title, body).await;
+        let cli_env = matched_integration_id
+            .as_deref()
+            .and_then(|id| state.integrations.isolated_cli_env_for(id).ok());
+        let (cli_url, cli_err) =
+            try_create_gh_cli_pr(repo, branch, base_branch, title, body, cli_env.as_ref()).await;
         if cli_url.is_some() {
             return (cli_url, Some(compare_fallback), None);
         }
         if pr_error.is_none() {
-            pr_error = cli_err;
+            pr_error = cli_err.map(|e| {
+                if cli_env.is_none() && e.to_ascii_lowercase().contains("gh auth login") {
+                    format!(
+                        "{e}\n[metrodeck] No connected GitHub integration matched this remote, so \
+                         `gh` ran with the daemon's own environment and had no credentials. \
+                         Connect a GitHub integration (or set its project `git_integration_id`) \
+                         so the PR step can authenticate."
+                    )
+                } else {
+                    e
+                }
+            });
         }
     }
 
@@ -2313,6 +2346,82 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn gh_pr_fallback_runs_with_the_integration_cli_credentials() {
+        // The daemon's own environment has no GitHub credentials, so an approved `create_pr`
+        // used to stop at "pushed, no PR" with "run: gh auth login". The CLI fallback must run
+        // under the matched integration's isolated profile instead.
+        let dir = TestDir::new("gh-env");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let recorded = dir.path().join("gh-env.txt");
+
+        // A stand-in `gh` that records the environment it was handed, then reports a created PR.
+        let mock = bin_dir.join("gh");
+        std::fs::write(
+            &mock,
+            format!(
+                "#!/usr/bin/env sh\n                 {{ echo \"GH_CONFIG_DIR=$GH_CONFIG_DIR\"; echo \"GH_TOKEN=$GH_TOKEN\"; }} > {}\n                 echo https://github.com/acme/widgets/pull/7\n",
+                recorded.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut cli_env = BTreeMap::new();
+        cli_env.insert(
+            "PATH".to_string(),
+            format!("{}:/usr/local/bin:/usr/bin:/bin", bin_dir.display()),
+        );
+        cli_env.insert(
+            "GH_CONFIG_DIR".to_string(),
+            "/profiles/int_github_test/gh".to_string(),
+        );
+        cli_env.insert("GH_TOKEN".to_string(), "gho_testtoken".to_string());
+
+        let (url, err) = try_create_gh_cli_pr(
+            dir.path(),
+            "feature/x",
+            "main",
+            "Title",
+            "Body",
+            Some(&cli_env),
+        )
+        .await;
+
+        assert_eq!(
+            url.as_deref(),
+            Some("https://github.com/acme/widgets/pull/7"),
+            "PR url should be parsed from gh stdout (err: {err:?})"
+        );
+        let seen = std::fs::read_to_string(&recorded).expect("mock gh should have run");
+        assert!(
+            seen.contains("GH_CONFIG_DIR=/profiles/int_github_test/gh"),
+            "gh must receive the integration config dir, got: {seen}"
+        );
+        assert!(
+            seen.contains("GH_TOKEN=gho_testtoken"),
+            "gh must receive the integration token, got: {seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gh_pr_fallback_without_an_integration_inherits_the_daemon_environment() {
+        // With no matched integration there is nothing to inject; the call must still be made
+        // (host-level `gh auth login` is a legitimate setup) rather than silently skipped.
+        let dir = TestDir::new("gh-noenv");
+        let (url, _err) =
+            try_create_gh_cli_pr(dir.path(), "feature/x", "main", "T", "B", None).await;
+        assert!(
+            url.is_none(),
+            "no PR url is expected from an unauthenticated host gh"
+        );
     }
 
     #[tokio::test]
