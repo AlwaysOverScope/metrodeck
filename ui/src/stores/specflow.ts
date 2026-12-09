@@ -7,6 +7,7 @@ import type {
   AgentSessionSpec,
   AgentTranscriptResponse,
   NoteTreeEntry,
+  NoteVersionItem,
 } from '@/types/protocol';
 import type {
   QuickAskItem,
@@ -20,6 +21,15 @@ import type {
   SpecFlowStatus,
   SpecRouteReceipt,
 } from '@/types/specflow';
+import {
+  applyServerUndoToStack,
+  createHistoryStack,
+  recordHistoryBoundary,
+  recordHistoryEdit,
+  redoHistory,
+  undoHistory,
+  type HistoryStackState,
+} from '@/utils/historyStack';
 import { toggleMarkdownCheckbox } from '@/utils/markdown';
 import {
   STATUS_META,
@@ -74,6 +84,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   const quickAskHistory = ref<QuickAskItem[]>([]);
   const collapsedFolders = ref<Record<string, boolean>>({});
   const lastError = ref<string | null>(null);
+
+  // Per-file Undo/Redo stacks and persisted version history caches (works for .md, .context, and .board.json)
+  const historyStacks = ref<Record<string, HistoryStackState>>({});
+  const versionHistoryByPath = ref<Record<string, NoteVersionItem[]>>({});
+  const versionCountByPath = ref<Record<string, number>>({});
+  const loadingHistory = ref(false);
+  const restoringHistory = ref(false);
 
   let saveContentTimer: ReturnType<typeof setTimeout> | null = null;
   let saveContextTimer: ReturnType<typeof setTimeout> | null = null;
@@ -367,28 +384,95 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
+  function syncStackFromDisk(path: string, content: string) {
+    const existing = historyStacks.value[path];
+    if (!existing) {
+      historyStacks.value[path] = createHistoryStack(content);
+    } else if (existing.present !== content) {
+      historyStacks.value[path] = recordHistoryBoundary(existing, content);
+    }
+  }
+
+  function targetPathFor(target: 'doc' | 'context'): string | null {
+    return target === 'context' ? activeContextPath.value : activeSpecPath.value;
+  }
+
+  function canUndoPath(path: string | null | undefined): boolean {
+    if (!path) return false;
+    const stack = historyStacks.value[path];
+    if (stack && stack.past.length > 0) return true;
+    return (versionCountByPath.value[path] ?? 0) >= 2;
+  }
+
+  function canRedoPath(path: string | null | undefined): boolean {
+    if (!path) return false;
+    const stack = historyStacks.value[path];
+    return Boolean(stack && stack.future.length > 0);
+  }
+
+  function getHistoryItems(path: string | null | undefined): NoteVersionItem[] {
+    if (!path) return [];
+    return versionHistoryByPath.value[path] ?? [];
+  }
+
+  function getVersionCount(path: string | null | undefined): number {
+    if (!path) return 0;
+    return versionCountByPath.value[path] ?? versionHistoryByPath.value[path]?.length ?? 0;
+  }
+
+  async function fetchHistoryForPath(path: string): Promise<NoteVersionItem[]> {
+    if (!path) return [];
+    // Flush pending local edits for this file first so the latest snapshot appears in history
+    if (activeSpecPath.value === path && contentDirty.value) {
+      await flushActiveContent();
+    } else if (activeContextPath.value === path && contextDirty.value) {
+      await flushActiveContext();
+    }
+    loadingHistory.value = true;
+    try {
+      const res = await app.notesHistory(path, projectId.value);
+      const versions = res.versions ?? [];
+      versionHistoryByPath.value[path] = versions;
+      versionCountByPath.value[path] = versions.length;
+      return versions;
+    } catch {
+      // Uncreated twin .context or offline daemon
+      versionHistoryByPath.value[path] = [];
+      return [];
+    } finally {
+      loadingHistory.value = false;
+    }
+  }
+
   async function loadContextForSpec(specPath: string, silent = false) {
     if (!silent) loadingContext.value = true;
+    const ctxPath = contextPathForSpec(specPath);
     try {
       const res = await app.getSpecFlowContext(specPath, projectId.value);
       if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
-        activeContextContent.value = res.content ?? '';
+        const nextContent = res.content ?? '';
+        activeContextContent.value = nextContent;
         activeContextExists.value = Boolean(res.exists);
         activeContextLoadedFor.value = specPath;
         contextDirty.value = false;
+        syncStackFromDisk(ctxPath, nextContent);
       }
     } catch {
       // Fallback for older daemons without /api/v1/specflow/context
-      const ctxPath = contextPathForSpec(specPath);
       const existsInTree = contextPathsLowerSet.value.has(ctxPath.toLowerCase());
       if (existsInTree) {
         try {
           const file = await app.notesReadFile(ctxPath, projectId.value);
           if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
-            activeContextContent.value = file.content ?? '';
+            const nextContent = file.content ?? '';
+            activeContextContent.value = nextContent;
             activeContextExists.value = true;
             activeContextLoadedFor.value = specPath;
             contextDirty.value = false;
+            if (typeof file.version_count === 'number') {
+              versionCountByPath.value[ctxPath] = file.version_count;
+            }
+            syncStackFromDisk(ctxPath, nextContent);
           }
           return;
         } catch {
@@ -400,6 +484,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         activeContextExists.value = false;
         activeContextLoadedFor.value = specPath;
         contextDirty.value = false;
+        syncStackFromDisk(ctxPath, '');
       }
     } finally {
       loadingContext.value = false;
@@ -434,9 +519,14 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       ]);
       // Optimistic concurrency guard: only overwrite if user isn't mid-edit on the same file
       if (activeSpecPath.value === relPath && (!silent || !contentDirty.value)) {
-        activeContent.value = fileRes.content ?? '';
+        const nextContent = fileRes.content ?? '';
+        activeContent.value = nextContent;
         activeContentLoadedPath.value = relPath;
         contentDirty.value = false;
+        if (typeof fileRes.version_count === 'number') {
+          versionCountByPath.value[relPath] = fileRes.version_count;
+        }
+        syncStackFromDisk(relPath, nextContent);
       }
       // Refresh transcripts for linked agents
       const linked = getLinkedAgentsForSpec(relPath);
@@ -450,15 +540,24 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
-  function updateActiveContent(next: string) {
-    activeContent.value = next;
-    contentDirty.value = true;
-    const path = activeSpecPath.value;
-    if (!path) return;
+  function scheduleActiveContentSave() {
     if (saveContentTimer) clearTimeout(saveContentTimer);
     saveContentTimer = setTimeout(() => {
       void flushActiveContent();
     }, 550);
+  }
+
+  function updateActiveContent(next: string, opts?: { discrete?: boolean }) {
+    const path = activeSpecPath.value;
+    if (path) {
+      const base = historyStacks.value[path] ?? createHistoryStack(activeContent.value);
+      const coalesceMs = isBoardPath(path) || opts?.discrete ? 0 : 800;
+      historyStacks.value[path] = recordHistoryEdit(base, next, { coalesceMs });
+    }
+    activeContent.value = next;
+    contentDirty.value = true;
+    if (!path) return;
+    scheduleActiveContentSave();
   }
 
   async function flushActiveContent() {
@@ -470,8 +569,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     if (!path || !contentDirty.value) return;
     savingFile.value = true;
     try {
-      await app.notesWriteFile(path, activeContent.value, projectId.value);
+      const res = await app.notesWriteFile(path, activeContent.value, projectId.value);
       contentDirty.value = false;
+      if (typeof res?.version_count === 'number') {
+        versionCountByPath.value[path] = res.version_count;
+      }
     } catch (e) {
       lastError.value = e instanceof Error ? e.message : String(e);
     } finally {
@@ -479,16 +581,26 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
-  function updateActiveContext(next: string) {
-    activeContextContent.value = next;
-    activeContextExists.value = true;
-    contextDirty.value = true;
-    const path = activeSpecPath.value;
-    if (!path) return;
+  function scheduleActiveContextSave() {
     if (saveContextTimer) clearTimeout(saveContextTimer);
     saveContextTimer = setTimeout(() => {
       void flushActiveContext();
     }, 550);
+  }
+
+  function updateActiveContext(next: string, opts?: { discrete?: boolean }) {
+    const path = activeSpecPath.value;
+    const ctxPath = path ? contextPathForSpec(path) : null;
+    if (ctxPath) {
+      const base = historyStacks.value[ctxPath] ?? createHistoryStack(activeContextContent.value);
+      const coalesceMs = opts?.discrete ? 0 : 800;
+      historyStacks.value[ctxPath] = recordHistoryEdit(base, next, { coalesceMs });
+    }
+    activeContextContent.value = next;
+    activeContextExists.value = true;
+    contextDirty.value = true;
+    if (!path) return;
+    scheduleActiveContextSave();
   }
 
   async function flushActiveContext() {
@@ -510,7 +622,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           author_label: settings.operatorName || 'You',
         });
       } catch {
-        await app.notesWriteFile(ctxPath, activeContextContent.value, projectId.value);
+        const res = await app.notesWriteFile(ctxPath, activeContextContent.value, projectId.value);
+        if (typeof res?.version_count === 'number') {
+          versionCountByPath.value[ctxPath] = res.version_count;
+        }
       }
       activeContextExists.value = true;
       contextDirty.value = false;
@@ -522,6 +637,116 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       lastError.value = e instanceof Error ? e.message : String(e);
     } finally {
       savingContext.value = false;
+    }
+  }
+
+  async function undoTarget(target: 'doc' | 'context'): Promise<boolean> {
+    const path = targetPathFor(target);
+    if (!path) return false;
+    const current = target === 'context' ? activeContextContent.value : activeContent.value;
+    const stack = historyStacks.value[path] ?? createHistoryStack(current);
+    const localResult = undoHistory(stack);
+    if (localResult) {
+      historyStacks.value[path] = localResult.stack;
+      if (target === 'context') {
+        activeContextContent.value = localResult.value;
+        activeContextExists.value = true;
+        contextDirty.value = true;
+        scheduleActiveContextSave();
+      } else {
+        activeContent.value = localResult.value;
+        contentDirty.value = true;
+        scheduleActiveContentSave();
+      }
+      return true;
+    }
+
+    // Fallback to server-side .history undo (e.g. after a page reload) while populating local Redo!
+    if ((versionCountByPath.value[path] ?? 0) < 2 || restoringHistory.value) return false;
+    restoringHistory.value = true;
+    try {
+      if (target === 'context' && contextDirty.value) await flushActiveContext();
+      if (target === 'doc' && contentDirty.value) await flushActiveContent();
+      const restored = await app.notesUndo(path, projectId.value);
+      historyStacks.value[path] = applyServerUndoToStack(stack, restored.content);
+      if (target === 'context') {
+        activeContextContent.value = restored.content;
+        activeContextExists.value = true;
+        contextDirty.value = false;
+      } else {
+        activeContent.value = restored.content;
+        contentDirty.value = false;
+      }
+      if (typeof restored.version_count === 'number') {
+        versionCountByPath.value[path] = restored.version_count;
+      }
+      app.addToast('info', 'Undid last persisted change', restored.latest_author_label || undefined);
+      if (versionHistoryByPath.value[path]) {
+        void fetchHistoryForPath(path);
+      }
+      return true;
+    } catch (e) {
+      app.addToast('warning', 'Nothing to undo', e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      restoringHistory.value = false;
+    }
+  }
+
+  async function redoTarget(target: 'doc' | 'context'): Promise<boolean> {
+    const path = targetPathFor(target);
+    if (!path) return false;
+    const stack = historyStacks.value[path];
+    if (!stack) return false;
+    const localResult = redoHistory(stack);
+    if (!localResult) return false;
+    historyStacks.value[path] = localResult.stack;
+    if (target === 'context') {
+      activeContextContent.value = localResult.value;
+      activeContextExists.value = true;
+      contextDirty.value = true;
+      scheduleActiveContextSave();
+    } else {
+      activeContent.value = localResult.value;
+      contentDirty.value = true;
+      scheduleActiveContentSave();
+    }
+    return true;
+  }
+
+  async function restoreHistoryVersion(
+    target: 'doc' | 'context',
+    version: NoteVersionItem
+  ): Promise<boolean> {
+    const path = targetPathFor(target);
+    if (!path || restoringHistory.value) return false;
+    restoringHistory.value = true;
+    try {
+      if (target === 'context' && contextDirty.value) await flushActiveContext();
+      if (target === 'doc' && contentDirty.value) await flushActiveContent();
+      const current = target === 'context' ? activeContextContent.value : activeContent.value;
+      const stack = historyStacks.value[path] ?? createHistoryStack(current);
+      const restored = await app.notesRestore(path, version.version_id, projectId.value);
+      historyStacks.value[path] = recordHistoryBoundary(stack, restored.content);
+      if (target === 'context') {
+        activeContextContent.value = restored.content;
+        activeContextExists.value = true;
+        contextDirty.value = false;
+      } else {
+        activeContent.value = restored.content;
+        contentDirty.value = false;
+      }
+      if (typeof restored.version_count === 'number') {
+        versionCountByPath.value[path] = restored.version_count;
+      }
+      app.addToast('success', 'Version restored', `Restored snapshot (${version.author_label})`);
+      await fetchHistoryForPath(path);
+      return true;
+    } catch (e) {
+      app.addToast('danger', 'Restore failed', e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      restoringHistory.value = false;
     }
   }
 
@@ -638,7 +863,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   function toggleCheckboxLine(lineIndex: number) {
     if (!activeSpecPath.value || isBoardPath(activeSpecPath.value)) return;
     const next = toggleMarkdownCheckbox(activeContent.value, lineIndex);
-    updateActiveContent(next);
+    updateActiveContent(next, { discrete: true });
   }
 
   function setSpecStatus(specPath: string, status: SpecFlowStatus) {
@@ -1174,8 +1399,12 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         }
         if (!contentDirty.value && activeSpecPath.value) {
           const file = await app.notesReadFile(activeSpecPath.value, projectId.value);
+          if (typeof file.version_count === 'number') {
+            versionCountByPath.value[activeSpecPath.value] = file.version_count;
+          }
           if (file.content !== activeContent.value && !contentDirty.value) {
             activeContent.value = file.content;
+            syncStackFromDisk(activeSpecPath.value, file.content);
             // An agent write is not a user edit. Without this its text comes back as
             // "[ADDED/EDITED]" in the next Explore diff, so the sweep re-reads the agent's own
             // output and reports on itself instead of on anything the user changed.
@@ -1227,6 +1456,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     (nextPid, prevPid) => {
       if (nextPid !== prevPid) {
         activeSpecPath.value = null;
+        historyStacks.value = {};
+        versionHistoryByPath.value = {};
+        versionCountByPath.value = {};
         void loadProject(nextPid);
       }
     }
@@ -1255,6 +1487,8 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     quickAskHistory,
     collapsedFolders,
     lastError,
+    loadingHistory,
+    restoringHistory,
     projectId,
     projectAgents,
     workingTeamEntries,
@@ -1285,6 +1519,14 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     updateActiveContext,
     flushActiveContext,
     clearActiveContext,
+    canUndoPath,
+    canRedoPath,
+    getHistoryItems,
+    getVersionCount,
+    fetchHistoryForPath,
+    undoTarget,
+    redoTarget,
+    restoreHistoryVersion,
     createSpecFile,
     createFolder,
     moveSpecToFolder,
