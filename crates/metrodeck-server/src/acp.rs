@@ -312,11 +312,29 @@ impl AcpSessionHandle {
 pub struct AcpManager {
     sessions: RwLock<HashMap<String, Arc<AcpSessionHandle>>>,
     bin_override: RwLock<Option<String>>,
+    /// Last known transcript for agents whose child has exited.
+    ///
+    /// A Claude `--print` child exits at the end of every turn, and a crashed one exits mid
+    /// reply. Without this the transcript vanishes the moment the child goes — taking with it
+    /// the error message and any partial answer explaining what happened — and the next
+    /// session re-numbers every message, so the UI re-keys the whole feed and loses scroll.
+    retained: RwLock<HashMap<String, RetainedTranscript>>,
+}
+
+/// Cap on retained messages per agent, so a long-lived session cannot grow without bound.
+const RETAINED_MESSAGE_LIMIT: usize = 400;
+
+#[derive(Clone)]
+struct RetainedTranscript {
+    session_id: Option<String>,
+    messages: Vec<TranscriptMessage>,
+    status: Option<EntityStatus>,
 }
 
 impl AcpManager {
     pub fn new() -> Self {
         Self {
+            retained: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             bin_override: RwLock::new(None),
         }
@@ -351,17 +369,53 @@ impl AcpManager {
     }
 
     pub async fn live_snapshot(&self, agent_id: &str) -> Option<AcpLiveSnapshot> {
-        let handle = { self.sessions.read().await.get(agent_id).cloned() }?;
-        if handle.closed.load(Ordering::Relaxed) {
-            return None;
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        if let Some(handle) = handle {
+            if !handle.closed.load(Ordering::Relaxed) {
+                let guard = handle.live.lock().await;
+                return Some(AcpLiveSnapshot {
+                    session_id: guard.acp_session_id.clone(),
+                    messages: guard.messages.clone(),
+                    interactive_prompt: guard
+                        .pending_permission
+                        .as_ref()
+                        .map(|p| p.info.clone()),
+                    status: guard.status,
+                });
+            }
         }
-        let guard = handle.live.lock().await;
+        // The child is gone. Serve the last transcript rather than nothing: it carries the
+        // failure and any partial reply, which is exactly what the operator needs to see.
+        // No interactive prompt is reported — nothing is left alive to answer one.
+        let retained = self.retained.read().await.get(agent_id).cloned()?;
         Some(AcpLiveSnapshot {
-            session_id: guard.acp_session_id.clone(),
-            messages: guard.messages.clone(),
-            interactive_prompt: guard.pending_permission.as_ref().map(|p| p.info.clone()),
-            status: guard.status,
+            session_id: retained.session_id,
+            messages: retained.messages,
+            interactive_prompt: None,
+            status: retained.status,
         })
+    }
+
+    /// Keep an agent's transcript after its child exits.
+    async fn retain_transcript(&self, handle: &Arc<AcpSessionHandle>) {
+        let guard = handle.live.lock().await;
+        if guard.messages.is_empty() {
+            return;
+        }
+        let start = guard.messages.len().saturating_sub(RETAINED_MESSAGE_LIMIT);
+        self.retained.write().await.insert(
+            handle.agent_id.clone(),
+            RetainedTranscript {
+                session_id: guard.acp_session_id.clone(),
+                messages: guard.messages[start..].to_vec(),
+                status: guard.status,
+            },
+        );
+    }
+
+    /// Drop a retained transcript (the agent is being torn down or handed to another transport).
+    async fn forget_retained(&self, agent_id: &str) {
+        self.retained.write().await.remove(agent_id);
     }
 
     /// Ensure an active structured stdio child process exists for `agent_id` across AGY,
@@ -480,6 +534,13 @@ impl AcpManager {
             tokio::spawn(async move {
                 acp_stderr_reader_loop(err_handle, stderr_pipe).await;
             });
+        }
+
+        if let Some(prev) = self.retained.read().await.get(agent_id).cloned() {
+            let mut live = handle.live.lock().await;
+            if live.messages.is_empty() {
+                live.messages = prev.messages;
+            }
         }
 
         let reader_handle = Arc::clone(&handle);
@@ -733,6 +794,9 @@ impl AcpManager {
                         String::new()
                     }
                 };
+                if handle.closed.load(Ordering::Relaxed) {
+                    self.retain_transcript(&handle).await;
+                }
                 Ok((final_text, stop_reason))
             }
             Err(err_msg) => {
@@ -741,11 +805,45 @@ impl AcpManager {
                 live.active_turn_id = None;
                 live.pending_permission = None;
                 live.status = Some(EntityStatus::Idle);
+                // A turn can fail *after* text has already streamed in — a timeout, the child
+                // dying mid-reply, a cancelled turn. Replacing the message would throw away
+                // what did arrive, but leaving it alone presents a half-finished answer as a
+                // complete one, which is worse: nothing downstream can tell it was cut off.
+                // Keep the partial text and mark it as truncated.
+                let truncated_partial = live
+                    .messages
+                    .get(assistant_idx)
+                    .map(|m| !m.text.trim().is_empty() || !m.tool_calls.is_empty())
+                    .unwrap_or(false);
+                if truncated_partial {
+                    let now_iso = Utc::now().to_rfc3339();
+                    live.messages.push(TranscriptMessage {
+                        id: format!("acp-trunc-{}", Utc::now().timestamp_millis()),
+                        role: "error".into(),
+                        text: format!(
+                            "Reply above is incomplete — the stream ended before the turn \
+                             finished: {err_msg}"
+                        ),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        created_at: Some(now_iso),
+                        queued: false,
+                        images: Vec::new(),
+                    });
+                }
                 if let Some(msg) = live.messages.get_mut(assistant_idx) {
                     if msg.text.trim().is_empty() && msg.tool_calls.is_empty() {
                         msg.role = "error".into();
                         msg.text = format!("ACP turn error: {err_msg}");
                     }
+                }
+                drop(live);
+                // The reader loop retains the transcript when the child exits, which happens
+                // BEFORE this error path records the failure. Retain again so the marker and
+                // the partial reply are what survive, not the state from a moment earlier.
+                if handle.closed.load(Ordering::Relaxed) {
+                    self.retain_transcript(&handle).await;
                 }
                 Err(err_msg)
             }
@@ -983,6 +1081,7 @@ impl AcpManager {
 
     /// Close and terminate a live ACP/structured session cleanly (used on shutdown or handoff).
     pub async fn close_session(&self, agent_id: &str) {
+        self.forget_retained(agent_id).await;
         let removed = { self.sessions.write().await.remove(agent_id) };
         let Some(handle) = removed else {
             return;
@@ -1372,6 +1471,7 @@ async fn acp_stdout_reader_loop(
         format!("ACP stdio stream closed{exit_detail}: {stderr_snippet}")
     };
     handle.fail_all_pending(&close_reason).await;
+    state.acp.retain_transcript(&handle).await;
     let mut sessions = state.acp.sessions.write().await;
     if let Some(cur) = sessions.get(&handle.agent_id) {
         if Arc::ptr_eq(cur, &handle) {
@@ -3547,6 +3647,86 @@ for line in sys.stdin:
         .expect("prompt completed");
 
         assert_eq!(reply, "control=error");
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_off_mid_reply_keeps_its_text_and_is_marked_incomplete() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-trunc-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        // Streams part of a reply, then dies without ever sending `result`. The partial text
+        // must survive AND be visibly marked — otherwise a half-answer reads as a whole one.
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-cutoff",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sys.stdin.readline()
+send({"type": "system", "subtype": "init", "session_id": "claude-cutoff-1"})
+send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1"}}})
+send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Here is half an ans"}}})
+sys.stderr.write("upstream connection reset\n")
+sys.stderr.flush()
+sys.exit(7)
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_cutoff";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+
+        let state_prompt = state.clone();
+        let turn = tokio::spawn(async move {
+            state_prompt
+                .acp
+                .run_prompt(&state_prompt, agent_id, "explain something")
+                .await
+        });
+        let err = tokio::time::timeout(Duration::from_secs(20), turn)
+            .await
+            .expect("a dead child must fail the turn promptly")
+            .unwrap()
+            .expect_err("turn must fail");
+        assert!(err.contains("exit code 7"), "error should name the exit: {err}");
+
+        let snap = state
+            .acp
+            .live_snapshot(agent_id)
+            .await
+            .expect("live transcript should survive the failure");
+        let texts: Vec<String> = snap.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Here is half an ans")),
+            "partial reply must be kept, got: {texts:?}"
+        );
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.role == "error" && m.text.contains("incomplete")),
+            "a cut-off stream must be marked incomplete, got: {texts:?}"
+        );
 
         state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);

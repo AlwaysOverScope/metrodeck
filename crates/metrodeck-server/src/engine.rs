@@ -2702,12 +2702,13 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         }
         // No live ACP child owns this agent (e.g. the daemon restarted, or the session was
         // closed mid-turn): a lingering busy status is stale and must not strand prompts.
-        // `NeedsInput` is deliberately excluded — it is an operator-facing signal (a failed turn
-        // or an unanswered request), and silently healing it to `Idle` would hide the problem.
-        // Its permission card already disappears on its own once the session is gone.
+        // `NeedsInput` here means a permission request with no live child left to answer it, so
+        // it can never be cleared by the operator and must heal. Failures are reported as
+        // `Error`, which is deliberately NOT healed — that signal should persist until someone
+        // looks at it.
         if matches!(
             spec.status,
-            EntityStatus::Working | EntityStatus::WaitingOnSubagents
+            EntityStatus::Working | EntityStatus::WaitingOnSubagents | EntityStatus::NeedsInput
         ) && age_secs >= 15
         {
             cancel_watcher(&spec.entity_id);
@@ -3620,10 +3621,17 @@ async fn run_acp_agent_turn_inner(
         if let Ok(fresh) = state.store.get_agent_session(&agent_id) {
             spec = fresh;
         }
+        // A failed turn is NOT `NeedsInput`. That status means the agent is blocked on an
+        // answer from the operator, so the UI offers no way to clear it and nothing heals it —
+        // the session sits "waiting" on a question that does not exist. Only report NeedsInput
+        // when a permission request really is outstanding; otherwise a failure is `Error`,
+        // which still demands attention but does not pretend to be a question.
         let next_status = if ok {
             EntityStatus::Idle
-        } else {
+        } else if state.acp.has_pending_permission(&agent_id).await {
             EntityStatus::NeedsInput
+        } else {
+            EntityStatus::Error
         };
         spec.status = next_status;
         spec.updated_at = Utc::now();
