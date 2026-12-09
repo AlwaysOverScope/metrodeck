@@ -70,7 +70,7 @@ export interface SpecFlowCommentCard {
 
 export interface SpecFlowAutoUpdate {
   id: string;
-  kind: 'doc' | 'memory';
+  kind: 'doc' | 'memory' | 'context';
   domain?: string | null;
   summary: string;
   detail: string;
@@ -138,6 +138,26 @@ export interface SpecFlowMemorySaveRequest {
   item: string;
   files?: string | null;
   spec_path?: string | null;
+}
+
+export interface SpecFlowContextResponse {
+  ok: boolean;
+  spec_path: string;
+  context_path: string;
+  exists: boolean;
+  content: string;
+  abs_path?: string | null;
+  updated_at?: string | null;
+}
+
+export interface SpecFlowContextWriteRequest {
+  project_id?: string | null;
+  spec_path: string;
+  content: string;
+  mode?: 'replace' | 'append';
+  author_kind?: string | null;
+  author_label?: string | null;
+  summary?: string | null;
 }
 
 export interface SpecDiffEntry {

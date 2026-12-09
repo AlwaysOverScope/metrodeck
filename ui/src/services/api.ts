@@ -119,6 +119,8 @@ import type {
 import type {
   SpecFlowCommentCard,
   SpecFlowCommentMutationRequest,
+  SpecFlowContextResponse,
+  SpecFlowContextWriteRequest,
   SpecFlowDomainMemory,
   SpecFlowMemorySaveRequest,
   SpecFlowState,
@@ -1048,6 +1050,24 @@ export class AeApiClient {
   ): Promise<{ ok: boolean; memory: SpecFlowDomainMemory }> {
     return this.request<{ ok: boolean; memory: SpecFlowDomainMemory }>('/api/v1/specflow/memory', {
       method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async getSpecFlowContext(
+    specPath: string,
+    projectId?: string | null
+  ): Promise<SpecFlowContextResponse> {
+    const params = new URLSearchParams({ spec_path: specPath });
+    if (projectId) params.set('project_id', projectId);
+    return this.request<SpecFlowContextResponse>(`/api/v1/specflow/context?${params.toString()}`);
+  }
+
+  async putSpecFlowContext(
+    req: SpecFlowContextWriteRequest
+  ): Promise<SpecFlowContextResponse> {
+    return this.request<SpecFlowContextResponse>('/api/v1/specflow/context', {
+      method: 'PUT',
       body: JSON.stringify(req),
     });
   }

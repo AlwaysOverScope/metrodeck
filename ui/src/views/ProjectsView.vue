@@ -196,6 +196,10 @@ function isBoardPath(path: string): boolean {
   return path.toLowerCase().endsWith('.board.json');
 }
 
+function isContextPath(path: string): boolean {
+  return path.toLowerCase().endsWith('.context');
+}
+
 const isActiveBoard = computed(() => isBoardPath(activeNotePath.value));
 
 // Obsidian Live-Preview active block index & per-index ref map (avoids v-for unmount races)
@@ -3352,6 +3356,20 @@ const selectedWordCount = computed(() =>
             </svg>
             <span class="tree-label">{{ row.entry.name.replace(/\.board\.json$/i, '') }}</span>
             <span class="tree-board-badge mono">board</span>
+          </template>
+
+          <!-- Twin Agent Context (.context) Row -->
+          <template v-else-if="isContextPath(row.entry.name)">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" class="tree-file-icon">
+              <path
+                d="M3.5 2.5h5.8L12.5 5.7v7.8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"
+                stroke="currentColor"
+                stroke-width="1.3"
+              />
+              <path d="M5.2 8.2h5.6M5.2 10.8h3.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+            </svg>
+            <span class="tree-label">{{ row.entry.name.replace(/\.context$/i, '') }}</span>
+            <span class="tree-board-badge mono">ctx</span>
           </template>
 
           <!-- Markdown Note File Row -->

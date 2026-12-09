@@ -289,7 +289,7 @@ fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> 
                 written += walk_non_hidden(&path, &dst.join(&name))?;
             } else if meta.is_file() {
                 let low = name_str.to_lowercase();
-                if low.ends_with(".md") || low.ends_with(".board.json") {
+                if low.ends_with(".md") || low.ends_with(".context") || low.ends_with(".board.json") {
                     if let Ok(text) = std::fs::read_to_string(&path) {
                         write_checked_file(&dst.join(&name), &text)?;
                         written += 1;
