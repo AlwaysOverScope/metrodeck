@@ -317,7 +317,7 @@ async function ctxForkSession() {
   try {
     const forked = await app.forkAgent(s.entityId);
     closeSessionContextMenu();
-    selectSession(`agent:${forked.entity_id}`);
+    selectSession(`agent:${forked.entity_id}`, { focusComposer: true });
   } catch (err) {
     app.addToast('danger', 'Fork failed', String(err));
   } finally {
@@ -420,8 +420,8 @@ function ctxOpenMode(mode: 'chat' | 'tmux') {
   const s = sessionCtxMenu.value?.session;
   closeSessionContextMenu();
   if (!s) return;
-  selectSession(s.key);
   workMode.value = mode;
+  selectSession(s.key, { focusComposer: mode === 'chat' });
 }
 
 async function ctxCopyText(label: string, text: string) {
@@ -642,7 +642,7 @@ async function submitSecurityChange() {
   }
 }
 
-function selectSession(key: string) {
+function selectSession(key: string, opts?: { focusComposer?: boolean }) {
   const prevKey = selectedKey.value;
   const wasViewingAuxPane = Boolean(selectedTerminalId.value || selectedBrowserTabId.value);
   const switchingSession = prevKey !== key;
@@ -665,6 +665,9 @@ function selectSession(key: string) {
   }
   if (typeof window !== 'undefined' && window.innerWidth <= 820) {
     railOpen.value = false;
+  }
+  if (opts?.focusComposer) {
+    focusComposerInput();
   }
 }
 
@@ -988,6 +991,19 @@ function autoResizeComposer() {
   if (!el) return;
   el.style.height = 'auto';
   el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+}
+
+function focusComposerInput() {
+  if (isAndroidMobile.value || workMode.value !== 'chat') return;
+  void nextTick(() => {
+    const el = composerEl.value;
+    if (!el || workMode.value !== 'chat' || activeVmTerminal.value || activeBrowserTab.value) {
+      return;
+    }
+    el.focus({ preventScroll: true });
+    const len = el.value.length;
+    el.setSelectionRange(len, len);
+  });
 }
 
 function onComposerFocus() {
@@ -8638,7 +8654,7 @@ async function spawnWithRuntime(
     hostId: chosenHostId ?? undefined,
     sandboxId: chosenSandboxId ?? undefined,
   });
-  selectSession(placeholder.key);
+  selectSession(placeholder.key, { focusComposer: true });
 
   showSpawnModal.value = false;
   spawnForm.name = '';
@@ -9291,7 +9307,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     'session-row--orchestrator': rowView(s.key).isOrchestrator,
                   }"
                   :title="rowView(s.key).tooltip"
-                  @click="selectSession(s.key)"
+                  @click="selectSession(s.key, { focusComposer: true })"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
                 >
                   <div class="session-row__top">
