@@ -7538,6 +7538,8 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
           ))
     );
   const showLocalDaemonTarget = !isAndroidMobile.value && !isConnectedToRemoteServer;
+  const showSwitchToLocalTarget =
+    isTauriRuntime() && !isAndroidMobile.value && isConnectedToRemoteServer;
   const showUnlistedRemoteHostTarget =
     isConnectedToRemoteServer &&
     !serverMatchesManagedInfra &&
@@ -7568,6 +7570,19 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
         !isAndroidMobile.value &&
         !isConnectedToRemoteServer &&
         (!proj?.default_infra_id || proj.default_infra_id === 'local-pc'),
+    });
+  }
+
+  if (showSwitchToLocalTarget) {
+    out.push({
+      key: 'switch-local',
+      kind: 'local',
+      targetRole: 'local',
+      id: 'local-pc',
+      label: 'This Machine',
+      detail: 'Local Daemon (127.0.0.1:8420)',
+      isOffline: false,
+      isDefault: false,
     });
   }
 
@@ -8355,6 +8370,22 @@ async function spawnWithRuntime(
   }
 
   spawningRuntime.value = rt;
+
+  // If the Desktop app is currently connected to a remote daemon (e.g. homelab) and the user
+  // chose "This Machine", start/attach to the bundled local daemon (127.0.0.1:8420) first so the
+  // session genuinely spawns on this PC while keeping remote machines federated alongside it.
+  if (target.key === 'switch-local') {
+    const switched = await app.switchToLocalDesktopDaemon(activeProject.value?.id ?? null);
+    if (!switched.ok) {
+      spawningRuntime.value = null;
+      app.addToast(
+        'danger',
+        'Could not start local daemon',
+        switched.error || 'Ensure MetroDeck Core is installed in Settings → Setup.'
+      );
+      return;
+    }
+  }
 
   const runtime: AgentRuntime =
     rt === 'custom' ? { custom: spawnForm.customRuntime.trim() || 'shell' } : rt;
@@ -12015,6 +12046,15 @@ async function quickApproveSessionReview(approvalId: string) {
             <div v-else class="spawn-step__static">
               {{ selectedSpawnTarget.label }}
               <span class="mono muted">{{ selectedSpawnTarget.detail }}</span>
+            </div>
+
+            <div
+              v-if="selectedSpawnTarget.key === 'switch-local'"
+              class="spawn-step__hint muted"
+              style="font-size: 11.5px; margin-top: 4px"
+            >
+              Starts your local MetroDeck daemon (<code>127.0.0.1:8420</code>) so this session runs
+              on your machine while keeping remote machines connected via peer federation.
             </div>
 
             <!-- Offline warning for an unreachable remote machine -->
