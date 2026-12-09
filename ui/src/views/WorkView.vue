@@ -832,20 +832,26 @@ const selectedTerminalId = ref<string | null>(null);
 const selectedBrowserTabId = ref<string | null>(null);
 
 // Honor `?session=<entity_id>` when jumping directly from a Scratchpad bubble or Runs rail
+function applySessionQueryDeepLink() {
+  const sessionParam = route.query.session;
+  const targetId = typeof sessionParam === 'string' ? sessionParam.trim() : '';
+  if (!targetId) return;
+  const match = sessions.value.find(
+    (s) => s.entityId === targetId || s.key === `agent:${targetId}` || s.clawtreeName === targetId
+  );
+  if (match) {
+    selectSession(match.key);
+  }
+}
+
 watch(
   () => [route.query.session, sessions.value.length] as const,
-  ([sessionParam]) => {
-    const targetId = typeof sessionParam === 'string' ? sessionParam.trim() : '';
-    if (!targetId) return;
-    const match = sessions.value.find(
-      (s) => s.entityId === targetId || s.key === `agent:${targetId}` || s.clawtreeName === targetId
-    );
-    if (match) {
-      selectSession(match.key);
-    }
-  },
-  { immediate: true, flush: 'post' }
+  () => applySessionQueryDeepLink()
 );
+
+onMounted(() => {
+  applySessionQueryDeepLink();
+});
 const railOpen = ref(typeof window === 'undefined' ? true : window.innerWidth > 820);
 const RAIL_WIDTH_STORAGE_KEY = 'ae.work.railWidth';
 const RAIL_DEFAULT_WIDTH = 252;
@@ -1586,6 +1592,92 @@ onUnmounted(() => {
 //   /?quickSpawn=claude|agy|codex[&spicy=1]
 //   /?project=<id>&terminal=<terminalId>
 //   /?project=<id>&openVmTerminal=<hostOrInfraId>
+function applyWorkspaceQueryDeepLink() {
+  const qProject = route.query.project;
+  const qAgent = route.query.agent;
+  const qMode = route.query.mode;
+  const qNewSessionHost = route.query.newSessionHost;
+  const qTerminal = route.query.terminal;
+  const qOpenVmTerminal = route.query.openVmTerminal;
+  const qQuickSpawn = route.query.quickSpawn;
+  const qSpicy = route.query.spicy;
+  const list = sessions.value;
+
+  const projId = typeof qProject === 'string' && qProject.trim() ? qProject.trim() : null;
+  const agentId = typeof qAgent === 'string' && qAgent.trim() ? qAgent.trim() : null;
+  const newSessionHost =
+    typeof qNewSessionHost === 'string' && qNewSessionHost.trim() ? qNewSessionHost.trim() : null;
+  const termId = typeof qTerminal === 'string' && qTerminal.trim() ? qTerminal.trim() : null;
+  const openVmTerminalHost =
+    typeof qOpenVmTerminal === 'string' && qOpenVmTerminal.trim() ? qOpenVmTerminal.trim() : null;
+  const mode = qMode === 'tmux' || qMode === 'chat' ? qMode : null;
+  const quickSpawnRt =
+    qQuickSpawn === 'claude' || qQuickSpawn === 'agy' || qQuickSpawn === 'codex'
+      ? qQuickSpawn
+      : null;
+
+  if (
+    !projId &&
+    !agentId &&
+    !mode &&
+    !newSessionHost &&
+    !termId &&
+    !openVmTerminalHost &&
+    !quickSpawnRt
+  ) {
+    return;
+  }
+
+  if (projId && app.activeProject?.id !== projId && app.projects.some((p) => p.id === projId)) {
+    app.setActiveProject(projId);
+    return; // wait for sessions computed to recompute for the new project
+  }
+
+  if (mode) {
+    workMode.value = mode;
+  }
+
+  // Lets the command palette start a session without needing WorkView to already be mounted —
+  // the watcher fires whenever this view appears, so there is no race to lose the request to.
+  if (quickSpawnRt) {
+    void router.replace({ path: route.path, query: {} });
+    void quickSpawn(quickSpawnRt, qSpicy === '1');
+    return;
+  }
+
+  if (newSessionHost) {
+    const targetKey = resolveTargetKeyForHostId(newSessionHost);
+    void router.replace({ path: route.path, query: {} });
+    openSpawnModal(undefined, targetKey);
+    return;
+  }
+
+  if (openVmTerminalHost) {
+    void router.replace({ path: route.path, query: {} });
+    void openWorkspaceTerminalForHostId(openVmTerminalHost);
+    return;
+  }
+
+  if (termId) {
+    selectedTerminalId.value = termId;
+    void refreshWorkspaceTerminals();
+    void router.replace({ path: route.path, query: {} });
+    return;
+  }
+
+  if (agentId) {
+    const target = list.find(
+      (s) => s.entityId === agentId || s.key === agentId || s.clawtreeName === agentId
+    );
+    if (target) {
+      selectSession(target.key);
+      void router.replace({ path: route.path, query: {} });
+    }
+  } else {
+    void router.replace({ path: route.path, query: {} });
+  }
+}
+
 watch(
   () =>
     [
@@ -1599,93 +1691,12 @@ watch(
       route.query.spicy,
       sessions.value,
     ] as const,
-  ([
-    qProject,
-    qAgent,
-    qMode,
-    qNewSessionHost,
-    qTerminal,
-    qOpenVmTerminal,
-    qQuickSpawn,
-    qSpicy,
-    list,
-  ]) => {
-    const projId = typeof qProject === 'string' && qProject.trim() ? qProject.trim() : null;
-    const agentId = typeof qAgent === 'string' && qAgent.trim() ? qAgent.trim() : null;
-    const newSessionHost =
-      typeof qNewSessionHost === 'string' && qNewSessionHost.trim() ? qNewSessionHost.trim() : null;
-    const termId = typeof qTerminal === 'string' && qTerminal.trim() ? qTerminal.trim() : null;
-    const openVmTerminalHost =
-      typeof qOpenVmTerminal === 'string' && qOpenVmTerminal.trim() ? qOpenVmTerminal.trim() : null;
-    const mode = qMode === 'tmux' || qMode === 'chat' ? qMode : null;
-    const quickSpawnRt =
-      qQuickSpawn === 'claude' || qQuickSpawn === 'agy' || qQuickSpawn === 'codex'
-        ? qQuickSpawn
-        : null;
-
-    if (
-      !projId &&
-      !agentId &&
-      !mode &&
-      !newSessionHost &&
-      !termId &&
-      !openVmTerminalHost &&
-      !quickSpawnRt
-    ) {
-      return;
-    }
-
-    if (projId && app.activeProject?.id !== projId && app.projects.some((p) => p.id === projId)) {
-      app.setActiveProject(projId);
-      return; // wait for sessions computed to recompute for the new project
-    }
-
-    if (mode) {
-      workMode.value = mode;
-    }
-
-    // Lets the command palette start a session without needing WorkView to already be mounted —
-    // the watcher fires whenever this view appears, so there is no race to lose the request to.
-    if (quickSpawnRt) {
-      void router.replace({ path: route.path, query: {} });
-      void quickSpawn(quickSpawnRt, qSpicy === '1');
-      return;
-    }
-
-    if (newSessionHost) {
-      const targetKey = resolveTargetKeyForHostId(newSessionHost);
-      void router.replace({ path: route.path, query: {} });
-      openSpawnModal(undefined, targetKey);
-      return;
-    }
-
-    if (openVmTerminalHost) {
-      void router.replace({ path: route.path, query: {} });
-      void openWorkspaceTerminalForHostId(openVmTerminalHost);
-      return;
-    }
-
-    if (termId) {
-      selectedTerminalId.value = termId;
-      void refreshWorkspaceTerminals();
-      void router.replace({ path: route.path, query: {} });
-      return;
-    }
-
-    if (agentId) {
-      const target = list.find(
-        (s) => s.entityId === agentId || s.key === agentId || s.clawtreeName === agentId
-      );
-      if (target) {
-        selectSession(target.key);
-        void router.replace({ path: route.path, query: {} });
-      }
-    } else {
-      void router.replace({ path: route.path, query: {} });
-    }
-  },
-  { immediate: true, flush: 'post' }
+  () => applyWorkspaceQueryDeepLink()
 );
+
+onMounted(() => {
+  applyWorkspaceQueryDeepLink();
+});
 
 const activeSession = computed(
   () => sessions.value.find((s) => s.key === selectedKey.value) ?? null
