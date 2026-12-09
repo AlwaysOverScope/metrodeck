@@ -1,3 +1,7 @@
+import { interruptTagLabel, parseUserInterruptMarker, type InterruptKind } from './chatInterrupted.ts';
+import { isDuplicateQueuedTranscriptMessage } from './chatQueueDedup.ts';
+import { parsePromptMessage, type SpecialChatMessage } from './specialChatMessages.ts';
+
 /**
  * Pure helpers for rendering an agent chat turn.
  *
@@ -37,6 +41,24 @@ export interface ChatFeedItem<InterruptKindT extends string = string, SpecialT =
 }
 
 export const ATTACH_IMAGE_LINE_RE = /^\[Attached image:\s*(.+?)\]\s*$/i;
+
+/**
+ * Normalise a prompt for queue-duplicate matching: drop attachment markers, collapse CRLF, and
+ * strip per-line padding. Must stay identical to the rule the queue tray uses, or a queued
+ * prompt shows up twice — once in the tray and once in the feed.
+ */
+function normalizePromptText(s: string): string {
+  return s
+    .split('\n')
+    .filter((line) => !ATTACH_IMAGE_LINE_RE.test(line.trim()))
+    .join('\n')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
 
 export interface ParsedUserMessage {
   text: string;
@@ -138,4 +160,222 @@ export function formatChatTime(iso: string): string {
   } catch {
     return '';
   }
+}
+
+/** Transcript message as the correlator consumes it. Mirrors `AgentTranscriptMessage`. */
+export interface ChatTranscriptMessage {
+  id: string;
+  role: string;
+  text?: string | null;
+  thinking?: string | null;
+  tool_calls?: ChatToolCall[] | null;
+  // Nullable to match `AgentTranscriptMessage` straight off the wire, so neither caller has to
+  // map the transcript before correlating it.
+  model?: string | null;
+  created_at?: string | null;
+  queued?: boolean;
+  images?: string[];
+}
+
+export interface CorrelateOptions {
+  /**
+   * Normalised text of prompts already shown in a queue tray. Those are skipped so they are not
+   * rendered twice. A view with no queue passes nothing.
+   */
+  queuedNorms?: Set<string>;
+}
+
+/**
+ * Fold a flat transcript into the turns the chat actually shows.
+ *
+ * A single agent reply usually arrives as several messages — a thinking step, one or more tool
+ * calls, then the prose. Rendering them one-to-one gives you three stacked blocks where the
+ * reader expects one response with a collapsible work log. Work has always correlated them;
+ * SpecFlow did not, which is half of why the two views looked unrelated.
+ *
+ * Pure so both views share it: the only outside input is `queuedNorms`, and a view without a
+ * queue simply omits it.
+ */
+export interface CorrelateResult {
+  items: ChatFeedItem<InterruptKind, SpecialChatMessage>[];
+  /**
+   * An interrupt marker with nothing after it yet.
+   *
+   * Work can still attach it to a locally-pending prompt that has not reached the transcript,
+   * so it is handed back rather than flushed. Callers with nothing to attach it to should render
+   * it as a divider — `trailingInterruptDivider` builds that item.
+   */
+  trailingInterrupt: { id: string; kind: InterruptKind; created_at?: string } | null;
+}
+
+export function correlateTranscript(
+  messages: ChatTranscriptMessage[],
+  opts: CorrelateOptions = {}
+): CorrelateResult {
+  const queuedNorms = opts.queuedNorms ?? new Set<string>();
+  const items: ChatFeedItem<InterruptKind, SpecialChatMessage>[] = [];
+  let pending: ChatFeedItem<InterruptKind, SpecialChatMessage> | null = null;
+  let pendingInterrupt: { id: string; kind: InterruptKind; created_at?: string } | null = null;
+
+  const flushPending = () => {
+    if (pending) {
+      items.push(pending);
+      pending = null;
+    }
+  };
+
+  const flushPendingInterruptAsDivider = () => {
+    if (pendingInterrupt) {
+      items.push({
+        id: pendingInterrupt.id,
+        role: 'system',
+        text: interruptTagLabel(pendingInterrupt.kind, false),
+        calls: [],
+        thoughts: [],
+        notes: [],
+        created_at: pendingInterrupt.created_at,
+        interruptedKind: pendingInterrupt.kind,
+      });
+      pendingInterrupt = null;
+    }
+  };
+
+for (let i = 0; i < messages.length; i++) {
+  const msg = messages[i];
+  if (msg.role !== 'assistant') {
+    const trimmedUser = (msg.text || '').trimStart();
+    if (
+      msg.role === 'user' &&
+      (trimmedUser.startsWith('<task-notification>') ||
+        trimmedUser.startsWith('<system-reminder>') ||
+        trimmedUser.startsWith('<local-command') ||
+        trimmedUser.startsWith('<command-name>'))
+    ) {
+      continue;
+    }
+    // Keep queued prompts exclusively in the docked Queued Prompts tray (never duplicate in chat)
+    if (
+      isDuplicateQueuedTranscriptMessage({ role: msg.role, text: msg.text ?? '', queued: msg.queued }, queuedNorms) ||
+      (msg.role === 'user' &&
+        msg.id.startsWith('pending-ev-') &&
+        queuedNorms.has(normalizePromptText(msg.text || '')))
+    ) {
+      continue;
+    }
+    flushPending();
+    if (msg.role === 'user') {
+      const parsedInt = parseUserInterruptMarker(msg.text || '');
+      if (parsedInt.isStandalone && parsedInt.kind) {
+        // Hold the interrupt marker: if a user message follows immediately, attach it
+        // as a compact tag inside that user bubble; otherwise render as a subtle divider.
+        if (pendingInterrupt) {
+          flushPendingInterruptAsDivider();
+        }
+        pendingInterrupt = {
+          id: msg.id,
+          kind: parsedInt.kind,
+          created_at: msg.created_at ?? undefined,
+        };
+        continue;
+      }
+      const attachedInterrupt = parsedInt.kind ?? pendingInterrupt?.kind;
+      pendingInterrupt = null;
+      const parsedPrompt = parsePromptMessage(parsedInt.cleanText);
+      items.push({
+        id: msg.id,
+        role: 'user',
+        text: parsedPrompt.cleanText,
+        calls: [],
+        thoughts: [],
+        notes: [],
+        model: msg.model ?? undefined,
+        created_at: msg.created_at ?? undefined,
+        queued: Boolean(msg.queued),
+        images: msg.images,
+        interruptedKind: attachedInterrupt,
+        specialMessage: parsedPrompt.special ?? undefined,
+        systemNotice: parsedPrompt.systemNotice ?? undefined,
+      });
+      continue;
+    }
+    flushPendingInterruptAsDivider();
+    items.push({
+      id: msg.id,
+      role: msg.role === 'error' || msg.role === 'system' ? msg.role : 'assistant',
+      text: msg.text ?? '',
+      calls: [],
+      thoughts: [],
+      notes: [],
+      model: msg.model ?? undefined,
+      created_at: msg.created_at ?? undefined,
+      queued: Boolean(msg.queued),
+      images: msg.images,
+    });
+    continue;
+  }
+
+  flushPendingInterruptAsDivider();
+
+  const hasTools = Boolean(msg.tool_calls && msg.tool_calls.length > 0);
+  const hasThought = Boolean(msg.thinking && msg.thinking.trim());
+  const trimmedText = (msg.text || '').trim();
+  const nextMsg = messages[i + 1];
+  const nextIsAssistantTool =
+    nextMsg?.role === 'assistant' &&
+    (Boolean(nextMsg.tool_calls && nextMsg.tool_calls.length > 0) ||
+      Boolean(nextMsg.thinking && nextMsg.thinking.trim()));
+
+  if (!pending) {
+    pending = {
+      id: msg.id,
+      role: 'assistant',
+      text: '',
+      calls: [],
+      thoughts: [],
+      notes: [],
+      model: msg.model ?? undefined,
+      created_at: msg.created_at ?? undefined,
+    };
+  }
+
+  if (msg.model && !pending.model) pending.model = msg.model;
+  if (msg.created_at) pending.created_at = msg.created_at;
+  if (hasThought && msg.thinking) pending.thoughts.push(msg.thinking.trim());
+  if (hasTools && msg.tool_calls) pending.calls.push(...msg.tool_calls);
+
+  if (trimmedText) {
+    // If followed by more tool calls in the same turn, fold brief transition text into activity notes;
+    // otherwise attach it as the correlated response body of this assistant block!
+    if ((hasTools || nextIsAssistantTool) && trimmedText.length < 180) {
+      pending.notes.push(trimmedText);
+    } else {
+      pending.text = pending.text ? `${pending.text}\n\n${trimmedText}` : trimmedText;
+      // If no further tool calls follow, close this correlated assistant block so subsequent
+      // async wakeups (e.g. 10s timer notifications!) still appear as crisp separate replies.
+      if (!nextIsAssistantTool) {
+        flushPending();
+      }
+    }
+  }
+}
+
+  flushPending();
+
+  return { items, trailingInterrupt: pendingInterrupt };
+}
+
+/** Render a dangling interrupt marker as a standalone divider turn. */
+export function trailingInterruptDivider(
+  pending: NonNullable<CorrelateResult['trailingInterrupt']>
+): ChatFeedItem<InterruptKind, SpecialChatMessage> {
+  return {
+    id: pending.id,
+    role: 'system',
+    text: interruptTagLabel(pending.kind, false),
+    calls: [],
+    thoughts: [],
+    notes: [],
+    created_at: pending.created_at,
+    interruptedKind: pending.kind,
+  };
 }

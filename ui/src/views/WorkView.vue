@@ -42,7 +42,11 @@ import {
   type SpecialChatMessage,
 } from '@/utils/specialChatMessages';
 import { reconcileChatAgentStatus } from '@/utils/agentTurnStatus';
-import { parseUserMessageParts } from '@/utils/chatMessage';
+import {
+  correlateTranscript,
+  parseUserMessageParts,
+  trailingInterruptDivider,
+} from '@/utils/chatMessage';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import {
@@ -2601,16 +2605,9 @@ interface CorrelatedTurnItem {
 // response block right underneath the prompt (handles both Gemini AGY & Claude multi-step turns).
 const feedItems = computed<CorrelatedTurnItem[]>(() => {
   const items: CorrelatedTurnItem[] = [];
-  let pending: CorrelatedTurnItem | null = null;
   let pendingInterrupt: { id: string; kind: InterruptKind; created_at?: string } | null = null;
 
-  const flushPending = () => {
-    if (pending) {
-      items.push(pending);
-      pending = null;
-    }
-  };
-
+  
   const curEntityId = activeSession.value?.entityId;
   const activeQueueNorms = buildQueuedPromptNormSet(
     curEntityId ? app.agentQueues[curEntityId] ?? [] : []
@@ -2627,142 +2624,14 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
     }
   }
 
-  const flushPendingInterruptAsDivider = () => {
-    if (pendingInterrupt) {
-      items.push({
-        id: pendingInterrupt.id,
-        role: 'system',
-        text: interruptTagLabel(pendingInterrupt.kind, false),
-        calls: [],
-        thoughts: [],
-        notes: [],
-        created_at: pendingInterrupt.created_at,
-        interruptedKind: pendingInterrupt.kind,
-      });
-      pendingInterrupt = null;
-    }
-  };
-
-  for (let i = 0; i < displayMessages.value.length; i++) {
-    const msg = displayMessages.value[i];
-    if (msg.role !== 'assistant') {
-      const trimmedUser = (msg.text || '').trimStart();
-      if (
-        msg.role === 'user' &&
-        (trimmedUser.startsWith('<task-notification>') ||
-          trimmedUser.startsWith('<system-reminder>') ||
-          trimmedUser.startsWith('<local-command') ||
-          trimmedUser.startsWith('<command-name>'))
-      ) {
-        continue;
-      }
-      // Keep queued prompts exclusively in the docked Queued Prompts tray (never duplicate in chat)
-      if (
-        isDuplicateQueuedTranscriptMessage(msg, activeQueueNorms) ||
-        (msg.role === 'user' &&
-          msg.id.startsWith('pending-ev-') &&
-          activeQueueNorms.has(normalizePromptText(msg.text || '')))
-      ) {
-        continue;
-      }
-      flushPending();
-      if (msg.role === 'user') {
-        const parsedInt = parseUserInterruptMarker(msg.text || '');
-        if (parsedInt.isStandalone && parsedInt.kind) {
-          // Hold the interrupt marker: if a user message follows immediately, attach it
-          // as a compact tag inside that user bubble; otherwise render as a subtle divider.
-          if (pendingInterrupt) {
-            flushPendingInterruptAsDivider();
-          }
-          pendingInterrupt = {
-            id: msg.id,
-            kind: parsedInt.kind,
-            created_at: msg.created_at,
-          };
-          continue;
-        }
-        const attachedInterrupt = parsedInt.kind ?? pendingInterrupt?.kind;
-        pendingInterrupt = null;
-        const parsedPrompt = parsePromptMessage(parsedInt.cleanText);
-        items.push({
-          id: msg.id,
-          role: 'user',
-          text: parsedPrompt.cleanText,
-          calls: [],
-          thoughts: [],
-          notes: [],
-          model: msg.model,
-          created_at: msg.created_at,
-          queued: Boolean(msg.queued),
-          images: msg.images,
-          interruptedKind: attachedInterrupt,
-          specialMessage: parsedPrompt.special ?? undefined,
-          systemNotice: parsedPrompt.systemNotice ?? undefined,
-        });
-        continue;
-      }
-      flushPendingInterruptAsDivider();
-      items.push({
-        id: msg.id,
-        role: msg.role,
-        text: msg.text,
-        calls: [],
-        thoughts: [],
-        notes: [],
-        model: msg.model,
-        created_at: msg.created_at,
-        queued: Boolean(msg.queued),
-        images: msg.images,
-      });
-      continue;
-    }
-
-    flushPendingInterruptAsDivider();
-
-    const hasTools = Boolean(msg.tool_calls && msg.tool_calls.length > 0);
-    const hasThought = Boolean(msg.thinking && msg.thinking.trim());
-    const trimmedText = (msg.text || '').trim();
-    const nextMsg = displayMessages.value[i + 1];
-    const nextIsAssistantTool =
-      nextMsg?.role === 'assistant' &&
-      (Boolean(nextMsg.tool_calls && nextMsg.tool_calls.length > 0) ||
-        Boolean(nextMsg.thinking && nextMsg.thinking.trim()));
-
-    if (!pending) {
-      pending = {
-        id: msg.id,
-        role: 'assistant',
-        text: '',
-        calls: [],
-        thoughts: [],
-        notes: [],
-        model: msg.model,
-        created_at: msg.created_at,
-      };
-    }
-
-    if (msg.model && !pending.model) pending.model = msg.model;
-    if (msg.created_at) pending.created_at = msg.created_at;
-    if (hasThought && msg.thinking) pending.thoughts.push(msg.thinking.trim());
-    if (hasTools && msg.tool_calls) pending.calls.push(...msg.tool_calls);
-
-    if (trimmedText) {
-      // If followed by more tool calls in the same turn, fold brief transition text into activity notes;
-      // otherwise attach it as the correlated response body of this assistant block!
-      if ((hasTools || nextIsAssistantTool) && trimmedText.length < 180) {
-        pending.notes.push(trimmedText);
-      } else {
-        pending.text = pending.text ? `${pending.text}\n\n${trimmedText}` : trimmedText;
-        // If no further tool calls follow, close this correlated assistant block so subsequent
-        // async wakeups (e.g. 10s timer notifications!) still appear as crisp separate replies.
-        if (!nextIsAssistantTool) {
-          flushPending();
-        }
-      }
-    }
-  }
-
-  flushPending();
+  
+  // Correlation lives in `correlateTranscript` so SpecFlow groups turns identically; what stays
+  // here is the Work-only overlay of queue, outbox and local pending prompts.
+  const correlated = correlateTranscript(displayMessages.value, {
+    queuedNorms: activeQueueNorms,
+  });
+  items.push(...correlated.items);
+  pendingInterrupt = correlated.trailingInterrupt;
 
   const entityId = activeSession.value?.entityId;
   const localList = entityId ? localPendingPrompts[entityId] ?? [] : [];
@@ -2792,7 +2661,10 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
     }
   }
 
-  flushPendingInterruptAsDivider();
+  if (pendingInterrupt) {
+    items.push(trailingInterruptDivider(pendingInterrupt));
+    pendingInterrupt = null;
+  }
 
   return items;
 });
