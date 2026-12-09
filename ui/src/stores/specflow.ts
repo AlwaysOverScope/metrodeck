@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia';
+import { shouldApplyTranscriptQueueSnapshot } from '@/utils/syncReconcile';
 import { computed, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -1352,9 +1353,21 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   }
 
   async function refreshAgentTranscript(agentId: string) {
+    const startQueueSeq = app.getQueueMutationSeq(agentId);
     try {
       const res = await app.getAgentTranscript(agentId, { limit: 60 });
       transcriptsByAgent.value[agentId] = res;
+      // `getAgentTranscript` is a thin API passthrough and does not apply the queue snapshot —
+      // WorkView does that itself. Without this the SpecFlow queue tray depends entirely on an
+      // SSE `agent.queue_updated` arriving, so a queued prompt would not appear until one did.
+      // Guarded exactly as Work guards it, so an in-flight GET cannot clobber a newer SSE
+      // update or a local edit that landed while it was running.
+      if (
+        Array.isArray(res.queued_prompts) &&
+        shouldApplyTranscriptQueueSnapshot(startQueueSeq, app.getQueueMutationSeq(agentId))
+      ) {
+        app.setAgentQueue(agentId, res.queued_prompts, { serverSeq: res.queue_seq });
+      }
     } catch {
       // ignore transient poll failures
     }

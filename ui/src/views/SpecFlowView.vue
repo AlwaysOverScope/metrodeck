@@ -19,7 +19,16 @@ import { isAndroidNativeApp } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import { useChatDraft } from '@/composables/useChatDraft';
 import AeChatFeed from '@/components/AeChatFeed.vue';
-import { correlateTranscript, trailingInterruptDivider } from '@/utils/chatMessage';
+import {
+  correlateTranscript,
+  parseUserMessageParts,
+  trailingInterruptDivider,
+} from '@/utils/chatMessage';
+import type { SpecialChatMessage } from '@/utils/specialChatMessages';
+import { copyTextWithToast, openContextMenu } from '@/composables/useContextMenu';
+import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
+import type { QueuedPromptItem } from '@/stores/app';
+import { buildQueuedPromptNormSet, findQueueItemForText } from '@/utils/chatQueueDedup';
 
 const router = useRouter();
 const app = useAppStore();
@@ -195,13 +204,17 @@ const selectedAgentTranscript = computed(() =>
  * The same turns Work builds, from the same correlator.
  *
  * SpecFlow was rendering each transcript message on its own, which dropped tool calls and
- * reasoning entirely and split one multi-step reply into several blocks. No queue tray here, so
- * no `queuedNorms` — a trailing interrupt has nothing to attach to and becomes a divider.
+ * reasoning entirely and split one multi-step reply into several blocks.
+ *
+ * `queuedNorms` is the docked tray's contents, so a prompt still waiting to run shows once — in
+ * the tray — instead of also appearing as a bubble in the stream.
  */
 const selectedAgentFeedItems = computed(() => {
   const msgs = selectedAgentTranscript.value?.messages ?? [];
   if (msgs.length === 0) return [];
-  const { items, trailingInterrupt } = correlateTranscript(msgs);
+  const { items, trailingInterrupt } = correlateTranscript(msgs, {
+    queuedNorms: buildQueuedPromptNormSet(selectedAgentQueue.value),
+  });
   return trailingInterrupt ? [...items, trailingInterruptDivider(trailingInterrupt)] : items;
 });
 
@@ -214,6 +227,7 @@ const selectedAgentFeedItems = computed(() => {
  * until the browser renders it, so a one-shot scroll lands short and the real bottom keeps moving
  * (the same trap fixed for Work in #42).
  */
+const agentChatFeedRef = ref<InstanceType<typeof AeChatFeed> | null>(null);
 const agentStreamEl = ref<HTMLElement | null>(null);
 const agentStreamPinned = ref(true);
 let agentStreamObserver: ResizeObserver | null = null;
@@ -243,6 +257,8 @@ watch(agentStreamEl, (el) => {
 // A new agent starts at its newest message rather than inheriting the last one's offset.
 watch(selectedAgentKey, () => {
   agentStreamPinned.value = true;
+  // An in-progress queue edit belongs to the agent it was opened on, not to whoever is next.
+  cancelEditQueued();
   void nextTick(pinAgentStream);
 });
 
@@ -254,6 +270,148 @@ onUnmounted(() => {
   agentStreamObserver?.disconnect();
   agentStreamObserver = null;
 });
+
+/**
+ * Prompts waiting behind the current turn.
+ *
+ * Only the server queue, which is the one SpecFlow can actually produce — Work additionally
+ * folds in its offline outbox and optimistic local prompts, and that machinery (offline banner,
+ * outbox drawer) does not exist in this pane. Adding it here would mean inventing UX for a state
+ * this view cannot reach.
+ */
+const selectedAgentQueue = computed<QueuedPromptItem[]>(() => {
+  const id = selectedAgent.value?.entity_id;
+  return id ? app.agentQueues[id] ?? [] : [];
+});
+
+const editingQueueId = ref<string | null>(null);
+const editingQueueText = ref('');
+const savingQueueEdit = ref(false);
+const sendingQueueIds = ref<Set<string>>(new Set());
+
+function findQueuedItemByText(text: string): QueuedPromptItem | null {
+  return findQueueItemForText(text, selectedAgentQueue.value);
+}
+
+function startEditQueued(item: QueuedPromptItem) {
+  if (sendingQueueIds.value.has(item.id)) return;
+  editingQueueId.value = item.id;
+  editingQueueText.value = item.prompt;
+}
+
+function cancelEditQueued() {
+  editingQueueId.value = null;
+  editingQueueText.value = '';
+}
+
+async function saveEditQueued(item: QueuedPromptItem) {
+  const id = selectedAgent.value?.entity_id;
+  const next = editingQueueText.value.trim();
+  if (!next || savingQueueEdit.value) return;
+  if (!id || next === item.prompt) {
+    cancelEditQueued();
+    return;
+  }
+  savingQueueEdit.value = true;
+  try {
+    await app.updateAgentQueuedPrompt(id, item.id, next);
+    cancelEditQueued();
+  } catch (err) {
+    // Leave the editor open with the text intact — retyping a long follow-up because a request
+    // blipped is exactly the kind of loss this pane used to cause.
+    app.addToast(
+      'danger',
+      'Could not edit queued message',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    savingQueueEdit.value = false;
+  }
+}
+
+async function revokeQueued(item: QueuedPromptItem) {
+  const id = selectedAgent.value?.entity_id;
+  if (!id || sendingQueueIds.value.has(item.id)) return;
+  if (editingQueueId.value === item.id) cancelEditQueued();
+  try {
+    await app.deleteQueuedPrompt(id, item.id);
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'Could not revoke queued message',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+/** Interrupt the current turn and run this queued prompt immediately. */
+async function sendQueuedNow(item: QueuedPromptItem) {
+  const id = selectedAgent.value?.entity_id;
+  if (!id || sendingQueueIds.value.has(item.id)) return;
+  if (editingQueueId.value === item.id) cancelEditQueued();
+  sendingQueueIds.value = new Set(sendingQueueIds.value).add(item.id);
+  try {
+    await app.sendQueuedPromptNow(id, item.id);
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'Could not send queued message',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    const next = new Set(sendingQueueIds.value);
+    next.delete(item.id);
+    sendingQueueIds.value = next;
+  }
+}
+
+/** Right-click a turn: copy it, quote it into the composer, or jump to the session in Work. */
+function openAgentTurnContextMenu(
+  ev: MouseEvent,
+  item: {
+    id: string;
+    role: string;
+    text: string;
+    queued?: boolean;
+    images?: string[];
+    calls?: unknown[];
+    thoughts?: unknown[];
+    specialMessage?: SpecialChatMessage;
+  }
+) {
+  const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
+  if (sel) return;
+  const agentId = selectedAgent.value?.entity_id;
+  const menu = buildChatTurnMenu<QueuedPromptItem>(item, {
+    agentLabel: selectedAgentRuntimeLabel.value,
+    userText: (t) => parseUserMessageParts(t.text, t.images, attachmentBaseUrl.value).text,
+    copy: (text, label) => void copyTextWithToast(text, label, app.addToast),
+    composer: {
+      get: () => agentComposer.value,
+      set: (next) => {
+        agentComposer.value = next;
+        void nextTick(autoResizeAgentComposer);
+      },
+    },
+    isActivityExpanded: (id) => Boolean(agentChatFeedRef.value?.isActivityExpanded(id)),
+    toggleActivity: (id) => agentChatFeedRef.value?.toggleActivityGroup(id),
+    findQueued: findQueuedItemByText,
+    editQueued: startEditQueued,
+    revokeQueued: revokeQueued,
+    extraItems: agentId
+      ? [
+          {
+            id: 'open-in-work',
+            label: 'Open Session in Work',
+            icon: 'external',
+            action: () => openAgentInWork(agentId),
+          },
+        ]
+      : [],
+  });
+  if (!menu) return;
+  openContextMenu(ev, menu);
+}
 
 const selectedAgentRuntimeLabel = computed(() =>
   selectedAgent.value ? sf.agentDisplayName(selectedAgent.value) : 'agent'
@@ -1461,11 +1619,112 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                 </div>
 
                 <AeChatFeed
+                  ref="agentChatFeedRef"
                   :items="selectedAgentFeedItems"
                   :agent-label="selectedAgentRuntimeLabel"
                   :working="selectedAgentBusy"
                   :attachment-base-url="attachmentBaseUrl"
+                  :can-manage-queued="findQueuedItemByText"
+                  @turn-contextmenu="openAgentTurnContextMenu"
+                  @edit-queued="(t) => { const q = findQueuedItemByText(t); if (q) startEditQueued(q); }"
+                  @revoke-queued="(t) => { const q = findQueuedItemByText(t); if (q) void revokeQueued(q); }"
                 />
+              </div>
+            </div>
+
+            <!-- Docked queue tray: the same Send now / inline Edit / Revoke controls as Work -->
+            <div v-if="selectedAgentQueue.length > 0" class="sf-queue-tray">
+              <div class="sf-queue-tray__head">
+                <div class="sf-queue-tray__title">
+                  <span class="sf-queue-dot" aria-hidden="true" />
+                  <span>Queued ({{ selectedAgentQueue.length }})</span>
+                </div>
+                <span class="sf-queue-tray__hint">
+                  {{
+                    selectedAgentBusy
+                      ? 'Runs automatically when the turn finishes'
+                      : 'Paused — click Send now to run'
+                  }}
+                </span>
+              </div>
+
+              <div class="sf-queue-list">
+                <div
+                  v-for="(qItem, qIdx) in selectedAgentQueue"
+                  :key="qItem.id"
+                  class="sf-queue-item"
+                  :class="{ 'sf-queue-item--sending': sendingQueueIds.has(qItem.id) }"
+                >
+                  <span class="sf-queue-idx mono">{{ qIdx + 1 }}</span>
+
+                  <form
+                    v-if="editingQueueId === qItem.id"
+                    class="sf-queue-edit"
+                    @submit.prevent="saveEditQueued(qItem)"
+                  >
+                    <input
+                      v-model="editingQueueText"
+                      type="text"
+                      class="sf-input sf-queue-edit__input"
+                      @keydown.escape.prevent="cancelEditQueued"
+                    />
+                    <button
+                      type="submit"
+                      class="sf-btn-primary sf-btn-xs"
+                      :disabled="savingQueueEdit || !editingQueueText.trim()"
+                    >
+                      {{ savingQueueEdit ? 'Saving…' : 'Save' }}
+                    </button>
+                    <button type="button" class="sf-btn-ghost sf-btn-xs" @click="cancelEditQueued">
+                      Cancel
+                    </button>
+                  </form>
+
+                  <template v-else>
+                    <span class="sf-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
+                    <span
+                      v-if="qItem.waiting_for_infra"
+                      class="sf-queue-pill"
+                    >
+                      waiting for machine
+                    </span>
+                    <div class="sf-queue-actions">
+                      <button
+                        type="button"
+                        class="sf-queue-send"
+                        :disabled="sendingQueueIds.has(qItem.id)"
+                        title="Interrupt the current turn and send immediately"
+                        @click="sendQueuedNow(qItem)"
+                      >
+                        {{ sendingQueueIds.has(qItem.id) ? 'Sending…' : 'Send now' }}
+                      </button>
+                      <button
+                        type="button"
+                        class="sf-queue-icon"
+                        :disabled="sendingQueueIds.has(qItem.id)"
+                        title="Edit queued prompt inline"
+                        aria-label="Edit queued prompt"
+                        @click="startEditQueued(qItem)"
+                      >
+                        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                          <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.1l-7.2 7.3-3 .8.8-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        class="sf-queue-icon sf-queue-icon--danger"
+                        :disabled="sendingQueueIds.has(qItem.id)"
+                        title="Revoke from queue"
+                        aria-label="Revoke queued prompt"
+                        @click="revokeQueued(qItem)"
+                      >
+                        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                          <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                        </svg>
+                      </button>
+                    </div>
+                  </template>
+                </div>
               </div>
             </div>
 
@@ -2556,6 +2815,195 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
   margin: 0 auto;
   display: flex;
   gap: 8px;
+}
+
+/* Docked queued-prompt tray (mirrors Work's `.t3-queue-tray`) */
+.sf-queue-tray {
+  flex-shrink: 0;
+  /* Matches `.sf-fs-composer__inner`'s effective width (its form adds 24px of side padding), so
+     the tray stays aligned with the composer at every pane width. */
+  max-width: 720px;
+  width: calc(100% - 48px);
+  margin: 0 auto 10px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--ae-bg-surface, #141720);
+  border: 1px solid var(--ae-amber-border, rgba(234, 179, 8, 0.32));
+}
+
+.sf-queue-tray__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  background: var(--ae-amber-bg, rgba(234, 179, 8, 0.1));
+  border-bottom: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.sf-queue-tray__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--ae-amber-fg, #eab308);
+}
+
+.sf-queue-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ae-amber-fg, #eab308);
+  flex-shrink: 0;
+  animation: sf-queue-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes sf-queue-pulse {
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.sf-queue-tray__hint {
+  font-size: 11px;
+  color: var(--ae-text-muted, #8b93a7);
+}
+
+.sf-queue-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 156px;
+  overflow-y: auto;
+}
+
+.sf-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px 7px 12px;
+  border-bottom: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.sf-queue-item:last-child {
+  border-bottom: none;
+}
+
+.sf-queue-item--sending {
+  opacity: 0.85;
+}
+
+.sf-queue-idx {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: var(--ae-bg-sunken, #0d0f16);
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+  color: var(--ae-text-muted, #8b93a7);
+  font-size: 10.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sf-queue-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--ae-text-primary, #f3f4fa);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.sf-queue-pill {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-amber-border, rgba(234, 179, 8, 0.32));
+  background: var(--ae-amber-bg, rgba(234, 179, 8, 0.1));
+  color: var(--ae-amber-fg, #eab308);
+  font-size: 10px;
+}
+
+.sf-queue-edit {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sf-queue-edit__input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+}
+
+.sf-btn-xs {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.sf-queue-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sf-queue-send {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-accent-border, rgba(139, 125, 255, 0.4));
+  background: var(--ae-accent-primary-soft, rgba(139, 125, 255, 0.14));
+  color: var(--ae-accent-primary, #8b7dff);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sf-queue-send:hover:not(:disabled) {
+  background: var(--ae-accent-primary, #8b7dff);
+  color: #0b0d12;
+}
+
+.sf-queue-send:disabled,
+.sf-queue-icon:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.sf-queue-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ae-text-muted, #8b93a7);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sf-queue-icon:hover:not(:disabled) {
+  background: var(--ae-bg-sunken, #0d0f16);
+  border-color: var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-queue-icon--danger:hover:not(:disabled) {
+  background: var(--ae-rose-bg, rgba(244, 63, 94, 0.12));
+  border-color: var(--ae-rose-border, rgba(244, 63, 94, 0.32));
+  color: var(--ae-rose-fg, #fb7185);
 }
 
 /* Agents Cockpit */
