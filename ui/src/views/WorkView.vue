@@ -42,6 +42,7 @@ import {
   type SpecialChatMessage,
 } from '@/utils/specialChatMessages';
 import { reconcileChatAgentStatus } from '@/utils/agentTurnStatus';
+import { parseUserMessageParts } from '@/utils/chatMessage';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import {
@@ -89,6 +90,7 @@ import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
 import AeVmTerminalPane from '@/components/AeVmTerminalPane.vue';
 import AeBrowserPane from '@/components/AeBrowserPane.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
+import AeChatFeed from '@/components/AeChatFeed.vue';
 import AeSpecialMessageCard from '@/components/AeSpecialMessageCard.vue';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 import AeMcpEditorModal from '@/components/AeMcpEditorModal.vue';
@@ -856,7 +858,6 @@ const showResourceModal = ref(false);
 const inspectingResource = ref<ProjectResource | null>(null);
 const promptText = ref('');
 const composerEl = ref<HTMLTextAreaElement | null>(null);
-const copiedMsgId = ref<string | null>(null);
 
 function autoResizeComposer() {
   const el = composerEl.value;
@@ -1056,70 +1057,14 @@ function stripAttachedImageLines(s: string): string {
     .join('\n');
 }
 
-function parseUserMessageParts(
-  raw: string,
-  extraImages?: string[]
-): {
-  text: string;
-  images: Array<{ url: string; path: string; name: string }>;
-} {
-  const base =
-    isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)
-      ? ''
-      : settings.serverUrl.replace(/\/+$/, '');
-  const images: Array<{ url: string; path: string; name: string }> = [];
-  const seenKeys = new Set<string>();
-  const keptLines: string[] = [];
+/** Base the feed resolves image attachments against; empty on Android against a local daemon. */
+const attachmentBaseUrl = computed(() =>
+  isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)
+    ? ''
+    : settings.serverUrl.replace(/\/+$/, '')
+);
 
-  if (extraImages && extraImages.length > 0) {
-    for (let i = 0; i < extraImages.length; i++) {
-      const src = extraImages[i];
-      if (!src) continue;
-      const segs = src.replace(/\\/g, '/').split('/').filter(Boolean);
-      const basename =
-        src.startsWith('data:')
-          ? `image-${i + 1}.png`
-          : segs[segs.length - 1] || `image-${i + 1}.png`;
-      const url = src.startsWith('data:') || src.startsWith('http://') || src.startsWith('https://')
-        ? src
-        : `${base}${src.startsWith('/') ? '' : '/'}${src}`;
-      const key = `${basename}:${src}`;
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
-        images.push({ url, path: src, name: basename });
-      }
-    }
-  }
-
-  for (const line of raw.split(/\r?\n/)) {
-    const m = line.trim().match(ATTACH_IMAGE_LINE_RE);
-    if (m) {
-      const p = m[1].trim();
-      const segs = p.replace(/\\/g, '/').split('/').filter(Boolean);
-      const uploadsIdx = segs.lastIndexOf('uploads');
-      const fileSeg =
-        uploadsIdx !== -1 && uploadsIdx + 2 < segs.length
-          ? segs[uploadsIdx + 2]
-          : segs[segs.length - 1] || p;
-      const url =
-        uploadsIdx !== -1 && uploadsIdx + 2 < segs.length
-          ? `${base}/api/v1/attachments/${encodeURIComponent(segs[uploadsIdx + 1])}/${encodeURIComponent(fileSeg)}`
-          : p;
-      const key = `${fileSeg}:${p}`;
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
-        images.push({ url, path: p, name: fileSeg });
-      }
-      continue;
-    }
-    keptLines.push(line);
-  }
-  return {
-    text: keptLines.join('\n').trim(),
-    images,
-  };
-}
-
+const chatFeedRef = ref<InstanceType<typeof AeChatFeed> | null>(null);
 function onComposerKeydown(e: KeyboardEvent) {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
@@ -1132,17 +1077,6 @@ function onComposerKeydown(e: KeyboardEvent) {
   }
 }
 
-async function copyMessageText(id: string, text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    copiedMsgId.value = id;
-    setTimeout(() => {
-      if (copiedMsgId.value === id) copiedMsgId.value = null;
-    }, 1500);
-  } catch {
-    // ignore clipboard errors
-  }
-}
 
 function openBrowserTabContextMenu(ev: MouseEvent, tab: BrowserPreviewTab) {
   const isDocked = showSideDock.value && activeSidePane.value?.browserTabId === tab.id;
@@ -1211,7 +1145,7 @@ function openFeedTurnContextMenu(
   const cleanText = isSpecial
     ? item.specialMessage!.body || item.text
     : item.role === 'user'
-      ? parseUserMessageParts(item.text, item.images).text
+      ? parseUserMessageParts(item.text, item.images, attachmentBaseUrl.value).text
       : item.text;
   const items: ContextMenuItem[] = [];
 
@@ -1264,10 +1198,12 @@ function openFeedTurnContextMenu(
   if (item.role !== 'user' && ((item.calls?.length ?? 0) > 0 || (item.thoughts?.length ?? 0) > 0)) {
     items.push({
       id: 'toggle-worklog',
-      label: expandedActivityIds.value.has(item.id) ? 'Collapse Work Log' : 'Expand Work Log',
+      label: chatFeedRef.value?.isActivityExpanded(item.id)
+        ? 'Collapse Work Log'
+        : 'Expand Work Log',
       icon: 'info',
       separatorBefore: items.length > 0,
-      action: () => toggleActivityGroup(item.id),
+      action: () => chatFeedRef.value?.toggleActivityGroup(item.id),
     });
   }
 
@@ -1842,8 +1778,6 @@ const suppressNextFinalizingByAgent = new Set<string>();
 const lastFinalizingAtByAgent = new Map<string, number>();
 const isUserNearBottom = ref(true);
 const unseenMessagesCount = ref(0);
-const expandedToolKey = ref<string | null>(null);
-const expandedActivityIds = ref<Set<string>>(new Set());
 const sessionPreviews = reactive<
   Record<string, { role: string; snippet: string; prefix?: string }>
 >({});
@@ -2283,12 +2217,6 @@ watch(
   { immediate: true }
 );
 
-function toggleActivityGroup(id: string) {
-  const next = new Set(expandedActivityIds.value);
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
-  expandedActivityIds.value = next;
-}
 
 async function fetchLiveTranscript(
   agentId: string | undefined,
@@ -2668,20 +2596,6 @@ interface CorrelatedTurnItem {
   systemNotice?: string;
 }
 
-function summarizeActivityCalls(calls: TranscriptToolCall[], hasThoughts = false): string {
-  if (calls.length === 0 && hasThoughts) return 'Thought process';
-  const counts = new Map<string, number>();
-  for (const c of calls) {
-    counts.set(c.name, (counts.get(c.name) ?? 0) + 1);
-  }
-  const top = Array.from(counts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([name, n]) => (n > 1 ? `${n} ${name}` : name))
-    .join(', ');
-  const label = calls.length === 1 ? '1 tool' : `${calls.length} tools`;
-  return top ? `${label} · ${top}` : label;
-}
 
 // Correlate consecutive assistant thinking + tool calls + final reply into ONE unified
 // response block right underneath the prompt (handles both Gemini AGY & Claude multi-step turns).
@@ -6496,13 +6410,6 @@ function formatEventLine(ev: { event_type: string; payload: unknown }) {
   return { kind: 'sys', text: ev.event_type, meta: undefined };
 }
 
-function formatTime(iso: string) {
-  try {
-    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  } catch {
-    return '';
-  }
-}
 
 const CLAUDE_MODEL_OPTIONS = [
   { value: '', label: 'Default' },
@@ -10330,255 +10237,17 @@ async function quickApproveSessionReview(approvalId: string) {
                 </span>
               </button>
             </div>
-            <div
-              v-for="(item, itemIdx) in feedItems"
-              :key="item.id"
-              class="t3-turn"
-              :class="
-                item.specialMessage
-                  ? 't3-turn--special'
-                  : `t3-turn--${item.role === 'assistant' ? 'agent' : item.role}`
-              "
-              @contextmenu="openFeedTurnContextMenu($event, item)"
-            >
-              <!-- Standalone Interrupted Event: compact non-bubble divider -->
-              <template v-if="item.role === 'system' && item.interruptedKind">
-                <div class="t3-interrupt-event" role="status">
-                  <span class="t3-interrupt-event__line" aria-hidden="true" />
-                  <span class="t3-interrupt-event__pill mono">
-                    <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
-                      <circle cx="6" cy="6" r="4.75" stroke="currentColor" stroke-width="1.2" />
-                      <rect x="4.25" y="4.25" width="3.5" height="3.5" rx="0.6" fill="currentColor" />
-                    </svg>
-                    <span>{{ item.text }}</span>
-                  </span>
-                  <span class="t3-interrupt-event__line" aria-hidden="true" />
-                </div>
-              </template>
-
-              <!-- Non-User / Special Message (Code Review, Agent Message, Approval, Goal, System Notice) -->
-              <template v-else-if="item.specialMessage">
-                <div v-if="item.systemNotice" class="t3-attached-notice" role="status">
-                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                    <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" />
-                    <path d="M8 5.2v.4M8 7.4v3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-                  </svg>
-                  <span>{{ item.systemNotice }}</span>
-                </div>
-                <AeSpecialMessageCard
-                  :message="item.specialMessage"
-                  :timestamp="item.created_at ? formatTime(item.created_at) : null"
-                  :queued="item.queued"
-                />
-              </template>
-
-              <!-- User Message: Clean right-aligned T3 Code pill -->
-              <template v-else-if="item.role === 'user'">
-                <div v-if="item.systemNotice" class="t3-attached-notice" role="status">
-                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                    <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" />
-                    <path d="M8 5.2v.4M8 7.4v3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-                  </svg>
-                  <span>{{ item.systemNotice }}</span>
-                </div>
-                <div class="t3-user-bubble" :class="{ 't3-user-bubble--queued': item.queued }">
-                  <div
-                    v-if="item.interruptedKind"
-                    class="t3-bubble-interrupt-tag mono"
-                    title="This message interrupted the previous in-flight turn"
-                  >
-                    <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
-                      <circle cx="6" cy="6" r="4.75" stroke="currentColor" stroke-width="1.25" />
-                      <rect x="4.3" y="4.3" width="3.4" height="3.4" rx="0.55" fill="currentColor" />
-                    </svg>
-                    <span>{{ interruptTagLabel(item.interruptedKind, true) }}</span>
-                  </div>
-                  <div
-                    v-if="parseUserMessageParts(item.text, item.images).images.length > 0"
-                    class="t3-bubble-img-chips"
-                  >
-                    <span
-                      v-for="img in parseUserMessageParts(item.text, item.images).images"
-                      :key="`${img.path}:${img.name}`"
-                      class="t3-img-chip mono"
-                      :title="img.path"
-                    >
-                      [image: {{ img.name }}]
-                    </span>
-                  </div>
-                  <div v-if="parseUserMessageParts(item.text, item.images).text" class="msg-line__body">
-                    {{ parseUserMessageParts(item.text, item.images).text }}
-                  </div>
-                </div>
-                <div
-                  v-if="item.queued"
-                  class="t3-turn-meta t3-turn-meta--right t3-turn-meta--queued mono"
-                >
-                  <span>queued</span>
-                  <template v-if="findMatchingServerQueueItem(item.text)">
-                    <button
-                      type="button"
-                      class="t3-queued-inline-btn"
-                      @click="startEditQueuedPrompt(findMatchingServerQueueItem(item.text)!)"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      class="t3-queued-inline-btn t3-queued-inline-btn--danger"
-                      @click="removeQueuedPrompt(findMatchingServerQueueItem(item.text)!)"
-                    >
-                      Revoke
-                    </button>
-                  </template>
-                </div>
-                <div v-else-if="item.created_at" class="t3-turn-meta t3-turn-meta--right mono">
-                  {{ formatTime(item.created_at) }}
-                </div>
-              </template>
-
-              <!-- Assistant / Error / System Message: Clean borderless editorial stream -->
-              <template v-else>
-                <div class="t3-agent-head">
-                  <span class="t3-agent-dot" :class="{ 't3-agent-dot--err': item.role === 'error' }" />
-                  <span class="t3-agent-name">
-                    {{ item.role === 'error' ? `${activeSession.runtime} · error` : activeSession.runtime }}
-                  </span>
-                  <span v-if="item.model" class="t3-agent-model mono">{{ item.model }}</span>
-                  <span v-if="item.created_at" class="t3-agent-ts mono">
-                    {{ formatTime(item.created_at) }}
-                  </span>
-                </div>
-
-                <!-- T3 Code Minimal Collapsible Work Log (Tool calls + Thinking) -->
-                <div
-                  v-if="item.calls.length > 0 || item.thoughts.length > 0"
-                  class="t3-worklog"
-                  :class="{ 't3-worklog--with-text': Boolean(item.text) }"
-                >
-                  <button
-                    type="button"
-                    class="t3-worklog-trigger"
-                    :class="{
-                      't3-worklog-trigger--working':
-                        activeSession.status === 'working' &&
-                        itemIdx === feedItems.length - 1,
-                    }"
-                    @click="toggleActivityGroup(item.id)"
-                  >
-                    <svg
-                      viewBox="0 0 12 12"
-                      width="10"
-                      height="10"
-                      fill="none"
-                      class="t3-chevron"
-                      :class="{ 't3-chevron--open': expandedActivityIds.has(item.id) }"
-                    >
-                      <path
-                        d="M4.2 2.5L7.8 6L4.2 9.5"
-                        stroke="currentColor"
-                        stroke-width="1.4"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      />
-                    </svg>
-                    <span
-                      v-if="
-                        activeSession.status === 'working' &&
-                        itemIdx === feedItems.length - 1
-                      "
-                      class="sdot sdot--blue sdot--working"
-                    />
-                    <span class="t3-worklog-summary">
-                      {{
-                        activeSession.status === 'working' &&
-                        itemIdx === feedItems.length - 1
-                          ? `Working · ${summarizeActivityCalls(item.calls, item.thoughts.length > 0)}`
-                          : item.calls.length > 0
-                            ? `Worked · ${summarizeActivityCalls(item.calls, item.thoughts.length > 0)}`
-                            : 'Thought process'
-                      }}
-                    </span>
-                    <span
-                      v-if="
-                        !expandedActivityIds.has(item.id) &&
-                        item.calls[item.calls.length - 1]?.summary
-                      "
-                      class="t3-worklog-latest mono"
-                    >
-                      {{ item.calls[item.calls.length - 1].name }}
-                      {{ item.calls[item.calls.length - 1].summary }}
-                    </span>
-                  </button>
-
-                  <div v-if="expandedActivityIds.has(item.id)" class="t3-worklog-rail">
-                    <div
-                      v-for="(th, tIdx) in item.thoughts"
-                      :key="`${item.id}-th-${tIdx}`"
-                      class="t3-thought"
-                    >
-                      {{ th }}
-                    </div>
-                    <div
-                      v-for="(note, nIdx) in item.notes"
-                      :key="`${item.id}-n-${nIdx}`"
-                      class="t3-note"
-                    >
-                      {{ note }}
-                    </div>
-                    <div v-if="item.calls.length > 0" class="t3-tool-list">
-                      <div
-                        v-for="(tc, idx) in item.calls"
-                        :key="`${item.id}-tc-${idx}`"
-                        class="t3-tool-item"
-                      >
-                        <button
-                          type="button"
-                          class="t3-tool-row mono"
-                          @click="
-                            expandedToolKey =
-                              expandedToolKey === `${item.id}-${idx}` ? null : `${item.id}-${idx}`
-                          "
-                        >
-                          <span class="t3-tool-name">{{ tc.name }}</span>
-                          <span v-if="tc.summary" class="t3-tool-sum">{{ tc.summary }}</span>
-                        </button>
-                        <pre
-                          v-if="expandedToolKey === `${item.id}-${idx}` && tc.args"
-                          class="tool-pill__args mono"
-                        >{{ JSON.stringify(tc.args, null, 2) }}</pre>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="t3-agent-body" :class="{ 't3-agent-body--error': item.role === 'error' }">
-                  <AeMarkdown
-                    v-if="item.text && item.role === 'assistant'"
-                    :text="item.text"
-                  />
-                  <div v-else-if="item.text" class="msg-line__body">{{ item.text }}</div>
-                </div>
-
-                <div
-                  v-if="
-                    item.text &&
-                    item.role === 'assistant' &&
-                    !(activeSession.status === 'working' && itemIdx === feedItems.length - 1)
-                  "
-                  class="t3-agent-actions"
-                >
-                  <button
-                    type="button"
-                    class="t3-action-btn"
-                    title="Copy response"
-                    @click="copyMessageText(item.id, item.text)"
-                  >
-                    {{ copiedMsgId === item.id ? 'Copied' : 'Copy' }}
-                  </button>
-                </div>
-              </template>
-            </div>
+            <AeChatFeed
+              ref="chatFeedRef"
+              :items="feedItems"
+              :agent-label="activeSession.runtime"
+              :working="activeSession.status === 'working'"
+              :attachment-base-url="attachmentBaseUrl"
+              :can-manage-queued="findMatchingServerQueueItem"
+              @turn-contextmenu="openFeedTurnContextMenu"
+              @edit-queued="(t) => { const q = findMatchingServerQueueItem(t); if (q) startEditQueuedPrompt(q); }"
+              @revoke-queued="(t) => { const q = findMatchingServerQueueItem(t); if (q) removeQueuedPrompt(q); }"
+            />
 
             <div
               v-if="isSessionRunning"
@@ -14318,18 +13987,12 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .sdot--emerald { background: var(--ae-emerald-fg); }
-.sdot--blue { background: var(--ae-accent-primary); }
 .sdot--amber { background: var(--ae-amber-fg); }
 .sdot--violet { background: var(--ae-violet-fg); }
 .sdot--idle { background: var(--ae-text-muted); opacity: 0.6; }
 
 .sdot--pulse {
   animation: ae-pulse 1.5s ease-in-out infinite;
-}
-
-.sdot--working {
-  box-shadow: 0 0 0 3px var(--ae-accent-primary-soft);
-  animation: ae-pulse 1.1s ease-in-out infinite;
 }
 
 /* Main Uncluttered Focus Stage + Generalized Side-by-Side Split Dock */
@@ -15133,271 +14796,11 @@ async function quickApproveSessionReview(approvalId: string) {
   cursor: default;
 }
 
-.t3-turn {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
-}
-
-.t3-turn--user {
-  align-items: flex-end;
-}
-
-.t3-turn--special {
-  align-items: stretch;
-}
-
-.t3-attached-notice {
-  align-self: stretch;
-  display: inline-flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin-bottom: 6px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  border: 1px solid var(--ae-border-subtle);
-  background: var(--ae-bg-sunken);
-  color: var(--ae-text-muted);
-  font-size: 11.5px;
-  line-height: 1.4;
-}
-
-.t3-attached-notice svg {
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
 .preview-special {
   color: var(--ae-violet-fg, #a78bfa);
   font-weight: 600;
   margin-right: 3px;
   flex-shrink: 0;
-}
-
-.t3-user-bubble {
-  max-width: min(82%, 100%);
-  min-width: 0;
-  padding: 11px 15px;
-  border-radius: 14px 14px 4px 14px;
-  background: color-mix(in srgb, var(--ae-accent-primary) 16%, var(--ae-bg-elevated));
-  border: 1px solid color-mix(in srgb, var(--ae-accent-primary) 34%, var(--ae-border-default));
-  box-shadow: 0 2px 10px -4px rgba(0, 0, 0, 0.24);
-  color: var(--ae-text-primary);
-  font-size: 15px;
-  line-height: 1.58;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.t3-user-bubble--queued {
-  border-style: dashed;
-  border-color: var(--ae-amber-border);
-  background: color-mix(in srgb, var(--ae-amber-bg) 48%, var(--ae-bg-elevated));
-  color: var(--ae-text-primary);
-}
-
-.t3-bubble-interrupt-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-bottom: 6px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  line-height: 1.3;
-  color: var(--ae-amber-text);
-  background: color-mix(in srgb, var(--ae-amber-bg) 70%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ae-amber-border) 75%, transparent);
-}
-
-.t3-interrupt-event {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  margin: 2px 0;
-}
-
-.t3-interrupt-event__line {
-  flex: 1;
-  height: 1px;
-  background: color-mix(in srgb, var(--ae-amber-border) 42%, transparent);
-}
-
-.t3-interrupt-event__pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11px;
-  color: var(--ae-amber-text);
-  background: color-mix(in srgb, var(--ae-amber-bg) 52%, var(--ae-bg-surface));
-  border: 1px solid color-mix(in srgb, var(--ae-amber-border) 62%, transparent);
-  white-space: nowrap;
-}
-
-.t3-turn-meta {
-  font-size: 11.5px;
-  color: var(--ae-text-muted);
-  opacity: 0;
-  transition: opacity 0.14s ease;
-}
-
-.t3-turn-meta--queued {
-  opacity: 0.92;
-  color: var(--ae-amber-fg);
-}
-
-.t3-turn:hover .t3-turn-meta {
-  opacity: 0.85;
-}
-
-.t3-turn-meta--right {
-  padding-right: 4px;
-}
-
-.t3-turn--agent {
-  align-items: stretch;
-  gap: 12px;
-}
-
-.t3-agent-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
-  color: var(--ae-text-muted);
-}
-
-.t3-agent-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 99px;
-  background: var(--ae-accent-primary);
-  flex-shrink: 0;
-}
-
-.t3-agent-dot--err {
-  background: var(--ae-rose-fg);
-}
-
-.t3-agent-name {
-  font-weight: 600;
-  color: var(--ae-text-primary);
-}
-
-.t3-agent-model {
-  font-size: 11.5px;
-  color: var(--ae-text-muted);
-  opacity: 0.9;
-}
-
-.t3-agent-ts {
-  margin-left: auto;
-  font-size: 11.5px;
-  color: var(--ae-text-muted);
-  opacity: 0;
-  transition: opacity 0.14s ease;
-}
-
-.t3-turn:hover .t3-agent-ts {
-  opacity: 0.85;
-}
-
-.t3-agent-body {
-  padding-left: 13px;
-  min-width: 0;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.t3-agent-body--error {
-  padding: 10px 13px;
-  border-radius: 8px;
-  background: var(--ae-rose-bg);
-  border: 1px solid var(--ae-rose-border);
-  color: var(--ae-rose-fg);
-}
-
-.t3-agent-actions {
-  padding-left: 13px;
-  margin-top: 2px;
-  display: flex;
-  gap: 6px;
-  opacity: 0;
-  transition: opacity 0.14s ease;
-}
-
-.t3-turn:hover .t3-agent-actions {
-  opacity: 1;
-}
-
-.t3-action-btn {
-  padding: 2px 7px;
-  border-radius: 4px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ae-text-muted);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.t3-action-btn:hover {
-  background: var(--ae-bg-hover);
-  border-color: var(--ae-border-subtle);
-  color: var(--ae-text-primary);
-}
-
-/* ---- T3 Code Minimal Collapsible Work Log ---- */
-.t3-worklog {
-  margin-left: 13px;
-  padding: 9px 12px;
-  border-radius: 9px;
-  background: var(--ae-bg-surface);
-  border: 1px solid var(--ae-border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.t3-worklog--with-text {
-  margin-bottom: 6px;
-}
-
-.t3-worklog-trigger {
-  width: 100%;
-  max-width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 3px 4px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ae-text-secondary);
-  font-size: 13px;
-  cursor: pointer;
-  text-align: left;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-
-.t3-worklog-trigger:hover {
-  background: var(--ae-bg-hover);
-  color: var(--ae-text-primary);
-}
-
-.t3-worklog-trigger--working {
-  color: var(--ae-accent-primary);
 }
 
 .t3-chevron {
@@ -15407,110 +14810,6 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-chevron--open {
   transform: rotate(90deg);
-}
-
-.t3-worklog-summary {
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.t3-worklog-latest {
-  font-size: 12px;
-  color: var(--ae-text-muted);
-  opacity: 0.92;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-.t3-worklog-rail {
-  margin-left: 6px;
-  padding: 6px 0 4px 12px;
-  border-left: 2px solid var(--ae-border-default);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.t3-thought {
-  font-size: 13px;
-  line-height: 1.55;
-  color: var(--ae-text-secondary);
-  padding: 8px 10px;
-  border-radius: 7px;
-  background: var(--ae-bg-elevated);
-  border: 1px solid var(--ae-border-subtle);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.t3-note {
-  font-size: 13px;
-  color: var(--ae-text-secondary);
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.t3-tool-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.t3-tool-item {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.t3-tool-row {
-  align-self: flex-start;
-  max-width: 100%;
-  min-width: 0;
-  display: inline-flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 6px 9px;
-  border: 1px solid var(--ae-border-subtle);
-  border-radius: 6px;
-  background: var(--ae-bg-elevated);
-  color: var(--ae-text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-  text-align: left;
-  overflow: hidden;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-}
-
-.t3-tool-row:hover {
-  background: var(--ae-bg-elevated);
-  border-color: var(--ae-border-default);
-  color: var(--ae-text-primary);
-}
-
-.t3-tool-name {
-  font-weight: 600;
-  color: var(--ae-text-primary);
-  flex-shrink: 0;
-}
-
-.t3-tool-sum {
-  color: var(--ae-text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .t3-working-row {
@@ -16127,11 +15426,6 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-amber-fg);
 }
 
-.msg-line__body {
-  word-break: break-word;
-  white-space: pre-wrap;
-}
-
 .activity-group {
   border-radius: 7px;
   border: 1px solid var(--ae-border-subtle);
@@ -16328,29 +15622,6 @@ async function quickApproveSessionReview(approvalId: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.tool-pill__args {
-  margin: 0;
-  padding: 8px 10px;
-  border-radius: 5px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-subtle);
-  font-size: 11px;
-  color: var(--ae-text-secondary);
-  max-width: 100%;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  overflow-x: hidden;
-}
-
-.msg-line__body {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-  min-width: 0;
-  max-width: 100%;
 }
 
 .msg-line__ts {
@@ -16963,64 +16234,6 @@ async function quickApproveSessionReview(approvalId: string) {
   flex: 1;
   height: 26px;
   font-size: 11.5px;
-}
-
-/* Compact Monochrome Image Attachment Chips */
-.t3-bubble-img-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-bottom: 5px;
-}
-
-.t3-bubble-img-chips:last-child {
-  margin-bottom: 0;
-}
-
-.t3-img-chip {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: var(--ae-bg-sunken);
-  border: 1px solid var(--ae-border-default);
-  color: var(--ae-text-secondary);
-  font-size: 11px;
-  line-height: 1.35;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Inline Queued Bubble Edit & Revoke */
-.t3-turn-meta--queued {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.t3-queued-inline-btn {
-  border: none;
-  background: transparent;
-  color: var(--ae-text-secondary);
-  font-size: 10.5px;
-  font-family: inherit;
-  padding: 1px 4px;
-  border-radius: 4px;
-  cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-.t3-queued-inline-btn:hover {
-  color: var(--ae-text-primary);
-  background: var(--ae-bg-hover);
-}
-
-.t3-queued-inline-btn--danger:hover {
-  color: var(--ae-rose-fg);
-  background: var(--ae-rose-bg);
 }
 
 .t3-queued-edit-form {
@@ -17705,20 +16918,6 @@ async function quickApproveSessionReview(approvalId: string) {
     padding: 14px 12px;
   }
 
-  .t3-agent-body,
-  .t3-agent-actions {
-    padding-left: 4px;
-  }
-
-  .t3-worklog {
-    margin-left: 4px;
-    padding: 6px 8px;
-  }
-
-  .t3-user-bubble {
-    max-width: 88%;
-  }
-
   .t3-composer-shell {
     padding: 4px 10px 10px;
   }
@@ -17855,14 +17054,6 @@ async function quickApproveSessionReview(approvalId: string) {
   .spawn-effort-select {
     height: 40px;
     font-size: 16px;
-  }
-}
-
-@media (hover: none), (pointer: coarse) {
-  .t3-agent-actions,
-  .t3-turn-meta,
-  .t3-agent-ts {
-    opacity: 0.85;
   }
 }
 
