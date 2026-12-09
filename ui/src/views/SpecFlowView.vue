@@ -1120,6 +1120,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
               <SfSpecEditor
                 :title="`${activeBreadcrumb.title} — Context`"
                 :subtitle="activeContextPath ? `Twin layer · ${activeContextPath}` : ''"
+                :doc-key="activeContextPath || ''"
                 placeholder="Agents dump exploration notes, codebase traces, test logs, and progress context here so your spec stays clean. Click here to add manual context or run Explore…"
                 :model-value="sf.activeContextContent"
                 :raw-source-mode="rawSourceMode"
@@ -1148,6 +1149,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
             <SfSpecEditor
               v-else
               :title="activeBreadcrumb.title"
+              :doc-key="activeSpecPath || ''"
               :model-value="sf.activeContent"
               :raw-source-mode="rawSourceMode"
               :comments="activeMeta?.comments ?? []"

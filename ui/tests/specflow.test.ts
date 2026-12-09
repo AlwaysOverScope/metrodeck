@@ -17,6 +17,11 @@ import {
   redoHistory,
   undoHistory,
 } from '../src/utils/historyStack.ts';
+import { splitMarkdownBlocks } from '../src/utils/markdown.ts';
+import {
+  mapVisualOffsetToRawOffset,
+  replaceRenderedSelection,
+} from '../src/utils/obsidianEditor.ts';
 import type { SpecFlowCommentCard } from '../src/types/specflow.ts';
 
 function makeComment(
@@ -182,4 +187,71 @@ test('HistoryStack supports discrete canvas undo/redo, prose coalescing, boundar
   assert.equal(reloaded.present, 'persisted-v1');
   const redone = redoHistory(reloaded)!;
   assert.equal(redone.value, 'persisted-v2');
+});
+
+test('obsidianEditor maps visual click/selection offsets across inline markdown accurately', () => {
+  const line = 'Use **bold** and `code` with [docs](https://example.com) now';
+  // Visible: "Use bold and code with docs now"
+  //           0123456789012345678901234567890
+  assert.equal(mapVisualOffsetToRawOffset(line, 0), 0);
+  // Clicking in the middle of "bold" (visual offset 6 -> "bo|ld")
+  const midBold = mapVisualOffsetToRawOffset(line, 6);
+  assert.equal(line.slice(midBold, midBold + 2), 'ld');
+  // Clicking right after "bold" (visual offset 8) puts caret after closing **
+  const afterBold = mapVisualOffsetToRawOffset(line, 8, { side: 'caret' });
+  assert.equal(line.slice(afterBold, afterBold + 5), ' and ');
+  // Selecting the whole word "bold" (visual 4..8) includes **bold** delimiters cleanly
+  const selStart = mapVisualOffsetToRawOffset(line, 4, { side: 'selection-start' });
+  const selEnd = mapVisualOffsetToRawOffset(line, 8, { side: 'selection-end' });
+  assert.equal(line.slice(selStart, selEnd), '**bold**');
+  // Clicking inside "docs" link (visual 25 -> "do|cs")
+  const midLink = mapVisualOffsetToRawOffset(line, 25);
+  assert.equal(line.slice(midLink, midLink + 2), 'cs');
+});
+
+test('obsidianEditor replaceRenderedSelection deletes single-block and multi-block selections cleanly', () => {
+  const md = [
+    '# Title',
+    '- [ ] First **important** task',
+    '- [ ] Second task item',
+    'Final paragraph line',
+  ].join('\n');
+  const blocks = splitMarkdownBlocks(md);
+
+  // 1. Delete highlighted word inside a single checklist item (visual "important" = 6..15)
+  const r1 = replaceRenderedSelection(blocks, {
+    startBlock: 1,
+    startVisualOffset: 6,
+    endBlock: 1,
+    endVisualOffset: 15,
+  });
+  assert.equal(r1.nextMarkdown.split('\n')[1], '- [ ] First  task');
+  assert.equal(r1.focusBlockIdx, 1);
+  assert.equal(r1.focusCursorPos, 6);
+
+  // 2. Replace highlighted range across multiple blocks (middle of block 1 to middle of block 3)
+  const r2 = replaceRenderedSelection(
+    blocks,
+    {
+      startBlock: 1,
+      startVisualOffset: 6,
+      endBlock: 3,
+      endVisualOffset: 6,
+    },
+    'merged '
+  );
+  assert.equal(r2.nextMarkdown, ['# Title', '- [ ] First merged paragraph line'].join('\n'));
+  assert.equal(r2.focusBlockIdx, 1);
+  assert.equal(r2.focusCursorPos, 'First merged '.length);
+
+  // 3. Delete entire multi-block range starting from col 0 of block 1 through end of block 3
+  const r3 = replaceRenderedSelection(blocks, {
+    startBlock: 1,
+    startVisualOffset: 0,
+    endBlock: 3,
+    endVisualOffset: 20,
+  });
+  assert.equal(r3.nextMarkdown, ['# Title', ''].join('\n'));
+  assert.equal(r3.focusBlockIdx, 1);
+  assert.equal(r3.focusCursorPos, 0);
 });
