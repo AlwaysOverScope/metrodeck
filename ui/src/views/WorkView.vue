@@ -31,10 +31,12 @@ import {
 } from '@/utils/pendingSpawn';
 import {
   buildQueuedPromptNormSet,
+  findQueueItemForText,
   isDuplicateQueuedTranscriptMessage,
   isLocalPendingRepresentedInQueue,
   shouldOptimisticallyQueuePrompt,
 } from '@/utils/chatQueueDedup';
+import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import {
   interruptTagLabel,
   parseUserInterruptMarker,
@@ -1283,106 +1285,31 @@ function openFeedTurnContextMenu(
     specialMessage?: SpecialChatMessage;
   }
 ) {
+  // Never replace a right-click the user made to copy their own selection.
   const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
   if (sel) return;
-  const isSpecial = Boolean(item.specialMessage);
-  const cleanText = isSpecial
-    ? item.specialMessage!.body || item.text
-    : item.role === 'user'
-      ? parseUserMessageParts(item.text, item.images, attachmentBaseUrl.value).text
-      : item.text;
-  const items: ContextMenuItem[] = [];
-
-  if (cleanText) {
-    items.push({
-      id: 'copy-msg',
-      label: isSpecial
-        ? `Copy ${item.specialMessage!.badge}`
-        : item.role === 'user'
-          ? 'Copy Message'
-          : 'Copy Response',
-      icon: 'copy',
-      action: () =>
-        void copyTextWithToast(
-          cleanText,
-          isSpecial ? item.specialMessage!.badge : item.role === 'user' ? 'Message' : 'Response',
-          app.addToast
-        ),
-    });
-    if (item.role === 'user' && !isSpecial) {
-      items.push({
-        id: 'reuse-prompt',
-        label: 'Reuse in Composer',
-        icon: 'edit',
-        action: () => {
-          promptText.value = promptText.value
-            ? `${promptText.value.trimEnd()}\n${cleanText}`
-            : cleanText;
-        },
-      });
-    } else {
-      items.push({
-        id: 'quote-reply',
-        label: 'Quote in Composer',
-        icon: 'quote',
-        action: () => {
-          const excerpt = cleanText
-            .split('\n')
-            .slice(0, 6)
-            .map((line) => `> ${line}`)
-            .join('\n');
-          promptText.value = promptText.value
-            ? `${promptText.value.trimEnd()}\n\n${excerpt}\n\n`
-            : `${excerpt}\n\n`;
-        },
-      });
-    }
-  }
-
-  if (item.role !== 'user' && ((item.calls?.length ?? 0) > 0 || (item.thoughts?.length ?? 0) > 0)) {
-    items.push({
-      id: 'toggle-worklog',
-      label: chatFeedRef.value?.isActivityExpanded(item.id)
-        ? 'Collapse Work Log'
-        : 'Expand Work Log',
-      icon: 'info',
-      separatorBefore: items.length > 0,
-      action: () => chatFeedRef.value?.toggleActivityGroup(item.id),
-    });
-  }
-
-  if (item.role === 'user' && item.queued) {
-    const matched = findMatchingServerQueueItem(item.text);
-    if (matched) {
-      items.push(
-        {
-          id: 'edit-queued',
-          label: 'Edit Queued Prompt',
-          icon: 'edit',
-          separatorBefore: items.length > 0,
-          action: () => startEditQueuedPrompt(matched),
-        },
-        {
-          id: 'revoke-queued',
-          label: 'Revoke Queued Prompt',
-          icon: 'trash',
-          danger: true,
-          action: () => void removeQueuedPrompt(matched),
-        }
-      );
-    }
-  }
-
-  if (items.length === 0) return;
-  openContextMenu(ev, {
-    title: isSpecial
-      ? item.specialMessage!.badge
-      : item.role === 'user'
-        ? 'Message'
-        : activeSession.value?.runtime || 'Assistant',
-    items,
+  // Item set, order and labels live in `buildChatTurnMenu` so SpecFlow's turn menu is the same
+  // menu rather than a second implementation of it.
+  const menu = buildChatTurnMenu<UnifiedQueuedPrompt>(item, {
+    agentLabel: activeSession.value?.runtime,
+    userText: (t) => parseUserMessageParts(t.text, t.images, attachmentBaseUrl.value).text,
+    copy: (text, label) => void copyTextWithToast(text, label, app.addToast),
+    composer: {
+      get: () => promptText.value,
+      set: (next) => {
+        promptText.value = next;
+      },
+    },
+    isActivityExpanded: (id) => Boolean(chatFeedRef.value?.isActivityExpanded(id)),
+    toggleActivity: (id) => chatFeedRef.value?.toggleActivityGroup(id),
+    findQueued: findMatchingServerQueueItem,
+    editQueued: startEditQueuedPrompt,
+    revokeQueued: removeQueuedPrompt,
   });
+  if (!menu) return;
+  openContextMenu(ev, menu);
 }
+
 const recordingVoice = ref(false);
 const voiceProcessing = ref(false);
 const voiceInterim = ref('');
@@ -6143,8 +6070,7 @@ async function revokePendingBubble(commandId: string) {
 }
 
 function findMatchingServerQueueItem(text: string): QueuedPromptItem | null {
-  const norm = normalizePromptText(text);
-  return activeQueuedPrompts.value.find((q) => normalizePromptText(q.prompt) === norm) ?? null;
+  return findQueueItemForText(text, activeQueuedPrompts.value);
 }
 
 let sendingPrompt = false;
