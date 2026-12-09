@@ -828,6 +828,8 @@ const activeProjectIntegrationIds = computed<string[]>(() => {
 
 const selectedKey = ref<string | null>(null);
 const workMode = ref<'chat' | 'tmux'>('chat');
+const selectedTerminalId = ref<string | null>(null);
+const selectedBrowserTabId = ref<string | null>(null);
 
 // Honor `?session=<entity_id>` when jumping directly from a Scratchpad bubble or Runs rail
 watch(
@@ -842,7 +844,7 @@ watch(
       selectSession(match.key);
     }
   },
-  { immediate: true }
+  { immediate: true, flush: 'post' }
 );
 const railOpen = ref(typeof window === 'undefined' ? true : window.innerWidth > 820);
 const RAIL_WIDTH_STORAGE_KEY = 'ae.work.railWidth';
@@ -1682,7 +1684,7 @@ watch(
       void router.replace({ path: route.path, query: {} });
     }
   },
-  { immediate: true }
+  { immediate: true, flush: 'post' }
 );
 
 const activeSession = computed(
@@ -1923,6 +1925,7 @@ function updateLiveInteractivePrompt(
 }
 const isFinalizingResponse = ref(false);
 let finalizingResetTimer: ReturnType<typeof setTimeout> | null = null;
+const qaFreeAnswer = ref('');
 const locallySettledIdleFp = reactive<Record<string, string>>({});
 const suppressNextFinalizingByAgent = new Set<string>();
 const lastFinalizingAtByAgent = new Map<string, number>();
@@ -3511,6 +3514,50 @@ watch(
   { immediate: true }
 );
 
+const pendingPrompts = computed(() => {
+  const s = activeSession.value;
+  if (!s) return [];
+  // Show durable outbox items whenever offline/reconnecting/ambiguous_retry (e.g. subway tunnel)
+  // without flashing transient "queued" bubbles on healthy instant online sends.
+  const isDisconnected =
+    settings.simulatedOffline ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting' ||
+    app.syncState === 'ambiguous_retry';
+  const localTexts = new Set(
+    (s.entityId ? localPendingPrompts[s.entityId] ?? [] : []).map((p) => normalizePromptText(p.text))
+  );
+  const queuedNorms = buildQueuedPromptNormSet(s.entityId ? app.agentQueues[s.entityId] ?? [] : []);
+  const recentDeliveredTexts = new Set(
+    displayMessages.value
+      .slice(-6)
+      .filter((m) => m.role === 'user')
+      .map((m) => normalizePromptText(m.text))
+  );
+  return app.outbox
+    .filter((e) => {
+      if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
+      if (e.command.action.type === 'prompt_agent' && s.entityId) {
+        if (e.command.action.agent_id !== s.entityId) return false;
+        const norm = normalizePromptText(e.command.action.request.prompt);
+        return !localTexts.has(norm) && !queuedNorms.has(norm) && !recentDeliveredTexts.has(norm);
+      }
+      if (e.command.action.type === 'clawtree_send' && s.clawtreeName) {
+        return e.command.action.to === s.clawtreeName;
+      }
+      return false;
+    })
+    .map((e) => {
+      const text =
+        e.command.action.type === 'prompt_agent'
+          ? e.command.action.request.prompt
+          : e.command.action.type === 'clawtree_send'
+            ? e.command.action.message
+            : e.summary;
+      return { id: e.command.command_id, text };
+    });
+});
+
 const isSessionTranscriptLoading = computed(() => {
   const s = activeSession.value;
   if (!s?.entityId) return false;
@@ -3744,50 +3791,6 @@ watch(
     }
   }
 );
-
-const pendingPrompts = computed(() => {
-  const s = activeSession.value;
-  if (!s) return [];
-  // Show durable outbox items whenever offline/reconnecting/ambiguous_retry (e.g. subway tunnel)
-  // without flashing transient "queued" bubbles on healthy instant online sends.
-  const isDisconnected =
-    settings.simulatedOffline ||
-    app.syncState === 'offline' ||
-    app.syncState === 'reconnecting' ||
-    app.syncState === 'ambiguous_retry';
-  const localTexts = new Set(
-    (s.entityId ? localPendingPrompts[s.entityId] ?? [] : []).map((p) => normalizePromptText(p.text))
-  );
-  const queuedNorms = buildQueuedPromptNormSet(s.entityId ? app.agentQueues[s.entityId] ?? [] : []);
-  const recentDeliveredTexts = new Set(
-    displayMessages.value
-      .slice(-6)
-      .filter((m) => m.role === 'user')
-      .map((m) => normalizePromptText(m.text))
-  );
-  return app.outbox
-    .filter((e) => {
-      if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
-      if (e.command.action.type === 'prompt_agent' && s.entityId) {
-        if (e.command.action.agent_id !== s.entityId) return false;
-        const norm = normalizePromptText(e.command.action.request.prompt);
-        return !localTexts.has(norm) && !queuedNorms.has(norm) && !recentDeliveredTexts.has(norm);
-      }
-      if (e.command.action.type === 'clawtree_send' && s.clawtreeName) {
-        return e.command.action.to === s.clawtreeName;
-      }
-      return false;
-    })
-    .map((e) => {
-      const text =
-        e.command.action.type === 'prompt_agent'
-          ? e.command.action.request.prompt
-          : e.command.action.type === 'clawtree_send'
-            ? e.command.action.message
-            : e.summary;
-      return { id: e.command.command_id, text };
-    });
-});
 
 interface BrowserSpeechRecognition {
   lang: string;
@@ -5159,7 +5162,6 @@ const formattedLiveInteractivePrompt = computed(() => {
   };
 });
 
-const qaFreeAnswer = ref('');
 const submittingInteractive = ref(false);
 const recentlyAnsweredBanner = ref<{
   agentId: string;
@@ -6928,7 +6930,6 @@ const LOCAL_SESSION_HOST_IDS = new Set([
 
 // Unified Workspace VM Terminals (live SSH / local shells shown directly inside VM folders & focus stage)
 const wsTerminals = ref<VmTerminalSession[]>([]);
-const selectedTerminalId = ref<string | null>(null);
 const spawningWsTerminalHostId = ref<string | null>(null);
 
 const activeProjectWsTerminals = computed<VmTerminalSession[]>(() => {
@@ -7079,7 +7080,6 @@ function handleWorkspaceTerminalStatus(id: string, status: 'running' | 'exited')
 }
 
 // Built-in Desktop Browser Preview Tabs (core.browser MCP extension + manual preview)
-const selectedBrowserTabId = ref<string | null>(null);
 const showOpenBrowserModal = ref(false);
 const browserUrlDraft = ref('http://localhost:5173');
 const browserTitleDraft = ref('');
