@@ -9,7 +9,7 @@ import type { NoteTreeEntry } from '@/types/protocol';
 const props = defineProps<{
   mode: 'specs' | 'agents';
   selectedAgentId: string | null;
-  activeDrawer: 'inbox' | 'contracts' | 'memory' | 'routing' | null;
+  activeDrawer: 'inbox' | 'contracts' | 'memory' | 'routing' | 'history' | null;
 }>();
 
 const emit = defineEmits<{
