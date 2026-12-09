@@ -115,10 +115,37 @@ fn sleeper_process() {
 }
 
 #[cfg(unix)]
+/// True when `child` is still running after a settling window.
+///
+/// Used for the "must KEEP running" assertions, where waiting a fixed moment and then looking
+/// is exactly the right question.
 fn is_alive(child: &mut Child) -> bool {
     thread::sleep(Duration::from_millis(600));
     matches!(child.try_wait(), Ok(None))
 }
+
+/// True when `child` exits within `timeout`.
+///
+/// Used for the "must STOP" assertions. Sampling once after a fixed sleep made those flaky:
+/// shutdown is not instantaneous, so on a loaded CI runner a process that was on its way out
+/// still looked alive at the 600ms mark and the test failed. Poll until it actually exits.
+fn exits_within(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => return false,
+            // Already reaped, or the handle is unusable: either way it is not running.
+            Err(_) => return true,
+        }
+    }
+}
+
+/// How long a stop is allowed to take before we call it a failure rather than slowness.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn json(text: &str) -> serde_json::Value {
     serde_json::from_str(text).expect("valid JSON config")
@@ -382,7 +409,10 @@ fn stop_only_touches_app_managed_core() {
 
     stop_app_managed(&DaemonSupervisorConfig::default());
 
-    assert!(!is_alive(&mut managed), "app-managed Core must stop");
+    assert!(
+        exits_within(&mut managed, SHUTDOWN_TIMEOUT),
+        "app-managed Core must stop"
+    );
     assert!(is_alive(&mut foreign), "a daemon the user started elsewhere must survive");
     let _ = foreign.kill();
 }
@@ -399,7 +429,10 @@ fn shutdown_on_quit_respects_host_mode() {
 
     save_config(&DaemonSupervisorConfig { host_mode: false, ..Default::default() }).unwrap();
     shutdown_owned_daemon();
-    assert!(!is_alive(&mut core), "default: quitting the app stops Core");
+    assert!(
+        exits_within(&mut core, SHUTDOWN_TIMEOUT),
+        "default: quitting the app stops Core"
+    );
 }
 
 #[test]
