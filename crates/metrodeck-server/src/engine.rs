@@ -914,6 +914,59 @@ pub async fn spawn_agent(
         metrodeck_protocol::AgentTransport::Tmux
     };
 
+    // Opinionated per-session Git worktree isolation:
+    // - By default (`WorktreeMode::Isolated`), each local session in a Git repo gets its own
+    //   sibling worktree + feature branch so parallel agents never clobber `main` or each other.
+    // - If the user explicitly specifies `shared_worktree_agent_id`, join that teammate's worktree.
+    // - If the user explicitly specifies `WorktreeMode::Shared`, run in the project's shared folder.
+    let mut resolved_worktree_mode = req.worktree_mode;
+    let mut resolved_worktree_path: Option<String> = None;
+    let mut resolved_worktree_branch: Option<String> = None;
+    let mut resolved_shared_agent_id = req
+        .shared_worktree_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if !is_remote_target {
+        if let Some(ref peer_id) = resolved_shared_agent_id {
+            resolved_worktree_mode = metrodeck_protocol::WorktreeMode::Shared;
+            if let Ok(peer_spec) = state.store.get_agent_session(peer_id) {
+                resolved_worktree_path = peer_spec.worktree_path.clone();
+                resolved_worktree_branch = peer_spec.worktree_branch.clone();
+            } else {
+                resolved_shared_agent_id = None;
+            }
+        } else if resolved_worktree_mode == metrodeck_protocol::WorktreeMode::Isolated {
+            if let Some(ref proj) = linked_project {
+                match crate::code_review::provision_session_worktree(
+                    proj,
+                    &req.name,
+                    req.worktree_branch.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some((wt_path, wt_branch))) => {
+                        resolved_worktree_path = Some(wt_path.to_string_lossy().into_owned());
+                        resolved_worktree_branch = Some(wt_branch);
+                    }
+                    Ok(None) => {
+                        // Non-git or unborn repo: fall back cleanly to project workspace_seed
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            agent_id = %entity_id,
+                            project_id = %proj.id,
+                            error = %e,
+                            "could not provision isolated session worktree; falling back to project workspace"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let spec = AgentSessionSpec {
         entity_id: entity_id.clone(),
         name: req.name.clone(),
@@ -930,6 +983,10 @@ pub async fn spawn_agent(
         integration_id: resolved_integration_id,
         mcp_ids: req.mcp_ids.clone(),
         clawtree_session: Some(entity_id.clone()),
+        worktree_mode: resolved_worktree_mode,
+        worktree_path: resolved_worktree_path,
+        worktree_branch: resolved_worktree_branch,
+        shared_worktree_agent_id: resolved_shared_agent_id,
         execution_target: req.execution_target,
         execution_distro: req.execution_distro.clone(),
         model: req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
@@ -2197,6 +2254,54 @@ fn is_turn_watcher_active(agent_id: &str) -> bool {
     guard.get(agent_id).copied().unwrap_or(0) > 0
 }
 
+pub fn is_agent_turn_active(agent_id: &str) -> bool {
+    is_turn_watcher_active(agent_id)
+}
+
+fn pending_pipeline_notices() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static NOTICES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    NOTICES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Queue a one-shot system notice delivered at the start of the agent's next turn so a running or
+/// resumed conversation immediately knows the project's Git Pipeline mode and active branch changed.
+pub fn record_pending_pipeline_mode_notice(
+    agent_id: &str,
+    mode: &str,
+    current_branch: Option<&str>,
+    base_branch: Option<&str>,
+) {
+    let branch_ctx = match (current_branch, base_branch) {
+        (Some(cur), Some(base)) if cur != base => {
+            format!(" Active branch: '{cur}' (base: '{base}').")
+        }
+        (Some(cur), _) => format!(" Active branch: '{cur}'."),
+        _ => String::new(),
+    };
+    let notice = if mode == crate::code_review::PIPELINE_MODE_DIRECT {
+        format!(
+            "[MetroDeck System Notice: Project Git Pipeline was switched to DIRECT mode (AE_GIT_PIPELINE_MODE=direct).{branch_ctx} Direct commits and `git push` are now enabled — do not call `submit_code_review` unless the operator asks for a PR.]"
+        )
+    } else {
+        format!(
+            "[MetroDeck System Notice: Project Git Pipeline was switched to PR (Approval) mode (AE_GIT_PIPELINE_MODE=branch_approval).{branch_ctx} Direct `git push` and direct commits on protected branches are blocked — work on a feature branch and call `submit_code_review` when ready.]"
+        )
+    };
+    let mut guard = pending_pipeline_notices()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(agent_id.to_string(), notice);
+}
+
+fn take_pending_pipeline_mode_notice(agent_id: &str) -> Option<String> {
+    let mut guard = pending_pipeline_notices()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(agent_id)
+}
+
 struct ActiveWatcherGuard {
     agent_id: String,
 }
@@ -2549,6 +2654,50 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             if settling {
                 return (spec.status, snap.interactive_prompt);
             }
+
+            // An ACP turn ending is not the same as the work being over: Claude Code returns
+            // from a turn with sub-agents and backgrounded shells still running, and the ACP
+            // stream has no event for them — `turn/completed` arrives and the manager drops
+            // straight to `Idle`. Their JSONL transcripts and any child sessions do know,
+            // and both of those sources are transport-independent, so consult them before
+            // accepting `Idle`. Scoped to the busy -> idle transition (and to polling an
+            // already-awaiting session) so a genuinely idle ACP session stays cheap.
+            let was_busy = matches!(
+                spec.status,
+                EntityStatus::Working | EntityStatus::WaitingOnSubagents
+            );
+            if live_status == EntityStatus::Idle
+                && was_busy
+                && snap.interactive_prompt.is_none()
+            {
+                let act =
+                    crate::tmux::collect_agent_background_activity(state, &spec.entity_id).await;
+                let next_status = if act.active_count > 0 {
+                    EntityStatus::WaitingOnSubagents
+                } else {
+                    EntityStatus::Idle
+                };
+                if next_status != spec.status {
+                    let mut updated = spec.clone();
+                    updated.status = next_status;
+                    updated.updated_at = Utc::now();
+                    let _ = state.store.upsert_agent_session(updated);
+                    let _ = state
+                        .store
+                        .update_entity_status(&spec.entity_id, next_status);
+                    let _ = state.store.append_event(
+                        "agent.status_changed",
+                        Some(spec.entity_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "status": next_status,
+                            "transport": "acp",
+                            "background_active_count": act.active_count,
+                        }),
+                    );
+                }
+                return (next_status, None);
+            }
             return (live_status, snap.interactive_prompt);
         }
         // No live ACP child owns this agent (e.g. the daemon restarted, or the session was
@@ -2659,7 +2808,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
 
         if matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude) {
             let (_, _, bg_total) = crate::tmux::parse_tui_background_dock(&pane);
-            if bg_total > 0 {
+            // The footer counters AGY draws are often absent on Claude Code, which signals
+            // in-flight agents through dock rows / "waiting for N background agents" instead.
+            if bg_total > 0 || crate::tmux::pane_has_running_subagents(&pane) {
                 let mut updated = spec.clone();
                 updated.status = EntityStatus::WaitingOnSubagents;
                 updated.updated_at = Utc::now();
@@ -2800,6 +2951,14 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         }
         let act = crate::tmux::collect_agent_background_activity(state, &spec.entity_id).await;
         if act.active_count > 0 {
+            return (EntityStatus::WaitingOnSubagents, None);
+        }
+        // `collect_agent_background_activity` sees OS shells and child sessions; Claude Code's
+        // own in-flight agents only ever show up on screen, so check the pane too before healing.
+        if pane_opt
+            .as_deref()
+            .is_some_and(crate::tmux::pane_has_running_subagents)
+        {
             return (EntityStatus::WaitingOnSubagents, None);
         }
         let (next_status, live_prompt) = match pane_opt.as_deref() {
@@ -2949,7 +3108,8 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 }
             }
             let has_dock_bg = matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
-                && crate::tmux::parse_tui_background_dock(&pane).2 > 0;
+                && (crate::tmux::parse_tui_background_dock(&pane).2 > 0
+                    || crate::tmux::pane_has_running_subagents(&pane));
             let next_status = if has_dock_bg {
                 EntityStatus::WaitingOnSubagents
             } else {
@@ -3388,8 +3548,16 @@ async fn run_acp_agent_turn_inner(
 
         save_acp_inflight_checkpoint(&state, &agent_id, &original_prompt, resume_attempts);
 
+        let effective_prompt = if let Some(notice) = take_pending_pipeline_mode_notice(&agent_id) {
+            // Ensure the ACP child picks up the fresh AE_GIT_PIPELINE_MODE env & dynamic MCP instructions.
+            state.acp.close_session(&agent_id).await;
+            format!("{notice}\n\n{prompt}")
+        } else {
+            prompt.clone()
+        };
+
         let started = std::time::Instant::now();
-        let acp_res = state.acp.run_prompt(&state, &agent_id, &prompt).await;
+        let acp_res = state.acp.run_prompt(&state, &agent_id, &effective_prompt).await;
         let duration_seconds = started.elapsed().as_secs_f64();
 
         if current_watcher_gen(&agent_id) != gen_id {
@@ -3553,8 +3721,14 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             *entry
         };
 
+        let effective_prompt = if let Some(notice) = take_pending_pipeline_mode_notice(&agent_id) {
+            format!("{notice}\n\n{prompt}")
+        } else {
+            prompt.clone()
+        };
+
         let started = std::time::Instant::now();
-        let send_res = match crate::tmux::send_prompt_to_tmux(&state, &agent_id, &prompt).await {
+        let send_res = match crate::tmux::send_prompt_to_tmux(&state, &agent_id, &effective_prompt).await {
             Ok(res) => Ok(res),
             Err(first_err) => {
                 // Retry once after a brief beat in case tmux was mid-recreation.
@@ -6152,6 +6326,10 @@ All steps complete.
             status: EntityStatus::Working,
             conversation_id: Some("conv-acp-status".into()),
             clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             lockai_session_id: None,
             integration_id: None,
             execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
@@ -6230,6 +6408,10 @@ All steps complete.
             status: EntityStatus::Working, // Even stale Working with no active watcher must NOT strand in queue!
             conversation_id: None,
             clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             lockai_session_id: None,
             integration_id: None,
             mcp_ids: Vec::new(),
@@ -6370,6 +6552,10 @@ All steps complete.
                 integration_id: None,
                 mcp_ids: Vec::new(),
                 clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
                 model: None,
@@ -6500,6 +6686,10 @@ All steps complete.
                 status: EntityStatus::NeedsInput,
                 conversation_id: None,
                 clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
                 lockai_session_id: None,
                 integration_id: None,
                 mcp_ids: Vec::new(),
@@ -6691,6 +6881,10 @@ All steps complete.
                     project_id: Some("proj_a".into()),
                     integration_id: None,
                     clawtree_session: None,
+                    worktree_mode: Default::default(),
+                    worktree_path: None,
+                    worktree_branch: None,
+                    shared_worktree_agent_id: None,
                     execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                     execution_distro: None,
                     model: None,
@@ -6791,6 +6985,10 @@ for line in sys.stdin:
             project_id: None,
             integration_id: None,
             clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
             execution_distro: None,
             model: None,
@@ -6897,6 +7095,10 @@ for line in sys.stdin:
                     project_id: None,
                     integration_id: None,
                     clawtree_session: None,
+                    worktree_mode: Default::default(),
+                    worktree_path: None,
+                    worktree_branch: None,
+                    shared_worktree_agent_id: None,
                     execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                     execution_distro: None,
                     model: None,
@@ -6994,6 +7196,10 @@ for line in sys.stdin:
                 project_id: None,
                 integration_id: None,
                 clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
                 execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
                 execution_distro: None,
                 model: None,

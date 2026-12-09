@@ -286,9 +286,44 @@ function isTableSeparator(line: string): boolean {
   return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
 }
 
+/**
+ * Rendered HTML shared across every `AeMarkdown` instance, keyed by source text.
+ *
+ * `renderMarkdownSource` below is a pure function of `props.text` — it reads no other prop and
+ * no reactive state — so the same input always yields the same markup. Without this, switching
+ * to a session re-parsed every message in its window from scratch, which is the bulk of what
+ * made a switch feel heavy. A per-instance `computed` cannot help there: the instances are new.
+ *
+ * Bounded and evicted oldest-first (Map preserves insertion order) so a long session cannot
+ * grow this without limit.
+ */
+const RENDER_CACHE_LIMIT = 400;
+const renderCache = new Map<string, string>();
+
+function cachedRender(src: string): string {
+  const hit = renderCache.get(src);
+  if (hit !== undefined) {
+    // Refresh recency so hot messages survive eviction.
+    renderCache.delete(src);
+    renderCache.set(src, hit);
+    return hit;
+  }
+  const html = renderMarkdownSource(src);
+  renderCache.set(src, html);
+  if (renderCache.size > RENDER_CACHE_LIMIT) {
+    const oldest = renderCache.keys().next().value;
+    if (oldest !== undefined) renderCache.delete(oldest);
+  }
+  return html;
+}
+
 const renderedHtml = computed(() => {
   const src = (props.text || '').replace(/\r\n/g, '\n');
   if (!src.trim()) return '';
+  return cachedRender(src);
+});
+
+function renderMarkdownSource(src: string): string {
 
   const lines = src.split('\n');
   const html: string[] = [];
@@ -568,7 +603,7 @@ const renderedHtml = computed(() => {
   closeLists();
 
   return html.join('');
-});
+}
 
 watch(renderedHtml, () => {
   void nextTick(updateTableOverflowFlags);
@@ -618,7 +653,7 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-p) {
-  margin: 0 0 15px;
+  margin: 0 0 18px;
   min-width: 0;
   max-width: 100%;
 }
@@ -626,10 +661,27 @@ watch(renderedHtml, () => {
 .ae-md :deep(.md-list + .md-p),
 .ae-md :deep(.md-code-wrap + .md-p),
 .ae-md :deep(.md-table-block + .md-p) {
-  margin-top: 16px;
+  margin-top: 22px;
 }
 
 .ae-md :deep(.md-p:last-child) {
+  margin-bottom: 0;
+}
+
+/* The looser rhythm is for gaps *between* blocks; it must not turn into padding around the
+   message itself, so the outermost blocks give their outer margins back. */
+.ae-md :deep(.md-list:first-child),
+.ae-md :deep(.md-code-wrap:first-child),
+.ae-md :deep(.md-quote:first-child),
+.ae-md :deep(.md-table-block:first-child),
+.ae-md :deep(.md-hr:first-child) {
+  margin-top: 0;
+}
+
+.ae-md :deep(.md-code-wrap:last-child),
+.ae-md :deep(.md-quote:last-child),
+.ae-md :deep(.md-table-block:last-child),
+.ae-md :deep(.md-hr:last-child) {
   margin-bottom: 0;
 }
 
@@ -637,7 +689,7 @@ watch(renderedHtml, () => {
   font-weight: 650;
   line-height: 1.38;
   letter-spacing: -0.01em;
-  margin: 22px 0 10px;
+  margin: 28px 0 12px;
   color: var(--ae-text-primary);
 }
 
@@ -662,7 +714,7 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-list) {
-  margin: 8px 0 14px;
+  margin: 14px 0 18px;
   padding-left: 22px;
   min-width: 0;
   max-width: 100%;
@@ -686,7 +738,7 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-list--nested) {
-  margin: 8px 0 4px;
+  margin: 10px 0 6px;
   padding-left: 20px;
   list-style-type: disc;
 }
@@ -756,7 +808,7 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-code-wrap) {
-  margin: 10px 0;
+  margin: 18px 0;
   max-width: 100%;
   min-width: 0;
   border-radius: 8px;
@@ -797,7 +849,7 @@ watch(renderedHtml, () => {
 }
 
 .ae-md :deep(.md-quote) {
-  margin: 8px 0;
+  margin: 16px 0;
   padding: 9px 14px;
   border-radius: 0 7px 7px 0;
   border-left: 3px solid var(--ae-md-quote-border);
@@ -822,11 +874,11 @@ watch(renderedHtml, () => {
 .ae-md :deep(.md-hr) {
   border: none;
   border-top: 1px solid var(--ae-border-subtle);
-  margin: 12px 0;
+  margin: 22px 0;
 }
 
 .ae-md :deep(.md-table-block) {
-  margin: 10px 0;
+  margin: 18px 0;
   width: 100%;
   max-width: 100%;
   min-width: 0;

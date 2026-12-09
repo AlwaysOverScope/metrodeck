@@ -533,6 +533,30 @@ const activeProject = computed(() => app.activeProject);
 const bgActivityByAgent = reactive<Record<string, AgentBackgroundActivity>>({});
 
 // Project-scoped sessions (all sessions linked to activeProject; if no projects exist, show unscoped)
+/**
+ * Stable rail ordering.
+ *
+ * The rail used to sort by status, so a session hopped to the top the moment it started working
+ * or asked for input — and back down when it went idle. Rows moved under the pointer and the list
+ * never looked the same twice. Instead, every session keeps the slot it first appeared in; status
+ * is still obvious from the dot and the state label, which don't require moving anything.
+ *
+ * Ranks are never reclaimed: a session that briefly vanishes during a sync blip returns to its
+ * own slot rather than being shoved to the bottom.
+ */
+const sessionOrderRank = new Map<string, number>();
+let nextSessionOrderRank = 0;
+
+function rememberSessionOrder(key: string): void {
+  if (!sessionOrderRank.has(key)) {
+    sessionOrderRank.set(key, nextSessionOrderRank++);
+  }
+}
+
+function sessionOrderOf(key: string): number {
+  return sessionOrderRank.get(key) ?? Number.MAX_SAFE_INTEGER;
+}
+
 const sessions = computed<UnifiedSession[]>(() => {
   const pid = activeProject.value?.id ?? null;
   const out: UnifiedSession[] = [];
@@ -608,12 +632,18 @@ const sessions = computed<UnifiedSession[]>(() => {
     });
   }
 
-  const order: ClawtreeStatus[] = ['needs_input', 'working', 'waiting_on_subagents', 'idle'];
+  // Claim slots in a deterministic pass (never inside the comparator, whose call order the
+  // engine is free to choose) so first-seen order is reproducible.
+  for (const s of out) {
+    rememberSessionOrder(s.key);
+  }
+
   return out.sort((a, b) => {
+    // Orchestrators stay pinned above workers — a role never changes, so this can't cause a jump.
     const aOrch = app.isOrchestratorRole(a.role);
     const bOrch = app.isOrchestratorRole(b.role);
     if (aOrch !== bOrch) return aOrch ? -1 : 1;
-    return order.indexOf(a.status) - order.indexOf(b.status);
+    return sessionOrderOf(a.key) - sessionOrderOf(b.key);
   });
 });
 
@@ -1408,6 +1438,7 @@ onUnmounted(() => {
 // Support deep-linking from Ops Dashboard & Project VMs Manager:
 //   /?project=<id>&agent=<entityId>&mode=chat|tmux
 //   /?project=<id>&newSessionHost=<hostOrInfraId>
+//   /?quickSpawn=claude|agy|codex[&spicy=1]
 //   /?project=<id>&terminal=<terminalId>
 //   /?project=<id>&openVmTerminal=<hostOrInfraId>
 watch(
@@ -1419,9 +1450,21 @@ watch(
       route.query.newSessionHost,
       route.query.terminal,
       route.query.openVmTerminal,
+      route.query.quickSpawn,
+      route.query.spicy,
       sessions.value,
     ] as const,
-  ([qProject, qAgent, qMode, qNewSessionHost, qTerminal, qOpenVmTerminal, list]) => {
+  ([
+    qProject,
+    qAgent,
+    qMode,
+    qNewSessionHost,
+    qTerminal,
+    qOpenVmTerminal,
+    qQuickSpawn,
+    qSpicy,
+    list,
+  ]) => {
     const projId = typeof qProject === 'string' && qProject.trim() ? qProject.trim() : null;
     const agentId = typeof qAgent === 'string' && qAgent.trim() ? qAgent.trim() : null;
     const newSessionHost =
@@ -1430,8 +1473,22 @@ watch(
     const openVmTerminalHost =
       typeof qOpenVmTerminal === 'string' && qOpenVmTerminal.trim() ? qOpenVmTerminal.trim() : null;
     const mode = qMode === 'tmux' || qMode === 'chat' ? qMode : null;
+    const quickSpawnRt =
+      qQuickSpawn === 'claude' || qQuickSpawn === 'agy' || qQuickSpawn === 'codex'
+        ? qQuickSpawn
+        : null;
 
-    if (!projId && !agentId && !mode && !newSessionHost && !termId && !openVmTerminalHost) return;
+    if (
+      !projId &&
+      !agentId &&
+      !mode &&
+      !newSessionHost &&
+      !termId &&
+      !openVmTerminalHost &&
+      !quickSpawnRt
+    ) {
+      return;
+    }
 
     if (projId && app.activeProject?.id !== projId && app.projects.some((p) => p.id === projId)) {
       app.setActiveProject(projId);
@@ -1440,6 +1497,14 @@ watch(
 
     if (mode) {
       workMode.value = mode;
+    }
+
+    // Lets the command palette start a session without needing WorkView to already be mounted —
+    // the watcher fires whenever this view appears, so there is no race to lose the request to.
+    if (quickSpawnRt) {
+      void router.replace({ path: route.path, query: {} });
+      void quickSpawn(quickSpawnRt, qSpicy === '1');
+      return;
     }
 
     if (newSessionHost) {
@@ -2030,6 +2095,91 @@ function isSessionPreviewLoading(s: UnifiedSession): boolean {
   if (isClientOffline()) return false;
   if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return false;
   return true;
+}
+
+/**
+ * Everything the rail needs to draw one session row, computed once per data change.
+ *
+ * The template used to call ~25 helpers per row per render — `sessionEnvBadge` five times,
+ * `queuedCountForAgent` four, `sessionPendingReviewCount` three — and several of those scan
+ * `managedInfras`, `outbox` or `approvals` end to end. Because WorkView re-renders on every
+ * keystroke (the composer binds `promptText`) and on every transcript poll, that was hundreds
+ * of array walks a second with nothing to show for them.
+ *
+ * Draft text is deliberately NOT in here: it changes on every keypress, and folding it in would
+ * invalidate the whole map exactly as often as the old code recomputed it. The template reads
+ * `sessionDraftPreview()` separately, which is a single property read.
+ */
+interface SessionRowView {
+  completed: boolean;
+  dotClass: string;
+  stateLabel: string;
+  stateClass: string;
+  tooltip: string;
+  isOrchestrator: boolean;
+  isDefaultTarget: boolean;
+  envBadge: { label: string; title: string; tone: 'win' | 'wsl' | 'vm' } | null;
+  queuedCount: number;
+  reviewCount: number;
+  preview: { role: string; snippet: string } | null;
+  previewLoading: boolean;
+  skeletonWidth: string;
+  timing: SessionResponseTiming | null;
+}
+
+function sessionRowStateLabel(s: UnifiedSession, completed: boolean): string {
+  if (s.pending) return 'starting';
+  if (s.status === 'working') return 'working';
+  if (s.status === 'needs_input') return 'input';
+  if (s.status === 'waiting_on_subagents') return 'waiting';
+  return completed ? 'done' : s.runtime;
+}
+
+const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
+  const defaultTargetId = projectDefaultSessionId.value;
+  const out = new Map<string, SessionRowView>();
+  for (const s of sessions.value) {
+    const completed = isCompleted(s);
+    out.set(s.key, {
+      completed,
+      dotClass: statusDotClass(s.status, completed),
+      stateLabel: sessionRowStateLabel(s, completed),
+      stateClass: completed ? 'state-text--completed' : `state-text--${s.status}`,
+      tooltip: sessionRowTooltip(s),
+      isOrchestrator: app.isOrchestratorRole(s.role),
+      isDefaultTarget: Boolean(s.entityId && s.entityId === defaultTargetId),
+      envBadge: sessionEnvBadge(s),
+      queuedCount: app.queuedCountForAgent(s.entityId),
+      reviewCount: sessionPendingReviewCount(s.entityId),
+      preview: sessionPreviewFor(s),
+      previewLoading: isSessionPreviewLoading(s),
+      skeletonWidth: sessionSkeletonWidth(s.key),
+      timing: sessionLastResponseTiming(s),
+    });
+  }
+  return out;
+});
+
+const FALLBACK_ROW_VIEW: SessionRowView = {
+  completed: false,
+  dotClass: 'sdot--idle',
+  stateLabel: '',
+  stateClass: 'state-text--idle',
+  tooltip: '',
+  isOrchestrator: false,
+  isDefaultTarget: false,
+  envBadge: null,
+  queuedCount: 0,
+  reviewCount: 0,
+  preview: null,
+  previewLoading: false,
+  skeletonWidth: '64%',
+  timing: null,
+};
+
+/** O(1) lookup — safe to call several times while rendering a row. */
+function rowView(key: string): SessionRowView {
+  return sessionRowViews.value.get(key) ?? FALLBACK_ROW_VIEW;
 }
 
 async function prefetchSessionPreviews() {
@@ -2748,42 +2898,65 @@ function cancelBottomSettle() {
   bottomSettleRafId = null;
 }
 
-function settleStreamToBottom(key: string | null, deadlineMs = 900) {
+function settleStreamToBottom(key: string | null) {
   if (!key || typeof requestAnimationFrame !== 'function') return;
   cancelBottomSettle();
-  const startedAt = nowMonotonicMs();
-  let lastHeight = -1;
-  let stableFrames = 0;
-
-  const step = () => {
+  bottomSettleRafId = requestAnimationFrame(() => {
     bottomSettleRafId = null;
-    // Any of these means the user moved on (or took over) — stop fighting them.
     if (selectedKey.value !== key) return;
-    if (!isWorkViewActive.value || workMode.value !== 'chat') return;
-    if (activeVmTerminal.value || activeBrowserTab.value) return;
-    if (isStreamTouching || !isUserNearBottom.value) return;
-    if (pendingScrollRestoreKey) return;
-
-    const el = streamEl.value;
-    if (!isStreamDomLive(el)) return;
-
-    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (maxScroll - el.scrollTop > 1) {
-      applyProgrammaticScroll(el, maxScroll, true, key, true);
-    }
-
-    if (el.scrollHeight === lastHeight) {
-      stableFrames += 1;
-    } else {
-      stableFrames = 0;
-      lastHeight = el.scrollHeight;
-    }
-    if (stableFrames >= 3 || nowMonotonicMs() - startedAt > deadlineMs) return;
-    bottomSettleRafId = requestAnimationFrame(step);
-  };
-
-  bottomSettleRafId = requestAnimationFrame(step);
+    pinStreamToBottomIfFollowing();
+  });
 }
+
+/**
+ * Re-pin to the newest message, if that is still where the reader is meant to be.
+ *
+ * Every guard here is a reason to leave the scroll position alone: the user moved to another
+ * session, took the keyboard elsewhere, is dragging, scrolled up, or a restore is mid-flight.
+ */
+function pinStreamToBottomIfFollowing() {
+  if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+  if (activeVmTerminal.value || activeBrowserTab.value) return;
+  if (isStreamTouching || !isUserNearBottom.value) return;
+  if (pendingScrollRestoreKey) return;
+
+  const el = streamEl.value;
+  if (!isStreamDomLive(el)) return;
+
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+  if (maxScroll - el.scrollTop <= 1) return;
+  applyProgrammaticScroll(el, maxScroll, true, selectedKey.value, true);
+}
+
+/**
+ * Keep the view glued to the newest message while the feed is still growing.
+ *
+ * The time-boxed loop this replaces could not win against `content-visibility: auto` on
+ * `.t3-turn`. Offscreen turns report `contain-intrinsic-size` (96px) until the browser actually
+ * renders them, so a fresh session's `scrollHeight` is a large underestimate — 75 turns guess
+ * ~7200px where the truth may be 30000px. Scrolling to that guessed bottom renders the turns
+ * around it, their real heights land, `scrollHeight` jumps, and the bottom moves further away.
+ * Each pass only renders about a viewport's worth, so a long transcript needs many passes and
+ * the old 900ms budget ran out partway — leaving the reader stranded near the top. That is why
+ * it only happened "sometimes": short sessions converged, long ones did not.
+ *
+ * Driving this off the observed size instead means it re-pins exactly as many times as the
+ * content actually grows, with no deadline to lose to. Pinning changes `scrollTop`, never the
+ * content box, so this cannot feed itself — only genuine growth schedules another pass.
+ */
+const streamFeedEl = ref<HTMLElement | null>(null);
+let streamResizeObserver: ResizeObserver | null = null;
+
+function observeStreamFeed(el: HTMLElement | null) {
+  streamResizeObserver?.disconnect();
+  if (!el || typeof ResizeObserver === 'undefined') return;
+  streamResizeObserver = new ResizeObserver(() => pinStreamToBottomIfFollowing());
+  streamResizeObserver.observe(el);
+}
+
+// The feed element is swapped out whenever the stage shows the skeleton or the welcome card,
+// so follow the ref rather than observing once on mount.
+watch(streamFeedEl, (el) => observeStreamFeed(el), { immediate: true });
 
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
@@ -3892,6 +4065,12 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
 
+  if (e.key === 'Escape' && showHotkeyHelp.value) {
+    e.preventDefault();
+    showHotkeyHelp.value = false;
+    return;
+  }
+
   if (e.key === 'Escape' && (sessionCtxMenu.value || vmTermCtxMenu.value || vmFolderCtxMenu.value)) {
     e.preventDefault();
     closeSessionContextMenu();
@@ -3955,7 +4134,10 @@ function onKeyDown(e: KeyboardEvent) {
     !showVoicePopover.value &&
     !showRenameModal.value &&
     !showNotesDrawer.value &&
-    !inspectingResource.value
+    !inspectingResource.value &&
+    // This handler is capture-phase, so without this an Escape meant to dismiss the command
+    // palette would kill a running turn on its way there.
+    !app.commandPaletteOpen
   ) {
     e.preventDefault();
     void interruptActiveSession(activeSession.value.entityId);
@@ -3966,6 +4148,68 @@ function onKeyDown(e: KeyboardEvent) {
     e.preventDefault();
     railOpen.value = !railOpen.value;
     return;
+  }
+
+  // --- Session hotkeys ---
+  // Alt-chords work even mid-sentence, because switching sessions while composing is the one
+  // thing you want constantly. Everything else is a bare key and only fires when you are not
+  // typing, which is how ClawTree's sidebar keys feel without stealing characters here.
+  if (e.altKey && !e.ctrlKey && !e.metaKey) {
+    const k = e.key.toLowerCase();
+    if (k === 'arrowdown' || k === 'j') {
+      e.preventDefault();
+      stepSession(1);
+      return;
+    }
+    if (k === 'arrowup' || k === 'k') {
+      e.preventDefault();
+      stepSession(-1);
+      return;
+    }
+  }
+
+  if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (anyOverlayOpen()) return;
+
+  switch (e.key) {
+    case 'c':
+    case 'C':
+      e.preventDefault();
+      void quickSpawn('claude', e.shiftKey);
+      return;
+    case 'a':
+    case 'A':
+      e.preventDefault();
+      void quickSpawn('agy', e.shiftKey);
+      return;
+    case 'x':
+    case 'X':
+      e.preventDefault();
+      void quickSpawn('codex', e.shiftKey);
+      return;
+    case 'n':
+      e.preventDefault();
+      openSpawnModal();
+      return;
+    case 'r':
+      if (!activeSession.value?.entityId) return;
+      e.preventDefault();
+      openRenameModal(activeSession.value);
+      return;
+    case 'j':
+      e.preventDefault();
+      stepSession(1);
+      return;
+    case 'k':
+      e.preventDefault();
+      stepSession(-1);
+      return;
+    case '?':
+      e.preventDefault();
+      showHotkeyHelp.value = !showHotkeyHelp.value;
+      return;
+    default:
+      break;
   }
 
   if (isVoiceExtensionEnabled.value && activeSession.value && matchesHotkeyDown(e, settings.voiceHotkey)) {
@@ -3985,6 +4229,56 @@ function onKeyDown(e: KeyboardEvent) {
     }
   }
 }
+
+const showHotkeyHelp = ref(false);
+
+/** Bare keys must never steal a character from a field the user is typing into. */
+function isTypingTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.closest !== 'function') return false;
+  if (el.isContentEditable) return true;
+  return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
+}
+
+/** Any modal/drawer owns the keyboard while it is up. */
+function anyOverlayOpen(): boolean {
+  return Boolean(
+    app.commandPaletteOpen ||
+      showSpawnModal.value ||
+      showProjectModal.value ||
+      showResourceModal.value ||
+      showHookGitModal.value ||
+      showRenameModal.value ||
+      showSecurityModal.value ||
+      showVoicePopover.value ||
+      showNotesDrawer.value ||
+      lightboxImageUrl.value ||
+      inspectingResource.value ||
+      sessionCtxMenu.value ||
+      vmTermCtxMenu.value ||
+      vmFolderCtxMenu.value
+  );
+}
+
+/** Rows for the `?` cheat sheet. An empty `keys` marks a section heading. */
+const HOTKEY_HELP_ROWS: Array<{ keys: string; label: string }> = [
+  { keys: '', label: 'Start a session' },
+  { keys: 'C', label: 'Claude Code' },
+  { keys: 'A', label: 'Gemini AGY' },
+  { keys: 'X', label: 'Codex' },
+  { keys: 'Shift + C / A / X', label: 'Same, but Spicy (unrestricted, one-off)' },
+  { keys: 'N', label: 'New session panel (pick machine, security…)' },
+  { keys: '', label: 'Move around' },
+  { keys: 'Ctrl / ⌘ + K', label: 'Command palette — search everything' },
+  { keys: 'Alt + ↑ / ↓', label: 'Previous / next session (works while typing)' },
+  { keys: 'J / K', label: 'Next / previous session' },
+  { keys: 'Ctrl + \\', label: 'Toggle the session rail' },
+  { keys: '', label: 'This session' },
+  { keys: 'R', label: 'Rename' },
+  { keys: 'Esc', label: 'Interrupt the current turn' },
+  { keys: 'Enter', label: 'Send  ·  Ctrl + Enter sends past a running turn' },
+  { keys: '?', label: 'Show or hide this list' },
+];
 
 function onKeyUp(e: KeyboardEvent) {
   if (!isWorkViewActive.value) return;
@@ -4267,6 +4561,8 @@ onUnmounted(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
   cancelBottomSettle();
+  streamResizeObserver?.disconnect();
+  streamResizeObserver = null;
   isStreamTouching = false;
   streamTouchDraggedUp = false;
   stopRailResize();
@@ -4291,10 +4587,6 @@ onUnmounted(() => {
     clearTimeout(draftTimer);
     draftTimer = null;
   }
-  if (draftPreviewTimer) {
-    clearTimeout(draftPreviewTimer);
-    draftPreviewTimer = null;
-  }
   clearHeaderLongPress();
   activeTranscriptAbort?.abort();
   activeTranscriptAbort = null;
@@ -4314,53 +4606,38 @@ function lsDraftKey(sessionKey: string): string {
 }
 
 /**
- * Reactive mirror of `draftCache`, used for the unsent-draft line in the session rail.
- * `draftCache` itself stays a plain object so keystrokes don't re-render every row; this copy
- * is updated on a short debounce, which reads as instant but costs one render per pause.
+ * Draft text mirrored out of `draftCache` for the session rail's second line.
+ *
+ * Written straight through on every keystroke. An earlier debounce here was pointless: the
+ * composer binds `promptText` with `v-model`, so WorkView's render function already reruns on
+ * every keypress — delaying this write saved no work and only made the rail lag the caret.
+ *
+ * Mutated in place rather than replaced. `ref` wraps the object in a reactive proxy, so a
+ * single-key write is enough to refresh the rail without allocating a copy per keystroke.
  */
 const draftPreviewByKey = ref<Record<string, string>>({});
-let draftPreviewTimer: ReturnType<typeof setTimeout> | null = null;
 
-function applyDraftPreview(sessionKey: string, text: string) {
+function setDraftPreview(sessionKey: string, text: string) {
   const trimmed = text.trim();
   const current = draftPreviewByKey.value[sessionKey] ?? '';
   if (current === trimmed) return;
-  const next = { ...draftPreviewByKey.value };
   if (trimmed) {
-    next[sessionKey] = trimmed;
+    draftPreviewByKey.value[sessionKey] = trimmed;
   } else {
-    delete next[sessionKey];
+    delete draftPreviewByKey.value[sessionKey];
   }
-  draftPreviewByKey.value = next;
-}
-
-function setDraftPreview(sessionKey: string, text: string, immediate = false) {
-  if (draftPreviewTimer) {
-    clearTimeout(draftPreviewTimer);
-    draftPreviewTimer = null;
-  }
-  if (immediate) {
-    applyDraftPreview(sessionKey, text);
-    return;
-  }
-  draftPreviewTimer = setTimeout(() => {
-    draftPreviewTimer = null;
-    applyDraftPreview(sessionKey, text);
-  }, 140);
 }
 
 /** Surface drafts saved by an earlier visit so their sessions show them before being opened. */
 function hydrateDraftPreviewsFromStorage() {
   try {
-    const next: Record<string, string> = { ...draftPreviewByKey.value };
     for (let i = 0; i < localStorage.length; i += 1) {
       const lsKey = localStorage.key(i);
       if (!lsKey?.startsWith(DRAFT_LS_PREFIX)) continue;
       const sessionKey = lsKey.slice(DRAFT_LS_PREFIX.length);
       const text = (localStorage.getItem(lsKey) ?? '').trim();
-      if (sessionKey && text) next[sessionKey] = text;
+      if (sessionKey && text) draftPreviewByKey.value[sessionKey] = text;
     }
-    draftPreviewByKey.value = next;
   } catch {
     // ignore storage errors
   }
@@ -4378,7 +4655,7 @@ function readSyncDraft(sessionKey: string): string | undefined {
     const raw = localStorage.getItem(lsDraftKey(sessionKey));
     if (raw !== null) {
       draftCache[sessionKey] = raw;
-      setDraftPreview(sessionKey, raw, true);
+      setDraftPreview(sessionKey, raw);
       return raw;
     }
   } catch {
@@ -4394,7 +4671,7 @@ function flushDraftSync(sessionKey: string | null | undefined, text: string) {
     draftTimer = null;
   }
   draftCache[sessionKey] = text;
-  setDraftPreview(sessionKey, text, true);
+  setDraftPreview(sessionKey, text);
   try {
     if (text) {
       localStorage.setItem(lsDraftKey(sessionKey), text);
@@ -4429,7 +4706,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
   suppressDraftWatch = true;
   promptText.value = syncDraft ?? '';
   suppressDraftWatch = false;
-  setDraftPreview(nextKey, syncDraft ?? '', true);
+  setDraftPreview(nextKey, syncDraft ?? '');
   void nextTick(() => autoResizeComposer());
 
   if (syncDraft === undefined) {
@@ -4437,7 +4714,7 @@ watch(selectedKey, async (nextKey, prevKey) => {
     if (seq !== draftLoadSeq || selectedKey.value !== nextKey) return;
     if (loaded && promptText.value === '') {
       draftCache[nextKey] = loaded;
-      setDraftPreview(nextKey, loaded, true);
+      setDraftPreview(nextKey, loaded);
       try {
         localStorage.setItem(lsDraftKey(nextKey), loaded);
       } catch {
@@ -4459,19 +4736,23 @@ watch(promptText, (val) => {
   const sessionKey = selectedKey.value;
   draftCache[sessionKey] = val;
   setDraftPreview(sessionKey, val);
-  try {
-    if (val) {
-      localStorage.setItem(lsDraftKey(sessionKey), val);
-    } else {
-      localStorage.removeItem(lsDraftKey(sessionKey));
-    }
-  } catch {
-    // ignore
-  }
+  // `draftCache` and the rail are already up to date; the two persisted mirrors are only there
+  // to survive a reload, so they are debounced together. localStorage in particular is a
+  // synchronous, disk-backed write — doing it per keystroke janked the caret on long drafts.
+  // `flushDraftSync` still writes both immediately on session switch, send, and unmount.
   const idbKey = `work:${sessionKey}`;
   if (draftTimer) clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {
     draftTimer = null;
+    try {
+      if (val) {
+        localStorage.setItem(lsDraftKey(sessionKey), val);
+      } else {
+        localStorage.removeItem(lsDraftKey(sessionKey));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
     void durableStorage.saveDraft(idbKey, val);
   }, 200);
 });
@@ -5987,7 +6268,14 @@ function projectSessionCount(projectId: string): number {
 const isSessionActivelyWorking = computed(() => {
   const s = activeSession.value;
   if (!s || s.status !== 'working') return false;
-  if (feedItems.value.length === 0 && pendingPrompts.value.length === 0) return false;
+  // An empty feed deliberately does NOT suppress this. It used to, and that produced the exact
+  // case it was meant to avoid: a session that is genuinely working but has not produced output
+  // yet — switched into before its transcript loaded, or spawned with an `initial_prompt` whose
+  // first tool call runs for a while — rendered the idle welcome card with no indicator at all.
+  // The gate was also self-defeating: the welcome card hides itself when `isSessionRunning`, so
+  // an empty feed forced this to false, which forced the welcome card back on. "We don't know
+  // yet" is already handled by `isSessionTranscriptLoading`, which owns the skeleton branch
+  // ahead of both.
   if (
     s.entityId &&
     locallySettledIdleFp[s.entityId] &&
@@ -5997,6 +6285,33 @@ const isSessionActivelyWorking = computed(() => {
     return false;
   }
   return true;
+});
+
+/**
+ * The agent's own turn is over, but agents or shells it launched are still running.
+ *
+ * Deliberately NOT folded into `isSessionActivelyWorking`: the two answer different questions.
+ * ClawTree draws this state with its own muted spinner yet treats the session as ready for a
+ * message — the CLI is sitting at its input prompt, so a follow-up goes straight in rather than
+ * queueing behind a turn that already finished.
+ */
+const isSessionAwaitingBackgroundWork = computed(() => {
+  const s = activeSession.value;
+  if (!s || s.status !== 'waiting_on_subagents') return false;
+  // A stale `waiting_on_subagents` whose background list has since come back empty is just idle.
+  const bg = s.entityId ? bgActivityByAgent[s.entityId] : undefined;
+  return !bg || bg.active_count > 0;
+});
+
+/** Anything that should keep a spinner on screen: the agent's own turn, or work it awaits. */
+const isSessionRunning = computed(
+  () => isSessionActivelyWorking.value || isSessionAwaitingBackgroundWork.value
+);
+
+/** How many background shells / subagents the active session is still waiting on. */
+const awaitingBackgroundCount = computed(() => {
+  const id = activeSession.value?.entityId;
+  return id ? (bgActivityByAgent[id]?.active_count ?? 0) : 0;
 });
 
 function statusDotClass(st: ClawtreeStatus, completed = false) {
@@ -6205,6 +6520,7 @@ const spawnForm = reactive({
   target_key: 'local',
   sandbox_id: '',
   workspace_seed: '',
+  worktree_choice: 'isolated',
   initial_prompt: '',
   security_profile: DEFAULT_SECURITY_PROFILE as SecurityProfileId,
   execution_target: 'native' as SessionExecutionTarget,
@@ -7055,11 +7371,19 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
 
   // Detect when the UI is connected to (or showing offline cached state from) a remote managed
   // machine (e.g. homelab). Sessions native to that daemon have infraId = null / hostId =
-  // 'local-default', so they MUST stay under that VM/machine's folder both online AND offline!
+  // 'local-default', so they MUST stay under that VM/machine's folder both online AND offline,
+  // while a live localhost daemon keeps its own dedicated machine folder!
+  const isOfflineNow =
+    isClientOffline() ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting' ||
+    app.syncState === 'ambiguous_retry';
   const effectiveServerUrl = (
-    (!isLocalhostUrl(settings.serverUrl) && settings.serverUrl) ||
-    app.lastConnectedServerUrl ||
-    settings.serverUrl
+    isOfflineNow
+      ? (!isLocalhostUrl(settings.serverUrl) && settings.serverUrl) ||
+        app.lastConnectedServerUrl ||
+        settings.serverUrl
+      : settings.serverUrl || app.lastConnectedServerUrl
   )
     .trim()
     .replace(/\/+$/, '')
@@ -7081,14 +7405,12 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
     managedInfras: app.managedInfras,
     infraLiveEndpoints: app.infraLiveEndpoints,
     isLocalhost: isLocalhostUrl,
+    isOffline: isOfflineNow,
   });
 
   const seededVmFolderIds = folders.filter((f) => f.kind === 'vm').map((f) => f.hostId);
-  const isOfflineNow =
-    isClientOffline() ||
-    app.syncState === 'offline' ||
-    app.syncState === 'reconnecting' ||
-    app.syncState === 'ambiguous_retry';
+  const localMachineFolderName =
+    app.localInfra?.tailscale?.dns_name?.split('.')[0]?.trim() || 'Local PC';
 
   const ensureNativeDaemonFolder = () => {
     const fallbackVmId = resolveFallbackVmFolderId({
@@ -7118,7 +7440,7 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
     if (isRemoteServer && serverHostname) {
       return ensureFolder('local-workspace', serverHostname, 'local', 'vm');
     }
-    return ensureFolder('local-workspace', 'Local', 'local', 'local');
+    return ensureFolder('local-workspace', localMachineFolderName, 'local', 'local');
   };
 
   // 2. Group all project agentic sessions into their matching VM folder (or connected machine)
@@ -7188,45 +7510,79 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
   const seenInfraIds = new Set<string>();
   const out: SpawnTargetOption[] = [];
 
-  // Android cannot run local agent CLIs (Claude/Codex/Gemini) locally — only include
-  // the desktop daemon target on desktop, or on mobile when actively connected to a PC daemon
-  // that isn't already represented in managedInfras (like Homelab Daemon).
+  // Only offer the active daemon as a "Local PC" target when actually connected to localhost.
+  // When pointed at a remote daemon (e.g. homelab), avoid showing a misleading "Local PC" entry
+  // that would silently spawn on the remote server instead of the user's own PC!
   const serverUrlNormalized = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
-  const serverMatchesManagedInfra = app.managedInfras.some(
-    (m) =>
-      m.mode !== 'local_hosted' &&
-      m.id !== 'local-pc' &&
-      (m.endpoint.trim().replace(/\/+$/, '').toLowerCase() === serverUrlNormalized ||
-        (m.endpoints ?? []).some(
-          (e) => e.url.trim().replace(/\/+$/, '').toLowerCase() === serverUrlNormalized
-        ))
-  );
-  const hasDesktopDaemon =
-    !isAndroidMobile.value ||
-    (app.syncState === 'live_sse' &&
-      Boolean(hostEnv.value?.daemon_os) &&
-      !serverMatchesManagedInfra);
+  const isConnectedToRemoteServer =
+    Boolean(serverUrlNormalized) && !isLocalhostUrl(serverUrlNormalized);
+  const connectedRemoteForSpawn = resolveConnectedRemoteInfra({
+    serverUrl: settings.serverUrl,
+    lastConnectedServerUrl: app.lastConnectedServerUrl,
+    lastConnectedInfraId: app.lastConnectedInfraId,
+    localInfraNodeName: app.localInfra?.tailscale?.dns_name?.split('.')[0] ?? null,
+    managedInfras: app.managedInfras,
+    infraLiveEndpoints: app.infraLiveEndpoints,
+    isLocalhost: isLocalhostUrl,
+    isOffline: false,
+  });
+  const serverMatchesManagedInfra =
+    Boolean(connectedRemoteForSpawn) ||
+    app.managedInfras.some(
+      (m) =>
+        m.mode !== 'local_hosted' &&
+        m.id !== 'local-pc' &&
+        (m.endpoint.trim().replace(/\/+$/, '').toLowerCase() === serverUrlNormalized ||
+          (m.endpoints ?? []).some(
+            (e) => e.url.trim().replace(/\/+$/, '').toLowerCase() === serverUrlNormalized
+          ))
+    );
+  const showLocalDaemonTarget = !isAndroidMobile.value && !isConnectedToRemoteServer;
+  const showSwitchToLocalTarget =
+    isTauriRuntime() && !isAndroidMobile.value && isConnectedToRemoteServer;
+  const showUnlistedRemoteHostTarget =
+    isConnectedToRemoteServer &&
+    !serverMatchesManagedInfra &&
+    (!isAndroidMobile.value || (app.syncState === 'live_sse' && Boolean(hostEnv.value?.daemon_os)));
 
-  if (hasDesktopDaemon) {
-    const localDetail =
-      hostEnv.value?.daemon_os === 'wsl'
+  if (showLocalDaemonTarget || showUnlistedRemoteHostTarget) {
+    const localMachineLabel =
+      app.localInfra?.tailscale?.dns_name?.split('.')[0]?.trim() || 'Local PC';
+    const remoteHostLabel = shortHostFromEndpoint(settings.serverUrl) || 'Host Daemon';
+    const localDetail = isConnectedToRemoteServer
+      ? 'Connected Daemon'
+      : hostEnv.value?.daemon_os === 'wsl'
         ? `WSL${hostEnv.value.current_wsl_distro ? ` · ${hostEnv.value.current_wsl_distro}` : ''}`
         : hostEnv.value?.daemon_os === 'windows'
           ? 'Windows'
-          : isAndroidMobile.value
-            ? 'Remote Daemon'
+          : hostEnv.value?.daemon_os === 'macos'
+            ? 'macOS'
             : 'Local Daemon';
     out.push({
       key: 'local',
       kind: 'local',
       targetRole: 'local',
       id: 'local-pc',
-      label: isAndroidMobile.value ? 'Host Daemon' : 'Local PC',
+      label: isConnectedToRemoteServer ? remoteHostLabel : localMachineLabel,
       detail: localDetail,
       isOffline: false,
       isDefault:
         !isAndroidMobile.value &&
+        !isConnectedToRemoteServer &&
         (!proj?.default_infra_id || proj.default_infra_id === 'local-pc'),
+    });
+  }
+
+  if (showSwitchToLocalTarget) {
+    out.push({
+      key: 'switch-local',
+      kind: 'local',
+      targetRole: 'local',
+      id: 'local-pc',
+      label: 'This Machine',
+      detail: 'Local Daemon (127.0.0.1:8420)',
+      isOffline: false,
+      isDefault: false,
     });
   }
 
@@ -7773,12 +8129,44 @@ const selectedSpawnRuntimeTitle = computed(
 const spawnOptionsSummary = computed(() => {
   const parts: string[] = [];
   if (spawnForm.name.trim()) parts.push(spawnForm.name.trim());
+  if (spawnForm.worktree_choice === 'shared') {
+    parts.push('shared folder');
+  } else if (spawnForm.worktree_choice.startsWith('agent:')) {
+    const peerId = spawnForm.worktree_choice.slice('agent:'.length);
+    const peer = app.agents.find((a) => a.entity_id === peerId);
+    parts.push(`shared w/ ${peer?.name || peerId.slice(0, 8)}`);
+  } else {
+    parts.push('own worktree');
+  }
   if (spawnSeedShortLabel.value) parts.push(spawnSeedShortLabel.value);
   const effort = spawnForm.claude_effort || spawnForm.agy_effort;
   if (effort) parts.push(effort);
   if (spawnForm.initial_prompt.trim()) parts.push('prompt');
   if (settings.useAcpMode) parts.push('acp');
   return parts.join(' · ');
+});
+
+const shareableWorktreeSessions = computed(() => {
+  const pid = activeProject.value?.id;
+  return app.agents.filter(
+    (a) => (!pid || a.project_id === pid) && Boolean(a.worktree_path)
+  );
+});
+
+const activeSessionWorktreeInfo = computed<{
+  branch: string;
+  path: string;
+  shared: boolean;
+} | null>(() => {
+  const eid = activeSession.value?.entityId;
+  if (!eid) return null;
+  const spec = app.agents.find((a) => a.entity_id === eid);
+  if (!spec?.worktree_path && !spec?.worktree_branch) return null;
+  return {
+    branch: spec.worktree_branch || 'worktree',
+    path: spec.worktree_path || '',
+    shared: spec.worktree_mode === 'shared',
+  };
 });
 
 function integrationsForRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
@@ -7819,7 +8207,14 @@ function nextDefaultSessionName(): string {
   );
 }
 
-function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
+/**
+ * Populate `spawnForm` with the defaults a new session would start from: last-used agent and
+ * security profile, the project's preferred machine, and a workspace seed resolved for it.
+ *
+ * Split out of `openSpawnModal` so a keyboard quick-spawn can reuse exactly the same resolution
+ * without ever showing the panel — that one-keypress path is the whole point.
+ */
+function prepareSpawnDefaults(seedOverride?: string, targetKeyOverride?: string) {
   spawnForm.name = nextDefaultSessionName();
   spawnForm.role = 'worker';
   spawnForm.integration_id = '';
@@ -7888,6 +8283,11 @@ function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
   spawnForm.initial_prompt = '';
   spawnForm.customRuntime = '';
   spawnForm.security_profile = loadPreferredSecurityProfile();
+  // Reset alongside the other per-spawn fields (#39 added it but left it out). It is held only
+  // in memory with no preference key behind it, so without this a one-off "shared" pick in the
+  // panel silently carried into the next spawn — including a keyboard one, where there is no UI
+  // to notice it in.
+  spawnForm.worktree_choice = 'isolated';
   spawnForm.execution_target = 'native';
   spawnForm.execution_distro = usableWslDistros.value[0] ?? '';
   if (!hostEnv.value) {
@@ -7908,10 +8308,47 @@ function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
   }
   showSpawnOptions.value = false;
   spawningRuntime.value = null;
+}
+
+function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
+  prepareSpawnDefaults(seedOverride, targetKeyOverride);
   showSpawnModal.value = true;
 }
 
-async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
+/**
+ * Start a session in one keypress, with no panel: last-used machine and security profile,
+ * chosen agent, go. `spicy` overrides the profile for the throwaway-sandbox case.
+ *
+ * Deliberately does not touch the stored security preference — a one-off Spicy run should not
+ * silently become the default for every session you start afterwards.
+ */
+async function quickSpawn(rt: 'agy' | 'claude' | 'codex' | 'custom', spicy = false) {
+  if (spawningRuntime.value) return;
+  prepareSpawnDefaults();
+  selectedSpawnRuntime.value = rt;
+  // Passed as an override rather than written into `spawnForm`: that field is watched and
+  // persisted to localStorage on change, so assigning 'spicy' there would save it as the new
+  // default the moment it was set. Restoring it afterwards is not enough — if WorkView unmounts
+  // mid-spawn (navigate away right after pressing the key) the restoring write never runs and
+  // every later session silently starts unrestricted.
+  await spawnWithRuntime(rt, spicy ? 'spicy' : undefined);
+}
+
+/** Move the selection through the rail in the order it is drawn. */
+function stepSession(delta: 1 | -1) {
+  const list = sessions.value;
+  if (list.length === 0) return;
+  const cur = list.findIndex((x) => x.key === selectedKey.value);
+  // No current selection: enter from whichever end the user is moving towards.
+  const next = cur === -1 ? (delta > 0 ? 0 : list.length - 1) : cur + delta;
+  if (next < 0 || next >= list.length) return;
+  selectSession(list[next].key);
+}
+
+async function spawnWithRuntime(
+  rt: 'agy' | 'claude' | 'codex' | 'custom',
+  profileOverride?: SecurityProfileId
+) {
   if (spawningRuntime.value) return;
 
   const target = selectedSpawnTarget.value;
@@ -7933,6 +8370,22 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
   }
 
   spawningRuntime.value = rt;
+
+  // If the Desktop app is currently connected to a remote daemon (e.g. homelab) and the user
+  // chose "This Machine", start/attach to the bundled local daemon (127.0.0.1:8420) first so the
+  // session genuinely spawns on this PC while keeping remote machines federated alongside it.
+  if (target.key === 'switch-local') {
+    const switched = await app.switchToLocalDesktopDaemon(activeProject.value?.id ?? null);
+    if (!switched.ok) {
+      spawningRuntime.value = null;
+      app.addToast(
+        'danger',
+        'Could not start local daemon',
+        switched.error || 'Ensure MetroDeck Core is installed in Settings → Setup.'
+      );
+      return;
+    }
+  }
 
   const runtime: AgentRuntime =
     rt === 'custom' ? { custom: spawnForm.customRuntime.trim() || 'shell' } : rt;
@@ -7981,7 +8434,18 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
         ? spawnForm.agy_effort.trim() || null
         : null;
 
-  const permissionMode = selectedSecurityProfile.value.permissionMode;
+  // An override applies to this spawn only and never reaches `spawnForm`, whose
+  // `security_profile` is watched and persisted — see `quickSpawn`.
+  const permissionMode = (
+    profileOverride ? securityProfile(profileOverride) : selectedSecurityProfile.value
+  ).permissionMode;
+  const isSharedWithAgent = spawnForm.worktree_choice.startsWith('agent:');
+  const sharedAgentId = isSharedWithAgent
+    ? spawnForm.worktree_choice.slice('agent:'.length)
+    : null;
+  const worktreeMode =
+    spawnForm.worktree_choice === 'shared' || isSharedWithAgent ? 'shared' : 'isolated';
+
   const spawnPayload = {
     name: chosenName,
     runtime,
@@ -8004,6 +8468,8 @@ async function spawnWithRuntime(rt: 'agy' | 'claude' | 'codex' | 'custom') {
     model: chosenModel,
     effort: chosenEffort,
     transport: (settings.useAcpMode ? 'acp' : 'tmux') as 'acp' | 'tmux',
+    worktree_mode: worktreeMode as 'isolated' | 'shared',
+    shared_worktree_agent_id: sharedAgentId,
   };
 
   // Register the session in the rail and focus it *before* the round-trip so the click feels
@@ -8597,43 +9063,43 @@ async function quickApproveSessionReview(approvalId: string) {
                   class="session-row"
                   :class="{
                     'session-row--active': !activeVmTerminal && !activeBrowserTab && selectedKey === s.key,
-                    'session-row--completed': isCompleted(s),
-                    'session-row--orchestrator': app.isOrchestratorRole(s.role),
+                    'session-row--completed': rowView(s.key).completed,
+                    'session-row--orchestrator': rowView(s.key).isOrchestrator,
                   }"
-                  :title="sessionRowTooltip(s)"
+                  :title="rowView(s.key).tooltip"
                   @click="selectSession(s.key)"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
                 >
                   <div class="session-row__top">
-                    <span class="sdot" :class="statusDotClass(s.status, isCompleted(s))" />
+                    <span class="sdot" :class="rowView(s.key).dotClass" />
                     <span class="session-row__name">{{ s.label }}</span>
                     <span
-                      v-if="app.isOrchestratorRole(s.role)"
+                      v-if="rowView(s.key).isOrchestrator"
                       class="orch-badge mono"
                       title="Project Orchestrator"
                     >
                       orch
                     </span>
                     <span
-                      v-else-if="s.entityId && s.entityId === projectDefaultSessionId"
+                      v-else-if="rowView(s.key).isDefaultTarget"
                       class="default-target-badge mono"
                       title="Default quick-send session"
                     >
                       def
                     </span>
                     <span
-                      v-if="sessionEnvBadge(s) && !(folder.kind === 'vm' && sessionEnvBadge(s)?.tone === 'vm')"
+                      v-if="rowView(s.key).envBadge && !(folder.kind === 'vm' && rowView(s.key).envBadge?.tone === 'vm')"
                       class="env-badge mono"
-                      :class="`env-badge--${sessionEnvBadge(s)?.tone}`"
-                      :title="sessionEnvBadge(s)?.title"
+                      :class="`env-badge--${rowView(s.key).envBadge?.tone}`"
+                      :title="rowView(s.key).envBadge?.title"
                     >
-                      {{ sessionEnvBadge(s)?.label }}
+                      {{ rowView(s.key).envBadge?.label }}
                     </span>
                     <span
-                      v-if="app.queuedCountForAgent(s.entityId) > 0"
+                      v-if="rowView(s.key).queuedCount > 0"
                       class="queue-pill-mini mono"
-                      :title="`${app.queuedCountForAgent(s.entityId)} queued message(s)`"
-                      :aria-label="`${app.queuedCountForAgent(s.entityId)} queued messages`"
+                      :title="`${rowView(s.key).queuedCount} queued message(s)`"
+                      :aria-label="`${rowView(s.key).queuedCount} queued messages`"
                     >
                       <svg viewBox="0 0 12 12" width="9" height="9" fill="none" aria-hidden="true">
                         <path
@@ -8643,32 +9109,17 @@ async function quickApproveSessionReview(approvalId: string) {
                           stroke-linecap="round"
                         />
                       </svg>
-                      <span>{{ app.queuedCountForAgent(s.entityId) }}</span>
+                      <span>{{ rowView(s.key).queuedCount }}</span>
                     </span>
                     <span
-                      v-if="sessionPendingReviewCount(s.entityId) > 0"
+                      v-if="rowView(s.key).reviewCount > 0"
                       class="review-pill-mini mono"
-                      :title="`${sessionPendingReviewCount(s.entityId)} pending code review(s)`"
+                      :title="`${rowView(s.key).reviewCount} pending code review(s)`"
                     >
-                      PR {{ sessionPendingReviewCount(s.entityId) }}
+                      PR {{ rowView(s.key).reviewCount }}
                     </span>
-                    <span
-                      class="session-row__state mono"
-                      :class="isCompleted(s) ? 'state-text--completed' : `state-text--${s.status}`"
-                    >
-                      {{
-                        s.pending
-                          ? 'starting'
-                          : s.status === 'working'
-                            ? 'working'
-                            : s.status === 'needs_input'
-                              ? 'input'
-                              : s.status === 'waiting_on_subagents'
-                                ? 'waiting'
-                                : isCompleted(s)
-                                  ? 'done'
-                                  : s.runtime
-                      }}
+                    <span class="session-row__state mono" :class="rowView(s.key).stateClass">
+                      {{ rowView(s.key).stateLabel }}
                     </span>
                   </div>
                   <div class="session-row__preview">
@@ -8681,22 +9132,19 @@ async function quickApproveSessionReview(approvalId: string) {
                         {{ sessionDraftPreview(s) }}
                       </span>
                     </template>
-                    <template v-else-if="sessionPreviewFor(s)">
-                      <span v-if="sessionPreviewFor(s)?.role === 'user'" class="preview-you">You:</span>
-                      <span class="session-row__preview-text">{{ sessionPreviewFor(s)?.snippet }}</span>
+                    <template v-else-if="rowView(s.key).preview">
+                      <span v-if="rowView(s.key).preview?.role === 'user'" class="preview-you">You:</span>
+                      <span class="session-row__preview-text">{{ rowView(s.key).preview?.snippet }}</span>
                     </template>
                     <span
-                      v-else-if="isSessionPreviewLoading(s)"
+                      v-else-if="rowView(s.key).previewLoading"
                       class="session-row__skeleton"
-                      :style="{ width: sessionSkeletonWidth(s.key) }"
+                      :style="{ width: rowView(s.key).skeletonWidth }"
                       aria-hidden="true"
                     />
                     <span v-else class="session-row__preview-empty">No messages yet</span>
-                    <span
-                      v-if="sessionLastResponseTiming(s)"
-                      class="session-row__timing mono"
-                    >
-                      {{ sessionLastResponseTiming(s)!.hoverShort }}
+                    <span v-if="rowView(s.key).timing" class="session-row__timing mono">
+                      {{ rowView(s.key).timing!.hoverShort }}
                     </span>
                   </div>
                 </button>
@@ -9076,6 +9524,22 @@ async function quickApproveSessionReview(approvalId: string) {
             <span class="stage-mode-swap-dot" />
             <span>{{ workMode === 'chat' ? 'Chat' : 'Tmux' }}</span>
           </button>
+
+          <!-- Active session worktree badge -->
+          <span
+            v-if="activeSessionWorktreeInfo"
+            class="stage-worktree-pill mono stage-desktop-only"
+            :class="{ 'stage-worktree-pill--shared': activeSessionWorktreeInfo.shared }"
+            :title="`${activeSessionWorktreeInfo.shared ? 'Shared worktree' : 'Isolated git worktree'}: ${activeSessionWorktreeInfo.path}`"
+          >
+            <svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true">
+              <circle cx="4.5" cy="3.8" r="1.5" stroke="currentColor" stroke-width="1.3" />
+              <circle cx="4.5" cy="12.2" r="1.5" stroke="currentColor" stroke-width="1.3" />
+              <circle cx="11.5" cy="6.2" r="1.5" stroke="currentColor" stroke-width="1.3" />
+              <path d="M4.5 5.3v5.4M6 11.4c2.8-.6 5.5-1.5 5.5-3.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+            </svg>
+            <span class="stage-worktree-pill__branch">{{ activeSessionWorktreeInfo.branch }}</span>
+          </span>
 
           <!-- Compact MCPs quick-manage button for active session -->
           <button
@@ -9739,7 +10203,7 @@ async function quickApproveSessionReview(approvalId: string) {
               v-else-if="
                 feedItems.length === 0 &&
                 pendingPrompts.length === 0 &&
-                !isSessionActivelyWorking
+                !isSessionRunning
               "
               class="stream-welcome"
             >
@@ -9751,7 +10215,7 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
             </div>
 
-          <div v-else class="stream-feed">
+          <div v-else ref="streamFeedEl" class="stream-feed">
             <div v-if="activeTranscriptPagination.hasMore" class="t3-load-older-bar">
               <button
                 type="button"
@@ -9996,11 +10460,27 @@ async function quickApproveSessionReview(approvalId: string) {
               </template>
             </div>
 
-            <div v-if="isSessionActivelyWorking" class="t3-working-row">
-              <span class="sdot sdot--blue sdot--working" />
-              <span>{{ activeSession.runtime }} is working…</span>
+            <div
+              v-if="isSessionRunning"
+              class="t3-working-row"
+              :class="{ 't3-working-row--awaiting': isSessionAwaitingBackgroundWork }"
+            >
+              <span
+                class="sdot"
+                :class="
+                  isSessionAwaitingBackgroundWork
+                    ? 'sdot--violet sdot--pulse'
+                    : 'sdot--blue sdot--working'
+                "
+              />
+              <span v-if="isSessionAwaitingBackgroundWork">
+                Waiting on
+                {{ awaitingBackgroundCount > 0 ? awaitingBackgroundCount : '' }}
+                background {{ awaitingBackgroundCount === 1 ? 'job' : 'jobs' }}…
+              </span>
+              <span v-else>{{ activeSession.runtime }} is working…</span>
               <button
-                v-if="activeSession.entityId"
+                v-if="activeSession.entityId && !isSessionAwaitingBackgroundWork"
                 type="button"
                 class="t3-interrupt-link"
                 :disabled="interrupting"
@@ -10008,6 +10488,15 @@ async function quickApproveSessionReview(approvalId: string) {
                 @click="interruptActiveSession()"
               >
                 {{ interrupting ? 'Stopping…' : 'Esc to interrupt' }}
+              </button>
+              <button
+                v-else-if="activeSession.entityId"
+                type="button"
+                class="t3-interrupt-link"
+                title="Show background shells & subagents"
+                @click="showBgPanel = true; void fetchBackgroundActivity(activeSession.entityId, false)"
+              >
+                View
               </button>
             </div>
             <div
@@ -11559,6 +12048,15 @@ async function quickApproveSessionReview(approvalId: string) {
               <span class="mono muted">{{ selectedSpawnTarget.detail }}</span>
             </div>
 
+            <div
+              v-if="selectedSpawnTarget.key === 'switch-local'"
+              class="spawn-step__hint muted"
+              style="font-size: 11.5px; margin-top: 4px"
+            >
+              Starts your local MetroDeck daemon (<code>127.0.0.1:8420</code>) so this session runs
+              on your machine while keeping remote machines connected via peer federation.
+            </div>
+
             <!-- Offline warning for an unreachable remote machine -->
             <div v-if="selectedSpawnInfraOffline" class="spawn-offline-warn">
               <span><strong>{{ selectedSpawnInfraOffline.label }}</strong> is offline</span>
@@ -11808,6 +12306,24 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
 
               <div class="ae-field">
+                <label class="ae-label">Git Worktree</label>
+                <select v-model="spawnForm.worktree_choice" class="ae-input">
+                  <option value="isolated">Own worktree &amp; branch (isolated — recommended)</option>
+                  <option value="shared">Shared project folder (work directly in main)</option>
+                  <option
+                    v-for="peer in shareableWorktreeSessions"
+                    :key="peer.entity_id"
+                    :value="`agent:${peer.entity_id}`"
+                  >
+                    Share worktree with {{ peer.name || peer.entity_id }} ({{ peer.worktree_branch || 'worktree' }})
+                  </option>
+                </select>
+                <span class="muted" style="font-size: 11px">
+                  Git repos default to a separate per-session worktree so parallel agents don't collide. Pick Shared only when collaborating in one worktree.
+                </span>
+              </div>
+
+              <div class="ae-field">
                 <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
                   <label class="ae-label" style="margin: 0">MCP Servers</label>
                   <button
@@ -12015,6 +12531,41 @@ async function quickApproveSessionReview(approvalId: string) {
             </button>
           </div>
         </form>
+      </div>
+    </Teleport>
+
+    <!-- Hotkey cheat sheet (?) -->
+    <Teleport to="body">
+      <div v-if="showHotkeyHelp" class="ae-scrim" @click.self="showHotkeyHelp = false">
+        <div class="ae-modal hk-modal" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+          <div class="spawn-head">
+            <h2 class="spawn-head__title">Keyboard shortcuts</h2>
+            <button
+              type="button"
+              class="spawn-head__close"
+              aria-label="Close"
+              @click="showHotkeyHelp = false"
+            >
+              <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                <path d="M3.6 3.6l6.8 6.8M10.4 3.6l-6.8 6.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+
+          <dl class="hk-list">
+            <template v-for="(row, i) in HOTKEY_HELP_ROWS" :key="i">
+              <div v-if="!row.keys" class="hk-section">{{ row.label }}</div>
+              <div v-else class="hk-row">
+                <dt class="hk-keys mono">{{ row.keys }}</dt>
+                <dd class="hk-label">{{ row.label }}</dd>
+              </div>
+            </template>
+          </dl>
+
+          <p class="hk-foot">
+            Letter keys work whenever you are not typing in a field.
+          </p>
+        </div>
       </div>
     </Teleport>
 
@@ -12521,6 +13072,30 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-direction: column;
   min-height: 0;
   background: var(--ae-bg-canvas);
+}
+
+.stage-worktree-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 170px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-accent-primary, #60a5fa);
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.stage-worktree-pill--shared {
+  color: var(--ae-amber-fg, #fbbf24);
+}
+
+.stage-worktree-pill__branch {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stage-mcp-btn {
@@ -14539,7 +15114,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-turn--agent {
   align-items: stretch;
-  gap: 8px;
+  gap: 12px;
 }
 
 .t3-agent-head {
@@ -14633,19 +15208,19 @@ async function quickApproveSessionReview(approvalId: string) {
 /* ---- T3 Code Minimal Collapsible Work Log ---- */
 .t3-worklog {
   margin-left: 13px;
-  padding: 6px 10px;
+  padding: 9px 12px;
   border-radius: 9px;
   background: var(--ae-bg-surface);
   border: 1px solid var(--ae-border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   max-width: 100%;
 }
 
 .t3-worklog--with-text {
-  margin-bottom: 4px;
+  margin-bottom: 6px;
 }
 
 .t3-worklog-trigger {
@@ -14736,7 +15311,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-tool-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -14744,7 +15319,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-tool-item {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -14756,7 +15331,7 @@ async function quickApproveSessionReview(approvalId: string) {
   display: inline-flex;
   align-items: baseline;
   gap: 8px;
-  padding: 4px 8px;
+  padding: 6px 9px;
   border: 1px solid var(--ae-border-subtle);
   border-radius: 6px;
   background: var(--ae-bg-elevated);
@@ -14794,6 +15369,12 @@ async function quickApproveSessionReview(approvalId: string) {
   padding: 2px 13px;
   font-size: 12px;
   color: var(--ae-text-muted);
+}
+
+/* The agent's own turn is done — only work it launched is still out. Muted so a glance tells
+   "the agent is doing this itself" apart from "the agent is waiting on something". */
+.t3-working-row--awaiting {
+  opacity: 0.88;
 }
 
 .t3-interrupt-link {
@@ -17395,6 +17976,66 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 11px;
   line-height: 1.45;
   color: var(--ae-amber-fg);
+}
+
+.hk-modal {
+  max-width: 440px;
+  width: min(440px, 94vw);
+  max-height: 86vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hk-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hk-section {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ae-text-muted);
+  margin-top: 10px;
+  margin-bottom: 4px;
+}
+
+.hk-section:first-child {
+  margin-top: 0;
+}
+
+.hk-row {
+  display: grid;
+  grid-template-columns: 148px 1fr;
+  align-items: baseline;
+  gap: 12px;
+  padding: 3px 0;
+}
+
+.hk-keys {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ae-text-primary);
+  white-space: nowrap;
+}
+
+.hk-label {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ae-text-secondary);
+}
+
+.hk-foot {
+  margin: 0;
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  border-top: 1px solid var(--ae-border-subtle);
+  padding-top: 10px;
 }
 
 .sec-modal {

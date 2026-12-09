@@ -1262,9 +1262,10 @@ pub async fn shutdown_agent(
         return Ok(Json(res));
     }
     // If this session provisioned a remote `ae-infra` environment, destroy it cleanly too!
-    if let Ok(existing) = state.store.get_agent_session(&id) {
-        if let (Some(infra_id), Some(env_id)) = (existing.infra_id, existing.environment_id) {
-            crate::infra_registry::remote_infra_destroy_environment(&state, &infra_id, &env_id)
+    let existing_spec = state.store.get_agent_session(&id).ok();
+    if let Some(ref existing) = existing_spec {
+        if let (Some(infra_id), Some(env_id)) = (&existing.infra_id, &existing.environment_id) {
+            crate::infra_registry::remote_infra_destroy_environment(&state, infra_id, env_id)
                 .await;
         }
     }
@@ -1280,6 +1281,12 @@ pub async fn shutdown_agent(
     crate::recovery::forget_session(&state, &id);
     engine::cancel_watcher(&id);
     engine::clear_prompt_queue(&id);
+
+    // Cleanly prune an isolated per-session git worktree if clean & not shared by any other session.
+    if let Some(ref existing) = existing_spec {
+        let all_sessions = state.store.list_agent_sessions().unwrap_or_default();
+        crate::code_review::cleanup_session_worktree(existing, &all_sessions).await;
+    }
 
     let seq = state
         .store
@@ -1444,6 +1451,35 @@ pub async fn fork_agent(
         }),
     });
 
+    let (fork_wt_mode, fork_wt_path, fork_wt_branch, fork_shared_id) = if source.worktree_mode
+        == metrodeck_protocol::WorktreeMode::Isolated
+    {
+        if let Some(proj) = source
+            .project_id
+            .as_deref()
+            .and_then(|pid| state.store.get_project(pid).ok())
+        {
+            match crate::code_review::provision_session_worktree(&proj, &display_name, None).await {
+                Ok(Some((p, b))) => (
+                    metrodeck_protocol::WorktreeMode::Isolated,
+                    Some(p.to_string_lossy().into_owned()),
+                    Some(b),
+                    None,
+                ),
+                _ => (metrodeck_protocol::WorktreeMode::Isolated, None, None, None),
+            }
+        } else {
+            (metrodeck_protocol::WorktreeMode::Isolated, None, None, None)
+        }
+    } else {
+        (
+            metrodeck_protocol::WorktreeMode::Shared,
+            source.worktree_path.clone(),
+            source.worktree_branch.clone(),
+            source.shared_worktree_agent_id.clone(),
+        )
+    };
+
     let spec = metrodeck_protocol::AgentSessionSpec {
         entity_id: new_entity_id.clone(),
         name: display_name,
@@ -1460,6 +1496,10 @@ pub async fn fork_agent(
         integration_id: source.integration_id,
         mcp_ids: source.mcp_ids.clone(),
         clawtree_session: Some(new_entity_id.clone()),
+        worktree_mode: fork_wt_mode,
+        worktree_path: fork_wt_path,
+        worktree_branch: fork_wt_branch,
+        shared_worktree_agent_id: fork_shared_id,
         execution_target: source.execution_target,
         execution_distro: source.execution_distro,
         model: source.model,
@@ -3431,6 +3471,10 @@ mod security_tests {
                 status: metrodeck_protocol::EntityStatus::Working,
                 conversation_id: None,
                 clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
                 lockai_session_id: None,
                 integration_id: None,
                 mcp_ids: Vec::new(),
@@ -3547,6 +3591,10 @@ mod security_tests {
                 status: EntityStatus::Working,
                 conversation_id: None,
                 clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
                 lockai_session_id: None,
                 integration_id: None,
                 mcp_ids: Vec::new(),

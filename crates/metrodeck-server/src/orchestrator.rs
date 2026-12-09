@@ -71,6 +71,10 @@ pub struct OrchestratorSpawnWorkerRequest {
     pub integration_id: Option<String>,
     #[serde(default)]
     pub from_orchestrator_id: Option<String>,
+    #[serde(default)]
+    pub worktree_mode: metrodeck_protocol::WorktreeMode,
+    #[serde(default)]
+    pub shared_worktree_agent_id: Option<String>,
 }
 
 pub fn is_orchestrator_role(role: &str) -> bool {
@@ -325,6 +329,9 @@ pub async fn spawn_project_orchestrator(
             model: None,
             effort: None,
             transport: Default::default(),
+            worktree_mode: metrodeck_protocol::WorktreeMode::Shared,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
         },
     )
     .await?;
@@ -582,6 +589,9 @@ pub async fn orchestrator_spawn_worker(
             model: None,
             effort: None,
             transport: Default::default(),
+            worktree_mode: req.worktree_mode,
+            worktree_branch: None,
+            shared_worktree_agent_id: req.shared_worktree_agent_id,
         },
     )
     .await?;
@@ -621,6 +631,10 @@ mod tests {
             integration_id: None,
             mcp_ids: Vec::new(),
             clawtree_session: Some(id.into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             execution_target: Default::default(),
             execution_distro: None,
             model: None,
@@ -709,6 +723,8 @@ mod tests {
                 initial_prompt: None,
                 integration_id: None,
                 from_orchestrator_id: None,
+                worktree_mode: Default::default(),
+                shared_worktree_agent_id: None,
             },
         )
         .await
@@ -727,6 +743,8 @@ mod tests {
                     initial_prompt: None,
                     integration_id: None,
                     from_orchestrator_id: None,
+                    worktree_mode: Default::default(),
+                    shared_worktree_agent_id: None,
                 },
             )
             .await

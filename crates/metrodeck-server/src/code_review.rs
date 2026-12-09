@@ -85,9 +85,14 @@ pub fn pipeline_mode_file_path(credentials_dir: &Path, project_id: &str) -> Path
             }
         })
         .collect();
+    let _ = std::fs::create_dir_all(credentials_dir);
     let root = credentials_dir
         .canonicalize()
-        .unwrap_or_else(|_| credentials_dir.to_path_buf());
+        .unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|d| d.join(credentials_dir))
+                .unwrap_or_else(|_| credentials_dir.to_path_buf())
+        });
     root.join("_pipeline_modes").join(format!("{safe_id}.mode"))
 }
 
@@ -101,17 +106,29 @@ pub fn write_pipeline_mode_file(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create pipeline mode dir {}: {e}", parent.display()))?;
     }
-    std::fs::write(&path, format!("{mode}\n"))
-        .map_err(|e| format!("write pipeline mode file {}: {e}", path.display()))?;
+    let tmp = path.with_extension(format!(
+        "mode.{}.{}.tmp",
+        std::process::id(),
+        SHIM_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, format!("{mode}\n"))
+        .map_err(|e| format!("write pipeline mode temp file {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("install pipeline mode file {}: {e}", path.display()));
+    }
     Ok(path)
 }
 
-/// Install the lightweight `git` push-guard shim inside `<profile_root>/bin/git`.
+/// Install the lightweight `git` guard shim inside `<profile_root>/bin/git`.
 ///
 /// When `AE_GIT_PIPELINE_MODE=branch_approval` is set in the session env (or updated live via
-/// `AE_PIPELINE_MODE_FILE` / `tmux set-environment`), any direct `git push` is cleanly blocked
-/// with actionable guidance pointing the agent to `submit_code_review`. Every other `git` command
-/// transparently `exec`s the real system `git` binary.
+/// `AE_PIPELINE_MODE_FILE` / `tmux set-environment`):
+/// - Any direct `git push` is cleanly blocked with actionable guidance pointing to `submit_code_review`.
+/// - Any direct `git commit`, `git merge`, `git rebase`, or `git cherry-pick` while HEAD is on a
+///   protected branch (`main`, `master`, `develop`, `production`, `release`) is cleanly blocked so
+///   PR mode genuinely isolates changes off the base branch.
+/// When switched to `direct`, all git commands transparently `exec` the real system `git` binary.
 pub fn ensure_git_pipeline_shim(profile_root: &Path) -> Result<PathBuf, String> {
     let bin_dir = profile_root.join("bin");
     std::fs::create_dir_all(&bin_dir)
@@ -132,17 +149,26 @@ if [ -n "${AE_PIPELINE_MODE_FILE:-}" ] && [ -f "$AE_PIPELINE_MODE_FILE" ]; then
 fi
 
 if [ "$MODE" = "branch_approval" ]; then
-  # Scan args past global git flags (-C dir, -c k=v, --git-dir=..., etc.) to find the subcommand.
+  # Scan args past global git flags (-C dir, -c k=v, --git-dir=..., etc.) to find the subcommand
+  # and capture any -C <dir> target so protected-branch checks inspect the right repo.
   SUBCMD=""
-  SKIP_NEXT=0
+  GIT_C_DIR=""
+  SKIP_NEXT=""
   for arg in "$@"; do
-    if [ "$SKIP_NEXT" = "1" ]; then
-      SKIP_NEXT=0
+    if [ -n "$SKIP_NEXT" ]; then
+      if [ "$SKIP_NEXT" = "-C" ]; then
+        GIT_C_DIR="$arg"
+      fi
+      SKIP_NEXT=""
       continue
     fi
     case "$arg" in
-      -C|-c|--git-dir|--work-tree|--namespace|--config-env)
-        SKIP_NEXT=1
+      -C)
+        SKIP_NEXT="-C"
+        continue
+        ;;
+      -c|--git-dir|--work-tree|--namespace|--config-env)
+        SKIP_NEXT="other"
         continue
         ;;
       -*)
@@ -157,14 +183,36 @@ if [ "$MODE" = "branch_approval" ]; then
 
   if [ "$SUBCMD" = "push" ]; then
     cat >&2 <<'EOF'
-[metrodeck pipeline] Direct 'git push' is blocked because this project is in Branch Approval mode.
+[metrodeck pipeline] Direct 'git push' is blocked because this project is in Branch Approval (PR) mode.
 Instead of pushing directly:
   1. Ensure your changes are saved/committed on a feature branch (or let MetroDeck create one).
   2. Call the MCP tool `submit_code_review` with a clear title and summary.
-  3. The operator will review your diff in Inbox / VS Code and approve the merge, push, or PR.
+  3. The operator will review your diff in Inbox / Code View and approve the merge, push, or PR.
 EOF
     exit 1
   fi
+
+  case "$SUBCMD" in
+    commit|merge|rebase|cherry-pick)
+      if [ -n "$GIT_C_DIR" ]; then
+        CUR_BRANCH="$("$REAL_GIT" -C "$GIT_C_DIR" symbolic-ref --short HEAD 2>/dev/null || true)"
+      else
+        CUR_BRANCH="$("$REAL_GIT" symbolic-ref --short HEAD 2>/dev/null || true)"
+      fi
+      case "$CUR_BRANCH" in
+        main|master|develop|production|release)
+          cat >&2 <<EOF
+[metrodeck pipeline] Direct 'git $SUBCMD' on protected branch '$CUR_BRANCH' is blocked because this project is in Branch Approval (PR) mode.
+Instead of mutating '$CUR_BRANCH' directly:
+  1. Create or switch to an isolated feature branch first: git checkout -b ae/<feature-slug>
+  2. Commit your changes on that branch and call the MCP tool \`submit_code_review\`.
+  (Or call \`submit_code_review\` directly with uncommitted edits — MetroDeck will isolate them onto a feature branch automatically.)
+EOF
+          exit 1
+          ;;
+      esac
+      ;;
+  esac
 fi
 
 exec "$REAL_GIT" "$@"
@@ -543,6 +591,199 @@ fn sanitize_branch_slug(raw: &str) -> String {
     out.trim_matches(|c| c == '-' || c == '/').chars().take(48).collect()
 }
 
+/// Locate the existing git worktree directory that currently has `target_branch` checked out,
+/// if any (so merging from a linked feature worktree into `main` merges inside `main`'s worktree
+/// instead of failing with `fatal: 'main' is already used by worktree`).
+async fn find_worktree_for_branch(repo: &Path, target_branch: &str) -> Option<PathBuf> {
+    let raw = run_git(repo, &["worktree", "list", "--porcelain"])
+        .await
+        .ok()?;
+    let target_ref = format!("refs/heads/{target_branch}");
+    let mut current_wt: Option<PathBuf> = None;
+    for line in raw.lines() {
+        if let Some(path_str) = line.strip_prefix("worktree ") {
+            current_wt = Some(PathBuf::from(path_str.trim()));
+        } else if let Some(branch_ref) = line.strip_prefix("branch ") {
+            if branch_ref.trim() == target_ref {
+                if let Some(ref wt) = current_wt {
+                    if wt.is_dir() {
+                        return Some(wt.clone());
+                    }
+                }
+            }
+        } else if line.trim().is_empty() {
+            current_wt = None;
+        }
+    }
+    None
+}
+
+/// Opinionated per-session git worktree provisioning:
+/// When a project has a local Git repository (especially Clawtree `.bare` GitHub/GitLab clones),
+/// automatically create a dedicated sibling worktree + branch (`ae/<slug>-<short>`) for each
+/// newly spawned agent session so parallel agents never clobber `main` or each other's files.
+///
+/// Returns `Ok(None)` cleanly if the project has no local git repo or an unborn repo (0 commits).
+pub async fn provision_session_worktree(
+    project: &Project,
+    session_name: &str,
+    explicit_branch: Option<&str>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let Ok(repo) = resolve_repo_for_project(project, None).await else {
+        return Ok(None);
+    };
+    // Unborn repo (0 commits) cannot spawn linked worktrees off HEAD yet — fall back gracefully.
+    if run_git(&repo, &["rev-parse", "--verify", "HEAD"]).await.is_err() {
+        return Ok(None);
+    }
+
+    let cur_branch = run_git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".into());
+    let base_branch = detect_base_branch(&repo, None, &cur_branch).await;
+    let start_ref = if git_ref_exists(&repo, &format!("refs/heads/{base_branch}")).await {
+        base_branch.clone()
+    } else if git_ref_exists(&repo, &format!("refs/remotes/origin/{base_branch}")).await {
+        format!("origin/{base_branch}")
+    } else {
+        "HEAD".to_string()
+    };
+
+    let short = &Uuid::new_v4().simple().to_string()[..6];
+    let slug = {
+        let s = sanitize_branch_slug(session_name).replace('/', "-");
+        let trimmed = s.trim_matches('-');
+        if trimmed.is_empty() {
+            "session".to_string()
+        } else {
+            trimmed.chars().take(32).collect()
+        }
+    };
+
+    let mut branch = if let Some(exp) = explicit_branch
+        .map(sanitize_branch_slug)
+        .filter(|s| !s.is_empty())
+    {
+        if PROTECTED_BRANCHES.contains(&exp.as_str()) {
+            format!("ae/{slug}-{short}")
+        } else {
+            exp
+        }
+    } else {
+        format!("ae/{slug}-{short}")
+    };
+    if git_ref_exists(&repo, &format!("refs/heads/{branch}")).await {
+        let extra = &Uuid::new_v4().simple().to_string()[..4];
+        branch = format!("{branch}-{extra}");
+    }
+    crate::git::validate_git_ref_or_remote(&branch, "branch")?;
+
+    let folder_name = format!("wt-{slug}-{short}");
+    let wt_path = if let Some(parent) = repo.parent() {
+        if parent.join(".bare").is_dir() && parent.join(".git").is_file() {
+            // Clawtree `.bare` layout: sibling worktree right beside `main/`
+            parent.join(&folder_name)
+        } else {
+            let repo_name = repo
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("repo");
+            let wt_root = parent.join(".metrodeck-worktrees").join(repo_name);
+            let _ = std::fs::create_dir_all(&wt_root);
+            wt_root.join(&folder_name)
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let wt_str = wt_path.to_string_lossy().into_owned();
+    run_git(
+        &repo,
+        &["worktree", "add", "-b", &branch, &wt_str, &start_ref],
+    )
+    .await?;
+
+    let canon = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+    Ok(Some((canon, branch)))
+}
+
+/// Safely prune an isolated session worktree when the session is deleted, ONLY if:
+/// 1. The session owned an isolated worktree (not `Shared`),
+/// 2. No other active session shares that worktree path,
+/// 3. The path is a linked git worktree (`.git` file, never a primary `.git/` repo), and
+/// 4. The working tree is completely clean (never destroys uncommitted user/agent edits).
+/// Branches with commits ahead of `base_branch` are preserved safely in git history.
+pub async fn cleanup_session_worktree(
+    spec: &metrodeck_protocol::AgentSessionSpec,
+    all_sessions: &[metrodeck_protocol::AgentSessionSpec],
+) {
+    if spec.worktree_mode != metrodeck_protocol::WorktreeMode::Isolated {
+        return;
+    }
+    let Some(ref wt_str) = spec.worktree_path else {
+        return;
+    };
+    let wt_path = PathBuf::from(wt_str);
+    if !wt_path.is_dir() || !wt_path.join(".git").is_file() {
+        return;
+    }
+    // Never remove if another active session shares this worktree
+    let shared_elsewhere = all_sessions.iter().any(|other| {
+        other.entity_id != spec.entity_id
+            && (other.worktree_path.as_deref() == Some(wt_str.as_str())
+                || other.shared_worktree_agent_id.as_deref() == Some(spec.entity_id.as_str()))
+    });
+    if shared_elsewhere {
+        return;
+    }
+    // Never remove dirty worktrees with uncommitted edits
+    let dirty = !run_git(&wt_path, &["status", "--porcelain"])
+        .await
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    if dirty {
+        return;
+    }
+
+    let common_dir = run_git(&wt_path, &["rev-parse", "--git-common-dir"])
+        .await
+        .ok()
+        .map(|s| {
+            let p = PathBuf::from(s.trim());
+            if p.is_relative() { wt_path.join(p) } else { p }
+        });
+    let current_branch = run_git(&wt_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD");
+    let base_branch = detect_base_branch(&wt_path, None, current_branch.as_deref().unwrap_or("main")).await;
+    let ahead = run_git(
+        &wt_path,
+        &["rev-list", "--count", &format!("{base_branch}..HEAD")],
+    )
+    .await
+    .ok()
+    .and_then(|s| s.trim().parse::<u64>().ok())
+    .unwrap_or(1);
+
+    let Some(common_repo) = common_dir.filter(|p| p.exists()) else {
+        return;
+    };
+    if run_git(&common_repo, &["worktree", "remove", wt_str])
+        .await
+        .is_ok()
+    {
+        if ahead == 0 {
+            if let Some(br) = current_branch.filter(|b| b.starts_with("ae/")) {
+                let _ = run_git(&common_repo, &["branch", "-d", &br]).await;
+            }
+        }
+    }
+}
+
 /// Core branch → commit → diff → approval pipeline.
 pub async fn submit_code_review(
     state: &AppState,
@@ -568,7 +809,26 @@ pub async fn submit_code_review(
         .get_project(&project_id)
         .map_err(|e| format!("project '{project_id}' not found: {e}"))?;
 
-    let repo = resolve_repo_for_project(&project, req.repo_subpath.as_deref()).await?;
+    let repo = if req
+        .repo_subpath
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        if let Some(wt) = agent_spec
+            .as_ref()
+            .and_then(|a| a.worktree_path.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir() && is_git_worktree_dir(p))
+        {
+            std::fs::canonicalize(&wt).unwrap_or(wt)
+        } else {
+            resolve_repo_for_project(&project, None).await?
+        }
+    } else {
+        resolve_repo_for_project(&project, req.repo_subpath.as_deref()).await?
+    };
     let repo_str = repo.to_string_lossy().into_owned();
     let repo_name = repo
         .file_name()
@@ -1478,20 +1738,42 @@ pub async fn execute_approved_code_review(
             pushed = true;
         }
         "merge_and_push" => {
-            run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
-            merged = true;
-            if remote_url.is_some() {
-                run_git_with_creds(repo, &["push", "--", "origin", base_branch], git_bundle.as_ref())
+            if let Some(base_wt) = find_worktree_for_branch(repo, base_branch).await {
+                run_git(&base_wt, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+                merged = true;
+                if remote_url.is_some() {
+                    run_git_with_creds(
+                        &base_wt,
+                        &["push", "--", "origin", base_branch],
+                        git_bundle.as_ref(),
+                    )
                     .await?;
-                pushed = true;
+                    pushed = true;
+                }
+            } else {
+                run_git(repo, &["checkout", base_branch]).await?;
+                run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+                merged = true;
+                if remote_url.is_some() {
+                    run_git_with_creds(
+                        repo,
+                        &["push", "--", "origin", base_branch],
+                        git_bundle.as_ref(),
+                    )
+                    .await?;
+                    pushed = true;
+                }
             }
         }
         "merge_local" => {
-            run_git(repo, &["checkout", base_branch]).await?;
             let merge_msg = format!("Merge branch '{branch}' into {base_branch}: {title}");
-            run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+            if let Some(base_wt) = find_worktree_for_branch(repo, base_branch).await {
+                run_git(&base_wt, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+            } else {
+                run_git(repo, &["checkout", base_branch]).await?;
+                run_git(repo, &["merge", "--no-ff", "-m", &merge_msg, merge_target]).await?;
+            }
             merged = true;
         }
         _ => {}
@@ -1785,8 +2067,166 @@ pub struct SetPipelineModeRequest {
     pub mode: String,
 }
 
-/// `PUT /api/v1/projects/{id}/pipeline-mode` — toggle Direct Push vs Branch Approval pipeline
-/// for a project, and live-propagate `AE_GIT_PIPELINE_MODE` into all active tmux sessions for it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PipelineBranchTransition {
+    pub action: String,
+    pub previous_branch: Option<String>,
+    pub current_branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub deleted_empty_branch: bool,
+    pub unmerged_commits_on_previous: Option<u64>,
+    pub notice: Option<String>,
+}
+
+/// Reconcile the project repository's checked-out branch when flipping between
+/// `branch_approval` (PR mode) and `direct` (Direct mode):
+/// - Switching to `branch_approval` while on a protected base branch (`main`/`master`/etc.)
+///   immediately isolates the working tree onto a fresh `ae/pr-<short>` branch (preserving any
+///   uncommitted edits so the base branch stays untouched).
+/// - Switching back to `direct` while on an `ae/...` isolation branch cleanly returns the repo
+///   to `base_branch` (deleting the `ae/...` branch if it has 0 commits ahead, or preserving it
+///   safely in git history when it has commits ahead and a clean working tree).
+async fn reconcile_repo_branch_for_pipeline_mode(
+    project: &Project,
+    normalized_mode: &str,
+) -> PipelineBranchTransition {
+    let Ok(repo) = resolve_repo_for_project(project, None).await else {
+        return PipelineBranchTransition {
+            action: "skipped".into(),
+            previous_branch: None,
+            current_branch: None,
+            base_branch: None,
+            deleted_empty_branch: false,
+            unmerged_commits_on_previous: None,
+            notice: None,
+        };
+    };
+
+    let current_branch = run_git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if current_branch.is_empty() || current_branch == "HEAD" {
+        return PipelineBranchTransition {
+            action: "skipped".into(),
+            previous_branch: None,
+            current_branch: None,
+            base_branch: None,
+            deleted_empty_branch: false,
+            unmerged_commits_on_previous: None,
+            notice: None,
+        };
+    }
+
+    let base_branch = detect_base_branch(&repo, None, &current_branch).await;
+
+    if normalized_mode == PIPELINE_MODE_BRANCH_APPROVAL {
+        if PROTECTED_BRANCHES.contains(&current_branch.as_str()) || current_branch == base_branch {
+            let short = &Uuid::new_v4().simple().to_string()[..6];
+            let isolated_branch = format!("ae/pr-{short}");
+            if run_git(&repo, &["checkout", "-b", &isolated_branch])
+                .await
+                .is_ok()
+            {
+                return PipelineBranchTransition {
+                    action: "isolated".into(),
+                    previous_branch: Some(current_branch),
+                    current_branch: Some(isolated_branch),
+                    base_branch: Some(base_branch),
+                    deleted_empty_branch: false,
+                    unmerged_commits_on_previous: None,
+                    notice: None,
+                };
+            }
+        }
+        return PipelineBranchTransition {
+            action: "kept".into(),
+            previous_branch: Some(current_branch.clone()),
+            current_branch: Some(current_branch),
+            base_branch: Some(base_branch),
+            deleted_empty_branch: false,
+            unmerged_commits_on_previous: None,
+            notice: None,
+        };
+    }
+
+    // Switching to DIRECT mode: return cleanly to base_branch when currently on an `ae/...` branch.
+    if current_branch != base_branch
+        && current_branch.starts_with("ae/")
+        && git_ref_exists(&repo, &format!("refs/heads/{base_branch}")).await
+    {
+        let ahead = run_git(
+            &repo,
+            &["rev-list", "--count", &format!("{base_branch}..HEAD")],
+        )
+        .await
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+        let dirty = !run_git(&repo, &["status", "--porcelain"])
+            .await
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
+
+        if ahead == 0 {
+            if run_git(&repo, &["checkout", &base_branch]).await.is_ok() {
+                let deleted = run_git(&repo, &["branch", "-d", &current_branch])
+                    .await
+                    .is_ok();
+                return PipelineBranchTransition {
+                    action: "returned".into(),
+                    previous_branch: Some(current_branch),
+                    current_branch: Some(base_branch.clone()),
+                    base_branch: Some(base_branch),
+                    deleted_empty_branch: deleted,
+                    unmerged_commits_on_previous: Some(0),
+                    notice: None,
+                };
+            }
+        } else if !dirty {
+            if run_git(&repo, &["checkout", &base_branch]).await.is_ok() {
+                return PipelineBranchTransition {
+                    action: "returned".into(),
+                    previous_branch: Some(current_branch.clone()),
+                    current_branch: Some(base_branch.clone()),
+                    base_branch: Some(base_branch.clone()),
+                    deleted_empty_branch: false,
+                    unmerged_commits_on_previous: Some(ahead),
+                    notice: Some(format!(
+                        "Returned to '{base_branch}'. Kept '{current_branch}' ({ahead} unmerged commit(s)) safely in git."
+                    )),
+                };
+            }
+        } else {
+            return PipelineBranchTransition {
+                action: "kept".into(),
+                previous_branch: Some(current_branch.clone()),
+                current_branch: Some(current_branch.clone()),
+                base_branch: Some(base_branch.clone()),
+                deleted_empty_branch: false,
+                unmerged_commits_on_previous: Some(ahead),
+                notice: Some(format!(
+                    "Direct push enabled, but stayed on '{current_branch}' because it has {ahead} commit(s) and uncommitted edits. Commit or stash to switch back to '{base_branch}'."
+                )),
+            };
+        }
+    }
+
+    PipelineBranchTransition {
+        action: "kept".into(),
+        previous_branch: Some(current_branch.clone()),
+        current_branch: Some(current_branch),
+        base_branch: Some(base_branch),
+        deleted_empty_branch: false,
+        unmerged_commits_on_previous: None,
+        notice: None,
+    }
+}
+
+/// `PUT /api/v1/projects/{id}/pipeline-mode` — toggle Direct Push vs Branch Approval (PR) pipeline
+/// for a project, isolate or return the repo branch cleanly, update the live shim mode file,
+/// refresh idle ACP sessions + tmux environments, and queue a context notice for active sessions.
 pub async fn api_set_project_pipeline_mode(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -1820,27 +2260,54 @@ pub async fn api_set_project_pipeline_mode(
         .update_project(project)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
 
-    // Persist live mode file so already-running agent shells pick up the change immediately.
+    // Persist live mode file atomically so already-running agent shells pick up the change immediately.
     let _ = write_pipeline_mode_file(&state.config.credentials_dir, &id, normalized);
 
-    // Live-propagate into all running tmux sessions belonging to this project!
+    // Isolate onto a feature branch when switching to PR mode, or return cleanly to base_branch
+    // when switching back to Direct mode from an `ae/...` isolation branch.
+    let branch_transition = reconcile_repo_branch_for_pipeline_mode(&project, normalized).await;
+
+    // Live-propagate into all sessions belonging to this project (BOTH ACP and tmux!).
     let mut updated_sessions = 0usize;
     if let Ok(sessions) = state.store.list_agent_sessions() {
         for sess in sessions {
             if sess.project_id.as_deref() != Some(id.as_str()) {
                 continue;
             }
-            let tmux_name =
-                crate::tmux::tmux_session_name(&sess.entity_id, sess.clawtree_session.as_deref());
-            let target = format!("={tmux_name}");
-            let ok = crate::tmux::tmux_command()
-                .args(["set-environment", "-t", &target, "AE_GIT_PIPELINE_MODE", normalized])
-                .output()
-                .await
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if ok {
+            // Queue a 1-line context notice for the agent's next turn so resumed conversations
+            // immediately know the mode & active branch changed.
+            let session_branch = sess
+                .worktree_branch
+                .as_deref()
+                .or(branch_transition.current_branch.as_deref());
+            crate::engine::record_pending_pipeline_mode_notice(
+                &sess.entity_id,
+                normalized,
+                session_branch,
+                branch_transition.base_branch.as_deref(),
+            );
+
+            if sess.transport == metrodeck_protocol::AgentTransport::Acp {
+                // ACP children bake AE_GIT_PIPELINE_MODE & MCP initialize instructions at spawn
+                // time. Recycle idle ACP children now so the next turn respawns with fresh env
+                // and dynamic MCP instructions while resuming `conversation_id`.
+                if !crate::engine::is_agent_turn_active(&sess.entity_id) {
+                    state.acp.close_session(&sess.entity_id).await;
+                }
                 updated_sessions += 1;
+            } else {
+                let tmux_name =
+                    crate::tmux::tmux_session_name(&sess.entity_id, sess.clawtree_session.as_deref());
+                let target = format!("={tmux_name}");
+                let ok = crate::tmux::tmux_command()
+                    .args(["set-environment", "-t", &target, "AE_GIT_PIPELINE_MODE", normalized])
+                    .output()
+                    .await
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if ok {
+                    updated_sessions += 1;
+                }
             }
         }
     }
@@ -1850,6 +2317,7 @@ pub async fn api_set_project_pipeline_mode(
         "project": project,
         "mode": normalized,
         "updated_sessions": updated_sessions,
+        "branch_transition": branch_transition,
         "seq": seq,
     })))
 }
@@ -2456,5 +2924,473 @@ mod tests {
         assert!(resolve_repo_for_project(&project, Some("/etc")).await.is_err());
         #[cfg(unix)]
         assert!(resolve_repo_for_project(&project, Some("escape_link")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn git_shim_blocks_commit_on_protected_branch_in_pr_mode_and_unblocks_in_direct() {
+        let dir = TestDir::new("shim-protected-commit");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]).await.unwrap();
+        run_git(&repo_dir, &["config", "user.name", "Test User"]).await.unwrap();
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]).await.unwrap();
+        std::fs::write(repo_dir.join("a.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "-A"]).await.unwrap();
+        run_git(&repo_dir, &["commit", "-m", "init"]).await.unwrap();
+
+        let bin_dir = ensure_git_pipeline_shim(dir.path()).unwrap();
+        let shim_git = bin_dir.join("git");
+        let mode_file =
+            write_pipeline_mode_file(dir.path(), "proj_guard", PIPELINE_MODE_BRANCH_APPROVAL)
+                .unwrap();
+        let real_git = find_real_git_binary();
+
+        // 1. In PR (branch_approval) mode, `git commit` directly on `main` MUST be blocked.
+        std::fs::write(repo_dir.join("a.txt"), "v2\n").unwrap();
+        run_git(&repo_dir, &["add", "-A"]).await.unwrap();
+        let blocked = Command::new(&shim_git)
+            .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "direct on main"])
+            .env("AE_REAL_GIT", &real_git)
+            .env("AE_PIPELINE_MODE_FILE", &mode_file)
+            .output()
+            .await
+            .unwrap();
+        assert!(!blocked.status.success(), "commit on main must be blocked in PR mode");
+        let stderr = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            stderr.contains("protected branch 'main'"),
+            "expected protected branch message, got: {stderr}"
+        );
+
+        // 2. Switching to a feature branch allows `git commit` via the shim in PR mode.
+        run_git(&repo_dir, &["checkout", "-b", "ae/feature-ok"]).await.unwrap();
+        let feat_commit = Command::new(&shim_git)
+            .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "on feature branch"])
+            .env("AE_REAL_GIT", &real_git)
+            .env("AE_PIPELINE_MODE_FILE", &mode_file)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            feat_commit.status.success(),
+            "commit on feature branch should succeed in PR mode: {}",
+            String::from_utf8_lossy(&feat_commit.stderr)
+        );
+
+        // 3. Flipping live mode file to `direct` immediately unblocks `git commit` on `main`.
+        run_git(&repo_dir, &["checkout", "main"]).await.unwrap();
+        write_pipeline_mode_file(dir.path(), "proj_guard", PIPELINE_MODE_DIRECT).unwrap();
+        std::fs::write(repo_dir.join("a.txt"), "v3 direct\n").unwrap();
+        run_git(&repo_dir, &["add", "-A"]).await.unwrap();
+        let direct_commit = Command::new(&shim_git)
+            .args(["-C", repo_dir.to_str().unwrap(), "commit", "-m", "direct allowed"])
+            .env("AE_REAL_GIT", &real_git)
+            .env("AE_GIT_PIPELINE_MODE", PIPELINE_MODE_BRANCH_APPROVAL)
+            .env("AE_PIPELINE_MODE_FILE", &mode_file)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            direct_commit.status.success(),
+            "commit on main must succeed after flipping to direct: {}",
+            String::from_utf8_lossy(&direct_commit.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn pipeline_mode_toggle_isolates_onto_branch_returns_to_main_and_updates_acp_sessions() {
+        let dir = TestDir::new("toggle-roundtrip");
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]).await.unwrap();
+        run_git(&repo_dir, &["config", "user.name", "Test User"]).await.unwrap();
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]).await.unwrap();
+        std::fs::write(repo_dir.join("file.txt"), "base\n").unwrap();
+        run_git(&repo_dir, &["add", "-A"]).await.unwrap();
+        run_git(&repo_dir, &["commit", "-m", "initial"]).await.unwrap();
+
+        let cfg = AppConfig {
+            db_path: dir.path().join("ae.db"),
+            credentials_dir: dir.path().join("creds"),
+            workspaces_dir: dir.path().join("ws"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        let now = Utc::now();
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("git_pipeline_mode".into(), PIPELINE_MODE_DIRECT.into());
+        let (project, _) = state
+            .store
+            .create_project(Project {
+                id: format!("proj_{}", Uuid::now_v7().simple()),
+                name: "Toggle Roundtrip".into(),
+                description: String::new(),
+                category: "dev".into(),
+                status: ProjectStatus::Active,
+                workspace_seed: Some(repo_dir.to_string_lossy().into_owned()),
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: vec![],
+                allowed_capabilities: vec![],
+                resources: vec![],
+                metadata: meta,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let agent_id = format!("acp-agent-{}", Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "ACP Worker".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Acp,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some(project.id.clone()),
+                integration_id: None,
+                clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: true,
+                permission_mode: None,
+                active_goal: None,
+                mcp_ids: Vec::new(),
+                status: metrodeck_protocol::EntityStatus::Idle,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Add an uncommitted edit while on `main` in Direct mode
+        std::fs::write(repo_dir.join("file.txt"), "uncommitted wip\n").unwrap();
+
+        // 1. Flip Direct -> PR: MUST isolate onto `ae/pr-*`, carry dirty edit, and count ACP session
+        let Json(pr_res) = api_set_project_pipeline_mode(
+            State(state.clone()),
+            AxumPath(project.id.clone()),
+            Json(SetPipelineModeRequest {
+                mode: "branch_approval".into(),
+            }),
+        )
+        .await
+        .expect("switch to branch_approval succeeds");
+        assert_eq!(pr_res["mode"], json!("branch_approval"));
+        assert_eq!(pr_res["updated_sessions"], json!(1));
+        assert_eq!(pr_res["branch_transition"]["action"], json!("isolated"));
+        let isolated_br = pr_res["branch_transition"]["current_branch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(isolated_br.starts_with("ae/pr-"), "got {isolated_br}");
+        assert_eq!(
+            run_git(&repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .unwrap()
+                .trim(),
+            isolated_br
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("file.txt")).unwrap(),
+            "uncommitted wip\n"
+        );
+
+        // 2. Flip PR -> Direct (0 commits ahead): MUST return cleanly to `main`, keep edit, and delete empty `ae/pr-*` branch!
+        let Json(dir_res) = api_set_project_pipeline_mode(
+            State(state.clone()),
+            AxumPath(project.id.clone()),
+            Json(SetPipelineModeRequest {
+                mode: "direct".into(),
+            }),
+        )
+        .await
+        .expect("switch back to direct succeeds");
+        assert_eq!(dir_res["mode"], json!("direct"));
+        assert_eq!(dir_res["updated_sessions"], json!(1));
+        assert_eq!(dir_res["branch_transition"]["action"], json!("returned"));
+        assert_eq!(dir_res["branch_transition"]["current_branch"], json!("main"));
+        assert_eq!(dir_res["branch_transition"]["deleted_empty_branch"], json!(true));
+        assert_eq!(
+            run_git(&repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .unwrap()
+                .trim(),
+            "main"
+        );
+        assert!(!git_ref_exists(&repo_dir, &format!("refs/heads/{isolated_br}")).await);
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("file.txt")).unwrap(),
+            "uncommitted wip\n"
+        );
+
+        // 3. Flip Direct -> PR again, make a commit on the isolated branch, then flip PR -> Direct:
+        //    MUST return cleanly to `main` while preserving the committed `ae/pr-*` branch safely!
+        let Json(pr2) = api_set_project_pipeline_mode(
+            State(state.clone()),
+            AxumPath(project.id.clone()),
+            Json(SetPipelineModeRequest {
+                mode: "branch_approval".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let committed_br = pr2["branch_transition"]["current_branch"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run_git(&repo_dir, &["add", "-A"]).await.unwrap();
+        run_git(&repo_dir, &["commit", "-m", "wip commit on isolated branch"])
+            .await
+            .unwrap();
+
+        let Json(dir2) = api_set_project_pipeline_mode(
+            State(state.clone()),
+            AxumPath(project.id.clone()),
+            Json(SetPipelineModeRequest {
+                mode: "direct".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dir2["branch_transition"]["action"], json!("returned"));
+        assert_eq!(dir2["branch_transition"]["current_branch"], json!("main"));
+        assert_eq!(dir2["branch_transition"]["deleted_empty_branch"], json!(false));
+        assert_eq!(dir2["branch_transition"]["unmerged_commits_on_previous"], json!(1));
+        assert_eq!(
+            run_git(&repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .unwrap()
+                .trim(),
+            "main"
+        );
+        assert!(
+            git_ref_exists(&repo_dir, &format!("refs/heads/{committed_br}")).await,
+            "branch with unmerged commits must be preserved safely"
+        );
+    }
+
+    #[tokio::test]
+    async fn agents_default_to_separate_git_worktrees_support_opt_in_sharing_and_merge_cleanly() {
+        let dir = TestDir::new("per-session-wt");
+        let bare_root = dir.path().join("my-github-repo");
+        let bare_dir = bare_root.join(".bare");
+        let main_wt = bare_root.join("main");
+        std::fs::create_dir_all(&bare_dir).unwrap();
+
+        // Construct a real Clawtree `.bare` + `main/` worktree repository
+        run_git(&bare_dir, &["init", "--bare", "-b", "main"]).await.unwrap();
+        std::fs::write(bare_root.join(".git"), "gitdir: ./.bare\n").unwrap();
+        // Seed initial commit via a temp clone or direct worktree
+        let seed_dir = dir.path().join("seed");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        run_git(&seed_dir, &["init", "-b", "main"]).await.unwrap();
+        run_git(&seed_dir, &["config", "user.name", "Test User"]).await.unwrap();
+        run_git(&seed_dir, &["config", "user.email", "test@example.com"]).await.unwrap();
+        std::fs::write(seed_dir.join("README.md"), "# Repo\n").unwrap();
+        run_git(&seed_dir, &["add", "-A"]).await.unwrap();
+        run_git(&seed_dir, &["commit", "-m", "initial commit"]).await.unwrap();
+        run_git(&seed_dir, &["remote", "add", "origin", bare_dir.to_str().unwrap()])
+            .await
+            .unwrap();
+        run_git(&seed_dir, &["push", "origin", "main"]).await.unwrap();
+        run_git(
+            &bare_root,
+            &["worktree", "add", main_wt.to_str().unwrap(), "main"],
+        )
+        .await
+        .unwrap();
+        run_git(&main_wt, &["config", "user.name", "Test User"]).await.unwrap();
+        run_git(&main_wt, &["config", "user.email", "test@example.com"]).await.unwrap();
+
+        let cfg = AppConfig {
+            db_path: dir.path().join("ae.db"),
+            credentials_dir: dir.path().join("creds"),
+            workspaces_dir: dir.path().join("ws"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        let now = Utc::now();
+        let (project, _) = state
+            .store
+            .create_project(Project {
+                id: format!("proj_{}", Uuid::now_v7().simple()),
+                name: "GitHub Worktrees Demo".into(),
+                description: String::new(),
+                category: "dev".into(),
+                status: ProjectStatus::Active,
+                workspace_seed: Some(main_wt.to_string_lossy().into_owned()),
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: vec![],
+                allowed_capabilities: vec![],
+                resources: vec![],
+                metadata: std::collections::BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 1. Spawn two default agents -> MUST each get their own sibling worktree & branch!
+        let (a1, _) = crate::engine::spawn_agent(
+            &state,
+            metrodeck_protocol::SpawnAgentRequest {
+                name: "Backend Worker".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                role: "worker".into(),
+                host_id: None,
+                infra_id: None,
+                sandbox_id: None,
+                project_id: Some(project.id.clone()),
+                integration_id: None,
+                mcp_ids: vec![],
+                workspace_seed: None,
+                initial_prompt: None,
+                yolo: false,
+                permission_mode: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                transport: Default::default(),
+                worktree_mode: Default::default(),
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+            },
+        )
+        .await
+        .expect("spawn a1");
+
+        let (a2, _) = crate::engine::spawn_agent(
+            &state,
+            metrodeck_protocol::SpawnAgentRequest {
+                name: "UI Worker".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Agy,
+                role: "worker".into(),
+                host_id: None,
+                infra_id: None,
+                sandbox_id: None,
+                project_id: Some(project.id.clone()),
+                integration_id: None,
+                mcp_ids: vec![],
+                workspace_seed: None,
+                initial_prompt: None,
+                yolo: false,
+                permission_mode: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                transport: Default::default(),
+                worktree_mode: Default::default(),
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+            },
+        )
+        .await
+        .expect("spawn a2");
+
+        assert_eq!(a1.worktree_mode, metrodeck_protocol::WorktreeMode::Isolated);
+        assert_eq!(a2.worktree_mode, metrodeck_protocol::WorktreeMode::Isolated);
+        let wt1 = PathBuf::from(a1.worktree_path.as_deref().expect("a1 has worktree"));
+        let wt2 = PathBuf::from(a2.worktree_path.as_deref().expect("a2 has worktree"));
+        assert!(wt1.is_dir() && wt2.is_dir());
+        assert_ne!(wt1, wt2, "parallel agents must get separate worktrees by default");
+        assert_ne!(a1.worktree_branch, a2.worktree_branch);
+        // Sibling inside `.bare` root!
+        assert_eq!(
+            wt1.parent().unwrap(),
+            std::fs::canonicalize(&bare_root).unwrap()
+        );
+
+        // 2. Explicit opt-in: spawn a3 sharing a1's worktree!
+        let (a3, _) = crate::engine::spawn_agent(
+            &state,
+            metrodeck_protocol::SpawnAgentRequest {
+                name: "Pair Partner".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Codex,
+                role: "worker".into(),
+                host_id: None,
+                infra_id: None,
+                sandbox_id: None,
+                project_id: Some(project.id.clone()),
+                integration_id: None,
+                mcp_ids: vec![],
+                workspace_seed: None,
+                initial_prompt: None,
+                yolo: false,
+                permission_mode: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                transport: Default::default(),
+                worktree_mode: metrodeck_protocol::WorktreeMode::Shared,
+                worktree_branch: None,
+                shared_worktree_agent_id: Some(a1.entity_id.clone()),
+            },
+        )
+        .await
+        .expect("spawn a3");
+        assert_eq!(a3.worktree_mode, metrodeck_protocol::WorktreeMode::Shared);
+        assert_eq!(a3.worktree_path, a1.worktree_path);
+        assert_eq!(a3.worktree_branch, a1.worktree_branch);
+
+        // 3. Agent 1 edits its own worktree and calls submit_code_review -> MUST review wt1 and merge into main_wt cleanly!
+        std::fs::write(wt1.join("backend.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        let (review, _) = submit_code_review(
+            &state,
+            SubmitCodeReviewRequest {
+                project_id: Some(project.id.clone()),
+                agent_id: Some(a1.entity_id.clone()),
+                title: Some("Add backend helper".into()),
+                summary: Some("From isolated worktree".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("submit_code_review from isolated worktree succeeds");
+        assert_eq!(
+            review.preview["branch"].as_str(),
+            a1.worktree_branch.as_deref()
+        );
+
+        let (decided, _) = crate::engine::decide_approval(
+            &state,
+            &review.id,
+            DecideApprovalRequest {
+                approve: true,
+                note: None,
+                decided_by: Some("operator".into()),
+                override_args: Some(json!({ "action": "merge_local" })),
+            },
+        )
+        .await
+        .expect("merge_local from linked worktree into main worktree succeeds");
+        assert_eq!(decided.status, ApprovalStatus::Fulfilled);
+        assert!(
+            main_wt.join("backend.rs").is_file(),
+            "merged file must appear in main worktree"
+        );
+
+        // 4. Deleting a2 (clean, unshared) cleans up wt2; deleting a1 (still shared with a3) MUST keep wt1!
+        let all = state.store.list_agent_sessions().unwrap();
+        cleanup_session_worktree(&a2, &all).await;
+        assert!(!wt2.exists(), "clean unshared isolated worktree should be pruned");
+        cleanup_session_worktree(&a1, &all).await;
+        assert!(wt1.exists(), "worktree shared with active teammate must NOT be deleted");
     }
 }

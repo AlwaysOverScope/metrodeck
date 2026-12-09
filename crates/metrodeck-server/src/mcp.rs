@@ -315,6 +315,15 @@ pub fn mcp_tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional first prompt to immediately feed into the newly spawned session."
                     },
+                    "worktree_mode": {
+                        "type": "string",
+                        "enum": ["isolated", "shared"],
+                        "description": "Git worktree isolation mode. Defaults to 'isolated' (dedicated per-session git worktree & branch so parallel agents don't collide). Set 'shared' only when the user explicitly asks agents to collaborate in one shared worktree."
+                    },
+                    "shared_worktree_agent_id": {
+                        "type": "string",
+                        "description": "Optional teammate agent entity_id whose worktree this worker should share (implies worktree_mode='shared')."
+                    },
                     "project_id": {
                         "type": "string",
                         "description": "Optional project_id override."
@@ -986,7 +995,35 @@ fn specflow_mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn initialize_result() -> Value {
+fn detect_env_pipeline_mode() -> String {
+    if let Ok(path) = std::env::var("AE_PIPELINE_MODE_FILE") {
+        if let Ok(raw) = std::fs::read_to_string(path.trim()) {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed == crate::code_review::PIPELINE_MODE_DIRECT {
+                return crate::code_review::PIPELINE_MODE_DIRECT.to_string();
+            }
+            if !trimmed.is_empty() {
+                return crate::code_review::PIPELINE_MODE_BRANCH_APPROVAL.to_string();
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("AE_GIT_PIPELINE_MODE") {
+        if raw.trim().eq_ignore_ascii_case(crate::code_review::PIPELINE_MODE_DIRECT) {
+            return crate::code_review::PIPELINE_MODE_DIRECT.to_string();
+        }
+    }
+    crate::code_review::PIPELINE_MODE_BRANCH_APPROVAL.to_string()
+}
+
+fn initialize_result(pipeline_mode: Option<&str>) -> Value {
+    let git_policy = if pipeline_mode == Some(crate::code_review::PIPELINE_MODE_DIRECT) {
+        "Git delivery policy: THIS PROJECT IS CURRENTLY IN DIRECT MODE (AE_GIT_PIPELINE_MODE=direct). You are working directly on the repository's active branch and may commit and run `git push` directly without calling `submit_code_review` unless the operator explicitly requests a PR/review."
+    } else {
+        "Git delivery policy: THIS PROJECT IS CURRENTLY IN PR (APPROVAL) MODE (AE_GIT_PIPELINE_MODE=branch_approval). NEVER commit or run `git push` directly on protected branches (main/master) and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on an isolated feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View."
+    };
+    let instructions = format!(
+        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, Compute Infrastructure Offload, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} Compute offload policy: for heavy compiles, builds, tests, or OOM-prone tasks, call `compute_catalog` to discover available remote VMs/homelab/shared hosts, request least-privilege access via `compute_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `compute_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
+    );
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": {
@@ -996,7 +1033,7 @@ fn initialize_result() -> Value {
             "name": "metrodeck",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, Compute Infrastructure Offload, Git resource, Desktop Browser Preview, and Code Review MCP server. Git delivery policy: projects default to PR (Approval) mode (AE_GIT_PIPELINE_MODE=branch_approval) unless explicitly switched to 'direct'. In PR (Approval) mode, NEVER run `git push` directly to main and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on a feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View. Compute offload policy: for heavy compiles, builds, tests, or OOM-prone tasks, call `compute_catalog` to discover available remote VMs/homelab/shared hosts, request least-privilege access via `compute_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `compute_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
+        "instructions": instructions
     })
 }
 
@@ -1187,7 +1224,14 @@ pub async fn api_mcp_http(
     };
 
     let resp = match method {
-        "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": initialize_result() }),
+        "initialize" => {
+            let active_mode = verified_ctx
+                .project_id
+                .as_deref()
+                .and_then(|pid| state.store.get_project(pid).ok())
+                .map(|p| crate::code_review::project_git_pipeline_mode(&p));
+            json!({ "jsonrpc": "2.0", "id": id, "result": initialize_result(active_mode) })
+        }
         "notifications/initialized" | "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => json!({
             "jsonrpc": "2.0",
@@ -1366,6 +1410,16 @@ async fn execute_mcp_tool_direct(
                         .and_then(|v| v.as_str())
                         .map(String::from),
                     from_orchestrator_id: ctx.agent_id.clone(),
+                    worktree_mode: match args.get("worktree_mode").and_then(|v| v.as_str()) {
+                        Some(s) if s.eq_ignore_ascii_case("shared") => {
+                            metrodeck_protocol::WorktreeMode::Shared
+                        }
+                        _ => metrodeck_protocol::WorktreeMode::Isolated,
+                    },
+                    shared_worktree_agent_id: args
+                        .get("shared_worktree_agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
                 };
                 match orchestrator_spawn_worker(state, &pid, req).await {
                     Ok((spec, _)) => mcp_tool_ok(json!({ "worker": spec })),
@@ -2905,11 +2959,14 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
 
         // Fast-path initialize / ping / tools/list locally so MCP handshake works instantaneously
         let resp: Value = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "result": initialize_result()
-            }),
+            "initialize" => {
+                let env_mode = detect_env_pipeline_mode();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": initialize_result(Some(env_mode.as_str()))
+                })
+            }
             "ping" => json!({
                 "jsonrpc": "2.0",
                 "id": msg["id"],
@@ -3571,6 +3628,10 @@ mod tests {
             integration_id: None,
             mcp_ids: Vec::new(),
             clawtree_session: Some("agt_mcp_requester".into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
             execution_distro: None,
             model: None,

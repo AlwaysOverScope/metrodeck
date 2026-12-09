@@ -561,6 +561,9 @@ export const useAppStore = defineStore('app', () => {
   const outbox = ref<OutboxEntry[]>([]);
   const recentAcks = ref<CommandAck[]>([]);
   const outboxDrawerOpen = ref<boolean>(false);
+  // Lives here rather than in App.vue so views can tell the palette owns the keyboard — WorkView
+  // needs it to stop Escape from interrupting a running turn while the palette is being dismissed.
+  const commandPaletteOpen = ref<boolean>(false);
 
   // Runtime & UI chrome
   const platform = ref<PlatformInfo | null>(null);
@@ -783,6 +786,12 @@ export const useAppStore = defineStore('app', () => {
 
   async function tryFailoverSavedEndpoint(): Promise<boolean> {
     if (settings.simulatedOffline || attachingInfra.value) return false;
+    // On Desktop Tauri, when configured for the bundled local daemon (127.0.0.1:8420),
+    // never silently fail over onto a remote machine (e.g. homelab) — local daemon startup
+    // & auto-heal own localhost, while remote machines stay connected via peer federation.
+    if (isTauriRuntime() && !isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+      return false;
+    }
     const bearer = cloudSession.value?.idToken || settings.authToken || undefined;
 
     if (managedInfras.value.length > 0) {
@@ -1642,16 +1651,23 @@ export const useAppStore = defineStore('app', () => {
       );
       if (byTs) return byTs.id;
     }
+    if (curUrl && isLocalhostUrl(curUrl) && syncState.value === 'live_sse') {
+      return null;
+    }
     return lastConnectedInfraId.value;
   }
 
   function persistWorkspaceOfflineSnapshotNow() {
     const connectedId = resolveConnectedInfraId();
-    if (settings.serverUrl && !isLocalhostUrl(settings.serverUrl)) {
-      lastConnectedServerUrl.value = settings.serverUrl;
+    if (settings.serverUrl) {
+      if (!isLocalhostUrl(settings.serverUrl) || syncState.value === 'live_sse') {
+        lastConnectedServerUrl.value = settings.serverUrl;
+      }
     }
     if (connectedId) {
       lastConnectedInfraId.value = connectedId;
+    } else if (settings.serverUrl && isLocalhostUrl(settings.serverUrl) && syncState.value === 'live_sse') {
+      lastConnectedInfraId.value = null;
     }
     void durableStorage.saveWorkspaceSnapshot({
       savedAt: new Date().toISOString(),
@@ -3594,12 +3610,25 @@ export const useAppStore = defineStore('app', () => {
     }
     const label =
       mode === 'branch_approval' ? 'Branch → Approval Pipeline' : 'Direct Git Push';
+    const bt = res.branch_transition;
+    const parts: string[] = [];
+    if (bt?.notice) {
+      parts.push(bt.notice);
+    } else if (bt?.action === 'isolated' && bt.current_branch) {
+      parts.push(`Isolated on branch ${bt.current_branch}`);
+    } else if (bt?.action === 'returned' && bt.current_branch) {
+      parts.push(`Returned to branch ${bt.current_branch}`);
+    }
+    if (res.updated_sessions > 0) {
+      parts.push(`Updated ${res.updated_sessions} session(s)`);
+    }
+    if (parts.length === 0) {
+      parts.push('Applied to this project and all sessions.');
+    }
     addToast(
       mode === 'branch_approval' ? 'info' : 'warning',
       `Pipeline mode: ${label}`,
-      res.updated_sessions > 0
-        ? `Live-updated ${res.updated_sessions} active session(s).`
-        : 'Applied to this project and all sessions.'
+      parts.join(' · ')
     );
     return res;
   }
@@ -5564,6 +5593,8 @@ export const useAppStore = defineStore('app', () => {
 
       let attachedDaemon = false;
       const preferTailscale = isAndroidNativeApp();
+      const keepDesktopLocalDaemon =
+        isTauriRuntime() && !isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl);
 
       await Promise.all(
         ordered.map(async (infra) => {
@@ -5588,8 +5619,9 @@ export const useAppStore = defineStore('app', () => {
               m.id === infra.id ? { ...m, health: 'healthy' } : m
             );
           }
-          // Only point settings.serverUrl at a core ae-daemon (/api/v1/*); never at standalone ae-infra (:8430)
-          if (race.reachable && race.isDaemon && !attachedDaemon) {
+          // Only point settings.serverUrl at a core ae-daemon (/api/v1/*); never at standalone ae-infra (:8430),
+          // and never hijack Desktop Tauri away from its own bundled local daemon (127.0.0.1:8420).
+          if (!keepDesktopLocalDaemon && race.reachable && race.isDaemon && !attachedDaemon) {
             attachedDaemon = true;
             settings.setServerUrl(race.url);
             if (bearerToken) settings.authToken = bearerToken;
@@ -5604,6 +5636,135 @@ export const useAppStore = defineStore('app', () => {
     } finally {
       attachingInfra.value = false;
     }
+  }
+
+  /**
+   * Desktop Tauri helper: ensure the bundled local daemon (`http://127.0.0.1:8420`) is running,
+   * switch the active connection to localhost so sessions can spawn on this machine, and ensure
+   * the previously connected remote machine (e.g. homelab) remains federated alongside it.
+   */
+  async function switchToLocalDesktopDaemon(
+    projectIdToEnsure?: string | null
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!isTauriRuntime() || isAndroidNativeApp()) {
+      return {
+        ok: false,
+        error: 'Local machine daemon is only available in the MetroDeck Desktop app.',
+      };
+    }
+
+    const prevRemoteUrl = settings.serverUrl.trim().replace(/\/+$/, '');
+    const prevWasRemote = Boolean(prevRemoteUrl) && !isLocalhostUrl(prevRemoteUrl);
+    const prevInfras = [...managedInfras.value];
+    const prevAuthToken = settings.authToken;
+
+    let localOk = false;
+    let lastError = 'Local daemon did not respond on http://127.0.0.1:8420.';
+    try {
+      const quick = await withTimeout(
+        checkDaemonHealth('http://127.0.0.1:8420'),
+        1500,
+        { ok: false, latencyMs: 1500, error: 'timeout' }
+      );
+      if (quick.ok) {
+        localOk = true;
+      } else {
+        const st = await withTimeout(ensureLocalDaemon(), 10_000, null);
+        if (st?.running) {
+          localOk = true;
+        } else {
+          for (let i = 0; i < 12; i += 1) {
+            await new Promise((r) => setTimeout(r, 400));
+            const probe = await checkDaemonHealth('http://127.0.0.1:8420');
+            if (probe.ok) {
+              localOk = true;
+              break;
+            }
+            if (probe.error) lastError = probe.error;
+          }
+        }
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+
+    if (!localOk) {
+      return { ok: false, error: lastError };
+    }
+
+    syncEngine.stop();
+    settings.setServerUrl('http://127.0.0.1:8420');
+    lastConnectedServerUrl.value = 'http://127.0.0.1:8420';
+    lastConnectedInfraId.value = null;
+    syncEngine.start();
+
+    await withTimeout(refreshAll(true), 4500, false);
+
+    // Preserve the previously connected remote machine (e.g. homelab) as a federated peer on the
+    // local daemon if it isn't already registered locally.
+    if (prevWasRemote) {
+      let prevHost = '';
+      try {
+        prevHost = new URL(prevRemoteUrl).hostname.toLowerCase();
+      } catch {
+        prevHost = '';
+      }
+      const alreadyRegistered = managedInfras.value.some((m) => {
+        if (m.id === 'local-pc') return false;
+        const urls = [m.endpoint, ...(m.endpoints ?? []).map((e) => e.url)];
+        return urls.some((u) => {
+          const norm = u.trim().replace(/\/+$/, '').toLowerCase();
+          if (norm === prevRemoteUrl.toLowerCase()) return true;
+          if (!prevHost) return false;
+          try {
+            return new URL(norm).hostname.toLowerCase() === prevHost;
+          } catch {
+            return false;
+          }
+        });
+      });
+      if (!alreadyRegistered) {
+        const matchedPrev = prevInfras.find((m) => {
+          if (m.id === 'local-pc') return false;
+          const urls = [m.endpoint, ...(m.endpoints ?? []).map((e) => e.url)];
+          return urls.some((u) => {
+            const norm = u.trim().replace(/\/+$/, '').toLowerCase();
+            if (norm === prevRemoteUrl.toLowerCase()) return true;
+            if (!prevHost) return false;
+            try {
+              return new URL(norm).hostname.toLowerCase() === prevHost;
+            } catch {
+              return false;
+            }
+          });
+        });
+        const name = matchedPrev?.name || prevHost.split('.')[0] || 'remote-host';
+        const authMode = matchedPrev?.auth_mode ?? (prevAuthToken ? 'oidc' : 'disabled');
+        await connectInfra({
+          name,
+          endpoint: prevRemoteUrl,
+          endpoints: matchedPrev?.endpoints?.length
+            ? matchedPrev.endpoints
+            : [{ kind: prevHost.endsWith('.ts.net') ? 'tailscale' : 'lan', url: prevRemoteUrl, priority: 10 }],
+          connectivity: matchedPrev?.connectivity ?? (prevHost.endsWith('.ts.net') ? 'tailscale' : 'lan_only'),
+          mode: 'host_node',
+          auth_mode: authMode,
+          use_account_oidc: authMode === 'oidc',
+          auth_token: authMode === 'pairing_token' ? prevAuthToken || null : null,
+          allocation_mode: matchedPrev?.allocation_mode ?? 'shared_host',
+        }).catch(() => {});
+      }
+    }
+
+    if (projectIdToEnsure && !projects.value.some((p) => p.id === projectIdToEnsure)) {
+      if (cloudSession.value) {
+        await withTimeout(syncFromGoogleDrive(true).catch(() => null), 3500, null);
+      }
+      await withTimeout(refreshAll(true), 3500, false);
+    }
+
+    void refreshHostEnvironments().catch(() => {});
+    return { ok: true };
   }
 
   async function syncFromGoogleDrive(silent = false): Promise<SetupSyncBundle | null> {
@@ -5765,6 +5926,7 @@ export const useAppStore = defineStore('app', () => {
     outbox,
     recentAcks,
     outboxDrawerOpen,
+    commandPaletteOpen,
     // Runtime/UI
     platform,
     loading,
@@ -6068,6 +6230,7 @@ export const useAppStore = defineStore('app', () => {
     hydrateFromCloudBundle,
     syncFromGoogleDrive,
     pushCloudBundleToDrive,
+    switchToLocalDesktopDaemon,
     spawnAgentDirect,
     getSpecFlowState,
     putSpecFlowState,

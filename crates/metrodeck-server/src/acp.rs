@@ -295,6 +295,7 @@ impl AcpSessionHandle {
 pub struct AcpManager {
     sessions: RwLock<HashMap<String, Arc<AcpSessionHandle>>>,
     bin_override: RwLock<Option<String>>,
+    turn_timeout_override: RwLock<Option<Duration>>,
 }
 
 impl AcpManager {
@@ -302,12 +303,26 @@ impl AcpManager {
         Self {
             sessions: RwLock::new(HashMap::new()),
             bin_override: RwLock::new(None),
+            turn_timeout_override: RwLock::new(None),
         }
     }
 
     /// Override the spawned binary path (useful for deterministic integration tests).
     pub async fn set_bin_override(&self, bin: Option<String>) {
         *self.bin_override.write().await = bin;
+    }
+
+    /// Override the per-turn timeout (useful for deterministic timeout-recycle tests).
+    #[cfg(test)]
+    pub async fn set_turn_timeout_override(&self, timeout: Option<Duration>) {
+        *self.turn_timeout_override.write().await = timeout;
+    }
+
+    async fn turn_timeout(&self) -> Duration {
+        self.turn_timeout_override
+            .read()
+            .await
+            .unwrap_or_else(|| Duration::from_secs(1800))
     }
 
     /// ACP mode supports AGY, Claude, Codex, and custom ACP-compatible CLIs.
@@ -570,18 +585,20 @@ impl AcpManager {
             }),
         );
 
+        let turn_timeout = self.turn_timeout().await;
+        let mut timed_out = false;
         let turn_res: Result<String, String> = match handle.protocol {
             AcpProtocolKind::StandardAcp => {
                 let sid = handle.session_id.read().await.clone();
                 let blocks = parsed.to_standard_acp_blocks();
-                handle
+                let res = handle
                     .call_rpc_as_turn(
                         "session/prompt",
                         json!({
                             "sessionId": sid,
                             "prompt": blocks,
                         }),
-                        Duration::from_secs(1800),
+                        turn_timeout,
                     )
                     .await
                     .map(|result| {
@@ -590,7 +607,13 @@ impl AcpManager {
                             .and_then(|v| v.as_str())
                             .unwrap_or("end_turn")
                             .to_string()
-                    })
+                    });
+                if let Err(ref e) = res {
+                    if e.contains("timed out") {
+                        timed_out = true;
+                    }
+                }
+                res
             }
             AcpProtocolKind::ClaudeStreamJson => {
                 let (tx, rx) = oneshot::channel();
@@ -609,7 +632,7 @@ impl AcpManager {
                     handle.turn_waiter.lock().await.take();
                     Err(e)
                 } else {
-                    match tokio::time::timeout(Duration::from_secs(1800), rx).await {
+                    match tokio::time::timeout(turn_timeout, rx).await {
                         Ok(Ok(Ok((result_text, subtype)))) => {
                             if !result_text.is_empty() {
                                 let mut live = handle.live.lock().await;
@@ -625,6 +648,7 @@ impl AcpManager {
                         Ok(Err(_)) => Err("Claude stream-json process exited mid-turn".into()),
                         Err(_) => {
                             handle.turn_waiter.lock().await.take();
+                            timed_out = true;
                             Err("Claude stream-json turn timed out".into())
                         }
                     }
@@ -650,6 +674,9 @@ impl AcpManager {
                 match start_res {
                     Err(e) => {
                         handle.turn_waiter.lock().await.take();
+                        if e.contains("timed out") {
+                            timed_out = true;
+                        }
                         Err(e)
                     }
                     Ok(started) => {
@@ -662,12 +689,13 @@ impl AcpManager {
                         {
                             handle.live.lock().await.active_turn_id = turn_id;
                         }
-                        match tokio::time::timeout(Duration::from_secs(1800), rx).await {
+                        match tokio::time::timeout(turn_timeout, rx).await {
                             Ok(Ok(Ok((_, stop_reason)))) => Ok(stop_reason),
                             Ok(Ok(Err(e))) => Err(e),
                             Ok(Err(_)) => Err("Codex app-server exited mid-turn".into()),
                             Err(_) => {
                                 handle.turn_waiter.lock().await.take();
+                                timed_out = true;
                                 Err("Codex app-server turn timed out".into())
                             }
                         }
@@ -701,16 +729,39 @@ impl AcpManager {
                 Ok((final_text, stop_reason))
             }
             Err(err_msg) => {
-                let mut live = handle.live.lock().await;
-                live.active_assistant_idx = None;
-                live.active_turn_id = None;
-                live.pending_permission = None;
-                live.status = Some(EntityStatus::Idle);
-                if let Some(msg) = live.messages.get_mut(assistant_idx) {
-                    if msg.text.trim().is_empty() && msg.tool_calls.is_empty() {
-                        msg.role = "error".into();
-                        msg.text = format!("ACP turn error: {err_msg}");
+                let had_pending_permission = {
+                    let mut live = handle.live.lock().await;
+                    live.active_assistant_idx = None;
+                    live.active_turn_id = None;
+                    let had_perm = live.pending_permission.take().is_some();
+                    live.status = Some(EntityStatus::Idle);
+                    if let Some(msg) = live.messages.get_mut(assistant_idx) {
+                        if msg.text.trim().is_empty() && msg.tool_calls.is_empty() {
+                            msg.role = "error".into();
+                            msg.text = format!("ACP turn error: {err_msg}");
+                        }
                     }
+                    had_perm
+                };
+                if had_pending_permission {
+                    emit_permission_cleared(
+                        state,
+                        agent_id,
+                        if timed_out {
+                            "turn_timed_out"
+                        } else {
+                            "turn_failed"
+                        },
+                    )
+                    .await;
+                }
+                if timed_out {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        protocol = handle.protocol.as_str(),
+                        "ACP turn timed out; recycling unresponsive child process so the next turn resumes cleanly"
+                    );
+                    self.recycle_timed_out_handle(agent_id, &handle).await;
                 }
                 Err(err_msg)
             }
@@ -944,6 +995,24 @@ impl AcpManager {
 
         handle.live.lock().await.status = Some(EntityStatus::Idle);
         Ok(true)
+    }
+
+    /// Terminate and evict a specific handle whose turn timed out, so a deadlocked child
+    /// (e.g. Claude stuck in an unanswered tool/MCP call) is never reused by subsequent prompts.
+    async fn recycle_timed_out_handle(&self, agent_id: &str, handle: &Arc<AcpSessionHandle>) {
+        {
+            let mut sessions = self.sessions.write().await;
+            if let Some(cur) = sessions.get(agent_id) {
+                if Arc::ptr_eq(cur, handle) {
+                    sessions.remove(agent_id);
+                }
+            }
+        }
+        handle.closed.store(true, Ordering::Relaxed);
+        handle
+            .fail_all_pending("ACP turn timed out; recycling child process")
+            .await;
+        let _ = handle.child.lock().await.kill().await;
     }
 
     /// Close and terminate a live ACP/structured session cleanly (used on shutdown or handoff).
@@ -2611,10 +2680,16 @@ async fn build_acp_spawn_config(
         .project_id
         .as_deref()
         .and_then(|pid| state.store.get_project(pid).ok());
-    let cwd = linked_project
-        .as_ref()
-        .and_then(|p| p.workspace_seed.clone())
+    let cwd = spec
+        .worktree_path
+        .clone()
         .filter(|p| Path::new(p).is_dir())
+        .or_else(|| {
+            linked_project
+                .as_ref()
+                .and_then(|p| p.workspace_seed.clone())
+                .filter(|p| Path::new(p).is_dir())
+        })
         .or_else(|| {
             state
                 .store
@@ -2698,6 +2773,16 @@ async fn build_acp_spawn_config(
     env_map.insert("AE_AGENT_ROLE".into(), spec.role.clone());
     env_map.insert("AE_MCP_TOKEN".into(), mcp_session_token);
     env_map.insert("AE_GIT_PIPELINE_MODE".into(), pipeline_mode.to_string());
+    env_map.insert(
+        "AE_WORKTREE_MODE".into(),
+        spec.worktree_mode.as_str().to_string(),
+    );
+    if let Some(ref wt_path) = spec.worktree_path {
+        env_map.insert("AE_WORKTREE_PATH".into(), wt_path.clone());
+    }
+    if let Some(ref wt_branch) = spec.worktree_branch {
+        env_map.insert("AE_WORKTREE_BRANCH".into(), wt_branch.clone());
+    }
     env_map.insert("AE_REAL_GIT".into(), real_git_bin);
     if let Some(ref mode_file) = pipeline_mode_file {
         env_map.insert(
@@ -2891,6 +2976,10 @@ mod tests {
             integration_id: None,
             mcp_ids: Vec::new(),
             clawtree_session: Some(agent_id.into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
             execution_target: SessionExecutionTarget::Native,
             execution_distro: None,
             model: None,
@@ -3838,6 +3927,89 @@ for line in sys.stdin:
             "expected stderr details in ACP error, got: {err}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn claude_acp_turn_timeout_recycles_stuck_child_so_next_prompt_succeeds() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-timeout-recycle-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let marker_file = tmp_dir.join("first_run_pid.txt");
+        let mock_script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+marker = {marker:?}
+sid = "11111111-2222-3333-4444-555555555555"
+first_run = not os.path.exists(marker)
+if first_run:
+    with open(marker, "w") as f:
+        f.write(str(os.getpid()))
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        print(json.dumps({{"type": "system", "subtype": "init", "session_id": sid}}), flush=True)
+        if first_run:
+            # Simulate a deadlocked tool/MCP call that never completes this turn
+            time.sleep(60)
+        else:
+            print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "Recovered after recycle"}}), flush=True)
+"#,
+            marker = marker_file.to_string_lossy()
+        );
+        let mock_bin = write_exec_script(&tmp_dir, "mock-claude-timeout", &mock_script);
+
+        let store = Store::open_in_memory().unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp_dir.join("creds"),
+            workspaces_dir: tmp_dir.join("ws"),
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        state
+            .acp
+            .set_turn_timeout_override(Some(Duration::from_millis(300)))
+            .await;
+
+        let spec = make_acp_spec("agt_claude_timeout", AgentRuntime::Claude);
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+
+        // Turn 1 hangs past timeout -> must fail with timeout AND recycle the stuck child
+        let err = state
+            .acp
+            .run_prompt(&state, &spec.entity_id, "first prompt")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error on first turn, got: {err}"
+        );
+        assert!(
+            state.acp.live_snapshot(&spec.entity_id).await.is_none(),
+            "timed-out ACP handle must be evicted from AcpManager.sessions"
+        );
+
+        // Turn 2 must spawn a fresh child and complete cleanly instead of queuing into the deadlocked process
+        let (reply, stop) = state
+            .acp
+            .run_prompt(&state, &spec.entity_id, "second prompt")
+            .await
+            .expect("second turn should recover in a fresh ACP child");
+        assert_eq!(reply, "Recovered after recycle");
+        assert_eq!(stop, "success");
+
+        state.acp.close_session(&spec.entity_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
