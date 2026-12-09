@@ -31,6 +31,7 @@ pub mod extensions;
 pub mod git;
 pub mod notes;
 pub mod project_fs;
+pub mod self_host;
 pub mod specflow;
 
 // Provider integrations, host-side secrets, and multi-device encrypted sync

@@ -324,6 +324,10 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     metrodeck_server::engine::rehydrate_prompt_queues_from_store(&state);
+    // Repair sessions recorded against the `local-default` placeholder before it was possible to
+    // resolve which Infra this machine is. Idempotent, and a no-op when that cannot be
+    // determined unambiguously.
+    metrodeck_server::self_host::backfill_local_default_sessions(&state);
     metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
     metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
