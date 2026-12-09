@@ -194,6 +194,52 @@ export function doesCommentMatchBlock(
   return false;
 }
 
+export function isContextPath(path: string | null | undefined): boolean {
+  return Boolean(path && path.trim().toLowerCase().endsWith('.context'));
+}
+
+/**
+ * Derive the canonical twin `.context` relative path paired with a SpecFlow spec or board.
+ * Examples:
+ * - `Auth.md` -> `Auth.context`
+ * - `Backend/Auth.md` -> `Backend/Auth.context`
+ * - `Arch/Flow.board.json` -> `Arch/Flow.context`
+ */
+export function contextPathForSpec(specPath: string): string {
+  const clean = (specPath || '').trim().replace(/^\/+/, '');
+  if (!clean) return '';
+  if (clean.toLowerCase().endsWith('.context')) return clean;
+  if (clean.toLowerCase().endsWith('.board.json')) {
+    return `${clean.slice(0, -'.board.json'.length)}.context`;
+  }
+  if (clean.toLowerCase().endsWith('.md')) {
+    return `${clean.slice(0, -'.md'.length)}.context`;
+  }
+  if (clean.toLowerCase().endsWith('.txt')) {
+    return `${clean.slice(0, -'.txt'.length)}.context`;
+  }
+  return `${clean}.context`;
+}
+
+/**
+ * Find the parent spec path (`.md`, `.board.json`, or `.txt`) that owns a given `.context` file,
+ * if such a twin exists in `allFilePaths`.
+ */
+export function findTwinSpecForContext(
+  contextPath: string,
+  allFilePaths: Iterable<string>
+): string | null {
+  if (!isContextPath(contextPath)) return null;
+  const stem = contextPath.slice(0, -'.context'.length).toLowerCase();
+  for (const p of allFilePaths) {
+    if (isContextPath(p)) continue;
+    if (contextPathForSpec(p).toLowerCase() === `${stem}.context`) {
+      return p;
+    }
+  }
+  return null;
+}
+
 export function isCommentAttachedToDoc(
   comment: SpecFlowCommentCard,
   content: string

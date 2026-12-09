@@ -17,13 +17,23 @@ interface ParsedMeta {
   inner: string;
 }
 
-const props = defineProps<{
-  title: string;
-  modelValue: string;
-  rawSourceMode: boolean;
-  comments: SpecFlowCommentCard[];
-  activeCommentId: string | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    title: string;
+    subtitle?: string;
+    placeholder?: string;
+    modelValue: string;
+    rawSourceMode: boolean;
+    comments: SpecFlowCommentCard[];
+    activeCommentId: string | null;
+    commentsEnabled?: boolean;
+  }>(),
+  {
+    subtitle: '',
+    placeholder: '',
+    commentsEnabled: true,
+  }
+);
 
 const emit = defineEmits<{
   (e: 'update:modelValue', val: string): void;
@@ -49,7 +59,9 @@ function onBlockMouseDown(ev: MouseEvent) {
 }
 
 const blocks = computed<MarkdownBlock[]>(() => splitMarkdownBlocks(props.modelValue || ''));
-const openComments = computed(() => props.comments.filter((c) => !c.resolved));
+const openComments = computed(() =>
+  props.commentsEnabled ? props.comments.filter((c) => !c.resolved) : []
+);
 
 watch(
   () => props.rawSourceMode,
@@ -571,12 +583,13 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
     >
       <div class="sf-notepad-col">
         <div class="sf-doc-title">{{ title }}</div>
+        <div v-if="subtitle" class="sf-doc-subtitle">{{ subtitle }}</div>
 
         <textarea
           v-if="rawSourceMode"
           class="sf-raw-source"
           :value="modelValue"
-          placeholder="Write Markdown freely…"
+          :placeholder="placeholder || 'Write Markdown freely…'"
           @input="emit('update:modelValue', ($event.target as HTMLTextAreaElement).value)"
         />
 
@@ -707,7 +720,10 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
             <div v-else class="sf-block-rendered" @click="handleBlockClick(idx, $event)">
               <div v-if="parseBlockMeta(block).kind === 'empty'">
                 <span v-if="idx === 0 && !modelValue.trim()" class="sf-placeholder">
-                  Start writing freely — type # heading, - bullet, [] checklist, &gt; quote, ``` code…
+                  {{
+                    placeholder ||
+                    'Start writing freely — type # heading, - bullet, [] checklist, > quote, ``` code…'
+                  }}
                 </span>
                 <span v-else class="sf-empty-line">&nbsp;</span>
               </div>
@@ -759,7 +775,7 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
 
             <!-- Hover margin comment trigger -->
             <button
-              v-if="block.text.trim()"
+              v-if="commentsEnabled && block.text.trim()"
               type="button"
               class="sf-cm-trigger"
               :title="findCommentForBlock(block) ? 'Focus comment card' : 'Open comment card on this line'"
@@ -792,7 +808,11 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
       </div>
 
       <!-- Google Docs-Style Agent-Owned Right Margin Comment Cards -->
-      <aside v-if="openComments.length > 0 || newCommentDraft" class="sf-cm-rail" @click.stop>
+      <aside
+        v-if="commentsEnabled && (openComments.length > 0 || newCommentDraft)"
+        class="sf-cm-rail"
+        @click.stop
+      >
         <div class="sf-cm-rail-head">
           <span class="mono">Comments ({{ openComments.length }})</span>
           <button type="button" class="sf-text-link" @click="openDraftComment(null)">+ New</button>
@@ -936,6 +956,13 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
   letter-spacing: -0.025em;
   color: var(--ae-text-primary);
   line-height: 1.25;
+}
+.sf-doc-subtitle {
+  margin-top: -10px;
+  font-size: 12px;
+  font-family: var(--ae-font-mono);
+  color: var(--ae-text-muted);
+  line-height: 1.45;
 }
 .sf-raw-source {
   width: 100%;
