@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::Utc;
-use metrodeck_protocol::{AgentRuntime, AgentSessionSpec, EntityStatus, InteractivePromptInfo};
+use metrodeck_protocol::{
+    AgentActivityInfo, AgentRuntime, AgentSessionSpec, EntityStatus, InteractivePromptInfo,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -91,6 +93,8 @@ pub struct AcpLiveState {
     pub tool_call_indices: HashMap<String, usize>,
     pub pending_permission: Option<PendingAcpPermission>,
     pub status: Option<EntityStatus>,
+    /// Live descriptive activity for the current in-flight turn (e.g. `Running shell · cargo test`).
+    pub activity: Option<AgentActivityInfo>,
     /// Which streamed content block the accumulated `text` / `thinking` currently belongs to.
     /// A turn is streamed as several blocks across several assistant messages, and they must be
     /// separated when concatenated or prose runs together ("...end of one.Start of the next").
@@ -104,6 +108,7 @@ pub struct AcpLiveSnapshot {
     pub messages: Vec<TranscriptMessage>,
     pub interactive_prompt: Option<InteractivePromptInfo>,
     pub status: Option<EntityStatus>,
+    pub activity: Option<AgentActivityInfo>,
 }
 
 pub struct AcpSessionHandle {
@@ -409,6 +414,7 @@ impl AcpManager {
                         .as_ref()
                         .map(|p| p.info.clone()),
                     status: guard.status,
+                    activity: guard.activity.clone(),
                 });
             }
         }
@@ -421,6 +427,7 @@ impl AcpManager {
             messages: retained.messages,
             interactive_prompt: None,
             status: retained.status,
+            activity: None,
         })
     }
 
@@ -674,6 +681,7 @@ impl AcpManager {
         let assistant_idx = {
             let mut live = handle.live.lock().await;
             live.status = Some(EntityStatus::Working);
+            live.activity = Some(crate::activity::activity_thinking());
             live.pending_permission = None;
             let now_iso = Utc::now().to_rfc3339();
             let msg_num = live.messages.len() + 1;
@@ -714,6 +722,7 @@ impl AcpManager {
                 "streaming": true,
                 "transport": "acp",
                 "protocol": handle.protocol.as_str(),
+                "activity": crate::activity::activity_thinking(),
             }),
         );
 
@@ -846,6 +855,7 @@ impl AcpManager {
                     live.active_turn_id = None;
                     live.pending_permission = None;
                     live.status = Some(EntityStatus::Idle);
+                    live.activity = None;
                     // Drop the slot opened for this turn if nothing ever landed in it.
                     if let Some(msg) = live.messages.get(assistant_idx) {
                         if msg.text.trim().is_empty()
@@ -879,6 +889,7 @@ impl AcpManager {
                     live.active_turn_id = None;
                     let had_perm = live.pending_permission.take().is_some();
                     live.status = Some(EntityStatus::Idle);
+                    live.activity = None;
                     // A turn can fail *after* text has already streamed in — a timeout, the
                     // child dying mid-reply, a cancelled turn. Replacing the message would
                     // throw away what did arrive, but leaving it alone presents a half-finished
@@ -1518,6 +1529,7 @@ async fn acp_stdout_reader_loop(
     // A malformed byte in one frame must never be mistaken for end-of-stream and silently kill a
     // live session, so read errors are skipped until they prove to be persistent.
     let mut consecutive_read_errors = 0u32;
+    let mut last_emitted_activity: Option<AgentActivityInfo> = None;
     loop {
         let raw_line = match lines.next_line().await {
             Ok(Some(line)) => {
@@ -1549,15 +1561,36 @@ async fn acp_stdout_reader_loop(
         match handle.protocol {
             AcpProtocolKind::StandardAcp => {
                 let changed = handle_standard_acp_frame(&state, &handle, &msg).await;
-                maybe_emit_stream_sse(&state, &handle, changed, &mut last_sse_emit);
+                maybe_emit_stream_sse(
+                    &state,
+                    &handle,
+                    changed,
+                    &mut last_sse_emit,
+                    &mut last_emitted_activity,
+                )
+                .await;
             }
             AcpProtocolKind::ClaudeStreamJson => {
                 let changed = handle_claude_stream_frame(&state, &handle, &msg).await;
-                maybe_emit_stream_sse(&state, &handle, changed, &mut last_sse_emit);
+                maybe_emit_stream_sse(
+                    &state,
+                    &handle,
+                    changed,
+                    &mut last_sse_emit,
+                    &mut last_emitted_activity,
+                )
+                .await;
             }
             AcpProtocolKind::CodexAppServer => {
                 let changed = handle_codex_app_server_frame(&state, &handle, &msg).await;
-                maybe_emit_stream_sse(&state, &handle, changed, &mut last_sse_emit);
+                maybe_emit_stream_sse(
+                    &state,
+                    &handle,
+                    changed,
+                    &mut last_sse_emit,
+                    &mut last_emitted_activity,
+                )
+                .await;
             }
         }
     }
@@ -1625,14 +1658,21 @@ async fn acp_stderr_reader_loop(
     }
 }
 
-fn maybe_emit_stream_sse(
+async fn maybe_emit_stream_sse(
     state: &AppState,
     handle: &Arc<AcpSessionHandle>,
     changed: bool,
     last_sse_emit: &mut Instant,
+    last_emitted_activity: &mut Option<AgentActivityInfo>,
 ) {
-    if changed && last_sse_emit.elapsed() >= Duration::from_millis(180) {
+    if !changed {
+        return;
+    }
+    let current_activity = handle.live.lock().await.activity.clone();
+    let activity_changed = current_activity != *last_emitted_activity;
+    if activity_changed || last_sse_emit.elapsed() >= Duration::from_millis(180) {
         *last_sse_emit = Instant::now();
+        *last_emitted_activity = current_activity.clone();
         let _ = state.store.append_event(
             "agent.transcript_updated",
             Some(handle.agent_id.clone()),
@@ -1642,6 +1682,7 @@ fn maybe_emit_stream_sse(
                 "streaming": true,
                 "transport": "acp",
                 "protocol": handle.protocol.as_str(),
+                "activity": current_activity,
             }),
         );
     }
@@ -1845,7 +1886,8 @@ async fn handle_claude_stream_frame(
                             .as_ref()
                             .and_then(format_tool_input_preview)
                             .unwrap_or_else(|| name.clone());
-                        upsert_assistant_tool_call(handle, &tc_id, name, summary, input).await;
+                        upsert_assistant_tool_call(handle, &tc_id, name, summary, input, false)
+                            .await;
                         changed = true;
                     }
                     Some("text") => {
@@ -1862,6 +1904,7 @@ async fn handle_claude_stream_frame(
                                         live.messages[idx].text.push_str(BLOCK_SEPARATOR);
                                     }
                                     live.messages[idx].text.push_str(text);
+                                    live.activity = Some(crate::activity::activity_responding());
                                     changed = true;
                                 }
                             }
@@ -1879,6 +1922,7 @@ async fn handle_claude_stream_frame(
                                         entry.push_str(BLOCK_SEPARATOR);
                                     }
                                     entry.push_str(th);
+                                    live.activity = Some(crate::activity::activity_thinking());
                                     changed = true;
                                 }
                             }
@@ -1888,6 +1932,25 @@ async fn handle_claude_stream_frame(
                 }
             }
             changed
+        }
+        "user" => {
+            // Tool results arrive as `user` messages in Claude stream-json: transition back from
+            // the finished tool activity to `Thinking` while Claude digests the output.
+            let has_tool_result = msg
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+                })
+                .unwrap_or(false);
+            if has_tool_result {
+                handle.live.lock().await.activity = Some(crate::activity::activity_thinking());
+                return true;
+            }
+            false
         }
         "control_request" => {
             let request_id = msg
@@ -2150,6 +2213,7 @@ async fn handle_codex_app_server_frame(
             if item_type == "agentMessage" && method == "item/started" {
                 handle.live.lock().await.stream_message_seq += 1;
             }
+            let item_completed = method == "item/completed";
             match item_type {
                 "commandExecution" => {
                     let cmd = item
@@ -2158,7 +2222,7 @@ async fn handle_codex_app_server_frame(
                         .unwrap_or("command")
                         .to_string();
                     let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                    let summary = if !status.is_empty() && method == "item/completed" {
+                    let summary = if !status.is_empty() && item_completed {
                         format!("{} ({status})", truncate_chars(&cmd, 200))
                     } else {
                         truncate_chars(&cmd, 200)
@@ -2169,6 +2233,7 @@ async fn handle_codex_app_server_frame(
                         "Bash".into(),
                         summary,
                         Some(json!({ "command": cmd })),
+                        item_completed,
                     )
                     .await;
                     true
@@ -2179,17 +2244,34 @@ async fn handle_codex_app_server_frame(
                         .and_then(|v| v.as_array())
                         .map(|a| a.len())
                         .unwrap_or(0);
-                    let summary = if count > 0 {
+                    let first_path = item
+                        .get("changes")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|c| c.get("path").or_else(|| c.get("file_path")))
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let summary = if let Some(ref fp) = first_path {
+                        if count > 1 {
+                            format!("{fp} (+{} more)", count - 1)
+                        } else {
+                            fp.clone()
+                        }
+                    } else if count > 0 {
                         format!("Edited {count} file(s)")
                     } else {
                         "File changes".into()
                     };
+                    let args = first_path
+                        .map(|p| json!({ "path": p }))
+                        .or_else(|| item.get("changes").cloned());
                     upsert_assistant_tool_call(
                         handle,
                         &item_id,
                         "Edit".into(),
                         summary,
-                        item.get("changes").cloned(),
+                        args,
+                        item_completed,
                     )
                     .await;
                     true
@@ -2205,7 +2287,15 @@ async fn handle_codex_app_server_frame(
                         .as_ref()
                         .and_then(format_tool_input_preview)
                         .unwrap_or_else(|| tool.clone());
-                    upsert_assistant_tool_call(handle, &item_id, tool, summary, args).await;
+                    upsert_assistant_tool_call(
+                        handle,
+                        &item_id,
+                        tool,
+                        summary,
+                        args,
+                        item_completed,
+                    )
+                    .await;
                     true
                 }
                 "agentMessage" if method == "item/completed" => {
@@ -2462,6 +2552,7 @@ async fn append_assistant_text_in_block(
         }
     }
     live.messages[idx].text.push_str(text);
+    live.activity = Some(crate::activity::activity_responding());
 }
 
 async fn append_assistant_thinking(handle: &Arc<AcpSessionHandle>, text: &str) {
@@ -2487,6 +2578,7 @@ async fn append_assistant_thinking_in_block(
     }
     let entry = live.messages[idx].thinking.get_or_insert_with(String::new);
     entry.push_str(text);
+    live.activity = Some(crate::activity::activity_thinking());
 }
 
 async fn upsert_assistant_tool_call(
@@ -2495,8 +2587,18 @@ async fn upsert_assistant_tool_call(
     name: String,
     summary: String,
     args: Option<Value>,
+    completed: bool,
 ) {
     let mut live = handle.live.lock().await;
+    live.activity = if completed {
+        Some(crate::activity::activity_thinking())
+    } else {
+        Some(crate::activity::activity_from_tool_call(
+            &name,
+            args.as_ref(),
+            Some(&summary),
+        ))
+    };
     let idx = ensure_assistant_idx_locked(&mut live);
     if !tc_id.is_empty() {
         if let Some(&existing_idx) = live.tool_call_indices.get(tc_id) {
@@ -2587,12 +2689,19 @@ async fn apply_standard_acp_update(handle: &Arc<AcpSessionHandle>, params: &Valu
                 .and_then(format_tool_input_preview)
                 .or_else(|| title.clone())
                 .unwrap_or_else(|| name.clone());
+            let is_terminal = status
+                .as_deref()
+                .map(|st| {
+                    let s = st.trim().to_ascii_lowercase();
+                    matches!(s.as_str(), "completed" | "failed" | "error" | "cancelled" | "canceled" | "done")
+                })
+                .unwrap_or(false);
             if let Some(ref st) = status {
                 if !st.is_empty() && st != "in_progress" && st != "pending" {
                     summary = format!("{summary} ({st})");
                 }
             }
-            upsert_assistant_tool_call(handle, tc_id, name, summary, raw_input).await;
+            upsert_assistant_tool_call(handle, tc_id, name, summary, raw_input, is_terminal).await;
             true
         }
         _ => false,
