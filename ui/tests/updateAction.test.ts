@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   isUpdateJobInProgress,
+  planUpdateExecution,
   updateAction,
   UPDATE_JOB_IN_PROGRESS_STATES,
 } from '../src/utils/updateAction.ts';
@@ -112,4 +113,43 @@ test('terminal and unknown job states are not treated as in progress', () => {
 test('a finished job falls through to the next real step', () => {
   assert.equal(updateAction({ jobState: 'completed', restartRequired: true }).kind, 'restart');
   assert.equal(updateAction({ jobState: 'failed', updateAvailable: true }).kind, 'update');
+});
+
+test('desktop-only update surfaces Update even when the connected daemon is already current', () => {
+  const a = updateAction({ updateAvailable: false, desktopUpdateAvailable: true });
+  assert.equal(a.kind, 'update');
+  assert.equal(a.label, 'Update');
+  assert.equal(a.busy, false);
+
+  const busy = updateAction({ desktopUpdateAvailable: true, desktopUpdating: true });
+  assert.equal(busy.kind, 'updating');
+  assert.equal(busy.label, 'Updating…');
+  assert.equal(busy.busy, true);
+});
+
+test('planUpdateExecution coordinates daemon + desktop updates and excludes desktop releases on branch channel', () => {
+  assert.deepEqual(
+    planUpdateExecution({
+      daemonUpdateAvailable: true,
+      desktopUpdateAvailable: true,
+      isBranchChannel: false,
+    }),
+    { updateDaemon: true, updateDesktop: true }
+  );
+  assert.deepEqual(
+    planUpdateExecution({
+      daemonUpdateAvailable: false,
+      desktopUpdateAvailable: true,
+      isBranchChannel: false,
+    }),
+    { updateDaemon: false, updateDesktop: true }
+  );
+  assert.deepEqual(
+    planUpdateExecution({
+      daemonUpdateAvailable: true,
+      desktopUpdateAvailable: true,
+      isBranchChannel: true,
+    }),
+    { updateDaemon: true, updateDesktop: false }
+  );
 });
