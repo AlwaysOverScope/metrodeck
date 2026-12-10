@@ -267,6 +267,10 @@ interface PersistedSettings {
   uiZoom: number;
   developerMode: boolean;
   useAcpMode?: boolean;
+  /** Version the "What's New" screen was last shown (or silently recorded) for. */
+  lastSeenWhatsNewVersion?: string | null;
+  /** The user ticked "don't show this again" on the "What's New" screen. */
+  whatsNewOptOut?: boolean;
   /** Device-local only (never cloud-synced): active dev branch session & Alpha return URL */
   activeBranchName?: string | null;
   activeBranchMode?: string | null;
@@ -324,6 +328,8 @@ function loadInitialSettings(): PersistedSettings {
     uiZoom: 1,
     developerMode: false,
     useAcpMode: false,
+    lastSeenWhatsNewVersion: null,
+    whatsNewOptOut: false,
     activeBranchName: null,
     activeBranchMode: null,
     branchReturnServerUrl: null,
@@ -400,6 +406,9 @@ function loadInitialSettings(): PersistedSettings {
       uiZoom: clampUiZoom(parsed.uiZoom ?? defaults.uiZoom),
       developerMode: Boolean(parsed.developerMode),
       useAcpMode: Boolean(parsed.useAcpMode),
+      lastSeenWhatsNewVersion:
+        typeof parsed.lastSeenWhatsNewVersion === 'string' ? parsed.lastSeenWhatsNewVersion : null,
+      whatsNewOptOut: Boolean(parsed.whatsNewOptOut),
     };
   } catch {
     return defaults;
@@ -438,6 +447,8 @@ export const useSettingsStore = defineStore('settings', () => {
   const voiceAutoSend = ref<boolean>(initial.voiceAutoSend);
   const uiZoom = ref<number>(initial.uiZoom);
   const developerMode = ref<boolean>(initial.developerMode);
+  const lastSeenWhatsNewVersion = ref<string | null>(initial.lastSeenWhatsNewVersion ?? null);
+  const whatsNewOptOut = ref<boolean>(Boolean(initial.whatsNewOptOut));
   const activeBranchName = ref<string | null>(initial.activeBranchName ?? null);
   const activeBranchMode = ref<string | null>(initial.activeBranchMode ?? null);
   const branchReturnServerUrl = ref<string | null>(initial.branchReturnServerUrl ?? null);
@@ -586,6 +597,8 @@ export const useSettingsStore = defineStore('settings', () => {
         uiZoom: uiZoom.value,
         developerMode: developerMode.value,
         useAcpMode: useAcpMode.value,
+        lastSeenWhatsNewVersion: lastSeenWhatsNewVersion.value,
+        whatsNewOptOut: whatsNewOptOut.value,
         activeBranchName: activeBranchName.value,
         activeBranchMode: activeBranchMode.value,
         branchReturnServerUrl: branchReturnServerUrl.value,
@@ -652,6 +665,8 @@ export const useSettingsStore = defineStore('settings', () => {
       uiZoom,
       developerMode,
       useAcpMode,
+      lastSeenWhatsNewVersion,
+      whatsNewOptOut,
       activeBranchName,
       activeBranchMode,
       branchReturnServerUrl,
@@ -694,6 +709,14 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function toggleSimulatedOffline() {
     simulatedOffline.value = !simulatedOffline.value;
+  }
+
+  function markWhatsNewSeen(version: string) {
+    lastSeenWhatsNewVersion.value = version;
+  }
+
+  function setWhatsNewOptOut(val: boolean) {
+    whatsNewOptOut.value = Boolean(val);
   }
 
   function setDeveloperMode(val: boolean) {
@@ -852,6 +875,10 @@ export const useSettingsStore = defineStore('settings', () => {
     uiZoom,
     developerMode,
     useAcpMode,
+    lastSeenWhatsNewVersion,
+    whatsNewOptOut,
+    markWhatsNewSeen,
+    setWhatsNewOptOut,
     activeBranchName,
     activeBranchMode,
     branchReturnServerUrl,
