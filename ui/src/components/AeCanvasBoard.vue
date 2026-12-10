@@ -56,11 +56,13 @@ const props = withDefaults(
     controlledHistory?: boolean;
     canUndo?: boolean;
     canRedo?: boolean;
+    embedded?: boolean;
   }>(),
   {
     controlledHistory: false,
     canUndo: false,
     canRedo: false,
+    embedded: false,
   }
 );
 
@@ -346,7 +348,7 @@ function emitBoardState() {
       points: s.points.map(([px, py]) => [Math.round(px * 10) / 10, Math.round(py * 10) / 10] as [number, number]),
     })),
   };
-  const serialized = JSON.stringify(payload, null, 2);
+  const serialized = props.embedded ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
   if (!props.controlledHistory) {
     localHistory.value = recordHistoryEdit(localHistory.value, serialized, { coalesceMs: 0 });
   }
@@ -411,6 +413,11 @@ const editingConnectorId = ref<string | null>(null);
 const pendingConnectorFromId = ref<string | null>(null);
 const cursorWorld = reactive({ x: 0, y: 0 });
 const spacePressed = ref(false);
+const stageActive = ref(false);
+
+function onStageActivate() {
+  stageActive.value = true;
+}
 
 // ---- Context Menu & Internal Clipboard State ----
 type ContextMenuTarget = 'canvas' | 'node' | 'connector';
@@ -1170,6 +1177,11 @@ function onStagePointerUp(e: PointerEvent) {
 
 // ---- Wheel Pan & Pinch/Ctrl+Wheel Zoom ----
 function onWheel(e: WheelEvent) {
+  // In embedded notepad mode, let plain wheel scroll the parent document;
+  // Ctrl/Cmd + wheel (and trackpad pinch) still zooms the canvas.
+  if (props.embedded && !(e.ctrlKey || e.metaKey)) {
+    return;
+  }
   e.preventDefault();
   if (contextMenu.open) closeContextMenu();
   if (e.ctrlKey || e.metaKey) {
@@ -1951,6 +1963,7 @@ function isTypingElement(target: EventTarget | null): boolean {
 }
 
 function onKeyDown(e: KeyboardEvent) {
+  if (props.embedded && !stageActive.value) return;
   const typing = isTypingElement(e.target);
 
   if (e.key === 'Escape') {
@@ -2077,6 +2090,7 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onKeyUp(e: KeyboardEvent) {
+  if (props.embedded && !stageActive.value) return;
   if (e.code === 'Space') {
     const shouldQuickNote =
       spacePressed.value &&
@@ -2095,13 +2109,20 @@ function onKeyUp(e: KeyboardEvent) {
 }
 
 function onWindowPointerDown(e: PointerEvent) {
-  if (!contextMenu.open) return;
   const target = e.target as Node | null;
+  if (props.embedded && stageActive.value && (!target || !stageRef.value?.contains(target))) {
+    stageActive.value = false;
+    spacePressed.value = false;
+    spaceUsedForPan = false;
+    spaceDownHadSelection = false;
+  }
+  if (!contextMenu.open) return;
   if (target && contextMenuRef.value?.contains(target)) return;
   closeContextMenu();
 }
 
 function onWindowBlur() {
+  stageActive.value = false;
   spacePressed.value = false;
   spaceUsedForPan = false;
   spaceDownHadSelection = false;
@@ -2149,14 +2170,21 @@ const uid = Math.random().toString(36).slice(2, 7);
   <div
     ref="stageRef"
     class="board-stage"
-    :class="stageCursorClass"
+    :class="[
+      stageCursorClass,
+      {
+        'board-stage--embedded': embedded,
+        'board-stage--active': embedded && stageActive,
+      },
+    ]"
     :style="gridStyle"
+    @pointerdown.capture="onStageActivate"
     @pointerdown="onStagePointerDown"
     @pointermove="onStagePointerMove"
     @pointerup="onStagePointerUp"
     @dblclick="onStageDoubleClick"
     @contextmenu="onStageContextMenu"
-    @wheel.prevent="onWheel"
+    @wheel="onWheel"
   >
     <!-- Infinite World Layer -->
     <div class="board-world" :style="worldTransformStyle">
@@ -2519,12 +2547,20 @@ const uid = Math.random().toString(36).slice(2, 7);
 
     <!-- Subtle Empty Canvas Guide -->
     <div v-if="isBoardEmpty" class="board-empty-hint">
-      <div class="board-empty-hint__title">Infinite Scratchpad Canvas</div>
+      <div class="board-empty-hint__title">
+        {{ embedded ? 'Inline Canvas' : 'Infinite Scratchpad Canvas' }}
+      </div>
       <div class="board-empty-hint__sub">
-        Double-click anywhere to drop a sticky note, or pick a tool below ·
-        <span class="mono">S</span> Sticky · <span class="mono">R</span> Shape ·
-        <span class="mono">C</span> Connect · <span class="mono">P</span> Marker ·
-        <span class="mono">F</span> Section
+        <template v-if="embedded">
+          Double-click to drop a sticky note · <span class="mono">Ctrl+Scroll</span> zoom ·
+          <span class="mono">Space+Drag</span> pan
+        </template>
+        <template v-else>
+          Double-click anywhere to drop a sticky note, or pick a tool below ·
+          <span class="mono">S</span> Sticky · <span class="mono">R</span> Shape ·
+          <span class="mono">C</span> Connect · <span class="mono">P</span> Marker ·
+          <span class="mono">F</span> Section
+        </template>
       </div>
     </div>
 
@@ -3472,6 +3508,39 @@ const uid = Math.random().toString(36).slice(2, 7);
   touch-action: none;
   background-color: var(--ae-bg-canvas);
   background-image: radial-gradient(circle, var(--ae-border-strong) 1.15px, transparent 1.15px);
+}
+
+.board-stage--embedded {
+  min-height: 220px;
+}
+
+.board-stage--embedded .board-zoom-pill {
+  top: 8px;
+  right: 8px;
+}
+
+.board-stage--embedded .board-selection-bar {
+  top: 8px;
+}
+
+.board-stage--embedded .board-dock {
+  bottom: 10px;
+}
+
+.board-stage--embedded .board-subbar {
+  bottom: 60px;
+}
+
+.board-stage--embedded .board-empty-hint {
+  max-width: 90%;
+}
+
+.board-stage--embedded .board-empty-hint__title {
+  font-size: 13px;
+}
+
+.board-stage--embedded .board-empty-hint__sub {
+  font-size: 11px;
 }
 
 .cursor-default { cursor: default; }

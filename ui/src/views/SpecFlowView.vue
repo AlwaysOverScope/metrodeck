@@ -157,10 +157,29 @@ function onAgentComposerKeydown(e: KeyboardEvent) {
   }
 }
 
-// Slide-over drawer
+// Slide-over drawer & editor refs
 const activeDrawer = ref<'inbox' | 'contracts' | 'memory' | 'routing' | 'history' | null>(null);
+const specEditorRef = ref<InstanceType<typeof SfSpecEditor> | null>(null);
+const contextEditorRef = ref<InstanceType<typeof SfSpecEditor> | null>(null);
 const newMemDomain = ref('Core & Backend');
 const newMemItem = ref('');
+
+function handleInsertInlineCanvas() {
+  overflowOpen.value = false;
+  if (activeSubView.value === 'context') {
+    contextEditorRef.value?.insertInlineCanvas();
+    return;
+  }
+  if (activeIsBoard.value) return;
+  if (activeSubView.value !== 'doc') {
+    activeSubView.value = 'doc';
+    void nextTick(() => {
+      specEditorRef.value?.insertInlineCanvas();
+    });
+    return;
+  }
+  specEditorRef.value?.insertInlineCanvas();
+}
 
 // Modals (no window.prompt)
 const quickAskOpen = ref(false);
@@ -1346,6 +1365,14 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                     v-if="!activeIsBoard || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
+                    @click="handleInsertInlineCanvas"
+                  >
+                    + Insert Inline Canvas
+                  </button>
+                  <button
+                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    type="button"
+                    class="sf-pop-item"
                     @click="
                       rawSourceMode = !rawSourceMode;
                       overflowOpen = false;
@@ -1531,6 +1558,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                 </div>
               </div>
               <SfSpecEditor
+                ref="contextEditorRef"
                 :title="`${activeBreadcrumb.title} — Context`"
                 :subtitle="activeContextPath ? `Twin layer · ${activeContextPath}` : ''"
                 :doc-key="activeContextPath || ''"
@@ -1543,6 +1571,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                 @update:model-value="sf.updateActiveContext"
                 @send-bottom-prompt="handleBottomNotePrompt"
                 @open-wikilink="handleOpenWikilink"
+                @dispatch-selection="handleCanvasDispatch"
               />
             </div>
 
@@ -1561,6 +1590,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
 
             <SfSpecEditor
               v-else
+              ref="specEditorRef"
               :title="activeBreadcrumb.title"
               :doc-key="activeSpecPath || ''"
               :model-value="sf.activeContent"
@@ -1575,6 +1605,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
               @close-comment-manual="handleCloseCommentManual"
               @send-bottom-prompt="handleBottomNotePrompt"
               @open-wikilink="handleOpenWikilink"
+              @dispatch-selection="handleCanvasDispatch"
             />
           </div>
         </template>
