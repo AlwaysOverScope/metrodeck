@@ -4088,7 +4088,78 @@ fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
         status: status.to_string(),
         summary: last_assistant_text.or(first_prompt),
         updated_at,
+        last_stop_reason,
     })
+}
+
+/// How long a subagent may go without writing before it is presumed dead rather than working.
+///
+/// Subagents write as they go, so silence is the only evidence available that one has stopped
+/// without saying so. Generous because a subagent can legitimately sit inside one slow tool call.
+const SUBAGENT_SILENCE_LIMIT_SECS: i64 = 180;
+
+/// The one subagent kind whose liveness is inferred from a file rather than observed.
+const KIND_CLAUDE_SUBAGENT: &str = "claude_subagent";
+
+/// Whether a subagent is work the session is still WAITING ON.
+///
+/// Every source but one reports liveness it actually observed — a spawned worker carries its own
+/// reconciled session status, and a TUI dock row is on screen as it is read. Those are taken at
+/// their word.
+///
+/// `claude_subagent` is the exception: it is inferred from a `subagents/*.jsonl` file, and its
+/// `status` string answers a different question than this one. That string drives a disclosure
+/// panel, where "written to in the last 15 seconds" is a useful meaning of active — so it reports
+/// `running` for a subagent that finished moments ago, which is fine to look at and wrong to hold
+/// a session open on.
+///
+/// Two facts measured over 110 real subagent transcripts shape the inference:
+///
+/// - 109 of 110 ended with `end_turn`, so it is a reliable completion marker and is treated as
+///   authoritative however recently the file was touched.
+/// - the one exception was abandoned mid `tool_use` and had not been written to for 120 HOURS,
+///   yet still reported `running`. Without a silence bound, one of those pins a session in
+///   `WaitingOnSubagents` for good — a worse failure than the missed wait this exists to fix.
+pub fn subagent_is_outstanding(
+    info: &AgentSubagentInfo,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if info.kind != KIND_CLAUDE_SUBAGENT {
+        return info.status == "running";
+    }
+    if info.last_stop_reason.as_deref() == Some("end_turn") {
+        return false;
+    }
+    let Some(ts) = info
+        .updated_at
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    else {
+        // A transcript-derived row with no timestamp gives no evidence of life, and a wait
+        // claimed on it could never clear.
+        return false;
+    };
+    (now - ts.with_timezone(&chrono::Utc)).num_seconds() <= SUBAGENT_SILENCE_LIMIT_SECS
+}
+
+/// Background work the session is still waiting on, as opposed to work that was recently active.
+///
+/// Shells are counted on their own status: those come from `/proc`, so liveness there is a fact
+/// rather than an inference.
+pub fn count_outstanding_background_work(
+    activity: &AgentBackgroundActivity,
+    now: chrono::DateTime<chrono::Utc>,
+) -> usize {
+    activity
+        .shells
+        .iter()
+        .filter(|s| s.status == "running")
+        .count()
+        + activity
+            .subagents
+            .iter()
+            .filter(|s| subagent_is_outstanding(s, now))
+            .count()
 }
 
 /// Collect active background shell processes (via tmux panes + `/proc` descendant tree) and
@@ -4283,6 +4354,7 @@ pub fn parse_tui_background_dock(
                     status: "running".to_string(),
                     summary,
                     updated_at: None,
+                    last_stop_reason: None,
                 });
             } else {
                 // Non-Agent dock row below `>`: AGY background shell / task / timer
@@ -4320,6 +4392,7 @@ pub fn parse_tui_background_dock(
                 status: "running".to_string(),
                 summary: Some("Running in background (collapsed in TUI)".to_string()),
                 updated_at: None,
+                last_stop_reason: None,
             });
         }
     }
@@ -4578,20 +4651,16 @@ pub async fn collect_agent_background_activity(
                 status: status.to_string(),
                 summary: Some(other.role.clone()),
                 updated_at: Some(other.updated_at.to_rfc3339()),
+                // A spawned worker's liveness is its own session status, not a transcript fact.
+                last_stop_reason: None,
             });
         }
     }
 
-    activity.active_count = activity
-        .shells
-        .iter()
-        .filter(|s| s.status == "running")
-        .count()
-        + activity
-            .subagents
-            .iter()
-            .filter(|s| s.status == "running")
-            .count();
+    // Strict on purpose: this count gates whether a session reports `WaitingOnSubagents`, so a
+    // subagent that finished moments ago or was abandoned days ago must not hold it open. The
+    // per-row `status` stays lenient for the panel that lists them.
+    activity.active_count = count_outstanding_background_work(&activity, chrono::Utc::now());
 
     activity
 }
@@ -5130,6 +5199,136 @@ esc to cancel            auto · Gemini";
             parse_tmux_pane_probe("hvctl-ci\t0\t1234\tsleep\n", "ae-worker-1"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod outstanding_background_tests {
+    use super::{count_outstanding_background_work, subagent_is_outstanding};
+    use metrodeck_protocol::{AgentBackgroundActivity, AgentBackgroundShell, AgentSubagentInfo};
+
+    /// `active_count` gates whether a session reports `WaitingOnSubagents`, so each of these is a
+    /// way of either missing a real wait or never letting one clear. Both failures were reachable
+    /// before: ACP never asked the question at all, and the lenient `status` string would have
+    /// answered it wrongly in two directions.
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    fn claude_subagent(status: &str, stop_reason: Option<&str>, written: &str) -> AgentSubagentInfo {
+        AgentSubagentInfo {
+            id: "agent-abc".into(),
+            name: "Explore".into(),
+            kind: "claude_subagent".into(),
+            status: status.into(),
+            summary: None,
+            updated_at: Some(written.into()),
+            last_stop_reason: stop_reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_subagent_still_awaiting_a_tool_result_is_outstanding() {
+        let info = claude_subagent("running", Some("tool_use"), "2026-12-10T11:59:50Z");
+        assert!(subagent_is_outstanding(&info, now()));
+    }
+
+    #[test]
+    fn a_just_finished_subagent_is_not_outstanding_despite_reading_as_running() {
+        // The `status` string reports `running` for anything written in the last 15 seconds,
+        // which is the right answer for the panel that lists these and the wrong one here: it
+        // would hold the session open for 15s after every single subagent turn.
+        let info = claude_subagent("running", Some("end_turn"), "2026-12-10T11:59:57Z");
+        assert!(!subagent_is_outstanding(&info, now()));
+    }
+
+    #[test]
+    fn a_subagent_abandoned_mid_tool_use_stops_counting_once_it_goes_quiet() {
+        // Measured in the wild: one transcript whose last stop reason was `tool_use` had not been
+        // written to for 120 hours and still reported `running`. Counting that forever pins the
+        // session in `WaitingOnSubagents` with nothing able to clear it.
+        let info = claude_subagent("running", Some("tool_use"), "2026-12-05T12:00:00Z");
+        assert!(!subagent_is_outstanding(&info, now()));
+    }
+
+    #[test]
+    fn silence_is_bounded_but_generous_enough_for_one_slow_tool_call() {
+        let fresh = claude_subagent("running", Some("tool_use"), "2026-12-10T11:58:00Z");
+        let stale = claude_subagent("running", Some("tool_use"), "2026-12-10T11:50:00Z");
+        assert!(subagent_is_outstanding(&fresh, now()), "2 minutes quiet is still working");
+        assert!(!subagent_is_outstanding(&stale, now()), "10 minutes quiet is gone");
+    }
+
+    #[test]
+    fn a_transcript_row_with_no_timestamp_is_not_claimed_as_a_wait() {
+        // Nothing could ever clear it.
+        let mut info = claude_subagent("running", Some("tool_use"), "2026-12-10T11:59:59Z");
+        info.updated_at = None;
+        assert!(!subagent_is_outstanding(&info, now()));
+        info.updated_at = Some("not-a-timestamp".into());
+        assert!(!subagent_is_outstanding(&info, now()));
+    }
+
+    #[test]
+    fn directly_observed_kinds_are_taken_at_their_word() {
+        // A spawned worker carries its own reconciled session status, and a TUI dock row is on
+        // screen as it is read. Neither is inferred from a file, so neither needs the rules above
+        // — and applying them would have dropped the dock rows the tmux path depends on, since
+        // those carry no timestamp.
+        for kind in ["worker:claude", "agy:subagent", "claude_agent_dock"] {
+            let mut running = claude_subagent("running", None, "2000-01-01T00:00:00Z");
+            running.kind = kind.into();
+            assert!(subagent_is_outstanding(&running, now()), "{kind} running");
+
+            let mut done = running.clone();
+            done.status = "idle".into();
+            assert!(!subagent_is_outstanding(&done, now()), "{kind} idle");
+        }
+    }
+
+    #[test]
+    fn shells_count_on_their_own_status_because_proc_does_not_guess() {
+        let activity = AgentBackgroundActivity {
+            agent_id: "a1".into(),
+            shells: vec![
+                AgentBackgroundShell {
+                    id: "pid-1".into(),
+                    pid: 1,
+                    command: "cargo test".into(),
+                    status: "running".into(),
+                    tmux_window: None,
+                    output_preview: None,
+                },
+                AgentBackgroundShell {
+                    id: "pid-2".into(),
+                    pid: 2,
+                    command: "done".into(),
+                    status: "exited".into(),
+                    tmux_window: None,
+                    output_preview: None,
+                },
+            ],
+            subagents: vec![claude_subagent("running", Some("end_turn"), "2026-12-10T11:59:57Z")],
+            active_count: 0,
+        };
+        assert_eq!(
+            count_outstanding_background_work(&activity, now()),
+            1,
+            "the live shell counts; the finished subagent does not"
+        );
+    }
+
+    #[test]
+    fn an_idle_session_counts_nothing() {
+        let activity = AgentBackgroundActivity {
+            agent_id: "a1".into(),
+            shells: Vec::new(),
+            subagents: Vec::new(),
+            active_count: 0,
+        };
+        assert_eq!(count_outstanding_background_work(&activity, now()), 0);
     }
 }
 
