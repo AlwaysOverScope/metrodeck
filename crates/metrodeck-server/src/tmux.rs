@@ -251,6 +251,29 @@ pub async fn capture_pane_plain(session_name: &str) -> Result<String, String> {
     capture_pane_plain_for(session_name, SessionExecutionTarget::Native, None).await
 }
 
+/// Query tmux's active foreground command name (`#{pane_current_command}`) for a session pane.
+pub async fn pane_current_command_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> Option<String> {
+    let pane_target = exact_tmux_pane_target(session_name);
+    let out = tmux_command_for(target, distro)
+        .args(["display-message", "-p", "-t", &pane_target, "#{pane_current_command}"])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let cmd = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if cmd.is_empty() {
+        None
+    } else {
+        Some(cmd)
+    }
+}
+
 fn tmux_send_lock(agent_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};

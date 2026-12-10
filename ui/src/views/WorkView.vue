@@ -68,6 +68,11 @@ import {
 } from '@/utils/specialChatMessages';
 import { reconcileChatAgentStatus } from '@/utils/agentTurnStatus';
 import {
+  formatWorkingActivityRail,
+  formatWorkingActivityStage,
+  inferActivityFromTranscriptMessages,
+} from '@/utils/agentActivity';
+import {
   correlateTranscript,
   parseUserMessageParts,
   trailingInterruptDivider,
@@ -2326,6 +2331,7 @@ interface SessionRowView {
   envBadge: { label: string; title: string; tone: 'win' | 'wsl' | 'vm' } | null;
   queuedCount: number;
   reviewCount: number;
+  activityLabel: string | null;
   preview: { role: string; snippet: string; prefix?: string } | null;
   previewLoading: boolean;
   skeletonWidth: string;
@@ -2340,12 +2346,28 @@ function sessionRowStateLabel(s: UnifiedSession, completed: boolean): string {
   return completed ? 'done' : s.runtime;
 }
 
+function liveActivityForSession(s: UnifiedSession | null | undefined) {
+  if (!s || s.pending || s.status !== 'working' || !s.entityId) return null;
+  return (
+    app.agentActivities[s.entityId] ??
+    inferActivityFromTranscriptMessages(transcriptCache[s.entityId]?.messages)
+  );
+}
+
+const activeSessionWorkingDisplay = computed(() =>
+  formatWorkingActivityStage(
+    activeSession.value?.runtime ?? 'agent',
+    liveActivityForSession(activeSession.value)
+  )
+);
+
 const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
   const defaultTargetId = projectDefaultSessionId.value;
   const out = new Map<string, SessionRowView>();
   for (const s of sessions.value) {
     const completed = isCompleted(s);
     const timing = sessionLastResponseTiming(s);
+    const liveActivity = liveActivityForSession(s);
     out.set(s.key, {
       completed,
       dotClass: statusDotClass(s.status, completed),
@@ -2357,6 +2379,7 @@ const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
       envBadge: sessionEnvBadge(s),
       queuedCount: app.queuedCountForAgent(s.entityId),
       reviewCount: sessionPendingReviewCount(s.entityId),
+      activityLabel: formatWorkingActivityRail(liveActivity),
       preview: sessionPreviewFor(s),
       previewLoading: isSessionPreviewLoading(s),
       skeletonWidth: sessionSkeletonWidth(s.key),
@@ -2377,6 +2400,7 @@ const FALLBACK_ROW_VIEW: SessionRowView = {
   envBadge: null,
   queuedCount: 0,
   reviewCount: 0,
+  activityLabel: null,
   preview: null,
   previewLoading: false,
   skeletonWidth: '64%',
@@ -2447,6 +2471,11 @@ async function fetchLiveTranscript(
     const tailMsgs = (data.messages ?? []) as TranscriptMessage[];
     if (data.active_goal !== undefined) {
       activeGoalByAgent[agentId] = data.active_goal ?? null;
+    }
+    if (data.activity !== undefined) {
+      app.setAgentActivity(agentId, data.activity ?? null);
+    } else if (data.status && data.status !== 'working' && data.status !== 'provisioning') {
+      app.setAgentActivity(agentId, null);
     }
     if (data.interactive_prompt !== undefined) {
       updateLiveInteractivePrompt(agentId, data.interactive_prompt ?? null);
@@ -9432,6 +9461,13 @@ async function quickApproveSessionReview(approvalId: string) {
                         {{ sessionDraftPreview(s) }}
                       </span>
                     </template>
+                    <span
+                      v-else-if="rowView(s.key).activityLabel"
+                      class="session-row__preview-text session-row__preview-text--activity"
+                      :title="rowView(s.key).activityLabel!"
+                    >
+                      {{ rowView(s.key).activityLabel }}
+                    </span>
                     <template v-else-if="rowView(s.key).preview">
                       <span
                         v-if="rowView(s.key).preview?.role === 'special' && rowView(s.key).preview?.prefix"
@@ -10588,8 +10624,22 @@ async function quickApproveSessionReview(approvalId: string) {
                 {{ awaitingBackgroundCount > 0 ? awaitingBackgroundCount : '' }}
                 background {{ awaitingBackgroundCount === 1 ? 'job' : 'jobs' }}…
               </span>
-              <span v-else class="t3-working-label">
-                <span class="ae-shimmer-text">{{ activeSession.runtime }} is working</span>
+              <span
+                v-else
+                class="t3-working-label t3-working-activity"
+                :title="activeSessionWorkingDisplay.title"
+              >
+                <span
+                  class="ae-shimmer-text t3-working-activity__label"
+                  :class="{
+                    't3-working-activity__label--descriptive': activeSessionWorkingDisplay.descriptive,
+                  }"
+                >
+                  {{ activeSessionWorkingDisplay.label.replace(/…$/, '') }}
+                </span>
+                <code v-if="activeSessionWorkingDisplay.detail" class="t3-working-activity__detail mono">
+                  {{ activeSessionWorkingDisplay.detail }}
+                </code>
                 <span class="t3-working-dots" aria-hidden="true"><i /><i /><i /></span>
               </span>
               <button
@@ -14234,6 +14284,11 @@ async function quickApproveSessionReview(approvalId: string) {
   font-style: italic;
 }
 
+.session-row__preview-text--activity {
+  color: var(--ae-blue-fg, var(--ae-accent));
+  font-weight: 500;
+}
+
 .resource-row {
   width: 100%;
   text-align: left;
@@ -15175,6 +15230,39 @@ async function quickApproveSessionReview(approvalId: string) {
   gap: 8px;
   padding: 2px 13px;
   font-size: 12px;
+  color: var(--ae-text-muted);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.t3-working-activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: min(620px, 70vw);
+}
+
+.t3-working-activity__label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.t3-working-activity__label--descriptive {
+  color: var(--ae-text-secondary);
+  font-weight: 500;
+}
+
+.t3-working-activity__detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ae-bg-sunken, rgba(255, 255, 255, 0.06)) 80%, transparent);
+  border: 1px solid var(--ae-border-subtle);
   color: var(--ae-text-muted);
 }
 

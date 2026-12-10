@@ -12,6 +12,7 @@ import {
 import type {
   AccountProfileResponse,
   ActivateBranchRequest,
+  AgentActivityInfo,
   AgentBackgroundActivity,
   AgentGoalState,
   AgentRuntime,
@@ -388,6 +389,37 @@ export const useAppStore = defineStore('app', () => {
   const notifications = ref<NotificationRecord[]>([]);
   const eventLog = ref<ServerEvent[]>([]);
   const agentQueues = ref<Record<string, QueuedPromptItem[]>>({});
+  const agentActivities = ref<Record<string, AgentActivityInfo | null>>({});
+
+  function setAgentActivity(agentId: string, activity: AgentActivityInfo | null | undefined) {
+    if (!agentId) return;
+    const normalized =
+      activity && typeof activity.label === 'string' && activity.label.trim().length > 0
+        ? {
+            kind: typeof activity.kind === 'string' && activity.kind.trim() ? activity.kind.trim() : 'working',
+            label: activity.label.trim(),
+            detail:
+              typeof activity.detail === 'string' && activity.detail.trim()
+                ? activity.detail.trim()
+                : null,
+          }
+        : null;
+    const prev = agentActivities.value[agentId] ?? null;
+    if (
+      prev?.kind === normalized?.kind &&
+      prev?.label === normalized?.label &&
+      (prev?.detail ?? null) === (normalized?.detail ?? null)
+    ) {
+      return;
+    }
+    if (normalized) {
+      agentActivities.value = { ...agentActivities.value, [agentId]: normalized };
+    } else if (agentId in agentActivities.value) {
+      const next = { ...agentActivities.value };
+      delete next[agentId];
+      agentActivities.value = next;
+    }
+  }
   const queueMutationSeqByAgent = new Map<string, number>();
   const lastQueueServerSeqByAgent = new Map<string, number>();
   const dismissedQueueIdsByAgent = new Map<string, Map<string, number>>();
@@ -970,6 +1002,7 @@ export const useAppStore = defineStore('app', () => {
           agents.value = agents.value.filter((a) => a.entity_id !== deadId);
           clawtreeSessions.value = clawtreeSessions.value.filter((c) => c.entity_id !== deadId);
           entities.value = entities.value.filter((e) => e.id !== deadId);
+          setAgentActivity(deadId, null);
           needsFullRefresh = true;
           continue;
         }
@@ -980,7 +1013,8 @@ export const useAppStore = defineStore('app', () => {
           typeof ev.payload === 'object' &&
           'status' in ev.payload
         ) {
-          const nextSt = String((ev.payload as Record<string, unknown>).status);
+          const payloadObj = ev.payload as Record<string, unknown>;
+          const nextSt = String(payloadObj.status);
           const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
           if (ag) ag.status = nextSt as AgentSessionSpec['status'];
           const ct = clawtreeSessions.value.find(
@@ -995,6 +1029,14 @@ export const useAppStore = defineStore('app', () => {
                   : nextSt === 'needs_input' || nextSt === 'error'
                     ? 'needs_input'
                     : 'idle';
+          }
+          if (nextSt !== 'working' && nextSt !== 'provisioning') {
+            setAgentActivity(ev.entity_id, null);
+          } else if ('activity' in payloadObj) {
+            setAgentActivity(
+              ev.entity_id,
+              (payloadObj.activity as AgentActivityInfo | null | undefined) ?? null
+            );
           }
           needsFullRefresh = true;
           continue;
@@ -1078,10 +1120,19 @@ export const useAppStore = defineStore('app', () => {
         if (ev.event_type === 'agent.transcript_updated') {
           const payload =
             ev.payload && typeof ev.payload === 'object'
-              ? (ev.payload as { agent_id?: string; streaming?: boolean })
+              ? (ev.payload as {
+                  agent_id?: string;
+                  streaming?: boolean;
+                  activity?: AgentActivityInfo | null;
+                })
               : {};
           const targetAgentId = ev.entity_id || payload.agent_id;
           if (targetAgentId) {
+            if (payload.streaming === false) {
+              setAgentActivity(targetAgentId, null);
+            } else if ('activity' in payload) {
+              setAgentActivity(targetAgentId, payload.activity ?? null);
+            }
             transcriptVersions.value = {
               ...transcriptVersions.value,
               [targetAgentId]: (transcriptVersions.value[targetAgentId] ?? 0) + 1,
@@ -6032,6 +6083,7 @@ export const useAppStore = defineStore('app', () => {
     notifications,
     eventLog,
     agentQueues,
+    agentActivities,
     integrations,
     mcpIntegrations,
     activeLogins,
@@ -6130,6 +6182,7 @@ export const useAppStore = defineStore('app', () => {
     setAgentPermissionMode,
     interruptAgent,
     setAgentQueue,
+    setAgentActivity,
     getQueueMutationSeq,
     markLivePromptSighted,
     queuedCountForAgent,

@@ -176,6 +176,10 @@ pub struct TranscriptResponse {
     /// Explicitly serialized as `null` when absent so clients clear resolved prompts immediately.
     #[serde(default)]
     pub interactive_prompt: Option<metrodeck_protocol::InteractivePromptInfo>,
+    /// Live descriptive activity while the agent is actively working (e.g. `Running shell · cargo test`).
+    /// Explicitly serialized as `null` when idle so clients clear stale activity immediately.
+    #[serde(default)]
+    pub activity: Option<metrodeck_protocol::AgentActivityInfo>,
 }
 
 /// Discover or confirm the canonical `conversation_id` for `spec` inside its isolated profile
@@ -450,6 +454,11 @@ pub async fn api_agent_transcript(
             .as_ref()
             .and_then(|s| s.status)
             .unwrap_or(spec.status);
+        let activity = if status == metrodeck_protocol::EntityStatus::Working {
+            live_snap.as_ref().and_then(|s| s.activity.clone())
+        } else {
+            None
+        };
         let interactive_prompt = live_snap.and_then(|s| s.interactive_prompt);
 
         let queue_seq = state.store.latest_seq().ok();
@@ -469,14 +478,15 @@ pub async fn api_agent_transcript(
             queue_seq,
             status: Some(status),
             interactive_prompt,
+            activity,
         }));
     }
 
-    // Reconcile status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`) and inspect
-    // the live tmux pane for any active interactive permission dialog in one pass so Chat always
-    // reflects live AGY/Claude activity (including after daemon restarts or subagent wakeups).
-    let (reconciled_status, interactive_prompt) =
-        crate::engine::reconcile_status_and_prompt_from_tmux(&state, &spec).await;
+    // Reconcile status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`), live activity,
+    // and any active interactive permission dialog from the tmux pane/JSONL in one pass so Chat
+    // reflects what the agent is actively doing.
+    let (reconciled_status, interactive_prompt, live_activity) =
+        crate::engine::reconcile_live_state_from_tmux(&state, &spec).await;
     spec.status = reconciled_status;
 
     let resolved_env = state
@@ -525,6 +535,7 @@ pub async fn api_agent_transcript(
             queue_seq,
             status: Some(spec.status),
             interactive_prompt: interactive_prompt.clone(),
+            activity: live_activity.clone(),
         }))
     };
 
@@ -954,6 +965,7 @@ pub struct ClaudeJsonlTurnState {
     pub awaiting_tool_result: bool,
     pub last_stop_reason: Option<String>,
     pub mtime_age_ms: u64,
+    pub active_activity: Option<metrodeck_protocol::AgentActivityInfo>,
 }
 
 fn is_terminal_claude_stop_reason(reason: Option<&str>) -> bool {
@@ -964,11 +976,12 @@ fn is_terminal_claude_stop_reason(reason: Option<&str>) -> bool {
 }
 
 fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJsonlTurnState {
-    let mut pending_tool_use_ids: HashSet<String> = HashSet::new();
+    let mut pending_tool_uses: Vec<(String, metrodeck_protocol::AgentActivityInfo)> = Vec::new();
     let mut last_assistant_msg_id: Option<String> = None;
     let mut last_stop_reason: Option<String> = None;
     let mut last_record_was_tool_result = false;
     let mut last_assistant_in_flight = false;
+    let mut last_assistant_block_activity: Option<metrodeck_protocol::AgentActivityInfo> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -987,6 +1000,7 @@ fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJson
                 if msg_id.is_some() && msg_id != last_assistant_msg_id.as_deref() {
                     last_assistant_msg_id = msg_id.map(String::from);
                     last_stop_reason = None;
+                    last_assistant_block_activity = None;
                 }
                 if let Some(sr) = msg
                     .and_then(|m| m.get("stop_reason"))
@@ -997,22 +1011,54 @@ fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJson
                 }
                 if let Some(Value::Array(blocks)) = msg.and_then(|m| m.get("content")) {
                     for b in blocks {
-                        if b.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
-                            if let Some(id) = b
-                                .get("id")
-                                .and_then(|x| x.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                pending_tool_use_ids.insert(id.to_string());
+                        match b.get("type").and_then(|t| t.as_str()) {
+                            Some("tool_use") => {
+                                if let Some(id) = b
+                                    .get("id")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let tool_name = b
+                                        .get("name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("tool");
+                                    let input = b.get("input");
+                                    let act = crate::activity::activity_from_tool_call(
+                                        tool_name, input, None,
+                                    );
+                                    if let Some(existing) =
+                                        pending_tool_uses.iter_mut().find(|(pid, _)| pid == id)
+                                    {
+                                        existing.1 = act;
+                                    } else {
+                                        pending_tool_uses.push((id.to_string(), act));
+                                    }
+                                }
                             }
+                            Some("thinking") => {
+                                last_assistant_block_activity =
+                                    Some(crate::activity::activity_thinking());
+                            }
+                            Some("text") => {
+                                if b.get("text")
+                                    .and_then(|t| t.as_str())
+                                    .map(|s| !s.trim().is_empty())
+                                    .unwrap_or(false)
+                                {
+                                    last_assistant_block_activity =
+                                        Some(crate::activity::activity_responding());
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
                 if is_terminal_claude_stop_reason(last_stop_reason.as_deref()) {
                     // Once an assistant turn finishes cleanly, any older unmatched tool_use IDs
                     // from prior interrupted turns or truncated tails are no longer active.
-                    pending_tool_use_ids.clear();
+                    pending_tool_uses.clear();
                     last_assistant_in_flight = false;
+                    last_assistant_block_activity = None;
                 } else {
                     last_assistant_in_flight =
                         last_assistant_msg_id.is_some() && last_stop_reason.is_none();
@@ -1032,7 +1078,7 @@ fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJson
                                         .and_then(|x| x.as_str())
                                         .filter(|s| !s.is_empty())
                                     {
-                                        pending_tool_use_ids.remove(id);
+                                        pending_tool_uses.retain(|(pid, _)| pid != id);
                                     }
                                 } else if let Some(txt) = b.get("text").and_then(|t| t.as_str()) {
                                     if txt.contains("[Request interrupted by user") {
@@ -1054,8 +1100,9 @@ fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJson
                     last_assistant_in_flight = false;
                 } else {
                     // A new human prompt or user interrupt ends any previous turn's pending tool_use.
-                    pending_tool_use_ids.clear();
+                    pending_tool_uses.clear();
                     last_assistant_in_flight = false;
+                    last_assistant_block_activity = None;
                     last_stop_reason = if saw_interrupted {
                         Some("interrupted".into())
                     } else {
@@ -1066,9 +1113,10 @@ fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJson
             "system" => {
                 let subtype = v.get("subtype").and_then(|x| x.as_str()).unwrap_or("");
                 if matches!(subtype, "turn_duration" | "stop_hook_summary") {
-                    pending_tool_use_ids.clear();
+                    pending_tool_uses.clear();
                     last_record_was_tool_result = false;
                     last_assistant_in_flight = false;
+                    last_assistant_block_activity = None;
                     last_stop_reason = Some("end_turn".into());
                 }
             }
@@ -1077,13 +1125,23 @@ fn parse_claude_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJson
     }
 
     let awaiting_tool_result = last_stop_reason.as_deref() == Some("tool_use")
-        || !pending_tool_use_ids.is_empty()
+        || !pending_tool_uses.is_empty()
         || last_record_was_tool_result
         || last_assistant_in_flight;
+    let active_activity = if let Some((_, act)) = pending_tool_uses.last() {
+        Some(act.clone())
+    } else if last_record_was_tool_result {
+        Some(crate::activity::activity_thinking())
+    } else if last_assistant_in_flight {
+        last_assistant_block_activity.or_else(|| Some(crate::activity::activity_thinking()))
+    } else {
+        None
+    };
     ClaudeJsonlTurnState {
         awaiting_tool_result,
         last_stop_reason,
         mtime_age_ms,
+        active_activity,
     }
 }
 
@@ -1151,6 +1209,7 @@ fn parse_agy_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJsonlTu
     let mut awaiting = false;
     let mut last_stop_reason: Option<String> = None;
     let mut saw_any = false;
+    let mut active_activity: Option<metrodeck_protocol::AgentActivityInfo> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -1165,11 +1224,8 @@ fn parse_agy_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJsonlTu
         match kind {
             "PLANNER_RESPONSE" => {
                 saw_any = true;
-                let has_tool_calls = v
-                    .get("tool_calls")
-                    .and_then(|x| x.as_array())
-                    .map(|arr| !arr.is_empty())
-                    .unwrap_or(false);
+                let tool_calls = v.get("tool_calls").and_then(|x| x.as_array());
+                let has_tool_calls = tool_calls.map(|arr| !arr.is_empty()).unwrap_or(false);
                 if has_tool_calls || !status.eq_ignore_ascii_case("DONE") {
                     awaiting = true;
                     last_stop_reason = Some(if has_tool_calls {
@@ -1177,15 +1233,50 @@ fn parse_agy_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJsonlTu
                     } else {
                         "streaming".into()
                     });
+                    if let Some(last_tc) = tool_calls.and_then(|arr| arr.last()) {
+                        let name = last_tc
+                            .get("name")
+                            .or_else(|| last_tc.get("tool"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("tool");
+                        let args_val = last_tc
+                            .get("args")
+                            .or_else(|| last_tc.get("arguments"))
+                            .or_else(|| last_tc.get("input"))
+                            .cloned()
+                            .and_then(|val| match val {
+                                Value::String(s) => serde_json::from_str::<Value>(&s).ok(),
+                                other => Some(other),
+                            });
+                        active_activity = Some(crate::activity::activity_from_tool_call(
+                            name,
+                            args_val.as_ref(),
+                            None,
+                        ));
+                    } else {
+                        let has_text = v
+                            .get("response")
+                            .or_else(|| v.get("text"))
+                            .and_then(|x| x.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        active_activity = Some(if has_text {
+                            crate::activity::activity_responding()
+                        } else {
+                            crate::activity::activity_thinking()
+                        });
+                    }
                 } else {
                     awaiting = false;
                     last_stop_reason = Some("end_turn".into());
+                    active_activity = None;
                 }
             }
             "USER_INPUT" | "GENERIC" | "SYSTEM_MESSAGE" => {
                 saw_any = true;
                 awaiting = true;
                 last_stop_reason = Some("tool_use".into());
+                active_activity = Some(crate::activity::activity_thinking());
             }
             _ => {}
         }
@@ -1195,6 +1286,11 @@ fn parse_agy_jsonl_turn_state_str(raw: &str, mtime_age_ms: u64) -> ClaudeJsonlTu
         awaiting_tool_result: saw_any && awaiting,
         last_stop_reason,
         mtime_age_ms,
+        active_activity: if saw_any && awaiting {
+            active_activity
+        } else {
+            None
+        },
     }
 }
 
@@ -3017,5 +3113,46 @@ mod tests {
         assert_eq!(msgs[0].text, "Complete untruncated response");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jsonl_turn_state_extracts_live_activity_for_claude_and_agy() {
+        // 1. Claude pending Bash tool_use -> Running shell · cargo test
+        let claude_running = r#"{"type":"assistant","message":{"id":"m1","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"cargo test --workspace"}}]}}"#;
+        let st1 = parse_claude_jsonl_turn_state_str(claude_running, 200);
+        let act1 = st1.active_activity.expect("bash activity");
+        assert_eq!(act1.kind, "shell");
+        assert_eq!(act1.label, "Running shell");
+        assert_eq!(act1.detail.as_deref(), Some("cargo test --workspace"));
+
+        // 2. Claude after tool_result arrives -> Thinking while processing output
+        let claude_post_tool = format!(
+            "{claude_running}\n{}",
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":"ok"}]}}"#
+        );
+        let st2 = parse_claude_jsonl_turn_state_str(&claude_post_tool, 100);
+        let act2 = st2.active_activity.expect("thinking after tool result");
+        assert_eq!(act2.kind, "thinking");
+
+        // 3. Claude end_turn -> None
+        let claude_done = format!(
+            "{claude_post_tool}\n{}",
+            r#"{"type":"assistant","message":{"id":"m2","stop_reason":"end_turn","content":[{"type":"text","text":"All done."}]}}"#
+        );
+        let st3 = parse_claude_jsonl_turn_state_str(&claude_done, 100);
+        assert!(st3.active_activity.is_none());
+
+        // 4. AGY PLANNER_RESPONSE with pending tool_calls -> Editing file
+        let agy_running = r#"{"type":"PLANNER_RESPONSE","status":"RUNNING","tool_calls":[{"name":"default_api:edit_file","args":{"Path":"/repo/ui/src/views/WorkView.vue"}}]}"#;
+        let st4 = parse_agy_jsonl_turn_state_str(agy_running, 100);
+        let act4 = st4.active_activity.expect("agy edit activity");
+        assert_eq!(act4.kind, "edit");
+        assert_eq!(act4.label, "Editing file");
+        assert_eq!(act4.detail.as_deref(), Some("views/WorkView.vue"));
+
+        // 5. AGY DONE without tool_calls -> None
+        let agy_done = r#"{"type":"PLANNER_RESPONSE","status":"DONE","response":"Finished."}"#;
+        let st5 = parse_agy_jsonl_turn_state_str(agy_done, 100);
+        assert!(st5.active_activity.is_none());
     }
 }
