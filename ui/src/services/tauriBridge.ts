@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { APP_VERSION } from '@/services/version';
 import { safeHttpUrl } from '@/utils/urlSafety';
+import { safeEditorUri } from '@/utils/editorLinks';
 
 export interface PlatformInfo {
   os: string;
@@ -192,6 +193,29 @@ export async function openExternalUrl(url: string): Promise<boolean> {
     return false;
   }
   await invoke<void>('open_external_url', { url: safe });
+  return true;
+}
+
+export async function openEditorUri(uri: string): Promise<boolean> {
+  const safe = safeEditorUri(uri);
+  if (!safe) {
+    return false;
+  }
+  if (!isTauriRuntime()) {
+    if (typeof document !== 'undefined') {
+      // Hidden anchor click hands off custom protocol URIs to the OS handler without opening an empty tab.
+      const anchor = document.createElement('a');
+      anchor.href = safe;
+      anchor.rel = 'noopener noreferrer';
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      return true;
+    }
+    return false;
+  }
+  await invoke<void>('open_editor_uri', { url: safe });
   return true;
 }
 

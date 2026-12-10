@@ -2,6 +2,13 @@ import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import { generateUuidV7 } from '@/services/uuid7';
 import { syncAndroidStatusBar } from '@/services/androidBridge';
+import {
+  FILE_OPEN_EDITOR_OPTIONS,
+  isValidFileOpenEditor,
+  type FileOpenEditorId,
+} from '@/utils/editorLinks';
+
+export { FILE_OPEN_EDITOR_OPTIONS, type FileOpenEditorId };
 
 export type ThemeMode = 'dark' | 'light';
 export type ThemePreference = 'system' | 'dark' | 'light';
@@ -267,6 +274,7 @@ interface PersistedSettings {
   uiZoom: number;
   developerMode: boolean;
   useAcpMode?: boolean;
+  fileOpenEditor?: FileOpenEditorId;
   /** Version the "What's New" screen was last shown (or silently recorded) for. */
   lastSeenWhatsNewVersion?: string | null;
   /** The user ticked "don't show this again" on the "What's New" screen. */
@@ -328,6 +336,7 @@ function loadInitialSettings(): PersistedSettings {
     uiZoom: 1,
     developerMode: false,
     useAcpMode: false,
+    fileOpenEditor: 'vscode',
     lastSeenWhatsNewVersion: null,
     whatsNewOptOut: false,
     activeBranchName: null,
@@ -368,6 +377,9 @@ function loadInitialSettings(): PersistedSettings {
       parsed.monoFont && VALID_MONO_FONTS.has(parsed.monoFont)
         ? parsed.monoFont
         : 'jetbrains-mono';
+    const fileOpenEditor: FileOpenEditorId = isValidFileOpenEditor(parsed.fileOpenEditor)
+      ? parsed.fileOpenEditor
+      : 'vscode';
     return {
       ...defaults,
       ...parsed,
@@ -379,6 +391,7 @@ function loadInitialSettings(): PersistedSettings {
       themePreset: preset,
       uiFont,
       monoFont,
+      fileOpenEditor,
       pinnedProjectTabs:
         parsed.pinnedProjectTabs === undefined ? true : Boolean(parsed.pinnedProjectTabs),
       projectSwitcherMode:
@@ -447,6 +460,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const voiceAutoSend = ref<boolean>(initial.voiceAutoSend);
   const uiZoom = ref<number>(initial.uiZoom);
   const developerMode = ref<boolean>(initial.developerMode);
+  const fileOpenEditor = ref<FileOpenEditorId>(initial.fileOpenEditor ?? 'vscode');
   const lastSeenWhatsNewVersion = ref<string | null>(initial.lastSeenWhatsNewVersion ?? null);
   const whatsNewOptOut = ref<boolean>(Boolean(initial.whatsNewOptOut));
   const activeBranchName = ref<string | null>(initial.activeBranchName ?? null);
@@ -597,6 +611,7 @@ export const useSettingsStore = defineStore('settings', () => {
         uiZoom: uiZoom.value,
         developerMode: developerMode.value,
         useAcpMode: useAcpMode.value,
+        fileOpenEditor: fileOpenEditor.value,
         lastSeenWhatsNewVersion: lastSeenWhatsNewVersion.value,
         whatsNewOptOut: whatsNewOptOut.value,
         activeBranchName: activeBranchName.value,
@@ -644,6 +659,7 @@ export const useSettingsStore = defineStore('settings', () => {
       themePreset,
       uiFont,
       monoFont,
+      fileOpenEditor,
       setupComplete,
       simulatedOffline,
       clientId,
@@ -665,6 +681,7 @@ export const useSettingsStore = defineStore('settings', () => {
       uiZoom,
       developerMode,
       useAcpMode,
+      fileOpenEditor,
       lastSeenWhatsNewVersion,
       whatsNewOptOut,
       activeBranchName,
@@ -831,6 +848,11 @@ export const useSettingsStore = defineStore('settings', () => {
     useAcpMode.value = Boolean(enabled);
   }
 
+  function setFileOpenEditor(editor: FileOpenEditorId) {
+    if (!isValidFileOpenEditor(editor)) return;
+    fileOpenEditor.value = editor;
+  }
+
   function toggleUseAcpMode() {
     useAcpMode.value = !useAcpMode.value;
   }
@@ -875,6 +897,8 @@ export const useSettingsStore = defineStore('settings', () => {
     uiZoom,
     developerMode,
     useAcpMode,
+    fileOpenEditor,
+    setFileOpenEditor,
     lastSeenWhatsNewVersion,
     whatsNewOptOut,
     markWhatsNewSeen,
