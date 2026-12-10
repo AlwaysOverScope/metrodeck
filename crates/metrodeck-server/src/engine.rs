@@ -3919,8 +3919,25 @@ async fn run_acp_agent_turn_inner(
         // the session sits "waiting" on a question that does not exist. Only report NeedsInput
         // when a permission request really is outstanding; otherwise a failure is `Error`,
         // which still demands attention but does not pretend to be a question.
+        // A finished turn is not a finished session. An agent can start background work — a
+        // subagent, a detached shell, a spawned worker — say "I'll report back", and end its turn
+        // with that work still running. Reporting `Idle` there tells the operator it is done and
+        // presents the hand-off note as the answer.
+        //
+        // The tmux path has always caught this by scraping the pane for the CLI's agent dock,
+        // which an ACP session has none of. What does work without one is the background
+        // collector: `subagents/*.jsonl` on disk and spawned worker sessions in the store.
+        let acp_bg_activity = if ok {
+            Some(crate::tmux::collect_agent_background_activity(&state, &agent_id).await)
+        } else {
+            None
+        };
         let next_status = if ok {
-            EntityStatus::Idle
+            if acp_bg_activity.as_ref().is_some_and(|a| a.active_count > 0) {
+                EntityStatus::WaitingOnSubagents
+            } else {
+                EntityStatus::Idle
+            }
         } else if state.acp.has_pending_permission(&agent_id).await {
             EntityStatus::NeedsInput
         } else {
@@ -3944,8 +3961,14 @@ async fn run_acp_agent_turn_inner(
                 "status": next_status,
                 "transport": "acp",
                 "stop_reason": stop_reason,
+                "background_activity": acp_bg_activity,
             }),
         );
+        // Without this the session would sit in `WaitingOnSubagents` until something else
+        // happened to reconcile it. The tmux path arms the same watcher for the same reason.
+        if next_status == EntityStatus::WaitingOnSubagents {
+            spawn_bg_completion_watcher(state.clone(), agent_id.clone(), gen_id);
+        }
         let _ = state.store.append_event(
             "agent.transcript_updated",
             Some(agent_id.clone()),

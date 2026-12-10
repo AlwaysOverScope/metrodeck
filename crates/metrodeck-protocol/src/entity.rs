@@ -262,6 +262,12 @@ pub struct AgentSubagentInfo {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// Last `stop_reason` seen in the subagent's transcript.
+    ///
+    /// `end_turn` is the only authoritative "it finished" signal: a subagent abandoned mid
+    /// tool-use keeps `tool_use` here forever, so recency alone cannot tell the two apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stop_reason: Option<String>,
 }
 
 /// Combined background shells & subagents snapshot for an agent session.
