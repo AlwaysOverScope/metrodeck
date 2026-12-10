@@ -215,7 +215,6 @@ mod tests {
             "--autoplay-policy=no-user-gesture-required",
             "msWebOOUI",
             "msPdfOOUI",
-            "msSmartScreenProtection",
             "LocalNetworkAccessChecks",
             "LocalNetworkAccessChecksWebSockets",
             "BlockInsecurePrivateNetworkRequests",
@@ -227,6 +226,10 @@ mod tests {
                 "additionalBrowserArgs missing required flag `{required}`: {args}"
             );
         }
+        assert!(
+            !args.contains("msSmartScreenProtection"),
+            "additionalBrowserArgs must not disable msSmartScreenProtection: {args}"
+        );
     }
 
     #[cfg(not(mobile))]
