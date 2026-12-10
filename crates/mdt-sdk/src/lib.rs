@@ -19,7 +19,8 @@ pub use client::{
 };
 pub use infra::{ComputeTelemetry, HealthState, InfraKind, InfraTelemetryIngest, UpsTelemetry};
 pub use server::{
-    HealthPayload, constant_time_eq, health_handler, health_router, require_auth_for_bind,
+    HealthPayload, constant_time_eq, generate_random_bearer_token, health_handler, health_router,
+    is_loopback_bind_addr, read_auth_token_file, require_auth_for_bind, resolve_service_auth_token,
     verify_bearer_token, verify_bearer_token_strict,
 };
 pub use wire::{

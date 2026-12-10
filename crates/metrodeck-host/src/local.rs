@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use metrodeck_protocol::{HostProviderKind, HostRuntimeStatus, HostSpec};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -5,6 +7,8 @@ use tokio::process::Command;
 
 use crate::validate::validate_local_systemd_unit;
 use crate::{HostError, HostProvider, HostResult, LockAiClient};
+
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Local single-node homelab provider (systemd service or direct `lockai` binary, zero Docker required).
 ///
@@ -38,10 +42,16 @@ impl HostProvider for LocalProvider {
     async fn spin_up(&self, spec: &HostSpec) -> HostResult<HostRuntimeStatus> {
         if let Some(raw_unit) = spec.config.get("systemd_unit").and_then(|v| v.as_str()) {
             let unit = validate_local_systemd_unit(raw_unit)?;
-            let out = Command::new("systemctl")
-                .args(["start", "--", unit])
-                .output()
+            let mut cmd = Command::new("systemctl");
+            cmd.args(["start", "--", unit]).kill_on_drop(true);
+            let out = tokio::time::timeout(SYSTEMCTL_TIMEOUT, cmd.output())
                 .await
+                .map_err(|_| {
+                    HostError::Command(format!(
+                        "systemctl start {unit} timed out after {}s",
+                        SYSTEMCTL_TIMEOUT.as_secs()
+                    ))
+                })?
                 .map_err(|e| HostError::Command(format!("systemctl start {unit}: {e}")))?;
             if !out.status.success() {
                 return Err(HostError::Command(
@@ -60,10 +70,16 @@ impl HostProvider for LocalProvider {
                     "refusing to stop control-plane service '{unit}' via LocalProvider::spin_down"
                 )));
             }
-            let out = Command::new("systemctl")
-                .args(["stop", "--", unit])
-                .output()
+            let mut cmd = Command::new("systemctl");
+            cmd.args(["stop", "--", unit]).kill_on_drop(true);
+            let out = tokio::time::timeout(SYSTEMCTL_TIMEOUT, cmd.output())
                 .await
+                .map_err(|_| {
+                    HostError::Command(format!(
+                        "systemctl stop {unit} timed out after {}s",
+                        SYSTEMCTL_TIMEOUT.as_secs()
+                    ))
+                })?
                 .map_err(|e| HostError::Command(format!("systemctl stop {unit}: {e}")))?;
             if !out.status.success() {
                 return Err(HostError::Command(

@@ -103,20 +103,23 @@ pub fn write_pipeline_mode_file(
 ) -> Result<PathBuf, String> {
     let path = pipeline_mode_file_path(credentials_dir, project_id);
     if let Some(parent) = path.parent() {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked pipeline mode directory {}",
+                    parent.display()
+                ));
+            }
+        }
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create pipeline mode dir {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
-    let tmp = path.with_extension(format!(
-        "mode.{}.{}.tmp",
-        std::process::id(),
-        SHIM_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::write(&tmp, format!("{mode}\n"))
-        .map_err(|e| format!("write pipeline mode temp file {}: {e}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("install pipeline mode file {}: {e}", path.display()));
-    }
+    crate::net_security::write_secret_file_atomic(&path, format!("{mode}\n").as_bytes())?;
     Ok(path)
 }
 
@@ -124,15 +127,28 @@ pub fn write_pipeline_mode_file(
 ///
 /// When `AE_GIT_PIPELINE_MODE=branch_approval` is set in the session env (or updated live via
 /// `AE_PIPELINE_MODE_FILE` / `tmux set-environment`):
-/// - Any direct `git push` is cleanly blocked with actionable guidance pointing to `submit_code_review`.
+/// - Any direct `git push` or `git send-pack` is cleanly blocked with actionable guidance pointing to `submit_code_review`.
+/// - Any direct `git update-ref`, `git -c alias.*`, or `git --git-dir` bypass is cleanly blocked.
 /// - Any direct `git commit`, `git merge`, `git rebase`, or `git cherry-pick` while HEAD is on a
 ///   protected branch (`main`, `master`, `develop`, `production`, `release`) is cleanly blocked so
 ///   PR mode genuinely isolates changes off the base branch.
 /// When switched to `direct`, all git commands transparently `exec` the real system `git` binary.
 pub fn ensure_git_pipeline_shim(profile_root: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(profile_root)
+        .map_err(|e| format!("create shim profile dir {}: {e}", profile_root.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(profile_root, std::fs::Permissions::from_mode(0o700));
+    }
     let bin_dir = profile_root.join("bin");
     std::fs::create_dir_all(&bin_dir)
         .map_err(|e| format!("create shim bin dir {}: {e}", bin_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let shim_path = bin_dir.join("git");
     let script = r#"#!/usr/bin/env sh
 REAL_GIT="${AE_REAL_GIT:-/usr/bin/git}"
@@ -149,8 +165,8 @@ if [ -n "${AE_PIPELINE_MODE_FILE:-}" ] && [ -f "$AE_PIPELINE_MODE_FILE" ]; then
 fi
 
 if [ "$MODE" = "branch_approval" ]; then
-  # Scan args past global git flags (-C dir, -c k=v, --git-dir=..., etc.) to find the subcommand
-  # and capture any -C <dir> target so protected-branch checks inspect the right repo.
+  # Scan args past global git flags (-C dir, -c k=v, etc.) to find the subcommand,
+  # block alias/--git-dir bypasses, and capture any -C <dir> target for protected-branch checks.
   SUBCMD=""
   GIT_C_DIR=""
   SKIP_NEXT=""
@@ -158,6 +174,14 @@ if [ "$MODE" = "branch_approval" ]; then
     if [ -n "$SKIP_NEXT" ]; then
       if [ "$SKIP_NEXT" = "-C" ]; then
         GIT_C_DIR="$arg"
+      elif [ "$SKIP_NEXT" = "-c" ] || [ "$SKIP_NEXT" = "--config-env" ]; then
+        LOWER_CFG="$(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]')"
+        case "$LOWER_CFG" in
+          alias.*)
+            echo "[metrodeck pipeline] 'git -c alias.*' is blocked in Branch Approval (PR) mode to prevent pipeline bypass." >&2
+            exit 1
+            ;;
+        esac
       fi
       SKIP_NEXT=""
       continue
@@ -167,7 +191,43 @@ if [ "$MODE" = "branch_approval" ]; then
         SKIP_NEXT="-C"
         continue
         ;;
-      -c|--git-dir|--work-tree|--namespace|--config-env)
+      -C*)
+        GIT_C_DIR="${arg#-C}"
+        continue
+        ;;
+      -c)
+        SKIP_NEXT="-c"
+        continue
+        ;;
+      -c*)
+        LOWER_CFG="$(printf '%s' "${arg#-c}" | tr '[:upper:]' '[:lower:]')"
+        case "$LOWER_CFG" in
+          alias.*)
+            echo "[metrodeck pipeline] 'git -c alias.*' is blocked in Branch Approval (PR) mode to prevent pipeline bypass." >&2
+            exit 1
+            ;;
+        esac
+        continue
+        ;;
+      --config-env)
+        SKIP_NEXT="--config-env"
+        continue
+        ;;
+      --config-env=*)
+        LOWER_CFG="$(printf '%s' "${arg#--config-env=}" | tr '[:upper:]' '[:lower:]')"
+        case "$LOWER_CFG" in
+          alias.*)
+            echo "[metrodeck pipeline] 'git --config-env alias.*' is blocked in Branch Approval (PR) mode to prevent pipeline bypass." >&2
+            exit 1
+            ;;
+        esac
+        continue
+        ;;
+      --git-dir|--git-dir=*)
+        echo "[metrodeck pipeline] '--git-dir' override is blocked in Branch Approval (PR) mode. Use '-C <repo>' on a feature branch or call \`submit_code_review\`." >&2
+        exit 1
+        ;;
+      --work-tree|--namespace)
         SKIP_NEXT="other"
         continue
         ;;
@@ -181,13 +241,21 @@ if [ "$MODE" = "branch_approval" ]; then
     esac
   done
 
-  if [ "$SUBCMD" = "push" ]; then
+  if [ "$SUBCMD" = "push" ] || [ "$SUBCMD" = "send-pack" ]; then
     cat >&2 <<'EOF'
-[metrodeck pipeline] Direct 'git push' is blocked because this project is in Branch Approval (PR) mode.
+[metrodeck pipeline] Direct 'git push' / 'git send-pack' is blocked because this project is in Branch Approval (PR) mode.
 Instead of pushing directly:
   1. Ensure your changes are saved/committed on a feature branch (or let MetroDeck create one).
   2. Call the MCP tool `submit_code_review` with a clear title and summary.
   3. The operator will review your diff in Inbox / Code View and approve the merge, push, or PR.
+EOF
+    exit 1
+  fi
+
+  if [ "$SUBCMD" = "update-ref" ]; then
+    cat >&2 <<'EOF'
+[metrodeck pipeline] Direct 'git update-ref' is blocked because this project is in Branch Approval (PR) mode.
+Commit on an isolated feature branch and call the MCP tool `submit_code_review` instead.
 EOF
     exit 1
   fi
@@ -231,16 +299,31 @@ exec "$REAL_GIT" "$@"
         std::process::id(),
         SHIM_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    std::fs::write(&tmp_path, script)
-        .map_err(|e| format!("write git shim {}: {e}", tmp_path.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&tmp_path)
+            .map_err(|e| format!("create git shim {}: {e}", tmp_path.display()))?;
+        if let Err(e) = f.write_all(script.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("write git shim {}: {e}", tmp_path.display()));
+        }
+        drop(f);
+        if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o700))
         {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(format!("chmod git shim {}: {e}", tmp_path.display()));
         }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, script)
+            .map_err(|e| format!("write git shim {}: {e}", tmp_path.display()))?;
     }
     if let Err(e) = std::fs::rename(&tmp_path, &shim_path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -251,8 +334,8 @@ exec "$REAL_GIT" "$@"
 
 static SHIM_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// True when the installed shim already matches `script` and is executable, so the common case
-/// (the shim is rewritten on every agent spawn) does no filesystem churn at all.
+/// True when the installed shim already matches `script` and is owner-executable (`0700`), so the
+/// common case (the shim is rewritten on every agent spawn) does no filesystem churn at all.
 fn shim_is_current(shim_path: &Path, script: &str) -> bool {
     let Ok(existing) = std::fs::read_to_string(shim_path) else {
         return false;
@@ -264,7 +347,7 @@ fn shim_is_current(shim_path: &Path, script: &str) -> bool {
     {
         use std::os::unix::fs::PermissionsExt;
         return std::fs::metadata(shim_path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .map(|m| (m.permissions().mode() & 0o777) == 0o700)
             .unwrap_or(false);
     }
     #[cfg(not(unix))]
@@ -1271,45 +1354,84 @@ pub async fn submit_code_review(
     Ok((item, seq))
 }
 
+fn validate_remote_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+        })
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn percent_encode_query_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
 /// Parse `https://github.com/owner/repo(.git)` or `git@github.com:owner/repo(.git)` into `(host, owner, repo)`.
+/// Strictly validates `host`, `owner` subpath segments, and `repo` segment against path traversal,
+/// query/fragment injection, percent-encoding, whitespace, and control characters.
 fn parse_remote_owner_repo(url: &str) -> Option<(String, String, String)> {
     let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
-    if let Some(rest) = trimmed
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (raw_host, raw_path) = if let Some(rest) = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
     {
         let mut parts = rest.splitn(2, '/');
-        let host = parts.next()?.split('@').last()?.to_string();
+        let host = parts.next()?.split('@').last()?;
         let path = parts.next()?;
-        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if segs.len() >= 2 {
-            let repo = segs[segs.len() - 1].to_string();
-            let owner = segs[..segs.len() - 1].join("/");
-            return Some((host, owner, repo));
-        }
+        (host, path)
     } else if let Some(rest) = trimmed.strip_prefix("git@") {
         let mut parts = rest.splitn(2, ':');
-        let host = parts.next()?.to_string();
+        let host = parts.next()?;
         let path = parts.next()?;
-        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if segs.len() >= 2 {
-            let repo = segs[segs.len() - 1].to_string();
-            let owner = segs[..segs.len() - 1].join("/");
-            return Some((host, owner, repo));
-        }
+        (host, path)
+    } else {
+        return None;
+    };
+
+    let host = validate_remote_host(raw_host)?;
+    let segs: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return None;
     }
-    None
+    let repo = crate::net_security::validate_url_path_segment("repo", segs[segs.len() - 1])
+        .ok()?
+        .to_string();
+    let owner_joined = segs[..segs.len() - 1].join("/");
+    let owner = crate::net_security::validate_url_subpath("owner", &owner_joined)
+        .ok()?
+        .to_string();
+    Some((host, owner, repo))
+}
+
+fn allow_ambient_gh_fallback() -> bool {
+    std::env::var("METRODECK_ALLOW_AMBIENT_GH")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 }
 
 /// Build a `gh` invocation, authenticated from the matched integration's isolated CLI profile
 /// when one is available.
 ///
-/// The daemon's own environment carries no GitHub credentials, so a bare `gh` here fails with
-/// "To get started with GitHub CLI, please run: gh auth login" and an approved `create_pr`
-/// stops at "pushed, no PR". Every other `gh` call in MetroDeck runs under
-/// `isolated_cli_env_for`, which supplies `GH_CONFIG_DIR`/`GH_TOKEN` (plus PATH/HOME); this
-/// matches that. With no integration we fall back to inheriting the daemon environment, which
-/// still works when the host itself has `gh` logged in.
+/// Never falls back to ambient host `gh` credentials unless explicitly opted in via
+/// `METRODECK_ALLOW_AMBIENT_GH=1`.
 fn gh_cli_command(repo: &Path, cli_env: Option<&BTreeMap<String, String>>) -> Command {
     let mut cmd = Command::new("gh");
     cmd.current_dir(repo);
@@ -1327,6 +1449,17 @@ async fn try_create_gh_cli_pr(
     body: &str,
     cli_env: Option<&BTreeMap<String, String>>,
 ) -> (Option<String>, Option<String>) {
+    if cli_env.is_none() && !allow_ambient_gh_fallback() {
+        return (
+            None,
+            Some(
+                "[metrodeck] No connected GitHub integration matched this remote; refusing to fall back \
+                 to ambient host `gh` credentials. Connect a GitHub integration (or set \
+                 METRODECK_ALLOW_AMBIENT_GH=1 to explicitly allow host `gh` credentials)."
+                    .to_string(),
+            ),
+        );
+    }
     let Ok(out) = gh_cli_command(repo, cli_env)
         .args([
             "pr",
@@ -1406,8 +1539,10 @@ async fn try_create_github_pr_via_api(
             // Common when pushing follow-up review commits to an existing PR branch: look up open PR.
             let err_body = resp.text().await.unwrap_or_default();
             let list_url = format!(
-                "{}/repos/{owner}/{repo_name}/pulls?head={owner}:{branch}&state=open",
-                api_base.trim_end_matches('/')
+                "{}/repos/{owner}/{repo_name}/pulls?head={}:{}&state=open",
+                api_base.trim_end_matches('/'),
+                percent_encode_query_param(owner),
+                percent_encode_query_param(branch),
             );
             if let Ok(list_resp) = http
                 .get(&list_url)
@@ -1546,7 +1681,8 @@ async fn try_create_forge_pr(
                         }
                         Ok(resp) if resp.status() == reqwest::StatusCode::CONFLICT => {
                             let list_url = format!(
-                                "{api_base}/projects/{encoded}/merge_requests?source_branch={branch}&state=opened"
+                                "{api_base}/projects/{encoded}/merge_requests?source_branch={}&state=opened",
+                                percent_encode_query_param(branch)
                             );
                             if let Ok(list_resp) = http
                                 .get(&list_url)
@@ -3449,5 +3585,63 @@ mod tests {
         assert!(!wt2.exists(), "clean unshared isolated worktree should be pruned");
         cleanup_session_worktree(&a1, &all).await;
         assert!(wt1.exists(), "worktree shared with active teammate must NOT be deleted");
+    }
+
+    #[tokio::test]
+    async fn parse_remote_owner_repo_and_shim_block_traversal_and_bypass_tricks() {
+        assert_eq!(
+            parse_remote_owner_repo("https://github.com/AlwaysOverScope/metrodeck.git"),
+            Some(("github.com".into(), "AlwaysOverScope".into(), "metrodeck".into()))
+        );
+        assert_eq!(
+            parse_remote_owner_repo("git@gitlab.com:org/sub/repo.git"),
+            Some(("gitlab.com".into(), "org/sub".into(), "repo".into()))
+        );
+        assert!(parse_remote_owner_repo("https://github.com/../admin/repo").is_none());
+        assert!(parse_remote_owner_repo("https://github.com/org/repo?x=1").is_none());
+        assert!(parse_remote_owner_repo("https://github.com/org/repo#frag").is_none());
+        assert!(parse_remote_owner_repo("https://github.com/org/repo%2fother").is_none());
+
+        let dir = TestDir::new("shim-r4-bypass");
+        let bin_dir = ensure_git_pipeline_shim(dir.path()).unwrap();
+        let shim_git = bin_dir.join("git");
+        let mode_file =
+            write_pipeline_mode_file(dir.path(), "proj_r4", PIPELINE_MODE_BRANCH_APPROVAL).unwrap();
+        let real_git = find_real_git_binary();
+
+        for bypass_args in [
+            vec!["-c", "alias.p=push", "p", "origin", "main"],
+            vec!["-calias.p=push", "p"],
+            vec!["send-pack", "origin", "HEAD"],
+            vec!["update-ref", "refs/heads/main", "HEAD"],
+            vec!["--git-dir=/tmp/other.git", "commit", "-m", "x"],
+        ] {
+            let out = run_shim(
+                Command::new(&shim_git)
+                    .args(&bypass_args)
+                    .env("AE_REAL_GIT", &real_git)
+                    .env("AE_PIPELINE_MODE_FILE", &mode_file),
+            )
+            .await;
+            assert!(
+                !out.status.success(),
+                "shim must block bypass args {bypass_args:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_mode = std::fs::metadata(&bin_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&mode_file).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(mode_file.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(bin_mode, 0o700);
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
     }
 }

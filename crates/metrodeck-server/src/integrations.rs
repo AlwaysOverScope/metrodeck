@@ -470,7 +470,7 @@ impl IntegrationManager {
             } else {
                 root.join(sub)
             };
-            ensure_private_dir(&p)
+            ensure_private_dir_under(&self.credentials_dir, &p)
                 .map_err(|e| format!("create isolated profile dir {}: {e}", p.display()))?;
         }
         Ok(root)
@@ -806,6 +806,34 @@ exit 0
                 });
         }
 
+        // Security (SRV-R4-C5): Clear stored provider secrets whenever an existing integration's
+        // `hostname` or `api_base_url` origin changes so tokens are never replayed to a new host.
+        let endpoint_changed = existing.as_ref().is_some_and(|prev| {
+            let old_host = prev
+                .metadata
+                .get("hostname")
+                .map(|s| normalize_hostname(s))
+                .filter(|s| !s.is_empty());
+            let new_host = metadata
+                .get("hostname")
+                .map(|s| normalize_hostname(s))
+                .filter(|s| !s.is_empty());
+            let host_changed = old_host.is_some() && old_host != new_host;
+            let base_url_changed = crate::net_security::endpoint_origin_changed(
+                prev.metadata.get("api_base_url").map(String::as_str),
+                metadata.get("api_base_url").map(String::as_str),
+            );
+            host_changed || base_url_changed
+        });
+        if endpoint_changed {
+            self.invalidate_memory_secret(&id);
+            let root = self.profile_dir(&id);
+            let _ = std::fs::remove_file(root.join("vault.json"));
+            let _ = std::fs::remove_file(root.join("git").join("token"));
+            metadata.remove("external_secret_ref");
+            metadata.remove("storage_mode");
+        }
+
         let integration = ProviderIntegration {
             id: id.clone(),
             name: if req.name.trim().is_empty() {
@@ -815,20 +843,32 @@ exit 0
             },
             provider: req.provider,
             auth_method: req.auth_method,
-            status: existing
-                .as_ref()
-                .map(|e| e.status)
-                .unwrap_or(IntegrationStatus::Disconnected),
+            status: if endpoint_changed {
+                IntegrationStatus::Disconnected
+            } else {
+                existing
+                    .as_ref()
+                    .map(|e| e.status)
+                    .unwrap_or(IntegrationStatus::Disconnected)
+            },
             is_default: req.is_default,
             account_label: existing.as_ref().and_then(|e| e.account_label.clone()),
-            credential_hint: existing.as_ref().and_then(|e| e.credential_hint.clone()),
+            credential_hint: if endpoint_changed {
+                None
+            } else {
+                existing.as_ref().and_then(|e| e.credential_hint.clone())
+            },
             cli_binary,
             default_model: req
                 .default_model
                 .or_else(|| existing.as_ref().and_then(|e| e.default_model.clone())),
             isolate_from_host_user: true,
             supported_runtimes,
-            last_verified_at: existing.as_ref().and_then(|e| e.last_verified_at),
+            last_verified_at: if endpoint_changed {
+                None
+            } else {
+                existing.as_ref().and_then(|e| e.last_verified_at)
+            },
             last_error: existing.as_ref().and_then(|e| e.last_error.clone()),
             metadata,
             created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
@@ -2141,23 +2181,34 @@ exit 0
             .list_connected_git_integrations()
             .map_err(|e| e.to_string())?;
 
-        if let Some(req_id) = preferred_integration_id.filter(|s| !s.trim().is_empty()) {
-            let item = self.get(req_id)?;
-            if !item.provider.is_git_provider() {
-                return Err(format!(
-                    "integration '{}' ({}) is not a GitHub or GitLab integration",
-                    item.name, item.id
-                ));
-            }
-            if item.status != IntegrationStatus::Connected {
-                return Err(format!(
-                    "Git integration '{}' ({}) is {:?}; connect it under Configuration -> Integrations first",
-                    item.name, item.id, item.status
-                ));
-            }
-            connected.retain(|i| i.id != item.id);
-            connected.insert(0, item);
-        }
+        let scoped_preferred_id: Option<String> =
+            if let Some(req_id) = preferred_integration_id.filter(|s| !s.trim().is_empty()) {
+                let item = self.get(req_id)?;
+                if !item.provider.is_git_provider() {
+                    return Err(format!(
+                        "integration '{}' ({}) is not a GitHub or GitLab integration",
+                        item.name, item.id
+                    ));
+                }
+                if item.status != IntegrationStatus::Connected {
+                    return Err(format!(
+                        "Git integration '{}' ({}) is {:?}; connect it under Configuration -> Integrations first",
+                        item.name, item.id, item.status
+                    ));
+                }
+                let item_id = item.id.clone();
+                if for_sandbox {
+                    // Preserve multi-forge sandbox mount compatibility while scoping AE_GIT_BROKER_TOKEN strictly below.
+                    connected.retain(|i| i.id != item.id);
+                    connected.insert(0, item);
+                } else {
+                    // Security (SRV-R4-H4): Scope host-side bundles strictly to the project's preferred integration.
+                    connected = vec![item];
+                }
+                Some(item_id)
+            } else {
+                None
+            };
 
         if connected.is_empty() {
             return Ok(None);
@@ -2188,7 +2239,7 @@ exit 0
         };
 
         let bundle_dir = self.credentials_dir.join("_git_bundles").join(&bundle_key);
-        ensure_private_dir(&bundle_dir)
+        ensure_private_dir_under(&self.credentials_dir, &bundle_dir)
             .map_err(|e| format!("create git bundle dir {}: {e}", bundle_dir.display()))?;
 
         let helper_host_path = bundle_dir.join("git-credential-ae");
@@ -2430,9 +2481,14 @@ exit 0
         env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
         env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
         env.insert("AE_DAEMON_URL".into(), self.daemon_url.clone());
+        let broker_scope_ids: Vec<String> = if let Some(ref pref_id) = scoped_preferred_id {
+            vec![pref_id.clone()]
+        } else {
+            integration_ids.clone()
+        };
         env.insert(
             "AE_GIT_BROKER_TOKEN".into(),
-            self.sign_scoped_git_broker_token(&integration_ids),
+            self.sign_scoped_git_broker_token(&broker_scope_ids),
         );
         env.insert(
             "METRODECK_GIT_INTEGRATIONS".into(),
@@ -3558,11 +3614,55 @@ fn sanitize_id(id: &str) -> String {
 }
 
 fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
+    // Security (OPS-07): Tighten permissions (0700) on every newly created intermediate
+    // parent directory as well as the leaf directory.
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    missing.reverse();
+    for dir in &missing {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    if missing.is_empty() {
+        std::fs::create_dir_all(path)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Ensure `path` and every intermediate parent directory from `root` down to `path`
+/// exist and carry mode `0700` (including pre-existing intermediate dirs like `_git_bundles`).
+fn ensure_private_dir_under(root: &Path, path: &Path) -> std::io::Result<()> {
+    ensure_private_dir(root)?;
+    ensure_private_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(rel) = path.strip_prefix(root) {
+            let mut cur = root.to_path_buf();
+            let _ = std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700));
+            for comp in rel.components() {
+                if let std::path::Component::Normal(part) = comp {
+                    cur.push(part);
+                    let _ = std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
     }
     Ok(())
 }

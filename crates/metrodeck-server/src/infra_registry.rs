@@ -367,35 +367,125 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
     }
 }
 
-pub fn detect_local_endpoints(
-    bind_addr: &str,
-    public_url: Option<&str>,
-) -> Vec<InfraEndpointCandidate> {
-    let port = bind_addr.rsplit(':').next().unwrap_or("8420");
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+/// Returns `true` for container, bridge, libvirt, and virtual loopback interfaces whose IPs
+/// should never be advertised as routable LAN endpoints.
+fn is_virtual_bridge_or_container_iface(iface: &str) -> bool {
+    let low = iface.trim().to_ascii_lowercase();
+    low == "lo"
+        || low.starts_with("docker")
+        || low.starts_with("br-")
+        || low.starts_with("virbr")
+        || low.starts_with("veth")
+        || low.starts_with("cni")
+        || low.starts_with("flannel")
+        || low.starts_with("calico")
+        || low.starts_with("podman")
+        || low.starts_with("lxcbr")
+        || low.starts_with("lxdbr")
+        || low.starts_with("incusbr")
+        || low.starts_with("vboxnet")
+        || low.starts_with("vmnet")
+        || low.starts_with("kube-")
+        || low.starts_with("tunl")
+}
 
-    // 1. LAN IPv4 addresses (priority 10)
+/// Returns `true` for the Docker default bridge address range (`172.17.0.0/16`..`172.31.255.255`)
+/// used as a fallback filter when `ip -o addr` is unavailable.
+fn is_docker_bridge_fallback_ipv4(ip_str: &str) -> bool {
+    let Ok(v4) = ip_str.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let o = v4.octets();
+    o[0] == 172 && (17..=31).contains(&o[1])
+}
+
+/// Parse `ip -o -4 addr show up` lines and return non-loopback IPv4 addresses on non-virtual
+/// interfaces (filtering out `docker*`, `br-*`, `virbr*`, `veth*`, etc.).
+fn parse_ip_addr_ipv4s(stdout: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    for line in stdout.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // Format: `<idx>: <iface> inet <ip>/<prefix> ...`
+        if cols.len() < 4 || cols[2] != "inet" {
+            continue;
+        }
+        let iface = cols[1].trim_end_matches(':');
+        if is_virtual_bridge_or_container_iface(iface) {
+            continue;
+        }
+        let ip = cols[3].split('/').next().unwrap_or("").trim();
+        if ip.is_empty() || ip.contains(':') || ip.starts_with("127.") {
+            continue;
+        }
+        ips.push(ip.to_string());
+    }
+    ips
+}
+
+fn collect_local_routable_ipv4s() -> Vec<String> {
+    if let Ok(ip_out) = std::process::Command::new("ip")
+        .args(["-o", "-4", "addr", "show", "up"])
+        .output()
+    {
+        if ip_out.status.success() {
+            return parse_ip_addr_ipv4s(&String::from_utf8_lossy(&ip_out.stdout));
+        }
+    }
+    // Fallback when `ip` is not installed (e.g. non-Linux): use `hostname -I` and exclude
+    // loopback and common Docker/bridge 172.17-31.* subnets.
+    let mut ips = Vec::new();
     if let Ok(out_cmd) = std::process::Command::new("hostname").arg("-I").output() {
         if out_cmd.status.success() {
             for ip in String::from_utf8_lossy(&out_cmd.stdout).split_whitespace() {
-                if ip.contains(':') || ip.starts_with("127.") {
+                if ip.contains(':') || ip.starts_with("127.") || is_docker_bridge_fallback_ipv4(ip) {
                     continue;
                 }
-                let is_tailnet = ip.starts_with("100.");
-                let url = format!("http://{ip}:{port}");
-                if seen.insert(url.clone()) {
-                    out.push(InfraEndpointCandidate {
-                        kind: if is_tailnet {
-                            InfraEndpointKind::Tailscale
-                        } else {
-                            InfraEndpointKind::Lan
-                        },
-                        url,
-                        priority: if is_tailnet { 22 } else { 10 },
-                    });
-                }
+                ips.push(ip.to_string());
             }
+        }
+    }
+    ips
+}
+
+fn env_tls_configured() -> bool {
+    let cert_ok = std::env::var("METRODECK_TLS_CERT")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let key_ok = std::env::var("METRODECK_TLS_KEY")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    cert_ok && key_ok
+}
+
+fn state_tls_enabled(state: &AppState) -> bool {
+    (state.config.tls_cert_path.is_some() && state.config.tls_key_path.is_some())
+        || env_tls_configured()
+}
+
+pub fn detect_local_endpoints_with_tls(
+    bind_addr: &str,
+    public_url: Option<&str>,
+    tls_enabled: bool,
+) -> Vec<InfraEndpointCandidate> {
+    let port = bind_addr.rsplit(':').next().unwrap_or("8420");
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // 1. Physical LAN / mesh IPv4 addresses (excluding docker*/br-*/virbr*/veth* virtual bridges)
+    for ip in collect_local_routable_ipv4s() {
+        let is_tailnet = ip.starts_with("100.");
+        let url = format!("{scheme}://{ip}:{port}");
+        if seen.insert(url.clone()) {
+            out.push(InfraEndpointCandidate {
+                kind: if is_tailnet {
+                    InfraEndpointKind::Tailscale
+                } else {
+                    InfraEndpointKind::Lan
+                },
+                url,
+                priority: if is_tailnet { 22 } else { 10 },
+            });
         }
     }
 
@@ -403,7 +493,7 @@ pub fn detect_local_endpoints(
     let ts = detect_tailscale_summary();
     let nb = detect_netbird_summary();
     if let Some(dns) = ts.dns_name {
-        let url = format!("http://{dns}:{port}");
+        let url = format!("{scheme}://{dns}:{port}");
         if seen.insert(url.clone()) {
             out.push(InfraEndpointCandidate {
                 kind: InfraEndpointKind::Tailscale,
@@ -413,7 +503,7 @@ pub fn detect_local_endpoints(
         }
     }
     if let Some(ip) = ts.ip {
-        let url = format!("http://{ip}:{port}");
+        let url = format!("{scheme}://{ip}:{port}");
         if seen.insert(url.clone()) {
             out.push(InfraEndpointCandidate {
                 kind: InfraEndpointKind::Tailscale,
@@ -425,7 +515,7 @@ pub fn detect_local_endpoints(
 
     // 2b. NetBird WireGuard mesh FQDN & 100.x IP (priority 20-22, zero open ports!)
     if let Some(fqdn) = nb.fqdn {
-        let url = format!("http://{fqdn}:{port}");
+        let url = format!("{scheme}://{fqdn}:{port}");
         if seen.insert(url.clone()) {
             out.push(InfraEndpointCandidate {
                 kind: InfraEndpointKind::Netbird,
@@ -435,8 +525,8 @@ pub fn detect_local_endpoints(
         }
     }
     if let Some(ip) = nb.ip {
-        let url = format!("http://{ip}:{port}");
-        // If hostname -I already classified this NetBird IP as Tailscale (100.x), re-tag it as Netbird.
+        let url = format!("{scheme}://{ip}:{port}");
+        // If interface enumeration already classified this NetBird IP as Tailscale (100.x), re-tag it as Netbird.
         if let Some(existing) = out.iter_mut().find(|e| e.url == url) {
             existing.kind = InfraEndpointKind::Netbird;
             existing.priority = 22;
@@ -462,7 +552,7 @@ pub fn detect_local_endpoints(
     }
 
     // 4. Localhost fallback (priority 90)
-    let local = format!("http://127.0.0.1:{port}");
+    let local = format!("{scheme}://127.0.0.1:{port}");
     if seen.insert(local.clone()) {
         out.push(InfraEndpointCandidate {
             kind: InfraEndpointKind::Localhost,
@@ -473,6 +563,13 @@ pub fn detect_local_endpoints(
 
     out.sort_by_key(|e| e.priority);
     out
+}
+
+pub fn detect_local_endpoints(
+    bind_addr: &str,
+    public_url: Option<&str>,
+) -> Vec<InfraEndpointCandidate> {
+    detect_local_endpoints_with_tls(bind_addr, public_url, env_tls_configured())
 }
 
 pub fn detect_local_urls(bind_addr: &str) -> Vec<String> {
@@ -670,7 +767,11 @@ pub async fn api_get_local_infra(
     State(state): State<AppState>,
 ) -> Json<Value> {
     let mut cfg = get_local_infra_config(&state);
-    let endpoints = detect_local_endpoints(&cfg.bind_addr, cfg.public_url.as_deref());
+    let endpoints = detect_local_endpoints_with_tls(
+        &cfg.bind_addr,
+        cfg.public_url.as_deref(),
+        state_tls_enabled(&state),
+    );
     let urls: Vec<String> = endpoints.iter().map(|e| e.url.clone()).collect();
     cfg.endpoints = endpoints.clone();
     let ts = detect_tailscale_summary();
@@ -740,7 +841,11 @@ pub async fn api_update_local_infra(
         }
     }
 
-    let endpoints = detect_local_endpoints(&cfg.bind_addr, cfg.public_url.as_deref());
+    let endpoints = detect_local_endpoints_with_tls(
+        &cfg.bind_addr,
+        cfg.public_url.as_deref(),
+        state_tls_enabled(&state),
+    );
     let urls: Vec<String> = endpoints.iter().map(|e| e.url.clone()).collect();
     cfg.endpoints = endpoints.clone();
     cfg.updated_at = Utc::now();
@@ -922,7 +1027,11 @@ pub(crate) async fn check_local_infra_auth(
 /// Never exposes private OIDC allowlists (`allowed_subjects`, `allowed_emails`).
 pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
     let cfg = get_local_infra_config(&state);
-    let endpoints = detect_local_endpoints(&cfg.bind_addr, cfg.public_url.as_deref());
+    let endpoints = detect_local_endpoints_with_tls(
+        &cfg.bind_addr,
+        cfg.public_url.as_deref(),
+        state_tls_enabled(&state),
+    );
     let public_oidc = cfg.oidc.as_ref().map(|o| {
         json!({
             "issuer_url": o.issuer_url,
@@ -2661,16 +2770,34 @@ async fn run_install_infra_ssh(
                     }
                 }
 
-                // Launch/ensure ae-infra in background on target host (with unified OIDC + optional firewall port opening)
-                let token_arg = match pairing_token.as_deref() {
-                    Some(t) => format!(
-                        " --pairing-token {}",
-                        shell_single_quote(t).map_err(|e| {
-                            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })))
-                        })?
-                    ),
-                    None => String::new(),
-                };
+                // Launch/ensure ae-infra in background on target host (with unified OIDC + optional firewall port opening).
+                // Security (OPS-04): Deliver any pairing token via a `0600` env file over SSH stdin
+                // instead of `--pairing-token <tok>` on local/remote CLI argv.
+                if let Some(tok) = pairing_token.as_deref() {
+                    let quoted_tok = shell_single_quote(tok).map_err(|e| {
+                        (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e })))
+                    })?;
+                    let env_payload = format!(
+                        "AE_PAIRING_TOKEN={quoted_tok}\nMETRODECK_PAIRING_TOKEN={quoted_tok}\n"
+                    );
+                    let mut env_ssh = Command::new("ssh");
+                    ssh_auth.apply_common(&mut env_ssh, "-p", req.ssh_port);
+                    env_ssh
+                        .arg("--")
+                        .arg(&target)
+                        .arg("umask 077 && mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck && cat > ~/.local/state/metrodeck/ae-infra.env && chmod 600 ~/.local/state/metrodeck/ae-infra.env")
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped());
+                    if let Ok(mut child) = env_ssh.spawn() {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            use tokio::io::AsyncWriteExt;
+                            let _ = stdin.write_all(env_payload.as_bytes()).await;
+                            let _ = stdin.shutdown().await;
+                        }
+                        let _ = child.wait_with_output().await;
+                    }
+                }
                 let fw_cmd = if open_port {
                     format!(
                         "(sudo -n ufw allow {p}/tcp >/dev/null 2>&1 || sudo -n firewall-cmd --permanent --add-port={p}/tcp >/dev/null 2>&1 || true); ",
@@ -2679,8 +2806,13 @@ async fn run_install_infra_ssh(
                 } else {
                     String::new()
                 };
+                let env_source_cmd = if pairing_token.is_some() {
+                    "set -a; [ -f ~/.local/state/metrodeck/ae-infra.env ] && . ~/.local/state/metrodeck/ae-infra.env; set +a; "
+                } else {
+                    ""
+                };
                 let start_cmd = format!(
-                    "{fw_cmd}mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; chmod +x ~/.local/bin/ae-infra 2>/dev/null || true; nohup ~/.local/bin/ae-infra --bind 0.0.0.0:{} --mode {mode_str} --auth {auth_str}{token_arg}{oidc_cli_args}{pub_cli_arg} >>~/.local/state/metrodeck/ae-infra.log 2>&1 & sleep 1",
+                    "{fw_cmd}mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; chmod +x ~/.local/bin/ae-infra 2>/dev/null || true; {env_source_cmd}nohup ~/.local/bin/ae-infra --bind 0.0.0.0:{} --mode {mode_str} --auth {auth_str}{oidc_cli_args}{pub_cli_arg} >>~/.local/state/metrodeck/ae-infra.log 2>&1 & sleep 1",
                     req.infra_port
                 );
                 let mut start_ssh = Command::new("ssh");
@@ -3537,8 +3669,11 @@ pub async fn collect_stack_topology(
 ) -> Value {
     let local_compute = collect_local_compute_telemetry();
     let local_cfg = get_local_infra_config(state);
-    let local_endpoints =
-        detect_local_endpoints(&local_cfg.bind_addr, local_cfg.public_url.as_deref());
+    let local_endpoints = detect_local_endpoints_with_tls(
+        &local_cfg.bind_addr,
+        local_cfg.public_url.as_deref(),
+        state_tls_enabled(state),
+    );
 
     let sessions = state.store.list_agent_sessions().unwrap_or_default();
     let managed_infras = state.store.list_managed_infras().unwrap_or_default();
@@ -4233,16 +4368,23 @@ pub async fn api_trigger_infra_update(
             .arg(format!("{ssh_target}:~/.local/bin/ae-infra.new"));
         if let Ok(scp_out) = scp.output().await {
             if scp_out.status.success() {
+                // Security (OPS-04): Atomically swap binary and restart ONLY via an existing
+                // systemd unit (preserving configured auth flags). NEVER fall back to bare
+                // `nohup ae-infra --bind 0.0.0.0:8430` without auth flags.
                 let swap_cmd = concat!(
                     "set -e; ",
                     "mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; ",
                     "chmod +x ~/.local/bin/ae-infra.new; ",
-                    "pkill -x 'ae-infra' || true; sleep 1; ",
                     "cp -f ~/.local/bin/ae-infra ~/.local/bin/ae-infra.bak 2>/dev/null || true; ",
                     "mv -f ~/.local/bin/ae-infra.new ~/.local/bin/ae-infra; ",
-                    "if systemctl is-active --quiet ae-infra 2>/dev/null; then sudo -n systemctl restart ae-infra || true; ",
-                    "elif systemctl --user is-active --quiet ae-infra 2>/dev/null; then systemctl --user restart ae-infra || true; ",
-                    "else nohup ~/.local/bin/ae-infra --bind 0.0.0.0:8430 >>~/.local/state/metrodeck/ae-infra.log 2>&1 & fi; ",
+                    "if systemctl is-active --quiet ae-infra 2>/dev/null || systemctl cat ae-infra >/dev/null 2>&1; then ",
+                    "  sudo -n systemctl restart ae-infra; ",
+                    "elif systemctl --user is-active --quiet ae-infra 2>/dev/null || systemctl --user cat ae-infra >/dev/null 2>&1; then ",
+                    "  systemctl --user restart ae-infra; ",
+                    "else ",
+                    "  echo 'Updated ~/.local/bin/ae-infra, but no systemd ae-infra unit was found to restart safely; refusing to start unauthenticated ae-infra on 0.0.0.0:8430.' >&2; ",
+                    "  exit 1; ",
+                    "fi; ",
                     "sleep 1; ~/.local/bin/ae-infra --version 2>/dev/null || true"
                 );
                 let mut ssh = Command::new("ssh");
@@ -4261,6 +4403,23 @@ pub async fn api_trigger_infra_update(
                                 "restart_scheduled": true,
                                 "rollback_supported": true,
                                 "message": format!("Pushed {} via SSH, backed up previous binary (.bak), and restarted ae-infra.", local_bin.display()),
+                            }
+                        })));
+                    } else {
+                        let stderr = String::from_utf8_lossy(&so.stderr).trim().to_string();
+                        return Ok(Json(json!({
+                            "ok": false,
+                            "method": "ssh_binary_push",
+                            "result": {
+                                "status": "restart_failed",
+                                "updated": false,
+                                "restart_scheduled": false,
+                                "rollback_supported": true,
+                                "message": if stderr.is_empty() {
+                                    "Binary pushed via SSH, but systemd restart failed; refusing unauthenticated fallback launch.".to_string()
+                                } else {
+                                    stderr
+                                },
                             }
                         })));
                     }
@@ -4813,7 +4972,11 @@ pub async fn api_setup_local_tailscale(
     // Refresh local-pc Infra endpoints if local hosting is enabled
     let mut local_cfg = get_local_infra_config(&state);
     if local_cfg.enabled {
-        let endpoints = detect_local_endpoints(&local_cfg.bind_addr, local_cfg.public_url.as_deref());
+        let endpoints = detect_local_endpoints_with_tls(
+            &local_cfg.bind_addr,
+            local_cfg.public_url.as_deref(),
+            state_tls_enabled(&state),
+        );
         local_cfg.endpoints = endpoints.clone();
         local_cfg.updated_at = Utc::now();
         let _ = state
@@ -5525,7 +5688,11 @@ pub async fn api_setup_local_netbird(
     // Refresh local-pc Infra endpoints if local hosting is enabled
     let mut local_cfg = get_local_infra_config(&state);
     if local_cfg.enabled {
-        let endpoints = detect_local_endpoints(&local_cfg.bind_addr, local_cfg.public_url.as_deref());
+        let endpoints = detect_local_endpoints_with_tls(
+            &local_cfg.bind_addr,
+            local_cfg.public_url.as_deref(),
+            state_tls_enabled(&state),
+        );
         local_cfg.endpoints = endpoints.clone();
         local_cfg.updated_at = Utc::now();
         let _ = state
@@ -6178,5 +6345,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_ip_addr_filters_docker_bridges_and_detect_endpoints_honors_tls() {
+        let sample = concat!(
+            "1: lo    inet 127.0.0.1/8 scope host lo\n",
+            "2: enp4s0    inet 192.168.50.95/24 brd 192.168.50.255 scope global enp4s0\n",
+            "4: virbr0    inet 192.168.122.1/24 scope global virbr0\n",
+            "5: docker0    inet 172.17.0.1/16 scope global docker0\n",
+            "6: br-918bc4ebe252    inet 172.21.0.1/16 scope global br-918bc4ebe252\n",
+            "7: veth1234    inet 172.22.0.2/16 scope global veth1234\n",
+            "43: tailscale0    inet 100.70.189.55/32 scope global tailscale0\n",
+        );
+        let ips = parse_ip_addr_ipv4s(sample);
+        assert_eq!(ips, vec!["192.168.50.95", "100.70.189.55"]);
+
+        let https_eps = detect_local_endpoints_with_tls("0.0.0.0:8420", None, true);
+        assert!(https_eps.iter().all(|e| e.url.starts_with("https://")));
+        let http_eps = detect_local_endpoints_with_tls("0.0.0.0:8420", None, false);
+        assert!(http_eps.iter().all(|e| e.url.starts_with("http://")));
     }
 }

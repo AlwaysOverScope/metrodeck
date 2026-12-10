@@ -18,9 +18,9 @@ use std::time::Duration;
 
 use metrodeck_policy::{glob_matches, EvalContext, PolicyProver};
 use metrodeck_protocol::{
-    ApprovalContinuation, ApprovalItem, ApprovalKind, ApprovalStatus, LockAiPluginKind,
-    LockAiPluginManifest, LockAiPluginToolDef, NotificationRecord, PolicyEffect, ToolDefinition,
-    ToolInvokeRequest, ToolInvokeResponse, ToolTransport,
+    ApprovalContinuation, ApprovalItem, ApprovalKind, ApprovalStatus, Entity, EntityKind,
+    LockAiPluginKind, LockAiPluginManifest, LockAiPluginToolDef, NotificationRecord, PolicyEffect,
+    ToolDefinition, ToolInvokeRequest, ToolInvokeResponse, ToolTransport,
 };
 use metrodeck_store::Store;
 use async_trait::async_trait;
@@ -448,6 +448,12 @@ impl ToolsBridge {
                     tool.name, existing.provider_id, tool.provider_id
                 )));
             }
+            if existing.enabled {
+                return Err(ToolBridgeError::PolicyDenied(format!(
+                    "tool '{}' is already enabled/operator-approved and cannot be overwritten via untrusted registration",
+                    tool.name
+                )));
+            }
         }
         tool.enabled = false;
         tool.declared_permissions.requires_operator_opt_in = true;
@@ -601,10 +607,81 @@ impl ToolsBridge {
         })
     }
 
+    /// Resolve a requester entity's canonical project binding from its persisted
+    /// `AgentSessionSpec` (if any), its `parent_id` when referencing a persisted project,
+    /// or its own ID when the entity is a `Project`.
+    fn resolve_canonical_project_id(&self, entity: &Entity) -> Option<String> {
+        if let Ok(session) = self.store.get_agent_session(&entity.id) {
+            if let Some(pid) = session
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(pid.to_string());
+            }
+        }
+        if let Some(parent_id) = entity
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.store.get_project(parent_id).is_ok()
+                || self
+                    .store
+                    .get_entity(parent_id)
+                    .map(|p| p.kind == EntityKind::Project)
+                    .unwrap_or(false)
+            {
+                return Some(parent_id.to_string());
+            }
+        }
+        if entity.kind == EntityKind::Project {
+            return Some(entity.id.clone());
+        }
+        None
+    }
+
+    fn resolve_effective_project_id(
+        &self,
+        requester_entity: Option<&Entity>,
+        claimed_project_id: Option<&str>,
+        rules: &[metrodeck_protocol::PermissionRule],
+        tool_name: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Option<String>, ToolBridgeError> {
+        let claimed = claimed_project_id.map(str::trim).filter(|s| !s.is_empty());
+        let effective = if let Some(ent) = requester_entity {
+            if let Some(canonical) = self.resolve_canonical_project_id(ent) {
+                if let Some(req_pid) = claimed {
+                    if req_pid != canonical {
+                        return Err(ToolBridgeError::PolicyDenied(format!(
+                            "requester entity '{}' is bound to project '{}'; cannot invoke '{}' with mismatched project_id '{}'",
+                            ent.id, canonical, tool_name, req_pid
+                        )));
+                    }
+                }
+                Some(canonical)
+            } else {
+                claimed.map(String::from)
+            }
+        } else {
+            claimed.map(String::from)
+        };
+        if effective.is_none() && has_active_project_deny_rule_for_tool(rules, tool_name, now) {
+            return Err(ToolBridgeError::PolicyDenied(format!(
+                "invocation of '{}' without project_id blocked because active project-scoped Deny rules exist for this tool",
+                tool_name
+            )));
+        }
+        Ok(effective)
+    }
+
     /// Policy-checked tool invocation (used by API, durable sync commands, and `lock-ai` SPI `/invoke`).
     pub async fn invoke(
         &self,
-        req: ToolInvokeRequest,
+        mut req: ToolInvokeRequest,
     ) -> Result<ToolInvokeResponse, ToolBridgeError> {
         let tool = self.store.get_tool(&req.tool_name)?;
         let rules = self.store.list_permission_rules()?;
@@ -641,6 +718,15 @@ impl ToolsBridge {
                 .cloned()
                 .or_else(|| e.attributes.get("role").and_then(|v| v.as_str()).map(String::from))
         });
+
+        let effective_project_id = self.resolve_effective_project_id(
+            requester_entity.as_ref(),
+            req.project_id.as_deref(),
+            &rules,
+            &tool.name,
+            now,
+        )?;
+        req.project_id = effective_project_id;
 
         let eval_ctx = EvalContext {
             entity_id: req.requester_entity_id.as_deref(),
@@ -864,12 +950,20 @@ impl ToolsBridge {
                 .or_else(|| e.attributes.get("role").and_then(|v| v.as_str()).map(String::from))
         });
 
+        let effective_project_id = self.resolve_effective_project_id(
+            requester_entity.as_ref(),
+            project_id,
+            &rules,
+            &tool.name,
+            now,
+        )?;
+
         // Re-check explicit Deny rules (wildcard or entity/kind/role/project-scoped deny rules always override approvals).
         let eval_ctx = EvalContext {
             entity_id: requester_entity_id,
             entity_kind: entity_kind.as_deref(),
             role: trusted_role.as_deref(),
-            project_id,
+            project_id: effective_project_id.as_deref(),
             capability: &tool.name,
         };
         let decision = PolicyProver::evaluate(&eval_ctx, &rules, Some(&tool), now);
@@ -1218,6 +1312,28 @@ fn has_active_deny_rule_for_tool(
     })
 }
 
+fn has_active_project_deny_rule_for_tool(
+    rules: &[metrodeck_protocol::PermissionRule],
+    tool_name: &str,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    rules.iter().any(|rule| {
+        if rule.effect != PolicyEffect::Deny {
+            return false;
+        }
+        if let Some(exp) = rule.expires_at {
+            if exp <= now {
+                return false;
+            }
+        }
+        rule.subject
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("project:")
+            && glob_matches(&rule.capability, tool_name)
+    })
+}
+
 /// Built-in reference handlers so custom workflows (like invoicing & STT placeholders)
 /// work out of the box before connecting external `metrodeck-tools` microservices.
 fn execute_builtin_tool(
@@ -1508,11 +1624,11 @@ mod tests {
         tool.enabled = true;
         store.upsert_tool(tool).unwrap();
 
-        // Persist an agent entity with role=intern
+        // Persist an agent entity with role=intern (privileged setup)
         let mut labels = BTreeMap::new();
         labels.insert("role".into(), "intern".into());
         store
-            .upsert_entity(UpsertEntityRequest {
+            .upsert_entity_privileged(UpsertEntityRequest {
                 id: Some("agent-intern-1".into()),
                 kind: EntityKind::Agent,
                 name: "Intern Agent".into(),
@@ -1670,5 +1786,214 @@ mod tests {
             bridge.register_tool(hijack),
             Err(ToolBridgeError::PolicyDenied(_))
         ));
+
+        // CRT-R4-M4: Once an operator enables ext.draft, even the same provider_id cannot
+        // silently overwrite transport/endpoint/args via untrusted register_tool
+        let mut enabled_ext = store.get_tool("ext.draft").unwrap();
+        enabled_ext.enabled = true;
+        store.upsert_tool(enabled_ext).unwrap();
+
+        let mut same_provider_overwrite =
+            make_external_http_tool("ext.draft", "http://127.0.0.1:9999");
+        same_provider_overwrite.provider_id = "provider-a".into();
+        same_provider_overwrite.transport = ToolTransport::Exec;
+        same_provider_overwrite.endpoint = "/usr/bin/env".into();
+        assert!(matches!(
+            bridge.register_tool(same_provider_overwrite),
+            Err(ToolBridgeError::PolicyDenied(_))
+        ));
+        let unchanged = store.get_tool("ext.draft").unwrap();
+        assert!(unchanged.enabled);
+        assert_eq!(unchanged.transport, ToolTransport::Http);
+        assert_eq!(unchanged.endpoint, "http://127.0.0.1:9191");
+    }
+
+    #[tokio::test]
+    async fn invoke_enforces_canonical_project_binding_and_project_deny_fail_closed() {
+        use metrodeck_protocol::{
+            AgentRuntime, AgentSessionSpec, EntityStatus, Project, ProjectStatus,
+            UpsertEntityRequest,
+        };
+
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+        let now = Utc::now();
+
+        // Register an enabled builtin tool
+        let mut tool = make_external_http_tool("deploy.run", "");
+        tool.transport = ToolTransport::Builtin;
+        tool.default_effect = PolicyEffect::Deny;
+        tool.enabled = true;
+        store.upsert_tool(tool).unwrap();
+
+        // Create two projects: proj-locked (denied) and proj-trusted (allowed)
+        for (pid, name) in [("proj-locked", "Locked"), ("proj-trusted", "Trusted")] {
+            store
+                .create_project(Project {
+                    id: pid.into(),
+                    name: name.into(),
+                    description: String::new(),
+                    category: "app".into(),
+                    status: ProjectStatus::Active,
+                    workspace_seed: None,
+                    default_host_id: None,
+                    default_infra_id: None,
+                    infra_bindings: Vec::new(),
+                    allowed_capabilities: Vec::new(),
+                    resources: Vec::new(),
+                    metadata: Default::default(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        // Allow proj-trusted, Deny proj-locked
+        store
+            .upsert_permission_rule(PermissionRule {
+                id: "allow-trusted".into(),
+                subject: "project:proj-trusted".into(),
+                capability: "deploy.run".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "trusted project".into(),
+            })
+            .unwrap();
+        store
+            .upsert_permission_rule(PermissionRule {
+                id: "deny-locked".into(),
+                subject: "project:proj-locked".into(),
+                capability: "deploy.run".into(),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "locked project".into(),
+            })
+            .unwrap();
+
+        // Agent bound to proj-locked via AgentSessionSpec
+        store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-locked".into()),
+                kind: EntityKind::Agent,
+                name: "Locked Agent".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+        store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: "agent-locked".into(),
+                name: "Locked Agent".into(),
+                runtime: AgentRuntime::Claude,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx-locked".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("proj-locked".into()),
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Active,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 1. Forging project_id = proj-trusted to evade proj-locked Deny MUST fail
+        let forged = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "deploy.run".into(),
+                requester_entity_id: Some("agent-locked".into()),
+                project_id: Some("proj-trusted".into()),
+                args: json!({}),
+                metadata: Default::default(),
+            })
+            .await;
+        assert!(matches!(forged, Err(ToolBridgeError::PolicyDenied(_))));
+
+        // 2. Omitting project_id (None) for agent-locked resolves canonical proj-locked -> Denied
+        let omitted = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "deploy.run".into(),
+                requester_entity_id: Some("agent-locked".into()),
+                project_id: None,
+                args: json!({}),
+                metadata: Default::default(),
+            })
+            .await;
+        assert!(matches!(omitted, Err(ToolBridgeError::PolicyDenied(_))));
+
+        // 3. Agent bound via entity.parent_id = Some("proj-trusted") succeeds when project_id is None or matches
+        store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-trusted".into()),
+                kind: EntityKind::Agent,
+                name: "Trusted Agent".into(),
+                status: EntityStatus::Active,
+                parent_id: Some("proj-trusted".into()),
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+        let ok = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "deploy.run".into(),
+                requester_entity_id: Some("agent-trusted".into()),
+                project_id: None,
+                args: json!({}),
+                metadata: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert!(ok.ok);
+
+        // 4. Unbound entity omitting project_id while a project-scoped Deny rule exists fails closed
+        store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-unbound".into()),
+                kind: EntityKind::Agent,
+                name: "Unbound Agent".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+        store
+            .upsert_permission_rule(PermissionRule {
+                id: "allow-unbound".into(),
+                subject: "entity:agent-unbound".into(),
+                capability: "deploy.run".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "allow entity".into(),
+            })
+            .unwrap();
+        let unbound_no_proj = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "deploy.run".into(),
+                requester_entity_id: Some("agent-unbound".into()),
+                project_id: None,
+                args: json!({}),
+                metadata: Default::default(),
+            })
+            .await;
+        assert!(matches!(unbound_no_proj, Err(ToolBridgeError::PolicyDenied(_))));
     }
 }

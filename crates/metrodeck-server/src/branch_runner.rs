@@ -259,6 +259,115 @@ pub fn branch_slug(branch: &str) -> String {
     format!("{prefix}-{short_hash}")
 }
 
+/// Validate an incoming HTTP `Origin` header before forwarding it into a sandbox daemon's
+/// `METRODECK_ALLOWED_ORIGINS` environment variable.
+///
+/// Accepts ONLY a single `http://` or `https://` origin (no commas, whitespace, path, query,
+/// fragment, or userinfo) whose host is loopback (`localhost` / `127.0.0.1` / `::1`),
+/// Tailscale (`100.64.0.0/10` or `*.ts.net`), or already listed in `existing_allowed`.
+pub fn validate_caller_origin(raw: &str, existing_allowed: &[String]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains(',')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let normalized = match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    let is_loopback = bare_host == "localhost"
+        || bare_host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    let is_tailscale = bare_host.ends_with(".ts.net")
+        || bare_host
+            .parse::<std::net::Ipv4Addr>()
+            .map(|v4| {
+                let o = v4.octets();
+                o[0] == 100 && (o[1] & 0xc0) == 64
+            })
+            .unwrap_or(false);
+    let is_explicitly_allowed = existing_allowed.iter().any(|allowed| {
+        let a = allowed.trim().trim_end_matches('/');
+        a.eq_ignore_ascii_case(&normalized)
+    });
+    if is_loopback || is_tailscale || is_explicitly_allowed {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
+/// Create and verify a `0700` user-private directory (refusing symlinks).
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing symlinked branch-runner directory '{}'",
+                path.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(path)
+        .map_err(|e| format!("create private dir '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700 '{}': {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// User-private base directory for branch worktrees, sandbox DBs, and isolated Cargo target cache
+/// (never predictable world-writable `/tmp/metrodeck-branch-*` and never clobbering the live repo's `target/`).
+fn branch_runner_private_root(state: &AppState) -> Result<PathBuf, String> {
+    let base = state
+        .config
+        .db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        })
+        .unwrap_or_else(|| PathBuf::from("data"));
+    let abs_base = if base.is_absolute() {
+        base
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&base))
+            .unwrap_or(base)
+    };
+    let root = abs_base.join("branch-runner");
+    ensure_private_dir(&root)?;
+    Ok(root)
+}
+
 pub fn is_sandbox_daemon() -> bool {
     std::env::var("METRODECK_BRANCH_SANDBOX")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -595,12 +704,16 @@ async fn stop_sandbox_process_and_cleanup() {
 
 fn snapshot_sqlite_db(src_db: &Path, dst_db: &Path) -> Result<(), String> {
     if let Some(parent) = dst_db.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create sandbox db dir {}: {e}", parent.display()))?;
+        ensure_private_dir(parent)?;
     }
     if src_db.is_file() {
         std::fs::copy(src_db, dst_db)
             .map_err(|e| format!("snapshot db {}: {e}", src_db.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dst_db, std::fs::Permissions::from_mode(0o600));
+        }
         for suffix in ["-wal", "-shm"] {
             let mut src_extra = src_db.as_os_str().to_os_string();
             src_extra.push(suffix);
@@ -608,7 +721,17 @@ fn snapshot_sqlite_db(src_db: &Path, dst_db: &Path) -> Result<(), String> {
             if src_extra_path.is_file() {
                 let mut dst_extra = dst_db.as_os_str().to_os_string();
                 dst_extra.push(suffix);
-                let _ = std::fs::copy(&src_extra_path, PathBuf::from(dst_extra));
+                let dst_extra_path = PathBuf::from(dst_extra);
+                if std::fs::copy(&src_extra_path, &dst_extra_path).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &dst_extra_path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                }
             }
         }
     }
@@ -655,9 +778,9 @@ async fn run_branch_activation(
             format!("Creating isolated worktree for '{}' ({})…", branch_name, effective_mode),
         );
 
-        let worktree_root = std::env::temp_dir().join("metrodeck-branch-worktrees");
-        std::fs::create_dir_all(&worktree_root)
-            .map_err(|e| format!("create worktree root failed: {e}"))?;
+        let private_root = branch_runner_private_root(&state)?;
+        let worktree_root = private_root.join("worktrees");
+        ensure_private_dir(&worktree_root)?;
         let wt_dir = worktree_root.join(&slug);
 
         // Clean any stale worktree cleanly
@@ -772,8 +895,10 @@ async fn run_branch_activation(
             });
         }
 
-        // Build metrodeck-daemon reusing the repository's shared target/ directory for fast incremental compiles
-        let shared_target_dir = repo.join("target");
+        // Build metrodeck-daemon in an isolated user-private CARGO_TARGET_DIR so untrusted branch
+        // builds never overwrite or poison the live repository's `target/` artifacts.
+        let branch_target_dir = private_root.join("cargo-target");
+        ensure_private_dir(&branch_target_dir)?;
         let use_release = effective_mode == "live" && DAEMON_BUILD_PROFILE == "release";
         set_branch_job(
             "building_daemon",
@@ -788,7 +913,7 @@ async fn run_branch_activation(
         }
         let cargo_out = Command::new("cargo")
             .current_dir(&wt_dir)
-            .env("CARGO_TARGET_DIR", &shared_target_dir)
+            .env("CARGO_TARGET_DIR", &branch_target_dir)
             .args(&cargo_args)
             .output()
             .await
@@ -813,7 +938,7 @@ async fn run_branch_activation(
             "metrodeck-daemon"
         };
         let profile_dir = if use_release { "release" } else { "debug" };
-        let built_bin = shared_target_dir.join(profile_dir).join(bin_name);
+        let built_bin = branch_target_dir.join(profile_dir).join(bin_name);
         if !built_bin.is_file() {
             return Err(format!(
                 "built binary not found at {}",
@@ -823,9 +948,13 @@ async fn run_branch_activation(
 
         if effective_mode == "sandbox" {
             set_branch_job("starting_sandbox", "Snapshotting DB and starting isolated sandbox daemon…");
-            let sandbox_state_dir = std::env::temp_dir()
-                .join("metrodeck-branch-sandbox")
-                .join(format!("{slug}-{}", uuid::Uuid::now_v7().simple()));
+            let sandboxes_root = private_root.join("sandboxes");
+            ensure_private_dir(&sandboxes_root)?;
+            let sandbox_state_dir =
+                sandboxes_root.join(format!("{slug}-{}", uuid::Uuid::now_v7().simple()));
+            ensure_private_dir(&sandbox_state_dir)?;
+            let sandbox_creds_dir = sandbox_state_dir.join("credentials");
+            ensure_private_dir(&sandbox_creds_dir)?;
             let snapshot_db = sandbox_state_dir.join("auto-entity.db");
             snapshot_sqlite_db(&state.config.db_path, &snapshot_db)?;
 
@@ -841,7 +970,7 @@ async fn run_branch_activation(
                 "--db",
                 &snapshot_db.to_string_lossy(),
                 "--credentials-dir",
-                &state.config.credentials_dir.to_string_lossy(),
+                &sandbox_creds_dir.to_string_lossy(),
                 "--workspaces-dir",
                 &state.config.workspaces_dir.to_string_lossy(),
             ]);
@@ -872,10 +1001,11 @@ async fn run_branch_activation(
                 cmd.args(["--oidc-audience", &state.config.oidc_audiences.join(",")]);
             }
             if let Some(ref tok) = state.config.pairing_token {
-                cmd.args(["--pairing-token", tok]);
+                // Pass pairing token via env var (not CLI argv) so it never leaks in process listings.
+                cmd.env("AE_PAIRING_TOKEN", tok);
             }
 
-            // Allow the live daemon's UI origin to talk to the sandbox port cleanly
+            // Allow the live daemon's UI origin to talk to the sandbox port cleanly (strictly validated)
             let mut allowed_origins: Vec<String> = Vec::new();
             if let Ok(existing) = std::env::var("METRODECK_ALLOWED_ORIGINS") {
                 for o in existing.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -883,8 +1013,13 @@ async fn run_branch_activation(
                 }
             }
             if let Some(ref orig) = caller_origin {
-                if !orig.trim().is_empty() {
-                    allowed_origins.push(orig.trim().to_string());
+                if let Some(valid_origin) = validate_caller_origin(orig, &allowed_origins) {
+                    if !allowed_origins
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&valid_origin))
+                    {
+                        allowed_origins.push(valid_origin);
+                    }
                 }
             }
             if !allowed_origins.is_empty() {
@@ -956,12 +1091,11 @@ async fn run_branch_activation(
         // Live swap mode: preserve `.alpha` fallback binary + pre-swap DB backup + smoke check
         set_branch_job("swapping_live", "Running staging smoke test before live swap…");
         let smoke_port = pick_sandbox_port("127.0.0.1")?;
-        let smoke_dir = std::env::temp_dir().join(format!(
-            "metrodeck-live-smoke-{}",
+        let smoke_dir = private_root.join(format!(
+            "live-smoke-{}",
             uuid::Uuid::now_v7().simple()
         ));
-        std::fs::create_dir_all(&smoke_dir)
-            .map_err(|e| format!("create smoke dir failed: {e}"))?;
+        ensure_private_dir(&smoke_dir)?;
         let mut smoke_child = Command::new(&built_bin)
             .args([
                 "--bind",
@@ -1020,8 +1154,15 @@ async fn run_branch_activation(
         ));
         let _ = snapshot_sqlite_db(&state.config.db_path, &db_backup);
 
-        // Atomic replace of live executable
-        let staged_new = live_exe.with_extension("branch-new");
+        // Atomic replace of live executable using unique staging path
+        let exe_name = live_exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("metrodeck-daemon");
+        let staged_new = live_exe.with_file_name(format!(
+            ".{exe_name}.branch-new.{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::copy(&built_bin, &staged_new)
             .map_err(|e| format!("stage new binary failed: {e}"))?;
         #[cfg(unix)]
@@ -1030,7 +1171,10 @@ async fn run_branch_activation(
             let _ = std::fs::set_permissions(&staged_new, std::fs::Permissions::from_mode(0o755));
         }
         std::fs::rename(&staged_new, &live_exe)
-            .map_err(|e| format!("atomic swap of live daemon failed: {e}"))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&staged_new);
+                format!("atomic swap of live daemon failed: {e}")
+            })?;
 
         push_branch_log("Atomic live binary swap complete — restarting daemon…");
         let _ = crate::updater::schedule_self_restart();
@@ -1338,6 +1482,10 @@ fn serve_branch_asset(slug: &str, rel_path: &str) -> Response {
             HeaderValue::from_static(mime_type_for_path(&file_path)),
         )
         .header(header::CACHE_CONTROL, "no-store")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'",
+        )
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .body(Body::from(bytes))
@@ -1397,5 +1545,37 @@ mod tests {
         assert!(resolve_branch_ui_file(&dist, "missing.js").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_caller_origin_allows_loopback_tailscale_and_rejects_external_or_injected() {
+        let existing = vec!["https://metrodeck.internal:8443".to_string()];
+        assert_eq!(
+            validate_caller_origin("http://localhost:5173", &existing).as_deref(),
+            Some("http://localhost:5173")
+        );
+        assert_eq!(
+            validate_caller_origin("http://127.0.0.1:8420", &existing).as_deref(),
+            Some("http://127.0.0.1:8420")
+        );
+        assert_eq!(
+            validate_caller_origin("https://homelab.tail1234.ts.net:8420", &existing).as_deref(),
+            Some("https://homelab.tail1234.ts.net:8420")
+        );
+        assert_eq!(
+            validate_caller_origin("http://100.70.189.55:8420", &existing).as_deref(),
+            Some("http://100.70.189.55:8420")
+        );
+        assert_eq!(
+            validate_caller_origin("https://metrodeck.internal:8443", &existing).as_deref(),
+            Some("https://metrodeck.internal:8443")
+        );
+        // Reject comma injection, whitespace, external origins, non-http schemes, and paths
+        assert!(validate_caller_origin("http://localhost:5173,https://evil.com", &existing).is_none());
+        assert!(validate_caller_origin("https://evil.com", &existing).is_none());
+        assert!(validate_caller_origin("http://192.168.1.50:8420", &existing).is_none());
+        assert!(validate_caller_origin("javascript:alert(1)", &existing).is_none());
+        assert!(validate_caller_origin("http://localhost:5173/extra", &existing).is_none());
+        assert!(validate_caller_origin("http://localhost:5173\nhttps://evil.com", &existing).is_none());
     }
 }

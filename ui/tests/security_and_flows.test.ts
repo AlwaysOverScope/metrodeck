@@ -9,8 +9,13 @@ import {
 import { classifyExternalExtensionSource } from '../src/utils/extensionSource.ts';
 import { renderMarkdown } from '../src/utils/markdown.ts';
 import {
+  buildTmuxWsUrl,
+  formatMcpArgs,
   formatServerSwitchConfirmMessage,
   isExpectedOAuthCallbackOrigin,
+  isSameHostLoopbackOrBranchServer,
+  looksLikeSecretKey,
+  parseMcpArgs,
   safeHttpUrl,
   safePreviewIframeUrl,
   safeVsCodeIframeUrl,
@@ -517,4 +522,281 @@ test('401 sync errors preserve daemon detail and expose direct Sign in / Switch 
   const drawerSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/AeOutboxDrawer.vue'), 'utf8');
   assert.ok(drawerSrc.includes('Sign in / Switch Mode'));
   assert.ok(drawerSrc.includes('app.requestLoginModal()'));
+});
+
+test('UI-R4-C1: branch_server is restricted to /branch-ui/ same-host/loopback origins and clears authToken on cross-origin switch', () => {
+  // Legitimate /branch-ui/ sandbox port switch (same host & loopback-to-loopback)
+  assert.equal(
+    isSameHostLoopbackOrBranchServer('http://127.0.0.1:8499', {
+      origin: 'http://127.0.0.1:8420',
+      pathname: '/branch-ui/feat-test/',
+    }),
+    true
+  );
+  assert.equal(
+    isSameHostLoopbackOrBranchServer('http://127.0.0.1:8499', {
+      origin: 'http://localhost:8420',
+      pathname: '/branch-ui/feat-test/',
+    }),
+    true
+  );
+  assert.equal(
+    isSameHostLoopbackOrBranchServer('https://homelab.example.com:8499', {
+      origin: 'https://homelab.example.com:8420',
+      pathname: '/branch-ui/feat-test/',
+    }),
+    true
+  );
+
+  // Non-/branch-ui/ route must ALWAYS be rejected (prevents arbitrary ?branch_server= hijack)
+  assert.equal(
+    isSameHostLoopbackOrBranchServer('http://127.0.0.1:8499', {
+      origin: 'http://127.0.0.1:8420',
+      pathname: '/',
+    }),
+    false
+  );
+  // Arbitrary internet https:// origin must ALWAYS be rejected even from /branch-ui/
+  assert.equal(
+    isSameHostLoopbackOrBranchServer('https://attacker.example.com', {
+      origin: 'http://127.0.0.1:8420',
+      pathname: '/branch-ui/feat-test/',
+    }),
+    false
+  );
+  assert.equal(
+    isSameHostLoopbackOrBranchServer('https://attacker.example.com', {
+      origin: 'https://homelab.example.com:8420',
+      pathname: '/branch-ui/feat-test/',
+    }),
+    false
+  );
+  // Downgrade from https:// to http:// on non-loopback same host must be rejected
+  assert.equal(
+    isSameHostLoopbackOrBranchServer('http://homelab.example.com:8499', {
+      origin: 'https://homelab.example.com:8420',
+      pathname: '/branch-ui/feat-test/',
+    }),
+    false
+  );
+
+  const appVue = fs.readFileSync(path.resolve(import.meta.dirname, '../src/App.vue'), 'utf8');
+  assert.ok(appVue.includes("pathname.startsWith('/branch-ui/')"));
+  assert.ok(appVue.includes('isSameHostLoopbackOrBranchServer('));
+  assert.ok(appVue.includes('if (isCrossOrigin)'));
+  assert.ok(appVue.includes('settings.clearAuthToken()'));
+});
+
+test('UI-R4-H1: buildTmuxWsUrl never leaks defaultAuthToken to cross-origin baseOverride', () => {
+  const jwt = 'eyJhbGciOiJSUzI1NiJ9.secret-oidc-jwt.sig';
+
+  // Same-origin default attaches token
+  const sameOriginUrl = buildTmuxWsUrl({
+    agentId: 'ag-1',
+    cols: 120,
+    rows: 36,
+    defaultServerUrl: 'https://deck.example.com',
+    defaultAuthToken: jwt,
+    isSafeEndpoint: isSafeBearerEndpoint,
+  });
+  assert.ok(sameOriginUrl.startsWith('wss://deck.example.com/api/v1/agents/ag-1/tmux/ws?'));
+  assert.ok(sameOriginUrl.includes(`token=${encodeURIComponent(jwt)}`));
+
+  // Cross-origin baseOverride with undefined tokenOverride must NOT attach token=
+  const crossUndefined = buildTmuxWsUrl({
+    agentId: 'ag-1',
+    cols: 120,
+    rows: 36,
+    defaultServerUrl: 'https://deck.example.com',
+    defaultAuthToken: jwt,
+    baseOverride: 'https://peer-node.example.com:8420',
+    tokenOverride: undefined,
+    isSafeEndpoint: isSafeBearerEndpoint,
+  });
+  assert.ok(crossUndefined.startsWith('wss://peer-node.example.com:8420/api/v1/agents/ag-1/tmux/ws?'));
+  assert.ok(!crossUndefined.includes('token='), `OIDC JWT leaked to cross-origin peer: ${crossUndefined}`);
+
+  // Cross-origin baseOverride with empty string tokenOverride must NOT attach token=
+  const crossEmpty = buildTmuxWsUrl({
+    agentId: 'ag-1',
+    cols: 120,
+    rows: 36,
+    defaultServerUrl: 'https://deck.example.com',
+    defaultAuthToken: jwt,
+    baseOverride: 'http://100.70.189.55:8420',
+    tokenOverride: '',
+    isSafeEndpoint: isSafeBearerEndpoint,
+  });
+  assert.ok(!crossEmpty.includes('token='), `token param leaked on empty override: ${crossEmpty}`);
+
+  // Cross-origin baseOverride WITH explicit peer_auth_token uses only peer_auth_token
+  const crossWithPeerToken = buildTmuxWsUrl({
+    agentId: 'ag-1',
+    cols: 120,
+    rows: 36,
+    defaultServerUrl: 'https://deck.example.com',
+    defaultAuthToken: jwt,
+    baseOverride: 'http://100.70.189.55:8420',
+    tokenOverride: 'peer-scoped-tok',
+    isSafeEndpoint: isSafeBearerEndpoint,
+  });
+  assert.ok(crossWithPeerToken.includes('token=peer-scoped-tok'));
+  assert.ok(!crossWithPeerToken.includes(encodeURIComponent(jwt)));
+
+  // Unsafe public plaintext HTTP baseOverride is rejected and never connected to
+  const unsafePeer = buildTmuxWsUrl({
+    agentId: 'ag-1',
+    cols: 120,
+    rows: 36,
+    defaultServerUrl: 'https://deck.example.com',
+    defaultAuthToken: jwt,
+    baseOverride: 'http://evil.example.com:8420',
+    tokenOverride: 'peer-scoped-tok',
+    isSafeEndpoint: isSafeBearerEndpoint,
+  });
+  assert.ok(!unsafePeer.includes('evil.example.com'));
+});
+
+test('UI-R4-H2: quickSpawn and openVmTerminal use in-memory Pinia store intents, not URL query params', () => {
+  const workView = fs.readFileSync(path.resolve(import.meta.dirname, '../src/views/WorkView.vue'), 'utf8');
+  const palette = fs.readFileSync(path.resolve(import.meta.dirname, '../src/components/AeCommandPalette.vue'), 'utf8');
+  assert.ok(palette.includes('app.requestQuickSpawn('));
+  assert.ok(!palette.includes('query: { quickSpawn'));
+  assert.ok(workView.includes('app.consumeQuickSpawnIntent()'));
+  assert.ok(workView.includes('app.consumeOpenVmTerminalHostId()'));
+  assert.ok(!workView.includes("quickSpawn(quickSpawnRt"));
+});
+
+test('UI-R4-M6: iframe URL safety blocks full 127/8, IPv4-mapped loopback, *.localhost, and active daemon origin', () => {
+  for (const blocked of [
+    'http://127.0.0.2:8420/api/v1/projects',
+    'http://127.255.255.254:8420/',
+    'http://[::ffff:127.0.0.1]:8420/',
+    'http://[::ffff:7f00:1]:8420/',
+    'http://sub.localhost:8420/',
+    'http://localhost.:8420/',
+    'http://[0:0:0:0:0:0:0:1]:8420/',
+    'http://127.1.2.3:8429/health',
+  ]) {
+    assert.equal(
+      safePreviewIframeUrl(blocked, 'http://localhost:5173'),
+      null,
+      `expected preview iframe block for ${blocked}`
+    );
+    assert.equal(
+      safeVsCodeIframeUrl(blocked, 'http://localhost:5173'),
+      null,
+      `expected VS Code iframe block for ${blocked}`
+    );
+  }
+
+  // Dynamic active daemon origin blocking (non-loopback homelab daemon on custom port)
+  assert.equal(
+    safePreviewIframeUrl(
+      'http://192.168.50.95:9420/api/v1/projects',
+      'https://tauri.localhost',
+      'http://192.168.50.95:9420'
+    ),
+    null
+  );
+  assert.equal(
+    safePreviewIframeUrl(
+      'http://192.168.50.95:5173/preview',
+      'https://tauri.localhost',
+      'http://192.168.50.95:9420'
+    ),
+    'http://192.168.50.95:5173/preview'
+  );
+
+  // tauri.conf.json must not disable msSmartScreenProtection
+  const tauriConf = fs.readFileSync(path.resolve(import.meta.dirname, '../src-tauri/tauri.conf.json'), 'utf8');
+  assert.ok(!tauriConf.includes('msSmartScreenProtection'));
+});
+
+test('UI-R4-L14: MCP arg quoting round-trips losslessly and secret key detection covers expanded patterns without matching PATH', () => {
+  const cases = [
+    ['-y', '@playwright/mcp@latest'],
+    ['--dir', '/Users/Jane Doe/My Project'],
+    ['--msg', `it's "quoted" \\ path`],
+    ['--empty', ''],
+  ];
+  for (const args of cases) {
+    assert.deepEqual(parseMcpArgs(formatMcpArgs(args)), args);
+  }
+
+  for (const secretKey of [
+    'Authorization',
+    'BEARER_HEADER',
+    'SESSION_COOKIE',
+    'MY_JWT_KEY',
+    'GITHUB_PAT',
+    'SENTRY_DSN',
+    'DATABASE_URL',
+    'AWS_CREDENTIAL',
+    'OPENAI_API_KEY',
+    'SSH_PRIVATE_KEY',
+  ]) {
+    assert.equal(looksLikeSecretKey(secretKey), true, `expected secret detection for ${secretKey}`);
+  }
+  for (const nonSecret of ['PATH', 'PYTHONPATH', 'NODE_ENV', 'PORT', 'LOG_LEVEL']) {
+    assert.equal(looksLikeSecretKey(nonSecret), false, `unexpected secret match for ${nonSecret}`);
+  }
+});
+
+test('UI-R4-H4, M-11 & OPS-08: ci-release.yml fails closed on release signing secrets, avoids argv passwords, and checks base PR script', () => {
+  const workflowPath = path.resolve(import.meta.dirname, '../../.github/workflows/ci-release.yml');
+  const yml = fs.readFileSync(workflowPath, 'utf8');
+  assert.ok(yml.includes('git show "origin/${BASE_REF}:scripts/check-version-consistency.sh"'));
+  assert.ok(!yml.includes('--password "${MD_APPLE_PASSWORD}"'), 'Apple password must not be passed in CLI argv');
+  assert.ok(!yml.includes('--ks-pass "pass:'), 'Android keystore password must not be passed in CLI argv');
+  assert.ok(!yml.includes('--ks-pass pass:android'), 'Hardcoded pass:android must not be used');
+  assert.ok(yml.includes('--ks-pass env:MD_ANDROID_KEYSTORE_PASS'));
+  assert.ok(yml.includes('--key-pass env:MD_ANDROID_KEY_PASS'));
+  assert.ok(yml.includes('xcrun notarytool store-credentials'));
+  assert.ok(yml.includes('if [[ -f /tmp/md_apple_signed ]]; then'));
+  assert.ok(yml.includes('refusing to publish ad-hoc signed DMG'));
+  assert.ok(yml.includes('refusing to publish APK signed with ephemeral keystore'));
+});
+
+test('UI-R4-H3, M-9 & L-15: Android native bridge enforces origin + document-start token, disables global cleartext, and sets VISIBILITY_PRIVATE', () => {
+  const mainAct = fs.readFileSync(
+    path.resolve(import.meta.dirname, '../src-tauri/android-overlay/app/src/main/java/dev/metrodeck/app/MainActivity.kt'),
+    'utf8'
+  );
+  assert.ok(mainAct.includes('allowContentAccess = false'));
+  assert.ok(mainAct.includes('addDocumentStartJavaScript'));
+  assert.ok(mainAct.includes('isAuthorizedBridgeCall'));
+  assert.ok(mainAct.includes('parseSafeHttpUri'));
+
+  const netCfg = fs.readFileSync(
+    path.resolve(import.meta.dirname, '../src-tauri/android-overlay/app/src/main/res/xml/network_security_config.xml'),
+    'utf8'
+  );
+  assert.ok(netCfg.includes('<base-config cleartextTrafficPermitted="false">'));
+
+  const liveSvc = fs.readFileSync(
+    path.resolve(import.meta.dirname, '../src-tauri/android-overlay/app/src/main/java/dev/metrodeck/app/LiveStatusService.kt'),
+    'utf8'
+  );
+  assert.ok(liveSvc.includes('NotificationCompat.VISIBILITY_PRIVATE'));
+  assert.ok(!liveSvc.includes('NotificationCompat.VISIBILITY_PUBLIC'));
+});
+
+test('UI-R4-M8: signOutCloudSession and signOutAccount share full credential/storage wipe including BWS disconnect', () => {
+  const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/stores/app.ts'), 'utf8');
+  const storageSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../src/services/storage.ts'), 'utf8');
+  const cloudStart = appSrc.indexOf('async function signOutCloudSession()');
+  assert.ok(cloudStart > 0);
+  const cloudBody = appSrc.slice(cloudStart, cloudStart + 700);
+  assert.ok(cloudBody.includes('revokeDeviceSession('));
+  assert.ok(cloudBody.includes('clearAllDeviceSessions()'));
+  assert.ok(cloudBody.includes('enrolledDeviceOrigins.clear()'));
+  assert.ok(cloudBody.includes('clearAllSignOutSensitiveState()'));
+  assert.ok(appSrc.includes('bwsNativeDisconnect()'));
+
+  assert.ok(storageSrc.includes('metrodeck.specflow.v1.'));
+  assert.ok(storageSrc.includes('ae_draft:'));
+  assert.ok(storageSrc.includes('ae_sdd_notepad_offline_vault_v1'));
+  assert.ok(storageSrc.includes('ae_sdd_notepad_dispatches_v2'));
+  assert.ok(storageSrc.includes('ae_device_sessions_v1'));
 });

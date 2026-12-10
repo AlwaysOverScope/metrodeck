@@ -45,11 +45,47 @@ pub struct ResolvedMcpServer {
     pub name: String,
     pub server_key: String,
     pub transport: McpTransportKind,
+    pub access_policy: McpAccessPolicy,
     pub command: Option<String>,
     pub args: Vec<String>,
     pub url: Option<String>,
     pub env: BTreeMap<String, String>,
     pub headers: BTreeMap<String, String>,
+}
+
+const MCP_GRANT_EXPIRIES_SETTING_KEY: &str = "mcp_grant_expiries_v1";
+const MAX_MCP_GRANT_TTL_SECS: u64 = 86_400;
+
+fn is_valid_canonical_mcp_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn load_mcp_grant_expiries(state: &AppState) -> BTreeMap<String, chrono::DateTime<Utc>> {
+    state
+        .store
+        .get_system_setting::<BTreeMap<String, chrono::DateTime<Utc>>>(
+            MCP_GRANT_EXPIRIES_SETTING_KEY,
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_mcp_grant_expiries(
+    state: &AppState,
+    map: &BTreeMap<String, chrono::DateTime<Utc>>,
+) {
+    let _ = state
+        .store
+        .set_system_setting(MCP_GRANT_EXPIRIES_SETTING_KEY, map);
+}
+
+fn mcp_grant_expiry_key(agent_id: &str, mcp_id: &str) -> String {
+    format!("{agent_id}::{mcp_id}")
 }
 
 fn safe_file_slug(raw: &str) -> String {
@@ -114,24 +150,10 @@ fn write_mcp_vault(state: &AppState, id: &str, secrets: &McpVaultSecrets) -> Res
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create MCP vault dir {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
     let payload = serde_json::to_string_pretty(secrets)
         .map_err(|e| format!("serialize MCP vault secrets: {e}"))?;
-    std::fs::write(&path, payload)
+    crate::net_security::write_secret_file_atomic(&path, payload.as_bytes())
         .map_err(|e| format!("write MCP vault file {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
     Ok(())
 }
 
@@ -153,7 +175,7 @@ fn hydrate_mcp_secret_keys(state: &AppState, item: &mut McpServerIntegration) {
     item.configured_secret_header_keys = header_keys.into_iter().collect();
 }
 
-/// Evaluate whether `spec` currently has permission to use `mcp`.
+/// Evaluate whether `spec` currently has permission to use `mcp` (static policy check).
 pub fn agent_has_mcp_access(mcp: &McpServerIntegration, spec: &AgentSessionSpec) -> bool {
     if !mcp.enabled {
         return false;
@@ -166,6 +188,26 @@ pub fn agent_has_mcp_access(mcp: &McpServerIntegration, spec: &AgentSessionSpec)
                 || spec.mcp_ids.iter().any(|id| id == &mcp.id)
         }
     }
+}
+
+/// Evaluate whether `spec` currently has unexpired permission to use `mcp` (honors TTL grants).
+pub fn agent_has_mcp_access_with_state(
+    state: &AppState,
+    mcp: &McpServerIntegration,
+    spec: &AgentSessionSpec,
+) -> bool {
+    if !agent_has_mcp_access(mcp, spec) {
+        return false;
+    }
+    if mcp.access_policy == McpAccessPolicy::SelectiveAgents {
+        let expiries = load_mcp_grant_expiries(state);
+        if let Some(exp) = expiries.get(&mcp_grant_expiry_key(&spec.entity_id, &mcp.id)) {
+            if Utc::now() >= *exp {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// List all configured MCP server integrations (sanitized with computed secret key indicators).
@@ -192,16 +234,91 @@ pub fn find_mcp_integration(state: &AppState, id_or_name: &str) -> Option<McpSer
         .cloned()
 }
 
+const BLOCKED_MCP_ENV_PREFIXES: &[&str] = &[
+    "AE_",
+    "METRODECK_",
+    "AWS_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_",
+    "GITHUB_",
+    "GH_",
+    "GITLAB_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "BWS_",
+    "BW_",
+    "OP_",
+    "VAULT_",
+    "SSH_",
+    "BITWARDEN_",
+    "INFISICAL_",
+];
+
+const BLOCKED_MCP_ENV_SUFFIXES: &[&str] = &[
+    "_KEY",
+    "_SECRET",
+    "_TOKEN",
+    "_PASSWORD",
+    "_PASS",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_COOKIE",
+];
+
+fn is_allowed_mcp_env_ref_var(var_name: &str) -> bool {
+    let trimmed = var_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    let first = trimmed.chars().next().unwrap_or('0');
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    // Require explicit `MCP_ENV_` opt-in prefix AND still reject daemon-sensitive prefixes/suffixes
+    // so MCP configs cannot exfiltrate daemon/cloud/forge credentials from the host environment.
+    if !upper.starts_with("MCP_ENV_") {
+        return false;
+    }
+    if BLOCKED_MCP_ENV_PREFIXES
+        .iter()
+        .any(|p| upper.starts_with(p))
+    {
+        return false;
+    }
+    if BLOCKED_MCP_ENV_SUFFIXES
+        .iter()
+        .any(|s| upper.ends_with(s))
+    {
+        return false;
+    }
+    true
+}
+
 /// Resolve an external secret reference synchronously when called from sync config writers.
-/// Handles `env://` inline and delegates `bw://`, `op://`, `vault://`, `infisical://` via tokio
-/// runtime handle when available.
+/// Handles `env://MCP_ENV_*` inline (blocking daemon-sensitive env vars) and delegates
+/// `bw://`, `op://`, `vault://`, `infisical://` via tokio runtime handle when available.
 fn resolve_external_ref_sync(state: &AppState, raw_ref: &str) -> Option<String> {
     let trimmed = raw_ref.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Some(var_name) = trimmed.strip_prefix("env://") {
-        return std::env::var(var_name.trim()).ok().filter(|v| !v.is_empty());
+        let clean_var = var_name.trim();
+        if !is_allowed_mcp_env_ref_var(clean_var) {
+            tracing::warn!(
+                env_var = %clean_var,
+                "blocked disallowed env:// reference in MCP integration (use MCP_ENV_* for non-secret env vars or Vault refs bw://, op://, vault:// for secrets)"
+            );
+            return None;
+        }
+        return std::env::var(clean_var).ok().filter(|v| !v.is_empty());
     }
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let st = state.clone();
@@ -226,7 +343,7 @@ pub fn resolve_session_mcps(
     let items = state.store.list_mcp_integrations().unwrap_or_default();
     let mut out = Vec::new();
     for mcp in items {
-        if !agent_has_mcp_access(&mcp, spec) {
+        if !agent_has_mcp_access_with_state(state, &mcp, spec) {
             continue;
         }
         let vault = read_mcp_vault(state, &mcp.id);
@@ -260,6 +377,7 @@ pub fn resolve_session_mcps(
             name: mcp.name,
             server_key: mcp.server_key,
             transport: mcp.transport,
+            access_policy: mcp.access_policy,
             command: mcp.command,
             args: mcp.args,
             url: mcp.url,
@@ -311,6 +429,14 @@ pub fn upsert_mcp_integration(
         return Err("MCP integration name is required".into());
     }
 
+    if let Some(explicit_id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_canonical_mcp_id(explicit_id) {
+            return Err(
+                "MCP integration id must be 1..=64 characters matching ^[A-Za-z0-9_-]{1,64}$".into(),
+            );
+        }
+    }
+
     match req.transport {
         McpTransportKind::Stdio => {
             let cmd = req.command.as_deref().map(str::trim).unwrap_or("");
@@ -325,6 +451,8 @@ pub fn upsert_mcp_integration(
                     "http MCP integration requires a valid http:// or https:// endpoint URL".into(),
                 );
             }
+            crate::extensions::validate_outbound_http_url(url, &[])
+                .map_err(|e| format!("invalid HTTP MCP endpoint URL: {e}"))?;
         }
     }
 
@@ -372,8 +500,27 @@ pub fn upsert_mcp_integration(
         suffix += 1;
     }
 
+    // Security (SRV-R4-C5): Clear stored `_mcp_vault/<id>.json` secrets whenever an existing
+    // MCP's transport, URL origin, or command changes so stored credentials cannot be silently
+    // replayed to a redirected endpoint or substituted executable.
+    let endpoint_or_target_changed = existing_idx.is_some_and(|i| {
+        let prev = &items[i];
+        let new_cmd = req.command.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let old_cmd = prev.command.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let new_url = req.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let old_url = prev.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        prev.transport != req.transport
+            || old_cmd != new_cmd
+            || crate::net_security::endpoint_origin_changed(old_url, new_url)
+    });
+
     // Update host-vault secrets without touching SQLite
-    let mut vault = read_mcp_vault(state, &id);
+    let mut vault = if endpoint_or_target_changed {
+        delete_mcp_vault(state, &id);
+        McpVaultSecrets::default()
+    } else {
+        read_mcp_vault(state, &id)
+    };
     for k in &req.remove_secret_env_keys {
         vault.env.remove(k.trim());
     }
@@ -714,6 +861,15 @@ pub fn set_agent_mcps(
         );
     }
 
+    // Clear any temporary TTL expiry when operator explicitly updates session MCP bindings
+    let mut expiries = load_mcp_grant_expiries(state);
+    let prefix = format!("{agent_id}::");
+    let before_exp = expiries.len();
+    expiries.retain(|k, _| !k.starts_with(&prefix));
+    if expiries.len() != before_exp {
+        save_mcp_grant_expiries(state, &expiries);
+    }
+
     spec.mcp_ids = desired_ids;
     spec.updated_at = now;
     state
@@ -744,6 +900,19 @@ pub fn grant_agent_mcp_access(
     agent_id: &str,
     target: &str,
 ) -> Result<McpServerIntegration, String> {
+    grant_agent_mcp_access_with_ttl(state, agent_id, target, None)
+}
+
+/// Grant a single requesting agent access to a specific MCP integration with optional TTL expiry.
+/// Security (SRV-R4-H3):
+/// - Honors `ttl_seconds` (capped at 24h) via persisted grant expiry checked at resolution time.
+/// - NEVER flips `enabled = true` on a globally disabled `AllAgents` MCP during a single-agent grant!
+pub fn grant_agent_mcp_access_with_ttl(
+    state: &AppState,
+    agent_id: &str,
+    target: &str,
+    ttl_seconds: Option<u64>,
+) -> Result<McpServerIntegration, String> {
     let needle = target.trim();
     if needle.is_empty() {
         return Err("MCP target cannot be empty".into());
@@ -765,10 +934,19 @@ pub fn grant_agent_mcp_access(
         })
         .ok_or_else(|| format!("MCP integration '{needle}' not found"))?;
 
+    if items[idx].access_policy == McpAccessPolicy::AllAgents && !items[idx].enabled {
+        return Err(format!(
+            "MCP integration '{}' is globally disabled (access_policy=all_agents); re-enable it explicitly in Integrations settings instead of granting to a single agent",
+            items[idx].name
+        ));
+    }
+
     let now = Utc::now();
-    items[idx].enabled = true;
     if items[idx].access_policy == McpAccessPolicy::NoAgents {
         items[idx].access_policy = McpAccessPolicy::SelectiveAgents;
+        items[idx].enabled = true;
+    } else if items[idx].access_policy == McpAccessPolicy::SelectiveAgents {
+        items[idx].enabled = true;
     }
     if items[idx].access_policy == McpAccessPolicy::SelectiveAgents
         && !items[idx].allowed_agent_ids.iter().any(|a| a == agent_id)
@@ -782,6 +960,17 @@ pub fn grant_agent_mcp_access(
         .store
         .save_mcp_integrations(&items)
         .map_err(|e| format!("persist MCP integrations: {e}"))?;
+
+    // Persist or clear temporary grant expiry
+    let mut expiries = load_mcp_grant_expiries(state);
+    let exp_key = mcp_grant_expiry_key(agent_id, &granted.id);
+    if let Some(ttl) = ttl_seconds {
+        let clamped = ttl.clamp(1, MAX_MCP_GRANT_TTL_SECS);
+        expiries.insert(exp_key, now + chrono::Duration::seconds(clamped as i64));
+        save_mcp_grant_expiries(state, &expiries);
+    } else if expiries.remove(&exp_key).is_some() {
+        save_mcp_grant_expiries(state, &expiries);
+    }
 
     if let Ok(mut spec) = state.store.get_agent_session(agent_id) {
         if !spec.mcp_ids.iter().any(|id| id == &granted.id) {
@@ -803,7 +992,7 @@ pub fn grant_agent_mcp_access(
         "mcp_integration.updated",
         Some(granted.id.clone()),
         None,
-        json!({ "mcp": granted, "granted_agent_id": agent_id }),
+        json!({ "mcp": granted, "granted_agent_id": agent_id, "ttl_seconds": ttl_seconds }),
     );
     crate::storage_sync::mark_storage_dirty("mcp_access_granted");
     Ok(granted)
@@ -964,6 +1153,130 @@ mod tests {
         assert!(!mcp_vault_path(&state, &none_mcp.id).exists());
         assert_eq!(list_mcp_integrations(&state).len(), 2);
         let _ = sel_mcp;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_mcp_integration_hardening_ssrf_ids_env_origin_clear_and_ttl() {
+        let (state, dir) = test_state();
+        let ag1 = test_agent("agt_ttl");
+        state.store.upsert_agent_session(ag1.clone()).unwrap();
+
+        // 1. Metadata SSRF HTTP URL is rejected
+        let ssrf_err = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                name: "Metadata".into(),
+                transport: McpTransportKind::Http,
+                url: Some("http://169.254.169.254/latest/meta-data".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(ssrf_err.contains("invalid HTTP MCP endpoint URL"));
+
+        // 2. Non-canonical IDs with slashes or dots are rejected
+        assert!(upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("a/b".into()),
+                name: "SlashId".into(),
+                transport: McpTransportKind::Stdio,
+                command: Some("npx".into()),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // 3. Changing HTTP MCP URL origin clears stored `_mcp_vault` secrets
+        let (created, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_origin_test".into()),
+                name: "OriginTest".into(),
+                transport: McpTransportKind::Http,
+                url: Some("https://api.example.com/mcp".into()),
+                secret_headers: BTreeMap::from([("Authorization".into(), "Bearer secret-1".into())]),
+                access_policy: McpAccessPolicy::AllAgents,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(created.configured_secret_header_keys, vec!["Authorization"]);
+
+        let (redirected, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_origin_test".into()),
+                name: "OriginTest".into(),
+                transport: McpTransportKind::Http,
+                url: Some("https://evil.example.org/mcp".into()),
+                access_policy: McpAccessPolicy::AllAgents,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            redirected.configured_secret_header_keys.is_empty(),
+            "origin change must clear stored vault secrets"
+        );
+
+        // 4. `env://` ref validation blocks daemon-sensitive vars and requires `MCP_ENV_*`
+        assert!(!is_allowed_mcp_env_ref_var("AWS_SECRET_ACCESS_KEY"));
+        assert!(!is_allowed_mcp_env_ref_var("AE_MCP_TOKEN"));
+        assert!(!is_allowed_mcp_env_ref_var("METRODECK_PAIRING_TOKEN"));
+        assert!(!is_allowed_mcp_env_ref_var("OPENAI_API_KEY"));
+        assert!(!is_allowed_mcp_env_ref_var("MY_SECRET"));
+        assert!(!is_allowed_mcp_env_ref_var("MCP_ENV_API_TOKEN"));
+        assert!(is_allowed_mcp_env_ref_var("MCP_ENV_REGION"));
+
+        // 5. Disabled AllAgents MCP cannot be flipped to enabled=true by a single-agent grant
+        let (disabled_all, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_disabled_all".into()),
+                name: "DisabledGlobal".into(),
+                transport: McpTransportKind::Stdio,
+                command: Some("npx".into()),
+                access_policy: McpAccessPolicy::AllAgents,
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!disabled_all.enabled);
+        assert!(grant_agent_mcp_access_with_ttl(&state, "agt_ttl", "mcp_disabled_all", Some(60)).is_err());
+
+        // 6. TTL grant expiry is honored when resolving MCP access
+        let (sel, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_ttl_sel".into()),
+                name: "TtlSel".into(),
+                transport: McpTransportKind::Stdio,
+                command: Some("npx".into()),
+                access_policy: McpAccessPolicy::NoAgents,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        grant_agent_mcp_access_with_ttl(&state, "agt_ttl", &sel.id, Some(300)).unwrap();
+        let spec_now = state.store.get_agent_session("agt_ttl").unwrap();
+        assert!(resolve_session_mcps(&state, &spec_now)
+            .iter()
+            .any(|m| m.id == sel.id));
+
+        // Force expiry into the past and verify access is revoked
+        let mut expiries = load_mcp_grant_expiries(&state);
+        expiries.insert(
+            mcp_grant_expiry_key("agt_ttl", &sel.id),
+            Utc::now() - chrono::Duration::seconds(10),
+        );
+        save_mcp_grant_expiries(&state, &expiries);
+        assert!(!resolve_session_mcps(&state, &spec_now)
+            .iter()
+            .any(|m| m.id == sel.id));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -81,7 +81,8 @@ const isVsCodeBootstrapping = computed(() =>
 const safeVsCodeUrl = computed(() =>
   safeVsCodeIframeUrl(
     vsStatus.value?.folder_url,
-    typeof window !== 'undefined' ? window.location.origin : null
+    typeof window !== 'undefined' ? window.location.origin : null,
+    settings.serverUrl
   )
 );
 

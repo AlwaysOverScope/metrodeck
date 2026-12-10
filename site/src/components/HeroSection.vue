@@ -1,7 +1,7 @@
 <script setup>
 import { useReleaseDownload } from "../composables/useReleaseDownload.js";
 
-const { os, label, href, assetName, releaseTag, isDirectDownload, releasesPage } = useReleaseDownload();
+const { os, label, href, checksumsUrl, assetName, releaseTag, isDirectDownload, releasesPage } = useReleaseDownload();
 </script>
 
 <template>
@@ -65,6 +65,16 @@ const { os, label, href, assetName, releaseTag, isDirectDownload, releasesPage }
         </p>
         <p v-else-if="os === 'ios'" class="hero-dev-note" data-rise style="--d: 160ms">
           iPhone app coming soon. Desktop and Android Alpha builds are available on Releases.
+        </p>
+        <p v-if="checksumsUrl" class="hero-dev-note" data-rise style="--d: 175ms">
+          Verify download integrity:
+          <a
+            :href="checksumsUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="mono"
+            style="color: inherit; text-decoration: underline; text-underline-offset: 2px;"
+          >SHA256SUMS.txt</a>
         </p>
       </div>
 

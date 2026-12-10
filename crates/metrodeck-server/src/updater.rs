@@ -2672,7 +2672,14 @@ pub fn rollback_to_backup() -> Result<String, String> {
         .ok_or_else(|| "No backup binary available to roll back to.".to_string())?;
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate current executable path: {e}"))?;
-    let staged = exe.with_extension("rollback");
+    let exe_name = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("metrodeck-daemon");
+    let staged = exe.with_file_name(format!(
+        ".{exe_name}.rollback.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     std::fs::copy(&latest.path, &staged)
         .map_err(|e| format!("failed staging backup {}: {e}", latest.path))?;
     #[cfg(unix)]
@@ -2680,8 +2687,10 @@ pub fn rollback_to_backup() -> Result<String, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
     }
-    replace_executable(&staged, &exe)
-        .map_err(|e| format!("failed restoring binary {}: {e}", exe.display()))?;
+    if let Err(e) = replace_executable(&staged, &exe) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("failed restoring binary {}: {e}", exe.display()));
+    }
 
     // Best-effort restore any sibling supplied companion tool backups matching this version
     if let Some(dir) = exe.parent() {
@@ -2705,31 +2714,77 @@ pub fn rollback_to_backup() -> Result<String, String> {
     ))
 }
 
+/// Strip secret CLI flags (`--pairing-token`, `--hub-refresh-token`) from restart argv and
+/// promote them to their equivalent environment variables (`AE_PAIRING_TOKEN`, `MDT_HUB_REFRESH_TOKEN`)
+/// so tokens never appear in intermediate shell/restart process command lines.
+fn strip_sensitive_restart_args(args: &[String]) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let mut clean = Vec::with_capacity(args.len());
+    let mut envs: Vec<(&'static str, String)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--pairing-token" {
+            if let Some(val) = args.get(i + 1) {
+                envs.push(("AE_PAIRING_TOKEN", val.clone()));
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--pairing-token=") {
+            envs.push(("AE_PAIRING_TOKEN", val.to_string()));
+            i += 1;
+            continue;
+        } else if arg == "--hub-refresh-token" {
+            if let Some(val) = args.get(i + 1) {
+                envs.push(("MDT_HUB_REFRESH_TOKEN", val.clone()));
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--hub-refresh-token=") {
+            envs.push(("MDT_HUB_REFRESH_TOKEN", val.to_string()));
+            i += 1;
+            continue;
+        }
+        clean.push(arg.clone());
+        i += 1;
+    }
+    (clean, envs)
+}
+
 /// Spawn a detached replacement `metrodeck-daemon` with the same CLI args and exit cleanly so the new
 /// binary binds the same port immediately.
 pub fn schedule_self_restart() -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate current executable for restart: {e}"))?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let (args, secret_envs) = strip_sensitive_restart_args(&raw_args);
 
     #[cfg(unix)]
     {
-        let mut quoted = vec![shell_quote(&exe.to_string_lossy())];
-        for a in &args {
-            quoted.push(shell_quote(a));
+        // Pass executable and arguments strictly as positional argv (`"$@"`) without shell string
+        // interpolation, and pass sensitive tokens exclusively via environment variables.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "nohup sh -c 'sleep 0.6; exec \"$@\"' _ \"$@\" >/dev/null 2>&1 &",
+            "_",
+        ])
+        .arg(&exe)
+        .args(&args);
+        for (k, v) in &secret_envs {
+            cmd.env(k, v);
         }
-        let cmdline = format!("sleep 0.6; exec {}", quoted.join(" "));
-        std::process::Command::new("sh")
-            .args(["-c", &format!("nohup sh -c {} >/dev/null 2>&1 &", shell_quote(&cmdline))])
-            .spawn()
+        cmd.spawn()
             .map_err(|e| format!("failed spawning restart helper: {e}"))?;
     }
 
     #[cfg(not(unix))]
     {
-        std::process::Command::new(&exe)
-            .args(&args)
-            .spawn()
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args);
+        for (k, v) in &secret_envs {
+            cmd.env(k, v);
+        }
+        cmd.spawn()
             .map_err(|e| format!("failed spawning replacement daemon: {e}"))?;
     }
 
@@ -2739,11 +2794,6 @@ pub fn schedule_self_restart() -> Result<(), String> {
     });
 
     Ok(())
-}
-
-#[cfg(unix)]
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 // -----------------------------------------------------------------------------
@@ -3361,5 +3411,27 @@ mod tests {
             .send()
             .await;
         assert!(err.is_err(), "loopback must be refused by SSRF resolver");
+    }
+
+    #[test]
+    fn strip_sensitive_restart_args_promotes_tokens_to_env_without_argv_leak() {
+        let args = vec![
+            "--bind".to_string(),
+            "127.0.0.1:8420".to_string(),
+            "--pairing-token".to_string(),
+            "secret-tok-1".to_string(),
+            "--hub-refresh-token=secret-hub-2".to_string(),
+            "--auth-mode".to_string(),
+            "pairing_token".to_string(),
+        ];
+        let (clean, envs) = strip_sensitive_restart_args(&args);
+        assert_eq!(clean, vec!["--bind", "127.0.0.1:8420", "--auth-mode", "pairing_token"]);
+        assert_eq!(
+            envs,
+            vec![
+                ("AE_PAIRING_TOKEN", "secret-tok-1".to_string()),
+                ("MDT_HUB_REFRESH_TOKEN", "secret-hub-2".to_string()),
+            ]
+        );
     }
 }

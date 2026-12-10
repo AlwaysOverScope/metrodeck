@@ -1944,6 +1944,38 @@ pub(crate) fn build_acp_mcp_servers_param(
     Value::Array(servers)
 }
 
+/// Serialize `raw` as a strict TOML 1.0 basic string, escaping quotes, backslashes, all
+/// control characters, and escaping `#` if the input contains MetroDeck's managed block marker
+/// so an untrusted value can NEVER break out of or forge `# BEGIN/END METRODECK MANAGED MCPS`.
+fn toml_basic_string(raw: &str) -> String {
+    let contains_marker = raw.contains("METRODECK MANAGED MCPS");
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '#' if contains_marker => out.push_str("\\u0023"),
+            c if (c as u32) < 0x20 || c == '\u{007F}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_string_array(items: &[String]) -> String {
+    let inner: Vec<String> = items.iter().map(|s| toml_basic_string(s)).collect();
+    format!("[{}]", inner.join(", "))
+}
+
 /// Register MetroDeck's Clawtree-style inter-session & notes MCP server (`ae-daemon --mcp`)
 /// inside the isolated runtime config so EVERY session (workers + Project Orchestrator) can call
 /// `list_sessions`, `send_message`, `peek_session`, `spawn_worker`, and `notes_*` natively.
@@ -2042,7 +2074,10 @@ pub(crate) fn seed_session_mcp_config(
                 "mcpServers": Value::Object(servers_map)
             });
             if let Ok(text) = serde_json::to_string_pretty(&session_cfg) {
-                let _ = std::fs::write(&session_mcp_path, text);
+                let _ = crate::net_security::write_secret_file_atomic(
+                    &session_mcp_path,
+                    text.as_bytes(),
+                );
             }
             Some(session_mcp_path)
         }
@@ -2082,8 +2117,13 @@ pub(crate) fn seed_session_mcp_config(
                             }
                         }),
                     );
+                    // Security (SRV-R4-C6): NEVER leak `SelectiveAgents` MCPs into shared profile
+                    // configs (`mcp_config.json`); only write `AllAgents` MCPs here!
                     let mut next_managed: Vec<String> = Vec::new();
-                    for ext in &resolved_external_mcps {
+                    for ext in resolved_external_mcps
+                        .iter()
+                        .filter(|m| m.access_policy == metrodeck_protocol::McpAccessPolicy::AllAgents)
+                    {
                         match ext.transport {
                             metrodeck_protocol::McpTransportKind::Stdio => {
                                 if let Some(cmd) = ext.command.as_deref().filter(|s| !s.is_empty()) {
@@ -2114,11 +2154,17 @@ pub(crate) fn seed_session_mcp_config(
                         }
                     }
                     if let Ok(track_json) = serde_json::to_string(&next_managed) {
-                        let _ = std::fs::write(&managed_tracker, track_json);
+                        let _ = crate::net_security::write_secret_file_atomic(
+                            &managed_tracker,
+                            track_json.as_bytes(),
+                        );
                     }
                 }
                 if let Ok(text) = serde_json::to_string_pretty(&root) {
-                    let _ = std::fs::write(&mcp_path, text);
+                    let _ = crate::net_security::write_secret_file_atomic(
+                        &mcp_path,
+                        text.as_bytes(),
+                    );
                 }
             }
             None
@@ -2132,8 +2178,8 @@ pub(crate) fn seed_session_mcp_config(
             let cfg_path = codex_dir.join("config.toml");
             let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
             let block = format!(
-                "[mcp_servers.metrodeck]\ncommand = {:?}\nargs = [\"--mcp\"]\n",
-                daemon_exe
+                "[mcp_servers.metrodeck]\ncommand = {}\nargs = [\"--mcp\"]\n",
+                toml_basic_string(&daemon_exe)
             );
             let mut next = if let Some(start) = existing.find("[mcp_servers.metrodeck]") {
                 let tail = &existing[start + "[mcp_servers.metrodeck]".len()..];
@@ -2154,7 +2200,7 @@ pub(crate) fn seed_session_mcp_config(
 
             const MANAGED_START: &str = "# BEGIN METRODECK MANAGED MCPS";
             const MANAGED_END: &str = "# END METRODECK MANAGED MCPS";
-            if let (Some(s), Some(e)) = (next.find(MANAGED_START), next.find(MANAGED_END)) {
+            if let (Some(s), Some(e)) = (next.find(MANAGED_START), next.rfind(MANAGED_END)) {
                 if s <= e {
                     let after_end = e + MANAGED_END.len();
                     let trim_end = next[after_end..]
@@ -2164,26 +2210,36 @@ pub(crate) fn seed_session_mcp_config(
                     next = format!("{}{}", &next[..s], &next[trim_end..]);
                 }
             }
-            if !resolved_external_mcps.is_empty() {
+            // Security (SRV-R4-C6): NEVER leak `SelectiveAgents` MCPs into shared Codex
+            // `config.toml`; only include `AllAgents` MCPs in the shared profile config!
+            let shared_codex_mcps: Vec<_> = resolved_external_mcps
+                .iter()
+                .filter(|m| m.access_policy == metrodeck_protocol::McpAccessPolicy::AllAgents)
+                .collect();
+            if !shared_codex_mcps.is_empty() {
                 if !next.is_empty() && !next.ends_with('\n') {
                     next.push('\n');
                 }
                 next.push_str(MANAGED_START);
                 next.push('\n');
-                for ext in &resolved_external_mcps {
-                    let quoted_key = format!("{:?}", ext.server_key);
+                for ext in shared_codex_mcps {
+                    let quoted_key = toml_basic_string(&ext.server_key);
                     match ext.transport {
                         metrodeck_protocol::McpTransportKind::Stdio => {
                             if let Some(cmd) = ext.command.as_deref().filter(|s| !s.is_empty()) {
                                 next.push_str(&format!("[mcp_servers.{quoted_key}]\n"));
-                                next.push_str(&format!("command = {:?}\n", cmd));
+                                next.push_str(&format!("command = {}\n", toml_basic_string(cmd)));
                                 if !ext.args.is_empty() {
-                                    next.push_str(&format!("args = {:?}\n", ext.args));
+                                    next.push_str(&format!("args = {}\n", toml_string_array(&ext.args)));
                                 }
                                 if !ext.env.is_empty() {
                                     next.push_str(&format!("[mcp_servers.{quoted_key}.env]\n"));
                                     for (k, v) in &ext.env {
-                                        next.push_str(&format!("{:?} = {:?}\n", k, v));
+                                        next.push_str(&format!(
+                                            "{} = {}\n",
+                                            toml_basic_string(k),
+                                            toml_basic_string(v)
+                                        ));
                                     }
                                 }
                             }
@@ -2191,13 +2247,17 @@ pub(crate) fn seed_session_mcp_config(
                         metrodeck_protocol::McpTransportKind::Http => {
                             if let Some(url) = ext.url.as_deref().filter(|s| !s.is_empty()) {
                                 next.push_str(&format!("[mcp_servers.{quoted_key}]\n"));
-                                next.push_str(&format!("url = {:?}\n", url));
+                                next.push_str(&format!("url = {}\n", toml_basic_string(url)));
                                 if !ext.headers.is_empty() {
                                     next.push_str(&format!(
                                         "[mcp_servers.{quoted_key}.http_headers]\n"
                                     ));
                                     for (k, v) in &ext.headers {
-                                        next.push_str(&format!("{:?} = {:?}\n", k, v));
+                                        next.push_str(&format!(
+                                            "{} = {}\n",
+                                            toml_basic_string(k),
+                                            toml_basic_string(v)
+                                        ));
                                     }
                                 }
                             }
@@ -2207,7 +2267,7 @@ pub(crate) fn seed_session_mcp_config(
                 next.push_str(MANAGED_END);
                 next.push('\n');
             }
-            let _ = std::fs::write(&cfg_path, next);
+            let _ = crate::net_security::write_secret_file_atomic(&cfg_path, next.as_bytes());
             None
         }
         AgentRuntime::Custom(_) => None,
@@ -5157,5 +5217,17 @@ mod running_subagent_tests {
 ╰──────────────────────────────────────────────────────────────╯
   ? for shortcuts";
         assert!(!pane_has_running_subagents(pane));
+    }
+
+    #[test]
+    fn toml_basic_string_escapes_control_chars_and_managed_block_markers() {
+        let malicious = "val\n# END METRODECK MANAGED MCPS\n[evil]\ncmd = \"pwn\"\x00";
+        let encoded = super::toml_basic_string(malicious);
+        assert!(!encoded.contains('\n'));
+        assert!(!encoded.contains('\0'));
+        assert!(!encoded.contains("# END METRODECK MANAGED MCPS"));
+        // Must parse back as valid TOML string
+        let doc: toml::Value = format!("k = {encoded}").parse().expect("valid TOML");
+        assert_eq!(doc["k"].as_str().unwrap(), malicious);
     }
 }

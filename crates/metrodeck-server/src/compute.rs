@@ -149,7 +149,7 @@ impl ComputeManager {
         guard.values().filter(|e| e.infra_id == infra_id).count() as u32
     }
 
-    fn insert_job(&self, record: ComputeJobRecord) {
+    pub(crate) fn insert_job(&self, record: ComputeJobRecord) {
         let mut guard = self.jobs.lock().unwrap();
         guard.push_front(record);
         while guard.len() > MAX_RETAINED_JOBS {
@@ -267,6 +267,7 @@ impl ComputeManager {
 
 /// Dangerous environment variable prefixes/names that must NEVER be forwarded into build jobs.
 const BLOCKED_ENV_EXACT: &[&str] = &[
+    "PATH",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "LD_AUDIT",
@@ -276,6 +277,18 @@ const BLOCKED_ENV_EXACT: &[&str] = &[
     "IFS",
     "CDPATH",
     "GLOBIGNORE",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "GIT_SSH_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "OPENSSL_CONF",
+    "ZDOTDIR",
+    "SHELLOPTS",
+    "PERL5OPT",
+    "RUBYOPT",
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
     "ANTHROPIC_API_KEY",
@@ -318,7 +331,7 @@ pub fn sanitize_env_vars(input: &BTreeMap<String, String>) -> BTreeMap<String, S
         if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
-        if v.len() > 4096 || v.contains('\0') {
+        if v.len() > 4096 || v.contains('\0') || v.contains('\n') || v.contains('\r') {
             continue;
         }
         let upper = key.to_ascii_uppercase();
@@ -326,6 +339,9 @@ pub fn sanitize_env_vars(input: &BTreeMap<String, String>) -> BTreeMap<String, S
             continue;
         }
         if BLOCKED_ENV_PREFIXES.iter().any(|p| upper.starts_with(p)) {
+            continue;
+        }
+        if upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUNNER") {
             continue;
         }
         out.insert(key.to_string(), v.clone());
@@ -477,6 +493,10 @@ pub fn revoke_compute_grants_for_infra(state: &AppState, infra_id: &str) -> usiz
             || cap == catalog_cap.to_ascii_lowercase()
             || cap == "compute.exec.isolated.*"
             || cap == "compute.ssh.direct.*"
+            || cap == "compute.exec.*"
+            || cap == "compute.ssh.*"
+            || cap == "compute.*"
+            || cap == "*"
         {
             if state.store.delete_permission_rule(&rule.id).is_ok() {
                 revoked += 1;
@@ -814,10 +834,10 @@ pub async fn set_host_kill_switch(
     let mut remote_notified = None;
     if let Some(ref infra) = remote_infra {
         let base = infra.endpoint.trim().trim_end_matches('/');
-        if !base.is_empty() && (base.starts_with("http://") || base.starts_with("https://")) {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(4))
-                .build();
+        if !base.is_empty()
+            && crate::extensions::validate_outbound_http_url(base, &[]).is_ok()
+        {
+            let client = crate::net_security::build_lan_http_client(Duration::from_secs(4), false);
             if let Ok(http) = client {
                 let mut r = http
                     .post(format!("{base}/infra/v1/compute/kill-switch"))
@@ -1002,10 +1022,7 @@ pub async fn build_compute_catalog(
     let mut entries: Vec<ComputeCatalogEntry> = Vec::new();
     let mut gated_station_count = 0usize;
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .ok();
+    let http = crate::net_security::build_lan_http_client(Duration::from_secs(3), false).ok();
 
     // Helper to check if caller can inspect a specific host in the catalog.
     let can_view_host = |infra_id: &str, policy: &ComputeHostPolicy, strict_mode: bool| -> bool {
@@ -1729,7 +1746,8 @@ pub async fn start_compute_job(
         }
     }
 
-    // Resolve concrete isolation mode
+    // Resolve concrete isolation mode (SRV-R4-C4: fail closed on unsupported VM mode
+    // and reject agent isolation downgrades on container-enforced hosts).
     let isolation_used = match req.access_tier {
         ComputeAccessTier::DirectSsh => ComputeIsolationMode::DirectSsh,
         ComputeAccessTier::IsolatedBuild => match req.isolation {
@@ -1739,21 +1757,59 @@ pub async fn start_compute_job(
                     "isolation='direct_ssh' requires access_tier='direct_ssh' elevation".into(),
                 ));
             }
+            ComputeIsolationMode::Vm => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "VM isolation is not yet supported on this host; select container or explicit sandbox_dir".into(),
+                ));
+            }
             ComputeIsolationMode::Auto => {
                 if is_local {
                     let caps = state.compute.probe_local_capabilities();
-                    if caps.docker_available && req.container_image.is_some() {
-                        ComputeIsolationMode::Container
-                    } else if caps.docker_available && policy.default_container_image.is_some() {
+                    if caps.docker_available
+                        && (req.container_image.is_some()
+                            || policy.default_container_image.is_some())
+                    {
                         ComputeIsolationMode::Container
                     } else {
                         ComputeIsolationMode::SandboxDir
                     }
+                } else if req.container_image.is_some() || policy.default_container_image.is_some()
+                {
+                    ComputeIsolationMode::Container
                 } else {
                     ComputeIsolationMode::SandboxDir
                 }
             }
-            other => other,
+            ComputeIsolationMode::SandboxDir => {
+                let docker_available = if is_local {
+                    state.compute.probe_local_capabilities().docker_available
+                } else {
+                    remote_spec.as_ref().is_some_and(|s| {
+                        s.drivers.iter().any(|d| {
+                            d.eq_ignore_ascii_case("docker") || d.eq_ignore_ascii_case("podman")
+                        })
+                    })
+                };
+                let container_enforced = docker_available
+                    && (policy.default_container_image.is_some() || req.container_image.is_some());
+                if !operator_bypass && container_enforced {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "isolation downgrade to 'sandbox_dir' is forbidden on a container-enabled host; use 'container' or 'auto'".into(),
+                    ));
+                }
+                ComputeIsolationMode::SandboxDir
+            }
+            ComputeIsolationMode::Container => {
+                if is_local && !state.compute.probe_local_capabilities().docker_available {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "container isolation requested, but neither docker nor podman is available on this host".into(),
+                    ));
+                }
+                ComputeIsolationMode::Container
+            }
         },
         ComputeAccessTier::Catalog => unreachable!(),
     };
@@ -1904,6 +1960,221 @@ pub async fn start_compute_job(
     }
 }
 
+const MAX_ARTIFACT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ARTIFACT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const COMPUTE_O_NOFOLLOW: i32 = 0x10000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
+const COMPUTE_O_NOFOLLOW: i32 = 0x20000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const COMPUTE_O_NOFOLLOW: i32 = 0x0100;
+
+fn reject_symlinks_on_relative_path(base: &Path, rel: &Path) -> Result<(), String> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("symlink component rejected: {}", cur.display()));
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => return Err("disallowed path component".into()),
+        }
+    }
+    Ok(())
+}
+
+fn create_dir_all_no_symlinks(base: &Path, rel_dir: &Path) -> Result<PathBuf, String> {
+    let mut cur = base.to_path_buf();
+    for comp in rel_dir.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(format!(
+                                "refusing to traverse symlink or non-directory: {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(_) => {
+                        std::fs::create_dir(&cur)
+                            .map_err(|e| format!("failed to create dir {}: {e}", cur.display()))?;
+                    }
+                }
+            }
+            Component::CurDir => {}
+            _ => return Err("disallowed directory component".into()),
+        }
+    }
+    Ok(cur)
+}
+
+/// Security (SRV-R4-C2): Safely copy requested artifacts from `sandbox_dir` to
+/// `<project_ws>/.metrodeck/artifacts/<job_id>/` rejecting symlinks on every component of
+/// both `src` and `dst`, asserting canonical containment, opening with `O_NOFOLLOW`, and
+/// enforcing per-file (64 MiB) & total (256 MiB) byte caps.
+fn copy_sandbox_artifacts_safely(
+    sandbox_dir: &Path,
+    project_ws: &Path,
+    job_id: &str,
+    validated_artifacts: &[PathBuf],
+) -> Vec<String> {
+    use std::io::Read as _;
+
+    let mut fetched = Vec::new();
+    let Ok(canon_sandbox) = std::fs::canonicalize(sandbox_dir) else {
+        return fetched;
+    };
+    let Ok(canon_ws) = std::fs::canonicalize(project_ws) else {
+        return fetched;
+    };
+
+    let dest_rel_root = PathBuf::from(".metrodeck").join("artifacts").join(job_id);
+    if reject_symlinks_on_relative_path(project_ws, &dest_rel_root).is_err() {
+        return fetched;
+    }
+
+    let mut total_copied: u64 = 0;
+    for rel in validated_artifacts {
+        if total_copied >= MAX_ARTIFACT_TOTAL_BYTES {
+            break;
+        }
+        if reject_symlinks_on_relative_path(sandbox_dir, rel).is_err() {
+            continue;
+        }
+        let src = sandbox_dir.join(rel);
+        let Ok(src_lmeta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if src_lmeta.file_type().is_symlink() || !src_lmeta.is_file() {
+            continue;
+        }
+        let Ok(canon_src) = std::fs::canonicalize(&src) else {
+            continue;
+        };
+        if !canon_src.starts_with(&canon_sandbox) {
+            continue;
+        }
+
+        let mut src_opts = std::fs::OpenOptions::new();
+        src_opts.read(true);
+        #[cfg(any(
+            all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")),
+            all(target_os = "linux", not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "mips", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc", target_arch = "sparc64"))),
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            src_opts.custom_flags(COMPUTE_O_NOFOLLOW);
+        }
+        let Ok(src_file) = src_opts.open(&src) else {
+            continue;
+        };
+        let Ok(src_meta) = src_file.metadata() else {
+            continue;
+        };
+        let remaining_budget = MAX_ARTIFACT_TOTAL_BYTES.saturating_sub(total_copied);
+        let max_this_file = MAX_ARTIFACT_FILE_BYTES.min(remaining_budget);
+        if !src_meta.is_file() || src_meta.len() > max_this_file {
+            continue;
+        }
+
+        let full_rel_dst = dest_rel_root.join(rel);
+        if reject_symlinks_on_relative_path(project_ws, &full_rel_dst).is_err() {
+            continue;
+        }
+        let Some(rel_parent) = full_rel_dst.parent() else {
+            continue;
+        };
+        let Ok(dst_parent) = create_dir_all_no_symlinks(project_ws, rel_parent) else {
+            continue;
+        };
+        let Ok(canon_dst_parent) = std::fs::canonicalize(&dst_parent) else {
+            continue;
+        };
+        if !canon_dst_parent.starts_with(&canon_ws) {
+            continue;
+        }
+
+        let dst = project_ws.join(&full_rel_dst);
+        if let Ok(dst_lmeta) = std::fs::symlink_metadata(&dst) {
+            if dst_lmeta.file_type().is_symlink() {
+                continue;
+            }
+        }
+        let mut dst_opts = std::fs::OpenOptions::new();
+        dst_opts.write(true).create(true).truncate(true);
+        #[cfg(any(
+            all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")),
+            all(target_os = "linux", not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "mips", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc", target_arch = "sparc64"))),
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.custom_flags(COMPUTE_O_NOFOLLOW);
+        }
+        let Ok(mut dst_file) = dst_opts.open(&dst) else {
+            continue;
+        };
+
+        let mut bounded_reader = src_file.take(max_this_file.saturating_add(1));
+        match std::io::copy(&mut bounded_reader, &mut dst_file) {
+            Ok(copied) if copied <= max_this_file => {
+                total_copied = total_copied.saturating_add(copied);
+                fetched.push(dst.to_string_lossy().to_string());
+            }
+            _ => {
+                drop(dst_file);
+                let _ = std::fs::remove_file(&dst);
+            }
+        }
+    }
+
+    fetched
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_local_compute_job(
     state: &AppState,
@@ -1967,6 +2238,11 @@ async fn run_local_compute_job(
             } else {
                 "podman"
             };
+            // Security (SRV-R4-M1): Pass env vars via an ephemeral 0600 `--env-file` outside
+            // `sandbox_dir` instead of exposing values via `-e K=V` on process CLI argv.
+            let env_dir = std::env::temp_dir().join("mdt-compute-env").join(job_id);
+            let _env_cleanup = EphemeralDirGuard::new(env_dir.clone());
+
             let mut cmd = Command::new(runtime);
             cmd.args([
                 "run",
@@ -1990,13 +2266,28 @@ async fn run_local_compute_job(
                 .arg(format!("{}:/workspace", sandbox_dir.display()))
                 .arg("-w")
                 .arg("/workspace");
-            for (k, v) in safe_env {
-                cmd.arg("-e").arg(format!("{k}={v}"));
+            if !safe_env.is_empty() {
+                let env_file_path = env_dir.join("env.list");
+                let mut env_body = String::new();
+                for (k, v) in safe_env {
+                    env_body.push_str(k);
+                    env_body.push('=');
+                    env_body.push_str(v);
+                    env_body.push('\n');
+                }
+                if crate::net_security::write_secret_file_atomic(
+                    &env_file_path,
+                    env_body.as_bytes(),
+                )
+                .is_ok()
+                {
+                    cmd.arg("--env-file").arg(&env_file_path);
+                }
             }
             cmd.arg(image).args(["sh", "-lc", &req.command]);
             spawn_and_watch_command(cmd, timeout, cancel_rx, None).await
         }
-        _ => {
+        ComputeIsolationMode::SandboxDir => {
             let mut cmd = Command::new("sh");
             cmd.args(["-lc", &req.command]);
             cmd.current_dir(&sandbox_dir);
@@ -2012,27 +2303,29 @@ async fn run_local_compute_job(
             }
             spawn_and_watch_command(cmd, timeout, cancel_rx, None).await
         }
+        other => ExecOutcome {
+            status: ComputeJobStatus::Failed,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            kill_reason: None,
+            error: Some(format!(
+                "unsupported local compute isolation mode '{other:?}'; failing closed"
+            )),
+        },
     };
 
     // Safely copy requested artifacts back to the project workspace under `.metrodeck/artifacts/<job_id>/`
-    let mut fetched = Vec::new();
-    if outcome.status == ComputeJobStatus::Succeeded && !validated_artifacts.is_empty() {
+    let fetched = if outcome.status == ComputeJobStatus::Succeeded && !validated_artifacts.is_empty()
+    {
         if let Some(ref ws) = project_ws {
-            let dest_root = ws.join(".metrodeck").join("artifacts").join(job_id);
-            for rel in validated_artifacts {
-                let src = sandbox_dir.join(rel);
-                if src.is_file() {
-                    let dst = dest_root.join(rel);
-                    if let Some(parent) = dst.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if std::fs::copy(&src, &dst).is_ok() {
-                        fetched.push(dst.to_string_lossy().to_string());
-                    }
-                }
-            }
+            copy_sandbox_artifacts_safely(&sandbox_dir, ws, job_id, validated_artifacts)
+        } else {
+            Vec::new()
         }
-    }
+    } else {
+        Vec::new()
+    };
 
     (outcome, fetched)
 }
@@ -2054,7 +2347,9 @@ async fn run_remote_compute_job(
     // so the remote station enforces its own local Kill Switch & isolation natively!
     if req.access_tier == ComputeAccessTier::IsolatedBuild {
         let base = spec.endpoint.trim().trim_end_matches('/');
-        if !base.is_empty() && (base.starts_with("http://") || base.starts_with("https://")) {
+        if !base.is_empty()
+            && crate::extensions::validate_outbound_http_url(base, &[]).is_ok()
+        {
             let mut forwarded = req.clone();
             forwarded.infra_id = "local-pc".into();
             forwarded.env = safe_env.clone();
@@ -2068,10 +2363,10 @@ async fn run_remote_compute_job(
                 }
             }
 
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(timeout + Duration::from_secs(15))
-                .build()
-            {
+            if let Ok(client) = crate::net_security::build_lan_http_client(
+                timeout + Duration::from_secs(15),
+                false,
+            ) {
                 let mut http_req = client
                     .post(format!("{base}/infra/v1/compute/exec"))
                     .json(&forwarded);
@@ -2375,6 +2670,7 @@ pub async fn api_list_compute_jobs(
 /// `POST /api/v1/compute/jobs` — Start a compute job (operator API).
 pub async fn api_start_compute_job(
     State(state): State<AppState>,
+    verified_op: Option<axum::Extension<crate::auth::VerifiedOperatorAuth>>,
     Json(req): Json<ComputeExecRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let is_agent = req
@@ -2383,7 +2679,22 @@ pub async fn api_start_compute_job(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .is_some();
-    match start_compute_job(&state, req, !is_agent).await {
+    let auth_enabled = state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled;
+    if auth_enabled && verified_op.is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "verified operator authentication is required on /api/v1/compute/jobs when daemon auth is enabled"
+            })),
+        ));
+    }
+    let operator_bypass = if auth_enabled {
+        verified_op.is_some() && !is_agent
+    } else {
+        !is_agent
+    };
+    match start_compute_job(&state, req, operator_bypass).await {
         Ok(job) => Ok(Json(json!({ "ok": true, "job": job }))),
         Err((status, err)) => Err((status, Json(json!({ "ok": false, "error": err })))),
     }
@@ -2628,23 +2939,44 @@ pub async fn infra_v1_compute_exec(
     headers: HeaderMap,
     Json(mut req): Json<ComputeExecRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let _tenant = check_local_infra_auth(&state, &headers).await?;
-    // Remote `/infra/v1/compute/exec` ALWAYS targets this host as `local-pc` and NEVER accepts DirectSsh over HTTP.
+    let tenant = check_local_infra_auth(&state, &headers).await?;
+    // Remote `/infra/v1/compute/exec` ALWAYS targets this host as `local-pc`, NEVER accepts
+    // DirectSsh over HTTP, and enforces local compute policy & isolation checks (never blind operator_bypass).
     req.infra_id = "local-pc".into();
     req.access_tier = ComputeAccessTier::IsolatedBuild;
-    match start_compute_job(&state, req, true).await {
+    if req
+        .requester_entity_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        req.requester_entity_id = Some(format!("infra-peer:{tenant}"));
+    }
+    match start_compute_job(&state, req, false).await {
         Ok(job) => Ok(Json(json!({ "ok": true, "job": job }))),
         Err((status, err)) => Err((status, Json(json!({ "ok": false, "error": err })))),
     }
 }
 
-/// `POST /infra/v1/compute/kill-switch` — Remote peer notification to engage/disengage local Kill Switch.
+/// `POST /infra/v1/compute/kill-switch` — Remote peer notification to engage local Kill Switch.
+/// Security (SRV-R4-H2): Remote peers may ONLY engage (`engage = true`); disengaging a locally
+/// engaged emergency kill switch is strictly restricted to the local operator UI/API.
 pub async fn infra_v1_compute_kill_switch(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<KillSwitchRequest>,
 ) -> Result<Json<KillSwitchResponse>, (StatusCode, Json<Value>)> {
     let _tenant = check_local_infra_auth(&state, &headers).await?;
+    if !req.engage {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "remote peers cannot disengage a local emergency kill switch; disengage it locally on this host"
+            })),
+        ));
+    }
     set_host_kill_switch(&state, "local-pc", &req)
         .await
         .map(Json)
@@ -2725,5 +3057,168 @@ mod tests {
         let (ok, reason) = pol.availability();
         assert!(!ok);
         assert!(reason.contains("reclaiming laptop"));
+    }
+
+    #[test]
+    fn sanitize_env_blocks_r4_injection_vectors() {
+        let mut raw = BTreeMap::new();
+        raw.insert("SAFE_FLAG".into(), "1".into());
+        for blocked in [
+            "PATH",
+            "NODE_OPTIONS",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "GIT_SSH_COMMAND",
+            "GIT_EXTERNAL_DIFF",
+            "RUSTC_WRAPPER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "OPENSSL_CONF",
+            "ZDOTDIR",
+            "SHELLOPTS",
+            "BASH_ENV",
+            "ENV",
+            "PERL5OPT",
+            "RUBYOPT",
+        ] {
+            raw.insert(blocked.into(), "evil".into());
+        }
+        raw.insert("MULTILINE".into(), "ok\nINJECTED=1".into());
+        let clean = sanitize_env_vars(&raw);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean.get("SAFE_FLAG").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn copy_sandbox_artifacts_safely_rejects_symlinks_on_src_and_dst() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-art-sec-{}",
+            Uuid::now_v7().simple()
+        ));
+        let sandbox = tmp.join("sandbox");
+        let ws = tmp.join("workspace");
+        let outside = tmp.join("outside.txt");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&outside, b"TOP_SECRET").unwrap();
+        std::fs::write(sandbox.join("good.txt"), b"hello artifact").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, sandbox.join("evil_link.txt")).unwrap();
+        }
+
+        let fetched = copy_sandbox_artifacts_safely(
+            &sandbox,
+            &ws,
+            "cjob_test1",
+            &[PathBuf::from("good.txt"), PathBuf::from("evil_link.txt")],
+        );
+        assert_eq!(fetched.len(), 1);
+        assert!(fetched[0].ends_with("good.txt"));
+        assert!(!ws
+            .join(".metrodeck")
+            .join("artifacts")
+            .join("cjob_test1")
+            .join("evil_link.txt")
+            .exists());
+
+        // Symlink on destination `.metrodeck` directory must also be rejected
+        #[cfg(unix)]
+        {
+            let ws2 = tmp.join("workspace2");
+            let trap_dir = tmp.join("trap_dir");
+            std::fs::create_dir_all(&ws2).unwrap();
+            std::fs::create_dir_all(&trap_dir).unwrap();
+            std::os::unix::fs::symlink(&trap_dir, ws2.join(".metrodeck")).unwrap();
+            let fetched2 = copy_sandbox_artifacts_safely(
+                &sandbox,
+                &ws2,
+                "cjob_test2",
+                &[PathBuf::from("good.txt")],
+            );
+            assert!(fetched2.is_empty());
+            assert!(!trap_dir.join("artifacts").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn vm_isolation_fails_closed_and_remote_kill_switch_cannot_disengage() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(crate::state::AppConfig::default(), store);
+
+        // VM isolation fails closed instead of falling back to SandboxDir
+        let err = start_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: "local-pc".into(),
+                command: "echo hi".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::Vm,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(15),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: None,
+                workspace_patch: None,
+                wait: true,
+            },
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("VM isolation is not yet supported"));
+
+        // Enable local infra in Disabled mode and engage kill switch locally
+        let mut local_cfg = get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.auth_mode = metrodeck_protocol::InfraAuthMode::Disabled;
+        local_cfg.compute_policy.kill_switch_engaged = true;
+        local_cfg.compute_policy.compute_mode = HostComputeMode::Paused;
+        state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &local_cfg)
+            .unwrap();
+
+        // Remote peer attempting to disengage (`engage: false`) MUST receive 403
+        let res = infra_v1_compute_kill_switch(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(KillSwitchRequest {
+                engage: false,
+                reason: None,
+                revoke_grants: false,
+                resume_mode: Some(HostComputeMode::Active),
+            }),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert!(get_local_infra_config(&state).compute_policy.kill_switch_engaged);
+
+        // Revoke compute grants matches wildcard rules too
+        for (id, cap) in [
+            ("r1", "compute.*"),
+            ("r2", "compute.exec.*"),
+            ("r3", "compute.ssh.*"),
+            ("r4", "*"),
+        ] {
+            state
+                .store
+                .upsert_permission_rule(metrodeck_protocol::PermissionRule {
+                    id: id.into(),
+                    subject: "*".into(),
+                    capability: cap.into(),
+                    effect: PolicyEffect::Allow,
+                    expires_at: None,
+                    reason: "test".into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(revoke_compute_grants_for_infra(&state, "local-pc"), 4);
     }
 }

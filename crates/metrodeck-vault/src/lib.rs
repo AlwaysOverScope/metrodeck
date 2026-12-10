@@ -21,8 +21,8 @@ pub use crypto::{
     DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, LEGACY_PBKDF2_ITERATIONS,
 };
 pub use envelope::{
-    entry_id_for_rel_path, merge_envelopes, EncryptedVaultArchive, EncryptedVaultEntry,
-    KdfParams, MergeReport,
+    entry_id_for_rel_path, is_structurally_valid_envelope, merge_envelopes,
+    merge_envelopes_verified, EncryptedVaultArchive, EncryptedVaultEntry, KdfParams, MergeReport,
 };
 pub use plugin::{
     EnterprisePlugin, PluginCapabilityDescriptor, VaultAuditEvent, VaultAuditHook,

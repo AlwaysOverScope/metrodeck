@@ -48,6 +48,7 @@ import {
 import {
   formatServerSwitchConfirmMessage,
   isExpectedOAuthCallbackOrigin,
+  isSameHostLoopbackOrBranchServer,
   safeHttpUrl,
 } from '@/utils/urlSafety';
 import {
@@ -1398,7 +1399,7 @@ const hasLowBatteryEmergency = computed(() =>
 
 const returningFromBranch = ref(false);
 
-// Bootstrap device-local Branch Preview context when opened via `/branch-ui/<slug>/#/?branch_server=...`
+// Bootstrap device-local Branch Preview context ONLY when opened via `/branch-ui/<slug>/#/?branch_server=...`
 watch(
   () => [route.query.branch_server, route.query.branch_name, route.query.branch_mode] as const,
   ([bServer, bName, bMode]) => {
@@ -1406,16 +1407,40 @@ watch(
     const nameStr = typeof bName === 'string' ? bName.trim() : '';
     const modeStr = typeof bMode === 'string' ? bMode.trim() : '';
     if (!nameStr && !serverStr) return;
-    if (serverStr && isSafeBearerEndpoint(serverStr)) {
-      if (!settings.branchReturnServerUrl && settings.serverUrl !== serverStr) {
-        settings.branchReturnServerUrl = settings.serverUrl;
+
+    const currentLoc =
+      typeof window !== 'undefined'
+        ? { origin: window.location.origin, pathname: window.location.pathname }
+        : null;
+    const isBranchPreviewRoute = Boolean(currentLoc?.pathname.startsWith('/branch-ui/'));
+
+    if (isBranchPreviewRoute) {
+      if (
+        serverStr &&
+        isSameHostLoopbackOrBranchServer(serverStr, currentLoc) &&
+        isSafeBearerEndpoint(serverStr)
+      ) {
+        let isCrossOrigin = true;
+        try {
+          isCrossOrigin = new URL(serverStr).origin !== new URL(settings.serverUrl).origin;
+        } catch {
+          isCrossOrigin = true;
+        }
+        if (!settings.branchReturnServerUrl && settings.serverUrl !== serverStr) {
+          settings.branchReturnServerUrl = settings.serverUrl;
+        }
+        if (isCrossOrigin) {
+          // Never forward live OIDC JWTs or session tokens across origins when switching to a sandbox port
+          settings.clearAuthToken();
+        }
+        settings.setServerUrl(serverStr);
       }
-      settings.setServerUrl(serverStr);
+      if (nameStr) {
+        settings.activeBranchName = nameStr;
+        settings.activeBranchMode = modeStr || 'ui_only';
+      }
     }
-    if (nameStr) {
-      settings.activeBranchName = nameStr;
-      settings.activeBranchMode = modeStr || 'ui_only';
-    }
+
     const nextQuery = { ...route.query };
     delete nextQuery.branch_server;
     delete nextQuery.branch_name;

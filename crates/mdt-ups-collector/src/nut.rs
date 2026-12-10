@@ -104,7 +104,8 @@ pub fn parse_upsc_output(raw: &str) -> UpsTelemetry {
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| v.is_finite())?;
             let load = load_pct?;
-            Some(((nominal * (load / 100.0)) * 10.0).round() / 10.0)
+            let derived = ((nominal * (load / 100.0)) * 10.0).round() / 10.0;
+            derived.is_finite().then_some(derived)
         });
 
     UpsTelemetry {
@@ -275,5 +276,16 @@ battery.runtime: 1800.4
         assert!(validate_ups_name("-l").is_err());
         assert!(validate_ups_name("ups\0evil").is_err());
         assert!(validate_ups_name("ups name").is_err());
+    }
+
+    #[test]
+    fn rejects_non_finite_derived_output_watts() {
+        let overflow_sample = "\
+ups.status: OL
+ups.load: 100
+ups.realpower.nominal: 1e308
+";
+        let ups = parse_upsc_output(overflow_sample);
+        assert_eq!(ups.output_watts, None);
     }
 }

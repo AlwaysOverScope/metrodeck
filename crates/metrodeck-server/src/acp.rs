@@ -636,7 +636,7 @@ impl AcpManager {
         prompt_text: &str,
     ) -> Result<(String, String), String> {
         let handle = self.ensure_session(state, agent_id).await?;
-        let parsed = parse_prompt_with_images(prompt_text);
+        let parsed = parse_prompt_with_images(state, prompt_text);
 
         // A new prompt may arrive while the agent is still blocked on a permission request (a
         // pending prompt leaves the session `NeedsInput`, which does not gate new prompts).
@@ -2742,7 +2742,188 @@ impl ParsedPrompt {
     }
 }
 
-fn parse_prompt_with_images(prompt_text: &str) -> ParsedPrompt {
+const MAX_ATTACHED_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
+const ACP_O_NOFOLLOW: i32 = 0x10000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "mips", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc", target_arch = "sparc64"))))]
+const ACP_O_NOFOLLOW: i32 = 0x20000;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+const ACP_O_NOFOLLOW: i32 = 0x0100;
+
+fn check_no_symlinks_from_prefix(prefix: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut cur = prefix.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if !meta.file_type().is_symlink() => {}
+                    _ => return false,
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn image_magic_matches_ext(ext: &str, bytes: &[u8]) -> bool {
+    match ext {
+        "png" => bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
+        "gif" => bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")),
+        "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+/// Security (SRV-R4-C1): Strictly validate `[attached image: <path>]` directives before reading
+/// any bytes from disk — rejects path traversal, symlinks on every component, files outside
+/// `uploads_root_dir` or validated AGY `.user_uploaded` directories under `credentials_dir`,
+/// non-image extensions/magic bytes, and payloads over 15 MiB.
+fn validate_and_read_attached_image(
+    state: &AppState,
+    path_str: &str,
+) -> Option<(String, &'static str, Vec<u8>)> {
+    use std::io::Read as _;
+
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+
+    let candidate = Path::new(trimmed);
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    let mime: &'static str = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+
+    let uploads_root = crate::routes::api::uploads_root_dir(state);
+    let canon_uploads = std::fs::canonicalize(&uploads_root).ok();
+    let creds_root = state.integrations.credentials_dir().to_path_buf();
+    let canon_creds = std::fs::canonicalize(&creds_root).ok();
+
+    // Reject symlinks on every component from the allowed root down to the leaf file
+    // (or across every component if the path is not lexically prefixed by an allowed root).
+    let no_symlinks = if candidate.starts_with(&uploads_root) {
+        check_no_symlinks_from_prefix(&uploads_root, candidate)
+    } else if canon_uploads
+        .as_ref()
+        .is_some_and(|r| candidate.starts_with(r))
+    {
+        check_no_symlinks_from_prefix(canon_uploads.as_ref().unwrap(), candidate)
+    } else if candidate.starts_with(&creds_root) {
+        check_no_symlinks_from_prefix(&creds_root, candidate)
+    } else if canon_creds
+        .as_ref()
+        .is_some_and(|r| candidate.starts_with(r))
+    {
+        check_no_symlinks_from_prefix(canon_creds.as_ref().unwrap(), candidate)
+    } else {
+        let mut cur = PathBuf::new();
+        let mut ok = true;
+        for comp in candidate.components() {
+            cur.push(comp.as_os_str());
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    ok = false;
+                    break;
+                }
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        ok
+    };
+    if !no_symlinks {
+        return None;
+    }
+
+    let leaf_meta = std::fs::symlink_metadata(candidate).ok()?;
+    if leaf_meta.file_type().is_symlink() || !leaf_meta.is_file() {
+        return None;
+    }
+
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+
+    let in_uploads = canon_uploads
+        .as_ref()
+        .is_some_and(|root| canonical.starts_with(root));
+    let in_agy_uploaded = canon_creds.as_ref().is_some_and(|root| {
+        canonical
+            .strip_prefix(root)
+            .ok()
+            .and_then(|rel| rel.parent())
+            .is_some_and(|parent| {
+                parent
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Normal(os) if os == ".user_uploaded"))
+            })
+    });
+    if !in_uploads && !in_agy_uploaded {
+        return None;
+    }
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(any(
+        all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")),
+        all(target_os = "linux", not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "mips", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc", target_arch = "sparc64"))),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(ACP_O_NOFOLLOW);
+    }
+
+    let file = open_opts.open(&canonical).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ATTACHED_IMAGE_BYTES {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_ATTACHED_IMAGE_BYTES) as usize);
+    file.take(MAX_ATTACHED_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_ATTACHED_IMAGE_BYTES {
+        return None;
+    }
+    if !image_magic_matches_ext(&ext, &bytes) {
+        return None;
+    }
+
+    Some((canonical.to_string_lossy().into_owned(), mime, bytes))
+}
+
+fn parse_prompt_with_images(state: &AppState, prompt_text: &str) -> ParsedPrompt {
     let mut text_lines = Vec::new();
     let mut image_paths = Vec::new();
     let mut image_entries = Vec::new();
@@ -2753,25 +2934,11 @@ fn parse_prompt_with_images(prompt_text: &str) -> ParsedPrompt {
             .strip_prefix("[attached image:")
             .and_then(|s| s.strip_suffix(']'))
         {
-            let path_str = rest.trim();
-            if !path_str.is_empty() && Path::new(path_str).is_file() {
-                if let Ok(bytes) = std::fs::read(path_str) {
-                    let mime = match Path::new(path_str)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.to_ascii_lowercase())
-                        .as_deref()
-                    {
-                        Some("jpg") | Some("jpeg") => "image/jpeg",
-                        Some("webp") => "image/webp",
-                        Some("gif") => "image/gif",
-                        _ => "image/png",
-                    };
-                    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    image_paths.push(path_str.to_string());
-                    image_entries.push((path_str.to_string(), mime.to_string(), data));
-                    continue;
-                }
+            if let Some((canon_path, mime, bytes)) = validate_and_read_attached_image(state, rest) {
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                image_paths.push(canon_path.clone());
+                image_entries.push((canon_path, mime.to_string(), data));
+                continue;
             }
         }
         text_lines.push(line);
@@ -4248,5 +4415,102 @@ for line in sys.stdin:
 
         state.acp.close_session(&spec.entity_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parse_prompt_with_images_enforces_containment_symlinks_magic_and_size_cap() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-acp-img-sec-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let ws = tmp.join("workspaces");
+        let creds = tmp.join("credentials");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&creds).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: creds.clone(),
+            workspaces_dir: ws.clone(),
+            db_path: tmp.join("test.db"),
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. Valid PNG inside uploads_root_dir succeeds
+        let uploads_agent = crate::routes::api::uploads_root_dir(&state).join("agt-1");
+        std::fs::create_dir_all(&uploads_agent).unwrap();
+        let valid_png = uploads_agent.join("screenshot.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake";
+        std::fs::write(&valid_png, png_bytes).unwrap();
+        let parsed = parse_prompt_with_images(
+            &state,
+            &format!("Look at this\n[attached image: {}]", valid_png.display()),
+        );
+        assert_eq!(parsed.image_entries.len(), 1);
+        assert_eq!(parsed.image_entries[0].1, "image/png");
+
+        // 2. Valid JPEG inside AGY `.user_uploaded` under credentials_dir succeeds
+        let agy_dir = creds.join("int_agy").join("home").join(".user_uploaded");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let valid_jpg = agy_dir.join("uploaded_media_1.jpg");
+        std::fs::write(&valid_jpg, &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
+        let parsed_agy = parse_prompt_with_images(
+            &state,
+            &format!("[attached image: {}]", valid_jpg.display()),
+        );
+        assert_eq!(parsed_agy.image_entries.len(), 1);
+        assert_eq!(parsed_agy.image_entries[0].1, "image/jpeg");
+
+        // 3. Outside file (e.g. arbitrary secret disguised with .png extension and PNG magic) is rejected
+        let outside_png = tmp.join("outside.png");
+        std::fs::write(&outside_png, png_bytes).unwrap();
+        let parsed_out = parse_prompt_with_images(
+            &state,
+            &format!("[attached image: {}]", outside_png.display()),
+        );
+        assert!(parsed_out.image_entries.is_empty());
+
+        // 4. File inside uploads with bad magic bytes (e.g. plaintext masquerading as .png) is rejected
+        let fake_png = uploads_agent.join("secret.png");
+        std::fs::write(&fake_png, b"NOT_A_PNG_SECRET_TOKEN").unwrap();
+        let parsed_fake = parse_prompt_with_images(
+            &state,
+            &format!("[attached image: {}]", fake_png.display()),
+        );
+        assert!(parsed_fake.image_entries.is_empty());
+
+        // 5. Substring `.user_uploaded` in filename outside `.user_uploaded/` dir under credentials is rejected
+        let fake_agy = creds.join("foo.user_uploaded.png");
+        std::fs::write(&fake_agy, png_bytes).unwrap();
+        let parsed_sub = parse_prompt_with_images(
+            &state,
+            &format!("[attached image: {}]", fake_agy.display()),
+        );
+        assert!(parsed_sub.image_entries.is_empty());
+
+        // 6. Symlink inside uploads pointing to outside file is rejected
+        #[cfg(unix)]
+        {
+            let link_path = uploads_agent.join("link.png");
+            std::os::unix::fs::symlink(&outside_png, &link_path).unwrap();
+            let parsed_link = parse_prompt_with_images(
+                &state,
+                &format!("[attached image: {}]", link_path.display()),
+            );
+            assert!(parsed_link.image_entries.is_empty());
+        }
+
+        // 7. Oversized (> 15 MiB) PNG is rejected
+        let big_png = uploads_agent.join("huge.png");
+        let mut big = Vec::with_capacity((MAX_ATTACHED_IMAGE_BYTES as usize) + 16);
+        big.extend_from_slice(png_bytes);
+        big.resize((MAX_ATTACHED_IMAGE_BYTES as usize) + 1, 0u8);
+        std::fs::write(&big_png, &big).unwrap();
+        let parsed_big = parse_prompt_with_images(
+            &state,
+            &format!("[attached image: {}]", big_png.display()),
+        );
+        assert!(parsed_big.image_entries.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

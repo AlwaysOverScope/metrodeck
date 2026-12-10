@@ -67,6 +67,13 @@ pub struct VerifiedOidcIdentity {
     pub from_device_session: bool,
 }
 
+/// Verified operator authentication context attached by `daemon_auth_middleware` whenever
+/// the caller authenticated with a valid PairingToken, OIDC JWT, or device-session token.
+#[derive(Debug, Clone)]
+pub struct VerifiedOperatorAuth {
+    pub method: &'static str,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum JwtAudience {
@@ -1004,21 +1011,10 @@ fn load_device_sessions_locked<'a>(
 }
 
 fn persist_device_sessions(path: &Path, sessions: &[StoredDeviceSession]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let Ok(json_bytes) = serde_json::to_vec_pretty(sessions) else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, &json_bytes).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = crate::net_security::write_secret_file_atomic(path, &json_bytes);
 }
 
 fn resolve_effective_oidc_allowlist(state: &AppState) -> (Vec<String>, Vec<String>) {
@@ -1444,11 +1440,81 @@ fn auth_error_response(status: StatusCode, msg: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// Security (SRV-R4-C3 & OPS-01): High-privilege endpoints that MUST require verified
+/// Bearer/OIDC/device-session authentication even on direct loopback (`127.0.0.1` / `::1`)
+/// whenever `auth_mode != Disabled`.
+fn is_high_privilege_loopback_protected(method: &Method, path: &str) -> bool {
+    let is_mutating = !matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS);
+    if path.starts_with("/branch-ui/") || path == "/branch-ui" {
+        return true;
+    }
+    if path.starts_with("/api/v1/approvals/") && path.ends_with("/decide") {
+        return true;
+    }
+    if path == "/api/v1/compute" || path.starts_with("/api/v1/compute/") {
+        return true;
+    }
+    if path == "/api/v1/secrets" || path.starts_with("/api/v1/secrets/") {
+        return true;
+    }
+    if path == "/api/v1/extensions" || path.starts_with("/api/v1/extensions/") {
+        return true;
+    }
+    if path == "/api/v1/mcp-integrations" || path.starts_with("/api/v1/mcp-integrations/") {
+        return true;
+    }
+    if path == "/api/v1/infras" || path.starts_with("/api/v1/infras/") {
+        return true;
+    }
+    if (path == "/api/v1/local-infra" || path.starts_with("/api/v1/local-infra/")) && is_mutating {
+        return true;
+    }
+    if path == "/api/v1/git" || path.starts_with("/api/v1/git/") {
+        return true;
+    }
+    if path.starts_with("/api/v1/projects/") && path.ends_with("/git/push") {
+        return true;
+    }
+    if path.starts_with("/api/v1/agents/") && path.ends_with("/tmux/ensure") {
+        return true;
+    }
+    if path == "/api/v1/storage" || path.starts_with("/api/v1/storage/") {
+        return true;
+    }
+    if path == "/api/v1/updater"
+        || path.starts_with("/api/v1/updater/")
+        || path.starts_with("/api/v1/system/update")
+        || path == "/api/v1/system/restart"
+    {
+        return true;
+    }
+    if path == "/api/v1/branches"
+        || path.starts_with("/api/v1/branches/")
+        || path == "/api/v1/system/branches"
+        || path.starts_with("/api/v1/system/branches/")
+    {
+        return true;
+    }
+    false
+}
+
+fn apply_branch_ui_csp(is_branch_ui: bool, mut resp: Response) -> Response {
+    if is_branch_ui {
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            axum::http::HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
+        );
+    }
+    resp
+}
+
 pub async fn daemon_auth_middleware(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Response {
+    let req_path = req.uri().path().to_string();
+    let is_branch_ui = req_path.starts_with("/branch-ui/") || req_path == "/branch-ui";
     let host_header = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
 
     // 1. Always enforce DNS-rebinding Host guard on loopback peer sockets BEFORE Origin
@@ -1521,21 +1587,18 @@ pub async fn daemon_auth_middleware(
     }
 
     if state.config.auth_mode == InfraAuthMode::Disabled {
-        return next.run(req).await;
+        return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
     }
-    if req.method() == Method::OPTIONS
-        || is_public_path(req.uri().path())
-        || (req.method() == Method::GET && req.uri().path().starts_with("/branch-ui/"))
-    {
-        return next.run(req).await;
+    if req.method() == Method::OPTIONS || is_public_path(&req_path) {
+        return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
     }
 
-    // Allow direct loopback requests from:
+    // Allow direct loopback requests on non-high-privilege endpoints from:
     //   1) Non-browser local clients (CLI / MCP / git-credential-helper) with no browser headers, OR
     //   2) The native Tauri desktop WebView (`tauri://localhost`, `http(s)://tauri.localhost`),
     //      whose Origin cannot be forged by regular browser tabs on `http://localhost:*` or `https://*`.
-    // Browser requests from any other localhost/web origin or carrying `Sec-Fetch-Mode` without a
-    // Tauri shell Origin MUST still present valid credentials when auth_mode != Disabled.
+    // High-privilege mutation/secret/compute/approval/branch-ui endpoints ALWAYS require a valid
+    // Bearer/OIDC/device-session token even on `127.0.0.1` when `auth_mode != Disabled`.
     let is_direct_loopback = is_loopback_peer && !has_forwarded;
     let is_tauri_origin = req
         .headers()
@@ -1544,8 +1607,9 @@ pub async fn daemon_auth_middleware(
         .is_some_and(is_tauri_shell_origin);
     let has_browser_headers = req.headers().contains_key(header::ORIGIN)
         || req.headers().contains_key("sec-fetch-mode");
-    if is_direct_loopback && (!has_browser_headers || is_tauri_origin) {
-        return next.run(req).await;
+    let high_priv = is_high_privilege_loopback_protected(req.method(), &req_path);
+    if is_direct_loopback && !high_priv && (!has_browser_headers || is_tauri_origin) {
+        return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
     }
 
     let Some(token) = extract_bearer_or_query_token(&req) else {
@@ -1556,7 +1620,7 @@ pub async fn daemon_auth_middleware(
     };
 
     match state.config.auth_mode {
-        InfraAuthMode::Disabled => next.run(req).await,
+        InfraAuthMode::Disabled => apply_branch_ui_csp(is_branch_ui, next.run(req).await),
         InfraAuthMode::PairingToken => {
             let expected = state
                 .config
@@ -1568,7 +1632,9 @@ pub async fn daemon_auth_middleware(
                 .or_else(|| crate::infra_registry::load_infra_token(&state, "local-pc"));
             match expected {
                 Some(ref exp) if constant_time_eq(token.as_bytes(), exp.as_bytes()) => {
-                    next.run(req).await
+                    req.extensions_mut()
+                        .insert(VerifiedOperatorAuth { method: "pairing_token" });
+                    apply_branch_ui_csp(is_branch_ui, next.run(req).await)
                 }
                 Some(_) => auth_error_response(StatusCode::UNAUTHORIZED, "invalid pairing token"),
                 None => auth_error_response(
@@ -1587,7 +1653,9 @@ pub async fn daemon_auth_middleware(
                 .filter(|s| !s.is_empty())
             {
                 if constant_time_eq(token.as_bytes(), exp.as_bytes()) {
-                    return next.run(req).await;
+                    req.extensions_mut()
+                        .insert(VerifiedOperatorAuth { method: "pairing_token" });
+                    return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
                 }
             }
 
@@ -1597,7 +1665,9 @@ pub async fn daemon_auth_middleware(
                 match verify_device_access_token(&state, &token) {
                     Ok(identity) => {
                         req.extensions_mut().insert(identity);
-                        return next.run(req).await;
+                        req.extensions_mut()
+                            .insert(VerifiedOperatorAuth { method: "device_session" });
+                        return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
                     }
                     Err((status, msg)) => return auth_error_response(status, msg),
                 }
@@ -1621,7 +1691,9 @@ pub async fn daemon_auth_middleware(
                 Ok(identity) => {
                     record_verified_oidc_jwt(issuer, &token);
                     req.extensions_mut().insert(identity);
-                    next.run(req).await
+                    req.extensions_mut()
+                        .insert(VerifiedOperatorAuth { method: "oidc_jwt" });
+                    apply_branch_ui_csp(is_branch_ui, next.run(req).await)
                 }
                 Err((status, msg)) => auth_error_response(status, msg),
             }
@@ -2583,6 +2655,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(revoked_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn high_privilege_loopback_endpoints_and_branch_ui_require_auth_when_enabled() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-auth-r4-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            auth_mode: InfraAuthMode::PairingToken,
+            pairing_token: Some("r4-secret-token".into()),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+        let app = build_router(state);
+
+        // Even direct 127.0.0.1 requests without Origin MUST fail 401 on high-privilege endpoints
+        for (method, uri) in [
+            (Method::POST, "/api/v1/approvals/apr-1/decide"),
+            (Method::POST, "/api/v1/compute/jobs"),
+            (Method::GET, "/api/v1/secrets"),
+            (Method::POST, "/api/v1/extensions"),
+            (Method::POST, "/api/v1/mcp-integrations"),
+            (Method::GET, "/api/v1/infras"),
+            (Method::POST, "/api/v1/projects/p1/git/push"),
+            (Method::POST, "/api/v1/agents/a1/tmux/ensure"),
+            (Method::POST, "/api/v1/system/update/apply"),
+            (Method::POST, "/api/v1/system/branches/activate"),
+            (Method::GET, "/branch-ui/feat-test/"),
+        ] {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:8420")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54444))));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated loopback request to {uri} must be rejected when auth is enabled"
+            );
+        }
+
+        // With valid Bearer token, /branch-ui/* gets strict CSP header and passes auth
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri("/branch-ui/nonexistent/")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::AUTHORIZATION, "Bearer r4-secret-token")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54445))));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'self'; frame-ancestors 'none'")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

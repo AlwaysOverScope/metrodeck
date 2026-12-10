@@ -2,7 +2,9 @@ use mdt_invoice::{
     DEFAULT_BIND, InvoiceAppState, InvoiceLedger, InvoiceServiceConfig, build_router,
     default_manifests,
 };
-use mdt_sdk::{DEFAULT_CORE_URL, register_tools, require_auth_for_bind};
+use mdt_sdk::{
+    DEFAULT_CORE_URL, register_tools, require_auth_for_bind, resolve_service_auth_token,
+};
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
@@ -32,9 +34,21 @@ struct Cli {
     #[arg(long, env = "AET_INVOICE_ENDPOINT")]
     endpoint: Option<String>,
 
-    /// Optional bearer token required on incoming `POST /invoke` calls.
+    /// Optional bearer token required on incoming `POST /invoke` calls (also falls back to `MDT_AUTH_TOKEN`).
     #[arg(long, env = "AET_INVOICE_AUTH_TOKEN")]
     auth_token: Option<String>,
+
+    /// Path to a file containing the bearer auth token (preferred over `--auth-token` CLI argv).
+    #[arg(long, env = "AET_INVOICE_AUTH_TOKEN_FILE")]
+    auth_token_file: Option<PathBuf>,
+
+    /// Auto-generate a random bearer token on startup if none is explicitly configured.
+    #[arg(long, env = "MDT_STRICT_AUTH")]
+    strict_auth: bool,
+
+    /// Allow unauthenticated loopback `invoice.send` calls when no bearer token is configured (insecure; local dev only).
+    #[arg(long)]
+    insecure_no_auth: bool,
 
     /// Hot-register invoice tool manifests (`invoice.create_draft`, `invoice.send`, etc.) with `metrodeck`.
     #[arg(long)]
@@ -58,9 +72,25 @@ async fn main() -> Result<()> {
         .endpoint
         .unwrap_or_else(|| format!("http://{}", cli.bind));
 
+    let (auth_token, auth_token_generated) = resolve_service_auth_token(
+        cli.auth_token,
+        cli.auth_token_file.as_deref(),
+        "MDT_AUTH_TOKEN",
+        &cli.bind,
+        cli.strict_auth,
+        cli.insecure_no_auth,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    if auth_token_generated {
+        info!(
+            bind = %cli.bind,
+            "auto-generated ephemeral bearer auth token (configure --auth-token-file or MDT_AUTH_TOKEN for a persistent token)"
+        );
+    }
+
     if cli.register || cli.register_only {
         let mut manifests = default_manifests(&endpoint);
-        if let Some(tok) = &cli.auth_token {
+        if let Some(tok) = &auth_token {
             for m in &mut manifests {
                 m.auth_token = Some(tok.clone());
             }
@@ -73,11 +103,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    require_auth_for_bind(&cli.bind, cli.auth_token.as_deref())
+    require_auth_for_bind(&cli.bind, auth_token.as_deref())
         .map_err(|e| anyhow::anyhow!(e))?;
 
     let ledger = InvoiceLedger::open(&cli.db)?;
-    let config = InvoiceServiceConfig::from_env(cli.auth_token);
+    let mut config = InvoiceServiceConfig::from_env(auth_token);
+    config.allow_insecure_no_auth = cli.insecure_no_auth;
     let webhook_configured = config.webhook_url.is_some();
     let app = build_router(InvoiceAppState::new(ledger, config));
 

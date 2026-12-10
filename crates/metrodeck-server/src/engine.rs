@@ -1007,6 +1007,13 @@ pub async fn spawn_agent(
         if let Some(ref peer_id) = resolved_shared_agent_id {
             resolved_worktree_mode = metrodeck_protocol::WorktreeMode::Shared;
             if let Ok(peer_spec) = state.store.get_agent_session(peer_id) {
+                // Security (SRV-R4-H4): Verify peer session belongs to the exact same project
+                // before sharing its worktree path.
+                if peer_spec.project_id != req.project_id {
+                    return Err(format!(
+                        "cross-project worktree sharing denied: peer agent '{peer_id}' belongs to a different project"
+                    ));
+                }
                 resolved_worktree_path = peer_spec.worktree_path.clone();
                 resolved_worktree_branch = peer_spec.worktree_branch.clone();
             } else {
@@ -3401,16 +3408,61 @@ struct AcpInflightCheckpoint {
     resume_attempts: u32,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SignedAcpInflightCheckpoint {
+    payload_json: String,
+    hmac_sha256: String,
+}
+
+fn acp_inflight_safe_id(agent_id: &str) -> String {
+    agent_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn acp_inflight_dir(state: &AppState) -> std::path::PathBuf {
     state.config.credentials_dir.join("_acp_inflight")
 }
 
 fn acp_inflight_path(state: &AppState, agent_id: &str) -> std::path::PathBuf {
-    let safe_id: String = agent_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    acp_inflight_dir(state).join(format!("{safe_id}.json"))
+    acp_inflight_dir(state).join(format!("{}.json", acp_inflight_safe_id(agent_id)))
+}
+
+/// Load or initialize the daemon's persistent 32-byte HMAC-SHA256 signing key for
+/// `_acp_inflight` checkpoints (`<credentials_dir>/.acp_inflight_hmac.key`, mode `0600`).
+fn acp_inflight_hmac_key(state: &AppState, create_if_missing: bool) -> Option<Vec<u8>> {
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    let key_path = state.config.credentials_dir.join(".acp_inflight_hmac.key");
+    if let Ok(meta) = std::fs::symlink_metadata(&key_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        if let Ok(bytes) = std::fs::read(&key_path) {
+            if bytes.len() >= 32 {
+                return Some(bytes);
+            }
+        }
+        return None;
+    }
+    if !create_if_missing {
+        return None;
+    }
+    let mut key = vec![0u8; 32];
+    if SystemRandom::new().fill(&mut key).is_err() {
+        return None;
+    }
+    if crate::net_security::write_secret_file_atomic(&key_path, &key).is_err() {
+        return None;
+    }
+    Some(key)
 }
 
 fn save_acp_inflight_checkpoint(
@@ -3419,22 +3471,43 @@ fn save_acp_inflight_checkpoint(
     original_prompt: &str,
     resume_attempts: u32,
 ) {
+    use base64::Engine as _;
+
     let dir = acp_inflight_dir(state);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+    }
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let Some(secret_key) = acp_inflight_hmac_key(state, true) else {
+        return;
+    };
     let cp = AcpInflightCheckpoint {
         agent_id: agent_id.to_string(),
         prompt: original_prompt.to_string(),
         started_at: Utc::now(),
         resume_attempts,
     };
+    let Ok(payload_json) = serde_json::to_string(&cp) else {
+        return;
+    };
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret_key);
+    let sig = ring::hmac::sign(&key, payload_json.as_bytes());
+    let envelope = SignedAcpInflightCheckpoint {
+        payload_json,
+        hmac_sha256: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.as_ref()),
+    };
     let path = acp_inflight_path(state, agent_id);
-    let tmp = path.with_extension("json.tmp");
-    if let Ok(body) = serde_json::to_string_pretty(&cp) {
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    if let Ok(body) = serde_json::to_string_pretty(&envelope) {
+        let _ = crate::net_security::write_secret_file_atomic(&path, body.as_bytes());
     }
 }
 
@@ -3460,13 +3533,24 @@ Original request:\n{original_prompt}]"
 /// On daemon startup, automatically resume any ACP turns that were actively mid-flight when the
 /// daemon restarted (as well as any queued follow-up prompts waiting on an ACP session).
 /// Bounded by `ACP_INFLIGHT_MAX_RESUME_ATTEMPTS` and `ACP_INFLIGHT_MAX_AGE_SECS` to avoid crash loops.
+/// Security (SRV-R4-H8): Rejects symlinks, unsigned/tampered checkpoints (HMAC-SHA256), and
+/// filename-vs-`agent_id` mismatches.
 pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
+    use base64::Engine as _;
+
     if !state.config.enable_local_agent_exec {
         return 0;
     }
 
     let mut resumed_agents = std::collections::HashSet::<String>::new();
     let dir = acp_inflight_dir(&state);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            return 0;
+        }
+    }
+    let hmac_key = acp_inflight_hmac_key(&state, false)
+        .map(|k| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &k));
     if let Ok(entries) = std::fs::read_dir(&dir) {
         let now = Utc::now();
         for ent in entries.flatten() {
@@ -3474,14 +3558,53 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+            }
+            let Some(ref key) = hmac_key else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
             let Ok(raw) = std::fs::read_to_string(&path) else {
                 let _ = std::fs::remove_file(&path);
                 continue;
             };
-            let Ok(cp) = serde_json::from_str::<AcpInflightCheckpoint>(&raw) else {
+            let Ok(envelope) = serde_json::from_str::<SignedAcpInflightCheckpoint>(&raw) else {
                 let _ = std::fs::remove_file(&path);
                 continue;
             };
+            let Ok(sig_bytes) =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(envelope.hmac_sha256.trim())
+            else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            if ring::hmac::verify(key, envelope.payload_json.as_bytes(), &sig_bytes).is_err() {
+                tracing::warn!(
+                    path = %path.display(),
+                    "rejecting tampered or invalidly signed ACP inflight checkpoint"
+                );
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let Ok(cp) = serde_json::from_str::<AcpInflightCheckpoint>(&envelope.payload_json)
+            else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let expected_stem = acp_inflight_safe_id(&cp.agent_id);
+            if path.file_stem().and_then(|s| s.to_str()) != Some(expected_stem.as_str()) {
+                tracing::warn!(
+                    path = %path.display(),
+                    agent_id = %cp.agent_id,
+                    "rejecting ACP inflight checkpoint whose filename does not match safe_id(agent_id)"
+                );
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
 
             let age_secs = now.signed_duration_since(cp.started_at).num_seconds();
             if cp.resume_attempts >= ACP_INFLIGHT_MAX_RESUME_ATTEMPTS
@@ -5023,6 +5146,29 @@ pub async fn decide_approval(
                 runtime,
                 ttl_seconds,
             } => {
+                let clean_kind = resource_kind.trim().to_ascii_lowercase();
+                let clean_target = target.trim();
+                let target_lower = clean_target.to_ascii_lowercase();
+                // Security (SRV-R4-H3): Reject wildcard targets (`*`, `**`, `.*`) and `compute.*`
+                // targets via generic GrantResourceAccess (force compute access through
+                // `compute_request_access` with its risk warnings & TTL ceiling).
+                let forbidden_target = clean_target.is_empty()
+                    || clean_target == "*"
+                    || clean_target == "**"
+                    || clean_target.starts_with('*')
+                    || clean_target.ends_with(".*")
+                    || target_lower == "compute"
+                    || target_lower.starts_with("compute.");
+                if forbidden_target {
+                    item.status = ApprovalStatus::Denied;
+                    item.execution_result = Some(json!({
+                        "ok": false,
+                        "error": "wildcard or compute.* targets are forbidden in generic GrantResourceAccess; use compute_request_access for compute infrastructure"
+                    }));
+                } else {
+                const MAX_GENERIC_GRANT_TTL_SECS: u64 = 86_400;
+                let capped_ttl = ttl_seconds.map(|s| s.clamp(1, MAX_GENERIC_GRANT_TTL_SECS));
+
                 let eff_scope = scope
                     .as_deref()
                     .map(str::trim)
@@ -5041,22 +5187,23 @@ pub async fn decide_approval(
                     .unwrap_or("all")
                     .to_string();
 
-                let is_tool = resource_kind.trim().eq_ignore_ascii_case("tool");
-                let is_mcp = resource_kind.trim().eq_ignore_ascii_case("mcp");
+                let is_tool = clean_kind == "tool";
+                let is_mcp = clean_kind == "mcp";
                 let mut added_tool_rule: Option<ToolAllowRule> = None;
                 let mut granted_mcp: Option<metrodeck_protocol::McpServerIntegration> = None;
                 if is_mcp {
                     if let Some(ref req_agent_id) = item.requester_entity_id {
-                        match crate::mcp_integrations::grant_agent_mcp_access(
+                        match crate::mcp_integrations::grant_agent_mcp_access_with_ttl(
                             state,
                             req_agent_id,
-                            &target,
+                            clean_target,
+                            capped_ttl,
                         ) {
                             Ok(m) => granted_mcp = Some(m),
                             Err(e) => {
                                 tracing::warn!(
                                     agent_id = %req_agent_id,
-                                    target = %target,
+                                    target = %clean_target,
                                     error = %e,
                                     "failed to auto-grant MCP integration on approval"
                                 );
@@ -5069,14 +5216,14 @@ pub async fn decide_approval(
                     let exists = rules.iter().any(|r| {
                         r.scope == eff_scope
                             && r.runtime == eff_runtime
-                            && r.tool_pattern == target
+                            && r.tool_pattern == clean_target
                     });
                     if !exists {
                         let new_rule = ToolAllowRule {
                             id: format!("tar_{}", Uuid::now_v7().simple()),
                             scope: eff_scope.clone(),
                             runtime: eff_runtime.clone(),
-                            tool_pattern: target.clone(),
+                            tool_pattern: clean_target.to_string(),
                             created_at: Utc::now(),
                         };
                         rules.push(new_rule.clone());
@@ -5086,16 +5233,34 @@ pub async fn decide_approval(
                     let _ = crate::tmux::sync_tool_allow_rules_to_profiles(state);
                 }
 
+                // Enforce resource_kind-appropriate prefixing so generic grants can never spoof
+                // unrelated capability namespaces (such as `compute.*`).
+                let kind_prefix = match clean_kind.as_str() {
+                    "tool" => "tool.",
+                    "lock_ai" => "lock_ai.",
+                    "secret" => "secret.",
+                    "station" => "station.",
+                    "mcp" => "mcp.",
+                    _ => "resource.",
+                };
+                let prefixed_capability = if target_lower.starts_with(kind_prefix) {
+                    clean_target.to_string()
+                } else {
+                    format!("{kind_prefix}{clean_target}")
+                };
+
                 let subject = item
                     .requester_entity_id
                     .clone()
                     .or_else(|| item.project_id.as_ref().map(|p| format!("project:{p}")))
                     .unwrap_or_else(|| "*".to_string());
-                let expires_at = ttl_seconds.map(|s| Utc::now() + Duration::seconds(s as i64));
+                let expires_at = capped_ttl
+                    .map(|s| Utc::now() + Duration::seconds(s as i64))
+                    .or_else(|| Some(Utc::now() + Duration::seconds(MAX_GENERIC_GRANT_TTL_SECS as i64)));
                 let perm_rule = PermissionRule {
                     id: format!("rule_{}", Uuid::now_v7().simple()),
                     subject,
-                    capability: target.clone(),
+                    capability: prefixed_capability,
                     effect: PolicyEffect::Allow,
                     expires_at,
                     reason: format!("approved {} access via {}", resource_kind, item.id),
@@ -5113,7 +5278,7 @@ pub async fn decide_approval(
                         .unwrap_or_default();
                     let msg = format!(
                         "[MetroDeck Access Granted] Your request for {} '{}' (scope: {}, runtime: {}) was APPROVED.{note_suffix} You may proceed.",
-                        resource_kind, target, eff_scope, eff_runtime
+                        resource_kind, clean_target, eff_scope, eff_runtime
                     );
                     notified = deliver_approval_message_to_agent(
                         state,
@@ -5128,15 +5293,17 @@ pub async fn decide_approval(
                 item.execution_result = Some(json!({
                     "ok": true,
                     "resource_kind": resource_kind,
-                    "target": target,
+                    "target": clean_target,
                     "scope": eff_scope,
                     "runtime": eff_runtime,
+                    "ttl_seconds": capped_ttl,
                     "tool_allow_rule": added_tool_rule,
                     "tool_profiles_synced": is_tool,
                     "granted_mcp": granted_mcp,
                     "permission_rule": perm_rule,
                     "requester_notified": notified,
                 }));
+                }
             }
             ApprovalContinuation::InstallExtension {
                 catalog_id,
@@ -7498,5 +7665,170 @@ for line in sys.stdin:
         assert_eq!(spec.infra_id.as_deref(), Some("homelab-self"));
         assert_eq!(spec.host_id, "homelab-self");
         assert!(spec.environment_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn r4_acp_checkpoint_rejects_unsigned_tampered_and_filename_mismatch() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-acp-hmac-{}",
+            Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: true,
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+
+        for aid in ["agt_unsigned", "agt_tampered", "agt_mismatch"] {
+            state
+                .store
+                .upsert_agent_session(AgentSessionSpec {
+                    entity_id: aid.into(),
+                    name: aid.into(),
+                    runtime: AgentRuntime::Agy,
+                    transport: metrodeck_protocol::AgentTransport::Acp,
+                    role: "worker".into(),
+                    host_id: "local-default".into(),
+                    infra_id: None,
+                    environment_id: None,
+                    sandbox_id: format!("sbx-{aid}"),
+                    lockai_session_id: None,
+                    conversation_id: None,
+                    project_id: None,
+                    integration_id: None,
+                    mcp_ids: vec![],
+                    clawtree_session: Some(aid.into()),
+                    worktree_mode: Default::default(),
+                    worktree_path: None,
+                    worktree_branch: None,
+                    shared_worktree_agent_id: None,
+                    execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                    execution_distro: None,
+                    model: None,
+                    effort: None,
+                    yolo: false,
+                    permission_mode: None,
+                    active_goal: None,
+                    status: EntityStatus::Working,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        // Save a legitimately signed checkpoint so the HMAC key is initialized
+        save_acp_inflight_checkpoint(&state, "agt_tampered", "original prompt", 0);
+        let tampered_path = acp_inflight_path(&state, "agt_tampered");
+        let signed_raw = std::fs::read_to_string(&tampered_path).unwrap();
+
+        // 1. Tamper with payload without updating HMAC
+        let mut tampered_val: Value = serde_json::from_str(&signed_raw).unwrap();
+        tampered_val["payload_json"] =
+            json!(tampered_val["payload_json"].as_str().unwrap().replace("original", "pwned"));
+        std::fs::write(&tampered_path, tampered_val.to_string()).unwrap();
+
+        // 2. Write an unsigned legacy checkpoint
+        let unsigned_path = acp_inflight_path(&state, "agt_unsigned");
+        std::fs::write(
+            &unsigned_path,
+            json!({
+                "agent_id": "agt_unsigned",
+                "prompt": "forged prompt",
+                "started_at": now,
+                "resume_attempts": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 3. Copy a valid signed checkpoint for `agt_mismatch` under a DIFFERENT filename
+        save_acp_inflight_checkpoint(&state, "agt_mismatch", "valid payload", 0);
+        let valid_path = acp_inflight_path(&state, "agt_mismatch");
+        let mismatch_path = acp_inflight_dir(&state).join("different_name.json");
+        std::fs::rename(&valid_path, &mismatch_path).unwrap();
+
+        let resumed = resume_interrupted_acp_turns(state.clone());
+        assert_eq!(resumed, 0, "unsigned, tampered, and filename-mismatched checkpoints must all be rejected");
+        assert!(!tampered_path.exists());
+        assert!(!unsigned_path.exists());
+        assert!(!mismatch_path.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r4_spawn_agent_rejects_cross_project_shared_worktree() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, store);
+        let now = Utc::now();
+
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: "agt_proj_a".into(),
+                name: "Peer A".into(),
+                runtime: AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local-default".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx-a".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("proj-a".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some("agt_proj_a".into()),
+                worktree_mode: metrodeck_protocol::WorktreeMode::Isolated,
+                worktree_path: Some("/tmp/proj-a-wt".into()),
+                worktree_branch: Some("feat/a".into()),
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Idle,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let err = spawn_agent(
+            &state,
+            SpawnAgentRequest {
+                name: "Attacker B".into(),
+                runtime: AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: None,
+                infra_id: None,
+                sandbox_id: None,
+                project_id: Some("proj-b".into()),
+                integration_id: None,
+                workspace_seed: None,
+                initial_prompt: None,
+                yolo: false,
+                permission_mode: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                mcp_ids: vec![],
+                worktree_mode: metrodeck_protocol::WorktreeMode::Shared,
+                worktree_branch: None,
+                shared_worktree_agent_id: Some("agt_proj_a".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cross-project worktree sharing denied"));
     }
 }

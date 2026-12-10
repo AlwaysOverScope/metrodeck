@@ -270,11 +270,14 @@ enum Cmd {
     /// Store an explicit API key or Personal Access Token into an integration's isolated credential vault.
     IntegrationSetKey {
         integration_id: String,
-        /// Secret value (prefer `--secret-stdin` to avoid exposing credentials in process argv).
+        /// Deprecated positional secret (exposes credentials in process argv; prefer `--secret-stdin`, `--secret-file`, or `METRODECK_SECRET`).
         secret: Option<String>,
         /// Read the secret from standard input (trimmed of trailing newlines).
         #[arg(long)]
         secret_stdin: bool,
+        /// Read the secret from a regular (non-symlink) file on disk (trimmed of trailing newlines).
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
         #[arg(long)]
         label: Option<String>,
         #[arg(long)]
@@ -770,6 +773,7 @@ async fn main() -> Result<()> {
             integration_id,
             secret,
             secret_stdin,
+            secret_file,
             label,
             model,
             hostname,
@@ -778,28 +782,12 @@ async fn main() -> Result<()> {
         } => {
             let iid = validate_path_id("integration_id", &integration_id)?;
             ensure_https_for_non_loopback_secret(&opts.server)?;
-            let mut secret_val = if secret_stdin {
-                let mut buf = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut buf)
-                    .context("read secret from stdin")?;
-                let trimmed = buf.trim_end_matches(['\r', '\n']).to_string();
-                buf.zeroize();
-                trimmed
-            } else if let Some(s) = secret {
-                s
-            } else {
-                bail!("provide either a secret argument or --secret-stdin");
-            };
-            if secret_val.trim().is_empty() {
-                secret_val.zeroize();
-                bail!("secret must not be empty");
-            }
+            let mut secret_val = resolve_cli_secret(secret_stdin, secret_file.as_deref(), secret)?;
             let url = format!(
                 "{}/api/v1/integrations/{iid}/credentials",
                 opts.server.trim_end_matches('/')
             );
-            let req_body = SetProviderCredentialsRequest {
+            let mut req_body = SetProviderCredentialsRequest {
                 secret: secret_val.clone(),
                 external_secret_ref: None,
                 account_label: label,
@@ -809,13 +797,9 @@ async fn main() -> Result<()> {
                 git_user_email: git_email,
             };
             secret_val.zeroize();
-            let v: Value = http
-                .post(&url)
-                .json(&req_body)
-                .send()
-                .await?
-                .json()
-                .await?;
+            let send_res = http.post(&url).json(&req_body).send().await;
+            req_body.secret.zeroize();
+            let v: Value = send_res?.json().await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::IntegrationRepos { integration_id } => {
@@ -1035,6 +1019,66 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn read_secret_from_file(path: &std::path::Path) -> Result<String> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspect secret file '{}'", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing symlink or non-regular secret file '{}'",
+            path.display()
+        );
+    }
+    let mut buf = std::fs::read_to_string(path)
+        .with_context(|| format!("read secret file '{}'", path.display()))?;
+    let trimmed = buf.trim_end_matches(['\r', '\n']).to_string();
+    buf.zeroize();
+    if trimmed.trim().is_empty() {
+        bail!("secret file '{}' must not be empty", path.display());
+    }
+    Ok(trimmed)
+}
+
+fn resolve_cli_secret(
+    secret_stdin: bool,
+    secret_file: Option<&std::path::Path>,
+    positional_secret: Option<String>,
+) -> Result<String> {
+    let explicit_sources =
+        usize::from(secret_stdin) + usize::from(secret_file.is_some()) + usize::from(positional_secret.is_some());
+    if explicit_sources > 1 {
+        bail!("specify only one of --secret-stdin, --secret-file, or positional secret");
+    }
+
+    let mut secret_val = if secret_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("read secret from stdin")?;
+        let trimmed = buf.trim_end_matches(['\r', '\n']).to_string();
+        buf.zeroize();
+        trimmed
+    } else if let Some(path) = secret_file {
+        read_secret_from_file(path)?
+    } else if let Some(s) = positional_secret {
+        eprintln!(
+            "warning: passing a secret as a positional CLI argument exposes it in process argv; prefer --secret-stdin, --secret-file, or METRODECK_SECRET"
+        );
+        s
+    } else if let Ok(mut env_secret) = std::env::var("METRODECK_SECRET") {
+        let trimmed = env_secret.trim_end_matches(['\r', '\n']).to_string();
+        env_secret.zeroize();
+        trimmed
+    } else {
+        bail!("provide a secret via --secret-stdin, --secret-file <PATH>, or METRODECK_SECRET env var");
+    };
+
+    if secret_val.trim().is_empty() {
+        secret_val.zeroize();
+        bail!("secret must not be empty");
+    }
+    Ok(secret_val)
+}
+
 async fn enqueue_or_sync(
     http: &reqwest::Client,
     opts: &ClientOpts,
@@ -1113,5 +1157,34 @@ mod tests {
         assert!(ensure_https_for_non_loopback_secret("http://localhost:8420").is_ok());
         assert!(ensure_https_for_non_loopback_secret("http://[::1]:8420").is_ok());
         assert!(ensure_https_for_non_loopback_secret("http://10.0.0.5:8420").is_err());
+    }
+
+    #[test]
+    fn secret_file_reads_regular_file_and_rejects_symlinks_and_conflicts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-cli-secret-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let secret_file = tmp.join("api.key");
+        std::fs::write(&secret_file, "sk-test-12345\n").unwrap();
+
+        let loaded = resolve_cli_secret(false, Some(&secret_file), None).unwrap();
+        assert_eq!(loaded, "sk-test-12345");
+
+        // Conflicting sources must fail
+        assert!(resolve_cli_secret(true, Some(&secret_file), None).is_err());
+        assert!(resolve_cli_secret(false, Some(&secret_file), Some("pos".into())).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym = tmp.join("sym.key");
+            let _ = std::fs::remove_file(&sym);
+            symlink(&secret_file, &sym).unwrap();
+            assert!(resolve_cli_secret(false, Some(&sym), None).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

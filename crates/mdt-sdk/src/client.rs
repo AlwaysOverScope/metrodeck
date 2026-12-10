@@ -274,9 +274,21 @@ async fn register_tool_with_client(
     core_url: &str,
     manifest: &ToolManifest,
 ) -> Result<Value> {
-    let base = validate_outbound_url(core_url, false, true)?;
+    let has_auth_token = manifest
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty());
+    let base = validate_outbound_url(core_url, has_auth_token, true)?;
     let url = format!("{}/api/v1/tools", base.trim_end_matches('/'));
-    let resp = client
+    let loopback_client;
+    let active_client = if has_auth_token && base.starts_with("http://") {
+        loopback_client = build_safe_http_client(Duration::from_secs(10), true)?;
+        &loopback_client
+    } else {
+        client
+    };
+    let resp = active_client
         .post(&url)
         .json(manifest)
         .send()
@@ -417,5 +429,40 @@ mod tests {
         assert!(validate_outbound_url("https://[::ffff:0:169.254.169.254]/v1", false, false).is_err());
         assert!(validate_outbound_url("https://user:pass@example.com/v1", false, false).is_err());
         assert!(validate_outbound_url("https://example.com/v1#frag", false, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn register_tool_rejects_cleartext_http_to_non_loopback_when_auth_token_set() {
+        use crate::{DeclaredPermissions, PolicyEffect, ToolTransport};
+
+        let manifest = ToolManifest {
+            name: "test.tool".into(),
+            provider_id: "test-provider".into(),
+            version: "0.1.0".into(),
+            category: "test".into(),
+            description: "test".into(),
+            args_hint: "{}".into(),
+            transport: ToolTransport::Http,
+            endpoint: "http://127.0.0.1:9999".into(),
+            args: Vec::new(),
+            auth_token: Some("secret-bearer-token".into()),
+            timeout_ms: 5_000,
+            default_effect: PolicyEffect::Deny,
+            expose_to_lockai: false,
+            declared_permissions: DeclaredPermissions::default(),
+            review_workflow: None,
+            compatibility: Default::default(),
+            enabled: false,
+            metadata: Default::default(),
+            registered_at: chrono::Utc::now(),
+        };
+
+        let err = register_tool("http://remote-core.example.com:8420", &manifest)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("must use https://"),
+            "unexpected error: {err}"
+        );
     }
 }
