@@ -1,6 +1,7 @@
 mod bitwarden_sm;
 mod daemon_supervisor;
 mod desktop_oauth;
+mod desktop_updater;
 mod native_ssh;
 mod pqc_tls;
 #[cfg(desktop)]
@@ -160,6 +161,8 @@ pub fn run() {
             get_platform_info,
             check_local_daemon,
             restart_desktop_app,
+            desktop_updater::check_desktop_app_update,
+            desktop_updater::apply_desktop_app_update,
             daemon_supervisor::get_daemon_supervisor_status,
             daemon_supervisor::set_daemon_backend,
             daemon_supervisor::ensure_local_daemon,

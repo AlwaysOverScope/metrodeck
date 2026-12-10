@@ -7,7 +7,7 @@ import { isTauriRuntime, restartDesktopApp, restartLocalDaemon } from '@/service
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import { safeHttpUrl } from '@/utils/urlSafety';
-import { isUpdateJobInProgress, updateAction } from '@/utils/updateAction';
+import { isUpdateJobInProgress, planUpdateExecution, updateAction } from '@/utils/updateAction';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import type { UpdateChannel } from '@/types/protocol';
 
@@ -30,6 +30,8 @@ function openReleaseNotes(url?: string | null, ev?: Event) {
 
 const savingConfig = ref(false);
 const applyingUpdate = ref(false);
+const desktopUpdating = ref(false);
+const desktopUpdateError = ref<string | null>(null);
 const rollingBack = ref(false);
 const restarting = ref(false);
 const upgradingToolId = ref<string | null>(null);
@@ -122,6 +124,18 @@ const updatableCompanionCount = computed(
 const backups = computed(() => status.value?.rollback_backups ?? []);
 
 const jobInProgress = computed(() => isUpdateJobInProgress(job.value?.state));
+const desktopCheck = computed(() => app.desktopAppUpdate);
+const anyUpdateBusy = computed(() => jobInProgress.value || desktopUpdating.value);
+const heroTargetVersion = computed(
+  () =>
+    check.value?.available_version ??
+    desktopCheck.value?.available_version ??
+    info.value?.version ??
+    APP_VERSION
+);
+const desktopOnlyUpdateAvailable = computed(
+  () => app.desktopUpdateAvailable && !app.daemonUpdateAvailable
+);
 
 /**
  * The page's single action.
@@ -136,8 +150,10 @@ const action = computed(() =>
     checking: app.checkingUpdates,
     jobState: job.value?.state,
     applying: applyingUpdate.value,
+    desktopUpdating: desktopUpdating.value,
     restarting: restarting.value,
-    updateAvailable: app.updateAvailable,
+    updateAvailable: app.daemonUpdateAvailable,
+    desktopUpdateAvailable: app.desktopUpdateAvailable,
     restartRequired: app.daemonRestartRequired,
   })
 );
@@ -358,7 +374,10 @@ function ensurePolling() {
 watch(jobInProgress, () => ensurePolling(), { immediate: true });
 
 onMounted(async () => {
-  await app.refreshUpdateStatus(true);
+  await Promise.all([
+    app.refreshUpdateStatus(true),
+    inTauri ? app.refreshDesktopAppUpdate(false) : Promise.resolve(null),
+  ]);
   syncConfigForm();
   ensurePolling();
   if (!isAndroid) {
@@ -416,15 +435,58 @@ async function handleSaveConfig() {
  */
 let autoRestartArmed = false;
 
+async function handleInstallDesktopAppUpdate(): Promise<boolean> {
+  if (!inTauri || desktopUpdating.value) return false;
+  desktopUpdating.value = true;
+  desktopUpdateError.value = null;
+  try {
+    const targetVer =
+      desktopCheck.value?.available_version ?? check.value?.available_version ?? null;
+    const res = await app.applyDesktopAppUpdate(targetVer);
+    if (res.will_exit) {
+      // Installer/AppImage swap is taking over and will relaunch the upgraded Desktop app.
+      return true;
+    }
+    desktopUpdating.value = false;
+    app.addToast(
+      res.ok ? 'success' : 'warning',
+      res.action === 'up_to_date' ? 'Desktop App is up to date' : 'Desktop installer ready',
+      res.message
+    );
+    await app.refreshDesktopAppUpdate(true);
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    desktopUpdateError.value = msg;
+    desktopUpdating.value = false;
+    app.addToast('danger', 'Desktop App update failed', msg);
+    return false;
+  }
+}
+
 async function handleApplyUpdate() {
+  desktopUpdateError.value = null;
+  const plan = planUpdateExecution({
+    daemonUpdateAvailable: app.daemonUpdateAvailable,
+    desktopUpdateAvailable: app.desktopUpdateAvailable,
+    isBranchChannel: isBranchChannel.value,
+  });
+
+  // If the connected daemon (e.g. homelab) is already on the latest version and only the
+  // Desktop App lags behind, download, SHA-256 verify, and install the Desktop App directly.
+  if (!plan.updateDaemon && plan.updateDesktop) {
+    await handleInstallDesktopAppUpdate();
+    return;
+  }
+
   applyingUpdate.value = true;
   autoRestartArmed = true;
   try {
     await app.applySystemUpdate({
       strategy: isBranchChannel.value ? 'git' : 'auto',
       rebuild_dashboard: isBranchChannel.value && rebuildDashboard.value,
-      // The UI drives the restart instead, because activating a new build also means relaunching
-      // the Desktop shell / reloading the web UI — not just the daemon.
+      // The UI drives the restart instead, because activating a new build also means upgrading
+      // or relaunching the Desktop shell / reloading the web UI — not just the daemon.
       auto_restart: false,
     });
     ensurePolling();
@@ -495,7 +557,18 @@ async function handleRestartDaemon() {
 
     await waitForDaemonReady(prevInstanceId, 15_000);
     await app.forceReconnect().catch(() => {});
-    await app.refreshUpdateStatus(true).catch(() => {});
+    await Promise.all([
+      app.refreshUpdateStatus(true).catch(() => {}),
+      inTauri && !isBranchChannel.value ? app.refreshDesktopAppUpdate(true).catch(() => {}) : Promise.resolve(null),
+    ]);
+
+    // If a newer Desktop App installer (`app-v*`) is available on Alpha, install and relaunch
+    // into the upgraded binary instead of restarting the stale Desktop executable.
+    if (inTauri && !isBranchChannel.value && app.desktopUpdateAvailable) {
+      restarting.value = false;
+      const handled = await handleInstallDesktopAppUpdate();
+      if (handled) return;
+    }
 
     // Relaunch Desktop app (or reload Web/Android UI) so the frontend activates cleanly too
     if (inTauri) {
@@ -566,28 +639,39 @@ function formatDate(iso?: string | null): string {
       <div class="hero-main">
         <div class="hero-copy">
           <div class="hero-eyebrow mono">
-            <template v-if="jobInProgress">UPDATING</template>
+            <template v-if="anyUpdateBusy">UPDATING</template>
             <template v-else-if="app.daemonRestartRequired">ALMOST DONE</template>
             <template v-else-if="app.updateAvailable">UPDATE AVAILABLE</template>
             <template v-else>SYSTEM STATUS</template>
           </div>
           <h2 class="hero-title">
-            <template v-if="jobInProgress">
+            <template v-if="desktopUpdating">
+              Installing Desktop {{ formatShortVersion(desktopCheck?.available_version ?? heroTargetVersion) }}
+            </template>
+            <template v-else-if="jobInProgress">
               Installing {{ formatShortVersion(check?.available_version ?? info?.version) }}
             </template>
             <template v-else-if="app.daemonRestartRequired">
               Update installed — restart to finish
             </template>
+            <template v-else-if="desktopOnlyUpdateAvailable">
+              Desktop {{ formatShortVersion(APP_VERSION) }} →
+              {{ formatShortVersion(desktopCheck?.available_version ?? APP_VERSION) }} available
+            </template>
             <template v-else-if="app.updateAvailable">
               {{ formatShortVersion(info?.version) }} →
-              {{ formatShortVersion(check?.available_version ?? info?.version) }} available
+              {{ formatShortVersion(heroTargetVersion) }} available
             </template>
             <template v-else>
               MetroDeck {{ formatShortVersion(info?.version ?? APP_VERSION) }} is up to date
             </template>
           </h2>
-          <p v-if="!jobInProgress" class="hero-sub">
-            {{ check?.status_message ?? 'Check for updates to see what is available.' }}
+          <p v-if="!anyUpdateBusy" class="hero-sub">
+            {{
+              desktopOnlyUpdateAvailable
+                ? desktopCheck?.status_message ?? 'A newer Desktop App build is ready to install.'
+                : check?.status_message ?? 'Check for updates to see what is available.'
+            }}
           </p>
           <div v-if="check?.checked_at" class="muted mono" style="font-size: 11px; margin-top: 6px">
             Last checked: {{ formatDate(check.checked_at) }} • source: {{ check.source }}
@@ -609,8 +693,13 @@ function formatDate(iso?: string | null): string {
       </div>
 
       <!-- A failed update must stay visible now that the activity log is gone -->
-      <p v-if="job?.state === 'failed'" class="hero-error">
-        {{ job.error || job.message || 'The update did not complete. Press Update to try again.' }}
+      <p v-if="desktopUpdateError || job?.state === 'failed'" class="hero-error">
+        {{
+          desktopUpdateError ||
+          job?.error ||
+          job?.message ||
+          'The update did not complete. Press Update to try again.'
+        }}
       </p>
 
       <!-- Optional build flag for branch channel -->
@@ -632,10 +721,10 @@ function formatDate(iso?: string | null): string {
           <span class="muted">{{ c.author }} · {{ c.date }}</span>
         </div>
       </div>
-      <div v-else-if="check?.release_notes" class="notes-panel">
+      <div v-else-if="check?.release_notes || desktopCheck?.release_notes" class="notes-panel">
         <div class="overline" style="margin-bottom: 8px">Release Notes</div>
         <div class="notes-md">
-          <AeMarkdown :text="check.release_notes" />
+          <AeMarkdown :text="check?.release_notes || desktopCheck?.release_notes || ''" />
         </div>
       </div>
     </section>

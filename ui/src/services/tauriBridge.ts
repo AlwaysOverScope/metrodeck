@@ -260,6 +260,51 @@ export async function restartDesktopApp(): Promise<void> {
   }
 }
 
+export interface DesktopAppUpdateStatus {
+  supported: boolean;
+  current_version: string;
+  available_version?: string | null;
+  update_available: boolean;
+  asset_name?: string | null;
+  asset_url?: string | null;
+  sha256?: string | null;
+  release_url?: string | null;
+  release_notes?: string | null;
+  auto_install_supported: boolean;
+  status_message: string;
+}
+
+export interface DesktopAppApplyResult {
+  ok: boolean;
+  action: 'installer_launched' | 'appimage_replaced' | 'installer_opened' | 'up_to_date' | string;
+  target_version?: string | null;
+  installer_path?: string | null;
+  will_exit: boolean;
+  message: string;
+}
+
+export async function checkDesktopAppUpdate(
+  releaseRepo?: string | null
+): Promise<DesktopAppUpdateStatus | null> {
+  if (!isTauriRuntime()) return null;
+  return await invoke<DesktopAppUpdateStatus>('check_desktop_app_update', {
+    releaseRepo: releaseRepo || null,
+  });
+}
+
+export async function applyDesktopAppUpdate(opts?: {
+  releaseRepo?: string | null;
+  targetVersion?: string | null;
+}): Promise<DesktopAppApplyResult> {
+  if (!isTauriRuntime()) {
+    throw new Error('Desktop app self-updater is only available in the native Desktop app.');
+  }
+  return await invoke<DesktopAppApplyResult>('apply_desktop_app_update', {
+    releaseRepo: opts?.releaseRepo || null,
+    targetVersion: opts?.targetVersion || null,
+  });
+}
+
 // Native Zero-Knowledge Bitwarden Secrets Manager (`bws://`) Client (works on Android & Desktop with zero CLI)
 export async function bwsNativeStatus(): Promise<
   import('@/types/protocol').BitwardenStatusResponse | null
