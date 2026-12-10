@@ -92,6 +92,19 @@ impl InvoiceLedger {
     /// Open or create a persistent SQLite WAL database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            bail!("refusing symlink database path '{}'", path.display());
+        }
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            if let Ok(meta) = std::fs::symlink_metadata(&sidecar)
+                && meta.file_type().is_symlink()
+            {
+                bail!("refusing symlink database sidecar '{}'", sidecar.display());
+            }
+        }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create ledger directory {}", parent.display()))?;
@@ -99,7 +112,7 @@ impl InvoiceLedger {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            if !path.exists() {
+            if std::fs::symlink_metadata(path).is_err() {
                 let _ = std::fs::OpenOptions::new()
                     .create_new(true)
                     .write(true)
@@ -114,10 +127,16 @@ impl InvoiceLedger {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::Permissions::from_mode(0o600);
-            let _ = std::fs::set_permissions(path, mode.clone());
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && !meta.file_type().is_symlink()
+            {
+                let _ = std::fs::set_permissions(path, mode.clone());
+            }
             for suffix in ["-wal", "-shm"] {
                 let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
-                if sidecar.exists() {
+                if let Ok(meta) = std::fs::symlink_metadata(&sidecar)
+                    && !meta.file_type().is_symlink()
+                {
                     let _ = std::fs::set_permissions(sidecar, mode.clone());
                 }
             }
@@ -511,4 +530,32 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<InvoiceRecord> {
 /// Round a floating-point monetary amount to 2 decimal places.
 pub fn round_currency(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn open_rejects_symlink_db_and_sidecar_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-invoice-sym-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("real.db");
+        std::fs::write(&target, b"").unwrap();
+
+        let sym_db = tmp.join("link.db");
+        symlink(&target, &sym_db).unwrap();
+        assert!(InvoiceLedger::open(&sym_db).is_err());
+
+        let normal_db = tmp.join("normal.db");
+        let sym_wal = tmp.join("normal.db-wal");
+        symlink(&target, &sym_wal).unwrap();
+        assert!(InvoiceLedger::open(&normal_db).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

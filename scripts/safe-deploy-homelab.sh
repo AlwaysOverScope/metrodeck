@@ -16,7 +16,7 @@ if [[ -z "${LIVE_BIN:-}" ]]; then
     LIVE_BIN="$(command -v metrodeck-daemon 2>/dev/null || command -v ae-daemon 2>/dev/null || echo "${HOME}/.local/bin/metrodeck-daemon")"
   fi
 fi
-PROFILE="${PROFILE:-debug}"
+PROFILE="${PROFILE:-release}"
 SKIP_TESTS="${SKIP_TESTS:-0}"
 
 cd "$ROOT_DIR"
@@ -42,14 +42,16 @@ fi
 
 SMOKE_PORT="${SMOKE_PORT:-18429}"
 echo "==> [3/5] Staging smoke test on ephemeral port ${SMOKE_PORT}..."
-SMOKE_DB="$(mktemp /tmp/mdt-smoke-XXXXXX.db)"
-SMOKE_LOG="$(mktemp /tmp/mdt-smoke-XXXXXX.log)"
+SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mdt-smoke-XXXXXX")"
+chmod 700 "$SMOKE_DIR"
+SMOKE_DB="${SMOKE_DIR}/smoke.db"
+SMOKE_LOG="${SMOKE_DIR}/smoke.log"
 "$NEW_BIN" --bind "127.0.0.1:${SMOKE_PORT}" --db "$SMOKE_DB" >"$SMOKE_LOG" 2>&1 &
 SMOKE_PID=$!
 cleanup_smoke() {
   kill "$SMOKE_PID" 2>/dev/null || true
   wait "$SMOKE_PID" 2>/dev/null || true
-  rm -f "$SMOKE_DB" "${SMOKE_DB}-wal" "${SMOKE_DB}-shm" "$SMOKE_LOG"
+  rm -rf "$SMOKE_DIR"
 }
 trap cleanup_smoke EXIT
 
@@ -114,11 +116,34 @@ mv -f "$STAGED_NEW" "$LIVE_BIN"
 systemctl --user restart "$SERVICE_NAME"
 
 echo "==> [5/5] Verifying live daemon health..."
+# Detect whether the live systemd unit runs with native PQ TLS 1.3 enabled so the health probe
+# uses https://127.0.0.1:8420 when TLS is active (honoring explicit HEALTH_SCHEME if set).
+LIVE_SCHEME="${HEALTH_SCHEME:-}"
+if [[ -z "$LIVE_SCHEME" ]]; then
+  UNIT_ENV="$(systemctl --user show -p Environment -p ExecStart --value "$SERVICE_NAME" 2>/dev/null || true)"
+  if echo "$UNIT_ENV" | grep -qE '(METRODECK_TLS_CERT|--tls-cert)'; then
+    LIVE_SCHEME="https"
+  else
+    LIVE_SCHEME="http"
+  fi
+fi
+
+probe_live_health() {
+  local base_http="http://127.0.0.1:8420"
+  local base_https="https://127.0.0.1:8420"
+  if [[ "$LIVE_SCHEME" == "https" ]]; then
+    curl -fsSk "${base_https}/health" 2>/dev/null || curl -fsSk "${base_https}/healthz" 2>/dev/null || true
+  else
+    curl -fsS "${base_http}/health" 2>/dev/null || curl -fsS "${base_http}/healthz" 2>/dev/null || \
+      curl -fsSk "${base_https}/health" 2>/dev/null || curl -fsSk "${base_https}/healthz" 2>/dev/null || true
+  fi
+}
+
 LIVE_OK=0
 LIVE_HEALTH=""
 for _ in $(seq 1 40); do
   if systemctl --user is-active --quiet "$SERVICE_NAME"; then
-    LIVE_HEALTH="$(curl -fsS http://127.0.0.1:8420/health 2>/dev/null || curl -fsS http://127.0.0.1:8420/healthz 2>/dev/null || true)"
+    LIVE_HEALTH="$(probe_live_health)"
     if [[ -n "$LIVE_HEALTH" ]]; then
       LIVE_OK=1
       break

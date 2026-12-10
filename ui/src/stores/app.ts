@@ -226,8 +226,39 @@ export interface QueuedPromptItem {
   created_at: string;
 }
 
+export interface PendingQuickSpawnIntent {
+  runtime: 'claude' | 'agy' | 'codex';
+  spicy?: boolean;
+}
+
 export const useAppStore = defineStore('app', () => {
   const settings = useSettingsStore();
+
+  const pendingQuickSpawnIntent = ref<PendingQuickSpawnIntent | null>(null);
+  const pendingVmTerminalHostId = ref<string | null>(null);
+
+  function requestQuickSpawn(runtime: 'claude' | 'agy' | 'codex', spicy = false) {
+    pendingQuickSpawnIntent.value = { runtime, spicy };
+  }
+
+  function consumeQuickSpawnIntent(): PendingQuickSpawnIntent | null {
+    const intent = pendingQuickSpawnIntent.value;
+    pendingQuickSpawnIntent.value = null;
+    return intent;
+  }
+
+  function requestOpenVmTerminal(hostId: string) {
+    const clean = hostId.trim();
+    if (clean) {
+      pendingVmTerminalHostId.value = clean;
+    }
+  }
+
+  function consumeOpenVmTerminalHostId(): string | null {
+    const hostId = pendingVmTerminalHostId.value;
+    pendingVmTerminalHostId.value = null;
+    return hostId;
+  }
 
   let inflightOidcRefresh: Promise<string | null> | null = null;
   const enrolledDeviceOrigins = new Set<string>();
@@ -4666,6 +4697,23 @@ export const useAppStore = defineStore('app', () => {
     return res;
   }
 
+  async function clearAllSignOutSensitiveState() {
+    if (isTauriRuntime()) {
+      await bwsNativeDisconnect().catch(() => null);
+    }
+    cloudSession.value = null;
+    desktopSetupMissing.value = false;
+    syncAuthExpired.value = false;
+    bitwardenStatus.value = null;
+    bitwardenSmSecrets.value = [];
+    onePasswordStatus.value = null;
+    hashiCorpVaultStatus.value = null;
+    projectSecrets.value = [];
+    integrations.value = [];
+    approvals.value = [];
+    await durableStorage.clearAllLocalData().catch(() => {});
+  }
+
   async function signOutAccount() {
     await revokeDeviceSession(settings.serverUrl).catch(() => {});
     clearAllDeviceSessions();
@@ -4681,11 +4729,8 @@ export const useAppStore = defineStore('app', () => {
     clearPendingPkce();
     clearPendingOAuthCallbackState();
     clearSavedInfraTokens();
-    cloudSession.value = null;
-    desktopSetupMissing.value = false;
-    syncAuthExpired.value = false;
     settings.clearAuthToken();
-    await durableStorage.clearAllLocalData().catch(() => {});
+    await clearAllSignOutSensitiveState();
 
     if (res?.profile) {
       if (accountProfileRes.value) {
@@ -5560,18 +5605,20 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  function signOutCloudSession() {
+  async function signOutCloudSession() {
+    await revokeDeviceSession(settings.serverUrl).catch(() => {});
+    clearAllDeviceSessions();
+    enrolledDeviceOrigins.clear();
     clearCloudSyncSession();
     clearPendingPkce();
     clearPendingOAuthCallbackState();
     clearSavedInfraTokens();
-    cloudSession.value = null;
-    desktopSetupMissing.value = false;
+    accountProfileRes.value = null;
     settings.setupComplete = false;
     settings.clearAuthToken();
     settings.setServerUrl('http://127.0.0.1:8420');
     syncEngine.stop();
-    void durableStorage.clearAllLocalData().catch(() => {});
+    await clearAllSignOutSensitiveState();
     addToast('info', 'Signed out', 'Sign in or scan a QR code to reconnect.');
   }
 
@@ -6320,6 +6367,12 @@ export const useAppStore = defineStore('app', () => {
     resolveLiveEndpointForInfra,
     isInfraReachableLocally,
     isCloudSyncMode,
+    pendingQuickSpawnIntent,
+    pendingVmTerminalHostId,
+    requestQuickSpawn,
+    consumeQuickSpawnIntent,
+    requestOpenVmTerminal,
+    consumeOpenVmTerminalHostId,
     setCloudSession,
     signOutCloudSession,
     hydrateFromCloudBundle,

@@ -551,6 +551,30 @@ pub async fn api_vscode_web_start(
         };
 
         let connection_token = generate_vscode_connection_token();
+        let token_file_path = data_dir.join(".connection-token");
+        let effective_token_file = if web_bin.kind != "code-server" {
+            crate::net_security::write_secret_file_atomic(
+                &token_file_path,
+                connection_token.as_bytes(),
+            )
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!("failed to write VS Code connection token file: {e}")
+                    })),
+                )
+            })?;
+            if web_bin.is_windows_binary {
+                to_windows_mixed_path(&token_file_path.to_string_lossy()).await
+            } else {
+                token_file_path.to_string_lossy().into_owned()
+            }
+        } else {
+            String::new()
+        };
+
         let mut cmd = Command::new(&web_bin.path);
         match web_bin.kind {
             "code-server" => {
@@ -571,8 +595,8 @@ pub async fn api_vscode_web_start(
                     "127.0.0.1",
                     "--port",
                     &port.to_string(),
-                    "--connection-token",
-                    &connection_token,
+                    "--connection-token-file",
+                    &effective_token_file,
                     "--server-data-dir",
                     &effective_data_dir,
                     "--telemetry-level",
@@ -587,8 +611,8 @@ pub async fn api_vscode_web_start(
                     "127.0.0.1",
                     "--port",
                     &port.to_string(),
-                    "--connection-token",
-                    &connection_token,
+                    "--connection-token-file",
+                    &effective_token_file,
                     "--accept-server-license-terms",
                     "--server-data-dir",
                     &effective_data_dir,

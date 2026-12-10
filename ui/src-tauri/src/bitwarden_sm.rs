@@ -23,7 +23,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -508,13 +508,32 @@ impl Drop for DecryptedBwsSecret {
 struct CachedBwsSecrets {
     fetched_at: Instant,
     server_url: String,
+    token_sha256: [u8; 32],
     items: Vec<DecryptedBwsSecret>,
+}
+
+impl Drop for CachedBwsSecrets {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.token_sha256);
+    }
 }
 
 static SECRETS_CACHE: OnceLock<Mutex<Option<CachedBwsSecrets>>> = OnceLock::new();
 
 fn secrets_cache() -> &'static Mutex<Option<CachedBwsSecrets>> {
     SECRETS_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn token_fingerprint(access_token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(access_token.trim().as_bytes());
+    hasher.finalize().into()
+}
+
+fn cache_matches(cached: &CachedBwsSecrets, cfg: &StoredBwsConfig, token_hash: &[u8; 32]) -> bool {
+    cached.server_url == cfg.server_url
+        && cached.token_sha256 == *token_hash
+        && cached.fetched_at.elapsed() < SECRETS_CACHE_TTL
 }
 
 fn invalidate_secrets_cache() {
@@ -526,10 +545,20 @@ fn invalidate_secrets_cache() {
 async fn fetch_decrypted_secrets(
     cfg: &StoredBwsConfig,
 ) -> Result<Vec<DecryptedBwsSecret>, String> {
-    if let Ok(guard) = secrets_cache().lock() {
-        if let Some(ref cached) = *guard {
-            if cached.server_url == cfg.server_url && cached.fetched_at.elapsed() < SECRETS_CACHE_TTL {
-                return Ok(cached.items.clone());
+    fetch_decrypted_secrets_inner(cfg, false).await
+}
+
+async fn fetch_decrypted_secrets_inner(
+    cfg: &StoredBwsConfig,
+    bypass_cache: bool,
+) -> Result<Vec<DecryptedBwsSecret>, String> {
+    let token_hash = token_fingerprint(&cfg.access_token);
+    if !bypass_cache {
+        if let Ok(guard) = secrets_cache().lock() {
+            if let Some(ref cached) = *guard {
+                if cache_matches(cached, cfg, &token_hash) {
+                    return Ok(cached.items.clone());
+                }
             }
         }
     }
@@ -606,6 +635,7 @@ async fn fetch_decrypted_secrets(
         *guard = Some(CachedBwsSecrets {
             fetched_at: Instant::now(),
             server_url: cfg.server_url.clone(),
+            token_sha256: token_hash,
             items: out.clone(),
         });
     }
@@ -849,8 +879,10 @@ pub async fn bws_native_configure(
         access_token: final_token,
     };
 
-    // Verify token & decrypt organization secrets immediately before persisting
-    let list = fetch_decrypted_secrets(&candidate).await?;
+    // Always invalidate & bypass cache so rotating/replacing an access_token verifies live
+    // against the Bitwarden server before persisting.
+    invalidate_secrets_cache();
+    let list = fetch_decrypted_secrets_inner(&candidate, true).await?;
     save_stored_config(&app, &candidate)?;
 
     Ok(BwsNativeStatus {
@@ -1256,5 +1288,42 @@ mod tests {
         secure_delete_file(&f);
         assert!(!f.exists(), "secure_delete_file must remove .bws_device_key");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secrets_cache_is_keyed_by_server_url_and_token_sha256() {
+        let cfg_a = StoredBwsConfig {
+            server_url: "https://vault.bitwarden.com".to_string(),
+            access_token: "0.id-a.secret-a:AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
+        };
+        let cfg_b = StoredBwsConfig {
+            server_url: "https://vault.bitwarden.com".to_string(),
+            access_token: "0.id-b.secret-b:BBBBBBBBBBBBBBBBBBBBBB==".to_string(),
+        };
+        let cfg_eu = StoredBwsConfig {
+            server_url: "https://vault.bitwarden.eu".to_string(),
+            access_token: cfg_a.access_token.clone(),
+        };
+
+        let hash_a = token_fingerprint(&cfg_a.access_token);
+        let hash_b = token_fingerprint(&cfg_b.access_token);
+        assert_ne!(hash_a, hash_b);
+
+        let entry = CachedBwsSecrets {
+            fetched_at: Instant::now(),
+            server_url: cfg_a.server_url.clone(),
+            token_sha256: hash_a,
+            items: vec![],
+        };
+
+        assert!(cache_matches(&entry, &cfg_a, &hash_a));
+        assert!(
+            !cache_matches(&entry, &cfg_b, &hash_b),
+            "rotated access_token on the same server_url must never hit stale cache"
+        );
+        assert!(
+            !cache_matches(&entry, &cfg_eu, &hash_a),
+            "different server_url must never hit cache"
+        );
     }
 }

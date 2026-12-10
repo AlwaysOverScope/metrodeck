@@ -614,59 +614,212 @@ pub fn safe_extract_zip(
     verify_extracted_dir_clean(extract_dir, max_total_bytes)
 }
 
-/// Inspect a `.tar.gz` archive via `tar -tvzf` BEFORE extraction to block path traversal,
-/// symlinks (`l`), hardlinks (`h`), special device/FIFO nodes (`c`/`b`/`p`), and bombs.
+/// Validate a single tar entry path (rejecting traversal, absolute paths, drive prefixes,
+/// NUL, and CR/LF control characters).
+fn validate_tar_entry_path(entry_path: &str) -> Result<(), String> {
+    if entry_path.is_empty()
+        || entry_path.starts_with('/')
+        || entry_path.starts_with('\\')
+        || entry_path.contains('\0')
+        || entry_path.contains('\n')
+        || entry_path.contains('\r')
+        || (entry_path.len() >= 2 && entry_path.as_bytes()[1] == b':')
+        || entry_path.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(format!("refusing unsafe tar archive entry '{entry_path}'"));
+    }
+    Ok(())
+}
+
+/// Validate GNU (6-column) AND BSD/macOS (9-column) `tar -tvzf` output cross-checked against
+/// `tar -tzf` output: strictly allows only regular files (`-`) and directories (`d`), rejects
+/// symlinks/hardlinks/devices/FIFOs, rejects newline-filename line desync, and fails closed
+/// on any unparseable entry or cumulative uncompressed size exceeding `max_total_bytes`.
+pub(crate) fn validate_tar_listing_outputs(
+    tv_stdout: &str,
+    tz_stdout: &str,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let tv_lines: Vec<&str> = tv_stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let tz_lines: Vec<&str> = tz_stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    if tv_lines.len() != tz_lines.len() {
+        return Err(format!(
+            "tar archive listing mismatch (tv={} vs tz={}); possible newline filename or corrupt archive",
+            tv_lines.len(),
+            tz_lines.len()
+        ));
+    }
+
+    let mut total_bytes: u64 = 0;
+    for (tv_raw, tz_path) in tv_lines.iter().zip(tz_lines.iter()) {
+        let trimmed = tv_raw.trim_start();
+        let first = trimmed.chars().next().unwrap_or('?');
+        // Allow ONLY regular files (`-`) and directories (`d`). Reject `l`, `h`, `c`, `b`, `p`, etc.
+        if first != '-' && first != 'd' {
+            return Err(format!(
+                "refusing non-regular/non-dir entry in tar archive: '{trimmed}'"
+            ));
+        }
+
+        validate_tar_entry_path(tz_path)?;
+
+        // Ensure `tv_line` ends with the exact `tz_path` (blocks ` -> symlink` / ` link to ...`).
+        let prefix = trimmed.strip_suffix(tz_path).ok_or_else(|| {
+            format!("refusing tar entry with link/suffix mismatch: '{trimmed}'")
+        })?;
+        if !prefix.ends_with(char::is_whitespace) {
+            return Err(format!(
+                "refusing malformed tar listing line: '{trimmed}'"
+            ));
+        }
+        let meta_cols: Vec<&str> = prefix.split_whitespace().collect();
+        // GNU tar: `perms owner/group size YYYY-MM-DD HH:MM` (5 metadata columns)
+        // BSD/macOS tar: `perms links owner group size Mon DD HH:MM` (8 metadata columns)
+        let size_str = if meta_cols.len() == 5 {
+            meta_cols[2]
+        } else if meta_cols.len() >= 8 && meta_cols[1].parse::<u64>().is_ok() {
+            meta_cols[4]
+        } else {
+            return Err(format!(
+                "refusing tar entry with unrecognized metadata column layout ({} cols): '{trimmed}'",
+                meta_cols.len()
+            ));
+        };
+        let sz = size_str.parse::<u64>().map_err(|_| {
+            format!("refusing tar entry with unparseable size '{size_str}': '{trimmed}'")
+        })?;
+        total_bytes = total_bytes.saturating_add(sz);
+        if total_bytes > max_total_bytes {
+            return Err(format!(
+                "tar archive uncompressed size ({total_bytes} bytes) exceeds cap ({max_total_bytes} bytes)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Safely extract a `.tar.gz` archive into `extract_dir`, rejecting path traversal, absolute
+/// paths, newline filenames, symlinks/hardlinks/devices/FIFOs, and archive bombs exceeding
+/// `max_total_bytes` BEFORE writing to disk.
 pub fn safe_extract_tar_gz(
     archive_path: &Path,
     extract_dir: &Path,
     max_total_bytes: u64,
 ) -> Result<(), String> {
-    let list_out = std::process::Command::new("tar")
+    // Primary path: Python 3 stdlib `tarfile` parses binary tar headers directly (immune to
+    // GNU vs BSD/macOS column differences and newline filenames) and enforces a streaming byte cap.
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-c",
+                concat!(
+                    "import os, stat, sys, tarfile\n",
+                    "src, dst = sys.argv[1], os.path.realpath(sys.argv[2])\n",
+                    "cap = int(sys.argv[3])\n",
+                    "os.makedirs(dst, exist_ok=True)\n",
+                    "with tarfile.open(src, 'r:gz') as tf:\n",
+                    "    members = tf.getmembers()\n",
+                    "    declared = 0\n",
+                    "    for m in members:\n",
+                    "        if not (m.isreg() or m.isdir()):\n",
+                    "            raise SystemExit(f'forbidden tar entry type: {m.name}')\n",
+                    "        name = m.name\n",
+                    "        if not name or '\\x00' in name or '\\n' in name or '\\r' in name:\n",
+                    "            raise SystemExit('unsafe tar entry name')\n",
+                    "        if name.startswith(('/', '\\\\')) or (len(name) >= 2 and name[1] == ':'):\n",
+                    "            raise SystemExit(f'absolute tar entry: {name}')\n",
+                    "        if '..' in name.replace('\\\\', '/').split('/'):\n",
+                    "            raise SystemExit(f'path traversal tar entry: {name}')\n",
+                    "        if m.size < 0:\n",
+                    "            raise SystemExit('negative tar member size')\n",
+                    "        declared += m.size\n",
+                    "        if declared > cap:\n",
+                    "            raise SystemExit('tar bomb: declared size exceeds cap')\n",
+                    "    written = 0\n",
+                    "    for m in members:\n",
+                    "        target = os.path.realpath(os.path.join(dst, m.name))\n",
+                    "        if not (target == dst or target.startswith(dst + os.sep)):\n",
+                    "            raise SystemExit(f'tar entry escaped root: {m.name}')\n",
+                    "        if os.path.lexists(target) and os.path.islink(target):\n",
+                    "            raise SystemExit(f'refusing symlink target: {m.name}')\n",
+                    "        if m.isdir():\n",
+                    "            os.makedirs(target, exist_ok=True)\n",
+                    "        else:\n",
+                    "            os.makedirs(os.path.dirname(target), exist_ok=True)\n",
+                    "            fi = tf.extractfile(m)\n",
+                    "            if fi is None:\n",
+                    "                raise SystemExit(f'cannot read regular member: {m.name}')\n",
+                    "            with fi, open(target, 'wb') as fo:\n",
+                    "                while True:\n",
+                    "                    chunk = fi.read(65536)\n",
+                    "                    if not chunk:\n",
+                    "                        break\n",
+                    "                    written += len(chunk)\n",
+                    "                    if written > cap:\n",
+                    "                        raise SystemExit('tar bomb: extracted bytes exceed cap')\n",
+                    "                    fo.write(chunk)\n",
+                    "            mode = 0o755 if (m.mode & 0o111) else 0o644\n",
+                    "            os.chmod(target, mode)\n"
+                ),
+            ])
+            .arg(archive_path)
+            .arg(extract_dir)
+            .arg(max_total_bytes.to_string())
+            .output()
+            .map_err(|e| format!("python3 safe tar.gz extract failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "safe tar.gz extraction rejected archive: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        return verify_extracted_dir_clean(extract_dir, max_total_bytes);
+    }
+
+    // Fallback when python3 is unavailable: cross-check `tar -tvzf` and `tar -tzf` (GNU & BSD/macOS safe).
+    let list_tv = std::process::Command::new("tar")
         .arg("-tvzf")
         .arg(archive_path)
         .output()
         .map_err(|e| format!("tar -tvzf failed: {e}"))?;
-    if !list_out.status.success() {
+    if !list_tv.status.success() {
         return Err(format!(
-            "tar listing failed: {}",
-            String::from_utf8_lossy(&list_out.stderr).trim()
+            "tar listing (-tvzf) failed: {}",
+            String::from_utf8_lossy(&list_tv.stderr).trim()
         ));
     }
-    let mut total_bytes: u64 = 0;
-    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let first = trimmed.chars().next().unwrap_or('?');
-        if matches!(first, 'l' | 'h' | 'c' | 'b' | 'p') {
-            return Err(format!(
-                "refusing symlink/hardlink/special entry in tar archive: '{trimmed}'"
-            ));
-        }
-        // Standard `tar -tvzf` format: `perms owner/group size date time path...`
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() >= 6 {
-            if let Ok(sz) = cols[2].parse::<u64>() {
-                total_bytes = total_bytes.saturating_add(sz);
-                if total_bytes > max_total_bytes {
-                    return Err(format!(
-                        "tar archive uncompressed size ({total_bytes} bytes) exceeds cap ({max_total_bytes} bytes)"
-                    ));
-                }
-            }
-            let entry_path = cols[5..].join(" ");
-            if entry_path.starts_with('/')
-                || entry_path.starts_with('\\')
-                || entry_path.contains('\0')
-                || entry_path.split(['/', '\\']).any(|seg| seg == "..")
-                || entry_path.contains(" -> ")
-                || entry_path.contains(" link to ")
-            {
-                return Err(format!("refusing unsafe tar archive entry '{entry_path}'"));
-            }
-        }
+    let list_tz = std::process::Command::new("tar")
+        .arg("-tzf")
+        .arg(archive_path)
+        .output()
+        .map_err(|e| format!("tar -tzf failed: {e}"))?;
+    if !list_tz.status.success() {
+        return Err(format!(
+            "tar listing (-tzf) failed: {}",
+            String::from_utf8_lossy(&list_tz.stderr).trim()
+        ));
     }
+    validate_tar_listing_outputs(
+        &String::from_utf8_lossy(&list_tv.stdout),
+        &String::from_utf8_lossy(&list_tz.stdout),
+        max_total_bytes,
+    )?;
     let status = std::process::Command::new("tar")
         .arg("--no-same-owner")
         .arg("--no-same-permissions")
@@ -855,5 +1008,29 @@ mod tests {
         assert!(validate_zip_archive_bytes(&build_zip("/etc/passwd", b"x", regular_attr), 1024).is_err());
         assert!(validate_zip_archive_bytes(&build_zip("link", b"/etc/passwd", symlink_attr), 1024).is_err());
         assert!(validate_zip_archive_bytes(&build_zip("big", &[0u8; 2048], regular_attr), 1024).is_err());
+    }
+
+    #[test]
+    fn tar_listing_validator_handles_gnu_bsd_and_blocks_symlinks_newlines_and_bombs() {
+        // GNU 6-column format
+        let gnu_tv = "-rwxr-xr-x user/group 512 2026-12-09 10:00 bin/mdt\ndrwxr-xr-x user/group 0 2026-12-09 10:00 bin/\n";
+        let gnu_tz = "bin/mdt\nbin/\n";
+        assert!(validate_tar_listing_outputs(gnu_tv, gnu_tz, 1024).is_ok());
+        assert!(validate_tar_listing_outputs(gnu_tv, gnu_tz, 256).is_err());
+
+        // BSD/macOS 9-column format
+        let bsd_tv = "-rwxr-xr-x  0 root   wheel    512 Dec  9 10:00 bin/mdt\ndrwxr-xr-x  0 root   wheel      0 Dec  9 10:00 bin/\n";
+        let bsd_tz = "bin/mdt\nbin/\n";
+        assert!(validate_tar_listing_outputs(bsd_tv, bsd_tz, 1024).is_ok());
+        assert!(validate_tar_listing_outputs(bsd_tv, bsd_tz, 256).is_err());
+
+        // BSD symlink / traversal / newline filename mismatch must all fail closed
+        let bsd_sym = "lrwxr-xr-x  0 root   wheel      0 Dec  9 10:00 bin/pwn -> /etc/passwd\n";
+        assert!(validate_tar_listing_outputs(bsd_sym, "bin/pwn\n", 1024).is_err());
+        let bsd_trav = "-rwxr-xr-x  0 root   wheel     10 Dec  9 10:00 ../evil\n";
+        assert!(validate_tar_listing_outputs(bsd_trav, "../evil\n", 1024).is_err());
+        let nl_tv = "-rw-r--r-- user/group 10 2026-12-09 10:00 a\n../evil\n";
+        let nl_tz = "a\n../evil\n";
+        assert!(validate_tar_listing_outputs(nl_tv, nl_tz, 1024).is_err());
     }
 }

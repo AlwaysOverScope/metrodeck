@@ -946,10 +946,16 @@ impl HybridPqEnvelopeProvider {
         cek.zeroize();
         let key = LessSafeKey::new(unbound);
         let mut buf = ciphertext.to_vec();
-        let pt = key
-            .open_in_place(Nonce::assume_unique_for_key(nonce_arr), Aad::from(aad), &mut buf)
-            .map_err(|_| VaultError::AuthenticationFailed)?;
-        Ok(pt.to_vec())
+        let res = match key.open_in_place(
+            Nonce::assume_unique_for_key(nonce_arr),
+            Aad::from(aad),
+            &mut buf,
+        ) {
+            Ok(pt) => Ok(pt.to_vec()),
+            Err(_) => Err(VaultError::AuthenticationFailed),
+        };
+        buf.zeroize();
+        res
     }
 }
 
