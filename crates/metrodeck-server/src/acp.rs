@@ -385,6 +385,21 @@ impl AcpManager {
         handle.live.lock().await.pending_permission.is_some()
     }
 
+    /// OS pid of the live ACP child, for walking the background work it has spawned.
+    ///
+    /// Worth having because the child PERSISTS across turns — it is started lazily on the first
+    /// prompt and only exits on failure, a timeout recycle, or `close_session`. So a shell it
+    /// launched in one turn is still its descendant afterwards, which is the only handle on ACP
+    /// background shells: the tmux collector walks pane pids, and an ACP session has no pane.
+    pub async fn child_pid(&self, agent_id: &str) -> Option<u32> {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        let handle = handle?;
+        if handle.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        handle.child.lock().await.id()
+    }
+
     /// Align the live ACP status with an authoritative decision made by the turn runner, so the
     /// in-memory stream and SQLite can never report different states for the same agent.
     pub async fn set_live_status(&self, agent_id: &str, status: EntityStatus) {
