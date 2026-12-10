@@ -108,6 +108,7 @@ defineExpose({
     <div
       v-for="(item, itemIdx) in items"
       :key="item.id"
+      :data-turn-id="item.id"
       class="t3-turn"
       :class="
         item.specialMessage
