@@ -1009,10 +1009,8 @@ onUnmounted(() => {
                   type="button"
                   class="ae-btn ae-btn--primary ae-btn--sm"
                   @click="
-                    router.push({
-                      path: '/',
-                      query: { openVmTerminal: res.metadata?.host_id || res.target },
-                    })
+                    app.requestOpenVmTerminal(res.metadata?.host_id || res.target);
+                    router.push({ path: '/' });
                   "
                 >
                   Terminal

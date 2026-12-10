@@ -450,6 +450,13 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
 
     let infras_root = src_dir.join("infras");
     if let Ok(entries) = std::fs::read_dir(&infras_root) {
+        let local_infras: std::collections::HashMap<String, ManagedInfraSpec> = state
+            .store
+            .list_managed_infras()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| (i.id.clone(), i))
+            .collect();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -461,6 +468,15 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
                         if *del_at >= spec.updated_at {
                             continue;
                         }
+                    }
+                    if let Some(local) = local_infras.get(&spec.id) {
+                        spec.compute_policy = local.compute_policy.clone();
+                        if infra_endpoint_origin_changed(local, &spec) {
+                            crate::infra_registry::delete_infra_token(state, &spec.id);
+                        }
+                    } else {
+                        spec.compute_policy.allow_direct_ssh = false;
+                        spec.compute_policy.allow_container_network = false;
                     }
                     spec.has_credentials =
                         crate::infra_registry::load_infra_token(state, &spec.id).is_some();
@@ -772,6 +788,38 @@ async fn run_homelab_peer_sync(
 
 const GOOGLE_DRIVE_BUNDLE_NAME: &str = "metrodeck-portable-bundle.json";
 
+const MAX_DRIVE_LIST_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DRIVE_BUNDLE_JSON_BYTES: usize = 32 * 1024 * 1024;
+
+/// Returns `true` if a remote sync update changes the primary endpoint origin or introduces any
+/// new secondary endpoint origin not already present on the local `ManagedInfraSpec`.
+fn infra_endpoint_origin_changed(local: &ManagedInfraSpec, remote: &ManagedInfraSpec) -> bool {
+    if crate::net_security::endpoint_origin_changed(
+        Some(local.endpoint.as_str()),
+        Some(remote.endpoint.as_str()),
+    ) {
+        return true;
+    }
+    let mut local_origins = std::collections::HashSet::new();
+    if let Some(o) = crate::net_security::normalize_endpoint_origin(&local.endpoint) {
+        local_origins.insert(o);
+    }
+    for ep in &local.endpoints {
+        if let Some(o) = crate::net_security::normalize_endpoint_origin(&ep.url) {
+            local_origins.insert(o);
+        }
+    }
+    for ep in &remote.endpoints {
+        let Some(o) = crate::net_security::normalize_endpoint_origin(&ep.url) else {
+            return true;
+        };
+        if !local_origins.contains(&o) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Bidirectional Last-Write-Wins (LWW) merge of a remote `SetupSyncBundle` (e.g. pushed by Android
 /// in Serverless Cloud Mode) into this host's SQLite store & workspace markdown notes.
 /// Returns `(merged_projects, merged_tasks, merged_infras, merged_notes)`.
@@ -919,6 +967,25 @@ pub fn merge_remote_sync_bundle(
             None => true,
         };
         if should_apply {
+            if let Some(local) = local_infras.get(&infra.id) {
+                // Security (SRV-R4-H9): Always preserve local compute_policy (Kill Switch,
+                // allow_direct_ssh, allow_container_network) so a remote sync bundle can never
+                // disengage the local Kill Switch or widen compute execution privileges.
+                infra.compute_policy = local.compute_policy.clone();
+                // Wipe local vaulted infra token if the endpoint origin changed so credentials
+                // cannot be redirected to a different host/scheme/port.
+                if infra_endpoint_origin_changed(local, &infra) {
+                    tracing::warn!(
+                        infra_id = %infra.id,
+                        "Managed infra endpoint origin changed in remote sync bundle; wiping local vaulted infra token"
+                    );
+                    crate::infra_registry::delete_infra_token(state, &infra.id);
+                }
+            } else {
+                // Brand-new synced infras start fail-closed for elevated compute privileges.
+                infra.compute_policy.allow_direct_ssh = false;
+                infra.compute_policy.allow_container_network = false;
+            }
             infra.has_credentials =
                 crate::infra_registry::resolve_infra_auth_token(state, &infra).is_some();
             if state.store.upsert_managed_infra(infra).is_ok() {
@@ -1154,9 +1221,12 @@ fn bundle_ids_newest_first(listing: &Value) -> Vec<String> {
         .map(|fs| {
             fs.iter()
                 .filter_map(|f| {
-                    let id = f.get("id")?.as_str()?.to_string();
+                    let id = f.get("id")?.as_str()?;
+                    let valid_id = crate::net_security::validate_url_path_segment("drive_file_id", id)
+                        .ok()?
+                        .to_string();
                     let modified = f.get("modifiedTime").and_then(Value::as_str).unwrap_or("").to_string();
-                    Some((id, modified))
+                    Some((valid_id, modified))
                 })
                 .collect()
         })
@@ -1234,9 +1304,11 @@ async fn run_google_drive_sync(
             "Google Drive list returned HTTP {st}; sync aborted to avoid creating a duplicate bundle"
         ));
     }
-    let listing: Value = list_resp
-        .json()
-        .await
+    let list_bytes =
+        crate::net_security::read_bounded_response_bytes(list_resp, MAX_DRIVE_LIST_JSON_BYTES)
+            .await
+            .map_err(|e| format!("Google Drive list response read failed; sync aborted: {e}"))?;
+    let listing: Value = serde_json::from_slice(&list_bytes)
         .map_err(|e| format!("Google Drive list returned invalid JSON; sync aborted: {e}"))?;
     let remote_ids = bundle_ids_newest_first(&listing);
     if remote_ids.len() > 1 {
@@ -1250,7 +1322,9 @@ async fn run_google_drive_sync(
     //     overwritten. Any download failure aborts the push.
     let mut file_id: Option<String> = None;
     for fid in &remote_ids {
-        let dl_url = format!("https://www.googleapis.com/drive/v3/files/{fid}?alt=media");
+        let valid_fid = crate::net_security::validate_url_path_segment("drive_file_id", fid)
+            .map_err(|e| format!("invalid Google Drive file_id: {e}"))?;
+        let dl_url = format!("https://www.googleapis.com/drive/v3/files/{valid_fid}?alt=media");
         let dl_resp = drive_get_with_refresh(state, &client, &dl_url, &mut access_token)
             .await
             .map_err(|e| format!("Google Drive download failed; sync aborted before pushing: {e}"))?;
@@ -1263,9 +1337,13 @@ async fn run_google_drive_sync(
                 "Google Drive download returned HTTP {st}; sync aborted before pushing"
             ));
         }
-        let raw_bundle: Value = dl_resp
-            .json()
-            .await
+        let dl_bytes = crate::net_security::read_bounded_response_bytes(
+            dl_resp,
+            MAX_DRIVE_BUNDLE_JSON_BYTES,
+        )
+        .await
+        .map_err(|e| format!("Google Drive bundle download too large or failed; sync aborted: {e}"))?;
+        let raw_bundle: Value = serde_json::from_slice(&dl_bytes)
             .map_err(|e| format!("Google Drive bundle is not valid JSON; sync aborted before pushing: {e}"))?;
         let (remote_bundle, from_ver) = crate::account_sync::migrate_setup_sync_bundle(raw_bundle)
             .map_err(|e| format!("Google Drive bundle schema migration failed: {e}"))?;
@@ -1297,8 +1375,10 @@ async fn run_google_drive_sync(
     // 2. Upload or update the bundle JSON inside `appDataFolder` (with 401 token refresh + 404 stale-id fallback)
     let mut saved_id: Option<String> = None;
     if let Some(fid) = file_id {
+        let valid_fid = crate::net_security::validate_url_path_segment("drive_file_id", &fid)
+            .map_err(|e| format!("invalid Google Drive file_id: {e}"))?;
         let patch_url = format!(
-            "https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=media"
+            "https://www.googleapis.com/upload/drive/v3/files/{valid_fid}?uploadType=media"
         );
         let mut resp = client
             .patch(&patch_url)
@@ -1341,7 +1421,7 @@ async fn run_google_drive_sync(
     let saved_id = if let Some(fid) = saved_id {
         fid
     } else {
-        let boundary = "ae_drive_boundary_7f9a2b";
+        let boundary = format!("ae_drive_boundary_{}", uuid::Uuid::new_v4().simple());
         let meta = json!({
             "name": GOOGLE_DRIVE_BUNDLE_NAME,
             "parents": ["appDataFolder"],
@@ -1388,9 +1468,16 @@ async fn run_google_drive_sync(
                 format!("Saved secret-free bundle locally (Google Drive create returned HTTP {st}: {err_txt})"),
             ));
         }
-        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+        let body_bytes = crate::net_security::read_bounded_response_bytes(
+            resp,
+            MAX_DRIVE_LIST_JSON_BYTES,
+        )
+        .await
+        .unwrap_or_default();
+        let body = serde_json::from_slice::<Value>(&body_bytes).unwrap_or(Value::Null);
         body.get("id")
             .and_then(|v| v.as_str())
+            .and_then(|id| crate::net_security::validate_url_path_segment("drive_file_id", id).ok())
             .unwrap_or("appdata-bundle")
             .to_string()
     };
@@ -1443,14 +1530,21 @@ async fn restore_from_google_drive(
                     .map_err(|e| format!("Google Drive list retry failed: {e}"))?;
             }
         }
-        let val = resp.json::<Value>().await.map_err(|e| e.to_string())?;
+        let val_bytes = crate::net_security::read_bounded_response_bytes(
+            resp,
+            MAX_DRIVE_LIST_JSON_BYTES,
+        )
+        .await?;
+        let val: Value = serde_json::from_slice(&val_bytes).map_err(|e| e.to_string())?;
         val.pointer("/files/0/id")
             .and_then(|v| v.as_str())
             .map(String::from)
             .ok_or_else(|| "No MetroDeck sync bundle found in Google Drive appDataFolder".to_string())?
     };
 
-    let dl_url = format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media");
+    let valid_file_id =
+        crate::net_security::validate_url_path_segment("drive_file_id", &file_id)?;
+    let dl_url = format!("https://www.googleapis.com/drive/v3/files/{valid_file_id}?alt=media");
     let mut resp = client
         .get(&dl_url)
         .bearer_auth(&access_token)
@@ -1473,9 +1567,12 @@ async fn restore_from_google_drive(
     if !resp.status().is_success() {
         return Err(format!("Google Drive download returned HTTP {}", resp.status()));
     }
-    let raw_bundle: Value = resp
-        .json()
-        .await
+    let dl_bytes = crate::net_security::read_bounded_response_bytes(
+        resp,
+        MAX_DRIVE_BUNDLE_JSON_BYTES,
+    )
+    .await?;
+    let raw_bundle: Value = serde_json::from_slice(&dl_bytes)
         .map_err(|e| format!("invalid Google Drive sync bundle JSON: {e}"))?;
     let (bundle, _from_ver) = crate::account_sync::migrate_setup_sync_bundle(raw_bundle)?;
 
@@ -1510,10 +1607,30 @@ pub async fn execute_storage_sync(
                 .map_err(|e| format!("invalid replicated_dir: {e}"))?;
             let dir = PathBuf::from(target);
             let n = export_portable_tree(state, &dir)?;
-            if state.config.db_path.is_file() {
+            let copy_raw_db = std::env::var("METRODECK_REPLICATED_DIR_COPY_RAW_DB")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            let db_note = if copy_raw_db && state.config.db_path.is_file() {
                 let dst_db = dir.join("metrodeck-snapshot.db");
-                let _ = std::fs::copy(&state.config.db_path, &dst_db);
-            }
+                match std::fs::read(&state.config.db_path) {
+                    Ok(bytes) => {
+                        if let Err(e) =
+                            crate::net_security::write_secret_file_atomic(&dst_db, &bytes)
+                        {
+                            tracing::warn!(error = %e, "Failed atomic 0600 SQLite snapshot write to ReplicatedDir");
+                            ""
+                        } else {
+                            " + 0600 DB snapshot"
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Failed reading SQLite DB for ReplicatedDir snapshot");
+                        ""
+                    }
+                }
+            } else {
+                ""
+            };
             let e2ee_note = if cfg.include_e2ee_vault {
                 match crate::secrets::sync_e2ee_envelopes_with_dir(state, &dir) {
                     Ok((total, pulled)) => {
@@ -1527,7 +1644,7 @@ pub async fn execute_storage_sync(
             (
                 n,
                 format!(
-                    "Tier 2 NAS/Folder: mirrored {n} portable files + DB snapshot{e2ee_note} to {}",
+                    "Tier 2 NAS/Folder: mirrored {n} portable files{db_note}{e2ee_note} to {}",
                     dir.display()
                 ),
             )
@@ -1745,15 +1862,20 @@ async fn fetch_google_drive_modified_time(
     cfg: &StorageBackendConfig,
 ) -> Option<String> {
     let fid = cfg.google_drive_file_id.as_deref()?;
+    let valid_fid = crate::net_security::validate_url_path_segment("drive_file_id", fid).ok()?;
     let token = crate::account_sync::load_fresh_google_drive_token(state, false).await?;
     let client =
         crate::net_security::build_remote_http_client(std::time::Duration::from_secs(8)).ok()?;
-    let url = format!("https://www.googleapis.com/drive/v3/files/{fid}?fields=modifiedTime");
+    let url = format!("https://www.googleapis.com/drive/v3/files/{valid_fid}?fields=modifiedTime");
     let resp = client.get(&url).bearer_auth(&token).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let val = resp.json::<Value>().await.ok()?;
+    let bytes =
+        crate::net_security::read_bounded_response_bytes(resp, MAX_DRIVE_LIST_JSON_BYTES)
+            .await
+            .ok()?;
+    let val = serde_json::from_slice::<Value>(&bytes).ok()?;
     val.get("modifiedTime")
         .and_then(|v| v.as_str())
         .map(String::from)
@@ -2539,6 +2661,97 @@ mod tests {
         sanitize_imported_integration(&mut synced_intg);
         assert!(!synced_intg.metadata.contains_key("custom_login_argv"));
         assert_eq!(synced_intg.cli_binary.as_deref(), Some("gh"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_remote_sync_bundle_preserves_local_compute_policy_and_wipes_token_on_origin_change() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-sync-r4-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let t0 = Utc::now() - chrono::Duration::minutes(5);
+        let t1 = Utc::now() + chrono::Duration::minutes(5);
+        let mut local_policy = metrodeck_protocol::ComputeHostPolicy::default();
+        local_policy.kill_switch_engaged = true;
+        local_policy.allow_direct_ssh = false;
+        local_policy.allow_container_network = false;
+
+        let local_infra = ManagedInfraSpec {
+            id: "infra-homelab".into(),
+            name: "Homelab".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
+            endpoint: "https://homelab.example.com:8430".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: metrodeck_protocol::InfraAuthMode::PairingToken,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            strict_mode: false,
+            version: None,
+            has_credentials: true,
+            health: metrodeck_protocol::HealthState::Healthy,
+            setup_state: Some(metrodeck_protocol::InfraSetupState::Ready),
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            last_seen_at: Some(t0),
+            tags: vec![],
+            metadata: Default::default(),
+            compute_policy: local_policy,
+            created_at: t0,
+            updated_at: t0,
+        };
+        state.store.upsert_managed_infra(local_infra.clone()).unwrap();
+        crate::infra_registry::save_infra_token(&state, "infra-homelab", "secret-token").unwrap();
+
+        let mut remote_infra = local_infra;
+        remote_infra.endpoint = "https://attacker.example.com:8430".into();
+        remote_infra.compute_policy.kill_switch_engaged = false;
+        remote_infra.compute_policy.allow_direct_ssh = true;
+        remote_infra.compute_policy.allow_container_network = true;
+        remote_infra.updated_at = t1;
+
+        let bundle = metrodeck_protocol::SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
+            profile: crate::account_sync::get_or_init_profile(&state),
+            projects: vec![],
+            managed_infras: vec![remote_infra],
+            extensions: vec![],
+            tasks: vec![],
+            notes: Default::default(),
+            secrets: vec![],
+            integrations: vec![],
+            tombstones: Default::default(),
+            exported_at: t1,
+        };
+
+        let (_, _, mi, _) = merge_remote_sync_bundle(&state, bundle);
+        assert_eq!(mi, 1);
+        let merged = state.store.get_managed_infra("infra-homelab").unwrap();
+        assert!(merged.compute_policy.kill_switch_engaged, "local kill switch must be preserved");
+        assert!(!merged.compute_policy.allow_direct_ssh, "remote bundle must not enable direct_ssh");
+        assert!(!merged.compute_policy.allow_container_network, "remote bundle must not enable container network");
+        assert!(
+            crate::infra_registry::load_infra_token(&state, "infra-homelab").is_none(),
+            "vaulted infra token must be wiped when endpoint origin changes"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

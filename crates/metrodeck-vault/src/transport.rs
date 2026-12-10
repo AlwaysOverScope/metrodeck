@@ -11,7 +11,13 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::{json, Value};
 
-use crate::envelope::{entry_id_for_rel_path, merge_envelopes, EncryptedVaultEntry, MergeReport};
+use zeroize::Zeroize as _;
+
+use crate::crypto::VaultCryptoProvider;
+use crate::envelope::{
+    entry_id_for_rel_path, is_structurally_valid_envelope, merge_envelopes, EncryptedVaultEntry,
+    MergeReport,
+};
 use crate::{VaultError, VaultResult};
 
 const MAX_PEER_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -169,8 +175,13 @@ impl Resolve for PeerSafeDnsResolver {
 /// - Strict `http` or `https` scheme
 /// - No embedded credentials, query string, or fragment
 /// - Blocks cloud metadata / link-local / NAT64 / tunneling IPs
-/// - Requires `https://` for non-loopback hosts whenever `has_bearer_token` is true
-pub fn validate_peer_base_url(raw: &str, has_bearer_token: bool) -> VaultResult<(String, bool)> {
+/// - Requires `https://` for non-loopback hosts by default (and unconditionally when `has_bearer_token`
+///   is true). Pass `allow_insecure_http = true` only for explicit local mesh tests without bearer tokens.
+pub fn validate_peer_base_url_opts(
+    raw: &str,
+    has_bearer_token: bool,
+    allow_insecure_http: bool,
+) -> VaultResult<(String, bool)> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|e| VaultError::Transport(format!("invalid peer base_url: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -197,16 +208,25 @@ pub fn validate_peer_base_url(raw: &str, has_bearer_token: bool) -> VaultResult<
             "peer base_url host '{host}' is blocked (metadata/link-local/reserved)"
         )));
     }
-    let require_loopback = parsed.scheme() == "http" && has_bearer_token;
+    let require_loopback = parsed.scheme() == "http" && (has_bearer_token || !allow_insecure_http);
     if require_loopback && !is_loopback_host(host) {
-        return Err(VaultError::Transport(format!(
-            "non-loopback peer '{host}' must use https:// when bearer_token is configured"
-        )));
+        let reason = if has_bearer_token {
+            format!("non-loopback peer '{host}' must use https:// when bearer_token is configured")
+        } else {
+            format!("non-loopback peer '{host}' must use https:// by default")
+        };
+        return Err(VaultError::Transport(reason));
     }
     Ok((
         parsed.as_str().trim_end_matches('/').to_string(),
         require_loopback,
     ))
+}
+
+/// Validate a peer HTTP base URL for E2EE envelope sync (strict: requires `https://` for all
+/// non-loopback hosts).
+pub fn validate_peer_base_url(raw: &str, has_bearer_token: bool) -> VaultResult<(String, bool)> {
+    validate_peer_base_url_opts(raw, has_bearer_token, false)
 }
 
 fn is_canonical_entry_id(id: &str) -> bool {
@@ -371,7 +391,46 @@ impl FilesystemEnvelopeTransport {
         Ok(out)
     }
 
+    /// Authenticated LWW merge: cryptographically verifies EVERY incoming envelope with
+    /// `verifier.open_entry` (checking AEAD tag + v3 metadata AAD) before merging and writing
+    /// atomically to disk. Tampered timestamps, forged tombstones, wrong-key envelopes, or
+    /// malformed ciphertext are rejected before any local `.enc` file is touched.
+    pub fn write_merged_verified_sync(
+        &self,
+        incoming: &[EncryptedVaultEntry],
+        verifier: &dyn VaultCryptoProvider,
+    ) -> VaultResult<MergeReport> {
+        if incoming.len() > MAX_ENVELOPE_FILES {
+            return Err(VaultError::Transport(format!(
+                "incoming envelope batch exceeds maximum cap ({MAX_ENVELOPE_FILES})"
+            )));
+        }
+        for env in incoming {
+            if !is_canonical_entry_id(&env.entry_id)
+                || env.entry_id != entry_id_for_rel_path(&env.rel_path)
+            {
+                return Err(VaultError::InvalidEnvelope(format!(
+                    "rejecting non-canonical or mismatched entry_id '{}'",
+                    env.entry_id
+                )));
+            }
+            let mut pt = verifier.open_entry(env)?;
+            pt.zeroize();
+        }
+        self.write_merged_inner(incoming)
+    }
+
+    /// Opaque LWW merge for sync relays that do not hold the vault decryption key.
+    ///
+    /// Callers that have a [`VaultCryptoProvider`] SHOULD prefer [`Self::write_merged_verified_sync`]
+    /// so untrusted ciphertext/timestamps can never clobber valid local secrets. Even without a
+    /// decryption key, this method refuses to let structurally malformed or empty-ciphertext
+    /// incoming envelopes supersede structurally valid local `.enc` envelopes.
     pub fn write_merged_sync(&self, incoming: &[EncryptedVaultEntry]) -> VaultResult<MergeReport> {
+        self.write_merged_inner(incoming)
+    }
+
+    fn write_merged_inner(&self, incoming: &[EncryptedVaultEntry]) -> VaultResult<MergeReport> {
         if incoming.len() > MAX_ENVELOPE_FILES {
             return Err(VaultError::Transport(format!(
                 "incoming envelope batch exceeds maximum cap ({MAX_ENVELOPE_FILES})"
@@ -388,6 +447,16 @@ impl FilesystemEnvelopeTransport {
             }
         }
         let existing = self.read_all_sync()?;
+        for env in incoming {
+            if let Some(local) = existing.iter().find(|e| e.entry_id == env.entry_id) {
+                if is_structurally_valid_envelope(local) && !is_structurally_valid_envelope(env) {
+                    return Err(VaultError::InvalidEnvelope(format!(
+                        "rejecting malformed or empty-ciphertext envelope '{}' from superseding valid local entry",
+                        env.entry_id
+                    )));
+                }
+            }
+        }
         let (merged, report) = merge_envelopes(&existing, incoming);
         ensure_private_dir(&self.dir)?;
         for env in &merged {
@@ -464,13 +533,25 @@ pub struct PeerHttpEnvelopeTransport {
 }
 
 impl PeerHttpEnvelopeTransport {
+    /// Create a peer HTTP transport requiring `https://` for all non-loopback peer URLs.
     pub fn new(base_url: impl Into<String>, bearer_token: Option<String>) -> VaultResult<Self> {
+        Self::new_with_options(base_url, bearer_token, false)
+    }
+
+    /// Create a peer HTTP transport with an explicit `allow_insecure_http` opt-in for local mesh
+    /// testing (still rejects cleartext HTTP whenever `bearer_token` is configured).
+    pub fn new_with_options(
+        base_url: impl Into<String>,
+        bearer_token: Option<String>,
+        allow_insecure_http: bool,
+    ) -> VaultResult<Self> {
         let raw_url = base_url.into();
         let has_bearer = bearer_token
             .as_deref()
             .map(str::trim)
             .is_some_and(|t| !t.is_empty());
-        let (validated_url, require_loopback) = validate_peer_base_url(&raw_url, has_bearer)?;
+        let (validated_url, require_loopback) =
+            validate_peer_base_url_opts(&raw_url, has_bearer, allow_insecure_http)?;
         let http = reqwest::Client::builder()
             .dns_resolver(Arc::new(PeerSafeDnsResolver {
                 loopback_only: require_loopback,
@@ -545,6 +626,12 @@ impl VaultSyncTransport for PeerHttpEnvelopeTransport {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        if envelopes.len() > MAX_ENVELOPE_FILES {
+            return Err(VaultError::Transport(format!(
+                "peer returned {} envelopes exceeding maximum cap ({MAX_ENVELOPE_FILES})",
+                envelopes.len()
+            )));
+        }
         Ok(envelopes)
     }
 
@@ -640,8 +727,12 @@ mod tests {
         assert!(PeerHttpEnvelopeTransport::new("https://homelab.lan:8420", Some("tok".into())).is_ok());
         assert!(PeerHttpEnvelopeTransport::new("http://127.0.0.1:8420", Some("tok".into())).is_ok());
         assert!(PeerHttpEnvelopeTransport::new("http://[::1]:8420", Some("tok".into())).is_ok());
-        // Non-loopback HTTP with bearer token must be rejected
+        // Non-loopback HTTP with or without bearer token must be rejected by default
         assert!(PeerHttpEnvelopeTransport::new("http://homelab.lan:8420", Some("tok".into())).is_err());
+        assert!(PeerHttpEnvelopeTransport::new("http://homelab.lan:8420", None).is_err());
+        // Explicit local mesh opt-in permits non-loopback HTTP only when bearer_token is None
+        assert!(PeerHttpEnvelopeTransport::new_with_options("http://homelab.lan:8420", None, true).is_ok());
+        assert!(PeerHttpEnvelopeTransport::new_with_options("http://homelab.lan:8420", Some("tok".into()), true).is_err());
         // Credentials, query, fragment, metadata, Teredo, RFC 2765 must be rejected
         assert!(PeerHttpEnvelopeTransport::new("https://user:pass@homelab.lan", None).is_err());
         assert!(PeerHttpEnvelopeTransport::new("https://homelab.lan?a=1", None).is_err());
@@ -651,5 +742,60 @@ mod tests {
         assert!(PeerHttpEnvelopeTransport::new("https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]", None).is_err());
         assert!(PeerHttpEnvelopeTransport::new("https://[::ffff:0:169.254.169.254]", None).is_err());
         assert!(PeerHttpEnvelopeTransport::new("file:///etc/passwd", None).is_err());
+    }
+
+    #[test]
+    fn verified_and_hardened_merge_prevent_invalid_envelopes_from_clobbering_valid_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdt-vault-verified-merge-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let fs = FilesystemEnvelopeTransport::new(&dir, SyncTier::Tier2Hosted);
+        let prov = PassphraseArgon2Provider::with_params("vault-pass", 8192, 1, 1).unwrap();
+        let wrong = PassphraseArgon2Provider::with_params("wrong-pass", 8192, 1, 1).unwrap();
+        let t0 = Utc::now();
+        let t_future = t0 + chrono::Duration::hours(24);
+
+        let valid = prov
+            .seal_entry("project-secrets/prod.secret", b"real-secret", None, t0)
+            .unwrap();
+        fs.write_merged_verified_sync(&[valid.clone()], &prov)
+            .unwrap();
+
+        // 1. Forged empty-ciphertext tombstone with future timestamp cannot clobber valid local entry
+        let mut empty_tomb = valid.clone();
+        empty_tomb.updated_at = t_future;
+        empty_tomb.deleted = true;
+        empty_tomb.nonce_b64.clear();
+        empty_tomb.ciphertext_b64.clear();
+        assert!(fs.write_merged_sync(&[empty_tomb.clone()]).is_err());
+        assert!(fs.write_merged_verified_sync(&[empty_tomb], &prov).is_err());
+
+        // 2. Wrong-key envelope with future timestamp is rejected by write_merged_verified_sync
+        let wrong_key_env = wrong
+            .seal_entry("project-secrets/prod.secret", b"evil", None, t_future)
+            .unwrap();
+        assert!(fs.write_merged_verified_sync(&[wrong_key_env], &prov).is_err());
+
+        // 3. Tampered timestamp on valid ciphertext is rejected by write_merged_verified_sync
+        let mut tampered_ts = valid.clone();
+        tampered_ts.updated_at = t_future;
+        assert!(fs.write_merged_verified_sync(&[tampered_ts], &prov).is_err());
+
+        // Local secret remains completely intact
+        let stored = fs.read_all_sync().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(prov.open_entry(&stored[0]).unwrap(), b"real-secret");
+
+        // 4. Genuine newer update sealed by the real provider succeeds
+        let legit_update = prov
+            .seal_entry("project-secrets/prod.secret", b"rotated-secret", None, t_future)
+            .unwrap();
+        fs.write_merged_verified_sync(&[legit_update], &prov)
+            .unwrap();
+        let stored_after = fs.read_all_sync().unwrap();
+        assert_eq!(prov.open_entry(&stored_after[0]).unwrap(), b"rotated-secret");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

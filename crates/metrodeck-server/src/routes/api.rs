@@ -2551,13 +2551,30 @@ pub struct MediaFileQuery {
 }
 
 /// `GET /api/v1/agents/{id}/media?path=...` — Safely serve image files attached natively by
-/// AGY (`.user_uploaded/uploaded_media_*`) or uploaded into `data/uploads/` for Chat previews.
+/// AGY (`.user_uploaded/uploaded_media_*`) or uploaded into `data/uploads/{id}/` for Chat previews.
 pub async fn get_agent_media(
     State(state): State<AppState>,
-    Path(_id): Path<String>,
+    Path(id): Path<String>,
     Query(q): Query<MediaFileQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    let safe_id = sanitize_path_segment(&id);
+    if safe_id.is_empty() || safe_id != id || id.contains("..") {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid agent id"));
+    }
+
     let requested = std::path::PathBuf::from(q.path.trim());
+    if requested
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(err(StatusCode::FORBIDDEN, "path traversal is not permitted"));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&requested) {
+        if meta.file_type().is_symlink() {
+            return Err(err(StatusCode::FORBIDDEN, "symlinks are not permitted in media paths"));
+        }
+    }
+
     let canonical = std::fs::canonicalize(&requested)
         .map_err(|_| err(StatusCode::NOT_FOUND, "media file not found"))?;
     if !canonical.is_file() {
@@ -2566,14 +2583,22 @@ pub async fn get_agent_media(
 
     let uploads_canon = std::fs::canonicalize(uploads_root_dir(&state))
         .unwrap_or_else(|_| uploads_root_dir(&state));
+    let agent_uploads_canon = uploads_canon.join(&safe_id);
     let creds_canon = std::fs::canonicalize(state.integrations.credentials_dir())
         .unwrap_or_else(|_| state.integrations.credentials_dir().to_path_buf());
 
-    let in_uploads = canonical.starts_with(&uploads_canon);
-    let in_agy_uploaded = canonical.starts_with(&creds_canon)
-        && canonical
-            .to_string_lossy()
-            .contains(".user_uploaded");
+    // Security (SRV-R4-M2): Scope uploads strictly to `{id}`'s upload directory and require
+    // `.user_uploaded` as an actual ancestor directory component (never a substring match).
+    let in_uploads = canonical.starts_with(&agent_uploads_canon);
+    let in_agy_uploaded = canonical
+        .strip_prefix(&creds_canon)
+        .ok()
+        .and_then(|rel| rel.parent())
+        .is_some_and(|parent| {
+            parent
+                .components()
+                .any(|c| matches!(c, std::path::Component::Normal(os) if os == ".user_uploaded"))
+        });
 
     if !in_uploads && !in_agy_uploaded {
         return Err(err(StatusCode::FORBIDDEN, "media path outside allowed attachment directories"));
