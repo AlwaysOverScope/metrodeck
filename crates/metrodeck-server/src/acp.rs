@@ -377,10 +377,16 @@ impl AcpManager {
     /// in-memory stream and SQLite can never report different states for the same agent.
     pub async fn set_live_status(&self, agent_id: &str, status: EntityStatus) {
         let handle = { self.sessions.read().await.get(agent_id).cloned() };
-        let Some(handle) = handle else {
-            return;
-        };
-        handle.live.lock().await.status = Some(status);
+        if let Some(handle) = handle {
+            handle.live.lock().await.status = Some(status);
+        }
+        // The child may already be gone — a failed turn kills it before the runner records the
+        // outcome. The retained transcript is what `live_snapshot` serves from that point on, so
+        // it has to carry the decision too; otherwise chat reports the stale status the session
+        // had mid-turn while the sidebar reads the real one from SQLite.
+        if let Some(retained) = self.retained.write().await.get_mut(agent_id) {
+            retained.status = Some(status);
+        }
     }
 
     pub async fn live_snapshot(&self, agent_id: &str) -> Option<AcpLiveSnapshot> {
@@ -3734,6 +3740,85 @@ for line in sys.stdin:
         .expect("prompt completed");
 
         assert_eq!(reply, "control=error");
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_failed_turns_status_reaches_the_retained_transcript() {
+        // Found by verifying the error path against the live daemon: chat reported `idle` while
+        // SQLite said `error`. A failed turn kills the child, so by the time the turn runner
+        // records the outcome there is no live handle left — only the retained transcript, which
+        // `live_snapshot` serves from. If the decision does not reach it, chat and the sidebar
+        // disagree about the same session.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-retained-status-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-dies-midreply",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "
+")
+    sys.stdout.flush()
+
+sys.stdin.readline()
+send({"type": "system", "subtype": "init", "session_id": "retained-status-1"})
+send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}}})
+sys.exit(4)
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_retained_status";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            state.acp.run_prompt(&state, agent_id, "go"),
+        )
+        .await
+        .expect("turn settles")
+        .expect_err("turn must fail");
+
+        // The child is gone, so this is the retained transcript, not a live handle.
+        assert!(
+            !state.acp.has_live_handle(agent_id).await,
+            "a dead child must not leave a live handle behind"
+        );
+        state
+            .acp
+            .set_live_status(agent_id, EntityStatus::Error)
+            .await;
+        let snap = state
+            .acp
+            .live_snapshot(agent_id)
+            .await
+            .expect("retained transcript should still be served");
+        assert_eq!(
+            snap.status,
+            Some(EntityStatus::Error),
+            "the turn runner's decision must reach the retained transcript, or chat and the \
+             sidebar report different statuses for one session"
+        );
 
         state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
