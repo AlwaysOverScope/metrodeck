@@ -4538,6 +4538,47 @@ pub async fn collect_agent_background_activity(
         }
     }
 
+    // 1b. Walk the live ACP child's descendants.
+    //
+    // Step 1 starts from tmux pane pids, and an ACP session has no pane — so without this, a
+    // shell an ACP agent left running in the background is invisible and the session reports
+    // itself done. Walking the child works because it persists across turns: it is started
+    // lazily on the first prompt and exits only on failure, a timeout recycle, or close, so
+    // anything it launched is still its descendant after the turn ends.
+    //
+    // The same `is_primary_agent_or_mcp_process` filter applies, or the agent itself and its MCP
+    // servers would each count as background work the session is waiting on.
+    if let Some(child_pid) = state.acp.child_pid(agent_id).await {
+        let mut descendants = Vec::new();
+        let mut visited = HashSet::new();
+        crate::recovery::collect_descendant_pids(child_pid, 6, &mut visited, &mut descendants);
+        let mut seen: HashSet<u32> = activity
+            .shells
+            .iter()
+            .map(|s| s.pid)
+            .chain(std::iter::once(child_pid))
+            .collect();
+        for pid in descendants {
+            if !seen.insert(pid) {
+                continue;
+            }
+            let Some((cmd, status)) = read_proc_command(pid) else {
+                continue;
+            };
+            if is_primary_agent_or_mcp_process(&cmd) {
+                continue;
+            }
+            activity.shells.push(AgentBackgroundShell {
+                id: format!("pid-{pid}"),
+                pid,
+                command: cmd,
+                status,
+                tmux_window: None,
+                output_preview: None,
+            });
+        }
+    }
+
     // 2. Scan Claude `<CLAUDE_CONFIG_DIR>/projects/<slug>/<cid>/subagents/*.jsonl`.
     if spec.runtime == AgentRuntime::Claude {
         if let Some(cid) = spec
@@ -5199,6 +5240,87 @@ esc to cancel            auto · Gemini";
             parse_tmux_pane_probe("hvctl-ci\t0\t1234\tsleep\n", "ae-worker-1"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod background_process_filter_tests {
+    use super::is_primary_agent_or_mcp_process;
+
+    /// This filter decides what counts as background work the session is waiting on, and it is
+    /// the whole reason walking the ACP child's process tree is useful rather than noise: the
+    /// child's own descendants include the agent and its MCP servers, which are not work.
+    ///
+    /// Untested until now, and it became load-bearing when ACP started relying on it — the tmux
+    /// path at least had a pane to cross-check against.
+    #[test]
+    fn the_agent_and_its_mcp_servers_are_not_background_work() {
+        for cmd in [
+            "claude --print --verbose --input-format=stream-json",
+            "/usr/bin/claude",
+            "agy",
+            "codex",
+            "tmux new-session -d",
+            "/storage3/sorrer/auto-entity/bin/ae-daemon --mcp",
+            "node /opt/node/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            "node /home/u/.local/share/claude-code/bin/x",
+        ] {
+            assert!(is_primary_agent_or_mcp_process(cmd), "should be excluded: {cmd}");
+        }
+    }
+
+    /// The keyword half of the filter, which the binary-name half cannot reach.
+    ///
+    /// A wrapped launch keeps the agent or an MCP server out of the count even though the process
+    /// is a shell: `/bin/sh -c "ae-daemon --mcp"` has `sh` as its binary. Live `/proc` shows this
+    /// shape — an ACP child's descendants include a `bash -c source …` wrapper — and without the
+    /// keywords each one would read as background work the session is waiting on.
+    #[test]
+    fn a_shell_wrapped_agent_or_mcp_server_is_still_excluded() {
+        for cmd in [
+            "/bin/sh -c ae-daemon --mcp",
+            "/bin/bash -c exec ae-daemon --mcp --stdio",
+            "/bin/bash -c node /opt/@anthropic-ai/claude-code/cli.js",
+            "sh -c /home/u/.local/share/claude-code/bin/claude-wrapper",
+            "/bin/bash -lc antigravity-cli --serve",
+        ] {
+            assert!(is_primary_agent_or_mcp_process(cmd), "should be excluded: {cmd}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_background_shell_is_counted() {
+        // If any of these were filtered, walking the ACP child would find nothing and the fix
+        // would silently be a no-op.
+        for cmd in [
+            "sleep 300",
+            "cargo test --workspace",
+            "npm run build",
+            "/bin/bash -c ./scripts/long-job.sh",
+            "python3 train.py",
+            "git clone https://example.com/repo",
+        ] {
+            assert!(!is_primary_agent_or_mcp_process(cmd), "should be counted: {cmd}");
+        }
+    }
+
+    #[test]
+    fn a_bare_binary_name_is_matched_regardless_of_path() {
+        assert!(is_primary_agent_or_mcp_process("/deep/nested/path/to/claude --flag"));
+        assert!(!is_primary_agent_or_mcp_process("/deep/path/claude-helper --flag"));
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        assert!(is_primary_agent_or_mcp_process("/usr/bin/CLAUDE"));
+        assert!(is_primary_agent_or_mcp_process("NODE /x/@ANTHROPIC-AI/CLAUDE-CODE/cli.js"));
+    }
+
+    #[test]
+    fn an_empty_command_is_not_treated_as_the_agent() {
+        // `read_proc_command` can hand back an empty string for a process that is exiting.
+        assert!(!is_primary_agent_or_mcp_process(""));
+        assert!(!is_primary_agent_or_mcp_process("   "));
     }
 }
 
