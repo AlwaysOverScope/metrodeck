@@ -50,15 +50,15 @@ if (!fs.existsSync(gradlePath)) {
 
 let gradle = fs.readFileSync(gradlePath, 'utf8');
 
-// 1. Allow cleartext HTTP for local LAN / Tailscale / WireGuard homelab daemons
+// 1. Disable global cleartext HTTP (network_security_config.xml allowlists loopback/LAN/Tailscale only)
 gradle = gradle.replace(
-  /manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*"false"/g,
-  'manifestPlaceholders["usesCleartextTraffic"] = "true"'
+  /manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*"true"/g,
+  'manifestPlaceholders["usesCleartextTraffic"] = "false"'
 );
 if (!gradle.includes('manifestPlaceholders["usesCleartextTraffic"]')) {
   gradle = gradle.replace(
     /(defaultConfig\s*\{)/,
-    '$1\n        manifestPlaceholders["usesCleartextTraffic"] = "true"'
+    '$1\n        manifestPlaceholders["usesCleartextTraffic"] = "false"'
   );
 }
 
@@ -79,12 +79,13 @@ if (!gradle.includes('androidx.browser:browser')) {
   }
 }
 
-// 4. Ensure core-ktx + activity-ktx + appcompat are present for MainActivity / LiveStatusService
+// 4. Ensure core-ktx + activity-ktx + appcompat + webkit are present for MainActivity / LiveStatusService
 for (const dep of [
   'androidx.core:core-ktx:1.15.0',
   'androidx.activity:activity-ktx:1.10.1',
   'androidx.appcompat:appcompat:1.7.0',
   'com.google.android.material:material:1.12.0',
+  'androidx.webkit:webkit:1.12.1',
 ]) {
   const artifact = dep.split(':').slice(0, 2).join(':');
   if (!gradle.includes(artifact)) {
@@ -156,8 +157,12 @@ const checks = [
     mustContain: ['#F3F4FA', '#9A8CFF', '#34D399'],
   },
   {
+    file: path.join(androidDir, 'app', 'src', 'main', 'res', 'xml', 'network_security_config.xml'),
+    mustContain: ['cleartextTrafficPermitted="false"', 'ts.net', '127.0.0.1'],
+  },
+  {
     file: gradlePath,
-    mustContain: ['androidx.browser:browser', 'usesCleartextTraffic', 'targetSdk = 35'],
+    mustContain: ['androidx.browser:browser', 'androidx.webkit:webkit', 'usesCleartextTraffic', 'targetSdk = 35'],
   },
 ];
 

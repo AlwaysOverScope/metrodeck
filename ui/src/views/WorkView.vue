@@ -66,6 +66,7 @@ import {
 } from '@/utils/chatMessage';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
+import { safeHttpUrl } from '@/utils/urlSafety';
 import {
   resolveConnectedRemoteInfra,
   resolveFallbackVmFolderId,
@@ -1263,8 +1264,9 @@ function openBrowserTabContextMenu(ev: MouseEvent, tab: BrowserPreviewTab) {
       label: 'Open in External Browser',
       icon: 'external',
       action: () => {
-        if (/^https?:\/\//i.test(tab.url)) {
-          window.open(tab.url, '_blank', 'noopener,noreferrer');
+        const safe = safeHttpUrl(tab.url);
+        if (safe) {
+          window.open(safe, '_blank', 'noopener,noreferrer');
         }
       },
     },
@@ -1545,21 +1547,23 @@ onUnmounted(() => {
   }
 });
 
-// Support deep-linking from Ops Dashboard & Project VMs Manager:
+// Support navigation deep-links from Ops Dashboard & Project VMs Manager:
 //   /?project=<id>&agent=<entityId>&mode=chat|tmux
 //   /?project=<id>&newSessionHost=<hostOrInfraId>
-//   /?quickSpawn=claude|agy|codex[&spicy=1]
 //   /?project=<id>&terminal=<terminalId>
-//   /?project=<id>&openVmTerminal=<hostOrInfraId>
+// Privileged actions (quickSpawn, openVmTerminal) are triggered exclusively via in-memory
+// Pinia store intents (`app.pendingQuickSpawnIntent` / `app.pendingVmTerminalHostId`) so
+// external URLs cannot spawn agents or open host terminals without user interaction.
 function applyWorkspaceQueryDeepLink() {
   const qProject = route.query.project;
   const qAgent = route.query.agent;
   const qMode = route.query.mode;
   const qNewSessionHost = route.query.newSessionHost;
   const qTerminal = route.query.terminal;
-  const qOpenVmTerminal = route.query.openVmTerminal;
-  const qQuickSpawn = route.query.quickSpawn;
-  const qSpicy = route.query.spicy;
+  const hasIgnoredPrivilegedQuery =
+    route.query.quickSpawn !== undefined ||
+    route.query.spicy !== undefined ||
+    route.query.openVmTerminal !== undefined;
   const list = sessions.value;
 
   const projId = typeof qProject === 'string' && qProject.trim() ? qProject.trim() : null;
@@ -1567,13 +1571,9 @@ function applyWorkspaceQueryDeepLink() {
   const newSessionHost =
     typeof qNewSessionHost === 'string' && qNewSessionHost.trim() ? qNewSessionHost.trim() : null;
   const termId = typeof qTerminal === 'string' && qTerminal.trim() ? qTerminal.trim() : null;
-  const openVmTerminalHost =
-    typeof qOpenVmTerminal === 'string' && qOpenVmTerminal.trim() ? qOpenVmTerminal.trim() : null;
   const mode = qMode === 'tmux' || qMode === 'chat' ? qMode : null;
-  const quickSpawnRt =
-    qQuickSpawn === 'claude' || qQuickSpawn === 'agy' || qQuickSpawn === 'codex'
-      ? qQuickSpawn
-      : null;
+  const hasQuickSpawnIntent = Boolean(app.pendingQuickSpawnIntent);
+  const hasVmTerminalIntent = Boolean(app.pendingVmTerminalHostId);
 
   if (
     !projId &&
@@ -1581,8 +1581,9 @@ function applyWorkspaceQueryDeepLink() {
     !mode &&
     !newSessionHost &&
     !termId &&
-    !openVmTerminalHost &&
-    !quickSpawnRt
+    !hasQuickSpawnIntent &&
+    !hasVmTerminalIntent &&
+    !hasIgnoredPrivilegedQuery
   ) {
     return;
   }
@@ -1596,11 +1597,13 @@ function applyWorkspaceQueryDeepLink() {
     workMode.value = mode;
   }
 
-  // Lets the command palette start a session without needing WorkView to already be mounted —
-  // the watcher fires whenever this view appears, so there is no race to lose the request to.
-  if (quickSpawnRt) {
-    void router.replace({ path: route.path, query: {} });
-    void quickSpawn(quickSpawnRt, qSpicy === '1');
+  // Consume in-memory command-palette spawn intent (never read from URL query parameters).
+  const spawnIntent = app.consumeQuickSpawnIntent();
+  if (spawnIntent) {
+    if (Object.keys(route.query).length > 0) {
+      void router.replace({ path: route.path, query: {} });
+    }
+    void quickSpawn(spawnIntent.runtime, Boolean(spawnIntent.spicy));
     return;
   }
 
@@ -1611,9 +1614,13 @@ function applyWorkspaceQueryDeepLink() {
     return;
   }
 
-  if (openVmTerminalHost) {
-    void router.replace({ path: route.path, query: {} });
-    void openWorkspaceTerminalForHostId(openVmTerminalHost);
+  // Consume in-memory VM terminal intent (never read from URL query parameters).
+  const vmTerminalHost = app.consumeOpenVmTerminalHostId();
+  if (vmTerminalHost) {
+    if (Object.keys(route.query).length > 0) {
+      void router.replace({ path: route.path, query: {} });
+    }
+    void openWorkspaceTerminalForHostId(vmTerminalHost);
     return;
   }
 
@@ -1632,7 +1639,7 @@ function applyWorkspaceQueryDeepLink() {
       selectSession(target.key);
       void router.replace({ path: route.path, query: {} });
     }
-  } else {
+  } else if (Object.keys(route.query).length > 0) {
     void router.replace({ path: route.path, query: {} });
   }
 }
@@ -1645,9 +1652,11 @@ watch(
       route.query.mode,
       route.query.newSessionHost,
       route.query.terminal,
-      route.query.openVmTerminal,
       route.query.quickSpawn,
       route.query.spicy,
+      route.query.openVmTerminal,
+      app.pendingQuickSpawnIntent,
+      app.pendingVmTerminalHostId,
       sessions.value,
     ] as const,
   () => applyWorkspaceQueryDeepLink()

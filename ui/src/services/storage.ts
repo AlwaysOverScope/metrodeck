@@ -731,15 +731,27 @@ class DurableStorage {
   }
 
   /**
-   * Clears all locally cached workspace snapshots, transcripts, events, outbox entries, and drafts
-   * from IndexedDB and localStorage (called on account / cloud session sign-out).
+   * Clears all locally cached workspace snapshots, transcripts, events, outbox entries, drafts,
+   * SpecFlow caches, notepad offline vault/dispatches, and device sessions from IndexedDB and
+   * localStorage (called on account / cloud session sign-out).
    */
   async clearAllLocalData(): Promise<void> {
     try {
       if (typeof localStorage !== 'undefined') {
+        const sensitiveExactKeys = new Set([
+          'ae_sdd_notepad_offline_vault_v1',
+          'ae_sdd_notepad_dispatches_v2',
+          'ae_device_sessions_v1',
+        ]);
         for (let i = localStorage.length - 1; i >= 0; i--) {
           const key = localStorage.key(i);
-          if (key && key.startsWith(LS_PREFIX)) {
+          if (
+            key &&
+            (key.startsWith(LS_PREFIX) ||
+              key.startsWith('metrodeck.specflow.v1.') ||
+              key.startsWith('ae_draft:') ||
+              sensitiveExactKeys.has(key))
+          ) {
             localStorage.removeItem(key);
           }
         }

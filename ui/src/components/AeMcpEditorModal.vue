@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
+import { formatMcpArgs, looksLikeSecretKey, parseMcpArgs } from '@/utils/urlSafety';
 import type {
   McpAccessPolicy,
   McpServerIntegration,
@@ -77,7 +78,7 @@ function resetForm() {
     form.description = src.description || '';
     form.transport = src.transport;
     form.command = src.command || '';
-    form.argsText = (src.args || []).join(' ');
+    form.argsText = formatMcpArgs(src.args || []);
     form.url = src.url || '';
     form.access_policy = src.access_policy;
     form.allowed_agent_ids = [...(src.allowed_agent_ids || [])];
@@ -136,30 +137,7 @@ watch(
 );
 
 function parseArgs(raw: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        cur += ch;
-      }
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (/\s/.test(ch)) {
-      if (cur.length > 0) {
-        out.push(cur);
-        cur = '';
-      }
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur.length > 0) out.push(cur);
-  return out;
+  return parseMcpArgs(raw);
 }
 
 function isExternalSecretUri(val: string): boolean {
@@ -256,18 +234,18 @@ function parseJsonImport() {
       headerRows.value = [];
       if (cfg.headers && typeof cfg.headers === 'object') {
         for (const [k, v] of Object.entries(cfg.headers as Record<string, unknown>)) {
-          const looksSecret = /auth|token|key|secret|bearer/i.test(k);
+          const looksSecret = looksLikeSecretKey(k);
           headerRows.value.push({ key: k, value: String(v ?? ''), isSecret: looksSecret });
         }
       }
     } else if (typeof cfg.command === 'string') {
       form.transport = 'stdio';
       form.command = cfg.command;
-      form.argsText = Array.isArray(cfg.args) ? cfg.args.map(String).join(' ') : '';
+      form.argsText = Array.isArray(cfg.args) ? formatMcpArgs(cfg.args.map(String)) : '';
       envRows.value = [];
       if (cfg.env && typeof cfg.env === 'object') {
         for (const [k, v] of Object.entries(cfg.env as Record<string, unknown>)) {
-          const looksSecret = /token|key|secret|pass|auth/i.test(k);
+          const looksSecret = looksLikeSecretKey(k);
           envRows.value.push({ key: k, value: String(v ?? ''), isSecret: looksSecret });
         }
       }

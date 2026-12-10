@@ -2,6 +2,7 @@ use mdt_sdk::{
     CompatibilityRequirements, DeclaredPermissions, InvokeRequest, InvokeResponse, PolicyEffect,
     ReviewWorkflow, ToolManifest, ToolTransport, build_safe_http_client, health_router,
     read_response_text_capped, validate_outbound_url, verify_bearer_token,
+    verify_bearer_token_strict,
 };
 use axum::{
     Json, Router,
@@ -47,6 +48,9 @@ pub struct InvoiceServiceConfig {
     pub webhook_url: Option<String>,
     /// Optional bearer API key for the external invoicing webhook (`INVOICE_API_KEY`).
     pub webhook_api_key: Option<String>,
+    /// Explicit opt-in (`--insecure-no-auth`) allowing `invoice.send` over loopback without a
+    /// configured bearer `auth_token`. Defaults to `false` (fail-closed).
+    pub allow_insecure_no_auth: bool,
 }
 
 impl InvoiceServiceConfig {
@@ -64,6 +68,7 @@ impl InvoiceServiceConfig {
             auth_token,
             webhook_url,
             webhook_api_key,
+            allow_insecure_no_auth: false,
         }
     }
 }
@@ -239,7 +244,19 @@ async fn handle_invoke(
 
     match req.tool.as_str() {
         "invoice.create_draft" => handle_create_draft(&state, &req),
-        "invoice.send" => handle_send(&state, &req).await,
+        "invoice.send" => {
+            if !state.config.allow_insecure_no_auth
+                && verify_bearer_token_strict(&headers, state.config.auth_token.as_deref()).is_err()
+            {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(InvokeResponse::err(
+                        "invoice.send requires a configured bearer auth token (or explicit --insecure-no-auth)",
+                    )),
+                );
+            }
+            handle_send(&state, &req).await
+        }
         "invoice.list" => handle_list(&state, &req),
         "invoice.get" => handle_get(&state, &req),
         unknown => (
@@ -548,13 +565,25 @@ async fn handle_send(
         );
     }
 
-    if let Some(email) = args.recipient_email.as_deref().filter(|s| !s.trim().is_empty())
-        && !is_plausible_email(email.trim())
+    if let Some(email) = args.recipient_email.as_deref().filter(|s| !s.trim().is_empty()) {
+        let trimmed = email.trim();
+        if trimmed.len() > MAX_EMAIL_LEN || !is_plausible_email(trimmed) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(InvokeResponse::err(format!(
+                    "invalid override 'recipient_email': must be a valid email of at most {MAX_EMAIL_LEN} bytes"
+                ))),
+            );
+        }
+    }
+
+    if let Some(memo) = args.memo.as_deref()
+        && memo.trim().len() > MAX_MEMO_LEN
     {
         return (
             StatusCode::BAD_REQUEST,
             Json(InvokeResponse::err(format!(
-                "invalid override 'recipient_email': '{email}'"
+                "override 'memo' exceeds maximum length of {MAX_MEMO_LEN} bytes"
             ))),
         );
     }
@@ -898,7 +927,11 @@ mod tests {
     #[tokio::test]
     async fn full_draft_review_send_list_get_lifecycle() {
         let ledger = InvoiceLedger::open_in_memory().unwrap();
-        let app = build_router(InvoiceAppState::new(ledger, InvoiceServiceConfig::default()));
+        let cfg = InvoiceServiceConfig {
+            allow_insecure_no_auth: true,
+            ..InvoiceServiceConfig::default()
+        };
+        let app = build_router(InvoiceAppState::new(ledger, cfg));
 
         // 1. Draft invoice with line items + tax_rate
         let (status, create_resp) = invoke(
@@ -1029,6 +1062,7 @@ mod tests {
             auth_token: None,
             webhook_url: Some(format!("http://{addr}/dispatch")),
             webhook_api_key: Some("host-secret-key".into()),
+            allow_insecure_no_auth: true,
         };
         let app = build_router(InvoiceAppState::new(ledger, cfg));
 
@@ -1126,6 +1160,7 @@ mod tests {
             auth_token: None,
             webhook_url: Some(format!("http://{addr}/dispatch")),
             webhook_api_key: None,
+            allow_insecure_no_auth: true,
         };
         let app = build_router(InvoiceAppState::new(ledger, cfg));
 
@@ -1174,6 +1209,7 @@ mod tests {
             auth_token: None,
             webhook_url: Some("http://169.254.169.254/latest/meta-data".into()),
             webhook_api_key: Some("secret".into()),
+            allow_insecure_no_auth: true,
         };
         let app = build_router(InvoiceAppState::new(ledger, cfg));
 
@@ -1236,9 +1272,15 @@ mod tests {
         .await;
         assert_eq!(st_ssrf, StatusCode::BAD_GATEWAY);
 
-        // Without webhook, send succeeds but NEVER uses caller-supplied args.approved_by
+        // Without webhook, send succeeds (with explicit allow_insecure_no_auth) but NEVER uses caller-supplied args.approved_by
         let ledger2 = InvoiceLedger::open_in_memory().unwrap();
-        let app2 = build_router(InvoiceAppState::new(ledger2, InvoiceServiceConfig::default()));
+        let app2 = build_router(InvoiceAppState::new(
+            ledger2,
+            InvoiceServiceConfig {
+                allow_insecure_no_auth: true,
+                ..InvoiceServiceConfig::default()
+            },
+        ));
         let (_, d2) = invoke(
             &app2,
             json!({
@@ -1260,5 +1302,82 @@ mod tests {
         .await;
         assert_eq!(st2, StatusCode::OK);
         assert!(send2.result.unwrap()["approved_by"].is_null());
+    }
+
+    #[tokio::test]
+    async fn send_requires_auth_token_by_default_and_enforces_override_length_caps() {
+        // Default config (auth_token = None, allow_insecure_no_auth = false) MUST reject invoice.send
+        let ledger = InvoiceLedger::open_in_memory().unwrap();
+        let app = build_router(InvoiceAppState::new(ledger, InvoiceServiceConfig::default()));
+        let (st_draft, draft_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.create_draft",
+                "args": { "client": "Acme", "amount": 10.0 },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st_draft, StatusCode::OK);
+        let draft_id = draft_resp.result.unwrap()["draft_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (st_unauth, unauth_resp) = invoke(
+            &app,
+            json!({
+                "tool": "invoice.send",
+                "args": { "draft_id": draft_id },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+        assert!(!unauth_resp.ok);
+
+        // Oversized recipient_email and memo overrides on invoice.send must be rejected with 400
+        let ledger2 = InvoiceLedger::open_in_memory().unwrap();
+        let app2 = build_router(InvoiceAppState::new(
+            ledger2,
+            InvoiceServiceConfig {
+                allow_insecure_no_auth: true,
+                ..InvoiceServiceConfig::default()
+            },
+        ));
+        let (_, d2) = invoke(
+            &app2,
+            json!({
+                "tool": "invoice.create_draft",
+                "args": { "client": "Acme", "amount": 10.0 },
+                "metadata": {}
+            }),
+        )
+        .await;
+        let id2 = d2.result.unwrap()["draft_id"].as_str().unwrap().to_string();
+
+        let long_email = format!("{}@example.com", "a".repeat(MAX_EMAIL_LEN));
+        let (st_long_email, _) = invoke(
+            &app2,
+            json!({
+                "tool": "invoice.send",
+                "args": { "draft_id": id2, "recipient_email": long_email },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st_long_email, StatusCode::BAD_REQUEST);
+
+        let long_memo = "m".repeat(MAX_MEMO_LEN + 1);
+        let (st_long_memo, _) = invoke(
+            &app2,
+            json!({
+                "tool": "invoice.send",
+                "args": { "draft_id": id2, "memo": long_memo },
+                "metadata": {}
+            }),
+        )
+        .await;
+        assert_eq!(st_long_memo, StatusCode::BAD_REQUEST);
     }
 }

@@ -6,9 +6,10 @@
 //! directory (automatically hidden from the notes file tree, canonical/symlink-
 //! verified via `resolve_notes_root`, and synced by `storage_sync`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -22,12 +23,71 @@ use crate::notes::resolve_notes_root;
 use crate::state::AppState;
 
 const SPECFLOW_DIR_NAME: &str = ".specflow";
+#[cfg(test)]
 const SPECFLOW_STATE_FILE: &str = "state.json";
 pub const SPECFLOW_STATE_REL_PATH: &str = ".specflow/state.json";
 pub const SPECFLOW_SCHEMA_VERSION: u32 = 1;
 pub const SPECFLOW_MIN_READER_VERSION: u32 = 1;
 const MAX_MEMORY_ITEMS_PER_DOMAIN: usize = 30;
 const MAX_AUTO_UPDATES_PER_SPEC: usize = 40;
+const MAX_DOMAIN_MEMORY_BUCKETS: usize = 500;
+const MAX_SPECS: usize = 500;
+const MAX_COMMENTS_PER_SPEC: usize = 500;
+const MAX_MESSAGES_PER_COMMENT: usize = 500;
+const MAX_PREV_CONTENT_BYTES: usize = 128 * 1024;
+
+fn specflow_project_lock(key: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn validate_spec_rel_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches('/').trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err("invalid spec_path".to_string());
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty()
+                    || s.starts_with('.')
+                    || s == ".git"
+                    || s == ".history"
+                    || s == SPECFLOW_DIR_NAME
+                {
+                    return Err(format!("invalid spec_path segment '{s}'"));
+                }
+                parts.push(s.into_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("spec_path cannot escape notes vault".to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("spec_path is required".to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
 
 fn default_schema_version() -> u32 {
     SPECFLOW_SCHEMA_VERSION
@@ -478,8 +538,13 @@ pub struct SpecFlowContextResponse {
     pub updated_at: Option<String>,
 }
 
+#[cfg(test)]
 fn specflow_state_path(notes_root: &Path) -> PathBuf {
     notes_root.join(SPECFLOW_DIR_NAME).join(SPECFLOW_STATE_FILE)
+}
+
+fn validated_specflow_state_path(notes_root: &Path) -> Result<PathBuf, String> {
+    crate::notes::ensure_no_symlink_components(notes_root, Path::new(SPECFLOW_STATE_REL_PATH))
 }
 
 /// Parse a raw SpecFlow state JSON document, verify reader compatibility, and run sequential
@@ -574,11 +639,12 @@ pub fn merge_specflow_state_json(
     Ok(Some(encoded))
 }
 
-fn read_state_from_path(path: &Path) -> Result<SpecFlowState, String> {
+fn read_state_from_path(notes_root: &Path) -> Result<SpecFlowState, String> {
+    let path = validated_specflow_state_path(notes_root)?;
     if !path.exists() {
         return Ok(SpecFlowState::default());
     }
-    let raw = fs::read_to_string(path)
+    let raw = fs::read_to_string(&path)
         .map_err(|e| format!("failed to read SpecFlow state: {e}"))?;
     if raw.trim().is_empty() {
         return Ok(SpecFlowState::default());
@@ -586,42 +652,90 @@ fn read_state_from_path(path: &Path) -> Result<SpecFlowState, String> {
     let (sf, migrated, source_version) = parse_and_migrate_specflow_state(&raw)?;
     if migrated && source_version < SPECFLOW_SCHEMA_VERSION {
         // Preserve a one-time pre-migration backup beside state.json (like SQLite v0->v1 backup)
-        let backup = path.with_file_name(format!("state.v{source_version}.bak.json"));
-        if !backup.exists() {
-            let _ = fs::write(&backup, &raw);
+        let backup_rel = Path::new(SPECFLOW_DIR_NAME)
+            .join(format!("state.v{source_version}.bak.json"));
+        if let Ok(backup) = crate::notes::ensure_no_symlink_components(notes_root, &backup_rel) {
+            if !backup.exists() {
+                let _ = fs::write(&backup, &raw);
+            }
         }
-        let _ = write_state_atomic(path, &sf);
+        let _ = write_state_atomic(notes_root, &sf);
     }
     Ok(sf)
 }
 
-fn write_state_atomic(path: &Path, state: &SpecFlowState) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+fn write_state_atomic(notes_root: &Path, state: &SpecFlowState) -> Result<(), String> {
+    let sf_dir =
+        crate::notes::ensure_no_symlink_components(notes_root, Path::new(SPECFLOW_DIR_NAME))?;
+    if !sf_dir.exists() {
+        fs::create_dir_all(&sf_dir)
             .map_err(|e| format!("failed to create .specflow directory: {e}"))?;
     }
+    let path = validated_specflow_state_path(notes_root)?;
     let encoded = serde_json::to_string_pretty(state)
         .map_err(|e| format!("failed to serialize SpecFlow state: {e}"))?;
     let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4().simple()));
     fs::write(&tmp, encoded)
         .map_err(|e| format!("failed to write temporary SpecFlow state: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| {
+    fs::rename(&tmp, &path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("failed to commit SpecFlow state atomically: {e}")
     })
 }
 
 fn clamp_state_limits(sf: &mut SpecFlowState) {
+    if sf.domain_memory.len() > MAX_DOMAIN_MEMORY_BUCKETS {
+        sf.domain_memory.truncate(MAX_DOMAIN_MEMORY_BUCKETS);
+    }
     for mem in &mut sf.domain_memory {
         if mem.items.len() > MAX_MEMORY_ITEMS_PER_DOMAIN {
             mem.items.truncate(MAX_MEMORY_ITEMS_PER_DOMAIN);
+        }
+    }
+    if sf.specs.len() > MAX_SPECS {
+        let excess = sf.specs.len() - MAX_SPECS;
+        let to_remove: Vec<String> = sf.specs.keys().rev().take(excess).cloned().collect();
+        for key in to_remove {
+            sf.specs.remove(&key);
         }
     }
     for spec in sf.specs.values_mut() {
         if spec.auto_updates.len() > MAX_AUTO_UPDATES_PER_SPEC {
             spec.auto_updates.truncate(MAX_AUTO_UPDATES_PER_SPEC);
         }
+        for au in &mut spec.auto_updates {
+            if let Some(ref prev) = au.prev_content {
+                if prev.len() > MAX_PREV_CONTENT_BYTES {
+                    au.prev_content = Some(truncate_utf8_bytes(prev, MAX_PREV_CONTENT_BYTES));
+                }
+            }
+        }
+        if spec.comments.len() > MAX_COMMENTS_PER_SPEC {
+            spec.comments.truncate(MAX_COMMENTS_PER_SPEC);
+        }
+        for comment in &mut spec.comments {
+            if comment.messages.len() > MAX_MESSAGES_PER_COMMENT {
+                let keep_from = comment.messages.len() - MAX_MESSAGES_PER_COMMENT;
+                comment.messages.drain(0..keep_from);
+            }
+        }
     }
+}
+
+fn save_specflow_state_unlocked(
+    notes_root: &Path,
+    mut sf: SpecFlowState,
+) -> Result<SpecFlowState, String> {
+    let current_rev = read_state_from_path(notes_root).map(|s| s.revision).unwrap_or(0);
+    sf.version = SPECFLOW_SCHEMA_VERSION;
+    sf.schema_version = SPECFLOW_SCHEMA_VERSION;
+    sf.min_reader_version = SPECFLOW_MIN_READER_VERSION;
+    sf.revision = current_rev.saturating_add(1);
+    sf.updated_at = Utc::now().to_rfc3339();
+    clamp_state_limits(&mut sf);
+    write_state_atomic(notes_root, &sf)?;
+    crate::storage_sync::mark_storage_dirty("specflow_write");
+    Ok(sf)
 }
 
 pub fn load_specflow_state(
@@ -629,40 +743,34 @@ pub fn load_specflow_state(
     project_id: Option<&str>,
 ) -> Result<(PathBuf, SpecFlowState), String> {
     let notes_root = resolve_notes_root(state, project_id)?;
-    let path = specflow_state_path(&notes_root);
-    let sf = read_state_from_path(&path)?;
+    let lock = specflow_project_lock(&notes_root.to_string_lossy());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let sf = read_state_from_path(&notes_root)?;
     Ok((notes_root, sf))
 }
 
 pub fn save_specflow_state(
     state: &AppState,
     project_id: Option<&str>,
-    mut sf: SpecFlowState,
+    sf: SpecFlowState,
 ) -> Result<(PathBuf, SpecFlowState), String> {
     let notes_root = resolve_notes_root(state, project_id)?;
-    let path = specflow_state_path(&notes_root);
-    let current_rev = read_state_from_path(&path).map(|s| s.revision).unwrap_or(0);
-    sf.version = SPECFLOW_SCHEMA_VERSION;
-    sf.schema_version = SPECFLOW_SCHEMA_VERSION;
-    sf.min_reader_version = SPECFLOW_MIN_READER_VERSION;
-    sf.revision = current_rev.saturating_add(1);
-    sf.updated_at = Utc::now().to_rfc3339();
-    clamp_state_limits(&mut sf);
-    write_state_atomic(&path, &sf)?;
-    crate::storage_sync::mark_storage_dirty("specflow_write");
-    Ok((notes_root, sf))
+    let lock = specflow_project_lock(&notes_root.to_string_lossy());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let saved = save_specflow_state_unlocked(&notes_root, sf)?;
+    Ok((notes_root, saved))
 }
 
 pub fn mutate_specflow_comment(
     state: &AppState,
     req: &SpecFlowCommentMutationRequest,
 ) -> Result<SpecFlowCommentCard, String> {
-    let spec_path = req.spec_path.trim();
-    if spec_path.is_empty() {
-        return Err("spec_path is required".to_string());
-    }
-    let (_, mut sf) = load_specflow_state(state, req.project_id.as_deref())?;
-    let spec = sf.specs.entry(spec_path.to_string()).or_default();
+    let spec_path = validate_spec_rel_path(&req.spec_path)?;
+    let notes_root = resolve_notes_root(state, req.project_id.as_deref())?;
+    let lock = specflow_project_lock(&notes_root.to_string_lossy());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sf = read_state_from_path(&notes_root)?;
+    let spec = sf.specs.entry(spec_path).or_default();
     let now = Utc::now().to_rfc3339();
 
     let result_card = match req.action.trim().to_lowercase().as_str() {
@@ -792,7 +900,7 @@ pub fn mutate_specflow_comment(
         other => return Err(format!("unsupported comment action '{other}'")),
     };
 
-    save_specflow_state(state, req.project_id.as_deref(), sf)?;
+    save_specflow_state_unlocked(&notes_root, sf)?;
     Ok(result_card)
 }
 
@@ -805,7 +913,14 @@ pub fn save_specflow_memory_item(
     if domain.is_empty() || item.is_empty() {
         return Err("domain and item are required".to_string());
     }
-    let (_, mut sf) = load_specflow_state(state, req.project_id.as_deref())?;
+    let validated_sp = match req.spec_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sp) => Some(validate_spec_rel_path(sp)?),
+        None => None,
+    };
+    let notes_root = resolve_notes_root(state, req.project_id.as_deref())?;
+    let lock = specflow_project_lock(&notes_root.to_string_lossy());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sf = read_state_from_path(&notes_root)?;
     let entry = if let Some(existing) = sf
         .domain_memory
         .iter_mut()
@@ -839,8 +954,8 @@ pub fn save_specflow_memory_item(
         created
     };
 
-    if let Some(sp) = req.spec_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let spec = sf.specs.entry(sp.to_string()).or_default();
+    if let Some(sp) = validated_sp {
+        let spec = sf.specs.entry(sp).or_default();
         spec.auto_updates.insert(
             0,
             SpecFlowAutoUpdate {
@@ -855,7 +970,7 @@ pub fn save_specflow_memory_item(
         );
     }
 
-    save_specflow_state(state, req.project_id.as_deref(), sf)?;
+    save_specflow_state_unlocked(&notes_root, sf)?;
     Ok(entry)
 }
 
@@ -963,35 +1078,41 @@ pub fn write_specflow_context(
 
     // Record an undoable auto-update entry on the parent spec when an agent updates twin .context
     if author_kind == "session" && prev_content != final_content {
-        if let Ok((_, mut sf)) = load_specflow_state(state, req.project_id.as_deref()) {
-            let spec = sf.specs.entry(trimmed_spec.to_string()).or_default();
-            let summary = req
-                .summary
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| {
-                    if mode == "append" {
-                        format!("Appended to {}", file.rel_path)
-                    } else {
-                        format!("Updated {}", file.rel_path)
-                    }
-                });
-            let detail = format!("{} · {}", author_label, file.rel_path);
-            spec.auto_updates.insert(
-                0,
-                SpecFlowAutoUpdate {
-                    id: format!("au-{}", Uuid::new_v4().simple()),
-                    kind: "context".to_string(),
-                    domain: None,
-                    summary,
-                    detail,
-                    prev_content: Some(prev_content),
-                    at: Utc::now().to_rfc3339(),
-                },
-            );
-            let _ = save_specflow_state(state, req.project_id.as_deref(), sf);
+        if let Ok(notes_root) = resolve_notes_root(state, req.project_id.as_deref()) {
+            let lock = specflow_project_lock(&notes_root.to_string_lossy());
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut sf) = read_state_from_path(&notes_root) {
+                let spec_key = validate_spec_rel_path(trimmed_spec)
+                    .unwrap_or_else(|_| trimmed_spec.to_string());
+                let spec = sf.specs.entry(spec_key).or_default();
+                let summary = req
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| {
+                        if mode == "append" {
+                            format!("Appended to {}", file.rel_path)
+                        } else {
+                            format!("Updated {}", file.rel_path)
+                        }
+                    });
+                let detail = format!("{} · {}", author_label, file.rel_path);
+                spec.auto_updates.insert(
+                    0,
+                    SpecFlowAutoUpdate {
+                        id: format!("au-{}", Uuid::new_v4().simple()),
+                        kind: "context".to_string(),
+                        domain: None,
+                        summary,
+                        detail,
+                        prev_content: Some(prev_content),
+                        at: Utc::now().to_rfc3339(),
+                    },
+                );
+                let _ = save_specflow_state_unlocked(&notes_root, sf);
+            }
         }
     } else {
         crate::storage_sync::mark_storage_dirty("specflow_context_write");
@@ -1408,5 +1529,42 @@ mod tests {
         assert!(!after_del.exists);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn specflow_validates_spec_path_blocks_symlinks_and_clamps_limits() {
+        assert!(validate_spec_rel_path("Backend/Auth.md").is_ok());
+        assert!(validate_spec_rel_path("../escape.md").is_err());
+        assert!(validate_spec_rel_path(".specflow/state.json").is_err());
+        assert!(validate_spec_rel_path(".git/config").is_err());
+        assert!(validate_spec_rel_path("bad\\path.md").is_err());
+
+        let mut sf = SpecFlowState::default();
+        let mut meta = SpecFlowSpecMeta::default();
+        meta.auto_updates.push(SpecFlowAutoUpdate {
+            prev_content: Some("a".repeat(MAX_PREV_CONTENT_BYTES + 1024)),
+            ..SpecFlowAutoUpdate::default()
+        });
+        sf.specs.insert("Spec.md".to_string(), meta);
+        clamp_state_limits(&mut sf);
+        assert_eq!(
+            sf.specs["Spec.md"].auto_updates[0]
+                .prev_content
+                .as_deref()
+                .unwrap()
+                .len(),
+            MAX_PREV_CONTENT_BYTES
+        );
+
+        #[cfg(unix)]
+        {
+            let (state, dir) = test_state();
+            let notes_root = resolve_notes_root(&state, None).unwrap();
+            let outside = dir.join("outside_sf");
+            fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, notes_root.join(".specflow")).unwrap();
+            assert!(load_specflow_state(&state, None).is_err());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -44,11 +44,11 @@ test('MainActivity.kt exposes MetroDeckAndroid bridge, Chrome Custom Tabs, and d
     'utf8'
   );
   assert.ok(kt.includes('addJavascriptInterface(AndroidBridge(), "MetroDeckAndroid")'));
-  assert.ok(kt.includes('fun isAndroidNative(): Boolean = true'));
-  assert.ok(kt.includes('fun openAuthBrowser(url: String): Boolean'));
+  assert.ok(kt.includes('fun isAndroidNative(): Boolean = isTrustedTopLevelOrigin()'));
+  assert.ok(kt.includes('fun openAuthBrowser(url: String, token: String): Boolean'));
   assert.ok(kt.includes('CustomTabsIntent.Builder()'), 'Must use Chrome Custom Tabs for prefilled Google accounts');
   assert.ok(kt.includes('override fun onNewIntent(intent: Intent)'));
-  assert.ok(kt.includes('fun consumePendingDeepLink(): String'));
+  assert.ok(kt.includes('fun consumePendingDeepLink(token: String): String'));
   assert.ok(kt.includes('metrodeck://'), 'Must capture metrodeck:// OAuth & pairing deep links');
   assert.ok(kt.includes('ae-deep-link'));
 });
@@ -138,9 +138,10 @@ test('android-apply-overlay.mjs transforms a bare tauri android init stub into a
     );
 
     const gradle = fs.readFileSync(path.join(appDir, 'build.gradle.kts'), 'utf8');
-    assert.ok(gradle.includes('manifestPlaceholders["usesCleartextTraffic"] = "true"'));
+    assert.ok(gradle.includes('manifestPlaceholders["usesCleartextTraffic"] = "false"'));
     assert.ok(gradle.includes('targetSdk = 35'));
     assert.ok(gradle.includes('implementation("androidx.browser:browser:1.8.0")'));
+    assert.ok(gradle.includes('implementation("androidx.webkit:webkit:1.12.1")'));
     assert.ok(gradle.includes('checkReleaseBuilds = false'));
 
     const mainKt = fs.readFileSync(path.join(javaDir, 'MainActivity.kt'), 'utf8');
@@ -210,6 +211,7 @@ test('isAndroidNativeApp, openAuthBrowser, and subscribeDeepLinks behave properl
   try {
     // 1. Native Android with MetroDeckAndroid JS bridge injected
     const openedUrls: string[] = [];
+    const seenTokens: string[] = [];
     let pendingLink = 'metrodeck://auth/callback?code=abc123&state=st_1';
     const listeners = new Map<string, Set<(ev: Event) => void>>();
 
@@ -221,13 +223,16 @@ test('isAndroidNativeApp, openAuthBrowser, and subscribeDeepLinks behave properl
     Object.defineProperty(globalThis, 'window', {
       value: {
         location: { origin: 'http://tauri.localhost' },
+        __aeBridgeToken: 'test-bridge-token-hex',
         MetroDeckAndroid: {
           isAndroidNative: () => true,
-          openAuthBrowser: (u: string) => {
+          openAuthBrowser: (u: string, tok: string) => {
             openedUrls.push(u);
+            seenTokens.push(tok);
             return true;
           },
-          consumePendingDeepLink: () => {
+          consumePendingDeepLink: (tok: string) => {
+            seenTokens.push(tok);
             const cur = pendingLink;
             pendingLink = '';
             return cur;
@@ -255,6 +260,7 @@ test('isAndroidNativeApp, openAuthBrowser, and subscribeDeepLinks behave properl
     const received: string[] = [];
     const unsub = subscribeDeepLinks((link) => received.push(link));
     assert.deepEqual(received, ['metrodeck://auth/callback?code=abc123&state=st_1']);
+    assert.deepEqual(seenTokens, ['test-bridge-token-hex', 'test-bridge-token-hex']);
     unsub();
 
     // 2. Fallback inside Tauri Android WebView even if JS bridge isn't attached yet
