@@ -1600,9 +1600,10 @@ function cancelOAuthFlow() {
         <main v-if="activeArea === 'dashboard'" class="ae-content ae-content--flush dashboard-shell">
           <div class="flush-inner">
             <RouterView v-slot="{ Component, route: viewRoute }">
-              <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
+              <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
                 <component :is="Component" :key="viewRoute.path" />
               </Transition>
+              <component v-else :is="Component" :key="viewRoute.path" />
             </RouterView>
           </div>
         </main>
@@ -1611,9 +1612,10 @@ function cancelOAuthFlow() {
         <main v-else-if="activeArea === 'specflow'" class="ae-content ae-content--flush specflow-shell">
           <div class="flush-inner">
             <RouterView v-slot="{ Component, route: viewRoute }">
-              <Transition :name="isMobileShell ? mobilePageTransition : ''" mode="out-in">
+              <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
                 <component :is="Component" :key="viewRoute.path" />
               </Transition>
+              <component v-else :is="Component" :key="viewRoute.path" />
             </RouterView>
           </div>
         </main>

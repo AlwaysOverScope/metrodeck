@@ -325,6 +325,42 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }, 350);
   }
 
+  function normalizeSpecFlowState(raw: unknown): SpecFlowState {
+    const base = defaultSpecFlowState();
+    if (!raw || typeof raw !== 'object') return base;
+    const obj = raw as Partial<SpecFlowState>;
+    const rawSpecs = obj.specs && typeof obj.specs === 'object' ? obj.specs : {};
+    const specs: Record<string, SpecFlowSpecMeta> = {};
+    for (const [path, meta] of Object.entries(rawSpecs)) {
+      if (!meta || typeof meta !== 'object') continue;
+      const m = meta as Partial<SpecFlowSpecMeta>;
+      specs[path] = {
+        ...defaultSpecMeta(),
+        ...m,
+        linked_agent_ids: Array.isArray(m.linked_agent_ids) ? m.linked_agent_ids : [],
+        deterministic_tests: Array.isArray(m.deterministic_tests) ? m.deterministic_tests : [],
+        comments: Array.isArray(m.comments) ? m.comments : [],
+        auto_updates: Array.isArray(m.auto_updates) ? m.auto_updates : [],
+      };
+    }
+    return {
+      ...base,
+      ...obj,
+      routing_prefs: {
+        ...base.routing_prefs,
+        ...(obj.routing_prefs && typeof obj.routing_prefs === 'object' ? obj.routing_prefs : {}),
+      },
+      agent_meta: obj.agent_meta && typeof obj.agent_meta === 'object' ? obj.agent_meta : {},
+      domain_memory: Array.isArray(obj.domain_memory)
+        ? obj.domain_memory.map((d) => ({
+            ...d,
+            items: Array.isArray(d?.items) ? d.items : [],
+          }))
+        : base.domain_memory,
+      specs,
+    };
+  }
+
   async function loadProject(pid?: string | null) {
     const targetPid = pid !== undefined ? pid : projectId.value;
     loadingTree.value = true;
@@ -340,11 +376,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       }
 
       if (sfRes.status === 'fulfilled' && sfRes.value?.state) {
-        state.value = sfRes.value.state;
+        state.value = normalizeSpecFlowState(sfRes.value.state);
       } else {
         try {
           const cached = localStorage.getItem(localCacheKey(targetPid));
-          state.value = cached ? (JSON.parse(cached) as SpecFlowState) : defaultSpecFlowState();
+          state.value = cached
+            ? normalizeSpecFlowState(JSON.parse(cached))
+            : defaultSpecFlowState();
         } catch {
           state.value = defaultSpecFlowState();
         }
@@ -1408,7 +1446,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       try {
         const sfRes = await app.getSpecFlowState(projectId.value);
         if (sfRes.revision > state.value.revision) {
-          state.value = sfRes.state;
+          state.value = normalizeSpecFlowState(sfRes.state);
         }
         if (!contentDirty.value && activeSpecPath.value) {
           const file = await app.notesReadFile(activeSpecPath.value, projectId.value);

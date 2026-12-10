@@ -22,8 +22,13 @@ import {
 } from '../src/utils/historyStack.ts';
 import { splitMarkdownBlocks } from '../src/utils/markdown.ts';
 import {
+  composeBlockMarkdown,
+  DEFAULT_INLINE_CANVAS_HEIGHT,
+  EMPTY_INLINE_CANVAS_JSON,
   mapVisualOffsetToRawOffset,
+  parseBlockMeta,
   replaceRenderedSelection,
+  summarizeInlineCanvasJson,
 } from '../src/utils/obsidianEditor.ts';
 import type { SpecFlowCommentCard } from '../src/types/specflow.ts';
 
@@ -302,4 +307,42 @@ test('SpecFlowView setup() has no TDZ hazard when watchers evaluate computed ref
       }
     }
   }
+});
+
+test('inline canvas blocks parse, persist height, summarize stats, and roundtrip in markdown', () => {
+  const sampleJson =
+    '{"version":1,"viewport":{"x":0,"y":0,"zoom":1},"nodes":[{"id":"n1","type":"sticky","x":10,"y":10,"w":200,"h":160,"text":"API","color":"amber"},{"id":"n2","type":"shape","x":280,"y":10,"w":180,"h":90,"text":"DB","color":"sky"}],"connectors":[{"id":"c1","fromId":"n1","toId":"n2"}],"strokes":[]}';
+  const md = [
+    '# System Design',
+    '```canvas h=460',
+    sampleJson,
+    '```',
+    '- [ ] Wire gateway',
+  ].join('\n');
+
+  const blocks = splitMarkdownBlocks(md);
+  assert.equal(blocks.length, 3);
+  const canvasMeta = parseBlockMeta(blocks[1]);
+  assert.equal(canvasMeta.kind, 'canvas');
+  assert.equal(canvasMeta.height, 460);
+  assert.equal(canvasMeta.inner, sampleJson);
+
+  const stats = summarizeInlineCanvasJson(canvasMeta.inner);
+  assert.equal(stats.nodes, 2);
+  assert.equal(stats.connectors, 1);
+  assert.equal(stats.strokes, 0);
+  assert.equal(stats.label, '2 nodes · 1 link');
+
+  // Roundtrip preserves non-default height and omits height when default
+  assert.equal(
+    composeBlockMarkdown(canvasMeta, canvasMeta.inner),
+    `\`\`\`canvas h=460\n${sampleJson}\n\`\`\``
+  );
+  assert.equal(
+    composeBlockMarkdown(
+      { kind: 'canvas', indent: '', height: DEFAULT_INLINE_CANVAS_HEIGHT, inner: '' },
+      ''
+    ),
+    `\`\`\`canvas\n${EMPTY_INLINE_CANVAS_JSON}\n\`\`\``
+  );
 });

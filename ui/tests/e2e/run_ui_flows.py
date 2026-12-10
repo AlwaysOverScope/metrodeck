@@ -625,6 +625,7 @@ def test_10_appearance_theme_switch_and_reset(page: Page, h: FlowHarness) -> Non
 def test_11_all_desktop_routes_smoke(page: Page, h: FlowHarness) -> None:
     routes = [
         "/dashboard",
+        "/specflow",
         "/",
         "/git",
         "/code",
@@ -647,6 +648,10 @@ def test_11_all_desktop_routes_smoke(page: Page, h: FlowHarness) -> None:
         h.goto_hash(page, r)
         body_len = page.evaluate("() => (document.body.innerText || '').trim().length")
         assert body_len > 20, f"Route #{r} rendered empty content ({body_len} chars)"
+        if r == "/specflow":
+            expect(page.locator(".sf-shell")).to_be_visible(timeout=5_000)
+            expect(page.locator(".sf-sidebar")).to_be_visible(timeout=5_000)
+            expect(page.locator(".sf-stage")).to_be_visible(timeout=5_000)
     h.assert_no_runtime_errors("all_desktop_routes")
 
 

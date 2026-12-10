@@ -128,25 +128,48 @@ export function renderMarkdown(source: string): string {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
 
-    // Fenced code blocks
-    const fenceMatch = line.match(/^```(\w*)\s*$/);
+    // Fenced code blocks (supports info strings like `ts`, `canvas`, `canvas h=480`)
+    const fenceMatch = line.match(/^```([^\n]*)\s*$/);
     if (fenceMatch) {
       if (!inCode) {
         flushParagraph();
         closeList();
         closeQuote();
         inCode = true;
-        codeLang = fenceMatch[1] || '';
+        codeLang = fenceMatch[1].trim();
         codeLines = [];
       } else {
-        const langBadge = codeLang
-          ? `<div class="md-code-lang mono">${escapeHtml(codeLang)}</div>`
-          : '';
-        out.push(
-          `<div class="md-code-wrap">${langBadge}<pre class="md-code-block mono"><code>${escapeHtml(
-            codeLines.join('\n')
-          )}</code></pre></div>`
-        );
+        const primaryLang = codeLang.split(/\s+/)[0]?.toLowerCase() ?? '';
+        if (primaryLang === 'canvas' || primaryLang === 'metrodeck-canvas') {
+          let label = 'Inline Canvas';
+          try {
+            const parsed = JSON.parse(codeLines.join('\n') || '{}') as {
+              nodes?: unknown[];
+              connectors?: unknown[];
+              strokes?: unknown[];
+            };
+            const n = Array.isArray(parsed.nodes) ? parsed.nodes.length : 0;
+            const c = Array.isArray(parsed.connectors) ? parsed.connectors.length : 0;
+            const s = Array.isArray(parsed.strokes) ? parsed.strokes.length : 0;
+            const parts: string[] = [];
+            if (n) parts.push(`${n} node${n === 1 ? '' : 's'}`);
+            if (c) parts.push(`${c} link${c === 1 ? '' : 's'}`);
+            if (s) parts.push(`${s} stroke${s === 1 ? '' : 's'}`);
+            if (parts.length) label = `Inline Canvas · ${parts.join(' · ')}`;
+          } catch {
+            // fallback label
+          }
+          out.push(`<div class="md-code-wrap"><div class="md-code-lang mono">${escapeHtml(label)}</div></div>`);
+        } else {
+          const langBadge = codeLang
+            ? `<div class="md-code-lang mono">${escapeHtml(codeLang)}</div>`
+            : '';
+          out.push(
+            `<div class="md-code-wrap">${langBadge}<pre class="md-code-block mono"><code>${escapeHtml(
+              codeLines.join('\n')
+            )}</code></pre></div>`
+          );
+        }
         inCode = false;
         codeLang = '';
         codeLines = [];
