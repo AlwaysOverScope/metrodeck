@@ -1,10 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Allow cleartext HTTP for local LAN / Tailscale / WireGuard homelab Infras;
-         public HTTPS endpoints (Google Drive, OAuth broker) strictly trust system CAs only. -->
-    <base-config cleartextTrafficPermitted="true">
+    <!-- Block cleartext HTTP globally; public HTTPS endpoints strictly trust system CAs only. -->
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <!-- Allow cleartext HTTP only for explicit loopback, local LAN mDNS, and Tailscale domains. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="true">ts.net</domain>
+        <domain includeSubdomains="true">local</domain>
+        <domain includeSubdomains="true">lan</domain>
+        <domain includeSubdomains="true">home.arpa</domain>
+    </domain-config>
 </network-security-config>

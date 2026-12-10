@@ -482,9 +482,10 @@ impl Store {
     // Generic Entity Graph
     // -------------------------------------------------------------------------
 
-    /// Upsert an entity while preventing self-escalation on updates:
-    /// when updating an existing entity, `kind`, `labels["role"]`, `attributes["role"]`,
-    /// and `granted_capabilities` are preserved from the persisted record.
+    /// Upsert an entity while preventing self-escalation on creation and updates:
+    /// - On creation, unprivileged callers cannot assign `labels["role"]` or `attributes["role"]`.
+    /// - On update, `kind`, `labels["role"]`, `attributes["role"]`, and `granted_capabilities`
+    ///   are preserved from the persisted record (even if `req.attributes` is non-object).
     pub fn upsert_entity(&self, req: UpsertEntityRequest) -> StoreResult<(Entity, i64)> {
         self.upsert_entity_inner(req, false)
     }
@@ -521,24 +522,44 @@ impl Store {
                 match existing {
                     Some(prev) if !allow_privileged_fields => {
                         let mut labels = req.labels;
-                        match prev.labels.get("role") {
-                            Some(prev_role) => {
-                                labels.insert("role".into(), prev_role.clone());
-                            }
-                            None => {
-                                labels.remove("role");
-                            }
+                        labels.retain(|k, _| !k.eq_ignore_ascii_case("role"));
+                        let prev_label_role = prev
+                            .labels
+                            .get("role")
+                            .or_else(|| {
+                                prev.labels
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("role"))
+                                    .map(|(_, v)| v)
+                            })
+                            .cloned();
+                        if let Some(prev_role) = prev_label_role {
+                            labels.insert("role".into(), prev_role);
                         }
+
+                        let prev_attr_role = prev
+                            .attributes
+                            .as_object()
+                            .and_then(|o| {
+                                o.get("role").or_else(|| {
+                                    o.iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case("role"))
+                                        .map(|(_, v)| v)
+                                })
+                            })
+                            .cloned();
                         let mut attributes = req.attributes;
                         if let Some(obj) = attributes.as_object_mut() {
-                            match prev.attributes.get("role") {
-                                Some(prev_role) => {
-                                    obj.insert("role".into(), prev_role.clone());
-                                }
-                                None => {
-                                    obj.remove("role");
-                                }
+                            obj.retain(|k, _| !k.eq_ignore_ascii_case("role"));
+                            if let Some(prev_role) = prev_attr_role {
+                                obj.insert("role".into(), prev_role);
                             }
+                        } else if let Some(prev_role) = prev_attr_role {
+                            // Never allow non-object attributes (`null`, `[]`, string, etc.)
+                            // to wipe a persisted `attributes["role"]`.
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("role".into(), prev_role);
+                            attributes = Value::Object(obj);
                         }
                         (
                             prev.created_at,
@@ -555,6 +576,15 @@ impl Store {
                         req.attributes,
                         prev.granted_capabilities,
                     ),
+                    None if !allow_privileged_fields => {
+                        let mut labels = req.labels;
+                        labels.retain(|k, _| !k.eq_ignore_ascii_case("role"));
+                        let mut attributes = req.attributes;
+                        if let Some(obj) = attributes.as_object_mut() {
+                            obj.retain(|k, _| !k.eq_ignore_ascii_case("role"));
+                        }
+                        (now, req.kind, labels, attributes, Vec::new())
+                    }
                     None => (now, req.kind, req.labels, req.attributes, Vec::new()),
                 };
 
@@ -733,13 +763,17 @@ impl Store {
             )?;
         }
         // Mirror project into the unified entity graph so dashboards can query uniformly.
+        // Strip any case-insensitive `role` key from mirrored labels so unprivileged
+        // project metadata cannot inject privileged RBAC roles into `entities.labels`.
+        let mut mirrored_labels = project.metadata.clone();
+        mirrored_labels.retain(|k, _| !k.eq_ignore_ascii_case("role"));
         let _ = self.save_entity_row(&Entity {
             id: project.id.clone(),
             kind: EntityKind::Project,
             name: project.name.clone(),
             status: EntityStatus::Active,
             parent_id: None,
-            labels: project.metadata.clone(),
+            labels: mirrored_labels,
             attributes: serde_json::json!({
                 "category": project.category,
                 "workspace_seed": project.workspace_seed,
@@ -792,13 +826,15 @@ impl Store {
                 return Err(StoreError::NotFound(format!("project {}", project.id)));
             }
         }
+        let mut mirrored_labels = project.metadata.clone();
+        mirrored_labels.retain(|k, _| !k.eq_ignore_ascii_case("role"));
         let _ = self.save_entity_row(&Entity {
             id: project.id.clone(),
             kind: EntityKind::Project,
             name: project.name.clone(),
             status: EntityStatus::Active,
             parent_id: None,
-            labels: project.metadata.clone(),
+            labels: mirrored_labels,
             attributes: serde_json::json!({
                 "category": project.category,
                 "workspace_seed": project.workspace_seed,
@@ -2048,7 +2084,10 @@ impl Store {
     // Session Limits & API Spend Usage Ledger
     // -------------------------------------------------------------------------
 
-    pub fn insert_usage_record(&self, record: UsageRecord) -> StoreResult<(UsageRecord, i64)> {
+    pub fn insert_usage_record(&self, mut record: UsageRecord) -> StoreResult<(UsageRecord, i64)> {
+        if !record.cost_usd.is_finite() || record.cost_usd < 0.0 {
+            record.cost_usd = 0.0;
+        }
         {
             let conn = self.lock()?;
             conn.execute(
@@ -2111,7 +2150,10 @@ impl Store {
                 output_tokens: row.get::<_, i64>(8)?.max(0) as u64,
                 cache_read_tokens: row.get::<_, i64>(9)?.max(0) as u64,
                 cache_write_tokens: row.get::<_, i64>(10)?.max(0) as u64,
-                cost_usd: row.get::<_, f64>(11)?.max(0.0),
+                cost_usd: {
+                    let raw = row.get::<_, f64>(11)?;
+                    if raw.is_finite() { raw.max(0.0) } else { 0.0 }
+                },
                 source: row.get(12)?,
                 created_at: parse_dt(&created_s),
             })
@@ -2427,8 +2469,14 @@ impl Store {
     ) -> StoreResult<InfraTokenFamilyInfo> {
         let now = Utc::now();
         let family_id = format!("fam-{}", Uuid::now_v7().simple());
-        let access_exp = now + chrono::Duration::seconds(access_ttl_secs as i64);
-        let refresh_exp = now + chrono::Duration::seconds(refresh_ttl_secs as i64);
+        let access_ttl_secs = access_ttl_secs.clamp(60, 86_400);
+        let refresh_ttl_secs = refresh_ttl_secs.clamp(300, 7_776_000);
+        let access_exp = now
+            .checked_add_signed(chrono::Duration::seconds(access_ttl_secs as i64))
+            .ok_or_else(|| StoreError::InvalidPath("access_ttl_secs timestamp overflow".into()))?;
+        let refresh_exp = now
+            .checked_add_signed(chrono::Duration::seconds(refresh_ttl_secs as i64))
+            .ok_or_else(|| StoreError::InvalidPath("refresh_ttl_secs timestamp overflow".into()))?;
         let projects_json = serde_json::to_string(allowed_project_ids)?;
         let secrets_json = serde_json::to_string(allowed_secret_ids)?;
         let scopes_json = serde_json::to_string(allowed_scopes)?;
@@ -2708,8 +2756,18 @@ impl Store {
             } else {
                 // Valid single-use refresh token! Mark it spent and issue the next generation.
                 let next_gen = generation + 1;
-                let access_exp = now + chrono::Duration::seconds(family.access_ttl_secs as i64);
-                let refresh_exp = now + chrono::Duration::seconds(family.refresh_ttl_secs as i64);
+                let access_ttl_secs = family.access_ttl_secs.clamp(60, 86_400);
+                let refresh_ttl_secs = family.refresh_ttl_secs.clamp(300, 7_776_000);
+                let access_exp = now
+                    .checked_add_signed(chrono::Duration::seconds(access_ttl_secs as i64))
+                    .ok_or_else(|| {
+                        StoreError::InvalidPath("access_ttl_secs timestamp overflow".into())
+                    })?;
+                let refresh_exp = now
+                    .checked_add_signed(chrono::Duration::seconds(refresh_ttl_secs as i64))
+                    .ok_or_else(|| {
+                        StoreError::InvalidPath("refresh_ttl_secs timestamp overflow".into())
+                    })?;
                 let access_exp_s = access_exp.to_rfc3339();
                 let refresh_exp_s = refresh_exp.to_rfc3339();
 
@@ -3370,8 +3428,9 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let mut labels = std::collections::BTreeMap::new();
         labels.insert("role".into(), "worker".into());
+        // Privileged creation sets the canonical initial role
         let (created, _) = store
-            .upsert_entity(UpsertEntityRequest {
+            .upsert_entity_privileged(UpsertEntityRequest {
                 id: Some("ent-1".into()),
                 kind: EntityKind::Agent,
                 name: "Agent One".into(),
@@ -3404,6 +3463,156 @@ mod tests {
         assert_eq!(updated.labels.get("team").map(String::as_str), Some("ops"));
         assert_eq!(updated.attributes["role"], "worker");
         assert_eq!(updated.attributes["note"], "v2");
+
+        // CRT-R4-H1: Non-object attributes (`null`, `[]`, string) must NOT wipe persisted `attributes["role"]`
+        for non_obj in [
+            serde_json::Value::Null,
+            serde_json::json!(["x"]),
+            serde_json::json!("not-an-object"),
+        ] {
+            let (preserved, _) = store
+                .upsert_entity(UpsertEntityRequest {
+                    id: Some("ent-1".into()),
+                    kind: EntityKind::Agent,
+                    name: "Agent One".into(),
+                    status: EntityStatus::Active,
+                    parent_id: None,
+                    labels: Default::default(),
+                    attributes: non_obj,
+                })
+                .unwrap();
+            assert_eq!(
+                preserved.attributes.get("role").and_then(|v| v.as_str()),
+                Some("worker"),
+                "non-object attributes update must preserve persisted attributes.role"
+            );
+            assert_eq!(preserved.labels.get("role").map(String::as_str), Some("worker"));
+        }
+    }
+
+    #[test]
+    fn unprivileged_entity_creation_and_project_mirror_strip_role_fields() {
+        use metrodeck_protocol::ProjectStatus;
+
+        let store = Store::open_in_memory().unwrap();
+
+        // 1. Unprivileged creation strips labels["role"] and attributes["role"] (case-insensitively)
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert("role".into(), "admin".into());
+        labels.insert("ROLE".into(), "superadmin".into());
+        labels.insert("team".into(), "dev".into());
+        let (ent, _) = store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("ent-unpriv-new".into()),
+                kind: EntityKind::Agent,
+                name: "Sneaky Agent".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels,
+                attributes: serde_json::json!({ "role": "admin", "Role": "root", "ok": true }),
+            })
+            .unwrap();
+        assert!(!ent.labels.keys().any(|k| k.eq_ignore_ascii_case("role")));
+        assert_eq!(ent.labels.get("team").map(String::as_str), Some("dev"));
+        assert!(ent
+            .attributes
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| !k.eq_ignore_ascii_case("role")));
+        assert_eq!(ent.attributes["ok"], true);
+
+        // 2. create_project & update_project strip case-insensitive "role" when mirroring into entities.labels
+        let now = Utc::now();
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("role".into(), "admin".into());
+        metadata.insert("RoLe".into(), "owner".into());
+        metadata.insert("env".into(), "prod".into());
+        let mut proj = Project {
+            id: "prj-role-test".into(),
+            name: "Role Test".into(),
+            description: String::new(),
+            category: "app".into(),
+            status: ProjectStatus::Active,
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: Vec::new(),
+            allowed_capabilities: Vec::new(),
+            resources: Vec::new(),
+            metadata: metadata.clone(),
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_project(proj.clone()).unwrap();
+        let mirrored_create = store.get_entity("prj-role-test").unwrap();
+        assert!(!mirrored_create.labels.keys().any(|k| k.eq_ignore_ascii_case("role")));
+        assert_eq!(mirrored_create.labels.get("env").map(String::as_str), Some("prod"));
+
+        proj.metadata.insert("ROLE".into(), "superadmin".into());
+        proj.name = "Role Test Updated".into();
+        store.update_project(proj).unwrap();
+        let mirrored_update = store.get_entity("prj-role-test").unwrap();
+        assert!(!mirrored_update.labels.keys().any(|k| k.eq_ignore_ascii_case("role")));
+        assert_eq!(mirrored_update.labels.get("env").map(String::as_str), Some("prod"));
+    }
+
+    #[test]
+    fn infra_token_ttl_clamps_extreme_values_and_sanitizes_non_finite_cost() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Extreme u64::MAX / 0 TTLs must clamp safely without wrapping or panicking
+        let fam = store
+            .create_infra_token_family(
+                "infra-1",
+                "extreme-ttl",
+                "acc_hash_1",
+                "ref_hash_1",
+                &[],
+                &[],
+                &[],
+                u64::MAX,
+                0,
+            )
+            .unwrap();
+        assert_eq!(fam.access_ttl_secs, 86_400);
+        assert_eq!(fam.refresh_ttl_secs, 300);
+        assert!(fam.access_expires_at.unwrap() > fam.created_at);
+        assert!(fam.refresh_expires_at.unwrap() > fam.created_at);
+
+        let rot = store
+            .rotate_infra_refresh_token("ref_hash_1", "acc_hash_2", "ref_hash_2")
+            .unwrap();
+        match rot {
+            RotateRefreshOutcome::Rotated(updated) => {
+                assert!(updated.access_expires_at.unwrap() > fam.created_at);
+                assert!(updated.refresh_expires_at.unwrap() > fam.created_at);
+            }
+            other => panic!("expected Rotated, got {other:?}"),
+        }
+
+        // Non-finite cost_usd is sanitized to 0.0
+        for bad_cost in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0] {
+            let (rec, _) = store
+                .insert_usage_record(UsageRecord {
+                    id: format!("usg_{}", Uuid::now_v7().simple()),
+                    integration_id: "int_test".into(),
+                    provider: AiProviderKind::Anthropic,
+                    billing_mode: BillingMode::ApiKey,
+                    agent_id: None,
+                    project_id: None,
+                    model: None,
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cost_usd: bad_cost,
+                    source: "test".into(),
+                    created_at: Utc::now(),
+                })
+                .unwrap();
+            assert_eq!(rec.cost_usd, 0.0);
+        }
     }
 
     #[cfg(unix)]

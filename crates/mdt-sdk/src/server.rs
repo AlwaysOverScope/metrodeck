@@ -132,6 +132,74 @@ fn is_loopback_host_header(host: &str) -> bool {
     false
 }
 
+/// Returns `true` if `bind_addr` refers strictly to a loopback host/IP (`127.0.0.0/8`, `[::1]`, `localhost`).
+pub fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+    is_loopback_host_header(bind_addr)
+}
+
+/// Generate a cryptographically random 256-bit bearer token using OS entropy.
+pub fn generate_random_bearer_token() -> String {
+    format!(
+        "mdt_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Read a bearer auth token from a regular (non-symlink) file on disk, trimming trailing newlines.
+pub fn read_auth_token_file(path: &std::path::Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to inspect auth token file '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular auth token file '{}'",
+            path.display()
+        ));
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read auth token file '{}': {e}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("auth token file '{}' is empty", path.display()));
+    }
+    Ok(trimmed)
+}
+
+/// Resolve a service bearer auth token from `--auth-token-file`, `--auth-token`, or a fallback
+/// environment variable (e.g. `MDT_AUTH_TOKEN`).
+///
+/// Auto-generates a fresh random bearer token (returning `generated = true`) whenever:
+/// - `bind_addr` is non-loopback (always requires bearer authentication), OR
+/// - `strict_auth` is enabled and `insecure_no_auth` is `false`.
+pub fn resolve_service_auth_token(
+    cli_token: Option<String>,
+    token_file: Option<&std::path::Path>,
+    fallback_env_var: &str,
+    bind_addr: &str,
+    strict_auth: bool,
+    insecure_no_auth: bool,
+) -> Result<(Option<String>, bool), String> {
+    if let Some(path) = token_file {
+        return Ok((Some(read_auth_token_file(path)?), false));
+    }
+    if let Some(tok) = cli_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((Some(tok), false));
+    }
+    if let Ok(env_tok) = std::env::var(fallback_env_var) {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Ok((Some(trimmed.to_string()), false));
+        }
+    }
+    if !is_loopback_bind_addr(bind_addr) || (strict_auth && !insecure_no_auth) {
+        return Ok((Some(generate_random_bearer_token()), true));
+    }
+    Ok((None, false))
+}
+
 /// Verify that a non-loopback bind address has a non-empty bearer auth token configured.
 pub fn require_auth_for_bind(bind_addr: &str, auth_token: Option<&str>) -> Result<(), String> {
     if auth_token.map(str::trim).is_some_and(|t| !t.is_empty()) {
@@ -336,5 +404,62 @@ mod tests {
         assert!(require_auth_for_bind("0.0.0.0:7830", None).is_err());
         assert!(require_auth_for_bind("[::1]evil.com", None).is_err());
         assert!(require_auth_for_bind("0.0.0.0:7830", Some("tok")).is_ok());
+    }
+
+    #[test]
+    fn resolve_service_auth_token_autogenerates_for_non_loopback_or_strict_and_reads_file() {
+        let (tok_non_loopback, gen1) = resolve_service_auth_token(
+            None,
+            None,
+            "MDT_TEST_NONEXISTENT_AUTH_ENV_1",
+            "0.0.0.0:7830",
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(gen1);
+        assert!(tok_non_loopback.as_deref().unwrap().starts_with("mdt_"));
+
+        let (tok_strict, gen2) = resolve_service_auth_token(
+            None,
+            None,
+            "MDT_TEST_NONEXISTENT_AUTH_ENV_1",
+            "127.0.0.1:7830",
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(gen2);
+        assert!(tok_strict.as_deref().unwrap().len() >= 60);
+
+        let (tok_loopback, gen3) = resolve_service_auth_token(
+            None,
+            None,
+            "MDT_TEST_NONEXISTENT_AUTH_ENV_1",
+            "127.0.0.1:7830",
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!gen3);
+        assert!(tok_loopback.is_none());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-sdk-tok-test-{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp, "file-secret-token\n").unwrap();
+        let (tok_file, gen4) = resolve_service_auth_token(
+            None,
+            Some(&tmp),
+            "MDT_TEST_NONEXISTENT_AUTH_ENV_1",
+            "127.0.0.1:7830",
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!gen4);
+        assert_eq!(tok_file.as_deref(), Some("file-secret-token"));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -12,6 +12,7 @@ import {
   resolveActiveTerminalTheme,
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
+import { buildTmuxWsUrl, safeHttpUrl } from '@/utils/urlSafety';
 
 const props = withDefaults(
   defineProps<{
@@ -229,11 +230,16 @@ function buildWsUrl(
   baseOverride?: string,
   tokenOverride?: string
 ): string {
-  const base = (baseOverride || settings.serverUrl).replace(/\/+$/, '');
-  const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
-  const tok = (tokenOverride ?? settings.authToken ?? '').trim();
-  const tokenParam = tok && isSafeBearerEndpoint(base) ? `&token=${encodeURIComponent(tok)}` : '';
-  return `${wsBase}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ws?cols=${cols}&rows=${rows}${tokenParam}`;
+  return buildTmuxWsUrl({
+    agentId,
+    cols,
+    rows,
+    defaultServerUrl: settings.serverUrl,
+    defaultAuthToken: settings.authToken,
+    baseOverride,
+    tokenOverride,
+    isSafeEndpoint: isSafeBearerEndpoint,
+  });
 }
 
 function syncHeaderFromPane(pane: TerminalPane) {
@@ -586,11 +592,12 @@ async function resolveWsTargetForAgent(
         } catch {
           sameOrigin = false;
         }
-        const peerToken = data.peer_auth_token?.trim() || undefined;
+        const peerToken = data.peer_auth_token?.trim() || '';
         return {
           baseUrl: data.peer_base_url,
           // Never forward the user's OIDC JWT (activeToken) to a different-origin peer_base_url.
-          authToken: peerToken || (sameOrigin ? activeToken || undefined : undefined),
+          // Pass empty string '' (not undefined) so nullish fallbacks never substitute settings.authToken.
+          authToken: peerToken || (sameOrigin ? activeToken || '' : ''),
         };
       }
     }
@@ -1043,11 +1050,12 @@ function registerTmuxLinkProvider(pane: TerminalPane) {
       let match: RegExpExecArray | null;
       while ((match = TMUX_URL_RE.exec(fullText)) !== null) {
         const raw = match[0];
-        const url = raw.replace(/[.,;:!?]+$/, '');
-        if (!url || !/^https?:\/\/\S/i.test(url)) continue;
+        const candidate = raw.replace(/[.,;:!?]+$/, '');
+        const url = safeHttpUrl(candidate);
+        if (!url) continue;
 
         const startOffset = match.index;
-        const endOffset = startOffset + url.length - 1;
+        const endOffset = startOffset + candidate.length - 1;
         const startY = firstIdx + 1 + Math.floor(startOffset / cols);
         const startX = (startOffset % cols) + 1;
         const endY = firstIdx + 1 + Math.floor(endOffset / cols);
@@ -1066,10 +1074,12 @@ function registerTmuxLinkProvider(pane: TerminalPane) {
             underline: true,
           },
           activate(_ev: MouseEvent, text: string) {
+            const safe = safeHttpUrl(text);
+            if (!safe) return;
             if (isAndroidNativeApp()) {
-              openAuthBrowser(text);
+              openAuthBrowser(safe);
             } else {
-              window.open(text, '_blank', 'noopener,noreferrer');
+              window.open(safe, '_blank', 'noopener,noreferrer');
             }
           },
         });

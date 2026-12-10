@@ -58,12 +58,15 @@ jobs:
 
       # Always enforce strict version consistency across every manifest & lockfile.
       # Stops immediately if any version file disagrees with Cargo.toml.
+      # (Pull requests run the immutable base-branch checker below so a PR cannot bypass it.)
       - name: Verify version consistency across all manifests
+        if: github.event_name != 'pull_request'
         shell: bash
         run: bash scripts/check-version-consistency.sh
 
       # Pull requests must NEVER bump or alter package versions — releases are cut
       # exclusively via the manual `Cut Release` workflow (which merges directly to main).
+      # Always execute the checker script from origin/${BASE_REF} so a PR cannot tamper with it.
       - name: Block version changes in pull requests
         if: github.event_name == 'pull_request'
         shell: bash
@@ -77,7 +80,10 @@ jobs:
             echo "::error::Could not determine base version from origin/${BASE_REF}:Cargo.toml"
             exit 1
           fi
-          if ! bash scripts/check-version-consistency.sh "${BASE_VER}"; then
+          BASE_CHECK_SCRIPT="scripts/.base-check-version-consistency.$$.sh"
+          trap 'rm -f "${BASE_CHECK_SCRIPT}"' EXIT
+          git show "origin/${BASE_REF}:scripts/check-version-consistency.sh" > "${BASE_CHECK_SCRIPT}"
+          if ! bash "${BASE_CHECK_SCRIPT}" "${BASE_VER}"; then
             echo "::error::Pull requests cannot bump or modify package versions (base ${BASE_REF} is v${BASE_VER}). Use the manual 'Cut Release' workflow to release a new version."
             exit 1
           fi
@@ -656,6 +662,7 @@ jobs:
         env:
           NO_STRIP: "true"
           IS_RELEASE: ${{ needs.changes.outputs.is_release }}
+          EVENT_NAME: ${{ github.event_name }}
           # Run Tauri's Finder layout step on CI too (see preflight above);
           # without it the DMG ships with no background or icon positions.
           TAURI_BUNDLER_DMG_IGNORE_CI: "true"
@@ -676,39 +683,46 @@ jobs:
           elif [[ "${RUNNER_OS}" == "Windows" ]]; then
             npm run tauri:build -- --no-bundle
           else
-            if [[ -n "${MD_APPLE_CERTIFICATE:-}" && -n "${MD_APPLE_SIGNING_IDENTITY:-}" ]]; then
-              echo "Signing with Developer ID"
-              touch /tmp/md_apple_signed
-              export APPLE_CERTIFICATE="${MD_APPLE_CERTIFICATE}"
-              export APPLE_CERTIFICATE_PASSWORD="${MD_APPLE_CERTIFICATE_PASSWORD:-}"
-              export APPLE_SIGNING_IDENTITY="${MD_APPLE_SIGNING_IDENTITY}"
-              if [[ -n "${MD_APPLE_ID:-}" && -n "${MD_APPLE_PASSWORD:-}" && -n "${MD_APPLE_TEAM_ID:-}" ]]; then
-                echo "Notarization enabled"
-                touch /tmp/md_apple_notarized
-                export APPLE_ID="${MD_APPLE_ID}"
-                export APPLE_PASSWORD="${MD_APPLE_PASSWORD}"
-                export APPLE_TEAM_ID="${MD_APPLE_TEAM_ID}"
-              else
-                echo "::warning::APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID not set; app will be signed but not notarized"
-              fi
-            else
-              echo "::warning::Apple signing secrets not set; building ad-hoc signed app (users must use Open Anyway)"
+            if [[ -z "${MD_APPLE_CERTIFICATE:-}" || -z "${MD_APPLE_SIGNING_IDENTITY:-}" ]]; then
+              echo "::error::Release macOS build requires APPLE_CERTIFICATE and APPLE_SIGNING_IDENTITY secrets; refusing to publish ad-hoc signed DMG."
+              exit 1
             fi
+            if [[ -z "${MD_APPLE_ID:-}" || -z "${MD_APPLE_PASSWORD:-}" || -z "${MD_APPLE_TEAM_ID:-}" ]]; then
+              echo "::error::Release macOS build requires APPLE_ID, APPLE_PASSWORD, and APPLE_TEAM_ID secrets; refusing to publish unnotarized DMG."
+              exit 1
+            fi
+            echo "Signing with Developer ID & Notarization enabled"
+            touch /tmp/md_apple_signed
+            touch /tmp/md_apple_notarized
+            export APPLE_CERTIFICATE="${MD_APPLE_CERTIFICATE}"
+            export APPLE_CERTIFICATE_PASSWORD="${MD_APPLE_CERTIFICATE_PASSWORD:-}"
+            export APPLE_SIGNING_IDENTITY="${MD_APPLE_SIGNING_IDENTITY}"
+            export APPLE_ID="${MD_APPLE_ID}"
+            export APPLE_PASSWORD="${MD_APPLE_PASSWORD}"
+            export APPLE_TEAM_ID="${MD_APPLE_TEAM_ID}"
             npm run tauri:build -- --bundles dmg
             # Tauri notarizes and staples the inner .app, then wraps and codesigns the .dmg
             # without notarizing/stapling the .dmg itself. macOS Gatekeeper checks the .dmg's
             # own notarization ticket when downloaded via a browser ("Apple could not verify/scan"),
-            # so submit and staple the final .dmg as well.
-            if [[ -f /tmp/md_apple_notarized ]]; then
-              DMG="$(ls src-tauri/target/release/bundle/dmg/*.dmg | head -n1)"
-              echo "Notarizing & stapling DMG $(basename "${DMG}")"
-              xcrun notarytool submit "${DMG}" \
-                --apple-id "${MD_APPLE_ID}" \
-                --password "${MD_APPLE_PASSWORD}" \
-                --team-id "${MD_APPLE_TEAM_ID}" \
-                --wait
-              xcrun stapler staple "${DMG}"
-            fi
+            # so submit and staple the final .dmg via a temporary keychain profile (no password in argv).
+            DMG="$(ls src-tauri/target/release/bundle/dmg/*.dmg | head -n1)"
+            echo "Notarizing & stapling DMG $(basename "${DMG}")"
+            NOTARY_KC="$(mktemp -u /tmp/md-notary-XXXXXX.keychain-db)"
+            NOTARY_KC_PASS="$(openssl rand -hex 24)"
+            NOTARY_PROFILE="md-notary-$$"
+            trap 'rm -f "${NOTARY_KC}"' EXIT
+            security create-keychain -p "${NOTARY_KC_PASS}" "${NOTARY_KC}"
+            security set-keychain-settings -lut 3600 "${NOTARY_KC}"
+            security unlock-keychain -p "${NOTARY_KC_PASS}" "${NOTARY_KC}"
+            printf '%s\n' "${MD_APPLE_PASSWORD}" | xcrun notarytool store-credentials "${NOTARY_PROFILE}" \
+              --apple-id "${MD_APPLE_ID}" \
+              --team-id "${MD_APPLE_TEAM_ID}" \
+              --keychain "${NOTARY_KC}"
+            xcrun notarytool submit "${DMG}" \
+              --keychain-profile "${NOTARY_PROFILE}" \
+              --keychain "${NOTARY_KC}" \
+              --wait
+            xcrun stapler staple "${DMG}"
           fi
         shell: bash
 
@@ -745,14 +759,24 @@ jobs:
         shell: bash
         env:
           IS_RELEASE: ${{ needs.changes.outputs.is_release }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           # Verify the app inside the shipped DMG (Tauri removes the
           # intermediate .app when only the dmg bundle is requested).
           DMG="$(ls ui/src-tauri/target/release/bundle/dmg/*.dmg | head -n1)"
-          if [[ -f /tmp/md_apple_notarized ]]; then
-            echo "Verifying DMG signature & notarization ticket for $(basename "${DMG}")"
+          if [[ "${IS_RELEASE}" == "true" && "${EVENT_NAME}" != "pull_request" ]]; then
+            if [[ ! -f /tmp/md_apple_signed || ! -f /tmp/md_apple_notarized ]]; then
+              echo "::error::Release macOS build must be both Developer ID signed and notarized"
+              exit 1
+            fi
+          fi
+          if [[ -f /tmp/md_apple_signed ]]; then
+            echo "Verifying DMG signature for $(basename "${DMG}")"
             codesign --verify --strict --verbose=2 "${DMG}"
+          fi
+          if [[ -f /tmp/md_apple_notarized ]]; then
+            echo "Verifying DMG notarization ticket for $(basename "${DMG}")"
             xcrun stapler validate "${DMG}"
             spctl -a -vvv -t open --context context:primary-signature "${DMG}"
           fi
@@ -992,6 +1016,8 @@ jobs:
       - name: Align, sign & verify Android APK
         shell: bash
         env:
+          IS_RELEASE: ${{ needs.changes.outputs.is_release }}
+          EVENT_NAME: ${{ github.event_name }}
           MD_ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           MD_ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           MD_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -1017,23 +1043,29 @@ jobs:
 
           if [[ -n "${MD_ANDROID_KEYSTORE_B64}" && -n "${MD_ANDROID_KEYSTORE_PASS}" && -n "${MD_ANDROID_KEY_ALIAS}" ]]; then
             echo "Signing APK with configured release keystore"
+            install -m 600 /dev/null "${KS_PATH}"
             printf '%s' "${MD_ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_PATH}"
-            KEY_PASS="${MD_ANDROID_KEY_PASS:-${MD_ANDROID_KEYSTORE_PASS}}"
+            export MD_ANDROID_KEY_PASS="${MD_ANDROID_KEY_PASS:-${MD_ANDROID_KEYSTORE_PASS}}"
             "${BUILD_TOOLS}/apksigner" sign \
               --v4-signing-enabled false \
               --ks "${KS_PATH}" \
-              --ks-pass "pass:${MD_ANDROID_KEYSTORE_PASS}" \
+              --ks-pass env:MD_ANDROID_KEYSTORE_PASS \
               --ks-key-alias "${MD_ANDROID_KEY_ALIAS}" \
-              --key-pass "pass:${KEY_PASS}" \
+              --key-pass env:MD_ANDROID_KEY_PASS \
               --out "${SIGNED}" \
               "${ALIGNED}"
+          elif [[ "${IS_RELEASE}" == "true" && "${EVENT_NAME}" != "pull_request" ]]; then
+            echo "::error::Release Android build requires ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS secrets; refusing to publish APK signed with ephemeral keystore."
+            exit 1
           else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 not set; signing alpha APK with ephemeral keystore (configure ANDROID_KEYSTORE_BASE64/ANDROID_KEYSTORE_PASSWORD/ANDROID_KEY_ALIAS for in-place upgrades)"
+            echo "::warning::Non-release build without ANDROID_KEYSTORE_BASE64; signing verification APK with ephemeral keystore"
+            export MD_ANDROID_KEYSTORE_PASS="$(openssl rand -hex 24)"
+            export MD_ANDROID_KEY_PASS="${MD_ANDROID_KEYSTORE_PASS}"
             keytool -genkeypair \
               -keystore "${KS_PATH}" \
-              -storepass android \
+              -storepass:env MD_ANDROID_KEYSTORE_PASS \
               -alias metrodeck \
-              -keypass android \
+              -keypass:env MD_ANDROID_KEY_PASS \
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
@@ -1041,9 +1073,9 @@ jobs:
             "${BUILD_TOOLS}/apksigner" sign \
               --v4-signing-enabled false \
               --ks "${KS_PATH}" \
-              --ks-pass pass:android \
+              --ks-pass env:MD_ANDROID_KEYSTORE_PASS \
               --ks-key-alias metrodeck \
-              --key-pass pass:android \
+              --key-pass env:MD_ANDROID_KEY_PASS \
               --out "${SIGNED}" \
               "${ALIGNED}"
           fi
