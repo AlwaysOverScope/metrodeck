@@ -395,10 +395,8 @@ fn build_github_http_client() -> Result<reqwest::Client, String> {
             return attempt.error("Too many redirects while downloading update");
         }
         if !is_allowed_github_url(attempt.url()) {
-            return attempt.error(format!(
-                "Blocked redirect to untrusted host: {}",
-                attempt.url()
-            ));
+            let blocked_url = attempt.url().to_string();
+            return attempt.error(format!("Blocked redirect to untrusted host: {blocked_url}"));
         }
         attempt.follow()
     });
