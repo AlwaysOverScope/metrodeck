@@ -41,6 +41,7 @@ import {
 } from '@/utils/chatQueueDedup';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import { resizeTextareaToContent } from '@/utils/composerResize';
+import { indexLatestAgentOutputs, latestOutputForSession } from '@/utils/agentOutputIndex';
 import {
   anchoredScrollTop,
   pickScrollAnchor,
@@ -2127,6 +2128,8 @@ interface SessionResponseTiming {
   tooltipDetail: string;
 }
 
+const latestAgentOutputs = computed(() => indexLatestAgentOutputs(app.eventLog));
+
 function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | null {
   const nowMs = nowClockMs.value;
   let tsMs: number | null = null;
@@ -2160,20 +2163,16 @@ function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | n
     }
   }
 
-  // 2. Check durable eventLog for `agent.output` timestamp & explicit `duration_seconds`
-  for (let i = 0; i < app.eventLog.length; i++) {
-    const ev = app.eventLog[i];
-    if (ev.event_type !== 'agent.output') continue;
-    const matches =
-      (s.entityId && ev.entity_id === s.entityId) ||
-      (s.clawtreeName && ev.entity_id === s.clawtreeName);
-    if (!matches) continue;
-    const evMs = Date.parse(ev.created_at);
-    const payload = (ev.payload ?? {}) as Record<string, unknown>;
-    const payloadDur =
-      typeof payload.duration_seconds === 'number' && payload.duration_seconds > 0
-        ? payload.duration_seconds
-        : null;
+  // 2. Fold in the newest `agent.output` event and its explicit `duration_seconds`.
+  // Read from a shared one-pass index rather than scanning the log per row — see
+  // `indexLatestAgentOutputs` for why that mattered.
+  const latestOutput = latestOutputForSession(latestAgentOutputs.value, [
+    s.entityId,
+    s.clawtreeName,
+  ]);
+  if (latestOutput) {
+    const evMs = Date.parse(latestOutput.createdAt);
+    const payloadDur = latestOutput.durationSeconds;
     if (!Number.isNaN(evMs)) {
       if (tsMs === null || evMs >= tsMs) {
         tsMs = evMs;
@@ -2182,7 +2181,6 @@ function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | n
         durationSecs = payloadDur;
       }
     }
-    break;
   }
 
   // 3. Fallback to agent `updated_at` if transcript hasn't loaded yet
@@ -2210,9 +2208,9 @@ function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | n
   return { hoverShort, tooltipDetail };
 }
 
-function sessionRowTooltip(s: UnifiedSession): string {
+/** Takes the already-computed timing: deriving it again here doubled the rail's work per row. */
+function sessionRowTooltip(s: UnifiedSession, timing: SessionResponseTiming | null): string {
   const base = `${s.label}${app.isOrchestratorRole(s.role) ? ' (Project Orchestrator)' : ''} — ${statusLabel(s.status, isCompleted(s))}`;
-  const timing = sessionLastResponseTiming(s);
   return timing ? `${base}\n${timing.tooltipDetail}` : `${base}\nNo responses yet`;
 }
 
@@ -2277,12 +2275,13 @@ const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
   const out = new Map<string, SessionRowView>();
   for (const s of sessions.value) {
     const completed = isCompleted(s);
+    const timing = sessionLastResponseTiming(s);
     out.set(s.key, {
       completed,
       dotClass: statusDotClass(s.status, completed),
       stateLabel: sessionRowStateLabel(s, completed),
       stateClass: completed ? 'state-text--completed' : `state-text--${s.status}`,
-      tooltip: sessionRowTooltip(s),
+      tooltip: sessionRowTooltip(s, timing),
       isOrchestrator: app.isOrchestratorRole(s.role),
       isDefaultTarget: Boolean(s.entityId && s.entityId === defaultTargetId),
       envBadge: sessionEnvBadge(s),
@@ -2291,7 +2290,7 @@ const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
       preview: sessionPreviewFor(s),
       previewLoading: isSessionPreviewLoading(s),
       skeletonWidth: sessionSkeletonWidth(s.key),
-      timing: sessionLastResponseTiming(s),
+      timing,
     });
   }
   return out;
@@ -13989,6 +13988,13 @@ async function quickApproveSessionReview(approvalId: string) {
   white-space: nowrap;
 }
 
+/*
+ * Deliberately not transitioned. `max-width` and `margin-left` are layout properties, so
+ * animating them re-flowed the row's subtitle for the whole 140ms — on the way in AND on the way
+ * out. Running the mouse down the session list meant two rows reflowing continuously, and the
+ * timestamp visibly lingered on the row you had just left. Appearing and disappearing in a single
+ * frame is both cheaper and what "instant" actually looks like.
+ */
 .session-row__timing {
   flex: 0 0 auto;
   max-width: 0;
@@ -13998,7 +14004,6 @@ async function quickApproveSessionReview(approvalId: string) {
   white-space: nowrap;
   font-size: 10px;
   color: var(--ae-text-secondary);
-  transition: opacity 120ms ease, max-width 140ms ease, margin-left 140ms ease;
 }
 
 .session-row:hover .session-row__timing,
@@ -14067,11 +14072,18 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-primary);
 }
 
+/*
+ * Selection lands in the frame you clicked. The 90ms fade on `.session-row` is right for hover —
+ * it smooths the pointer sweeping across rows — but applied to the click it reads as the app
+ * thinking about it. The row being left still fades out under that base rule, which is what makes
+ * the switch look like the highlight moved rather than blinked.
+ */
 .session-row--active {
   background: color-mix(in srgb, var(--ae-accent-primary) 16%, var(--ae-bg-elevated));
   border-color: color-mix(in srgb, var(--ae-accent-primary) 40%, var(--ae-border-default));
   box-shadow: inset 3px 0 0 var(--ae-accent-primary);
   color: var(--ae-text-primary);
+  transition: none;
 }
 
 .session-row--active .session-row__name {
