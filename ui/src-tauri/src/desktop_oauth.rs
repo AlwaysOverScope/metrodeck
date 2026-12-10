@@ -59,6 +59,43 @@ fn is_oauth_callback_path(path_and_query: &str) -> bool {
 }
 
 #[cfg_attr(mobile, allow(dead_code))]
+fn validate_editor_uri(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Refusing to open empty editor URI".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '\0'))
+    {
+        return Err(
+            "Refusing to open editor URI containing whitespace, quotes, or control characters"
+                .to_string(),
+        );
+    }
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid editor URI: {e}"))?;
+    if !matches!(
+        parsed.scheme(),
+        "vscode"
+            | "vscode-insiders"
+            | "cursor"
+            | "windsurf"
+            | "antigravity"
+            | "zed"
+            | "vscodium"
+            | "subl"
+    ) {
+        return Err(format!(
+            "Refusing unsupported editor URI scheme '{}'",
+            parsed.scheme()
+        ));
+    }
+    // Preserve exact percent-encoding/path formatting from the validated URI string.
+    Ok(trimmed.to_string())
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
 fn validate_external_browser_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -150,9 +187,7 @@ mod desktop {
         out
     }
 
-    pub fn open_browser(url: &str) -> Result<(), String> {
-        let safe_url = validate_external_browser_url(url)?;
-
+    fn launch_os_uri(safe_url: &str, kind: &str) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
             // Use System32 rundll32.exe url.dll,FileProtocolHandler so query params with `&` are
@@ -163,39 +198,49 @@ mod desktop {
                 .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
             let rundll = root.join("System32").join("rundll32.exe");
             let mut cmd = Command::new(rundll);
-            cmd.args(["url.dll,FileProtocolHandler", safe_url.as_str()])
+            cmd.args(["url.dll,FileProtocolHandler", safe_url])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW);
             cmd.spawn()
-                .map_err(|e| format!("Failed to open browser on Windows: {e}"))?;
+                .map_err(|e| format!("Failed to open {kind} on Windows: {e}"))?;
             return Ok(());
         }
 
         #[cfg(target_os = "macos")]
         {
             Command::new("open")
-                .arg(&safe_url)
+                .arg(safe_url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|e| format!("Failed to open browser on macOS: {e}"))?;
+                .map_err(|e| format!("Failed to open {kind} on macOS: {e}"))?;
             return Ok(());
         }
 
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             Command::new("xdg-open")
-                .arg(&safe_url)
+                .arg(safe_url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|e| format!("Failed to open browser via xdg-open: {e}"))?;
+                .map_err(|e| format!("Failed to open {kind} via xdg-open: {e}"))?;
             return Ok(());
         }
+    }
+
+    pub fn open_browser(url: &str) -> Result<(), String> {
+        let safe_url = validate_external_browser_url(url)?;
+        launch_os_uri(&safe_url, "browser")
+    }
+
+    pub fn open_editor_uri(url: &str) -> Result<(), String> {
+        let safe_url = validate_editor_uri(url)?;
+        launch_os_uri(&safe_url, "editor URI")
     }
 
     pub fn run_loopback_oauth(
@@ -307,6 +352,19 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     {
         let _ = url;
         Err("open_external_url is desktop-only".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn open_editor_uri(url: String) -> Result<(), String> {
+    #[cfg(not(mobile))]
+    {
+        desktop::open_editor_uri(&url)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = url;
+        Err("open_editor_uri is desktop-only".to_string())
     }
 }
 
@@ -735,5 +793,45 @@ mod tests {
         assert!(is_oauth_callback_path("/api/v1/account/oauth/callback?code=abc&state=123"));
         assert!(!is_oauth_callback_path("/api/v1/account/oauth/callback-evil"));
         assert!(!is_oauth_callback_path("/api/v1/account/oauth/callback/extra"));
+    }
+
+    #[test]
+    fn editor_uri_validation_allowlists_supported_schemes_only() {
+        for good in [
+            "vscode://file/Users/dev/project/src/main.rs:42",
+            "vscode://vscode-remote/ssh-remote+user%40homelab/srv/app/lib.rs:10",
+            "vscode-insiders://file/C:/Users/dev/file.ts:12",
+            "cursor://file/home/dev/repo/index.ts",
+            "windsurf://file/home/dev/repo/index.ts:8",
+            "antigravity://file/home/dev/repo/index.ts:3",
+            "zed://file/home/dev/repo/main.rs:15",
+            "zed://ssh/user%40homelab/srv/app/main.rs:15",
+            "vscodium://file/home/dev/repo/app.vue",
+            "subl://open?url=file:///home/dev/repo/app.vue&line=9",
+        ] {
+            assert!(
+                validate_editor_uri(good).is_ok(),
+                "expected valid editor URI: {good:?}"
+            );
+        }
+        for bad in [
+            "",
+            "https://example.com/file.rs",
+            "http://127.0.0.1:8420/file.rs",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "cmd://calc",
+            "vscode://file/path with spaces.rs",
+            "vscode://file/\"quoted\"",
+            "vscode://file/'quoted'",
+            "vscode://file/`whoami`",
+            "vscode://file/line\nbreak",
+            "vscode://file/null\0byte",
+        ] {
+            assert!(
+                validate_editor_uri(bad).is_err(),
+                "expected rejection for editor URI: {bad:?}"
+            );
+        }
     }
 }

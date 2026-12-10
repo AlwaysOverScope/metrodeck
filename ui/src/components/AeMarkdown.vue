@@ -1,11 +1,22 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
+import { openEditorUri } from '@/services/tauriBridge';
+import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import {
+  buildEditorFileUri,
+  fileChipActionTooltip,
+  getFileOpenEditorMeta,
+  resolveRemoteSshTargetForServer,
+} from '@/utils/editorLinks';
 
 const props = defineProps<{
   text: string;
 }>();
 
+const app = useAppStore();
+const settings = useSettingsStore();
 const rootEl = ref<HTMLElement | null>(null);
 const isAndroid = isAndroidNativeApp();
 
@@ -41,6 +52,36 @@ onUnmounted(() => {
   window.removeEventListener('resize', updateTableOverflowFlags);
 });
 
+function flashFileChipState(fileChip: HTMLButtonElement, cls: 'md-file-chip--copied' | 'md-file-chip--opened') {
+  fileChip.classList.remove('md-file-chip--copied', 'md-file-chip--opened');
+  fileChip.classList.add(cls);
+  window.setTimeout(() => fileChip.classList.remove(cls), 1200);
+}
+
+function copyFilePathToClipboard(fileChip: HTMLButtonElement, filePath: string) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    void navigator.clipboard
+      .writeText(filePath)
+      .then(() => {
+        flashFileChipState(fileChip, 'md-file-chip--copied');
+      })
+      .catch(() => {});
+  }
+}
+
+function handleMarkdownMouseOver(ev: MouseEvent) {
+  const target = ev.target as HTMLElement | null;
+  const fileChip = target?.closest?.('button.md-file-chip') as HTMLButtonElement | null;
+  if (!fileChip) return;
+  const filePath = fileChip.getAttribute('data-file-path')?.trim();
+  if (!filePath) return;
+  const effectiveEditor = isAndroid ? 'copy-path' : settings.fileOpenEditor;
+  const tooltip = fileChipActionTooltip(effectiveEditor, filePath);
+  if (fileChip.title !== tooltip) {
+    fileChip.title = tooltip;
+  }
+}
+
 function handleMarkdownClick(ev: MouseEvent) {
   const target = ev.target as HTMLElement | null;
   const fitBtn = target?.closest?.('button.md-table-fit-btn') as HTMLButtonElement | null;
@@ -64,13 +105,44 @@ function handleMarkdownClick(ev: MouseEvent) {
   if (fileChip) {
     ev.preventDefault();
     const filePath = fileChip.getAttribute('data-file-path')?.trim();
-    if (filePath && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(filePath).then(() => {
-        fileChip.classList.add('md-file-chip--copied');
-        window.setTimeout(() => fileChip.classList.remove('md-file-chip--copied'), 1200);
-      }).catch(() => {});
+    if (!filePath) return;
+
+    const editorId = settings.fileOpenEditor;
+    if (isAndroid || editorId === 'copy-path' || ev.altKey) {
+      copyFilePathToClipboard(fileChip, filePath);
+      if (isAndroid) triggerHaptic('tick');
+      return;
     }
-    if (isAndroid) triggerHaptic('tick');
+
+    const remoteSshHost = resolveRemoteSshTargetForServer(settings.serverUrl, app.managedInfras);
+    const editorUri = buildEditorFileUri(editorId, filePath, { remoteSshHost });
+    if (!editorUri) {
+      copyFilePathToClipboard(fileChip, filePath);
+      return;
+    }
+
+    const editorName = getFileOpenEditorMeta(editorId).name;
+    void openEditorUri(editorUri)
+      .then((opened) => {
+        if (opened) {
+          flashFileChipState(fileChip, 'md-file-chip--opened');
+        } else {
+          copyFilePathToClipboard(fileChip, filePath);
+          app.addToast(
+            'warning',
+            `Could not open in ${editorName}`,
+            'Copied file path to clipboard instead.'
+          );
+        }
+      })
+      .catch(() => {
+        copyFilePathToClipboard(fileChip, filePath);
+        app.addToast(
+          'warning',
+          `Could not open in ${editorName}`,
+          'Copied file path to clipboard instead.'
+        );
+      });
     return;
   }
 
@@ -149,7 +221,7 @@ function renderInline(line: string): string {
           ? `<span class="md-file-chip__lines">${lineSuffix}</span>`
           : '';
       const copyText = lineMatch ? `${cleanPath}:${lineMatch[1]}` : cleanPath;
-      return `<button type="button" class="md-file-chip" data-file-path="${copyText}" title="Click to copy path: ${pathPart}">${displayLabel}${lineHtml}</button>`;
+      return `<button type="button" class="md-file-chip" data-file-path="${copyText}" title="${pathPart}">${displayLabel}${lineHtml}</button>`;
     }
   );
 
@@ -617,6 +689,7 @@ watch(renderedHtml, () => {
     class="ae-md"
     :class="{ 'ae-md--android': isAndroid }"
     @click="handleMarkdownClick"
+    @mouseover="handleMarkdownMouseOver"
     v-html="renderedHtml"
   />
 </template>
@@ -800,6 +873,12 @@ watch(renderedHtml, () => {
   border-color: var(--ae-emerald-border);
   background: var(--ae-emerald-bg);
   color: var(--ae-emerald-fg);
+}
+
+.ae-md :deep(.md-file-chip--opened) {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
 }
 
 .ae-md :deep(.md-file-chip__lines) {

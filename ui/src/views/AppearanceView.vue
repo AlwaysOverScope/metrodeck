@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue';
 import {
+  FILE_OPEN_EDITOR_OPTIONS,
   MONO_FONT_OPTIONS,
   THEME_PRESET_OPTIONS,
   UI_FONT_OPTIONS,
@@ -27,6 +28,12 @@ const activeUiFont = computed(
 
 const activeMonoFont = computed(
   () => MONO_FONT_OPTIONS.find((f) => f.id === settings.monoFont) ?? MONO_FONT_OPTIONS[0]
+);
+
+const activeFileEditor = computed(
+  () =>
+    FILE_OPEN_EDITOR_OPTIONS.find((e) => e.id === settings.fileOpenEditor) ??
+    FILE_OPEN_EDITOR_OPTIONS[0]
 );
 
 const isDefaultTheme = computed(
@@ -248,6 +255,73 @@ function resetToDefault() {
             Compact Dropdown
           </button>
         </div>
+      </div>
+    </section>
+
+    <!-- File Links & Text Editor -->
+    <section class="ae-card picker-section">
+      <div class="section-head">
+        <h2>File Links &amp; Text Editor</h2>
+        <span class="section-hint mono">{{ activeFileEditor.name }}</span>
+      </div>
+
+      <p class="editor-pref-desc">
+        Choose which text editor opens when you click a file path chip in agent messages, or switch to
+        <strong>Copy Path</strong> to copy paths to your clipboard. Hold <kbd class="editor-kbd">Alt</kbd>
+        while clicking any file link to copy its path anytime.
+      </p>
+
+      <div class="editor-grid" role="radiogroup" aria-label="File link click action and text editor">
+        <button
+          v-for="editor in FILE_OPEN_EDITOR_OPTIONS"
+          :key="editor.id"
+          type="button"
+          role="radio"
+          class="font-card editor-card"
+          :class="{ 'font-card--active': settings.fileOpenEditor === editor.id }"
+          :aria-checked="settings.fileOpenEditor === editor.id"
+          @click="settings.setFileOpenEditor(editor.id)"
+        >
+          <div class="font-card__top">
+            <span class="editor-card__icon" aria-hidden="true">
+              <svg v-if="editor.id === 'copy-path'" viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <rect x="6" y="6" width="9" height="9" rx="1.8" stroke="currentColor" stroke-width="1.4" />
+                <path
+                  d="M4.5 12H3.8A1.8 1.8 0 0 1 2 10.2V3.8A1.8 1.8 0 0 1 3.8 2h6.4A1.8 1.8 0 0 1 12 3.8v.7"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linecap="round"
+                />
+              </svg>
+              <svg v-else viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <rect x="2" y="3" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.4" />
+                <path
+                  d="M6.2 7.2 4.5 9l1.7 1.8M11.8 7.2 13.5 9l-1.7 1.8M9.8 6.5 8.2 11.5"
+                  stroke="currentColor"
+                  stroke-width="1.35"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+            <span v-if="editor.badge" class="font-card__badge">{{ editor.badge }}</span>
+            <span v-else-if="editor.scheme" class="font-card__badge mono">{{ editor.scheme }}://</span>
+            <span v-else class="font-card__badge">Clipboard</span>
+            <span v-if="settings.fileOpenEditor === editor.id" class="font-card__check" aria-hidden="true">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+                <path
+                  d="M3.5 8.5 6.5 11.5 12.5 4.5"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+          </div>
+          <div class="font-card__name">{{ editor.name }}</div>
+          <div class="font-card__tagline">{{ editor.tagline }}</div>
+        </button>
       </div>
     </section>
 
@@ -624,5 +698,52 @@ function resetToDefault() {
   font-size: 11px;
   color: var(--ae-text-muted);
   line-height: 1.35;
+}
+
+.editor-pref-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ae-text-secondary);
+}
+
+.editor-kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-sunken);
+  font-family: var(--ae-font-mono);
+  font-size: 11px;
+  color: var(--ae-text-primary);
+}
+
+.editor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+}
+
+.editor-card {
+  gap: 6px;
+}
+
+.editor-card__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-surface);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+  flex-shrink: 0;
+}
+
+.font-card--active .editor-card__icon {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
 }
 </style>
