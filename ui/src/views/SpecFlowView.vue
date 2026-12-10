@@ -77,11 +77,14 @@ const attachmentBaseUrl = computed(() =>
 
 // Drafts follow the agent, the way they do in Work: switch away mid-sentence and it is still
 // there when you come back, and still there after a reload.
+const recallCursor = ref(DRAFT_CURSOR);
+const recallStashedDraft = ref('');
+const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
+
 const selectedAgentKey = computed(() => selectedAgent.value?.entity_id ?? null);
 const { text: agentComposer, flush: flushAgentDraft, clear: clearAgentDraft } = useChatDraft(
   selectedAgentKey,
-  // `isRecalling` is declared below; the getter is only read when the draft changes, long after
-  // setup. Paused during recall because the composer then holds a queued prompt, not a draft.
+  // Paused during recall because the composer then holds a queued prompt, not a draft.
   { storagePrefix: 'ae_specflow_agent_draft', paused: () => isRecalling.value }
 );
 
@@ -441,10 +444,6 @@ async function sendQueuedNow(item: QueuedPromptItem) {
  * Saving keeps the prompt's place in the running order: pulling it out and re-queueing it would
  * send it to the back of the queue.
  */
-const recallCursor = ref(DRAFT_CURSOR);
-const recallStashedDraft = ref('');
-
-const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
 const recalledQueueItem = computed(() => {
   const index = queueIndexForCursor(recallCursor.value, selectedAgentQueue.value.length);
   return index === null ? null : (selectedAgentQueue.value[index] ?? null);
