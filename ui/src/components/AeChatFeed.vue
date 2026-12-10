@@ -263,7 +263,10 @@ defineExpose({
               "
               class="sdot sdot--blue sdot--working"
             />
-            <span class="t3-worklog-summary">
+            <span
+              class="t3-worklog-summary"
+              :class="{ 'ae-shimmer-text': isLastAndWorking(itemIdx) }"
+            >
               {{
                 isLastAndWorking(itemIdx)
                   ? `Working · ${summarizeActivityCalls(item.calls, item.thoughts.length > 0)}`
@@ -355,18 +358,7 @@ defineExpose({
 </template>
 
 <style scoped>
-.sdot {
-  width: 8px;
-  height: 8px;
-  border-radius: 99px;
-  flex-shrink: 0;
-}
-.sdot--blue { background: var(--ae-accent-primary); }
-
-.sdot--working {
-  box-shadow: 0 0 0 3px var(--ae-accent-primary-soft);
-  animation: ae-pulse 1.1s ease-in-out infinite;
-}
+/* `.sdot` and its variants are global — see styles/global.css. */
 
 .t3-turn {
   display: flex;

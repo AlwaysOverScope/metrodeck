@@ -10581,7 +10581,10 @@ async function quickApproveSessionReview(approvalId: string) {
                 {{ awaitingBackgroundCount > 0 ? awaitingBackgroundCount : '' }}
                 background {{ awaitingBackgroundCount === 1 ? 'job' : 'jobs' }}…
               </span>
-              <span v-else>{{ activeSession.runtime }} is working…</span>
+              <span v-else class="t3-working-label">
+                <span class="ae-shimmer-text">{{ activeSession.runtime }} is working</span>
+                <span class="t3-working-dots" aria-hidden="true"><i /><i /><i /></span>
+              </span>
               <button
                 v-if="activeSession.entityId && !isSessionAwaitingBackgroundWork"
                 type="button"
@@ -14301,11 +14304,6 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-primary);
 }
 
-.sdot--completed {
-  box-shadow: 0 0 0 3px var(--ae-emerald-bg);
-  animation: ae-pulse 1.6s ease-in-out infinite;
-}
-
 .unauth-banner {
   padding: 8px 16px;
   background: var(--ae-amber-bg);
@@ -14324,21 +14322,7 @@ async function quickApproveSessionReview(approvalId: string) {
   font-weight: 500;
 }
 
-.sdot {
-  width: 8px;
-  height: 8px;
-  border-radius: 99px;
-  flex-shrink: 0;
-}
-
-.sdot--emerald { background: var(--ae-emerald-fg); }
-.sdot--amber { background: var(--ae-amber-fg); }
-.sdot--violet { background: var(--ae-violet-fg); }
-.sdot--idle { background: var(--ae-text-muted); opacity: 0.6; }
-
-.sdot--pulse {
-  animation: ae-pulse 1.5s ease-in-out infinite;
-}
+/* `.sdot` and its variants are global — see styles/global.css. */
 
 /* Main Uncluttered Focus Stage + Generalized Side-by-Side Split Dock */
 .focus-stage {
@@ -15191,6 +15175,48 @@ async function quickApproveSessionReview(approvalId: string) {
    "the agent is doing this itself" apart from "the agent is waiting on something". */
 .t3-working-row--awaiting {
   opacity: 0.88;
+}
+
+.t3-working-label {
+  display: inline-flex;
+  align-items: baseline;
+}
+
+/*
+ * The trailing "…" was a single static character, which made the row the only part of a
+ * running turn that never moved. Three staggered dots cost one compositor-only animation
+ * (`translateY` and `opacity`, no layout) and are hidden from assistive tech, which still
+ * reads "<runtime> is working".
+ */
+.t3-working-dots {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  margin-left: 2px;
+}
+
+.t3-working-dots i {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  /* Not `currentColor`: the shimmering label next to these sets `color: transparent`, and the
+     dots used to inherit it and vanish. */
+  background: var(--ae-text-muted);
+  opacity: 0.35;
+  animation: t3-working-dot 1.25s ease-in-out infinite;
+}
+
+.t3-working-dots i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.t3-working-dots i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@keyframes t3-working-dot {
+  0%, 70%, 100% { transform: translateY(0); opacity: 0.35; }
+  35% { transform: translateY(-3px); opacity: 1; }
 }
 
 .t3-interrupt-link {
