@@ -45,10 +45,13 @@ class MainActivity : TauriActivity() {
         private const val CHANNEL_UPS_ALERTS = "ae_ups_alerts"
         private const val CHANNEL_AGENTS = "ae_agents"
         private const val REQ_POST_NOTIFICATIONS = 4201
+        // Only standard http/https origin rules are valid in Chromium's OriginMatcher
+        // (`WebViewCompat.addDocumentStartJavaScript`). Passing custom schemes with a
+        // hostname (like `tauri://localhost`) throws IllegalArgumentException on launch,
+        // and Tauri v2 Android WebView only serves bundled assets over http(s)://tauri.localhost.
         private val ALLOWED_BRIDGE_ORIGINS = setOf(
             "https://tauri.localhost",
-            "http://tauri.localhost",
-            "tauri://localhost"
+            "http://tauri.localhost"
         )
     }
 
@@ -163,12 +166,18 @@ class MainActivity : TauriActivity() {
         }
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(
-                webView,
-                "Object.defineProperty(window,'__aeBridgeToken',{value:'$bridgeToken',writable:false,configurable:false,enumerable:false});",
-                ALLOWED_BRIDGE_ORIGINS
-            )
-            bridgeTokenEnforced = true
+            try {
+                WebViewCompat.addDocumentStartJavaScript(
+                    webView,
+                    "Object.defineProperty(window,'__aeBridgeToken',{value:'$bridgeToken',writable:false,configurable:false,enumerable:false});",
+                    ALLOWED_BRIDGE_ORIGINS
+                )
+                bridgeTokenEnforced = true
+            } catch (_: Throwable) {
+                // Never crash Activity startup if an OEM WebView rejects document-start scripts;
+                // top-level origin validation (`isTrustedTopLevelOrigin`) still guards every call.
+                bridgeTokenEnforced = false
+            }
         }
 
         webView.setBackgroundColor(Color.parseColor("#060608"))

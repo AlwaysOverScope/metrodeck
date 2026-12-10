@@ -51,6 +51,25 @@ test('MainActivity.kt exposes MetroDeckAndroid bridge, Chrome Custom Tabs, and d
   assert.ok(kt.includes('fun consumePendingDeepLink(token: String): String'));
   assert.ok(kt.includes('metrodeck://'), 'Must capture metrodeck:// OAuth & pairing deep links');
   assert.ok(kt.includes('ae-deep-link'));
+
+  // Regression guard: Chromium's OriginMatcher throws IllegalArgumentException on launch if
+  // ALLOWED_BRIDGE_ORIGINS contains a custom scheme with a hostname (e.g. `tauri://localhost`).
+  const originsMatch = kt.match(/ALLOWED_BRIDGE_ORIGINS\s*=\s*setOf\(([\s\S]*?)\)/);
+  assert.ok(originsMatch, 'MainActivity.kt must define ALLOWED_BRIDGE_ORIGINS');
+  const origins = Array.from(originsMatch[1].matchAll(/"([^"]+)"/g), (m) => m[1]);
+  assert.ok(origins.includes('https://tauri.localhost'));
+  assert.ok(origins.includes('http://tauri.localhost'));
+  for (const origin of origins) {
+    assert.match(
+      origin,
+      /^https?:\/\/[a-z0-9.-]+(?::\d+)?$/,
+      `Invalid WebViewCompat origin rule "${origin}" would throw IllegalArgumentException on Android launch`
+    );
+  }
+  assert.ok(
+    /try\s*\{[\s\S]*?WebViewCompat\.addDocumentStartJavaScript/.test(kt),
+    'WebViewCompat.addDocumentStartJavaScript must be guarded by try/catch so OEM WebViews cannot crash launch'
+  );
 });
 
 test('AndroidManifest.xml registers metrodeck:// deep link, singleTask, and LiveStatusService', () => {
