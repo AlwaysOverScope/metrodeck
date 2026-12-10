@@ -852,3 +852,125 @@ textarea {
     font-size: 16px;
   }
 }
+
+/* ============================================================================
+ * Status Dots
+ * ============================================================================
+ *
+ * Global on purpose. These lived in three components' scoped blocks, each with a
+ * different subset, and scoped CSS does not reach another component's elements — so
+ * WorkView used `sdot--blue sdot--working` while defining neither, and the status dot
+ * for a working session rendered as a transparent 8px box. The one state you most need
+ * to see was the one state with no dot at all.
+ *
+ * A component may still override the size locally; only the colours and motion are
+ * settled here.
+ */
+
+.sdot {
+  width: 8px;
+  height: 8px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+
+.sdot--blue { background: var(--ae-accent-primary); }
+.sdot--emerald { background: var(--ae-emerald-fg); }
+.sdot--amber { background: var(--ae-amber-fg); }
+.sdot--violet { background: var(--ae-violet-fg); }
+.sdot--rose { background: var(--ae-rose-fg); }
+.sdot--idle { background: var(--ae-text-muted); opacity: 0.6; }
+
+.sdot--pulse {
+  animation: ae-pulse 1.5s ease-in-out infinite;
+}
+
+.sdot--completed {
+  box-shadow: 0 0 0 3px var(--ae-emerald-bg);
+  animation: ae-pulse 1.6s ease-in-out infinite;
+}
+
+/*
+ * Working: the dot draws in as a ring travels out, so it reads as emitting rather than
+ * just blinking. The ring is a pseudo-element with `pointer-events: none` because it
+ * overflows the 8px dot and sits over the row's own click target.
+ */
+.sdot--working {
+  position: relative;
+  background: var(--ae-accent-primary);
+  box-shadow: 0 0 0 3px var(--ae-accent-primary-soft);
+  animation: ae-sdot-breathe 1.25s ease-in-out infinite;
+}
+
+.sdot--working::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1.5px solid var(--ae-accent-primary);
+  pointer-events: none;
+  animation: ae-sdot-beacon 1.8s ease-out infinite;
+}
+
+@keyframes ae-sdot-breathe {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(0.78); opacity: 0.68; }
+}
+
+/* Caps at 2.1x rather than reusing `ae-beacon`'s 2.35x, which on an 8px dot reached far
+   enough to crowd the label beside it. */
+@keyframes ae-sdot-beacon {
+  0% { transform: scale(1); opacity: 0.55; }
+  70% { transform: scale(2.1); opacity: 0; }
+  100% { transform: scale(2.1); opacity: 0; }
+}
+
+/* ============================================================================
+ * Shimmer Text
+ * ============================================================================
+ *
+ * A light sweep across live text — the chat's "Working · 3 tools" line and the stage's
+ * "<runtime> is working". Global rather than per-component for the same reason the status
+ * dots are: two chat panes render the same indicator, and a second copy of this is a second
+ * thing to forget.
+ *
+ * Clipping a gradient to the glyphs means `color` must be transparent, so this can only ever
+ * be applied to an element whose entire contents are the shimmering text. Anything else in
+ * there — an icon using `currentColor`, a child dot — disappears.
+ */
+.ae-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    var(--ae-text-muted) 0%,
+    var(--ae-text-muted) 38%,
+    var(--ae-text-primary) 50%,
+    var(--ae-text-muted) 62%,
+    var(--ae-text-muted) 100%
+  );
+  background-size: 220% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: ae-shimmer-sweep 2.4s linear infinite;
+}
+
+@keyframes ae-shimmer-sweep {
+  from { background-position: 120% 0; }
+  to { background-position: -20% 0; }
+}
+
+/*
+ * The global reduced-motion rule collapses animations to a single 0.01ms run, which would
+ * freeze this mid-sweep and leave the text at whatever colour the gradient happened to be
+ * under those glyphs. Transparent text is not a styling preference to get wrong, so the
+ * effect is dropped outright rather than paused.
+ */
+@media (prefers-reduced-motion: reduce) {
+  .ae-shimmer-text {
+    background: none;
+    background-clip: border-box;
+    -webkit-background-clip: border-box;
+    color: var(--ae-text-muted);
+    animation: none;
+  }
+}
