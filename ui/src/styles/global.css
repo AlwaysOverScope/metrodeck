@@ -924,3 +924,53 @@ textarea {
   70% { transform: scale(2.1); opacity: 0; }
   100% { transform: scale(2.1); opacity: 0; }
 }
+
+/* ============================================================================
+ * Shimmer Text
+ * ============================================================================
+ *
+ * A light sweep across live text — the chat's "Working · 3 tools" line and the stage's
+ * "<runtime> is working". Global rather than per-component for the same reason the status
+ * dots are: two chat panes render the same indicator, and a second copy of this is a second
+ * thing to forget.
+ *
+ * Clipping a gradient to the glyphs means `color` must be transparent, so this can only ever
+ * be applied to an element whose entire contents are the shimmering text. Anything else in
+ * there — an icon using `currentColor`, a child dot — disappears.
+ */
+.ae-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    var(--ae-text-muted) 0%,
+    var(--ae-text-muted) 38%,
+    var(--ae-text-primary) 50%,
+    var(--ae-text-muted) 62%,
+    var(--ae-text-muted) 100%
+  );
+  background-size: 220% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: ae-shimmer-sweep 2.4s linear infinite;
+}
+
+@keyframes ae-shimmer-sweep {
+  from { background-position: 120% 0; }
+  to { background-position: -20% 0; }
+}
+
+/*
+ * The global reduced-motion rule collapses animations to a single 0.01ms run, which would
+ * freeze this mid-sweep and leave the text at whatever colour the gradient happened to be
+ * under those glyphs. Transparent text is not a styling preference to get wrong, so the
+ * effect is dropped outright rather than paused.
+ */
+@media (prefers-reduced-motion: reduce) {
+  .ae-shimmer-text {
+    background: none;
+    background-clip: border-box;
+    -webkit-background-clip: border-box;
+    color: var(--ae-text-muted);
+    animation: none;
+  }
+}

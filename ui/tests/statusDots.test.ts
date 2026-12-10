@@ -95,8 +95,18 @@ test('every animation the dots reference actually exists', () => {
     }
   }
 
-  const dotBlocks = globalCss.slice(globalCss.indexOf('.sdot {'));
-  const referenced = [...dotBlocks.matchAll(/animation:\s*([A-Za-z0-9_-]+)/g)].map((m) => m[1]);
+  // Bounded to the dots section. Slicing to the end of the file meant anything appended after
+  // it was read as a dot rule, which is how adding the shimmer broke this test rather than the
+  // code it guards.
+  const start = globalCss.indexOf('.sdot {');
+  const sectionEnd = globalCss.indexOf('/* ====', start);
+  const dotBlocks = globalCss.slice(start, sectionEnd === -1 ? undefined : sectionEnd);
+  assert.ok(dotBlocks.includes('.sdot--working'), 'sanity: the slice should cover the dots');
+
+  const CSS_WIDE_KEYWORDS = new Set(['none', 'inherit', 'initial', 'unset', 'revert']);
+  const referenced = [...dotBlocks.matchAll(/animation:\s*([A-Za-z0-9_-]+)/g)]
+    .map((m) => m[1])
+    .filter((name) => !CSS_WIDE_KEYWORDS.has(name));
   assert.ok(referenced.length > 0, 'sanity: the dots should animate');
 
   for (const name of referenced) {

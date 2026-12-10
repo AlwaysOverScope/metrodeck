@@ -10582,7 +10582,8 @@ async function quickApproveSessionReview(approvalId: string) {
                 background {{ awaitingBackgroundCount === 1 ? 'job' : 'jobs' }}…
               </span>
               <span v-else class="t3-working-label">
-                {{ activeSession.runtime }} is working<span class="t3-working-dots" aria-hidden="true"><i /><i /><i /></span>
+                <span class="ae-shimmer-text">{{ activeSession.runtime }} is working</span>
+                <span class="t3-working-dots" aria-hidden="true"><i /><i /><i /></span>
               </span>
               <button
                 v-if="activeSession.entityId && !isSessionAwaitingBackgroundWork"
@@ -15198,7 +15199,9 @@ async function quickApproveSessionReview(approvalId: string) {
   width: 3px;
   height: 3px;
   border-radius: 50%;
-  background: currentColor;
+  /* Not `currentColor`: the shimmering label next to these sets `color: transparent`, and the
+     dots used to inherit it and vanish. */
+  background: var(--ae-text-muted);
   opacity: 0.35;
   animation: t3-working-dot 1.25s ease-in-out infinite;
 }

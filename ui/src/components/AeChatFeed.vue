@@ -263,7 +263,10 @@ defineExpose({
               "
               class="sdot sdot--blue sdot--working"
             />
-            <span class="t3-worklog-summary">
+            <span
+              class="t3-worklog-summary"
+              :class="{ 'ae-shimmer-text': isLastAndWorking(itemIdx) }"
+            >
               {{
                 isLastAndWorking(itemIdx)
                   ? `Working · ${summarizeActivityCalls(item.calls, item.thoughts.length > 0)}`
