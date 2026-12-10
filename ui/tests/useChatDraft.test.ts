@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { shouldPersistDraft } from '../src/utils/chatDraftGate.ts';
+
 /**
  * The draft composable's contract, exercised through the same ordering the composer uses.
  *
@@ -104,4 +106,42 @@ test('an empty draft clears its persisted copy rather than lingering', () => {
   live = '';
   switchConversation(s, 'a', 'b', live);
   assert.ok(!('a' in s.disk), 'emptied draft should not stay on disk');
+});
+
+/**
+ * The persist gate. Three separate reasons not to write through, each one a different way of
+ * losing someone's half-written message if it is collapsed into the others.
+ */
+
+test('an ordinary keystroke in a real conversation is persisted', () => {
+  assert.equal(shouldPersistDraft({ loading: false, paused: false, hasKey: true }), true);
+});
+
+test('text we put there ourselves during a switch is not written back', () => {
+  assert.equal(shouldPersistDraft({ loading: true, paused: false, hasKey: true }), false);
+});
+
+test('a recalled queued prompt is not written over the stashed draft', () => {
+  // The composer is borrowed to edit a queued message; persisting it would overwrite the draft
+  // the user stashed and resurrect the queued text on a reload.
+  assert.equal(shouldPersistDraft({ loading: false, paused: true, hasKey: true }), false);
+});
+
+test('with no conversation there is nothing to file a draft under', () => {
+  assert.equal(shouldPersistDraft({ loading: false, paused: false, hasKey: false }), false);
+});
+
+test('any single reason is enough to withhold the write', () => {
+  for (const loading of [true, false]) {
+    for (const paused of [true, false]) {
+      for (const hasKey of [true, false]) {
+        const expected = !loading && !paused && hasKey;
+        assert.equal(
+          shouldPersistDraft({ loading, paused, hasKey }),
+          expected,
+          `loading=${loading} paused=${paused} hasKey=${hasKey}`
+        );
+      }
+    }
+  }
 });

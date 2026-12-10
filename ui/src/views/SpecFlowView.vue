@@ -28,6 +28,14 @@ import type { SpecialChatMessage } from '@/utils/specialChatMessages';
 import { copyTextWithToast, openContextMenu } from '@/composables/useContextMenu';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import { resizeTextareaToContent } from '@/utils/composerResize';
+import {
+  canStartRecall,
+  clampRecallCursor,
+  DRAFT_CURSOR,
+  moveRecallCursor,
+  queueIndexForCursor,
+  recallPositionLabel,
+} from '@/utils/queueRecall';
 import type { QueuedPromptItem } from '@/stores/app';
 import { buildQueuedPromptNormSet, findQueueItemForText } from '@/utils/chatQueueDedup';
 
@@ -72,7 +80,9 @@ const attachmentBaseUrl = computed(() =>
 const selectedAgentKey = computed(() => selectedAgent.value?.entity_id ?? null);
 const { text: agentComposer, flush: flushAgentDraft, clear: clearAgentDraft } = useChatDraft(
   selectedAgentKey,
-  { storagePrefix: 'ae_specflow_agent_draft' }
+  // `isRecalling` is declared below; the getter is only read when the draft changes, long after
+  // setup. Paused during recall because the composer then holds a queued prompt, not a draft.
+  { storagePrefix: 'ae_specflow_agent_draft', paused: () => isRecalling.value }
 );
 
 /** Work queues a follow-up rather than interrupting; match that so the button never lies. */
@@ -96,14 +106,53 @@ watch(agentComposer, () => {
 });
 
 function onAgentComposerKeydown(e: KeyboardEvent) {
+  const el = agentComposerEl.value;
+  const plainKey = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+
+  // Up at the top of the composer walks back through the queued prompts to edit one in place,
+  // the same as Work. Enter then saves that edit instead of sending a new message.
+  if (e.key === 'ArrowUp' && plainKey && el) {
+    if (
+      isRecalling.value ||
+      canStartRecall({
+        value: el.value,
+        selectionStart: el.selectionStart ?? 0,
+        selectionEnd: el.selectionEnd ?? 0,
+        queueLength: selectedAgentQueue.value.length,
+      })
+    ) {
+      e.preventDefault();
+      stepQueueRecall('older');
+      return;
+    }
+  }
+
+  if (e.key === 'ArrowDown' && plainKey && isRecalling.value && el) {
+    // Only from the last line, so Down still moves the caret through a recalled multi-line prompt.
+    if (!el.value.slice(el.selectionEnd ?? 0).includes('\n')) {
+      e.preventDefault();
+      stepQueueRecall('newer');
+      return;
+    }
+  }
+
+  if (e.key === 'Escape' && isRecalling.value) {
+    e.preventDefault();
+    e.stopPropagation();
+    exitQueueRecall(true);
+    return;
+  }
+
   // Ctrl/Cmd+Enter sends past a running turn; plain Enter sends; Shift+Enter is a newline.
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
+    if (isRecalling.value) return void saveQueueRecallEdit();
     void sendDirectAgentMessage(true);
     return;
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
+    if (isRecalling.value) return void saveQueueRecallEdit();
     void sendDirectAgentMessage(false);
   }
 }
@@ -366,6 +415,86 @@ async function sendQueuedNow(item: QueuedPromptItem) {
     sendingQueueIds.value = next;
   }
 }
+
+/**
+ * Walking back through queued prompts from the composer with Up, as in Work.
+ *
+ * Saving keeps the prompt's place in the running order: pulling it out and re-queueing it would
+ * send it to the back of the queue.
+ */
+const recallCursor = ref(DRAFT_CURSOR);
+const recallStashedDraft = ref('');
+
+const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
+const recalledQueueItem = computed(() => {
+  const index = queueIndexForCursor(recallCursor.value, selectedAgentQueue.value.length);
+  return index === null ? null : (selectedAgentQueue.value[index] ?? null);
+});
+const recallLabel = computed(() =>
+  recallPositionLabel(recallCursor.value, selectedAgentQueue.value.length)
+);
+
+function exitQueueRecall(restoreDraft: boolean) {
+  if (!isRecalling.value) return;
+  recallCursor.value = DRAFT_CURSOR;
+  if (restoreDraft) agentComposer.value = recallStashedDraft.value;
+  recallStashedDraft.value = '';
+  void nextTick(() => {
+    autoResizeAgentComposer();
+    agentComposerEl.value?.focus();
+  });
+}
+
+function stepQueueRecall(direction: 'older' | 'newer') {
+  const queue = selectedAgentQueue.value;
+  if (!isRecalling.value) recallStashedDraft.value = agentComposer.value;
+  const next = moveRecallCursor(recallCursor.value, direction, queue.length);
+  if (next === recallCursor.value) return;
+  recallCursor.value = next;
+  if (next === DRAFT_CURSOR) {
+    exitQueueRecall(true);
+    return;
+  }
+  const index = queueIndexForCursor(next, queue.length);
+  agentComposer.value = index === null ? '' : (queue[index]?.prompt ?? '');
+  void nextTick(() => {
+    autoResizeAgentComposer();
+    // Caret at the top so another Up keeps walking back rather than moving within the text.
+    agentComposerEl.value?.setSelectionRange(0, 0);
+  });
+}
+
+async function saveQueueRecallEdit() {
+  const item = recalledQueueItem.value;
+  const next = agentComposer.value.trim();
+  if (!item) {
+    exitQueueRecall(false);
+    return;
+  }
+  if (!next) {
+    // Clearing the composer is a request to drop the prompt, not to queue an empty one.
+    await revokeQueued(item);
+    exitQueueRecall(true);
+    return;
+  }
+  if (next !== item.prompt) {
+    editingQueueText.value = next;
+    await saveEditQueued(item);
+  }
+  exitQueueRecall(true);
+}
+
+// A prompt can drain or be revoked mid-edit; never silently retarget the edit at another message.
+watch(
+  () => selectedAgentQueue.value.length,
+  (length) => {
+    if (!isRecalling.value) return;
+    const clamped = clampRecallCursor(recallCursor.value, length);
+    if (clamped === recallCursor.value) return;
+    if (clamped === DRAFT_CURSOR) exitQueueRecall(true);
+    else recallCursor.value = clamped;
+  }
+);
 
 /** Right-click a turn: copy it, quote it into the composer, or jump to the session in Work. */
 function openAgentTurnContextMenu(
@@ -1655,7 +1784,10 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                   v-for="(qItem, qIdx) in selectedAgentQueue"
                   :key="qItem.id"
                   class="sf-queue-item"
-                  :class="{ 'sf-queue-item--sending': sendingQueueIds.has(qItem.id) }"
+                  :class="{
+                    'sf-queue-item--sending': sendingQueueIds.has(qItem.id),
+                    'sf-queue-item--recalled': recalledQueueItem?.id === qItem.id,
+                  }"
                 >
                   <span class="sf-queue-idx mono">{{ qIdx + 1 }}</span>
 
@@ -1731,6 +1863,14 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
             </div>
 
             <form class="sf-fs-composer" @submit.prevent="sendDirectAgentMessage(false)">
+              <!-- Editing a queued prompt recalled with Up: Enter saves it, it does not send -->
+              <div v-if="isRecalling" class="sf-recall-bar">
+                <span class="sf-queue-dot" aria-hidden="true" />
+                <span class="sf-recall-bar__label">
+                  Editing queued message <strong>{{ recallLabel }}</strong>
+                </span>
+                <span class="sf-recall-bar__keys mono">Enter saves · Esc cancels · ↑↓ to browse</span>
+              </div>
               <div class="sf-fs-composer__inner">
                 <textarea
                   ref="agentComposerEl"
@@ -2817,6 +2957,37 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
   margin: 0 auto;
   display: flex;
   gap: 8px;
+}
+
+/* Recall mode has to be obvious: Enter means "save this queued message", not "send". */
+.sf-recall-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  max-width: 720px;
+  width: calc(100% - 48px);
+  margin: 0 auto 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--ae-amber-bg, rgba(234, 179, 8, 0.1));
+  border: 1px solid var(--ae-amber-border, rgba(234, 179, 8, 0.32));
+  font-size: 11.5px;
+  color: var(--ae-amber-fg, #eab308);
+}
+
+.sf-recall-bar__label {
+  font-weight: 600;
+}
+
+.sf-recall-bar__keys {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--ae-text-muted, #8b93a7);
+}
+
+.sf-queue-item--recalled {
+  background: var(--ae-amber-bg, rgba(234, 179, 8, 0.1));
 }
 
 /* Docked queued-prompt tray (mirrors Work's `.t3-queue-tray`) */
