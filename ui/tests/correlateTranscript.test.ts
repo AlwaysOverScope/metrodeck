@@ -79,6 +79,73 @@ test('a user message ends the assistant block before it', () => {
   assert.deepEqual(items.map((i) => i.role), ['assistant', 'user']);
 });
 
+// ── the post-#64 ACP shape ──────────────────────────────────────────────────
+
+/**
+ * ACP used to emit ONE fat assistant message per turn. Since #64 it emits one per Claude
+ * assistant message, which is the shape the on-disk JSONL has always produced for tmux — so both
+ * transports now feed this correlator the same thing.
+ *
+ * Pinned here because turn boundaries are owned elsewhere while the grouping is owned by this
+ * file, and #64 changed the former without the latter noticing. If the shape moves again, these
+ * fail rather than the chat quietly rendering one reply as several.
+ */
+
+test('an ACP turn split across assistant messages still reads as one reply', () => {
+  const { items } = correlateTranscript([
+    assistant('a1', { text: 'Checking the config:', tool_calls: [{ name: 'Read', summary: 'a.toml' }] }),
+    assistant('a2', { text: 'Now the other file:', tool_calls: [{ name: 'Read', summary: 'b.toml' }] }),
+    assistant('a3', { text: 'Both files set the same port.' }),
+  ]);
+  assert.equal(items.length, 1, 'three messages are one turn, not three blocks');
+  assert.equal(items[0].calls.length, 2, 'each message brings its own calls to the shared work log');
+  assert.deepEqual(items[0].notes, ['Checking the config:', 'Now the other file:']);
+  assert.equal(items[0].text, 'Both files set the same port.');
+});
+
+test('narration arriving without its tool calls does not split the turn', () => {
+  // Holds because the lookahead asks whether the NEXT message carries tools or reasoning, not
+  // whether this one does.
+  const { items } = correlateTranscript([
+    assistant('a1', { text: 'Let me check the config.' }),
+    assistant('a2', { tool_calls: [{ name: 'Read', summary: 'a.toml' }] }),
+    assistant('a3', { text: 'Port 8420.' }),
+  ]);
+  assert.equal(items.length, 1);
+  assert.deepEqual(items[0].notes, ['Let me check the config.']);
+  assert.equal(items[0].text, 'Port 8420.');
+});
+
+test('narration followed by reasoning alone does not split the turn', () => {
+  // The lookahead has to count reasoning as "the turn is still going", not just tool calls:
+  // Claude routinely emits a thinking block between the narration and the work.
+  const { items } = correlateTranscript([
+    assistant('a1', { text: 'Let me think about the config.' }),
+    assistant('a2', { thinking: 'both files declare a port, compare them' }),
+    assistant('a3', { tool_calls: [{ name: 'Read', summary: 'a.toml' }] }),
+    assistant('a4', { text: 'Port 8420.' }),
+  ]);
+  assert.equal(items.length, 1);
+  assert.deepEqual(items[0].notes, ['Let me think about the config.']);
+  assert.deepEqual(items[0].thoughts, ['both files declare a port, compare them']);
+  assert.equal(items[0].text, 'Port 8420.');
+});
+
+test('the old one-blob-per-turn ACP shape still groups', () => {
+  // The running daemon predates #64, so both shapes are live at once until it is deployed.
+  const { items } = correlateTranscript([
+    assistant('a1', {
+      text: 'Checked both files. Both set the same port.',
+      tool_calls: [
+        { name: 'Read', summary: 'a.toml' },
+        { name: 'Read', summary: 'b.toml' },
+      ],
+    }),
+  ]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].calls.length, 2);
+});
+
 // ── filtering ───────────────────────────────────────────────────────────────
 
 test('harness plumbing never reaches the feed', () => {
