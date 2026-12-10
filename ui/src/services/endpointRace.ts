@@ -466,6 +466,33 @@ function classifyEndpointKind(url: string): InfraEndpointKind {
 }
 
 /**
+ * Returns `true` for container/hypervisor virtual bridge gateways (`docker0`/`br-*` 172.17–31.0.1,
+ * libvirt `virbr0` 192.168.122.1, and link-local 169.254.x.x) that are unreachable from remote
+ * devices and would otherwise flood endpoint racing with hanging `SYN_SENT` probes.
+ */
+export function isLikelyVirtualBridgeUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (host.startsWith('169.254.') || host === '192.168.122.1') return true;
+    const m = /^172\.(\d+)\.0\.1$/.exec(host);
+    if (m) {
+      const oct2 = Number(m[1]);
+      if (oct2 >= 17 && oct2 <= 31) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function pruneVirtualBridgeCandidates(
+  list: InfraEndpointCandidate[]
+): InfraEndpointCandidate[] {
+  const real = list.filter((c) => !isLikelyVirtualBridgeUrl(c.url));
+  return real.length > 0 ? real : list;
+}
+
+/**
  * Extract Core Daemon (`ae-daemon`, e.g. :8420) endpoints attached to a unified Managed Infra node
  * via `metadata.daemon_endpoints` / `metadata.daemon_endpoint`.
  */
@@ -497,7 +524,7 @@ export function collectDaemonCandidates(infra: ManagedInfraSpec): InfraEndpointC
             : 9;
     out.push({ kind, url: u, priority });
   }
-  return out;
+  return pruneVirtualBridgeCandidates(out);
 }
 
 /**
@@ -531,7 +558,7 @@ export function collectInfraCandidates(infra: ManagedInfraSpec): InfraEndpointCa
       });
     }
   }
-  return list;
+  return pruneVirtualBridgeCandidates(list);
 }
 
 /**
