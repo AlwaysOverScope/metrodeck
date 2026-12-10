@@ -527,14 +527,22 @@ fn launch_installed_app(install_dir: &Path) {
     }
 }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
+fn parse_cli_flags(args: &[String]) -> (bool, bool, bool) {
     let silent = args
         .iter()
         .any(|a| a.eq_ignore_ascii_case("/S") || a.eq_ignore_ascii_case("--silent"));
     let uninstall_mode = args
         .iter()
         .any(|a| a.eq_ignore_ascii_case("--uninstall") || a.eq_ignore_ascii_case("/U"));
+    let launch_after = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--launch") || a.eq_ignore_ascii_case("/L"));
+    (silent, uninstall_mode, launch_after)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let (silent, uninstall_mode, launch_after) = parse_cli_flags(&args);
     let install_dir = match parse_custom_dir(&args, uninstall_mode) {
         Ok(Some(dir)) => dir,
         Ok(None) => default_install_dir(),
@@ -545,6 +553,11 @@ fn main() {
     };
 
     if silent {
+        if launch_after && !uninstall_mode {
+            // Give an auto-updating MetroDeck.exe a brief moment to flush window state & exit cleanly
+            // before terminate_running_instances() sweeps any lingering process.
+            thread::sleep(std::time::Duration::from_millis(450));
+        }
         let res = if uninstall_mode {
             perform_uninstall(&install_dir, |_, _| {})
         } else {
@@ -553,6 +566,9 @@ fn main() {
         if let Err(e) = res {
             eprintln!("MetroDeck Setup failed: {e}");
             std::process::exit(1);
+        }
+        if launch_after && !uninstall_mode {
+            launch_installed_app(&install_dir);
         }
         return;
     }
@@ -1145,6 +1161,19 @@ mod tests {
         assert_eq!(
             q_cmd,
             r#""D:\Apps\MetroDeck\uninstall.exe" --uninstall /S /D="D:\Apps\MetroDeck""#
+        );
+
+        assert_eq!(
+            parse_cli_flags(&["setup.exe".into(), "--silent".into(), "--launch".into()]),
+            (true, false, true)
+        );
+        assert_eq!(
+            parse_cli_flags(&["setup.exe".into(), "/S".into(), "/L".into()]),
+            (true, false, true)
+        );
+        assert_eq!(
+            parse_cli_flags(&["setup.exe".into(), "/S".into(), "/U".into()]),
+            (true, true, false)
         );
     }
 }

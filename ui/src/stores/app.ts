@@ -119,6 +119,7 @@ import { AeApiClient, ApiHttpError } from '@/services/api';
 import { durableStorage } from '@/services/storage';
 import { DurableSyncEngine } from '@/services/syncEngine';
 import {
+  applyDesktopAppUpdate as tauriApplyDesktopAppUpdate,
   bwsNativeConfigure,
   bwsNativeCreateSecret,
   bwsNativeDeleteSecret,
@@ -127,10 +128,13 @@ import {
   bwsNativeListSecrets,
   bwsNativeStatus,
   bwsNativeTestRef,
+  checkDesktopAppUpdate as tauriCheckDesktopAppUpdate,
   desktopOAuthLoopback,
   ensureLocalDaemon,
   getPlatformInfo,
   isTauriRuntime,
+  type DesktopAppApplyResult,
+  type DesktopAppUpdateStatus,
   type PlatformInfo,
 } from '@/services/tauriBridge';
 import {
@@ -4956,6 +4960,9 @@ export const useAppStore = defineStore('app', () => {
   // --------------------------------------------------------------------------
 
   const systemUpdateStatus = ref<SystemUpdateStatusResponse | null>(null);
+  const desktopAppUpdate = ref<DesktopAppUpdateStatus | null>(null);
+  let lastDesktopUpdateCheckMs = 0;
+  const DESKTOP_UPDATE_CACHE_MS = 5 * 60 * 1000;
   const checkingUpdates = ref(false);
   const branchesOverview = ref<BranchesOverviewResponse | null>(null);
   const loadingBranches = ref(false);
@@ -4972,8 +4979,26 @@ export const useAppStore = defineStore('app', () => {
     )
   );
 
-  const updateAvailable = computed(() =>
+  const isBranchUpdateChannel = computed(() => {
+    const ch = (systemUpdateStatus.value?.config?.channel ?? '').trim().toLowerCase();
+    return ch === 'branch' || ch === 'git';
+  });
+
+  const daemonUpdateAvailable = computed(() =>
     Boolean(systemUpdateStatus.value?.last_check?.update_available)
+  );
+
+  const desktopUpdateAvailable = computed(() =>
+    Boolean(
+      isTauriRuntime() &&
+        !isAndroidNativeApp() &&
+        !isBranchUpdateChannel.value &&
+        desktopAppUpdate.value?.update_available
+    )
+  );
+
+  const updateAvailable = computed(() =>
+    Boolean(daemonUpdateAvailable.value || desktopUpdateAvailable.value)
   );
 
   const versionMismatch = computed(() => {
@@ -4981,13 +5006,44 @@ export const useAppStore = defineStore('app', () => {
     return Boolean(dv && dv !== APP_VERSION);
   });
 
+  async function refreshDesktopAppUpdate(force = false): Promise<DesktopAppUpdateStatus | null> {
+    if (settings.simulatedOffline || !isTauriRuntime() || isAndroidNativeApp()) return null;
+    const now = Date.now();
+    if (!force && desktopAppUpdate.value && now - lastDesktopUpdateCheckMs < DESKTOP_UPDATE_CACHE_MS) {
+      return desktopAppUpdate.value;
+    }
+    try {
+      const repo = systemUpdateStatus.value?.config?.release_repo ?? null;
+      const res = await tauriCheckDesktopAppUpdate(repo);
+      if (res) {
+        desktopAppUpdate.value = res;
+        lastDesktopUpdateCheckMs = Date.now();
+      }
+      return res;
+    } catch {
+      return desktopAppUpdate.value;
+    }
+  }
+
+  async function applyDesktopAppUpdate(
+    targetVersion?: string | null
+  ): Promise<DesktopAppApplyResult> {
+    const repo = systemUpdateStatus.value?.config?.release_repo ?? null;
+    return await tauriApplyDesktopAppUpdate({
+      releaseRepo: repo,
+      targetVersion: targetVersion ?? desktopAppUpdate.value?.available_version ?? null,
+    });
+  }
+
   async function refreshUpdateStatus(silent = true) {
     if (settings.simulatedOffline) return null;
     try {
       const res = await api.getUpdateStatus();
       systemUpdateStatus.value = res;
+      void refreshDesktopAppUpdate(false);
       return res;
     } catch (err) {
+      void refreshDesktopAppUpdate(false);
       if (!silent) {
         addToast('warning', 'Could not load version status', String(err));
       }
@@ -4999,25 +5055,45 @@ export const useAppStore = defineStore('app', () => {
     if (settings.simulatedOffline) return null;
     checkingUpdates.value = true;
     try {
-      const res = await api.checkForUpdates();
-      const merged: SystemUpdateStatusResponse = {
-        ...res,
-        last_check: res.check ?? res.last_check ?? null,
-      };
-      systemUpdateStatus.value = merged;
+      const [daemonRes, desktopRes] = await Promise.all([
+        api.checkForUpdates().catch((err) => {
+          if (!isTauriRuntime() || isAndroidNativeApp()) throw err;
+          return null;
+        }),
+        refreshDesktopAppUpdate(true),
+      ]);
+      if (daemonRes) {
+        const merged: SystemUpdateStatusResponse = {
+          ...daemonRes,
+          last_check: daemonRes.check ?? daemonRes.last_check ?? null,
+        };
+        systemUpdateStatus.value = merged;
+      }
       if (!silent) {
-        const chk = merged.last_check;
+        const chk = systemUpdateStatus.value?.last_check ?? null;
+        const hasDaemonUpd = Boolean(chk?.update_available);
+        const hasDesktopUpd = Boolean(
+          !isBranchUpdateChannel.value && desktopRes?.update_available
+        );
+        const nextVer =
+          chk?.available_version ?? desktopRes?.available_version ?? 'latest';
         addToast(
-          chk?.update_available || chk?.restart_required ? 'info' : 'success',
-          chk?.update_available
-            ? `Update available: v${chk.available_version ?? 'latest'}`
-            : chk?.restart_required
-              ? 'Restart required to activate new build'
-              : 'Up to date',
-          chk?.status_message
+          hasDaemonUpd || hasDesktopUpd || chk?.restart_required ? 'info' : 'success',
+          hasDaemonUpd && hasDesktopUpd
+            ? `Update available: v${nextVer}`
+            : hasDesktopUpd
+              ? `Desktop App update available: v${desktopRes?.available_version ?? nextVer}`
+              : hasDaemonUpd
+                ? `Update available: v${nextVer}`
+                : chk?.restart_required
+                  ? 'Restart required to activate new build'
+                  : 'Up to date',
+          hasDesktopUpd && !hasDaemonUpd
+            ? desktopRes?.status_message
+            : chk?.status_message ?? desktopRes?.status_message
         );
       }
-      return merged;
+      return systemUpdateStatus.value;
     } catch (err) {
       if (!silent) {
         addToast('danger', 'Update check failed', String(err));
@@ -6352,12 +6428,17 @@ export const useAppStore = defineStore('app', () => {
     startOAuthLink,
     syncSetupBundleNow,
     systemUpdateStatus,
+    desktopAppUpdate,
     checkingUpdates,
     daemonVersion,
     daemonRestartRequired,
+    daemonUpdateAvailable,
+    desktopUpdateAvailable,
     updateAvailable,
     versionMismatch,
     refreshUpdateStatus,
+    refreshDesktopAppUpdate,
+    applyDesktopAppUpdate,
     checkForUpdates,
     saveUpdateConfig,
     applySystemUpdate,
