@@ -10,6 +10,7 @@ members = [
     "crates/metrodeck-tools-bridge",
     "crates/metrodeck-clawtree",
     "crates/metrodeck-server",
+    "crates/metrodeck-cloudkit",
     "crates/metrodeck-cli",
     # Extensible host-side tool SDK, built-in providers & CLI
     "crates/mdt-sdk",
@@ -40,6 +41,7 @@ metrodeck-host = { path = "crates/metrodeck-host" }
 metrodeck-tools-bridge = { path = "crates/metrodeck-tools-bridge" }
 metrodeck-clawtree = { path = "crates/metrodeck-clawtree" }
 metrodeck-server = { path = "crates/metrodeck-server" }
+metrodeck-cloudkit = { path = "crates/metrodeck-cloudkit" }
 mdt-sdk = { path = "crates/mdt-sdk" }
 mdt-invoice = { path = "crates/mdt-invoice" }
 mdt-stt = { path = "crates/mdt-stt" }

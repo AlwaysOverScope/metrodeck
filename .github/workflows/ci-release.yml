@@ -305,6 +305,7 @@ jobs:
             -p metrodeck-tools-bridge \
             -p metrodeck-clawtree \
             -p metrodeck-server \
+            -p metrodeck-cloudkit \
             -p metrodeck-cli
       - name: Verify core binaries compile
         run: cargo build --bins -p metrodeck-server -p metrodeck-cli
