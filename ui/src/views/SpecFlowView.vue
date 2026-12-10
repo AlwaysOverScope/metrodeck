@@ -1636,6 +1636,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
 
             <div v-else-if="activeIsBoard" class="sf-canvas-wrap">
               <AeCanvasBoard
+                :key="sf.activeSpecPath || 'empty'"
                 :model-value="sf.activeContent"
                 :controlled-history="true"
                 :can-undo="sf.canUndoPath(activeSpecPath)"
@@ -3699,16 +3700,16 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
   border-color: var(--ae-border-default, rgba(255, 255, 255, 0.2));
 }
 
-@media (max-width: 900px) {
+@media (max-width: 959px) {
   .sf-mobile-nav-btn {
     display: inline-flex;
   }
 
   .sf-sidebar-slot {
     position: fixed;
-    top: 0;
+    top: calc(50px + var(--ae-safe-top, 0px));
     left: 0;
-    bottom: 0;
+    bottom: calc(var(--ae-bottom-nav-height, 58px) + var(--ae-safe-bottom, 0px));
     z-index: 50;
     transform: translateX(-105%);
     transition: transform 0.18s ease;
@@ -3727,11 +3728,43 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
   }
 
   .sf-topbar {
-    grid-template-columns: auto 1fr auto;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 0 10px;
+  }
+
+  .sf-topbar__left,
+  .sf-topbar__center,
+  .sf-topbar__right {
+    min-width: 0;
+  }
+
+  .sf-topbar__right {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .sf-topbar__right::-webkit-scrollbar {
+    display: none;
   }
 
   .sf-hist-toggle-lbl {
     display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .sf-topbar {
+    grid-template-columns: auto minmax(0, 1fr);
+    height: auto;
+    min-height: 46px;
+    padding: 6px 10px;
+  }
+
+  .sf-topbar__right {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    padding-top: 2px;
   }
 }
 </style>

@@ -158,7 +158,11 @@ const checks = [
   },
   {
     file: path.join(androidDir, 'app', 'src', 'main', 'res', 'xml', 'network_security_config.xml'),
-    mustContain: ['cleartextTrafficPermitted="false"', 'ts.net', '127.0.0.1'],
+    mustContain: ['cleartextTrafficPermitted="false"', 'ts.net', 'netbird.cloud', '127.0.0.1'],
+  },
+  {
+    file: path.join(androidDir, 'app', 'src', 'main', 'res', 'xml', 'data_extraction_rules.xml'),
+    mustContain: ['cloud-backup', 'device-transfer', 'exclude'],
   },
   {
     file: gradlePath,

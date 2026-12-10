@@ -702,4 +702,11 @@ defineExpose({
     position: static;
   }
 }
+
+@media (max-width: 760px) {
+  .sf-cm-reply-input,
+  .sf-cm-new-input {
+    font-size: 16px;
+  }
+}
 </style>

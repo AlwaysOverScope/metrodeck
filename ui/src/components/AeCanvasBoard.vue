@@ -405,10 +405,37 @@ function triggerRedo() {
   emit('update:modelValue', res.value);
 }
 
+let pendingExternalBoardJson: string | null = null;
+let textEmitTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleTextEmit() {
+  if (textEmitTimer) clearTimeout(textEmitTimer);
+  textEmitTimer = setTimeout(() => {
+    textEmitTimer = null;
+    emitBoardState();
+  }, 350);
+}
+
+function finishInlineNodeEdit() {
+  if (textEmitTimer) {
+    clearTimeout(textEmitTimer);
+    textEmitTimer = null;
+  }
+  editingNodeId.value = null;
+  editingConnectorId.value = null;
+  emitBoardState();
+  pendingExternalBoardJson = null;
+}
+
 watch(
   () => props.modelValue,
   (nextVal) => {
     if (nextVal === lastEmittedJson) return;
+    // Never blow away an in-progress sticky/shape/text edit when a background poll arrives.
+    if (editingNodeId.value !== null || editingConnectorId.value !== null) {
+      pendingExternalBoardJson = nextVal;
+      return;
+    }
     lastEmittedJson = nextVal;
     if (!props.controlledHistory) {
       localHistory.value = createHistoryStack(nextVal);
@@ -431,6 +458,20 @@ const selectedStrokeIds = ref<Set<string>>(new Set());
 
 const editingNodeId = ref<string | null>(null);
 const editingConnectorId = ref<string | null>(null);
+
+watch([editingNodeId, editingConnectorId], ([nodeId, connId]) => {
+  if (nodeId === null && connId === null && pendingExternalBoardJson !== null) {
+    const deferred = pendingExternalBoardJson;
+    pendingExternalBoardJson = null;
+    if (deferred !== lastEmittedJson) {
+      lastEmittedJson = deferred;
+      if (!props.controlledHistory) {
+        localHistory.value = createHistoryStack(deferred);
+      }
+      applySerializedBoard(deferred);
+    }
+  }
+});
 const pendingConnectorFromId = ref<string | null>(null);
 const cursorWorld = reactive({ x: 0, y: 0 });
 const spacePressed = ref(false);
@@ -743,7 +784,67 @@ function createNodeAt(
   return node;
 }
 
+// ---- Multi-touch Pinch-Zoom, Two-Finger Pan & Touch Long-Press ----
+const activePointers = new Map<number, { x: number; y: number }>();
+let pinchState: { prevDist: number; prevMidX: number; prevMidY: number } | null = null;
+let touchLongPressTimer: ReturnType<typeof setTimeout> | null = null;
+let touchLongPressOrigin: { x: number; y: number } | null = null;
+
+function clearTouchLongPress() {
+  if (touchLongPressTimer) {
+    clearTimeout(touchLongPressTimer);
+    touchLongPressTimer = null;
+  }
+  touchLongPressOrigin = null;
+}
+
+function beginTouchLongPress(
+  e: PointerEvent,
+  target: ContextMenuTarget,
+  opts?: { nodeId?: string; connectorId?: string }
+) {
+  clearTouchLongPress();
+  if (e.pointerType !== 'touch') return;
+  const cx = e.clientX;
+  const cy = e.clientY;
+  touchLongPressOrigin = { x: cx, y: cy };
+  touchLongPressTimer = setTimeout(() => {
+    touchLongPressTimer = null;
+    if (interaction.dragMoved || activePointers.size !== 1) return;
+    interaction.mode = 'none';
+    interaction.marquee = null;
+    interaction.clickedStickyId = null;
+    openContextMenuAt({ clientX: cx, clientY: cy } as MouseEvent, target, opts);
+  }, 500);
+}
+
+function beginPinchFromActivePointers() {
+  clearTouchLongPress();
+  const pts = Array.from(activePointers.values());
+  if (pts.length < 2) return;
+  const [p1, p2] = pts;
+  const dist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+  const midX = (p1.x + p2.x) / 2;
+  const midY = (p1.y + p2.y) / 2;
+  pinchState = { prevDist: dist, prevMidX: midX, prevMidY: midY };
+  // Cancel any single-finger drag/marquee/draw in progress so pinch takes over cleanly
+  if (interaction.mode === 'draw' && interaction.activeStroke && interaction.activeStroke.points.length <= 2) {
+    board.strokes = board.strokes.filter((s) => s.id !== interaction.activeStroke?.id);
+  }
+  interaction.mode = 'none';
+  interaction.marquee = null;
+  interaction.activeStroke = null;
+  interaction.clickedStickyId = null;
+}
+
 function onStagePointerDown(e: PointerEvent) {
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (activePointers.size >= 2) {
+    e.preventDefault();
+    beginPinchFromActivePointers();
+    return;
+  }
+
   if (e.button === 1 || spacePressed.value || activeTool.value === 'hand') {
     e.preventDefault();
     startPan(e);
@@ -814,7 +915,7 @@ function onStagePointerDown(e: PointerEvent) {
   }
 
   // Select tool on empty canvas: check world-space connector/stroke proximity first (100% browser-proof),
-  // otherwise begin marquee selection!
+  // otherwise begin marquee selection (or touch pan on single finger touch in select mode? Keep marquee/long-press consistent).
   if (activeTool.value === 'select') {
     const hitConn = hitTestConnectorAtWorld(world.x, world.y);
     if (hitConn) {
@@ -826,6 +927,7 @@ function onStagePointerDown(e: PointerEvent) {
       onStrokePointerDown(hitStroke, e);
       return;
     }
+    beginTouchLongPress(e, 'canvas');
   }
 
   if (!e.shiftKey) {
@@ -853,6 +955,14 @@ function onStageDoubleClick(e: MouseEvent) {
 }
 
 function onNodePointerDown(node: BoardNode, e: PointerEvent) {
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (activePointers.size >= 2) {
+    e.stopPropagation();
+    e.preventDefault();
+    beginPinchFromActivePointers();
+    return;
+  }
+
   if (e.button === 1 || spacePressed.value || activeTool.value === 'hand') {
     // Allow pan even when starting over a node
     e.stopPropagation();
@@ -918,6 +1028,8 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     return;
   }
 
+  const wasAlreadySoleSelected =
+    selectedNodeIds.value.size === 1 && selectedNodeIds.value.has(node.id);
   if (e.shiftKey) {
     toggleNodeSelection(node.id);
   } else if (!selectedNodeIds.value.has(node.id)) {
@@ -948,8 +1060,12 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
   interaction.startWorldY = world.y;
   interaction.dragOrigins = origins;
   interaction.dragMoved = false;
+  // Clicking a sticky OR tapping an already-selected shape/text/section opens inline edit cleanly on touch!
   interaction.clickedStickyId =
-    activeTool.value === 'select' && !e.shiftKey && node.type === 'sticky' ? node.id : null;
+    activeTool.value === 'select' && !e.shiftKey && (node.type === 'sticky' || wasAlreadySoleSelected)
+      ? node.id
+      : null;
+  beginTouchLongPress(e, 'node', { nodeId: node.id });
   stageRef.value?.setPointerCapture?.(e.pointerId);
 }
 
@@ -1027,6 +1143,37 @@ function onStrokePointerDown(stroke: BoardStroke, e: PointerEvent) {
 }
 
 function onStagePointerMove(e: PointerEvent) {
+  if (activePointers.has(e.pointerId)) {
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  }
+  if (
+    touchLongPressOrigin &&
+    Math.hypot(e.clientX - touchLongPressOrigin.x, e.clientY - touchLongPressOrigin.y) > 10
+  ) {
+    clearTouchLongPress();
+  }
+  if (activePointers.size === 2 && pinchState) {
+    const [p1, p2] = Array.from(activePointers.values());
+    const dist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+    const midX = (p1.x + p2.x) / 2;
+    const midY = (p1.y + p2.y) / 2;
+    const rect = stageRef.value?.getBoundingClientRect();
+    if (rect) {
+      const localMidX = midX - rect.left;
+      const localMidY = midY - rect.top;
+      const scaleFactor = dist / pinchState.prevDist;
+      const nextZoom = Math.max(0.2, Math.min(3, board.viewport.zoom * scaleFactor));
+      const ratio = nextZoom / board.viewport.zoom;
+      board.viewport.x =
+        localMidX - (localMidX - board.viewport.x) * ratio + (midX - pinchState.prevMidX);
+      board.viewport.y =
+        localMidY - (localMidY - board.viewport.y) * ratio + (midY - pinchState.prevMidY);
+      board.viewport.zoom = nextZoom;
+    }
+    pinchState = { prevDist: dist, prevMidX: midX, prevMidY: midY };
+    return;
+  }
+
   const world = clientToWorld(e.clientX, e.clientY);
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
@@ -1152,6 +1299,11 @@ function onStagePointerMove(e: PointerEvent) {
 }
 
 function onStagePointerUp(e: PointerEvent) {
+  activePointers.delete(e.pointerId);
+  if (activePointers.size < 2) {
+    pinchState = null;
+  }
+  clearTouchLongPress();
   if (interaction.mode === 'none') return;
   try {
     stageRef.value?.releasePointerCapture?.(e.pointerId);
@@ -2217,6 +2369,7 @@ const uid = Math.random().toString(36).slice(2, 7);
     @pointerdown="onStagePointerDown"
     @pointermove="onStagePointerMove"
     @pointerup="onStagePointerUp"
+    @pointercancel="onStagePointerUp"
     @dblclick="onStageDoubleClick"
     @contextmenu="onStageContextMenu"
     @wheel="onWheel"
@@ -2259,14 +2412,9 @@ const uid = Math.random().toString(36).slice(2, 7);
             type="text"
             class="section-pill-input"
             @pointerdown.stop
-            @blur="
-              editingNodeId = null;
-              emitBoardState();
-            "
-            @keydown.enter.prevent="
-              editingNodeId = null;
-              emitBoardState();
-            "
+            @input="scheduleTextEmit"
+            @blur="finishInlineNodeEdit"
+            @keydown.enter.prevent="finishInlineNodeEdit"
           />
           <span v-else>{{ sec.text || 'Section' }}</span>
         </div>
@@ -2476,10 +2624,8 @@ const uid = Math.random().toString(36).slice(2, 7);
             class="node-textarea sticky-textarea"
             placeholder="Write a note…"
             @pointerdown.stop
-            @blur="
-              editingNodeId = null;
-              emitBoardState();
-            "
+            @input="scheduleTextEmit"
+            @blur="finishInlineNodeEdit"
           />
           <div v-else class="sticky-text" :class="{ 'node-placeholder': !node.text.trim() }">
             {{ node.text || 'Click to type…' }}
@@ -2527,10 +2673,8 @@ const uid = Math.random().toString(36).slice(2, 7);
               class="node-textarea shape-textarea"
               placeholder="Label…"
               @pointerdown.stop
-              @blur="
-                editingNodeId = null;
-                emitBoardState();
-              "
+              @input="scheduleTextEmit"
+              @blur="finishInlineNodeEdit"
             />
             <div v-else class="shape-label">{{ node.text || 'Label' }}</div>
           </div>
@@ -2545,10 +2689,8 @@ const uid = Math.random().toString(36).slice(2, 7);
             class="node-textarea text-node-textarea"
             placeholder="Heading or note…"
             @pointerdown.stop
-            @blur="
-              editingNodeId = null;
-              emitBoardState();
-            "
+            @input="scheduleTextEmit"
+            @blur="finishInlineNodeEdit"
           />
           <div v-else class="text-node-display" :class="{ 'node-placeholder': !node.text.trim() }">
             {{ node.text || 'Text' }}

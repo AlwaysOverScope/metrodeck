@@ -121,7 +121,10 @@ pub fn is_syncable_notes_rel_path(rel_path: &str) -> bool {
         return false;
     }
     let low = trimmed.to_lowercase();
-    low.ends_with(".md") || low.ends_with(".context") || low.ends_with(".board.json")
+    low.ends_with(".md")
+        || low.ends_with(".txt")
+        || low.ends_with(".context")
+        || low.ends_with(".board.json")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +445,10 @@ pub struct PutSpecFlowStateRequest {
     #[serde(default)]
     pub project_id: Option<String>,
     pub state: SpecFlowState,
+    /// Optional optimistic concurrency guard: when supplied, rejected with `409 Conflict`
+    /// if the disk revision has advanced past `base_revision`.
+    #[serde(default)]
+    pub base_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -523,6 +530,8 @@ pub struct SpecFlowContextWriteRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub base_version: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -536,6 +545,8 @@ pub struct SpecFlowContextResponse {
     pub abs_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_count: Option<usize>,
 }
 
 #[cfg(test)]
@@ -616,9 +627,115 @@ pub fn parse_and_migrate_specflow_state(raw: &str) -> Result<(SpecFlowState, boo
     Ok((sf, migrated, source_version))
 }
 
-/// Revision- and schema-safe merge used by multi-device sync (`storage_sync::merge_remote_bundle`).
-/// Returns `Ok(Some(canonical_json))` when `remote_raw` should replace `local_raw`, or `Ok(None)`
-/// when the local state is already equal or newer.
+fn merge_comment_cards(
+    primary: &[SpecFlowCommentCard],
+    secondary: &[SpecFlowCommentCard],
+) -> Vec<SpecFlowCommentCard> {
+    let mut by_id: BTreeMap<String, SpecFlowCommentCard> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for card in primary {
+        if !by_id.contains_key(&card.id) {
+            order.push(card.id.clone());
+        }
+        by_id.insert(card.id.clone(), card.clone());
+    }
+    for card in secondary {
+        if let Some(existing) = by_id.get_mut(&card.id) {
+            // Append-merge messages from both sides deduped by (role, text, created_at)
+            for msg in &card.messages {
+                let dup = existing.messages.iter().any(|m| {
+                    m.role == msg.role && m.text == msg.text && m.created_at == msg.created_at
+                });
+                if !dup {
+                    existing.messages.push(msg.clone());
+                }
+            }
+            if card.updated_at > existing.updated_at {
+                existing.resolved = card.resolved;
+                existing.needs_user = card.needs_user;
+                existing.agent_state = card.agent_state.clone();
+                existing.updated_at = card.updated_at.clone();
+            }
+        } else {
+            order.push(card.id.clone());
+            by_id.insert(card.id.clone(), card.clone());
+        }
+    }
+    order.into_iter().filter_map(|id| by_id.remove(&id)).collect()
+}
+
+fn merge_domain_memory(
+    primary: &[SpecFlowDomainMemory],
+    secondary: &[SpecFlowDomainMemory],
+) -> Vec<SpecFlowDomainMemory> {
+    let mut out = primary.to_vec();
+    for bucket in secondary {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|b| b.id == bucket.id || b.domain.eq_ignore_ascii_case(&bucket.domain))
+        {
+            for item in &bucket.items {
+                if !existing.items.iter().any(|i| i.eq_ignore_ascii_case(item)) {
+                    existing.items.push(item.clone());
+                }
+            }
+        } else {
+            out.push(bucket.clone());
+        }
+    }
+    out
+}
+
+fn merge_specflow_states(local: &SpecFlowState, remote: &SpecFlowState) -> SpecFlowState {
+    let remote_is_primary = (remote.schema_version, remote.revision, remote.updated_at.as_str())
+        >= (local.schema_version, local.revision, local.updated_at.as_str());
+    let (primary, secondary) = if remote_is_primary {
+        (remote, local)
+    } else {
+        (local, remote)
+    };
+
+    let mut merged = primary.clone();
+    merged.domain_memory = merge_domain_memory(&primary.domain_memory, &secondary.domain_memory);
+
+    for (path, sec_spec) in &secondary.specs {
+        if let Some(pri_spec) = merged.specs.get_mut(path) {
+            pri_spec.comments = merge_comment_cards(&pri_spec.comments, &sec_spec.comments);
+            for au in &sec_spec.auto_updates {
+                if !pri_spec.auto_updates.iter().any(|x| x.id == au.id) {
+                    pri_spec.auto_updates.push(au.clone());
+                }
+            }
+            pri_spec.auto_updates.sort_by(|a, b| b.at.cmp(&a.at));
+            for dt in &sec_spec.deterministic_tests {
+                if let Some(existing_dt) = pri_spec
+                    .deterministic_tests
+                    .iter_mut()
+                    .find(|x| x.id == dt.id)
+                {
+                    if dt.updated_at > existing_dt.updated_at {
+                        *existing_dt = dt.clone();
+                    }
+                } else {
+                    pri_spec.deterministic_tests.push(dt.clone());
+                }
+            }
+        } else {
+            merged.specs.insert(path.clone(), sec_spec.clone());
+        }
+    }
+
+    merged.revision = local.revision.max(remote.revision);
+    if merged.updated_at < local.updated_at {
+        merged.updated_at = local.updated_at.clone();
+    }
+    clamp_state_limits(&mut merged);
+    merged
+}
+
+/// Revision-, schema-, and set-union-safe merge used by multi-device sync (`storage_sync::merge_remote_bundle`).
+/// Merges divergent comments, domain memory, auto-updates, and spec entries from both devices
+/// instead of silently dropping the losing device's comment cards or memory items.
 pub fn merge_specflow_state_json(
     local_raw: Option<&str>,
     remote_raw: &str,
@@ -627,11 +744,15 @@ pub fn merge_specflow_state_json(
     if let Some(local_str) = local_raw {
         if !local_str.trim().is_empty() {
             let (local, _, _) = parse_and_migrate_specflow_state(local_str)?;
-            let remote_rank = (remote.schema_version, remote.revision, remote.updated_at.as_str());
-            let local_rank = (local.schema_version, local.revision, local.updated_at.as_str());
-            if remote_rank <= local_rank {
+            let merged = merge_specflow_states(&local, &remote);
+            let local_encoded = serde_json::to_string_pretty(&local)
+                .map_err(|e| format!("failed to encode local SpecFlow state: {e}"))?;
+            let merged_encoded = serde_json::to_string_pretty(&merged)
+                .map_err(|e| format!("failed to encode merged SpecFlow state: {e}"))?;
+            if merged_encoded == local_encoded {
                 return Ok(None);
             }
+            return Ok(Some(merged_encoded));
         }
     }
     let encoded = serde_json::to_string_pretty(&remote)
@@ -749,16 +870,146 @@ pub fn load_specflow_state(
     Ok((notes_root, sf))
 }
 
+#[derive(Debug, Clone)]
+pub enum SpecFlowSaveError {
+    Conflict {
+        current_revision: u64,
+        base_revision: u64,
+        current_state: SpecFlowState,
+    },
+    Other(String),
+}
+
+fn emit_specflow_state_updated(
+    state: &AppState,
+    project_id: Option<&str>,
+    revision: u64,
+    action: &str,
+    spec_path: Option<&str>,
+) {
+    let _ = state.store.append_event(
+        "specflow.state_updated",
+        spec_path.map(str::to_string),
+        project_id.map(str::to_string),
+        json!({
+            "project_id": project_id,
+            "revision": revision,
+            "action": action,
+            "spec_path": spec_path,
+        }),
+    );
+}
+
 pub fn save_specflow_state(
     state: &AppState,
     project_id: Option<&str>,
     sf: SpecFlowState,
 ) -> Result<(PathBuf, SpecFlowState), String> {
-    let notes_root = resolve_notes_root(state, project_id)?;
+    save_specflow_state_checked(state, project_id, sf, None).map_err(|e| match e {
+        SpecFlowSaveError::Conflict {
+            current_revision,
+            base_revision,
+            ..
+        } => format!(
+            "conflict: SpecFlow state is at revision {current_revision} (client base_revision={base_revision})"
+        ),
+        SpecFlowSaveError::Other(msg) => msg,
+    })
+}
+
+pub fn save_specflow_state_checked(
+    state: &AppState,
+    project_id: Option<&str>,
+    sf: SpecFlowState,
+    base_revision: Option<u64>,
+) -> Result<(PathBuf, SpecFlowState), SpecFlowSaveError> {
+    let notes_root = resolve_notes_root(state, project_id).map_err(SpecFlowSaveError::Other)?;
     let lock = specflow_project_lock(&notes_root.to_string_lossy());
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let saved = save_specflow_state_unlocked(&notes_root, sf)?;
+    let current_state = read_state_from_path(&notes_root).map_err(SpecFlowSaveError::Other)?;
+    if let Some(base_rev) = base_revision {
+        if current_state.revision != base_rev {
+            return Err(SpecFlowSaveError::Conflict {
+                current_revision: current_state.revision,
+                base_revision: base_rev,
+                current_state,
+            });
+        }
+    }
+    let saved = save_specflow_state_unlocked(&notes_root, sf).map_err(SpecFlowSaveError::Other)?;
+    emit_specflow_state_updated(state, project_id, saved.revision, "state_put", None);
     Ok((notes_root, saved))
+}
+
+/// Keep `.specflow/state.json` spec metadata & comment threads aligned when Notepad or SpecFlow
+/// moves a file or folder inside `.metrodeck/notes/`.
+pub fn sync_specflow_on_note_move(
+    notes_root: &Path,
+    from_rel: &str,
+    to_rel: &str,
+    is_dir: bool,
+) -> Result<(), String> {
+    if from_rel == to_rel {
+        return Ok(());
+    }
+    let lock = specflow_project_lock(&notes_root.to_string_lossy());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = validated_specflow_state_path(notes_root)?;
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut sf = read_state_from_path(notes_root)?;
+    let mut changed = false;
+    if is_dir {
+        let old_prefix = format!("{}/", from_rel.trim_end_matches('/'));
+        let new_prefix = format!("{}/", to_rel.trim_end_matches('/'));
+        let matching: Vec<String> = sf
+            .specs
+            .keys()
+            .filter(|k| k.starts_with(&old_prefix))
+            .cloned()
+            .collect();
+        for old_key in matching {
+            if let Some(meta) = sf.specs.remove(&old_key) {
+                let suffix = &old_key[old_prefix.len()..];
+                sf.specs.insert(format!("{new_prefix}{suffix}"), meta);
+                changed = true;
+            }
+        }
+    } else if let Some(meta) = sf.specs.remove(from_rel) {
+        sf.specs.insert(to_rel.to_string(), meta);
+        changed = true;
+    }
+    if changed {
+        let _ = save_specflow_state_unlocked(notes_root, sf)?;
+    }
+    Ok(())
+}
+
+/// Prune orphaned `.specflow/state.json` metadata & comment threads when a file or folder is deleted.
+pub fn sync_specflow_on_note_delete(
+    notes_root: &Path,
+    rel: &str,
+    is_dir: bool,
+) -> Result<(), String> {
+    let lock = specflow_project_lock(&notes_root.to_string_lossy());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = validated_specflow_state_path(notes_root)?;
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut sf = read_state_from_path(notes_root)?;
+    let before = sf.specs.len();
+    if is_dir {
+        let prefix = format!("{}/", rel.trim_end_matches('/'));
+        sf.specs.retain(|k, _| k != rel && !k.starts_with(&prefix));
+    } else {
+        sf.specs.remove(rel);
+    }
+    if sf.specs.len() != before {
+        let _ = save_specflow_state_unlocked(notes_root, sf)?;
+    }
+    Ok(())
 }
 
 pub fn mutate_specflow_comment(
@@ -900,7 +1151,14 @@ pub fn mutate_specflow_comment(
         other => return Err(format!("unsupported comment action '{other}'")),
     };
 
-    save_specflow_state_unlocked(&notes_root, sf)?;
+    let saved = save_specflow_state_unlocked(&notes_root, sf)?;
+    emit_specflow_state_updated(
+        state,
+        req.project_id.as_deref(),
+        saved.revision,
+        &format!("comment_{}", req.action.trim().to_lowercase()),
+        Some(&req.spec_path),
+    );
     Ok(result_card)
 }
 
@@ -970,7 +1228,14 @@ pub fn save_specflow_memory_item(
         );
     }
 
-    save_specflow_state_unlocked(&notes_root, sf)?;
+    let saved = save_specflow_state_unlocked(&notes_root, sf)?;
+    emit_specflow_state_updated(
+        state,
+        req.project_id.as_deref(),
+        saved.revision,
+        "memory_save",
+        req.spec_path.as_deref(),
+    );
     Ok(entry)
 }
 
@@ -993,6 +1258,7 @@ pub fn read_specflow_context(
             content: file.content,
             abs_path: Some(file.abs_path),
             updated_at: file.updated_at.map(|dt| dt.to_rfc3339()),
+            version_count: Some(file.version_count),
         }),
         Err(e) if e.contains("not found in vault") => Ok(SpecFlowContextResponse {
             ok: true,
@@ -1002,6 +1268,7 @@ pub fn read_specflow_context(
             content: String::new(),
             abs_path: None,
             updated_at: None,
+            version_count: Some(0),
         }),
         Err(e) => Err(e),
     }
@@ -1011,11 +1278,21 @@ pub fn write_specflow_context(
     state: &AppState,
     req: &SpecFlowContextWriteRequest,
 ) -> Result<SpecFlowContextResponse, String> {
+    write_specflow_context_checked(state, req).map_err(crate::notes::NoteWriteError::into_string)
+}
+
+pub fn write_specflow_context_checked(
+    state: &AppState,
+    req: &SpecFlowContextWriteRequest,
+) -> Result<SpecFlowContextResponse, crate::notes::NoteWriteError> {
     let trimmed_spec = req.spec_path.trim();
     if trimmed_spec.is_empty() {
-        return Err("spec_path is required".to_string());
+        return Err(crate::notes::NoteWriteError::Other(
+            "spec_path is required".to_string(),
+        ));
     }
-    let context_path = crate::notes::context_path_for_spec(trimmed_spec)?;
+    let context_path =
+        crate::notes::context_path_for_spec(trimmed_spec).map_err(crate::notes::NoteWriteError::Other)?;
     let existing = crate::notes::read_note(state, req.project_id.as_deref(), &context_path)
         .ok()
         .map(|f| f.content);
@@ -1040,9 +1317,9 @@ pub fn write_specflow_context(
         }
         "replace" | "" => req.content.clone(),
         other => {
-            return Err(format!(
+            return Err(crate::notes::NoteWriteError::Other(format!(
                 "unsupported mode '{other}' (expected 'replace' or 'append')"
-            ))
+            )))
         }
     };
 
@@ -1057,7 +1334,7 @@ pub fn write_specflow_context(
                 "You".into()
             }
         });
-    let file = crate::notes::write_note_with_meta(
+    let file = crate::notes::write_note_with_meta_checked(
         state,
         &crate::notes::WriteNoteRequest {
             project_id: req.project_id.clone(),
@@ -1068,11 +1345,7 @@ pub fn write_specflow_context(
             session_id: req.session_id.clone(),
             runtime: None,
             summary: req.summary.clone(),
-            // Unguarded for now, matching this path's previous behaviour. `.context` writes have
-            // the same exposure as spec writes — an agent composing one while the user types can
-            // replace what they wrote — so this should carry the caller's base version once the
-            // `.context` API threads one through.
-            base_version: None,
+            base_version: req.base_version,
         },
     )?;
 
@@ -1111,7 +1384,15 @@ pub fn write_specflow_context(
                         at: Utc::now().to_rfc3339(),
                     },
                 );
-                let _ = save_specflow_state_unlocked(&notes_root, sf);
+                if let Ok(saved) = save_specflow_state_unlocked(&notes_root, sf) {
+                    emit_specflow_state_updated(
+                        state,
+                        req.project_id.as_deref(),
+                        saved.revision,
+                        "context_write",
+                        Some(trimmed_spec),
+                    );
+                }
             }
         }
     } else {
@@ -1126,6 +1407,7 @@ pub fn write_specflow_context(
         content: file.content,
         abs_path: Some(file.abs_path),
         updated_at: file.updated_at.map(|dt| dt.to_rfc3339()),
+        version_count: Some(file.version_count),
     })
 }
 
@@ -1152,13 +1434,35 @@ pub async fn api_put_state(
     State(state): State<AppState>,
     Json(req): Json<PutSpecFlowStateRequest>,
 ) -> Result<Json<SpecFlowStateResponse>, (StatusCode, Json<Value>)> {
-    let (root, sf) =
-        save_specflow_state(&state, req.project_id.as_deref(), req.state).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": e })),
-            )
-        })?;
+    let (root, sf) = save_specflow_state_checked(
+        &state,
+        req.project_id.as_deref(),
+        req.state,
+        req.base_revision,
+    )
+    .map_err(|e| match e {
+        SpecFlowSaveError::Conflict {
+            current_revision,
+            base_revision,
+            current_state,
+        } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "conflict": true,
+                "error": format!(
+                    "SpecFlow state conflict: server revision is {current_revision}, client base_revision is {base_revision}"
+                ),
+                "current_revision": current_revision,
+                "base_revision": base_revision,
+                "state": current_state,
+            })),
+        ),
+        SpecFlowSaveError::Other(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": msg })),
+        ),
+    })?;
     Ok(Json(SpecFlowStateResponse {
         ok: true,
         project_id: req.project_id,
@@ -1178,7 +1482,10 @@ pub async fn api_mutate_comment(
             Json(json!({ "ok": false, "error": e })),
         )
     })?;
-    Ok(Json(json!({ "ok": true, "comment": card })))
+    let revision = load_specflow_state(&state, req.project_id.as_deref())
+        .map(|(_, s)| s.revision)
+        .ok();
+    Ok(Json(json!({ "ok": true, "comment": card, "revision": revision })))
 }
 
 pub async fn api_save_memory(
@@ -1191,7 +1498,10 @@ pub async fn api_save_memory(
             Json(json!({ "ok": false, "error": e })),
         )
     })?;
-    Ok(Json(json!({ "ok": true, "memory": entry })))
+    let revision = load_specflow_state(&state, req.project_id.as_deref())
+        .map(|(_, s)| s.revision)
+        .ok();
+    Ok(Json(json!({ "ok": true, "memory": entry, "revision": revision })))
 }
 
 pub async fn api_get_context(
@@ -1212,11 +1522,31 @@ pub async fn api_put_context(
     State(state): State<AppState>,
     Json(req): Json<SpecFlowContextWriteRequest>,
 ) -> Result<Json<SpecFlowContextResponse>, (StatusCode, Json<Value>)> {
-    let resp = write_specflow_context(&state, &req).map_err(|e| {
-        (
+    let resp = write_specflow_context_checked(&state, &req).map_err(|e| match e {
+        crate::notes::NoteWriteError::Conflict {
+            rel_path,
+            current_version,
+            base_version,
+            current_content,
+            latest_author_label,
+            message,
+        } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "conflict": true,
+                "error": message,
+                "rel_path": rel_path,
+                "current_version": current_version,
+                "base_version": base_version,
+                "current_content": current_content,
+                "latest_author_label": latest_author_label,
+            })),
+        ),
+        crate::notes::NoteWriteError::Other(msg) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e })),
-        )
+            Json(json!({ "ok": false, "error": msg })),
+        ),
     })?;
     Ok(Json(resp))
 }
@@ -1484,6 +1814,7 @@ mod tests {
                 author_label: Some("rust-core".to_string()),
                 session_id: Some("ag-1".to_string()),
                 summary: Some("Initial codebase scan".to_string()),
+                base_version: None,
             },
         )
         .unwrap();
@@ -1503,6 +1834,7 @@ mod tests {
                 author_label: Some("rust-core".to_string()),
                 session_id: Some("ag-1".to_string()),
                 summary: None,
+                base_version: None,
             },
         )
         .unwrap();
@@ -1566,5 +1898,99 @@ mod tests {
             assert!(load_specflow_state(&state, None).is_err());
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn specflow_state_checked_conflicts_on_stale_revision_and_merges_divergent_devices() {
+        let (state, dir) = test_state();
+
+        let mut initial = SpecFlowState::default();
+        let mut meta = SpecFlowSpecMeta::default();
+        meta.status = "draft".into();
+        initial.specs.insert("Plan.md".into(), meta);
+        let (_, saved1) = save_specflow_state_checked(&state, None, initial, None).unwrap();
+        assert_eq!(saved1.revision, 1);
+
+        let mut updated = saved1.clone();
+        updated.specs.get_mut("Plan.md").unwrap().status = "ready_review".into();
+        let (_, saved2) = save_specflow_state_checked(&state, None, updated, Some(1)).unwrap();
+        assert_eq!(saved2.revision, 2);
+
+        // Stale base_revision=1 must fail with Conflict returning latest server state
+        let mut stale = saved1.clone();
+        stale.specs.get_mut("Plan.md").unwrap().status = "completed".into();
+        let conflict = save_specflow_state_checked(&state, None, stale, Some(1)).unwrap_err();
+        match conflict {
+            SpecFlowSaveError::Conflict {
+                current_revision,
+                current_state,
+                ..
+            } => {
+                assert_eq!(current_revision, 2);
+                assert_eq!(current_state.specs["Plan.md"].status, "ready_review");
+            }
+            SpecFlowSaveError::Other(e) => panic!("expected Conflict, got Other({e})"),
+        }
+
+        // Divergent device merge unions comments and domain memory without losing either device's data
+        let local_json = r#"{
+            "version": 1,
+            "schema_version": 1,
+            "min_reader_version": 1,
+            "revision": 4,
+            "updated_at": "2026-12-10T10:00:00Z",
+            "specs": {
+                "Plan.md": {
+                    "status": "draft",
+                    "comments": [{
+                        "id": "cm-local",
+                        "anchor_label": "Intro",
+                        "messages": [{"id": "m1", "role": "user", "author": "Phone", "text": "Local question", "at": "10:00"}]
+                    }]
+                }
+            },
+            "domain_memory": [{
+                "id": "mem-1",
+                "domain": "Auth",
+                "files": "auth.rs",
+                "items": ["Keep 30d device tokens"]
+            }]
+        }"#;
+        let remote_json = r#"{
+            "version": 1,
+            "schema_version": 1,
+            "min_reader_version": 1,
+            "revision": 5,
+            "updated_at": "2026-12-10T10:05:00Z",
+            "specs": {
+                "Plan.md": {
+                    "status": "ready_review",
+                    "comments": [{
+                        "id": "cm-remote",
+                        "anchor_label": "API",
+                        "messages": [{"id": "m2", "role": "agent", "author": "Claude", "text": "Remote reply", "at": "10:05"}]
+                    }]
+                }
+            },
+            "domain_memory": [{
+                "id": "mem-2",
+                "domain": "Auth",
+                "files": "auth.rs",
+                "items": ["Use SHA256 history filenames"]
+            }]
+        }"#;
+        let merged_str = merge_specflow_state_json(Some(local_json), remote_json)
+            .unwrap()
+            .expect("merged json expected");
+        let merged: SpecFlowState = serde_json::from_str(&merged_str).unwrap();
+        let comments = &merged.specs["Plan.md"].comments;
+        assert!(comments.iter().any(|c| c.id == "cm-local"), "local comment must be preserved");
+        assert!(comments.iter().any(|c| c.id == "cm-remote"), "remote comment must be preserved");
+        let auth_mem = merged.domain_memory.iter().find(|m| m.domain == "Auth").unwrap();
+        assert!(auth_mem.items.iter().any(|i| i == "Keep 30d device tokens"));
+        assert!(auth_mem.items.iter().any(|i| i == "Use SHA256 history filenames"));
+        assert!(is_syncable_notes_rel_path("Scratch.txt"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
