@@ -16,6 +16,7 @@ import AeBootScreen from '@/components/AeBootScreen.vue';
 import AeDesktopCoreSetup from '@/components/AeDesktopCoreSetup.vue';
 import AeContextMenu from '@/components/AeContextMenu.vue';
 import AeCommandPalette from '@/components/AeCommandPalette.vue';
+import AeWhatsNewModal from '@/components/AeWhatsNewModal.vue';
 import AeProjectDeleteModal from '@/components/AeProjectDeleteModal.vue';
 import { isTauriRuntime as isTauriShell, onCoreStatusChanged } from '@/services/tauriBridge';
 import MobileConnectView from '@/views/MobileConnectView.vue';
@@ -1843,6 +1844,10 @@ function cancelOAuthFlow() {
 
     <!-- Command Palette (Cmd/Ctrl + K) -->
     <AeCommandPalette :open="app.commandPaletteOpen" @close="app.commandPaletteOpen = false" />
+
+    <!-- Post-Update "What's New" Screen (mounted at the root: the restart drops you back
+         wherever you were working, not on the Updates page) -->
+    <AeWhatsNewModal />
 
     <!-- Global Right-Click Context Menu & Zero-Zombie Project Delete Modal -->
     <AeContextMenu />
