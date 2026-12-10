@@ -287,6 +287,20 @@ pub struct InteractivePromptInfo {
     pub tool_name: Option<String>,
 }
 
+/// Live, human-readable description of what a working agent is currently doing
+/// (for example: `Running shell · cargo test`, `Editing file · WorkView.vue`, `Thinking`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActivityInfo {
+    /// Coarse category for UI styling:
+    /// `"shell" | "edit" | "read" | "search" | "web" | "subagent" | "mcp" | "tool" | "thinking" | "responding" | "working"`
+    pub kind: String,
+    /// Concise action label, e.g. `"Running shell"`, `"Editing file"`, `"Reading file"`, `"Thinking"`.
+    pub label: String,
+    /// Optional concise target/command snippet, e.g. `"cargo test --workspace"` or `"WorkView.vue"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Execution transport used to drive a local/managed coding agent session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

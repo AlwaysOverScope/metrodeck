@@ -2705,6 +2705,96 @@ pub(crate) fn pane_looks_idle_prompt(pane: &str) -> bool {
 /// Reconcile an agent session's status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`)
 /// against its live tmux pane, background activity & JSONL state.
 /// Returns `(authoritative_status, live_interactive_prompt)` and updates SQLite + SSE if changed.
+/// Resolve the most descriptive live activity for a `Working` tmux agent session, combining:
+/// 1. Structured JSONL tool/thinking/responding state (Claude Code & AGY),
+/// 2. Live tmux pane tool/spinner status line (Claude, Codex, AGY, and generic CLIs),
+/// 3. Fallback to tmux `#{pane_current_command}` for raw/custom shells.
+pub async fn resolve_live_activity_for_tmux(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    pane_opt: Option<&str>,
+    precomputed_turn: Option<&crate::transcript::ClaudeJsonlTurnState>,
+) -> Option<metrodeck_protocol::AgentActivityInfo> {
+    let owned_turn;
+    let turn_ref = match precomputed_turn {
+        Some(t) => Some(t),
+        None => {
+            owned_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
+            owned_turn.as_ref()
+        }
+    };
+    let jsonl_act = turn_ref.and_then(|t| t.active_activity.clone());
+    if let Some(ref act) = jsonl_act {
+        if crate::activity::is_concrete_tool_activity(act) {
+            return Some(act.clone());
+        }
+    }
+
+    let pane_act = pane_opt.and_then(crate::activity::extract_activity_from_tmux_pane);
+    if let Some(ref act) = pane_act {
+        if crate::activity::is_concrete_tool_activity(act) {
+            return Some(act.clone());
+        }
+    }
+
+    if jsonl_act.is_some() {
+        return jsonl_act;
+    }
+    if pane_act.is_some() {
+        return pane_act;
+    }
+
+    let sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    if let Some(fg_cmd) = crate::tmux::pane_current_command_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await
+    {
+        if let Some(act) = crate::activity::activity_from_tmux_foreground_command(&fg_cmd) {
+            return Some(act);
+        }
+    }
+
+    None
+}
+
+/// Reconcile authoritative agent status, interactive prompt, and live descriptive activity.
+pub async fn reconcile_live_state_from_tmux(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+) -> (
+    EntityStatus,
+    Option<metrodeck_protocol::InteractivePromptInfo>,
+    Option<metrodeck_protocol::AgentActivityInfo>,
+) {
+    let (status, prompt) = reconcile_status_and_prompt_from_tmux(state, spec).await;
+    if status != EntityStatus::Working {
+        return (status, prompt, None);
+    }
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        let act = state
+            .acp
+            .live_snapshot(&spec.entity_id)
+            .await
+            .and_then(|s| s.activity);
+        return (status, prompt, act);
+    }
+    let sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    let pane = crate::tmux::capture_pane_plain_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await
+    .ok();
+    let act = resolve_live_activity_for_tmux(state, spec, pane.as_deref(), None).await;
+    (status, prompt, act)
+}
+
 pub async fn reconcile_status_and_prompt_from_tmux(
     state: &AppState,
     spec: &AgentSessionSpec,
@@ -4001,6 +4091,10 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         let mut last_transcript_ping = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(5))
             .unwrap_or_else(std::time::Instant::now);
+        let mut last_activity_emit = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(5))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut last_emitted_activity: Option<metrodeck_protocol::AgentActivityInfo> = None;
         let max_turn_wait = std::time::Duration::from_secs(1800);
 
         while started.elapsed() < max_turn_wait {
@@ -4026,8 +4120,16 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                 last_norm = cur_norm;
                 saw_change = true;
                 stable_ticks = 0;
-                if last_transcript_ping.elapsed() >= std::time::Duration::from_secs(2) {
+                let cur_activity =
+                    resolve_live_activity_for_tmux(&state, &spec, Some(&last_snapshot), None).await;
+                let activity_changed = cur_activity != last_emitted_activity;
+                if (activity_changed
+                    && last_activity_emit.elapsed() >= std::time::Duration::from_millis(600))
+                    || last_transcript_ping.elapsed() >= std::time::Duration::from_secs(2)
+                {
                     last_transcript_ping = std::time::Instant::now();
+                    last_activity_emit = std::time::Instant::now();
+                    last_emitted_activity = cur_activity.clone();
                     let _ = state.store.append_event(
                         "agent.transcript_updated",
                         Some(agent_id.clone()),
@@ -4035,6 +4137,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                         json!({
                             "agent_id": agent_id,
                             "streaming": true,
+                            "activity": cur_activity,
                         }),
                     );
                 }
@@ -4071,6 +4174,29 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     }
                     saw_change = true;
                     stable_ticks = 0;
+                    let cur_activity = resolve_live_activity_for_tmux(
+                        &state,
+                        &spec,
+                        Some(&last_snapshot),
+                        Some(ct),
+                    )
+                    .await;
+                    if cur_activity != last_emitted_activity
+                        && last_activity_emit.elapsed() >= std::time::Duration::from_millis(600)
+                    {
+                        last_activity_emit = std::time::Instant::now();
+                        last_emitted_activity = cur_activity.clone();
+                        let _ = state.store.append_event(
+                            "agent.transcript_updated",
+                            Some(agent_id.clone()),
+                            spec.project_id.clone(),
+                            json!({
+                                "agent_id": agent_id,
+                                "streaming": true,
+                                "activity": cur_activity,
+                            }),
+                        );
+                    }
                     continue;
                 }
             }
@@ -4079,6 +4205,29 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             if pane_looks_busy(&last_snapshot) {
                 saw_change = true;
                 stable_ticks = 0;
+                let cur_activity = resolve_live_activity_for_tmux(
+                    &state,
+                    &spec,
+                    Some(&last_snapshot),
+                    runtime_turn.as_ref(),
+                )
+                .await;
+                if cur_activity != last_emitted_activity
+                    && last_activity_emit.elapsed() >= std::time::Duration::from_millis(600)
+                {
+                    last_activity_emit = std::time::Instant::now();
+                    last_emitted_activity = cur_activity.clone();
+                    let _ = state.store.append_event(
+                        "agent.transcript_updated",
+                        Some(agent_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": agent_id,
+                            "streaming": true,
+                            "activity": cur_activity,
+                        }),
+                    );
+                }
                 continue;
             }
 
@@ -4213,6 +4362,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                 "agent_id": agent_id,
                 "streaming": false,
                 "duration_seconds": duration_seconds,
+                "activity": Value::Null,
             }),
         );
 

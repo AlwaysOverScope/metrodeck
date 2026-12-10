@@ -124,6 +124,12 @@ export interface InteractivePromptInfo {
   tool_name?: string | null;
 }
 
+export interface AgentActivityInfo {
+  kind: string;
+  label: string;
+  detail?: string | null;
+}
+
 export type AgentTransport = 'tmux' | 'acp';
 
 export type WorktreeMode = 'isolated' | 'shared';
@@ -1517,6 +1523,7 @@ export interface AgentTranscriptResponse {
   }>;
   queue_seq?: number;
   interactive_prompt?: InteractivePromptInfo | null;
+  activity?: AgentActivityInfo | null;
   active_goal?: AgentGoalState | null;
   background?: AgentBackgroundActivity | null;
 }
