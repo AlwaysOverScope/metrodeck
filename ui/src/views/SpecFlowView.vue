@@ -27,6 +27,7 @@ import {
 import type { SpecialChatMessage } from '@/utils/specialChatMessages';
 import { copyTextWithToast, openContextMenu } from '@/composables/useContextMenu';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
+import { resizeTextareaToContent } from '@/utils/composerResize';
 import type { QueuedPromptItem } from '@/stores/app';
 import { buildQueuedPromptNormSet, findQueueItemForText } from '@/utils/chatQueueDedup';
 
@@ -82,11 +83,12 @@ const selectedAgentBusy = computed(() => {
   return st === 'working' || st === 'provisioning';
 });
 
+const AGENT_COMPOSER_MAX_HEIGHT_PX = 160;
+
 function autoResizeAgentComposer() {
   const el = agentComposerEl.value;
   if (!el) return;
-  el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  resizeTextareaToContent(el, AGENT_COMPOSER_MAX_HEIGHT_PX);
 }
 
 watch(agentComposer, () => {

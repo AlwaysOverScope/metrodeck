@@ -31,12 +31,16 @@ import {
 } from '@/utils/pendingSpawn';
 import {
   buildQueuedPromptNormSet,
+  countDeliveredUserMessages,
+  echoCandidatesForPendingPrompt,
+  recentUserPromptNorms,
   findQueueItemForText,
   isDuplicateQueuedTranscriptMessage,
   isLocalPendingRepresentedInQueue,
   shouldOptimisticallyQueuePrompt,
 } from '@/utils/chatQueueDedup';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
+import { resizeTextareaToContent } from '@/utils/composerResize';
 import {
   interruptTagLabel,
   parseUserInterruptMarker,
@@ -992,11 +996,12 @@ const inspectingResource = ref<ProjectResource | null>(null);
 const promptText = ref('');
 const composerEl = ref<HTMLTextAreaElement | null>(null);
 
+const COMPOSER_MAX_HEIGHT_PX = 180;
+
 function autoResizeComposer() {
   const el = composerEl.value;
   if (!el) return;
-  el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
 }
 
 function focusComposerInput() {
@@ -1999,13 +2004,12 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
   const now = Date.now();
-  const userMsgs = messages.filter((m) => m.role === 'user');
   const queuedNorms = buildQueuedPromptNormSet(app.agentQueues[agentId] ?? []);
   const remaining: LocalPendingPrompt[] = [];
   for (const item of list) {
     if (now - item.sentAt > 15000) continue;
     if (isLocalPendingRepresentedInQueue(item.text, queuedNorms)) continue;
-    const tailUsers = userMsgs.slice(Math.max(0, item.baseUserCount));
+    const tailUsers = echoCandidatesForPendingPrompt(messages, item.baseUserCount);
     const reflected = tailUsers.some((u) => isPendingPromptReflected(item.text, u.text));
     if (!reflected) {
       remaining.push(item);
@@ -2390,12 +2394,7 @@ async function fetchLiveTranscript(
       const serverItems = data.queued_prompts;
       const nowMs = Date.now();
       const serverNorms = new Set(serverItems.map((q) => normalizePromptText(q.prompt)));
-      const tailUserNorms = new Set(
-        tailMsgs
-          .slice(-6)
-          .filter((m) => m.role === 'user')
-          .map((m) => normalizePromptText(m.text))
-      );
+      const tailUserNorms = recentUserPromptNorms(tailMsgs, { includeQueued: true });
       const pendingOutboxNorms = new Set(
         app.outbox
           .filter(
@@ -2743,12 +2742,11 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   const entityId = activeSession.value?.entityId;
   const localList = entityId ? localPendingPrompts[entityId] ?? [] : [];
   if (localList.length > 0) {
-    const userMsgs = displayMessages.value.filter((m) => m.role === 'user');
     for (const lp of localList) {
       if (isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms)) {
         continue;
       }
-      const tailUsers = userMsgs.slice(Math.max(0, lp.baseUserCount));
+      const tailUsers = echoCandidatesForPendingPrompt(displayMessages.value, lp.baseUserCount);
       const reflected = tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text));
       if (!reflected) {
         const attachedInterrupt = pendingInterrupt?.kind;
@@ -2929,14 +2927,21 @@ let streamResizeObserver: ResizeObserver | null = null;
 
 function observeStreamFeed(el: HTMLElement | null) {
   streamResizeObserver?.disconnect();
-  if (!el || typeof ResizeObserver === 'undefined') return;
+  if (typeof ResizeObserver === 'undefined') return;
   streamResizeObserver = new ResizeObserver(() => pinStreamToBottomIfFollowing());
-  streamResizeObserver.observe(el);
+  if (el) streamResizeObserver.observe(el);
+  // Also watch the scroll container, not just its content. The composer is a sibling of the
+  // stream in a flex column, so growing a multi-line draft shrinks the stream's viewport from
+  // the bottom — the content box never changes, so observing the feed alone misses it entirely
+  // and the newest message slides out of sight behind the composer as you type.
+  if (streamEl.value) streamResizeObserver.observe(streamEl.value);
 }
 
 // The feed element is swapped out whenever the stage shows the skeleton or the welcome card,
 // so follow the ref rather than observing once on mount.
-watch(streamFeedEl, (el) => observeStreamFeed(el), { immediate: true });
+watch([streamFeedEl, streamEl], () => observeStreamFeed(streamFeedEl.value), {
+  immediate: true,
+});
 
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
@@ -3354,12 +3359,7 @@ const pendingPrompts = computed(() => {
     (s.entityId ? localPendingPrompts[s.entityId] ?? [] : []).map((p) => normalizePromptText(p.text))
   );
   const queuedNorms = buildQueuedPromptNormSet(s.entityId ? app.agentQueues[s.entityId] ?? [] : []);
-  const recentDeliveredTexts = new Set(
-    displayMessages.value
-      .slice(-6)
-      .filter((m) => m.role === 'user')
-      .map((m) => normalizePromptText(m.text))
-  );
+  const recentDeliveredTexts = recentUserPromptNorms(displayMessages.value);
   return app.outbox
     .filter((e) => {
       if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
@@ -5778,12 +5778,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
       if (n) seenNorms.add(n);
     }
   }
-  const recentDeliveredTexts = new Set(
-    displayMessages.value
-      .slice(-6)
-      .filter((m) => m.role === 'user')
-      .map((m) => normalizePromptText(m.text))
-  );
+  const recentDeliveredTexts = recentUserPromptNorms(displayMessages.value);
 
   const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
   for (const entry of app.outbox) {
@@ -5861,7 +5856,7 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
           entityId,
           previousQueue.filter((q) => q.id !== item.id)
         );
-        const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
+        const existingUsers = countDeliveredUserMessages(displayMessages.value);
         if (!localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = [];
         }
@@ -6177,7 +6172,7 @@ async function sendPrompt(immediate = false) {
         }
       }, 450);
     } else {
-      const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
+      const existingUsers = countDeliveredUserMessages(displayMessages.value);
       const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       if (!localPendingPrompts[targetId]) {
         localPendingPrompts[targetId] = [];

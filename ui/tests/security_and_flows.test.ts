@@ -518,3 +518,35 @@ test('401 sync errors preserve daemon detail and expose direct Sign in / Switch 
   assert.ok(drawerSrc.includes('Sign in / Switch Mode'));
   assert.ok(drawerSrc.includes('app.requestLoginModal()'));
 });
+
+test('collectInfraCandidates prunes Docker and libvirt virtual bridge gateways when real endpoints exist', async () => {
+  const { collectInfraCandidates, isLikelyVirtualBridgeUrl } = await import('../src/services/endpointRace.ts');
+  assert.equal(isLikelyVirtualBridgeUrl('http://172.17.0.1:8420'), true);
+  assert.equal(isLikelyVirtualBridgeUrl('http://172.24.0.1:8430'), true);
+  assert.equal(isLikelyVirtualBridgeUrl('http://192.168.122.1:8430'), true);
+  assert.equal(isLikelyVirtualBridgeUrl('http://192.168.50.95:8420'), false);
+  assert.equal(isLikelyVirtualBridgeUrl('http://100.70.189.55:8420'), false);
+
+  const candidates = collectInfraCandidates({
+    id: 'homelab-1',
+    name: 'homelab',
+    mode: 'control_plane',
+    endpoint: 'http://192.168.50.95:8430',
+    endpoints: [
+      { kind: 'lan', url: 'http://192.168.50.95:8430', priority: 10 },
+      { kind: 'lan', url: 'http://192.168.122.1:8430', priority: 10 },
+      { kind: 'lan', url: 'http://172.17.0.1:8430', priority: 10 },
+      { kind: 'lan', url: 'http://172.22.0.1:8430', priority: 10 },
+      { kind: 'tailscale', url: 'http://100.70.189.55:8430', priority: 20 },
+    ],
+    metadata: {
+      daemon_endpoints:
+        'http://192.168.50.95:8420,http://172.18.0.1:8420,http://172.29.0.1:8420,http://100.70.189.55:8420',
+    },
+  } as any);
+
+  const urls = candidates.map((c) => c.url);
+  assert.ok(urls.includes('http://192.168.50.95:8420'));
+  assert.ok(urls.includes('http://100.70.189.55:8420'));
+  assert.ok(!urls.some((u) => u.includes('172.') || u.includes('192.168.122.1')));
+});

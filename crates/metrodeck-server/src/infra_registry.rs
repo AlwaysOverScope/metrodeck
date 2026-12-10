@@ -367,6 +367,91 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
     }
 }
 
+/// Returns `true` for container, hypervisor, or local-only virtual bridge network interfaces
+/// whose IPv4 gateways (`172.17–31.0.1`, `192.168.122.1`, etc.) are unreachable from remote
+/// LAN/Tailscale clients and would otherwise flood endpoint racing with hanging `SYN_SENT` probes.
+pub(crate) fn is_virtual_bridge_interface(iface: &str) -> bool {
+    let name = iface.trim().to_ascii_lowercase();
+    if name.is_empty() || name == "lo" {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "docker",
+        "br-",
+        "virbr",
+        "veth",
+        "cni",
+        "flannel",
+        "calico",
+        "weave",
+        "podman",
+        "kube",
+        "lxcbr",
+        "lxdbr",
+        "incusbr",
+        "vboxnet",
+        "vmnet",
+        "tap",
+        "dummy",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Parse `ip -4 -o addr show scope global` output and return only IPv4 addresses bound to
+/// non-virtual interfaces (physical NICs, bonds, Tailscale/NetBird meshes), excluding Docker,
+/// libvirt, and link-local `169.254.x.x` addresses.
+pub(crate) fn parse_non_virtual_lan_ipv4s(ip_addr_stdout: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in ip_addr_stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let _idx = parts.next();
+        let Some(raw_iface) = parts.next() else {
+            continue;
+        };
+        // Strip VLAN/peer suffix (`eth0@if2` -> `eth0`)
+        let iface = raw_iface.split('@').next().unwrap_or(raw_iface);
+        if is_virtual_bridge_interface(iface) {
+            continue;
+        }
+        while let Some(tok) = parts.next() {
+            if tok == "inet" {
+                if let Some(cidr) = parts.next() {
+                    let ip = cidr.split('/').next().unwrap_or(cidr).trim();
+                    if ip.is_empty()
+                        || ip.contains(':')
+                        || ip.starts_with("127.")
+                        || ip.starts_with("169.254.")
+                    {
+                        break;
+                    }
+                    if seen.insert(ip.to_string()) {
+                        ips.push(ip.to_string());
+                    }
+                }
+                break;
+            }
+        }
+    }
+    ips
+}
+
+/// Heuristic fallback filter used only when `ip -4 -o addr show` is unavailable (e.g. non-Linux).
+pub(crate) fn is_likely_virtual_bridge_ip(ip: &str) -> bool {
+    if ip.starts_with("169.254.") || ip == "192.168.122.1" {
+        return true;
+    }
+    let parts: Vec<&str> = ip.split('.').collect();
+    if parts.len() == 4 && parts[0] == "172" && parts[2] == "0" && parts[3] == "1" {
+        if let Ok(second) = parts[1].parse::<u8>() {
+            if (17..=31).contains(&second) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn detect_local_endpoints(
     bind_addr: &str,
     public_url: Option<&str>,
@@ -375,27 +460,51 @@ pub fn detect_local_endpoints(
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    // 1. LAN IPv4 addresses (priority 10)
-    if let Ok(out_cmd) = std::process::Command::new("hostname").arg("-I").output() {
-        if out_cmd.status.success() {
-            for ip in String::from_utf8_lossy(&out_cmd.stdout).split_whitespace() {
-                if ip.contains(':') || ip.starts_with("127.") {
-                    continue;
-                }
-                let is_tailnet = ip.starts_with("100.");
-                let url = format!("http://{ip}:{port}");
-                if seen.insert(url.clone()) {
-                    out.push(InfraEndpointCandidate {
-                        kind: if is_tailnet {
-                            InfraEndpointKind::Tailscale
-                        } else {
-                            InfraEndpointKind::Lan
-                        },
-                        url,
-                        priority: if is_tailnet { 22 } else { 10 },
-                    });
-                }
+    // 1. LAN IPv4 addresses (priority 10) — prefer interface-aware `ip -4 -o addr show scope global`
+    //    so Docker (`docker0`, `br-*`) and libvirt (`virbr*`) bridge gateways are never advertised.
+    let mut discovered_ips: Vec<String> = Vec::new();
+    if let Ok(ip_cmd) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    {
+        if ip_cmd.status.success() {
+            discovered_ips = parse_non_virtual_lan_ipv4s(&String::from_utf8_lossy(&ip_cmd.stdout));
+        }
+    }
+    if discovered_ips.is_empty() {
+        if let Ok(out_cmd) = std::process::Command::new("hostname").arg("-I").output() {
+            if out_cmd.status.success() {
+                let raw_ips: Vec<String> = String::from_utf8_lossy(&out_cmd.stdout)
+                    .split_whitespace()
+                    .filter(|ip| !ip.contains(':') && !ip.starts_with("127.") && !ip.starts_with("169.254."))
+                    .map(String::from)
+                    .collect();
+                let non_bridge: Vec<String> = raw_ips
+                    .iter()
+                    .filter(|ip| !is_likely_virtual_bridge_ip(ip))
+                    .cloned()
+                    .collect();
+                discovered_ips = if non_bridge.is_empty() {
+                    raw_ips
+                } else {
+                    non_bridge
+                };
             }
+        }
+    }
+    for ip in discovered_ips {
+        let is_tailnet = ip.starts_with("100.");
+        let url = format!("http://{ip}:{port}");
+        if seen.insert(url.clone()) {
+            out.push(InfraEndpointCandidate {
+                kind: if is_tailnet {
+                    InfraEndpointKind::Tailscale
+                } else {
+                    InfraEndpointKind::Lan
+                },
+                url,
+                priority: if is_tailnet { 22 } else { 10 },
+            });
         }
     }
 
@@ -6178,5 +6287,30 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lan_endpoint_discovery_excludes_docker_and_libvirt_virtual_bridges() {
+        let sample = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: enp5s0    inet 192.168.50.95/24 brd 192.168.50.255 scope global dynamic enp5s0\\       valid_lft 80000sec preferred_lft 80000sec
+3: virbr0    inet 192.168.122.1/24 brd 192.168.122.255 scope global virbr0\\       valid_lft forever preferred_lft forever
+4: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever preferred_lft forever
+5: br-92a7bc10    inet 172.21.0.1/16 brd 172.21.255.255 scope global br-92a7bc10\\       valid_lft forever preferred_lft forever
+6: tailscale0    inet 100.70.189.55/32 scope global tailscale0\\       valid_lft forever preferred_lft forever
+7: veth8f3a1c@if12    inet 169.254.12.34/16 scope link veth8f3a1c\\       valid_lft forever preferred_lft forever
+";
+        let ips = parse_non_virtual_lan_ipv4s(sample);
+        assert_eq!(ips, vec!["192.168.50.95".to_string(), "100.70.189.55".to_string()]);
+        assert!(is_virtual_bridge_interface("docker0"));
+        assert!(is_virtual_bridge_interface("br-ab12cd34"));
+        assert!(is_virtual_bridge_interface("virbr0"));
+        assert!(is_virtual_bridge_interface("veth1234"));
+        assert!(!is_virtual_bridge_interface("enp5s0"));
+        assert!(!is_virtual_bridge_interface("tailscale0"));
+        assert!(is_likely_virtual_bridge_ip("172.17.0.1"));
+        assert!(is_likely_virtual_bridge_ip("172.28.0.1"));
+        assert!(is_likely_virtual_bridge_ip("192.168.122.1"));
+        assert!(!is_likely_virtual_bridge_ip("192.168.50.95"));
     }
 }
