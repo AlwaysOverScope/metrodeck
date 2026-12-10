@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildQueuedPromptNormSet,
-  countDeliveredUserMessages,
   echoCandidatesForPendingPrompt,
+  newestDeliveredUserTimestamp,
   recentUserPromptNorms,
   findQueueItemForText,
   isDuplicateQueuedTranscriptMessage,
@@ -152,72 +152,148 @@ test('an empty queue is handled without a match', () => {
 /**
  * The optimistic-bubble echo window.
  *
- * An optimistic bubble is dropped once its prompt comes back from the server. If the search for
- * that echo misses, the bubble renders beside the delivered message — the same prompt twice on
- * screen until a 15s TTL clears it. These pin the two things that made it miss.
+ * An optimistic bubble is dropped once its prompt comes back from the server. If that search
+ * misses, the bubble renders beside the delivered message — the same prompt twice on screen until
+ * a 15s sweep clears it.
  */
 
 const u = (text: string, queued = false) => ({ role: 'user', text, queued });
 const a = (text: string) => ({ role: 'assistant', text });
+const at = (iso: string) => ({ created_at: iso });
 
-test('a queued overlay does not shift the window past the real echo', () => {
-  // Queued overlays are appended after the delivered history rather than in timeline order. The
-  // prompt was sent when 1 delivered prompt existed; the echo is "second", which sits BEFORE the
-  // two overlays in the array. Counting overlays into the offset skipped straight past it.
-  const transcript = [u('first'), a('reply'), u('second'), u('q-a', true), u('q-b', true)];
-  const candidates = echoCandidatesForPendingPrompt(transcript, 1).map((m) => m.text);
-  assert.ok(candidates.includes('second'), `window missed the echo: ${candidates.join(', ')}`);
+/** The newest prompt timestamp that existed when the prompt under test was sent. */
+const ANCHOR = '2026-12-10T02:00:00Z';
+
+test('a prompt delivered after the anchor is found', () => {
+  const transcript = [u('older'), a('reply'), { ...u('deploy it'), ...at('2026-12-10T02:20:24Z') }];
+  const found = echoCandidatesForPendingPrompt(transcript, { afterServerTs: ANCHOR }).map((m) => m.text);
+  assert.ok(found.includes('deploy it'));
 });
 
-test('the baseline counts delivered prompts only, so it matches the window', () => {
-  const transcript = [u('first'), u('q-a', true), u('q-b', true)];
-  assert.equal(countDeliveredUserMessages(transcript), 1);
-  // Taken together: send when the count is 1, and the next delivered prompt is still in range.
-  const after = [...transcript.slice(0, 1), u('second'), ...transcript.slice(1)];
-  const candidates = echoCandidatesForPendingPrompt(
-    after,
-    countDeliveredUserMessages(transcript)
-  ).map((m) => m.text);
-  assert.deepEqual(candidates, ['second', 'q-a', 'q-b']);
+test('an identical prompt from earlier in the conversation is not mistaken for the echo', () => {
+  // Dropping the bubble on this would hide a prompt that has not been delivered yet — exactly
+  // what happens when you send "continue" twice in one session.
+  const transcript = [{ ...u('continue'), ...at('2026-12-10T01:00:00Z') }, a('done')];
+  const found = echoCandidatesForPendingPrompt(transcript, { afterServerTs: ANCHOR });
+  assert.deepEqual(found, []);
+});
+
+// The regression. The window used to be an INDEX — the user-message count captured at send time
+// — and the feed derives its messages from the event log whenever the transcript cache is empty.
+// A prompt sent before the transcript landed captured a count from one list and was matched
+// against another; when they disagreed the window landed past the real echo and the bubble
+// survived to the 15s sweep.
+test('the echo is still found when the message list is not the one counted at send', () => {
+  // The event-log fallback had reported far more prompts than the transcript that replaced it.
+  const transcript = Array.from({ length: 12 }, (_, i) => ({
+    ...u(`prompt ${i}`),
+    ...at('2026-12-10T01:00:00Z'),
+  }));
+  transcript.push({ ...u('deploy it'), ...at('2026-12-10T02:20:24Z') });
+  const found = echoCandidatesForPendingPrompt(transcript, { afterServerTs: ANCHOR }).map((m) => m.text);
+  assert.ok(
+    found.includes('deploy it'),
+    'a timestamp means the same thing in whichever list it is compared against'
+  );
+});
+
+test('an echo landing in the same second as the anchor still counts', () => {
+  // These timestamps are second-granularity; a prompt sent within the same second as the previous
+  // one is concurrent, not history.
+  const transcript = [{ ...u('deploy it'), ...at(ANCHOR) }];
+  const found = echoCandidatesForPendingPrompt(transcript, { afterServerTs: ANCHOR }).map((m) => m.text);
+  assert.deepEqual(found, ['deploy it']);
 });
 
 test('queued overlays stay candidates regardless of the window', () => {
   // A prompt the agent's own CLI is holding is as good a reason to drop the optimistic copy as a
-  // delivered one, so overlays are never windowed out.
-  const transcript = [u('first'), u('second'), u('mine', true)];
-  const candidates = echoCandidatesForPendingPrompt(transcript, 99).map((m) => m.text);
-  assert.deepEqual(candidates, ['mine']);
+  // delivered one, and an overlay need not carry a usable timestamp.
+  const transcript = [u('first'), u('mine', true)];
+  const found = echoCandidatesForPendingPrompt(transcript, { afterServerTs: ANCHOR }).map((m) => m.text);
+  assert.ok(found.includes('mine'));
 });
 
-test('history before the send is excluded, so an old identical prompt cannot satisfy it', () => {
-  // Sent when one "deploy it" was already in the history. Only the second one — the echo of this
-  // send — may satisfy the bubble; matching the older one would drop it before it was delivered.
-  const transcript = [u('deploy it'), a('done'), u('deploy it')];
-  const candidates = echoCandidatesForPendingPrompt(transcript, 1);
-  assert.equal(candidates.length, 1);
-  assert.equal(candidates[0], transcript[2], 'must be the newer of the two identical prompts');
+test('a prompt with no timestamp is still a candidate', () => {
+  // Not every transcript source populates `created_at`; excluding those would bring the duplicate
+  // straight back for whichever source is missing it.
+  const transcript = [u('deploy it')];
+  const found = echoCandidatesForPendingPrompt(transcript, { afterServerTs: ANCHOR }).map((m) => m.text);
+  assert.deepEqual(found, ['deploy it']);
 });
 
-test('nothing new yet yields no candidates rather than the whole history', () => {
-  const transcript = [u('first'), a('reply')];
-  assert.deepEqual(echoCandidatesForPendingPrompt(transcript, 1), []);
+test('an unparseable timestamp is treated as unknown, not as old', () => {
+  const transcript = [{ ...u('deploy it'), created_at: 'not-a-date' }];
+  const found = echoCandidatesForPendingPrompt(transcript, { afterServerTs: ANCHOR }).map((m) => m.text);
+  assert.deepEqual(found, ['deploy it']);
+});
+
+test('an unknown anchor leaves the bounded tail as the only window', () => {
+  // A fresh session, or a source with no timestamps at all.
+  const transcript = [{ ...u('old'), ...at('2020-01-01T00:00:00Z') }, u('deploy it')];
+  for (const afterServerTs of [null, undefined, '', 'not-a-date']) {
+    const found = echoCandidatesForPendingPrompt(transcript, { afterServerTs }).map((m) => m.text);
+    assert.deepEqual(found, ['old', 'deploy it'], String(afterServerTs));
+  }
+});
+
+test('the tail is bounded, so a long history cannot supply a false echo', () => {
+  const transcript = Array.from({ length: 30 }, (_, i) => u(`prompt ${i}`));
+  const found = echoCandidatesForPendingPrompt(transcript, { tail: 8 });
+  assert.equal(found.length, 8);
+  assert.equal(found[0].text, 'prompt 22');
 });
 
 test('assistant turns are never echo candidates', () => {
   const transcript = [u('first'), a('first')];
-  const candidates = echoCandidatesForPendingPrompt(transcript, 0).map((m) => m.text);
-  assert.deepEqual(candidates, ['first']);
+  const found = echoCandidatesForPendingPrompt(transcript).map((m) => m.text);
+  assert.deepEqual(found, ['first']);
 });
 
-test('a negative or oversized baseline is clamped instead of throwing', () => {
-  const transcript = [u('first'), u('second')];
-  assert.equal(echoCandidatesForPendingPrompt(transcript, -5).length, 2);
-  assert.deepEqual(echoCandidatesForPendingPrompt(transcript, 1000), []);
+test('an empty transcript has no candidates', () => {
+  assert.deepEqual(echoCandidatesForPendingPrompt([], { afterServerTs: ANCHOR }), []);
 });
 
-test('an empty transcript has no candidates and a zero baseline', () => {
-  assert.deepEqual(echoCandidatesForPendingPrompt([], 0), []);
-  assert.equal(countDeliveredUserMessages([]), 0);
+test('a zero tail still lets queued overlays through', () => {
+  const transcript = [u('first'), u('mine', true)];
+  const found = echoCandidatesForPendingPrompt(transcript, { tail: 0 }).map((m) => m.text);
+  assert.deepEqual(found, ['mine']);
+});
+
+/**
+ * The anchor itself. Picking it wrong moves the window, so it gets its own cases.
+ */
+
+test('the anchor is the newest delivered prompt timestamp', () => {
+  const transcript = [
+    { ...u('a'), ...at('2026-12-10T01:00:00Z') },
+    { ...u('b'), ...at('2026-12-10T02:00:00Z') },
+    { ...u('c'), ...at('2026-12-10T01:30:00Z') },
+  ];
+  assert.equal(newestDeliveredUserTimestamp(transcript), '2026-12-10T02:00:00Z');
+});
+
+test('a queued overlay is never the anchor', () => {
+  // Its timestamp is newer than every delivered prompt, so using it as the floor would exclude
+  // the echo that arrives next.
+  const transcript = [
+    { ...u('delivered'), ...at('2026-12-10T01:00:00Z') },
+    { ...u('waiting', true), ...at('2026-12-10T03:00:00Z') },
+  ];
+  assert.equal(newestDeliveredUserTimestamp(transcript), '2026-12-10T01:00:00Z');
+});
+
+test('assistant timestamps are not the anchor', () => {
+  const transcript = [
+    { ...u('prompt'), ...at('2026-12-10T01:00:00Z') },
+    { ...a('reply'), ...at('2026-12-10T02:00:00Z') },
+  ];
+  assert.equal(newestDeliveredUserTimestamp(transcript), '2026-12-10T01:00:00Z');
+});
+
+test('with no usable timestamps there is no anchor', () => {
+  assert.equal(newestDeliveredUserTimestamp([u('a'), a('b')]), null);
+  assert.equal(newestDeliveredUserTimestamp([{ ...u('a'), created_at: 'nope' }]), null);
+  assert.equal(newestDeliveredUserTimestamp([]), null);
 });
 
 /**

@@ -19,6 +19,8 @@ export interface TranscriptMessageLike {
   role: string;
   text: string;
   queued?: boolean;
+  /** Server-side ISO timestamp. Absent on some sources, so never relied on for correctness. */
+  created_at?: string | null;
 }
 
 export function stripAttachedImageMarkers(raw: string): string {
@@ -76,30 +78,87 @@ export function isLocalPendingRepresentedInQueue(
 /**
  * The transcript user messages an optimistic bubble could be an echo of.
  *
- * An optimistic bubble is dropped once the prompt comes back from the server, and the search is
- * windowed by how many user messages existed when it was sent so an identical prompt from earlier
- * in the history cannot satisfy it.
+ * An optimistic bubble is dropped once the prompt comes back from the server. The search has to
+ * be narrowed, or an identical prompt from earlier in the conversation would satisfy a bubble
+ * whose own prompt has not been delivered yet.
  *
- * The window has to be counted over DELIVERED messages only. A transcript can also carry
- * `queued` overlay messages for prompts the agent's own CLI is still holding, and those are
- * appended after the delivered history rather than sitting in timeline order — so counting them
- * inflates the offset, the slice skips past the real echo, and the bubble renders beside the very
- * message that should have replaced it. Queued overlays are then added back unwindowed: they are
- * always the newest thing in the transcript, and a prompt sitting in the agent's queue is just as
- * much a reason to drop the optimistic copy as a delivered one.
+ * It used to be narrowed by an INDEX — the user-message count captured when the prompt was sent.
+ * That is unsound, because the list it was counted against is not necessarily the list it is
+ * later applied to: the feed derives its messages from the event log whenever the transcript
+ * cache is empty, so a prompt sent before the transcript landed captured a count from one list
+ * and was then matched against another. When the counts disagreed the window landed past the real
+ * echo, nothing matched, and the bubble sat beside the delivered message until a 15s sweep
+ * removed it — a visible duplicate, one copy per list.
+ *
+ * Narrowed by a timestamp instead. The crucial difference is not timestamp-versus-count, it is
+ * that a timestamp is ABSOLUTE: it means the same thing in whichever list it is compared against,
+ * so switching source cannot invalidate it.
+ *
+ * `afterServerTs` is the newest prompt timestamp that existed when this one was sent, and it is
+ * compared against other server timestamps — never against the local clock, so skew between this
+ * client and the daemon does not enter into it.
  */
+export interface EchoWindow {
+  /**
+   * Newest delivered-prompt `created_at` present at send time, from `newestDeliveredUserTimestamp`.
+   * Omit it when unknown; the bounded tail still applies.
+   */
+  afterServerTs?: string | null;
+  /** How many delivered prompts back to look. */
+  tail?: number;
+}
+
 export function echoCandidatesForPendingPrompt<T extends TranscriptMessageLike>(
   messages: readonly T[],
-  baseDeliveredUserCount: number
+  { afterServerTs, tail = 8 }: EchoWindow = {}
 ): T[] {
   const delivered: T[] = [];
   const queuedOverlays: T[] = [];
   for (const m of messages) {
     if (m.role !== 'user') continue;
+    // Overlays are never windowed: they are always the newest thing in the transcript, they may
+    // carry no timestamp, and a prompt sitting in the agent's own queue is as good a reason to
+    // drop the optimistic copy as a delivered one.
     if (m.queued) queuedOverlays.push(m);
     else delivered.push(m);
   }
-  return [...delivered.slice(Math.max(0, baseDeliveredUserCount)), ...queuedOverlays];
+
+  let candidates = tail > 0 ? delivered.slice(-tail) : [];
+
+  const floor = afterServerTs ? Date.parse(afterServerTs) : Number.NaN;
+  if (!Number.isNaN(floor)) {
+    candidates = candidates.filter((m) => {
+      const at = m.created_at ? Date.parse(m.created_at) : Number.NaN;
+      // An absent or unusable timestamp cannot be judged, so it stays a candidate — excluding it
+      // would bring the duplicate straight back for any source that does not populate one.
+      // `>=` rather than `>` because these timestamps are second-granularity and a prompt sent
+      // within the same second as the previous one is concurrent, not history.
+      return Number.isNaN(at) || at >= floor;
+    });
+  }
+
+  return [...candidates, ...queuedOverlays];
+}
+
+/**
+ * Newest delivered-prompt timestamp in a transcript, for use as the window floor above.
+ *
+ * Deliberately ignores queued overlays: one is not a delivered prompt, and taking its timestamp
+ * as the floor would exclude the echo that follows it.
+ */
+export function newestDeliveredUserTimestamp(
+  messages: readonly TranscriptMessageLike[]
+): string | null {
+  let bestMs = Number.NEGATIVE_INFINITY;
+  let best: string | null = null;
+  for (const m of messages) {
+    if (m.role !== 'user' || m.queued || !m.created_at) continue;
+    const ms = Date.parse(m.created_at);
+    if (Number.isNaN(ms) || ms <= bestMs) continue;
+    bestMs = ms;
+    best = m.created_at;
+  }
+  return best;
 }
 
 /**
@@ -146,15 +205,6 @@ export function recentUserPromptNorms(
     add(m.text);
   }
   return norms;
-}
-
-/** How many delivered prompts a transcript holds — the baseline for the window above. */
-export function countDeliveredUserMessages(messages: readonly TranscriptMessageLike[]): number {
-  let n = 0;
-  for (const m of messages) {
-    if (m.role === 'user' && !m.queued) n += 1;
-  }
-  return n;
 }
 
 /**

@@ -31,8 +31,8 @@ import {
 } from '@/utils/pendingSpawn';
 import {
   buildQueuedPromptNormSet,
-  countDeliveredUserMessages,
   echoCandidatesForPendingPrompt,
+  newestDeliveredUserTimestamp,
   recentUserPromptNorms,
   findQueueItemForText,
   isDuplicateQueuedTranscriptMessage,
@@ -1843,8 +1843,13 @@ interface LocalPendingPrompt {
   id: string;
   text: string;
   createdAt: string;
+  /** Local epoch ms. Bounds the 15s sweep. */
   sentAt: number;
-  baseUserCount: number;
+  /**
+   * Newest server prompt timestamp when this was sent. Bounds which transcript prompts can be
+   * its echo, compared server-clock to server-clock so skew plays no part.
+   */
+  afterServerTs: string | null;
 }
 
 interface AgentGoalState {
@@ -2079,7 +2084,9 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
   for (const item of list) {
     if (now - item.sentAt > 15000) continue;
     if (isLocalPendingRepresentedInQueue(item.text, queuedNorms)) continue;
-    const tailUsers = echoCandidatesForPendingPrompt(messages, item.baseUserCount);
+    const tailUsers = echoCandidatesForPendingPrompt(messages, {
+      afterServerTs: item.afterServerTs,
+    });
     const reflected = tailUsers.some((u) => isPendingPromptReflected(item.text, u.text));
     if (!reflected) {
       remaining.push(item);
@@ -2903,7 +2910,9 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       if (isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms)) {
         continue;
       }
-      const tailUsers = echoCandidatesForPendingPrompt(displayMessages.value, lp.baseUserCount);
+      const tailUsers = echoCandidatesForPendingPrompt(displayMessages.value, {
+        afterServerTs: lp.afterServerTs,
+      });
       const reflected = tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text));
       if (!reflected) {
         const attachedInterrupt = pendingInterrupt?.kind;
@@ -6020,7 +6029,6 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
           entityId,
           previousQueue.filter((q) => q.id !== item.id)
         );
-        const existingUsers = countDeliveredUserMessages(displayMessages.value);
         if (!localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = [];
         }
@@ -6029,7 +6037,7 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
           text: item.prompt,
           createdAt: new Date().toISOString(),
           sentAt: Date.now(),
-          baseUserCount: existingUsers,
+          afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
         });
         scrollChatToBottom(true);
 
@@ -6432,7 +6440,6 @@ async function sendPrompt(immediate = false) {
         }
       }, 450);
     } else {
-      const existingUsers = countDeliveredUserMessages(displayMessages.value);
       const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       if (!localPendingPrompts[targetId]) {
         localPendingPrompts[targetId] = [];
@@ -6442,7 +6449,7 @@ async function sendPrompt(immediate = false) {
         text,
         createdAt: new Date().toISOString(),
         sentAt: Date.now(),
-        baseUserCount: existingUsers,
+        afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
       });
       scrollChatToBottom(true);
 
