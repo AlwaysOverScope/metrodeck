@@ -131,6 +131,26 @@ test('narration followed by reasoning alone does not split the turn', () => {
   assert.equal(items[0].text, 'Port 8420.');
 });
 
+test('consecutive text-only replies stay separate turns', () => {
+  // Measured on the AGY transport: 59 of these across 59 transcripts, and every one is a
+  // distinct reply arriving later — "Started two more 10-second timers" then "Timer #1 is up!"
+  // seconds later, or a progress note then its result two minutes on. None is a truncated answer
+  // continuing, so grouping them would merge replies the operator received separately.
+  //
+  // Claude cannot produce this shape at all: a text-only assistant message ends the turn unless
+  // it stopped on `max_tokens`, which does not occur in 10,911 measured records. The invariant
+  // the grouping actually rests on is therefore not "a mid-turn message is never text-only" but
+  // "a text-only assistant message means the reply is complete" — true on both transports, for
+  // different reasons. A `max_tokens` continuation is the one thing that would break it.
+  const { items } = correlateTranscript([
+    assistant('a1', { text: 'Started two more 10-second timers.' }),
+    assistant('a2', { text: 'Timer #1 is up. Still waiting on the other two.' }),
+    assistant('a3', { text: 'Timers #2 and #3 are both up. All timers have finished.' }),
+  ]);
+  assert.equal(items.length, 3, 'three replies the operator received separately');
+  assert.deepEqual(items.map((i) => i.calls.length), [0, 0, 0]);
+});
+
 test('the old one-blob-per-turn ACP shape still groups', () => {
   // The running daemon predates #64, so both shapes are live at once until it is deployed.
   const { items } = correlateTranscript([
