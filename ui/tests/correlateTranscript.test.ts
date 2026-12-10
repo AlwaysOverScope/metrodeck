@@ -131,6 +131,54 @@ test('narration followed by reasoning alone does not split the turn', () => {
   assert.equal(items[0].text, 'Port 8420.');
 });
 
+test('consecutive text-only replies stay separate turns', () => {
+  // Measured on the AGY transport: 59 of these across 59 transcripts, and every one is a
+  // distinct reply arriving later — "Started two more 10-second timers" then "Timer #1 is up!"
+  // seconds later, or a progress note then its result two minutes on. None is a truncated answer
+  // continuing, so grouping them would merge replies the operator received separately.
+  //
+  // Claude does not produce this shape at all: a text-only assistant message ends the turn
+  // unless it stopped on `max_tokens`, which does not occur in 10,911 measured records.
+  //
+  // The invariant the grouping rests on is narrower than either "a mid-turn message is never
+  // text-only" (AGY makes those routinely) or "a text-only assistant message means the reply is
+  // complete" (a truncated ACP stream keeps its partial text as exactly that). What the code
+  // needs is only a boundary, not completeness:
+  //
+  //   a text-only assistant message ENDS ITS BLOCK — nothing following belongs to the same reply
+  //
+  // Which holds for all three observed shapes, for three different reasons: Claude ends the turn,
+  // AGY has moved on to a separate reply, and a cut-off ACP stream has nothing left to send. A
+  // `max_tokens` continuation is the one shape that would violate it, and it has never occurred.
+  const { items } = correlateTranscript([
+    assistant('a1', { text: 'Started two more 10-second timers.' }),
+    assistant('a2', { text: 'Timer #1 is up. Still waiting on the other two.' }),
+    assistant('a3', { text: 'Timers #2 and #3 are both up. All timers have finished.' }),
+  ]);
+  assert.equal(items.length, 3, 'three replies the operator received separately');
+  assert.deepEqual(items.map((i) => i.calls.length), [0, 0, 0]);
+});
+
+test('a cut-off reply keeps its partial text as content, with the marker beneath it', () => {
+  // The case that separates "ends its block" from "is a complete reply": ACP keeps the text that
+  // did arrive and appends an error-role truncation marker. The partial text is still the end of
+  // its block — the stream died, so nothing follows it — which is why closing there is right even
+  // though the reply plainly is not finished.
+  const { items } = correlateTranscript([
+    { id: 'u1', role: 'user', text: 'explain the config' },
+    { id: 'a1', role: 'assistant', text: 'Here is the first half of an answ' },
+    { id: 'e1', role: 'error', text: 'Reply above is incomplete — the stream ended (exit code 9)' },
+  ]);
+  assert.deepEqual(items.map((i) => i.role), ['user', 'assistant', 'error']);
+  assert.equal(
+    items[1].text,
+    'Here is the first half of an answ',
+    'the partial text is the reply body, not an activity note — it is what you read'
+  );
+  assert.deepEqual(items[1].notes, [], 'burying it in the work log would hide the only answer');
+  assert.match(items[2].text, /incomplete/);
+});
+
 test('the old one-blob-per-turn ACP shape still groups', () => {
   // The running daemon predates #64, so both shapes are live at once until it is deployed.
   const { items } = correlateTranscript([
