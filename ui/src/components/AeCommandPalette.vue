@@ -22,15 +22,12 @@ const selectedIndex = ref(0);
 const inputRef = ref<HTMLInputElement | null>(null);
 
 /**
- * Start a session from anywhere in the app.
- *
- * Routed through the Workspace's `?quickSpawn=` deep link rather than a direct call or a window
- * event: the palette can be open on any route, and WorkView may not be mounted yet. Its
- * deep-link watcher is `immediate`, so it picks the request up whenever the view appears —
- * there is no mount race to lose the request to, and no retry that could spawn twice.
+ * Start a session from anywhere in the app via an in-memory Pinia store intent
+ * (never via URL query parameters so external links cannot trigger unconfirmed spawns).
  */
 function startSessionFromPalette(runtime: 'claude' | 'agy' | 'codex') {
-  return router.push({ path: '/', query: { quickSpawn: runtime } });
+  app.requestQuickSpawn(runtime, false);
+  return router.push({ path: '/' });
 }
 
 interface PaletteCommand {

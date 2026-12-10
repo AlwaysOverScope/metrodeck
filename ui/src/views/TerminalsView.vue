@@ -413,10 +413,10 @@ function openVmTerminalInWorkspace(vm: ProjectVmTarget) {
     openSshModal(vm);
     return;
   }
+  app.requestOpenVmTerminal(vm.host_id);
   void router.push({
     path: '/',
     query: {
-      openVmTerminal: vm.host_id,
       ...(activeProject.value?.id ? { project: activeProject.value.id } : {}),
     },
   });

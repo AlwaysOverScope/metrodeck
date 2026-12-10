@@ -37,6 +37,7 @@ pub async fn list_remote_repos(
     state: &AppState,
     integration_id: &str,
 ) -> Result<Vec<GitRepoSummary>, String> {
+    let integration_id = validate_integration_id(integration_id)?;
     let integration = state.integrations.get(integration_id)?;
     if !integration.provider.is_git_provider() {
         return Err(format!(
@@ -82,6 +83,7 @@ pub async fn create_remote_repo(
     integration_id: &str,
     req: CreateRemoteRepoRequest,
 ) -> Result<GitRepoSummary, String> {
+    let integration_id = validate_integration_id(integration_id)?;
     let name = req.name.trim();
     if name.is_empty() {
         return Err("repository name must not be empty".into());
@@ -132,6 +134,9 @@ pub async fn setup_project_git(
     project_description: &str,
     setup: &ProjectGitSetup,
 ) -> Result<ProjectGitBootstrapResult, String> {
+    if let Some(id) = setup.integration_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_integration_id(id)?;
+    }
     let requested_branch = setup
         .default_branch
         .as_deref()
@@ -682,6 +687,17 @@ pub async fn project_link_git_resource(
     if target.is_empty() {
         return Err("target (or url) is required to link a git resource".into());
     }
+    if target.starts_with('-')
+        || target.contains("://")
+        || target.starts_with("git@")
+        || target.to_ascii_lowercase().starts_with("ext::")
+        || target.to_ascii_lowercase().starts_with("fd::")
+    {
+        validate_git_remote_url(&target)?;
+    }
+    if let Some(id) = req.integration_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_integration_id(id)?;
+    }
     crate::routes::api::validate_workspace_seed(state, &target)?;
     if let Some(ref lp) = req.local_path {
         let trimmed = lp.trim();
@@ -949,6 +965,7 @@ pub async fn project_add_git_repo(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("main")
                 .to_string();
+            validate_git_ref_or_remote(&default_branch, "branch")?;
             validate_git_ref_or_remote(&default_branch, "branch")?;
             let bundle = state
                 .integrations
@@ -1790,10 +1807,7 @@ pub async fn switch_project_git_account(
     scope: &str,
     resource_id: Option<&str>,
 ) -> Result<Value, String> {
-    let int_id = integration_id.trim();
-    if int_id.is_empty() {
-        return Err("integration_id is required".into());
-    }
+    let int_id = validate_integration_id(integration_id)?;
     let mut integration = state.integrations.get(int_id)?;
     if !integration.provider.is_git_provider() {
         return Err(format!(
@@ -2492,10 +2506,14 @@ fn http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("build http client: {e}"))
 }
 
+pub(crate) fn validate_integration_id(raw: &str) -> Result<&str, String> {
+    crate::net_security::validate_url_path_segment("integration_id", raw)
+}
+
 pub(crate) fn validate_git_ref_or_remote<'a>(value: &'a str, label: &str) -> Result<&'a str, String> {
     let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(format!("git {label} cannot be empty"));
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err(format!("git {label} must be between 1 and 256 characters"));
     }
     if trimmed.starts_with('-') {
         return Err(format!("invalid git {label} '{trimmed}': leading '-' is not allowed"));
@@ -2503,6 +2521,16 @@ pub(crate) fn validate_git_ref_or_remote<'a>(value: &'a str, label: &str) -> Res
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(format!(
             "invalid git {label}: control characters and whitespace are not allowed"
+        ));
+    }
+    if trimmed.contains("..") || trimmed.contains("@{") || trimmed.contains('\\') {
+        return Err(format!(
+            "invalid git {label} '{trimmed}': forbidden sequence"
+        ));
+    }
+    if label == "remote" && (trimmed.contains('/') || trimmed.contains(':')) {
+        return Err(format!(
+            "invalid git remote '{trimmed}': '/' and ':' are not allowed in remote names"
         ));
     }
     let lower = trimmed.to_ascii_lowercase();

@@ -21,9 +21,11 @@ use crate::project_fs::resolve_project_local_root;
 use crate::state::AppState;
 
 const HISTORY_DIR_NAME: &str = ".history";
+const SPECFLOW_DIR_NAME: &str = ".specflow";
 const DISPATCH_HINTS_FILE: &str = "_dispatch_hints.json";
 const MAX_VERSIONS_PER_NOTE: usize = 80;
 const USER_COALESCE_SECS: i64 = 20;
+const MAX_DRIVE_NOTE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoteTreeEntry {
@@ -73,6 +75,11 @@ pub struct NoteDiffLine {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredVersion {
+    /// Monotonically increasing revision number (persisted so optimistic concurrency continues
+    /// incrementing cleanly past `MAX_VERSIONS_PER_NOTE = 80`). Legacy records without this field
+    /// default to `0` and fall back to slice length.
+    #[serde(default)]
+    version: usize,
     version_id: String,
     rel_path: String,
     created_at: DateTime<Utc>,
@@ -429,7 +436,7 @@ fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, String> {
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                if s == ".git" || s == HISTORY_DIR_NAME || s.contains('\0') {
+                if s == ".git" || s == HISTORY_DIR_NAME || s == SPECFLOW_DIR_NAME || s.contains('\0') {
                     return Err("invalid path segment".into());
                 }
                 rel.push(seg);
@@ -462,9 +469,30 @@ fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, String> {
 
 // ---- Versioning & Line Diff Engine ----
 
-fn history_file_for(root: &Path, rel_str: &str) -> PathBuf {
-    let hist_dir = root.join(HISTORY_DIR_NAME);
-    let _ = fs::create_dir_all(&hist_dir);
+fn current_note_version(versions: &[StoredVersion]) -> usize {
+    versions
+        .iter()
+        .map(|v| v.version)
+        .max()
+        .unwrap_or(0)
+        .max(versions.len())
+}
+
+fn validated_history_dir(root: &Path) -> Result<PathBuf, String> {
+    let hist_dir = ensure_no_symlink_components(root, Path::new(HISTORY_DIR_NAME))?;
+    if !hist_dir.exists() {
+        fs::create_dir_all(&hist_dir).map_err(|e| format!("create history dir: {e}"))?;
+    }
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_hist = fs::canonicalize(&hist_dir).map_err(|e| format!("resolve history dir: {e}"))?;
+    if !canon_hist.starts_with(&canon_root) {
+        return Err("history directory escapes notes vault root".into());
+    }
+    Ok(canon_hist)
+}
+
+fn history_file_for(root: &Path, rel_str: &str) -> Result<PathBuf, String> {
+    let _ = validated_history_dir(root)?;
     let safe_key: String = rel_str
         .chars()
         .map(|c| {
@@ -475,11 +503,14 @@ fn history_file_for(root: &Path, rel_str: &str) -> PathBuf {
             }
         })
         .collect();
-    hist_dir.join(format!("{safe_key}.jsonl"))
+    let rel_hist = Path::new(HISTORY_DIR_NAME).join(format!("{safe_key}.jsonl"));
+    ensure_no_symlink_components(root, &rel_hist)
 }
 
 fn load_versions(root: &Path, rel_str: &str) -> Vec<StoredVersion> {
-    let path = history_file_for(root, rel_str);
+    let Ok(path) = history_file_for(root, rel_str) else {
+        return Vec::new();
+    };
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -494,7 +525,9 @@ fn save_versions(root: &Path, rel_str: &str, mut list: Vec<StoredVersion>) {
         let keep_from = list.len() - MAX_VERSIONS_PER_NOTE;
         list = list.split_off(keep_from);
     }
-    let path = history_file_for(root, rel_str);
+    let Ok(path) = history_file_for(root, rel_str) else {
+        return;
+    };
     let mut out = String::new();
     for item in &list {
         if let Ok(line) = serde_json::to_string(item) {
@@ -506,7 +539,10 @@ fn save_versions(root: &Path, rel_str: &str, mut list: Vec<StoredVersion>) {
 }
 
 fn load_dispatch_hints(root: &Path) -> BTreeMap<String, DispatchHint> {
-    let path = root.join(HISTORY_DIR_NAME).join(DISPATCH_HINTS_FILE);
+    let rel_hints = Path::new(HISTORY_DIR_NAME).join(DISPATCH_HINTS_FILE);
+    let Ok(path) = ensure_no_symlink_components(root, &rel_hints) else {
+        return BTreeMap::new();
+    };
     fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -514,12 +550,17 @@ fn load_dispatch_hints(root: &Path) -> BTreeMap<String, DispatchHint> {
 }
 
 fn save_dispatch_hint(root: &Path, rel_str: &str, hint: DispatchHint) {
-    let hist_dir = root.join(HISTORY_DIR_NAME);
-    let _ = fs::create_dir_all(&hist_dir);
+    if validated_history_dir(root).is_err() {
+        return;
+    }
+    let rel_hints = Path::new(HISTORY_DIR_NAME).join(DISPATCH_HINTS_FILE);
+    let Ok(path) = ensure_no_symlink_components(root, &rel_hints) else {
+        return;
+    };
     let mut map = load_dispatch_hints(root);
     map.insert(rel_str.to_string(), hint);
     if let Ok(json) = serde_json::to_string_pretty(&map) {
-        let _ = fs::write(hist_dir.join(DISPATCH_HINTS_FILE), json);
+        let _ = fs::write(path, json);
     }
 }
 
@@ -860,7 +901,9 @@ fn sync_external_disk_change(root: &Path, rel_str: &str, disk_content: &str) -> 
             )
         };
 
+        let next_version = current_note_version(&versions).saturating_add(1);
         versions.push(StoredVersion {
+            version: next_version,
             version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
             rel_path: rel_str.to_string(),
             created_at: Utc::now(),
@@ -883,6 +926,7 @@ fn sync_external_disk_change(root: &Path, rel_str: &str, disk_content: &str) -> 
             format!("Initial ({line_count} lines)")
         };
         versions.push(StoredVersion {
+            version: 1,
             version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
             rel_path: rel_str.to_string(),
             created_at: Utc::now(),
@@ -936,9 +980,11 @@ fn record_version(
             })
             .unwrap_or(false);
         if can_coalesce {
+            let next_version = current_note_version(&versions).saturating_add(1);
             let prev_content = versions[versions.len() - 2].content.clone();
             let (diff, added, removed) = compute_line_diff(&prev_content, new_content);
             if let Some(last) = versions.last_mut() {
+                last.version = next_version;
                 last.content = new_content.to_string();
                 last.created_at = now;
                 last.added_lines = added;
@@ -957,8 +1003,10 @@ fn record_version(
     let summary = custom_summary.unwrap_or_else(|| {
         summarize_change_for_path(rel_str, prev_content, new_content, &diff, added, removed)
     });
+    let next_version = current_note_version(&versions).saturating_add(1);
 
     versions.push(StoredVersion {
+        version: next_version,
         version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
         rel_path: rel_str.to_string(),
         created_at: now,
@@ -1067,7 +1115,7 @@ pub fn read_note(
 ) -> Result<NoteFileResponse, String> {
     let root = resolve_notes_root(state, project_id)?;
     let rel = sanitize_rel_path(raw_path, true)?;
-    let full = root.join(&rel);
+    let full = ensure_no_symlink_components(&root, &rel)?;
     let canonical = fs::canonicalize(&full)
         .map_err(|_| format!("note '{}' not found in vault", rel.display()))?;
     if !canonical.starts_with(&root) {
@@ -1088,7 +1136,7 @@ pub fn read_note(
         root_dir: root.to_string_lossy().into_owned(),
         content,
         updated_at,
-        version_count: versions.len(),
+        version_count: current_note_version(&versions),
         latest_author_kind: latest.map(|v| v.author_kind.clone()),
         latest_author_label: latest.map(|v| v.author_label.clone()),
     })
@@ -1146,7 +1194,7 @@ pub fn write_note_with_meta(
     // Optimistic concurrency: a caller that read, thought, then wrote must not clobber edits
     // made in between. Opt-in so existing callers keep working, but once a `base_version` is
     // supplied a stale write fails loudly instead of silently losing the other author's text.
-    let current_version = load_versions(&canon_root, &rel_str).len();
+    let current_version = current_note_version(&load_versions(&canon_root, &rel_str));
     check_base_version(&rel_str, current_version, req.base_version)?;
 
     fs::write(&full, &req.content).map_err(|e| format!("write note: {e}"))?;
@@ -1184,7 +1232,7 @@ pub fn write_note_with_meta(
         root_dir: root.to_string_lossy().into_owned(),
         content: req.content.clone(),
         updated_at,
-        version_count: versions.len(),
+        version_count: current_note_version(&versions),
         latest_author_kind: latest.map(|v| v.author_kind.clone()),
         latest_author_label: latest.map(|v| v.author_label.clone()),
     })
@@ -1349,7 +1397,7 @@ pub fn restore_note_version(
         root_dir: root.to_string_lossy().into_owned(),
         content: target.content,
         updated_at,
-        version_count: versions.len(),
+        version_count: current_note_version(&versions),
         latest_author_kind: latest.map(|v| v.author_kind.clone()),
         latest_author_label: latest.map(|v| v.author_label.clone()),
     })
@@ -1410,14 +1458,20 @@ pub fn delete_entry(
     raw_path: &str,
 ) -> Result<(), String> {
     let root = resolve_notes_root(state, project_id)?;
+    let canon_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let rel = sanitize_rel_path(raw_path, false)?;
-    let full = root.join(&rel);
+    let full = ensure_no_symlink_components(&canon_root, &rel)?;
+    let meta = fs::symlink_metadata(&full)
+        .map_err(|_| format!("entry '{}' not found", rel.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err("refusing to delete symlink inside notes vault".into());
+    }
     let canonical = fs::canonicalize(&full)
         .map_err(|_| format!("entry '{}' not found", rel.display()))?;
-    if !canonical.starts_with(&root) || canonical == root {
+    if !canonical.starts_with(&canon_root) || canonical == canon_root {
         return Err("cannot delete vault root or outside vault".into());
     }
-    if canonical.is_dir() {
+    if meta.is_dir() {
         fs::remove_dir_all(&canonical).map_err(|e| format!("remove folder: {e}"))?;
     } else {
         fs::remove_file(&canonical).map_err(|e| format!("remove note: {e}"))?;
@@ -1425,9 +1479,11 @@ pub fn delete_entry(
         if !is_context_path(&rel) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if let Ok(ctx_rel_str) = context_path_for_spec(&rel_str) {
-                if let Ok(ctx_full) = ensure_no_symlink_components(&root, Path::new(&ctx_rel_str)) {
-                    if ctx_full.is_file() {
-                        let _ = fs::remove_file(&ctx_full);
+                if let Ok(ctx_full) = ensure_no_symlink_components(&canon_root, Path::new(&ctx_rel_str)) {
+                    if let Ok(ctx_meta) = fs::symlink_metadata(&ctx_full) {
+                        if !ctx_meta.file_type().is_symlink() && ctx_meta.is_file() {
+                            let _ = fs::remove_file(&ctx_full);
+                        }
                     }
                 }
             }
@@ -1517,19 +1573,25 @@ fn move_entry_in_root(
             if item.kind == "file" {
                 if let Some(suffix) = item.rel_path.strip_prefix(&old_prefix) {
                     let new_rel = format!("{dest_rel_str}/{suffix}");
-                    let old_hist = history_file_for(root, &item.rel_path);
-                    if old_hist.is_file() {
-                        let new_hist = history_file_for(root, &new_rel);
-                        let _ = fs::rename(old_hist, new_hist);
+                    if let (Ok(old_hist), Ok(new_hist)) = (
+                        history_file_for(root, &item.rel_path),
+                        history_file_for(root, &new_rel),
+                    ) {
+                        if old_hist.is_file() {
+                            let _ = fs::rename(old_hist, new_hist);
+                        }
                     }
                 }
             }
         }
     } else {
-        let old_hist = history_file_for(root, &from_str);
-        if old_hist.is_file() {
-            let new_hist = history_file_for(root, &dest_rel_str);
-            let _ = fs::rename(old_hist, new_hist);
+        if let (Ok(old_hist), Ok(new_hist)) = (
+            history_file_for(root, &from_str),
+            history_file_for(root, &dest_rel_str),
+        ) {
+            if old_hist.is_file() {
+                let _ = fs::rename(old_hist, new_hist);
+            }
         }
         // If moving a spec/board (not a .context file itself), also move its twin .context file + history.
         if !is_context_path(&from_rel) {
@@ -1547,10 +1609,13 @@ fn move_entry_in_root(
                                 let _ = fs::create_dir_all(parent);
                             }
                             if fs::rename(&old_ctx_full, &new_ctx_full).is_ok() {
-                                let old_ctx_hist = history_file_for(root, &old_ctx_rel);
-                                if old_ctx_hist.is_file() {
-                                    let new_ctx_hist = history_file_for(root, &new_ctx_rel);
-                                    let _ = fs::rename(old_ctx_hist, new_ctx_hist);
+                                if let (Ok(old_ctx_hist), Ok(new_ctx_hist)) = (
+                                    history_file_for(root, &old_ctx_rel),
+                                    history_file_for(root, &new_ctx_rel),
+                                ) {
+                                    if old_ctx_hist.is_file() {
+                                        let _ = fs::rename(old_ctx_hist, new_ctx_hist);
+                                    }
                                 }
                             }
                         }
@@ -1860,8 +1925,10 @@ async fn drive_find_or_create_folder(
 ) -> Result<String, (reqwest::StatusCode, String)> {
     let escaped = drive_query_escape(folder_name);
     let q = if let Some(pid) = parent_id {
+        let valid_pid = crate::net_security::validate_url_path_segment("drive_parent_id", pid)
+            .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e))?;
         format!(
-            "mimeType='application/vnd.google-apps.folder' and name='{escaped}' and '{pid}' in parents and trashed=false"
+            "mimeType='application/vnd.google-apps.folder' and name='{escaped}' and '{valid_pid}' in parents and trashed=false"
         )
     } else {
         format!(
@@ -1879,7 +1946,10 @@ async fn drive_find_or_create_folder(
         .await
         .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e.to_string()))?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, MAX_DRIVE_NOTE_RESPONSE_BYTES)
+        .await
+        .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     if !status.is_success() {
         return Err((status, text));
     }
@@ -1891,7 +1961,9 @@ async fn drive_find_or_create_folder(
             .and_then(|f| f.get("id"))
             .and_then(|v| v.as_str())
         {
-            return Ok(id.to_string());
+            let valid_id = crate::net_security::validate_url_path_segment("drive_folder_id", id)
+                .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e))?;
+            return Ok(valid_id.to_string());
         }
     }
 
@@ -1910,11 +1982,14 @@ async fn drive_find_or_create_folder(
         .await
         .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e.to_string()))?;
     let c_status = create_resp.status();
-    let c_text = create_resp.text().await.unwrap_or_default();
+    let c_bytes = crate::net_security::read_bounded_response_bytes(create_resp, MAX_DRIVE_NOTE_RESPONSE_BYTES)
+        .await
+        .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e))?;
+    let c_text = String::from_utf8_lossy(&c_bytes).into_owned();
     if !c_status.is_success() {
         return Err((c_status, c_text));
     }
-    serde_json::from_str::<Value>(&c_text)
+    let raw_id = serde_json::from_str::<Value>(&c_text)
         .ok()
         .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(String::from))
         .ok_or_else(|| {
@@ -1922,7 +1997,10 @@ async fn drive_find_or_create_folder(
                 reqwest::StatusCode::BAD_GATEWAY,
                 "Google Drive did not return a folder id".to_string(),
             )
-        })
+        })?;
+    let valid_id = crate::net_security::validate_url_path_segment("drive_folder_id", &raw_id)
+        .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e))?;
+    Ok(valid_id.to_string())
 }
 
 /// `POST /api/v1/notes/sync/google-drive` — Sync project `.md` spec notepads to/from visible
@@ -2065,7 +2143,16 @@ pub async fn api_sync_notes_google_drive(
                 Json(json!({ "ok": false, "error": format!("list Google Drive notes: {e}") })),
             )
         })?;
-    let list_val: Value = list_resp.json().await.unwrap_or_else(|_| json!({}));
+    let list_bytes =
+        crate::net_security::read_bounded_response_bytes(list_resp, MAX_DRIVE_NOTE_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": format!("read Google Drive listing: {e}") })),
+                )
+            })?;
+    let list_val: Value = serde_json::from_slice(&list_bytes).unwrap_or_else(|_| json!({}));
     let mut remote_files: BTreeMap<String, (String, Option<DateTime<Utc>>, Option<String>)> =
         BTreeMap::new();
     if let Some(arr) = list_val.get("files").and_then(|v| v.as_array()) {
@@ -2074,6 +2161,11 @@ pub async fn api_sync_notes_google_drive(
                 f.get("id").and_then(|v| v.as_str()),
                 f.get("name").and_then(|v| v.as_str()),
             ) {
+                let Ok(valid_fid) =
+                    crate::net_security::validate_url_path_segment("drive_file_id", fid)
+                else {
+                    continue;
+                };
                 if name.to_ascii_lowercase().ends_with(".md") {
                     let mtime = f
                         .get("modifiedTime")
@@ -2084,7 +2176,7 @@ pub async fn api_sync_notes_google_drive(
                         .get("webViewLink")
                         .and_then(|v| v.as_str())
                         .map(String::from);
-                    remote_files.insert(name.to_string(), (fid.to_string(), mtime, link));
+                    remote_files.insert(name.to_string(), (valid_fid.to_string(), mtime, link));
                 }
             }
         }
@@ -2131,8 +2223,14 @@ pub async fn api_sync_notes_google_drive(
                 continue;
             }
             if let Some((fid, _, _)) = remote {
+                let Ok(valid_fid) =
+                    crate::net_security::validate_url_path_segment("drive_file_id", fid)
+                else {
+                    errors.push(format!("push '{}' skipped: invalid Drive file id", note.rel_path));
+                    continue;
+                };
                 let url = format!(
-                    "https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=media"
+                    "https://www.googleapis.com/upload/drive/v3/files/{valid_fid}?uploadType=media"
                 );
                 match client
                     .patch(&url)
@@ -2151,7 +2249,7 @@ pub async fn api_sync_notes_google_drive(
                     Err(e) => errors.push(format!("push '{}' failed: {e}", note.rel_path)),
                 }
             } else {
-                let boundary = "ae_notes_drive_boundary_91c3";
+                let boundary = format!("ae_notes_drive_boundary_{}", Uuid::new_v4().simple());
                 let meta_json = json!({
                     "name": drive_name,
                     "parents": [project_folder_id],
@@ -2208,10 +2306,22 @@ pub async fn api_sync_notes_google_drive(
                 }
                 continue;
             }
-            let dl_url = format!("https://www.googleapis.com/drive/v3/files/{fid}?alt=media");
+            let Ok(valid_fid) =
+                crate::net_security::validate_url_path_segment("drive_file_id", fid)
+            else {
+                errors.push(format!("download '{}' skipped: invalid Drive file id", drive_name));
+                continue;
+            };
+            let dl_url = format!("https://www.googleapis.com/drive/v3/files/{valid_fid}?alt=media");
             match client.get(&dl_url).bearer_auth(&token).send().await {
                 Ok(r) if r.status().is_success() => {
-                    if let Ok(content) = r.text().await {
+                    if let Ok(bytes) = crate::net_security::read_bounded_response_bytes(
+                        r,
+                        MAX_DRIVE_NOTE_RESPONSE_BYTES,
+                    )
+                    .await
+                    {
+                        let content = String::from_utf8_lossy(&bytes).into_owned();
                         let rel = drive_decode_rel_path(drive_name);
                         match write_note_with_meta(
                             &state,
@@ -2431,5 +2541,50 @@ mod tests {
             summarize_board_change(with_nodes, edited).as_deref(),
             Some("-1 node, edited 1 node, -1 connector, +1 stroke")
         );
+    }
+
+    #[test]
+    fn notes_blocks_specflow_path_and_keeps_monotonic_version_past_80() {
+        assert!(sanitize_rel_path(".specflow/state.json", false).is_err());
+        assert!(sanitize_rel_path(".specflow", false).is_err());
+        assert!(sanitize_rel_path(".history/foo.jsonl", false).is_err());
+
+        let tmp = std::env::temp_dir().join(format!("ae_notes_v80_test_{}", Uuid::now_v7()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let mut last_ver = 0usize;
+        for i in 1..=85 {
+            let versions = record_version(
+                &root,
+                "LongSpec.md",
+                &format!("revision {i}"),
+                "session",
+                "agent",
+                None,
+                None,
+                None,
+                false,
+            );
+            let cur = current_note_version(&versions);
+            assert!(cur > last_ver, "version must keep incrementing past 80 (got {cur} <= {last_ver})");
+            last_ver = cur;
+        }
+        assert_eq!(last_ver, 85);
+        assert_eq!(load_versions(&root, "LongSpec.md").len(), MAX_VERSIONS_PER_NOTE);
+        assert!(check_base_version("LongSpec.md", last_ver, Some(84)).is_err());
+        assert!(check_base_version("LongSpec.md", last_ver, Some(85)).is_ok());
+
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("ae_notes_hist_out_{}", Uuid::now_v7()));
+            fs::create_dir_all(&outside).unwrap();
+            let sym_root = tmp.join("sym_vault");
+            fs::create_dir_all(&sym_root).unwrap();
+            std::os::unix::fs::symlink(&outside, sym_root.join(".history")).unwrap();
+            assert!(history_file_for(&sym_root, "Spec.md").is_err());
+            let _ = fs::remove_dir_all(&outside);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

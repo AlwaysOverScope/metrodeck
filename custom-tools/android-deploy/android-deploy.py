@@ -25,6 +25,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -67,7 +68,7 @@ PACKAGE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 ACTIVITY_RE = re.compile(r"^[A-Za-z0-9_./$]+$")
 SERIAL_RE = re.compile(r"^[A-Za-z0-9\[][A-Za-z0-9._:\[\]-]{0,127}$")
 HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:]+\])$")
-PAIR_CODE_RE = re.compile(r"^\d{1,16}$")
+PAIR_CODE_RE = re.compile(r"^[0-9]{6}$")
 
 DEFAULT_LOGCAT_KEYWORDS = (
     "tauri/console",
@@ -161,8 +162,8 @@ def validate_endpoint(raw: str, field: str = "target") -> str:
 
 def validate_pair_code(raw: str) -> str:
     code = raw.strip()
-    if not PAIR_CODE_RE.match(code):
-        raise RuntimeError("Invalid pairing 'code': must contain digits only.")
+    if not code.isascii() or not PAIR_CODE_RE.fullmatch(code):
+        raise RuntimeError("Invalid pairing 'code': must be exactly 6 ASCII digits.")
     return code
 
 
@@ -239,10 +240,20 @@ def validate_apk_path(raw: str, config: dict[str, Any] | None = None) -> str:
     if _is_system_dir(real_apk):
         raise RuntimeError(f"Refusing APK in system directory: {real_apk}")
     allowed_root = _get_allowed_workspace_root(config)
-    if allowed_root and os.path.commonpath([allowed_root, real_apk]) != allowed_root:
-        raise RuntimeError(
-            f"Refusing 'apk_path' outside allowed workspace root ({allowed_root})."
-        )
+    if allowed_root:
+        if os.path.commonpath([allowed_root, real_apk]) != allowed_root:
+            raise RuntimeError(
+                f"Refusing 'apk_path' outside allowed workspace root ({allowed_root})."
+            )
+    else:
+        home_real = os.path.realpath(os.path.expanduser("~"))
+        cwd_real = os.path.realpath(os.getcwd())
+        in_home = os.path.commonpath([home_real, real_apk]) == home_real and real_apk != home_real
+        in_cwd = os.path.commonpath([cwd_real, real_apk]) == cwd_real
+        if not (in_home or in_cwd):
+            raise RuntimeError(
+                "Refusing 'apk_path' outside home/workspace directory. Set METRODECK_ANDROID_ALLOWED_ROOT to configure an explicit root."
+            )
     return real_apk
 
 
@@ -296,12 +307,22 @@ def run_adb(
     args: list[str],
     serial: str | None = None,
     timeout: int = 45,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     cmd = [adb]
     if serial:
         validated_serial = validate_serial(serial)
         cmd.extend(["-s", validated_serial])
     cmd.extend(args)
+    if stdin_text is not None:
+        return subprocess.run(
+            cmd,
+            env=build_safe_env(),
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
     return subprocess.run(
         cmd,
         env=build_safe_env(),
@@ -519,7 +540,8 @@ def action_pair_wifi(adb: str, args: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("Both 'address' (IP:port) and 6-digit 'code' are required.")
     address = validate_endpoint(raw_address, field="address")
     code = validate_pair_code(raw_code)
-    res = run_adb(adb, ["pair", address, code], timeout=25)
+    # Pass the 6-digit pairing code over stdin rather than process argv so it is not exposed in ps/procfs.
+    res = run_adb(adb, ["pair", address], timeout=25, stdin_text=f"{code}\n")
     out = (res.stdout + res.stderr).strip()
     return {
         "address": address,
@@ -575,7 +597,10 @@ def action_deploy_apk(
         run_adb(adb, ["logcat", "-c"], serial=serial, timeout=10)
         component = activity if "/" in activity else f"{package_name}/{activity}"
         start_res = run_adb(
-            adb, ["shell", "am", "start", "-W", "-n", component], serial=serial, timeout=25
+            adb,
+            ["shell", "am", "start", "-W", "-n", shlex.quote(component)],
+            serial=serial,
+            timeout=25,
         )
         launch_info = {
             "component": component,

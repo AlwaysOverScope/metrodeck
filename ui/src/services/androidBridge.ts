@@ -13,14 +13,20 @@ export interface AndroidDeviceInfo {
 
 interface NativeAndroidBridge {
   isAndroidNative(): boolean;
-  haptic(kind: string): void;
-  consumePendingDeepLink(): string;
-  setStatusBarTheme(isDark: boolean): void;
-  setStatusBarThemeColor?(isDark: boolean, bgHex: string): void;
-  showNotification(title: string, body: string, channel: string, tag: string): void;
-  openAuthBrowser(url: string): boolean;
-  updateLiveStatus?(running: number, unread: number, goalText: string, active: boolean): void;
-  getDeviceInfo(): string;
+  haptic(kind: string, token: string): void;
+  consumePendingDeepLink(token: string): string;
+  setStatusBarTheme(isDark: boolean, token: string): void;
+  setStatusBarThemeColor?(isDark: boolean, bgHex: string, token: string): void;
+  showNotification(title: string, body: string, channel: string, tag: string, token: string): void;
+  openAuthBrowser(url: string, token: string): boolean;
+  updateLiveStatus?(running: number, unread: number, goalText: string, active: boolean, token: string): void;
+  getDeviceInfo(token: string): string;
+}
+
+function getBridgeToken(): string {
+  if (typeof window === 'undefined') return '';
+  const tok = (window as unknown as { __aeBridgeToken?: unknown }).__aeBridgeToken;
+  return typeof tok === 'string' ? tok : '';
 }
 
 function getNativeBridge(): NativeAndroidBridge | null {
@@ -68,7 +74,7 @@ export function triggerHaptic(kind: HapticKind = 'click'): void {
   const bridge = getNativeBridge();
   if (bridge) {
     try {
-      bridge.haptic(kind);
+      bridge.haptic(kind, getBridgeToken());
       return;
     } catch {
       // fall through
@@ -95,11 +101,12 @@ export function triggerHaptic(kind: HapticKind = 'click'): void {
 export function syncAndroidStatusBar(theme: 'dark' | 'light', bgHex?: string): void {
   const bridge = getNativeBridge();
   if (!bridge) return;
+  const tok = getBridgeToken();
   try {
     if (bgHex && typeof bridge.setStatusBarThemeColor === 'function') {
-      bridge.setStatusBarThemeColor(theme === 'dark', bgHex);
+      bridge.setStatusBarThemeColor(theme === 'dark', bgHex, tok);
     } else {
-      bridge.setStatusBarTheme(theme === 'dark');
+      bridge.setStatusBarTheme(theme === 'dark', tok);
     }
   } catch {
     // ignore
@@ -115,7 +122,7 @@ export function sendMobileNotification(
   const bridge = getNativeBridge();
   if (bridge) {
     try {
-      bridge.showNotification(title, body, channel, tag);
+      bridge.showNotification(title, body, channel, tag, getBridgeToken());
       return;
     } catch {
       // fall through
@@ -136,7 +143,7 @@ export function openAuthBrowser(url: string): boolean {
   const bridge = getNativeBridge();
   if (bridge && typeof bridge.openAuthBrowser === 'function') {
     try {
-      return Boolean(bridge.openAuthBrowser(safe));
+      return Boolean(bridge.openAuthBrowser(safe, getBridgeToken()));
     } catch {
       // fall through
     }
@@ -161,7 +168,8 @@ export function updateAndroidLiveStatus(payload: {
       Math.max(0, Math.floor(payload.running)),
       Math.max(0, Math.floor(payload.unread)),
       payload.goalText ?? '',
-      Boolean(payload.active)
+      Boolean(payload.active),
+      getBridgeToken()
     );
   } catch {
     // ignore native bridge failures
@@ -172,7 +180,8 @@ export function getAndroidDeviceInfo(): AndroidDeviceInfo | null {
   const bridge = getNativeBridge();
   if (!bridge) return null;
   try {
-    return JSON.parse(bridge.getDeviceInfo()) as AndroidDeviceInfo;
+    const parsed = JSON.parse(bridge.getDeviceInfo(getBridgeToken())) as Partial<AndroidDeviceInfo>;
+    return parsed && typeof parsed.isAndroid === 'boolean' ? (parsed as AndroidDeviceInfo) : null;
   } catch {
     return null;
   }
@@ -182,7 +191,7 @@ export function consumePendingDeepLink(): string | null {
   const bridge = getNativeBridge();
   if (!bridge) return null;
   try {
-    const raw = bridge.consumePendingDeepLink();
+    const raw = bridge.consumePendingDeepLink(getBridgeToken());
     return raw && raw.trim().length > 0 ? raw.trim() : null;
   } catch {
     return null;

@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -29,7 +30,13 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class MainActivity : TauriActivity() {
 
@@ -38,12 +45,24 @@ class MainActivity : TauriActivity() {
         private const val CHANNEL_UPS_ALERTS = "ae_ups_alerts"
         private const val CHANNEL_AGENTS = "ae_agents"
         private const val REQ_POST_NOTIFICATIONS = 4201
+        private val ALLOWED_BRIDGE_ORIGINS = setOf(
+            "https://tauri.localhost",
+            "http://tauri.localhost",
+            "tauri://localhost"
+        )
     }
 
     @Volatile
     private var pendingDeepLink: String? = null
     @Volatile
     private var lastImeVisible: Boolean = false
+    @Volatile
+    private var bridgeTokenEnforced: Boolean = false
+    private val bridgeToken: String = run {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        bytes.joinToString("") { "%02x".format(it) }
+    }
     private var attachedWebView: WebView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -115,6 +134,7 @@ class MainActivity : TauriActivity() {
         val wv = attachedWebView ?: return
         val flag = if (visible) "true" else "false"
         wv.post {
+            if (!isTrustedUrl(wv.url)) return@post
             wv.evaluateJavascript(
                 "window.__aeImeVisible=$flag;window.dispatchEvent(new CustomEvent('ae-ime-visibility',{detail:$flag}));",
                 null
@@ -139,12 +159,80 @@ class MainActivity : TauriActivity() {
             databaseEnabled = true
             javaScriptEnabled = true
             allowFileAccess = false
-            allowContentAccess = true
+            allowContentAccess = false
+        }
+
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(
+                webView,
+                "Object.defineProperty(window,'__aeBridgeToken',{value:'$bridgeToken',writable:false,configurable:false,enumerable:false});",
+                ALLOWED_BRIDGE_ORIGINS
+            )
+            bridgeTokenEnforced = true
         }
 
         webView.setBackgroundColor(Color.parseColor("#060608"))
         webView.addJavascriptInterface(AndroidBridge(), "MetroDeckAndroid")
         ViewCompat.requestApplyInsets(findViewById(android.R.id.content))
+    }
+
+    private fun isTrustedUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val uri = try {
+            Uri.parse(url)
+        } catch (_: Exception) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host != "tauri.localhost") return false
+        return scheme == "https" || scheme == "http" || scheme == "tauri"
+    }
+
+    private fun isTrustedTopLevelOrigin(): Boolean {
+        val wv = attachedWebView ?: return false
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return isTrustedUrl(wv.url)
+        }
+        var trusted = false
+        val latch = CountDownLatch(1)
+        runOnUiThread {
+            try {
+                trusted = isTrustedUrl(attachedWebView?.url)
+            } finally {
+                latch.countDown()
+            }
+        }
+        return try {
+            latch.await(500, TimeUnit.MILLISECONDS) && trusted
+        } catch (_: InterruptedException) {
+            false
+        }
+    }
+
+    private fun isAuthorizedBridgeCall(token: String?): Boolean {
+        if (!isTrustedTopLevelOrigin()) return false
+        if (!bridgeTokenEnforced) return true
+        val provided = token ?: return false
+        return MessageDigest.isEqual(
+            provided.toByteArray(Charsets.UTF_8),
+            bridgeToken.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun parseSafeHttpUri(raw: String): Uri? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > 8192) return null
+        if (trimmed.any { it.code < 0x20 || it.code == 0x7f || it.isWhitespace() }) return null
+        val uri = try {
+            Uri.parse(trimmed)
+        } catch (_: Exception) {
+            return null
+        }
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (uri.host.isNullOrBlank()) return null
+        return uri
     }
 
     private fun captureDeepLink(intent: Intent?) {
@@ -159,6 +247,7 @@ class MainActivity : TauriActivity() {
         val wv = attachedWebView ?: return
         val escaped = JSONObject.quote(url)
         wv.post {
+            if (!isTrustedUrl(wv.url)) return@post
             wv.evaluateJavascript(
                 "(function(){if(window.__aeDeepLinkReady){window.dispatchEvent(new CustomEvent('ae-deep-link',{detail:$escaped}));return 'dispatched';}return 'deferred';})()"
             ) { result ->
@@ -260,29 +349,33 @@ class MainActivity : TauriActivity() {
     inner class AndroidBridge {
 
         @JavascriptInterface
-        fun isAndroidNative(): Boolean = true
+        fun isAndroidNative(): Boolean = isTrustedTopLevelOrigin()
 
         @JavascriptInterface
-        fun haptic(kind: String) {
+        fun haptic(kind: String, token: String) {
+            if (!isAuthorizedBridgeCall(token)) return
             runOnUiThread {
                 performHaptic(kind)
             }
         }
 
         @JavascriptInterface
-        fun consumePendingDeepLink(): String {
+        fun consumePendingDeepLink(token: String): String {
+            if (!isAuthorizedBridgeCall(token)) return ""
             val link = pendingDeepLink ?: ""
             pendingDeepLink = null
             return link
         }
 
         @JavascriptInterface
-        fun setStatusBarTheme(isDark: Boolean) {
-            setStatusBarThemeColor(isDark, if (isDark) "#060608" else "#F4F4F7")
+        fun setStatusBarTheme(isDark: Boolean, token: String) {
+            if (!isAuthorizedBridgeCall(token)) return
+            setStatusBarThemeColor(isDark, if (isDark) "#060608" else "#F4F4F7", token)
         }
 
         @JavascriptInterface
-        fun setStatusBarThemeColor(isDark: Boolean, bgHex: String) {
+        fun setStatusBarThemeColor(isDark: Boolean, bgHex: String, token: String) {
+            if (!isAuthorizedBridgeCall(token)) return
             runOnUiThread {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.isAppearanceLightStatusBars = !isDark
@@ -299,7 +392,8 @@ class MainActivity : TauriActivity() {
         }
 
         @JavascriptInterface
-        fun showNotification(title: String, body: String, channel: String, tag: String) {
+        fun showNotification(title: String, body: String, channel: String, tag: String, token: String) {
+            if (!isAuthorizedBridgeCall(token)) return
             val channelId = when (channel) {
                 "ups_alerts", "ups" -> CHANNEL_UPS_ALERTS
                 "agents" -> CHANNEL_AGENTS
@@ -334,6 +428,7 @@ class MainActivity : TauriActivity() {
                     if (channelId == CHANNEL_AGENTS) NotificationCompat.PRIORITY_DEFAULT
                     else NotificationCompat.PRIORITY_HIGH
                 )
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
                 .build()
@@ -343,12 +438,10 @@ class MainActivity : TauriActivity() {
         }
 
         @JavascriptInterface
-        fun openAuthBrowser(url: String): Boolean {
-            if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
-                return false
-            }
+        fun openAuthBrowser(url: String, token: String): Boolean {
+            if (!isAuthorizedBridgeCall(token)) return false
+            val uri = parseSafeHttpUri(url) ?: return false
             runOnUiThread {
-                val uri = Uri.parse(url)
                 try {
                     val colorParams = CustomTabColorSchemeParams.Builder()
                         .setToolbarColor(Color.parseColor("#090B10"))
@@ -373,7 +466,8 @@ class MainActivity : TauriActivity() {
         }
 
         @JavascriptInterface
-        fun updateLiveStatus(running: Int, unread: Int, goalText: String, active: Boolean) {
+        fun updateLiveStatus(running: Int, unread: Int, goalText: String, active: Boolean, token: String) {
+            if (!isAuthorizedBridgeCall(token)) return
             runOnUiThread {
                 try {
                     if (!active) {
@@ -413,7 +507,8 @@ class MainActivity : TauriActivity() {
         }
 
         @JavascriptInterface
-        fun getDeviceInfo(): String {
+        fun getDeviceInfo(token: String): String {
+            if (!isAuthorizedBridgeCall(token)) return "{}"
             val obj = JSONObject().apply {
                 put("manufacturer", Build.MANUFACTURER ?: "Android")
                 put("model", Build.MODEL ?: "Device")

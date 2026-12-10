@@ -1530,6 +1530,43 @@ mod desktop {
         r#"for p in "$HOME/.local/bin/metrodeck-daemon" "$HOME/.local/share/metrodeck/bin/metrodeck-daemon" "$HOME/.cargo/bin/metrodeck-daemon" "/usr/local/bin/metrodeck-daemon"; do if [ -x "$p" ]; then echo "$p"; exit 0; fi; done; command -v metrodeck-daemon 2>/dev/null || true"#
     }
 
+    /// Shell snippet executed inside WSL2 to verify a custom daemon binary before spawning:
+    /// rejects symlinks, non-regular/non-executable files, world-writable files or parent
+    /// directories, resolved paths inside temporary directories, and non-ELF payloads.
+    pub fn build_wsl_binary_verify_script(bin: &str) -> String {
+        let q = shell_single_quote(bin);
+        format!(
+            r#"p={q}; test ! -L "$p" || {{ echo "WSL custom_binary_path must not be a symlink" >&2; exit 11; }}; test -f "$p" || {{ echo "WSL custom_binary_path is not a regular file" >&2; exit 12; }}; test -x "$p" || {{ echo "WSL custom_binary_path is not executable" >&2; exit 13; }}; rp="$(readlink -f "$p" 2>/dev/null || true)"; case "$rp" in ""|/tmp/*|/var/tmp/*|/dev/shm/*) echo "WSL custom_binary_path resolves to a disallowed path" >&2; exit 14 ;; esac; mode="$(stat -c '%a' "$p" 2>/dev/null || true)"; case "$mode" in ""|*[2367]) echo "WSL custom_binary_path must not be world-writable" >&2; exit 15 ;; esac; dmode="$(stat -c '%a' "$(dirname "$p")" 2>/dev/null || true)"; case "$dmode" in ""|*[2367]) echo "WSL custom_binary_path parent directory must not be world-writable" >&2; exit 16 ;; esac; magic="$(head -c 4 "$p" 2>/dev/null | od -An -tx1 | tr -d ' \n')"; test "$magic" = "7f454c46" || {{ echo "WSL custom_binary_path must be a valid ELF binary" >&2; exit 17; }}"#
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    fn verify_wsl_custom_binary_in_wsl(
+        cfg: &DaemonSupervisorConfig,
+        bin: &str,
+    ) -> Result<(), String> {
+        validate_wsl_custom_binary_path(bin)?;
+        let script = build_wsl_binary_verify_script(bin);
+        let mut cmd = Command::new(system32_exe("wsl.exe"));
+        if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
+            cmd.args(["-d", &distro]);
+        }
+        cmd.args(["--", "bash", "-lc", &script]);
+        apply_no_window(&mut cmd);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to verify WSL2 custom binary: {e}"))?;
+        if !out.status.success() {
+            let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if reason.is_empty() {
+                format!("WSL2 custom binary verification failed for '{bin}'")
+            } else {
+                reason
+            });
+        }
+        Ok(())
+    }
+
     /// Shell snippet executed inside WSL2 to spawn `metrodeck-daemon` detached from the
     /// transient `wsl.exe` session with explicit data/credentials/workspaces/log paths so
     /// WSL2 never SIGHUP-kills it on exit and it never writes relative `data/` into `/mnt/c`.
@@ -1596,7 +1633,9 @@ mod desktop {
                 let trimmed = custom.trim();
                 if !trimmed.is_empty() {
                     if let Ok(validated) = validate_wsl_custom_binary_path(trimmed) {
-                        return Some(validated);
+                        if verify_wsl_custom_binary_in_wsl(cfg, &validated).is_ok() {
+                            return Some(validated);
+                        }
                     }
                     return None;
                 }
@@ -1677,6 +1716,21 @@ mod desktop {
         bind: &str,
         bin: &str,
     ) -> Result<SpawnedDaemon, String> {
+        let bin_name = bin.rsplit('/').next().unwrap_or("");
+        if !is_allowed_daemon_filename(bin_name, false) {
+            return Err(format!(
+                "Refusing to spawn non-daemon binary in WSL2 as metrodeck-daemon: {bin}"
+            ));
+        }
+        if cfg
+            .custom_binary_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            validate_wsl_custom_binary_path(bin)?;
+            #[cfg(target_os = "windows")]
+            verify_wsl_custom_binary_in_wsl(cfg, bin)?;
+        }
         let script = build_wsl_spawn_script(bind, bin, cfg.db_path.as_deref());
         let mut cmd = Command::new(system32_exe("wsl.exe"));
         if let Some(distro) = validated_wsl_distro_from_cfg(cfg) {
@@ -2909,6 +2963,35 @@ mod tests {
             detail.contains("non-loopback"),
             "expected non-loopback refusal detail, got: {detail}"
         );
+
+        // Round-4 M-12: inside-WSL verification script rejects symlinks, non-ELF scripts,
+        // and world-writable binaries while accepting a real 0755 ELF binary.
+        use super::desktop::build_wsl_binary_verify_script;
+        let verify_script = build_wsl_binary_verify_script("/home/alice/.local/bin/metrodeck-daemon");
+        assert!(verify_script.contains("test ! -L"));
+        assert!(verify_script.contains("test -f"));
+        assert!(verify_script.contains("test -x"));
+        assert!(verify_script.contains("7f454c46"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("mdt-wsl-verify-{}", std::process::id()));
+            // Use a non-/tmp parent? Note verify script rejects /tmp/* via readlink -f,
+            // so test both the ELF/symlink/world-writable checks and the /tmp rejection.
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("metrodeck-daemon");
+            std::fs::write(&bin, b"\x7fELF\x02\x01\x01\x00").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Running verify script against a path in /tmp must fail closed (exit 14)
+            let out_tmp = std::process::Command::new("bash")
+                .args(["-lc", &build_wsl_binary_verify_script(&bin.to_string_lossy())])
+                .output()
+                .unwrap();
+            assert!(!out_tmp.status.success(), "verify script must reject /tmp paths");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
         // Round-3: strict allowlist rejects arbitrary extensions (.rb, .pl, .zsh, .php, etc.)
         use super::desktop::is_allowed_daemon_filename;

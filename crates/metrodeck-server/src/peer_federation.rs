@@ -11,8 +11,11 @@
 //! - Fast 800ms health probe cache (15s TTL) + 1.5s list timeout so offline peers never block UI.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use metrodeck_protocol::{
     AgentSessionSpec, ApprovalItem, ClawtreeSession, InfraAuthMode, ManagedInfraMode,
@@ -34,6 +37,7 @@ pub struct PeerDaemon {
 
 /// Transport check for URLs only (no DNS): HTTPS, loopback, or a literal Tailscale IP.
 /// `*.ts.net` names need [`is_secure_oidc_peer_transport`], which also checks DNS.
+#[cfg(test)]
 fn is_secure_oidc_peer_url(raw: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
         return false;
@@ -52,38 +56,202 @@ fn is_secure_oidc_peer_url(raw: &str) -> bool {
     }
 }
 
-/// Tailscale's CGNAT range 100.64.0.0/10. Traffic to these addresses goes through the
-/// WireGuard tunnel, so it is encrypted end to end even over plain `http`.
+/// Tailscale's CGNAT range 100.64.0.0/10 (excluding Alibaba cloud metadata 100.100.100.200).
+/// Traffic to these addresses goes through the WireGuard tunnel ONLY when Tailscale is active.
 fn is_tailscale_ip(ip: std::net::Ipv4Addr) -> bool {
+    if crate::net_security::is_metadata_or_special_v4(ip) {
+        return false;
+    }
     let [a, b, ..] = ip.octets();
     a == 100 && (64..=127).contains(&b)
 }
 
-/// Whether an OIDC ID token may be sent to `raw`: HTTPS, loopback, or Tailscale.
+/// Check (with a 30s cache) whether a Tailscale WireGuard tunnel is actually active on this host,
+/// so plaintext `http://100.64.0.0/10` is NEVER treated as WireGuard-encrypted on ISP or corporate
+/// CGNAT networks that happen to use `100.64.0.0/10` without Tailscale.
+fn is_tailscale_tunnel_active() -> bool {
+    static TS_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let cache = TS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, active)) = *guard {
+            if at.elapsed() < Duration::from_secs(30) {
+                return active;
+            }
+        }
+    }
+
+    let mut active = false;
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with("tailscale") {
+                    let oper = std::fs::read_to_string(ent.path().join("operstate"))
+                        .unwrap_or_default();
+                    if oper.trim() != "down" {
+                        active = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !active {
+        active = crate::infra_registry::detect_tailscale_summary().active;
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), active));
+    }
+    active
+}
+
+#[derive(Debug, Clone)]
+enum ValidatedOidcTransport {
+    HttpsOrLoopback,
+    PinnedTailscale {
+        host: String,
+        addrs: Vec<SocketAddr>,
+    },
+}
+
+/// Custom `reqwest::dns::Resolve` that pins a Tailscale peer hostname strictly to the already
+/// validated `100.64.0.0/10` socket addresses, eliminating DNS-rebinding TOCTOU between the
+/// OIDC transport check and the actual TCP dial.
+#[derive(Debug, Clone)]
+struct TailscalePinnedResolver {
+    expected_host: String,
+    pinned_addrs: Vec<SocketAddr>,
+}
+
+impl Resolve for TailscalePinnedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let req_host = name
+            .as_str()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let expected = self.expected_host.clone();
+        let addrs = self.pinned_addrs.clone();
+        Box::pin(async move {
+            if !req_host.eq_ignore_ascii_case(&expected) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Tailscale pinned resolver rejected unexpected host '{req_host}' (expected '{expected}')"
+                    ),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if addrs.is_empty()
+                || !addrs
+                    .iter()
+                    .all(|a| matches!(a.ip(), IpAddr::V4(v4) if is_tailscale_ip(v4)))
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Tailscale pinned resolver refused non-Tailscale address",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+async fn resolve_secure_oidc_peer_transport_with_ts(
+    raw: &str,
+    tailscale_active: bool,
+) -> Option<ValidatedOidcTransport> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    match parsed.scheme() {
+        "https" => Some(ValidatedOidcTransport::HttpsOrLoopback),
+        "http" => {
+            let host_raw = parsed.host_str().unwrap_or_default();
+            let bare = host_raw
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let port = parsed.port_or_known_default().unwrap_or(80);
+            match bare.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) if ip.is_loopback() => {
+                    Some(ValidatedOidcTransport::HttpsOrLoopback)
+                }
+                Ok(IpAddr::V6(ip)) if ip.is_loopback() => {
+                    Some(ValidatedOidcTransport::HttpsOrLoopback)
+                }
+                Ok(IpAddr::V4(ip)) if is_tailscale_ip(ip) => {
+                    if !tailscale_active {
+                        return None;
+                    }
+                    Some(ValidatedOidcTransport::PinnedTailscale {
+                        host: bare,
+                        addrs: vec![SocketAddr::new(IpAddr::V4(ip), port)],
+                    })
+                }
+                Ok(_) => None,
+                Err(_) => {
+                    if bare == "localhost" {
+                        return Some(ValidatedOidcTransport::HttpsOrLoopback);
+                    }
+                    if !tailscale_active || !bare.ends_with(".ts.net") {
+                        return None;
+                    }
+                    let Ok(Ok(addrs)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::net::lookup_host((bare.as_str(), port)),
+                    )
+                    .await
+                    else {
+                        return None;
+                    };
+                    let addrs: Vec<SocketAddr> = addrs.collect();
+                    if !addrs.is_empty()
+                        && addrs
+                            .iter()
+                            .all(|a| matches!(a.ip(), IpAddr::V4(v4) if is_tailscale_ip(v4)))
+                    {
+                        Some(ValidatedOidcTransport::PinnedTailscale { host: bare, addrs })
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn resolve_secure_oidc_peer_transport(raw: &str) -> Option<ValidatedOidcTransport> {
+    resolve_secure_oidc_peer_transport_with_ts(raw, is_tailscale_tunnel_active()).await
+}
+
+fn build_pinned_oidc_client(
+    transport: &ValidatedOidcTransport,
+    timeout: Duration,
+) -> Option<reqwest::Client> {
+    match transport {
+        ValidatedOidcTransport::HttpsOrLoopback => None,
+        ValidatedOidcTransport::PinnedTailscale { host, addrs } => reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(TailscalePinnedResolver {
+                expected_host: host.clone(),
+                pinned_addrs: addrs.clone(),
+            }))
+            .build()
+            .ok(),
+    }
+}
+
+/// Whether an OIDC ID token may be sent to `raw`: HTTPS, loopback, or verified Tailscale tunnel.
 ///
-/// A `*.ts.net` MagicDNS name only counts when it resolves **exclusively** to Tailscale IPs:
-/// a hostile network's DNS could otherwise point the name at itself and receive the token
-/// over plaintext. Plain-`http` LAN addresses are never secure.
+/// A `*.ts.net` MagicDNS name or `100.64.0.0/10` literal IP only counts when a local Tailscale
+/// tunnel is active AND (for `*.ts.net`) DNS resolves **exclusively** to Tailscale IPs.
 async fn is_secure_oidc_peer_transport(raw: &str) -> bool {
-    if is_secure_oidc_peer_url(raw) {
-        return true;
-    }
-    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
-        return false;
-    };
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    if parsed.scheme() != "http" || !host.ends_with(".ts.net") || host.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let Ok(Ok(addrs)) =
-        tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host.as_str(), port))).await
-    else {
-        return false;
-    };
-    let addrs: Vec<std::net::SocketAddr> = addrs.collect();
-    !addrs.is_empty()
-        && addrs.iter().all(|a| matches!(a.ip(), std::net::IpAddr::V4(v4) if is_tailscale_ip(v4)))
+    resolve_secure_oidc_peer_transport(raw).await.is_some()
 }
 
 #[derive(Debug, Clone)]
@@ -412,6 +580,10 @@ pub async fn resolve_peer_auth_token(
 
 /// Send an authenticated request to a peer `ae-daemon`, automatically refreshing the OIDC ID token
 /// once if the peer rejects an expired token with `401 Unauthorized`.
+///
+/// For OIDC peers over Tailscale (`http://*.ts.net` or `http://100.64.0.0/10`), pins the validated
+/// Tailscale `SocketAddr`s directly onto a per-request `reqwest::Client` so DNS rebinding between
+/// validation and TCP connect cannot redirect an OIDC bearer token off the WireGuard tunnel.
 async fn send_peer_request(
     state: &AppState,
     peer: &PeerDaemon,
@@ -420,9 +592,19 @@ async fn send_peer_request(
     url: &str,
     payload: Option<&Value>,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    let pinned_client = if peer.auth_mode == InfraAuthMode::Oidc {
+        if let Some(tr) = resolve_secure_oidc_peer_transport(url).await {
+            build_pinned_oidc_client(&tr, Duration::from_secs(20))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let effective_client = pinned_client.as_ref().unwrap_or(client);
     let mut token = resolve_peer_auth_token(state, peer, false).await;
     for attempt in 0..2 {
-        let mut req = client.request(method.clone(), url);
+        let mut req = effective_client.request(method.clone(), url);
         if let Some(ref tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -969,8 +1151,29 @@ mod tests {
         assert!(!is_secure_oidc_peer_transport("http://not-a-real-node.example.ts.net:8430").await);
         assert!(!is_secure_oidc_peer_transport("http://evil.ts.net.example.com:8430").await);
         assert!(!is_secure_oidc_peer_transport("http://192.168.50.95:8430").await);
-        assert!(is_secure_oidc_peer_transport("http://100.70.189.55:8430").await);
         assert!(is_secure_oidc_peer_transport("https://homelab.example.com").await);
+        // CGNAT 100.64.0.0/10 is ONLY trusted over plaintext HTTP when Tailscale tunnel is active
+        // (prevents OIDC token leakage on non-Tailscale ISP/corporate CGNAT networks).
+        assert!(
+            resolve_secure_oidc_peer_transport_with_ts("http://100.70.189.55:8430", true)
+                .await
+                .is_some()
+        );
+        assert!(
+            resolve_secure_oidc_peer_transport_with_ts("http://100.70.189.55:8430", false)
+                .await
+                .is_none()
+        );
+        // Alibaba cloud metadata 100.100.100.200 inside 100.64/10 must ALWAYS be rejected.
+        assert!(
+            resolve_secure_oidc_peer_transport_with_ts("http://100.100.100.200:8430", true)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            is_secure_oidc_peer_transport("http://100.70.189.55:8430").await,
+            is_tailscale_tunnel_active()
+        );
     }
 
     #[test]

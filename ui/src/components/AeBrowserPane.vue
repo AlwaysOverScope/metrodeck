@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import type { BrowserPreviewTab } from '@/types/protocol';
+import { useSettingsStore } from '@/stores/settings';
 import { safeHttpUrl, safePreviewIframeUrl } from '@/utils/urlSafety';
+
+const settings = useSettingsStore();
 
 const props = defineProps<{
   tab: BrowserPreviewTab;
@@ -51,7 +54,7 @@ watch(
 
 function safeBrowserUrl(raw: string | undefined | null): string | null {
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : null;
-  return safePreviewIframeUrl(raw, currentOrigin);
+  return safePreviewIframeUrl(raw, currentOrigin, settings.serverUrl);
 }
 
 const safeIframeSrc = computed(() => safeBrowserUrl(props.tab.url) ?? 'about:blank');
