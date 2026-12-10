@@ -31,10 +31,16 @@ import {
 } from '@/utils/pendingSpawn';
 import {
   buildQueuedPromptNormSet,
+  countDeliveredUserMessages,
+  echoCandidatesForPendingPrompt,
+  recentUserPromptNorms,
+  findQueueItemForText,
   isDuplicateQueuedTranscriptMessage,
   isLocalPendingRepresentedInQueue,
   shouldOptimisticallyQueuePrompt,
 } from '@/utils/chatQueueDedup';
+import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
+import { resizeTextareaToContent } from '@/utils/composerResize';
 import {
   interruptTagLabel,
   parseUserInterruptMarker,
@@ -991,11 +997,12 @@ const inspectingResource = ref<ProjectResource | null>(null);
 const promptText = ref('');
 const composerEl = ref<HTMLTextAreaElement | null>(null);
 
+const COMPOSER_MAX_HEIGHT_PX = 180;
+
 function autoResizeComposer() {
   const el = composerEl.value;
   if (!el) return;
-  el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
 }
 
 function focusComposerInput() {
@@ -1285,106 +1292,31 @@ function openFeedTurnContextMenu(
     specialMessage?: SpecialChatMessage;
   }
 ) {
+  // Never replace a right-click the user made to copy their own selection.
   const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() : '';
   if (sel) return;
-  const isSpecial = Boolean(item.specialMessage);
-  const cleanText = isSpecial
-    ? item.specialMessage!.body || item.text
-    : item.role === 'user'
-      ? parseUserMessageParts(item.text, item.images, attachmentBaseUrl.value).text
-      : item.text;
-  const items: ContextMenuItem[] = [];
-
-  if (cleanText) {
-    items.push({
-      id: 'copy-msg',
-      label: isSpecial
-        ? `Copy ${item.specialMessage!.badge}`
-        : item.role === 'user'
-          ? 'Copy Message'
-          : 'Copy Response',
-      icon: 'copy',
-      action: () =>
-        void copyTextWithToast(
-          cleanText,
-          isSpecial ? item.specialMessage!.badge : item.role === 'user' ? 'Message' : 'Response',
-          app.addToast
-        ),
-    });
-    if (item.role === 'user' && !isSpecial) {
-      items.push({
-        id: 'reuse-prompt',
-        label: 'Reuse in Composer',
-        icon: 'edit',
-        action: () => {
-          promptText.value = promptText.value
-            ? `${promptText.value.trimEnd()}\n${cleanText}`
-            : cleanText;
-        },
-      });
-    } else {
-      items.push({
-        id: 'quote-reply',
-        label: 'Quote in Composer',
-        icon: 'quote',
-        action: () => {
-          const excerpt = cleanText
-            .split('\n')
-            .slice(0, 6)
-            .map((line) => `> ${line}`)
-            .join('\n');
-          promptText.value = promptText.value
-            ? `${promptText.value.trimEnd()}\n\n${excerpt}\n\n`
-            : `${excerpt}\n\n`;
-        },
-      });
-    }
-  }
-
-  if (item.role !== 'user' && ((item.calls?.length ?? 0) > 0 || (item.thoughts?.length ?? 0) > 0)) {
-    items.push({
-      id: 'toggle-worklog',
-      label: chatFeedRef.value?.isActivityExpanded(item.id)
-        ? 'Collapse Work Log'
-        : 'Expand Work Log',
-      icon: 'info',
-      separatorBefore: items.length > 0,
-      action: () => chatFeedRef.value?.toggleActivityGroup(item.id),
-    });
-  }
-
-  if (item.role === 'user' && item.queued) {
-    const matched = findMatchingServerQueueItem(item.text);
-    if (matched) {
-      items.push(
-        {
-          id: 'edit-queued',
-          label: 'Edit Queued Prompt',
-          icon: 'edit',
-          separatorBefore: items.length > 0,
-          action: () => startEditQueuedPrompt(matched),
-        },
-        {
-          id: 'revoke-queued',
-          label: 'Revoke Queued Prompt',
-          icon: 'trash',
-          danger: true,
-          action: () => void removeQueuedPrompt(matched),
-        }
-      );
-    }
-  }
-
-  if (items.length === 0) return;
-  openContextMenu(ev, {
-    title: isSpecial
-      ? item.specialMessage!.badge
-      : item.role === 'user'
-        ? 'Message'
-        : activeSession.value?.runtime || 'Assistant',
-    items,
+  // Item set, order and labels live in `buildChatTurnMenu` so SpecFlow's turn menu is the same
+  // menu rather than a second implementation of it.
+  const menu = buildChatTurnMenu<UnifiedQueuedPrompt>(item, {
+    agentLabel: activeSession.value?.runtime,
+    userText: (t) => parseUserMessageParts(t.text, t.images, attachmentBaseUrl.value).text,
+    copy: (text, label) => void copyTextWithToast(text, label, app.addToast),
+    composer: {
+      get: () => promptText.value,
+      set: (next) => {
+        promptText.value = next;
+      },
+    },
+    isActivityExpanded: (id) => Boolean(chatFeedRef.value?.isActivityExpanded(id)),
+    toggleActivity: (id) => chatFeedRef.value?.toggleActivityGroup(id),
+    findQueued: findMatchingServerQueueItem,
+    editQueued: startEditQueuedPrompt,
+    revokeQueued: removeQueuedPrompt,
   });
+  if (!menu) return;
+  openContextMenu(ev, menu);
 }
+
 const recordingVoice = ref(false);
 const voiceProcessing = ref(false);
 const voiceInterim = ref('');
@@ -2081,13 +2013,12 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
   const now = Date.now();
-  const userMsgs = messages.filter((m) => m.role === 'user');
   const queuedNorms = buildQueuedPromptNormSet(app.agentQueues[agentId] ?? []);
   const remaining: LocalPendingPrompt[] = [];
   for (const item of list) {
     if (now - item.sentAt > 15000) continue;
     if (isLocalPendingRepresentedInQueue(item.text, queuedNorms)) continue;
-    const tailUsers = userMsgs.slice(Math.max(0, item.baseUserCount));
+    const tailUsers = echoCandidatesForPendingPrompt(messages, item.baseUserCount);
     const reflected = tailUsers.some((u) => isPendingPromptReflected(item.text, u.text));
     if (!reflected) {
       remaining.push(item);
@@ -2472,12 +2403,7 @@ async function fetchLiveTranscript(
       const serverItems = data.queued_prompts;
       const nowMs = Date.now();
       const serverNorms = new Set(serverItems.map((q) => normalizePromptText(q.prompt)));
-      const tailUserNorms = new Set(
-        tailMsgs
-          .slice(-6)
-          .filter((m) => m.role === 'user')
-          .map((m) => normalizePromptText(m.text))
-      );
+      const tailUserNorms = recentUserPromptNorms(tailMsgs, { includeQueued: true });
       const pendingOutboxNorms = new Set(
         app.outbox
           .filter(
@@ -2825,12 +2751,11 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   const entityId = activeSession.value?.entityId;
   const localList = entityId ? localPendingPrompts[entityId] ?? [] : [];
   if (localList.length > 0) {
-    const userMsgs = displayMessages.value.filter((m) => m.role === 'user');
     for (const lp of localList) {
       if (isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms)) {
         continue;
       }
-      const tailUsers = userMsgs.slice(Math.max(0, lp.baseUserCount));
+      const tailUsers = echoCandidatesForPendingPrompt(displayMessages.value, lp.baseUserCount);
       const reflected = tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text));
       if (!reflected) {
         const attachedInterrupt = pendingInterrupt?.kind;
@@ -3011,14 +2936,21 @@ let streamResizeObserver: ResizeObserver | null = null;
 
 function observeStreamFeed(el: HTMLElement | null) {
   streamResizeObserver?.disconnect();
-  if (!el || typeof ResizeObserver === 'undefined') return;
+  if (typeof ResizeObserver === 'undefined') return;
   streamResizeObserver = new ResizeObserver(() => pinStreamToBottomIfFollowing());
-  streamResizeObserver.observe(el);
+  if (el) streamResizeObserver.observe(el);
+  // Also watch the scroll container, not just its content. The composer is a sibling of the
+  // stream in a flex column, so growing a multi-line draft shrinks the stream's viewport from
+  // the bottom — the content box never changes, so observing the feed alone misses it entirely
+  // and the newest message slides out of sight behind the composer as you type.
+  if (streamEl.value) streamResizeObserver.observe(streamEl.value);
 }
 
 // The feed element is swapped out whenever the stage shows the skeleton or the welcome card,
 // so follow the ref rather than observing once on mount.
-watch(streamFeedEl, (el) => observeStreamFeed(el), { immediate: true });
+watch([streamFeedEl, streamEl], () => observeStreamFeed(streamFeedEl.value), {
+  immediate: true,
+});
 
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
@@ -3436,12 +3368,7 @@ const pendingPrompts = computed(() => {
     (s.entityId ? localPendingPrompts[s.entityId] ?? [] : []).map((p) => normalizePromptText(p.text))
   );
   const queuedNorms = buildQueuedPromptNormSet(s.entityId ? app.agentQueues[s.entityId] ?? [] : []);
-  const recentDeliveredTexts = new Set(
-    displayMessages.value
-      .slice(-6)
-      .filter((m) => m.role === 'user')
-      .map((m) => normalizePromptText(m.text))
-  );
+  const recentDeliveredTexts = recentUserPromptNorms(displayMessages.value);
   return app.outbox
     .filter((e) => {
       if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
@@ -5860,12 +5787,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
       if (n) seenNorms.add(n);
     }
   }
-  const recentDeliveredTexts = new Set(
-    displayMessages.value
-      .slice(-6)
-      .filter((m) => m.role === 'user')
-      .map((m) => normalizePromptText(m.text))
-  );
+  const recentDeliveredTexts = recentUserPromptNorms(displayMessages.value);
 
   const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
   for (const entry of app.outbox) {
@@ -5943,7 +5865,7 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
           entityId,
           previousQueue.filter((q) => q.id !== item.id)
         );
-        const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
+        const existingUsers = countDeliveredUserMessages(displayMessages.value);
         if (!localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = [];
         }
@@ -6152,8 +6074,7 @@ async function revokePendingBubble(commandId: string) {
 }
 
 function findMatchingServerQueueItem(text: string): QueuedPromptItem | null {
-  const norm = normalizePromptText(text);
-  return activeQueuedPrompts.value.find((q) => normalizePromptText(q.prompt) === norm) ?? null;
+  return findQueueItemForText(text, activeQueuedPrompts.value);
 }
 
 let sendingPrompt = false;
@@ -6260,7 +6181,7 @@ async function sendPrompt(immediate = false) {
         }
       }, 450);
     } else {
-      const existingUsers = displayMessages.value.filter((m) => m.role === 'user').length;
+      const existingUsers = countDeliveredUserMessages(displayMessages.value);
       const localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       if (!localPendingPrompts[targetId]) {
         localPendingPrompts[targetId] = [];

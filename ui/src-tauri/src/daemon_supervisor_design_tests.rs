@@ -491,7 +491,8 @@ fn macos_host_service_restarts_only_on_crash() {
 fn linux_host_service_restarts_only_on_failure() {
     let unit = systemd_unit("/home/x/bin/metrodeck-daemon", &["--bind".into(), "127.0.0.1:8420".into()], "/w", "/l.log");
     assert!(unit.contains("Restart=on-failure"));
-    assert!(unit.contains("KillMode=process"), "updater's restart helper must survive");
+    assert!(unit.contains("KillMode=process"), "updater's restart helper and detached sessions must survive");
+    assert!(unit.contains("TimeoutStopSec=10s"), "child processes must not stall daemon restarts for systemd's 90s default");
     assert!(unit.contains("WantedBy=default.target"), "starts at login");
     assert!(unit.contains("ExecStart=\"/home/x/bin/metrodeck-daemon\" \"--bind\" \"127.0.0.1:8420\""));
 }

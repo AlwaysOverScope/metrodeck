@@ -1546,12 +1546,23 @@ fn parse_claude_transcript_str(raw: &str) -> Result<Vec<TranscriptMessage>, Stri
                         live_queue.push((idx, content, created_at));
                     }
                     "remove" | "dequeue" => {
-                        if let Some(pos) = live_queue.iter().position(|(_, c, _)| {
-                            content.is_empty() || normalize_prompt_text(c) == normalize_prompt_text(&content)
-                        }) {
-                            live_queue.remove(pos);
-                        } else if !live_queue.is_empty() {
-                            live_queue.remove(0);
+                        // With content, drop that prompt. Without it (or on a mismatch) fall back
+                        // to FIFO, which is the order Claude drains its own queue in.
+                        let matched = if content.is_empty() {
+                            None
+                        } else {
+                            live_queue.iter().position(|(_, c, _)| {
+                                normalize_prompt_text(c) == normalize_prompt_text(&content)
+                            })
+                        };
+                        match matched {
+                            Some(pos) => {
+                                live_queue.remove(pos);
+                            }
+                            None if !live_queue.is_empty() => {
+                                live_queue.remove(0);
+                            }
+                            None => {}
                         }
                     }
                     "popAll" | "clear" => {
@@ -1627,6 +1638,18 @@ fn parse_claude_transcript_str(raw: &str) -> Result<Vec<TranscriptMessage>, Stri
                 if (!text.is_empty() || !user_images.is_empty())
                     && !is_internal_claude_xml_envelope(&text)
                 {
+                    // A prompt that has been delivered is no longer queued, whether or not Claude
+                    // logged a matching `remove`. Without this the entry survives in `live_queue`
+                    // and is emitted below as a `queued: true` overlay sitting next to the very
+                    // message that consumed it — the same prompt rendered twice, permanently.
+                    // Only the earliest match goes, so sending identical text twice still shows
+                    // one delivered copy and one still waiting.
+                    if let Some(pos) = live_queue
+                        .iter()
+                        .position(|(_, c, _)| normalize_prompt_text(c) == normalize_prompt_text(&text))
+                    {
+                        live_queue.remove(pos);
+                    }
                     messages.push(TranscriptMessage {
                         id: format!("claude-{idx}"),
                         role: "user".into(),
@@ -2621,6 +2644,56 @@ mod tests {
         assert!(!msgs[1].queued);
         assert_eq!(msgs[2].text, "third");
         assert!(msgs[2].queued);
+    }
+
+    #[test]
+    fn delivered_prompt_drops_its_queue_entry_even_without_a_remove_op() {
+        // Claude does not always log a `remove` that matches the prompt it just consumed. When it
+        // does not, the stale `live_queue` entry used to be emitted as a `queued: true` overlay
+        // beside the delivered message — the same prompt on screen twice, and not transiently.
+        let jsonl = r#"
+{"type":"user","timestamp":"2026-12-10T10:00:00Z","message":{"role":"user","content":"first"}}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-10T10:00:01Z","content":"second"}
+{"type":"user","timestamp":"2026-12-10T10:00:02Z","message":{"role":"user","content":"second"}}
+"#;
+        let msgs = parse_claude_transcript_str(jsonl).unwrap();
+        assert_eq!(
+            msgs.len(),
+            2,
+            "delivered prompt must not also appear as a queued overlay, got: {msgs:#?}"
+        );
+        assert_eq!(msgs[1].text, "second");
+        assert!(!msgs[1].queued);
+    }
+
+    #[test]
+    fn identical_prompt_sent_twice_keeps_the_copy_that_is_still_waiting() {
+        // Only the earliest matching entry is consumed, so the second send stays in the queue.
+        let jsonl = r#"
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-10T10:00:01Z","content":"ping"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-10T10:00:02Z","content":"ping"}
+{"type":"user","timestamp":"2026-12-10T10:00:03Z","message":{"role":"user","content":"ping"}}
+"#;
+        let msgs = parse_claude_transcript_str(jsonl).unwrap();
+        assert_eq!(msgs.len(), 2, "one delivered, one still queued, got: {msgs:#?}");
+        assert!(!msgs[0].queued);
+        assert!(msgs[1].queued);
+        assert_eq!(msgs[1].text, "ping");
+    }
+
+    #[test]
+    fn a_remove_for_an_unknown_prompt_still_drains_fifo() {
+        // The `remove` content does not match anything queued (its enqueue was filtered as an
+        // internal envelope), so the oldest entry is dropped rather than nothing at all.
+        let jsonl = r#"
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-10T10:00:01Z","content":"alpha"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-10T10:00:02Z","content":"beta"}
+{"type":"queue-operation","operation":"remove","timestamp":"2026-12-10T10:00:03Z","content":"never-enqueued"}
+"#;
+        let msgs = parse_claude_transcript_str(jsonl).unwrap();
+        assert_eq!(msgs.len(), 1, "expected only beta still queued, got: {msgs:#?}");
+        assert_eq!(msgs[0].text, "beta");
+        assert!(msgs[0].queued);
     }
 
     #[test]
