@@ -1,6 +1,7 @@
-import { ref, watch, onUnmounted, type Ref } from 'vue';
+import { ref, unref, watch, onUnmounted, type MaybeRefOrGetter, type Ref } from 'vue';
 
 import { durableStorage } from '@/services/storage';
+import { shouldPersistDraft } from '@/utils/chatDraftGate';
 
 /**
  * A per-conversation prompt draft that survives switching away and reloading.
@@ -23,6 +24,14 @@ export interface UseChatDraftOptions {
   storagePrefix: string;
   /** How long to wait before persisting. Matches Work's composer. */
   debounceMs?: number;
+  /**
+   * While true, the field is not the user's draft and must not be persisted.
+   *
+   * Needed because the composer is reused to edit a queued prompt recalled with Up: writing that
+   * text through would overwrite the draft the user stashed, and resurrect it on a reload.
+   * `flush()` and `clear()` still work, so a caller can correct the stored value on the way out.
+   */
+  paused?: MaybeRefOrGetter<boolean>;
 }
 
 export interface UseChatDraft {
@@ -40,6 +49,8 @@ export function useChatDraft(
 ): UseChatDraft {
   const debounceMs = opts.debounceMs ?? 200;
   const text = ref('');
+  const isPaused = () =>
+    typeof opts.paused === 'function' ? opts.paused() : Boolean(unref(opts.paused));
 
   // Authoritative, synchronous, and never waits on storage.
   const cache: Record<string, string> = {};
@@ -130,9 +141,8 @@ export function useChatDraft(
   );
 
   watch(text, (value) => {
-    if (loading) return;
     const key = conversationKey.value;
-    if (!key) return;
+    if (!shouldPersistDraft({ loading, paused: isPaused(), hasKey: Boolean(key) }) || !key) return;
     cache[key] = value;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
