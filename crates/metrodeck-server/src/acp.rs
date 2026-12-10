@@ -119,6 +119,13 @@ pub struct AcpSessionHandle {
     /// Used by event-driven turn protocols (`ClaudeStreamJson` and `CodexAppServer`) to signal
     /// when the current turn finishes (`result` / `turn/completed`).
     turn_waiter: Mutex<Option<oneshot::Sender<Result<(String, String), String>>>>,
+    /// Serialises turns on one session.
+    ///
+    /// Two turns on the same child cannot interleave: the second would overwrite the first's
+    /// completion waiter, and the first would then fail with a dropped-waiter error that reads
+    /// like the child died. That happens whenever a prompt arrives while a turn is still
+    /// running — a queued follow-up, or the operator typing mid-turn.
+    turn_lock: Mutex<()>,
     /// In-flight `session/prompt` RPC id (`StandardAcp`), so a cancel that the agent ignores can
     /// still force the turn to unwind instead of hanging for the full turn timeout.
     active_turn_rpc: Mutex<Option<u64>>,
@@ -552,6 +559,7 @@ impl AcpManager {
             next_rpc_id: AtomicU64::new(1),
             pending_rpcs: Mutex::new(HashMap::new()),
             turn_waiter: Mutex::new(None),
+            turn_lock: Mutex::new(()),
             active_turn_rpc: Mutex::new(None),
             stale_turn_results: Mutex::new(Vec::new()),
             live: Mutex::new(AcpLiveState {
@@ -652,6 +660,15 @@ impl AcpManager {
             deny_pending_permission(&handle, pending, "Superseded by a new operator prompt").await;
             emit_permission_cleared(state, agent_id, "superseded_by_prompt").await;
         }
+
+        // Wait for any in-flight turn on this session to finish. Held for the whole turn.
+        //
+        // Without this a prompt arriving mid-turn replaced the running turn's completion waiter,
+        // and the running turn died with "process exited mid-turn" — which is doubly misleading,
+        // since the child was perfectly healthy. The deny above runs first on purpose: a turn
+        // blocked on an unanswered permission must still be unblockable by the new prompt
+        // instead of deadlocking behind it.
+        let _turn_guard = handle.turn_lock.lock().await;
 
         // Append user message and prepare an active assistant accumulator slot.
         let assistant_idx = {
@@ -760,7 +777,9 @@ impl AcpManager {
                             Ok(subtype)
                         }
                         Ok(Ok(Err(e))) => Err(e),
-                        Ok(Err(_)) => Err("Claude stream-json process exited mid-turn".into()),
+                        Ok(Err(_)) => Err(
+                            "Claude stream-json turn was superseded before it completed".into(),
+                        ),
                         Err(_) => {
                             handle.turn_waiter.lock().await.take();
                             timed_out = true;
@@ -3734,6 +3753,92 @@ for line in sys.stdin:
             rest.contains("AE_MCP_TOKEN") && rest.contains("AE_AGENT_ID"),
             "server needs its session identity env: {rest}"
         );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_arriving_mid_turn_waits_instead_of_killing_the_running_turn() {
+        // Observed live: typing while a turn was running killed that turn with
+        // "Claude stream-json process exited mid-turn" — the child was healthy, but the second
+        // prompt had replaced the first turn's completion waiter. Turns on one session must
+        // serialise.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-turnlock-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        // Answers each prompt with that prompt's own marker, after a pause wide enough for a
+        // second prompt to land mid-turn.
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-slow",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+send({"type": "system", "subtype": "init", "session_id": "turnlock-1"})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "user":
+        continue
+    text = "".join(
+        b.get("text", "")
+        for b in (msg.get("message") or {}).get("content", [])
+        if isinstance(b, dict)
+    )
+    tag = "FIRST" if "first" in text else "SECOND"
+    time.sleep(0.6)
+    send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": tag}}})
+    send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "answer for " + tag}}})
+    send({"type": "result", "subtype": "success", "is_error": False, "result": ""})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_turnlock";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+        // Spawn the child up front so both turns race the same live session.
+        state.acp.ensure_session(&state, agent_id).await.expect("session");
+
+        let s1 = state.clone();
+        let first = tokio::spawn(async move { s1.acp.run_prompt(&s1, agent_id, "first prompt").await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let s2 = state.clone();
+        let second = tokio::spawn(async move { s2.acp.run_prompt(&s2, agent_id, "second prompt").await });
+
+        let r1 = tokio::time::timeout(Duration::from_secs(25), first)
+            .await
+            .expect("first turn must finish")
+            .unwrap();
+        let r2 = tokio::time::timeout(Duration::from_secs(25), second)
+            .await
+            .expect("second turn must finish")
+            .unwrap();
+
+        let (t1, _) = r1.expect("the running turn must NOT be killed by a prompt arriving mid-turn");
+        let (t2, _) = r2.expect("the queued prompt must still run");
+        assert!(t1.contains("FIRST"), "first turn got: {t1}");
+        assert!(t2.contains("SECOND"), "second turn got: {t2}");
 
         state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
