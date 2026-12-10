@@ -827,19 +827,26 @@ impl AcpManager {
                     live.active_turn_id = None;
                     live.pending_permission = None;
                     live.status = Some(EntityStatus::Idle);
+                    // Drop the slot opened for this turn if nothing ever landed in it.
                     if let Some(msg) = live.messages.get(assistant_idx) {
                         if msg.text.trim().is_empty()
                             && msg.thinking.as_deref().unwrap_or("").trim().is_empty()
                             && msg.tool_calls.is_empty()
                         {
                             live.messages.remove(assistant_idx);
-                            String::new()
-                        } else {
-                            msg.text.clone()
                         }
-                    } else {
-                        String::new()
                     }
+                    // A turn spans several assistant messages — narration, tool calls, then the
+                    // answer. The reply is the LAST one with prose, not the first slot: that is
+                    // what the operator reads, and what usage accounting and `agent.output`
+                    // should carry. Returning the first would report the opening narration as
+                    // the answer.
+                    live.messages[assistant_idx.min(live.messages.len())..]
+                        .iter()
+                        .filter(|m| m.role == "assistant" && !m.text.trim().is_empty())
+                        .next_back()
+                        .map(|m| m.text.clone())
+                        .unwrap_or_default()
                 };
                 if handle.closed.load(Ordering::Relaxed) {
                     self.retain_transcript(&handle).await;
@@ -1732,6 +1739,31 @@ async fn handle_claude_stream_frame(
             if ev_type == "message_start" {
                 let mut live = handle.live.lock().await;
                 live.stream_message_seq += 1;
+                // Close the message being accumulated so the next delta starts a new one.
+                //
+                // One turn is several assistant messages: a line of narration, the tool calls it
+                // introduces, then the next line, and finally the answer. Accumulating all of
+                // that into ONE message buries the answer in working text and denies the UI the
+                // structure it needs — it groups a message with its tool calls into a turn with
+                // a collapsible work log, which is why tmux sessions read cleanly. The on-disk
+                // JSONL has one record per assistant message; live now matches it.
+                //
+                // An untouched slot is reused rather than left behind as a blank message.
+                let started = live
+                    .active_assistant_idx
+                    .and_then(|idx| live.messages.get(idx))
+                    .map(|m| {
+                        !m.text.trim().is_empty()
+                            || m.thinking.is_some()
+                            || !m.tool_calls.is_empty()
+                    })
+                    .unwrap_or(false);
+                if started {
+                    live.active_assistant_idx = None;
+                    live.tool_call_indices.clear();
+                    live.active_text_block = None;
+                    live.active_thinking_block = None;
+                }
                 return false;
             }
             if ev_type == "content_block_delta" {
@@ -3541,6 +3573,92 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn each_assistant_message_in_a_turn_stays_its_own_transcript_message() {
+        // A turn is narration, the tool calls it introduces, more narration, then the answer.
+        // Folding all of it into one message buries the answer in working text and denies the
+        // UI the structure it groups into a turn with a collapsible work log. The on-disk JSONL
+        // keeps one record per assistant message; the live stream must match it.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-msgsplit-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-multimsg",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sys.stdin.readline()
+send({"type": "system", "subtype": "init", "session_id": "msgsplit-1"})
+send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1"}}})
+send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Checking the config:"}}})
+send({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "cat cfg"}}]}})
+send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m2"}}})
+send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Now the other file:"}}})
+send({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu2", "name": "Read", "input": {"file_path": "x.rs"}}]}})
+send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m3"}}})
+send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "The answer is 42."}}})
+send({"type": "result", "subtype": "success", "is_error": False, "result": ""})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_msgsplit";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            state.acp.run_prompt(&state, agent_id, "do the thing"),
+        )
+        .await
+        .expect("turn completed")
+        .expect("prompt ok");
+
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        let assistants: Vec<_> = snap.messages.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(
+            assistants.len(),
+            3,
+            "each assistant message must stay separate, got: {:?}",
+            assistants.iter().map(|m| &m.text).collect::<Vec<_>>()
+        );
+
+        // Narration stays with the tool calls it introduced.
+        assert_eq!(assistants[0].text, "Checking the config:");
+        assert_eq!(assistants[0].tool_calls.len(), 1);
+        assert_eq!(assistants[1].text, "Now the other file:");
+        assert_eq!(assistants[1].tool_calls.len(), 1);
+
+        // The answer stands alone, not buried behind the working text.
+        assert_eq!(assistants[2].text, "The answer is 42.");
+        assert!(assistants[2].tool_calls.is_empty());
+        assert!(
+            !assistants[2].text.contains("Checking the config"),
+            "the final answer must not carry the working narration"
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
     async fn claude_stream_separates_text_blocks_across_tool_calls_and_messages() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "mdt-acp-blocks-test-{}",
@@ -3599,13 +3717,29 @@ for line in sys.stdin:
         .expect("turn completed")
         .expect("prompt ok");
 
+        // `reply` is the LAST assistant message of the turn: each assistant message is its own
+        // transcript message now, so narration does not get folded into the answer.
         assert_eq!(
-            reply, "Checking the supervisor.\n\nConfirmed the chain.\n\nThird block.",
-            "separately streamed blocks must not run together"
+            reply, "Confirmed the chain.\n\nThird block.",
+            "blocks within one message are separated, and earlier messages are not merged in"
         );
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        let assistants: Vec<&str> = snap
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            assistants,
+            vec!["Checking the supervisor.", "Confirmed the chain.\n\nThird block."],
+            "one transcript message per assistant message"
+        );
+        // The original point of this test: no sentence is ever glued to the previous period,
+        // whether the blocks sit in one message or span two.
         assert!(
-            !reply.contains(".Confirmed"),
-            "sentences must not be glued to the previous period: {reply}"
+            !assistants.iter().any(|t| t.contains(".Confirmed") || t.contains(".Third")),
+            "sentences must not be glued to the previous period: {assistants:?}"
         );
 
         state.acp.close_session(agent_id).await;
