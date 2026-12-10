@@ -7,6 +7,7 @@ import { isTauriRuntime, restartDesktopApp, restartLocalDaemon } from '@/service
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import { safeHttpUrl } from '@/utils/urlSafety';
+import { isUpdateJobInProgress, updateAction } from '@/utils/updateAction';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import type { UpdateChannel } from '@/types/protocol';
 
@@ -34,7 +35,6 @@ const restarting = ref(false);
 const upgradingToolId = ref<string | null>(null);
 const upgradingAllTools = ref(false);
 const rebuildDashboard = ref(true);
-const autoRestartAfterUpdate = ref(false);
 const versionTapCount = ref(0);
 let versionTapTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -121,9 +121,33 @@ const updatableCompanionCount = computed(
 );
 const backups = computed(() => status.value?.rollback_backups ?? []);
 
-const jobInProgress = computed(() =>
-  ['checking', 'downloading', 'pulling', 'building', 'installing'].includes(job.value?.state ?? '')
+const jobInProgress = computed(() => isUpdateJobInProgress(job.value?.state));
+
+/**
+ * The page's single action.
+ *
+ * It used to render its actions independently — "Check for Updates" in the header plus "Restart
+ * to Activate" and "Download & Install Update" in the banner — so a pending update offered two
+ * or three buttons and you had to work out which one moved you forward. Precedence now lives in
+ * `updateAction`.
+ */
+const action = computed(() =>
+  updateAction({
+    checking: app.checkingUpdates,
+    jobState: job.value?.state,
+    applying: applyingUpdate.value,
+    restarting: restarting.value,
+    updateAvailable: app.updateAvailable,
+    restartRequired: app.daemonRestartRequired,
+  })
 );
+
+function runPrimaryAction() {
+  if (action.value.busy) return;
+  if (action.value.kind === 'update') return void handleApplyUpdate();
+  if (action.value.kind === 'restart') return void handleRestartDaemon();
+  void handleCheckNow();
+}
 
 function normalizeChannel(raw?: string | null): UpdateChannel {
   const s = (raw ?? '').trim().toLowerCase();
@@ -386,21 +410,46 @@ async function handleSaveConfig() {
   }
 }
 
+/**
+ * Armed by pressing Update, so the restart below only follows an update this page started.
+ * Without it, opening the page after a previous completed job would restart the daemon.
+ */
+let autoRestartArmed = false;
+
 async function handleApplyUpdate() {
   applyingUpdate.value = true;
+  autoRestartArmed = true;
   try {
     await app.applySystemUpdate({
       strategy: isBranchChannel.value ? 'git' : 'auto',
       rebuild_dashboard: isBranchChannel.value && rebuildDashboard.value,
-      auto_restart: autoRestartAfterUpdate.value,
+      // The UI drives the restart instead, because activating a new build also means relaunching
+      // the Desktop shell / reloading the web UI — not just the daemon.
+      auto_restart: false,
     });
     ensurePolling();
   } catch (err) {
+    autoRestartArmed = false;
     app.addToast('danger', 'Could not start update', String(err));
   } finally {
     applyingUpdate.value = false;
   }
 }
+
+// One press: the job runs, then the restart that activates it happens on its own.
+watch(
+  () => job.value?.state,
+  (state) => {
+    if (!autoRestartArmed) return;
+    if (state === 'failed') {
+      autoRestartArmed = false;
+      return;
+    }
+    if (state !== 'completed') return;
+    autoRestartArmed = false;
+    void handleRestartDaemon();
+  }
+);
 
 async function handleRollback() {
   rollingBack.value = true;
@@ -503,16 +552,6 @@ function formatDate(iso?: string | null): string {
           channel: {{ normalizeChannel(status.config.channel) }}
         </span>
       </div>
-      <div class="header-actions">
-        <button
-          type="button"
-          class="ae-btn ae-btn--ghost"
-          :disabled="app.checkingUpdates"
-          @click="handleCheckNow"
-        >
-          {{ app.checkingUpdates ? 'Checking…' : 'Check for Updates' }}
-        </button>
-      </div>
     </header>
 
     <!-- Hero Status Banner -->
@@ -527,13 +566,17 @@ function formatDate(iso?: string | null): string {
       <div class="hero-main">
         <div class="hero-copy">
           <div class="hero-eyebrow mono">
-            <template v-if="app.daemonRestartRequired">RESTART REQUIRED</template>
+            <template v-if="jobInProgress">UPDATING</template>
+            <template v-else-if="app.daemonRestartRequired">ALMOST DONE</template>
             <template v-else-if="app.updateAvailable">UPDATE AVAILABLE</template>
             <template v-else>SYSTEM STATUS</template>
           </div>
           <h2 class="hero-title">
-            <template v-if="app.daemonRestartRequired">
-              Newer <code class="mono">metrodeck-daemon</code> build ready on disk
+            <template v-if="jobInProgress">
+              Installing {{ formatShortVersion(check?.available_version ?? info?.version) }}
+            </template>
+            <template v-else-if="app.daemonRestartRequired">
+              Update installed — restart to finish
             </template>
             <template v-else-if="app.updateAvailable">
               {{ formatShortVersion(info?.version) }} →
@@ -543,11 +586,8 @@ function formatDate(iso?: string | null): string {
               MetroDeck {{ formatShortVersion(info?.version ?? APP_VERSION) }} is up to date
             </template>
           </h2>
-          <p class="hero-sub">
-            {{
-              check?.status_message ??
-              'Click "Check for Updates" to inspect GitHub releases, custom manifests, or your local git workspace.'
-            }}
+          <p v-if="!jobInProgress" class="hero-sub">
+            {{ check?.status_message ?? 'Check for updates to see what is available.' }}
           </p>
           <div v-if="check?.checked_at" class="muted mono" style="font-size: 11px; margin-top: 6px">
             Last checked: {{ formatDate(check.checked_at) }} • source: {{ check.source }}
@@ -556,52 +596,28 @@ function formatDate(iso?: string | null): string {
 
         <div class="hero-actions">
           <button
-            v-if="app.daemonRestartRequired"
             type="button"
-            class="ae-btn ae-btn--primary"
-            :disabled="restarting"
-            @click="handleRestartDaemon"
+            class="ae-btn ae-btn--primary update-action"
+            :disabled="action.busy"
+            :aria-busy="action.busy"
+            @click="runPrimaryAction"
           >
-            {{ restarting ? 'Restarting…' : 'Restart to Activate' }}
+            <span v-if="action.busy" class="update-action__spinner" aria-hidden="true" />
+            <span>{{ action.label }}</span>
           </button>
-          <button
-            v-if="app.updateAvailable || jobInProgress"
-            type="button"
-            class="ae-btn"
-            :class="!app.daemonRestartRequired ? 'ae-btn--primary' : ''"
-            :disabled="applyingUpdate || jobInProgress"
-            @click="handleApplyUpdate"
-          >
-            {{
-              jobInProgress
-                ? `Updating (${job?.state})…`
-                : isBranchChannel
-                  ? 'Pull & Rebuild Daemon'
-                  : 'Download & Install Update'
-            }}
-          </button>
-          <a
-            v-if="safeHttpUrl(check?.release_url)"
-            :href="safeHttpUrl(check?.release_url) ?? undefined"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="ae-btn ae-btn--ghost"
-            @click="openReleaseNotes(check?.release_url, $event)"
-          >
-            Release Notes ↗
-          </a>
         </div>
       </div>
 
-      <!-- Optional build flags for branch channel -->
+      <!-- A failed update must stay visible now that the activity log is gone -->
+      <p v-if="job?.state === 'failed'" class="hero-error">
+        {{ job.error || job.message || 'The update did not complete. Press Update to try again.' }}
+      </p>
+
+      <!-- Optional build flag for branch channel -->
       <div v-if="isBranchChannel && (app.updateAvailable || jobInProgress)" class="hero-options">
         <label class="inline-check">
           <input v-model="rebuildDashboard" type="checkbox" />
           <span>Also rebuild UI (<code class="mono">ui/</code>)</span>
-        </label>
-        <label class="inline-check">
-          <input v-model="autoRestartAfterUpdate" type="checkbox" />
-          <span>Auto-restart daemon on completion</span>
         </label>
       </div>
 
@@ -622,33 +638,6 @@ function formatDate(iso?: string | null): string {
           <AeMarkdown :text="check.release_notes" />
         </div>
       </div>
-    </section>
-
-    <!-- Live Update Job Output Console -->
-    <section v-if="job && (job.state !== 'idle' || job.logs.length > 0)" class="ae-card job-card">
-      <div class="card-head">
-        <div style="display: flex; align-items: center; gap: 8px">
-          <h3 class="card-title">Update Activity</h3>
-          <span
-            class="ae-pill mono"
-            :class="
-              job.state === 'completed'
-                ? 'ae-pill--success'
-                : job.state === 'failed'
-                  ? 'ae-pill--danger'
-                  : 'ae-pill--info'
-            "
-          >
-            {{ job.state }}
-          </span>
-          <span v-if="job.strategy" class="muted mono" style="font-size: 11px">
-            strategy: {{ job.strategy }}
-          </span>
-        </div>
-        <span v-if="job.message" class="muted" style="font-size: 12px">{{ job.message }}</span>
-      </div>
-      <div v-if="job.error" class="job-error mono">{{ job.error }}</div>
-      <pre v-if="job.logs.length" class="job-logs mono">{{ job.logs.join('\n') }}</pre>
     </section>
 
     <!-- Component Version Matrix -->
@@ -1354,6 +1343,47 @@ function formatDate(iso?: string | null): string {
   flex-wrap: wrap;
 }
 
+.update-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 158px;
+  justify-content: center;
+}
+
+.update-action[aria-busy='true'] {
+  /* Still reads as the same control mid-run, just not pressable. */
+  opacity: 1;
+  cursor: progress;
+}
+
+.update-action__spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.8px solid currentColor;
+  border-top-color: transparent;
+  flex-shrink: 0;
+  animation: update-action-spin 0.65s linear infinite;
+}
+
+@keyframes update-action-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.hero-error {
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--ae-rose-bg, rgba(244, 63, 94, 0.14));
+  border: 1px solid var(--ae-rose-border, rgba(244, 63, 94, 0.3));
+  color: var(--ae-rose-fg, #fda4af);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+}
+
 .hero-options {
   display: flex;
   gap: 18px;
@@ -1404,8 +1434,7 @@ function formatDate(iso?: string | null): string {
 }
 
 .notes-pre,
-.changelog-pre,
-.job-logs {
+.changelog-pre {
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
@@ -1415,21 +1444,6 @@ function formatDate(iso?: string | null): string {
   overflow: auto;
 }
 
-.job-logs {
-  padding: 10px 12px;
-  border-radius: var(--ae-radius-sm);
-  background: #0b0f17;
-  color: #cbd5e1;
-}
-
-.job-error {
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: rgba(244, 63, 94, 0.14);
-  color: #fda4af;
-  font-size: 12px;
-  white-space: pre-wrap;
-}
 
 .version-grid,
 .settings-grid {
