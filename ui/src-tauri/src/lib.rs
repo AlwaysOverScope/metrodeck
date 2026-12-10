@@ -170,6 +170,7 @@ pub fn run() {
             daemon_supervisor::stop_local_daemon,
             daemon_supervisor::open_daemon_logs,
             desktop_oauth::open_external_url,
+            desktop_oauth::open_editor_uri,
             desktop_oauth::desktop_oauth_loopback_start,
             desktop_oauth::cli_oauth_loopback_relay_listen,
             desktop_oauth::cli_oauth_loopback_relay_cancel,
