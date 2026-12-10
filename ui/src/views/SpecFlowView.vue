@@ -52,6 +52,14 @@ const agentCockpitTab = ref<'transcript' | 'terminal'>('transcript');
 const agentSending = ref(false);
 const agentComposerEl = ref<HTMLTextAreaElement | null>(null);
 
+const selectedAgent = computed(() => {
+  if (selectedAgentId.value) {
+    const found = sf.projectAgents.find((a) => a.entity_id === selectedAgentId.value);
+    if (found) return found;
+  }
+  return sf.projectAgents[0] ?? null;
+});
+
 /** Base the feed resolves image attachments against; empty on Android against a local daemon. */
 const attachmentBaseUrl = computed(() =>
   isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)
@@ -190,17 +198,22 @@ const fullscreenComment = computed(() => {
   return activeMeta.value.comments.find((c) => c.id === fullscreenCommentId.value) ?? null;
 });
 
-const selectedAgent = computed(() => {
-  if (selectedAgentId.value) {
-    const found = sf.projectAgents.find((a) => a.entity_id === selectedAgentId.value);
-    if (found) return found;
-  }
-  return sf.projectAgents[0] ?? null;
-});
-
 const selectedAgentTranscript = computed(() =>
   selectedAgent.value ? sf.transcriptsByAgent[selectedAgent.value.entity_id] ?? null : null
 );
+
+/**
+ * Prompts waiting behind the current turn.
+ *
+ * Only the server queue, which is the one SpecFlow can actually produce — Work additionally
+ * folds in its offline outbox and optimistic local prompts, and that machinery (offline banner,
+ * outbox drawer) does not exist in this pane. Adding it here would mean inventing UX for a state
+ * this view cannot reach.
+ */
+const selectedAgentQueue = computed<QueuedPromptItem[]>(() => {
+  const id = selectedAgent.value?.entity_id;
+  return id ? app.agentQueues[id] ?? [] : [];
+});
 
 /**
  * The same turns Work builds, from the same correlator.
@@ -271,19 +284,6 @@ watch(selectedAgentFeedItems, () => {
 onUnmounted(() => {
   agentStreamObserver?.disconnect();
   agentStreamObserver = null;
-});
-
-/**
- * Prompts waiting behind the current turn.
- *
- * Only the server queue, which is the one SpecFlow can actually produce — Work additionally
- * folds in its offline outbox and optimistic local prompts, and that machinery (offline banner,
- * outbox drawer) does not exist in this pane. Adding it here would mean inventing UX for a state
- * this view cannot reach.
- */
-const selectedAgentQueue = computed<QueuedPromptItem[]>(() => {
-  const id = selectedAgent.value?.entity_id;
-  return id ? app.agentQueues[id] ?? [] : [];
 });
 
 const editingQueueId = ref<string | null>(null);

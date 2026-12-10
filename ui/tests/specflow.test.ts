@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
 import {
   computeSpecDiff,
   contextPathForSpec,
@@ -254,4 +257,49 @@ test('obsidianEditor replaceRenderedSelection deletes single-block and multi-blo
   assert.equal(r3.nextMarkdown, ['# Title', ''].join('\n'));
   assert.equal(r3.focusBlockIdx, 1);
   assert.equal(r3.focusCursorPos, 0);
+});
+
+test('SpecFlowView setup() has no TDZ hazard when watchers evaluate computed refs synchronously', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(resolve(here, '../src/views/SpecFlowView.vue'), 'utf8');
+  const scriptMatch = src.match(/<script setup[^>]*>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'SpecFlowView.vue should have a <script setup> block');
+  const lines = scriptMatch[1].split('\n');
+
+  const declLine = new Map<string, number>();
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^const\s+([A-Za-z_$][\w$]*)\s*=/);
+    if (m) declLine.set(m[1], i);
+  }
+
+  for (const [name, start] of declLine) {
+    if (!lines[start].includes('computed(') && !lines[start].includes('computed<')) continue;
+    let body = '';
+    let depth = 0;
+    let started = false;
+    for (let i = start; i < lines.length; i++) {
+      body += lines[i] + '\n';
+      for (const ch of lines[i]) {
+        if (ch === '(') {
+          depth++;
+          started = true;
+        } else if (ch === ')') {
+          depth--;
+        }
+      }
+      if (started && depth <= 0) break;
+    }
+    for (const [dep, depLine] of declLine) {
+      if (dep === name || depLine <= start) continue;
+      if (!new RegExp(`\\b${dep}\\b`).test(body)) continue;
+      for (let i = start; i < depLine; i++) {
+        const evalRe = new RegExp(`\\b(?:watch|watchEffect|useChatDraft)\\s*\\(\\s*${name}\\b`);
+        assert.equal(
+          evalRe.test(lines[i]),
+          false,
+          `TDZ bug in SpecFlowView.vue: '${name}' is evaluated at line ${i + 1} before its dependency '${dep}' is declared at line ${depLine + 1}`
+        );
+      }
+    }
+  }
 });
