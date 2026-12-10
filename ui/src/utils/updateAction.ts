@@ -38,9 +38,13 @@ export interface UpdateActionState {
   jobState?: string | null;
   /** The apply request itself is in flight, before the job appears. */
   applying?: boolean;
+  /** The Desktop App installer download/verification/install is in flight. */
+  desktopUpdating?: boolean;
   /** A restart is in flight. */
   restarting?: boolean;
   updateAvailable?: boolean;
+  /** A newer Desktop App release (`app-v*`) is available for this machine. */
+  desktopUpdateAvailable?: boolean;
   /** A newer build is on disk but the running process is still the old one. */
   restartRequired?: boolean;
 }
@@ -52,17 +56,47 @@ export interface UpdateAction {
   busy: boolean;
 }
 
+export interface UpdateExecutionPlan {
+  /** Run the connected Core Daemon update job first. */
+  updateDaemon: boolean;
+  /** Download, SHA-256 verify, and apply the native Desktop App installer. */
+  updateDesktop: boolean;
+}
+
+/**
+ * Decide which component(s) pressing "Update" should upgrade.
+ *
+ * Branch channel is strictly for dev git builds of the daemon/UI — never overwrite the Desktop
+ * shell with an Alpha GitHub Release while testing a feature branch.
+ */
+export function planUpdateExecution({
+  daemonUpdateAvailable,
+  desktopUpdateAvailable,
+  isBranchChannel,
+}: {
+  daemonUpdateAvailable: boolean;
+  desktopUpdateAvailable: boolean;
+  isBranchChannel: boolean;
+}): UpdateExecutionPlan {
+  return {
+    updateDaemon: daemonUpdateAvailable,
+    updateDesktop: !isBranchChannel && desktopUpdateAvailable,
+  };
+}
+
 export function updateAction({
   checking = false,
   jobState = null,
   applying = false,
+  desktopUpdating = false,
   restarting = false,
   updateAvailable = false,
+  desktopUpdateAvailable = false,
   restartRequired = false,
 }: UpdateActionState): UpdateAction {
   // Work in flight always wins, so the button never invites a second press mid-operation.
   if (restarting) return { kind: 'restarting', label: 'Restarting…', busy: true };
-  if (applying || isUpdateJobInProgress(jobState)) {
+  if (applying || desktopUpdating || isUpdateJobInProgress(jobState)) {
     return { kind: 'updating', label: 'Updating…', busy: true };
   }
   if (checking) return { kind: 'checking', label: 'Checking…', busy: true };
@@ -71,6 +105,8 @@ export function updateAction({
   // Offering "Update" here would re-download what you already have.
   if (restartRequired) return { kind: 'restart', label: 'Restart to Finish', busy: false };
 
-  if (updateAvailable) return { kind: 'update', label: 'Update', busy: false };
+  if (updateAvailable || desktopUpdateAvailable) {
+    return { kind: 'update', label: 'Update', busy: false };
+  }
   return { kind: 'check', label: 'Check for Updates', busy: false };
 }
