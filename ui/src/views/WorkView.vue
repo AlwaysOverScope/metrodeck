@@ -42,6 +42,12 @@ import {
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import {
+  anchoredScrollTop,
+  pickScrollAnchor,
+  type AnchorCandidate,
+  type ScrollAnchor,
+} from '@/utils/scrollAnchor';
+import {
   interruptTagLabel,
   parseUserInterruptMarker,
   type InterruptKind,
@@ -2443,14 +2449,12 @@ async function fetchLiveTranscript(
     const nextMsgs = mergedWindow.messages;
     const nextFp = fingerprintTranscript(nextSource, nextMsgs);
     // A refresh can widen the loaded window upward (the rail only prefetches a 10-message tail,
-    // so the first full fetch after a session switch prepends ~65 turns). Measure first so the
-    // reader's anchor can be re-pinned below, exactly like "Load older messages" does.
+    // so the first full fetch after a session switch prepends ~65 turns), which is handled by
+    // anchoring on a visible turn below, exactly like "Load older messages" does.
     const isActiveStream =
       !prefetchOnly && activeSession.value?.entityId === agentId && workMode.value === 'chat';
     const anchorEl = isActiveStream ? streamEl.value : null;
     const grewUpward = Boolean(prev) && mergedWindow.startIndex < (prev?.startIndex ?? 0);
-    const anchorScrollHeightBefore = anchorEl?.scrollHeight ?? 0;
-    const anchorScrollTopBefore = anchorEl?.scrollTop ?? 0;
     const shouldApply =
       nextMsgs.length > 0 || !prev || prev.messages.length === 0;
     const changed =
@@ -2538,15 +2542,18 @@ async function fetchLiveTranscript(
       } else if (!forceScroll && changed && grewUpward && anchorEl && !isUserNearBottom.value) {
         // Reading mid-history: hold the same turn under the cursor instead of letting the
         // newly prepended history shove the viewport (and the scrollbar) upward.
+        //
+        // Element-anchored for the same reason as `loadOlderTranscriptMessages`: this fires on
+        // the first full fetch after opening a session, which prepends ~65 turns onto the rail's
+        // 10-message prefetch. Those turns are offscreen, so a height-delta measurement reads
+        // their `content-visibility` placeholders and undershoots — which is the jump you see
+        // moments after landing on a session.
+        const anchor = isStreamDomLive(anchorEl) && !isStreamTouching
+          ? measureTurnAnchor(anchorEl)
+          : null;
         await nextTick();
-        if (isStreamDomLive(anchorEl) && activeSession.value?.entityId === agentId) {
-          const delta = anchorEl.scrollHeight - anchorScrollHeightBefore;
-          if (delta > 0) {
-            ignoreProgrammaticScrollUntil = nowMonotonicMs() + 180;
-            anchorEl.scrollTop = anchorScrollTopBefore + delta;
-            lastStreamScrollTop = anchorEl.scrollTop;
-            streamPeakScrollTop = anchorEl.scrollTop;
-          }
+        if (anchor && isStreamDomLive(anchorEl) && activeSession.value?.entityId === agentId) {
+          holdTurnAnchorThroughGrowth(anchorEl, anchor);
         }
       } else if (forceScroll || changed) {
         const effectiveForce =
@@ -2594,6 +2601,91 @@ const activeTranscriptPagination = computed(() => {
   };
 });
 
+/**
+ * Hold the turn the reader is looking at still while older history is prepended above it.
+ *
+ * `.stage-stream` sets `overflow-anchor: none`, so the browser will not do this, and the previous
+ * approach — measure the height gained, add it to `scrollTop` — cannot work here: the prepended
+ * turns are offscreen, and `content-visibility: auto` makes them report a 96px placeholder
+ * instead of their real height. The gain was a large underestimate, the correction landed short,
+ * and then the real heights arrived and slid the content further. That is the jump you get by
+ * scrolling to the top of a long session right after opening it.
+ *
+ * Anchoring on an element that is already on screen sidesteps the measurement entirely, and the
+ * re-apply below is driven by observed growth rather than a deadline, so it holds for exactly as
+ * long as the heights keep resolving.
+ */
+let anchorHoldObserver: ResizeObserver | null = null;
+
+function releaseTurnAnchorHold() {
+  anchorHoldObserver?.disconnect();
+  anchorHoldObserver = null;
+}
+
+function measureTurnAnchor(container: HTMLElement): ScrollAnchor | null {
+  const containerTop = container.getBoundingClientRect().top;
+  const candidates: AnchorCandidate[] = [];
+  for (const node of container.querySelectorAll<HTMLElement>('[data-turn-id]')) {
+    const id = node.dataset.turnId;
+    if (!id) continue;
+    const rect = node.getBoundingClientRect();
+    candidates.push({ id, top: rect.top - containerTop, height: rect.height });
+  }
+  return pickScrollAnchor(candidates);
+}
+
+function applyTurnAnchor(container: HTMLElement, anchor: ScrollAnchor): boolean {
+  const node = container.querySelector<HTMLElement>(
+    `[data-turn-id="${CSS.escape(anchor.id)}"]`
+  );
+  if (!node) return false;
+  const screenOffsetAfter = node.getBoundingClientRect().top - container.getBoundingClientRect().top;
+  const next = anchoredScrollTop({
+    currentScrollTop: container.scrollTop,
+    screenOffsetBefore: anchor.screenOffset,
+    screenOffsetAfter,
+  });
+  if (Math.abs(next - container.scrollTop) < 1) return true;
+  ignoreProgrammaticScrollUntil = nowMonotonicMs() + 180;
+  container.scrollTop = next;
+  programmaticScrollTargetTop = container.scrollTop;
+  lastStreamScrollTop = container.scrollTop;
+  streamPeakScrollTop = container.scrollTop;
+  return true;
+}
+
+/**
+ * Re-apply the anchor for as long as the feed is still resolving heights.
+ *
+ * Stops once the height has been stable across two callbacks, when the anchor leaves the DOM, or
+ * the moment the reader touches the stream — fighting a deliberate scroll is the complaint this
+ * is meant to fix, not a side effect worth accepting.
+ */
+function holdTurnAnchorThroughGrowth(container: HTMLElement, anchor: ScrollAnchor) {
+  releaseTurnAnchorHold();
+  applyTurnAnchor(container, anchor);
+  const feed = streamFeedEl.value;
+  if (!feed || typeof ResizeObserver === 'undefined') return;
+  let lastHeight = -1;
+  let stablePasses = 0;
+  anchorHoldObserver = new ResizeObserver(() => {
+    if (!isStreamDomLive(container) || isStreamTouching) {
+      releaseTurnAnchorHold();
+      return;
+    }
+    const height = container.scrollHeight;
+    if (height === lastHeight) {
+      stablePasses += 1;
+      if (stablePasses >= 2) releaseTurnAnchorHold();
+      return;
+    }
+    lastHeight = height;
+    stablePasses = 0;
+    if (!applyTurnAnchor(container, anchor)) releaseTurnAnchorHold();
+  });
+  anchorHoldObserver.observe(feed);
+}
+
 async function loadOlderTranscriptMessages(agentId = activeSession.value?.entityId) {
   if (!agentId || isClientOffline()) return;
   if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
@@ -2602,9 +2694,6 @@ async function loadOlderTranscriptMessages(agentId = activeSession.value?.entity
     return;
   }
   loadingOlderByAgent[agentId] = true;
-  const el = activeSession.value?.entityId === agentId ? streamEl.value : null;
-  const prevScrollHeight = el?.scrollHeight ?? 0;
-  const prevScrollTop = el?.scrollTop ?? 0;
   const pageSize = isAndroidMobile.value ? 45 : 75;
   try {
     const data = await app.getAgentTranscript(agentId, {
@@ -2636,14 +2725,20 @@ async function loadOlderTranscriptMessages(agentId = activeSession.value?.entity
       startIndex: prepended.startIndex,
       hasMore: prepended.hasMore,
     });
-    // Preserve exact viewport scroll position when prepending older history above the user
-    if (el && activeSession.value?.entityId === agentId && workMode.value === 'chat') {
+    // Keep the turn the reader is on exactly where it is. Measured here rather than before the
+    // request: during a slow fetch the reader keeps scrolling, and the old code restored them to
+    // wherever they were when it started.
+    const el = activeSession.value?.entityId === agentId ? streamEl.value : null;
+    if (el && isStreamDomLive(el) && workMode.value === 'chat' && !isStreamTouching) {
+      const anchor = measureTurnAnchor(el);
       await nextTick();
-      const delta = el.scrollHeight - prevScrollHeight;
-      if (delta > 0) {
-        ignoreProgrammaticScrollUntil = nowMonotonicMs() + 180;
-        el.scrollTop = prevScrollTop + delta;
-        lastStreamScrollTop = el.scrollTop;
+      if (
+        anchor &&
+        isStreamDomLive(el) &&
+        activeSession.value?.entityId === agentId &&
+        workMode.value === 'chat'
+      ) {
+        holdTurnAnchorThroughGrowth(el, anchor);
       }
     }
   } catch {
@@ -2946,6 +3041,7 @@ watch([streamFeedEl, streamEl], () => observeStreamFeed(streamFeedEl.value), {
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
   cancelBottomSettle();
+  releaseTurnAnchorHold();
   ignoreProgrammaticScrollUntil = 0;
   programmaticScrollTargetTop = null;
   const hasVisibleContent =
@@ -4543,6 +4639,7 @@ onUnmounted(() => {
   cancelBottomSettle();
   streamResizeObserver?.disconnect();
   streamResizeObserver = null;
+  releaseTurnAnchorHold();
   isStreamTouching = false;
   streamTouchDraggedUp = false;
   stopRailResize();
