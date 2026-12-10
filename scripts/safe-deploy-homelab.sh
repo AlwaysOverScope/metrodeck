@@ -111,6 +111,28 @@ if [[ -f "$LIVE_BIN" ]]; then
   mv -f "$STAGED_PREV" "${LIVE_BIN}.prev"
 fi
 mv -f "$STAGED_NEW" "$LIVE_BIN"
+
+# Ensure systemd does not stall daemon restarts for 90s waiting on detached tmux/docker/agent
+# child processes in the service cgroup (KillMode=process + TimeoutStopSec=10s).
+if systemctl --user cat "$SERVICE_NAME" >/dev/null 2>&1; then
+  DROPIN_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/${SERVICE_NAME}.d"
+  DROPIN_FILE="${DROPIN_DIR}/10-metrodeck-fast-stop.conf"
+  DROPIN_CONTENT="$(cat <<'EOF'
+# Managed by MetroDeck safe-deploy-homelab.sh:
+# Keep detached tmux/docker/agent children alive across restarts and avoid 90s stop-sigterm hangs.
+[Service]
+KillMode=process
+TimeoutStopSec=10s
+EOF
+)"
+  mkdir -p "$DROPIN_DIR"
+  if [[ ! -f "$DROPIN_FILE" ]] || [[ "$(cat "$DROPIN_FILE" 2>/dev/null || true)" != "$DROPIN_CONTENT" ]]; then
+    printf '%s\n' "$DROPIN_CONTENT" > "$DROPIN_FILE"
+    systemctl --user daemon-reload
+    echo "    Installed systemd fast-stop drop-in: $DROPIN_FILE"
+  fi
+fi
+
 systemctl --user restart "$SERVICE_NAME"
 
 echo "==> [5/5] Verifying live daemon health..."

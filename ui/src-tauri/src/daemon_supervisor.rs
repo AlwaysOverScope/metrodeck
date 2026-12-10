@@ -1079,7 +1079,7 @@ mod desktop {
         Ok(format!(
             "[Unit]\nDescription=MetroDeck Core (Host mode)\nAfter=network-online.target\n\n\
              [Service]\nExecStart={exec}\nWorkingDirectory={wd_quoted}\nRestart=on-failure\n\
-             KillMode=process\nStandardOutput=append:{log_quoted}\nStandardError=append:{log_quoted}\n\n\
+             KillMode=process\nTimeoutStopSec=10s\nStandardOutput=append:{log_quoted}\nStandardError=append:{log_quoted}\n\n\
              [Install]\nWantedBy=default.target\n"
         ))
     }
