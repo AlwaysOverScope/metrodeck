@@ -41,6 +41,14 @@ import {
 } from '@/utils/chatQueueDedup';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import { resizeTextareaToContent } from '@/utils/composerResize';
+import {
+  canStartRecall,
+  clampRecallCursor,
+  DRAFT_CURSOR,
+  moveRecallCursor,
+  queueIndexForCursor,
+  recallPositionLabel,
+} from '@/utils/queueRecall';
 import { indexLatestAgentOutputs, latestOutputForSession } from '@/utils/agentOutputIndex';
 import {
   anchoredScrollTop,
@@ -1225,13 +1233,59 @@ const attachmentBaseUrl = computed(() =>
 
 const chatFeedRef = ref<InstanceType<typeof AeChatFeed> | null>(null);
 function onComposerKeydown(e: KeyboardEvent) {
+  const el = composerEl.value;
+  const plainKey = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+
+  if (e.key === 'ArrowUp' && plainKey && el) {
+    const starting = !isRecalling.value;
+    if (
+      !starting ||
+      canStartRecall({
+        value: el.value,
+        selectionStart: el.selectionStart ?? 0,
+        selectionEnd: el.selectionEnd ?? 0,
+        queueLength: recallQueue.value.length,
+      })
+    ) {
+      e.preventDefault();
+      stepQueueRecall('older');
+      return;
+    }
+  }
+
+  if (e.key === 'ArrowDown' && plainKey && isRecalling.value && el) {
+    // Only from the last line, so Down still moves the caret through a recalled multi-line prompt.
+    const afterCaret = el.value.slice(el.selectionEnd ?? 0);
+    if (!afterCaret.includes('\n')) {
+      e.preventDefault();
+      stepQueueRecall('newer');
+      return;
+    }
+  }
+
+  if (e.key === 'Escape' && isRecalling.value) {
+    e.preventDefault();
+    e.stopPropagation();
+    exitQueueRecall(true);
+    return;
+  }
+
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
+    // Mid-recall there is no new message to jump the queue with; save the edit instead.
+    if (isRecalling.value) {
+      void saveQueueRecallEdit();
+      return;
+    }
     void sendPrompt(true);
     return;
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
+    if (isRecalling.value) {
+      void saveQueueRecallEdit();
+      return;
+    }
     void sendPrompt(false);
   }
 }
@@ -4219,9 +4273,10 @@ function onKeyDown(e: KeyboardEvent) {
     !showRenameModal.value &&
     !showNotesDrawer.value &&
     !inspectingResource.value &&
-    // This handler is capture-phase, so without this an Escape meant to dismiss the command
-    // palette would kill a running turn on its way there.
-    !app.commandPaletteOpen
+    // This handler is capture-phase, so without these an Escape meant to dismiss the command
+    // palette or back out of editing a queued prompt would kill a running turn on its way there.
+    !app.commandPaletteOpen &&
+    !isRecalling.value
   ) {
     e.preventDefault();
     void interruptActiveSession(activeSession.value.entityId);
@@ -4361,6 +4416,7 @@ const HOTKEY_HELP_ROWS: Array<{ keys: string; label: string }> = [
   { keys: 'R', label: 'Rename' },
   { keys: 'Esc', label: 'Interrupt the current turn' },
   { keys: 'Enter', label: 'Send  ·  Ctrl + Enter sends past a running turn' },
+  { keys: '↑ at the top', label: 'Edit a queued message  ·  ↑↓ to browse, Esc to cancel' },
   { keys: '?', label: 'Show or hide this list' },
 ];
 
@@ -4817,7 +4873,10 @@ watch(selectedKey, async (nextKey, prevKey) => {
 
 watch(promptText, (val) => {
   void nextTick(() => autoResizeComposer());
-  if (suppressDraftWatch || !selectedKey.value) return;
+  // Mid-recall the composer holds a QUEUED prompt, not your draft. Persisting it would
+  // overwrite the draft you stashed and show the queued text as the rail's "typing" preview.
+  // `exitQueueRecall` clears the cursor before restoring the draft, so the restore still lands.
+  if (suppressDraftWatch || isRecalling.value || !selectedKey.value) return;
   const sessionKey = selectedKey.value;
   draftCache[sessionKey] = val;
   setDraftPreview(sessionKey, val);
@@ -6123,6 +6182,102 @@ async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
     app.addToast('danger', 'Could not remove queued message', err instanceof Error ? err.message : String(err));
   }
 }
+
+/**
+ * Walking back through queued prompts from the composer, shell-history style.
+ *
+ * Up at the top of the composer pulls the most recently queued prompt in to be edited in place;
+ * Up again reaches the one before it; Down walks back out to whatever you were typing. Enter
+ * saves the edit to the queue rather than sending a new message, so the prompt keeps its place in
+ * the running order — pulling it out and re-queueing it would send it to the back.
+ */
+const recallCursor = ref(DRAFT_CURSOR);
+const recallStashedDraft = ref('');
+
+const recallQueue = computed(() => activeQueuedPrompts.value);
+const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
+const recalledQueueItem = computed(() => {
+  const index = queueIndexForCursor(recallCursor.value, recallQueue.value.length);
+  return index === null ? null : (recallQueue.value[index] ?? null);
+});
+const recallLabel = computed(() => recallPositionLabel(recallCursor.value, recallQueue.value.length));
+
+function exitQueueRecall(restoreDraft: boolean) {
+  if (!isRecalling.value) return;
+  recallCursor.value = DRAFT_CURSOR;
+  if (restoreDraft) {
+    promptText.value = recallStashedDraft.value;
+  }
+  recallStashedDraft.value = '';
+  void nextTick(() => {
+    autoResizeComposer();
+    focusComposerInput();
+  });
+}
+
+function stepQueueRecall(direction: 'older' | 'newer') {
+  const queue = recallQueue.value;
+  if (!isRecalling.value) {
+    // Entering recall: keep the draft so Down can hand it back untouched.
+    recallStashedDraft.value = promptText.value;
+  }
+  const next = moveRecallCursor(recallCursor.value, direction, queue.length);
+  if (next === recallCursor.value) return;
+  recallCursor.value = next;
+  if (next === DRAFT_CURSOR) {
+    exitQueueRecall(true);
+    return;
+  }
+  const index = queueIndexForCursor(next, queue.length);
+  promptText.value = index === null ? '' : (queue[index]?.prompt ?? '');
+  void nextTick(() => {
+    autoResizeComposer();
+    const el = composerEl.value;
+    if (!el) return;
+    // Caret at the top so another Up keeps walking back instead of moving within the text.
+    el.setSelectionRange(0, 0);
+  });
+}
+
+async function saveQueueRecallEdit() {
+  const item = recalledQueueItem.value;
+  const next = promptText.value.trim();
+  if (!item) {
+    exitQueueRecall(false);
+    return;
+  }
+  if (!next) {
+    // Clearing the composer is a request to drop the prompt, not to queue an empty one.
+    await removeQueuedPrompt(item);
+    exitQueueRecall(true);
+    return;
+  }
+  if (next !== item.prompt) {
+    editingQueueDraft.value = next;
+    await saveEditQueuedPrompt(item);
+  }
+  exitQueueRecall(true);
+}
+
+// A prompt can drain or be revoked mid-edit; never silently retarget the edit at another message.
+watch(
+  () => recallQueue.value.length,
+  (length) => {
+    if (!isRecalling.value) return;
+    const clamped = clampRecallCursor(recallCursor.value, length);
+    if (clamped === recallCursor.value) return;
+    if (clamped === DRAFT_CURSOR) {
+      exitQueueRecall(true);
+      return;
+    }
+    recallCursor.value = clamped;
+  }
+);
+
+// Switching away abandons the recall rather than carrying it to the next session's queue.
+watch(selectedKey, () => {
+  if (isRecalling.value) exitQueueRecall(false);
+});
 
 function startEditPendingBubble(id: string, text: string) {
   editingPendingId.value = id;
@@ -10816,7 +10971,8 @@ async function quickApproveSessionReview(approvalId: string) {
                 :key="qItem.id"
                 class="t3-queue-item"
                 :class="{
-                  't3-queue-item--editing': editingQueueId === qItem.id,
+                  't3-queue-item--editing':
+                    editingQueueId === qItem.id || recalledQueueItem?.id === qItem.id,
                   't3-queue-item--sending': sendingQueueIds.has(qItem.id),
                 }"
               >
@@ -10953,6 +11109,15 @@ async function quickApproveSessionReview(approvalId: string) {
             @dragleave="onComposerDragLeave"
             @drop="onComposerDrop"
           >
+            <!-- Editing a queued prompt recalled with Up: Enter saves it, it does not send -->
+            <div v-if="isRecalling" class="t3-recall-bar">
+              <span class="t3-recall-bar__dot" aria-hidden="true" />
+              <span class="t3-recall-bar__label">
+                Editing queued message <strong>{{ recallLabel }}</strong>
+              </span>
+              <span class="t3-recall-bar__keys mono">Enter saves · Esc cancels · ↑↓ to browse</span>
+            </div>
+
             <!-- Subtle /goal Command Hint Pill -->
             <div v-if="isTypingGoalCommand" class="t3-goal-hint-bar">
               <span class="t3-goal-hint-pill mono">/goal</span>
@@ -16813,6 +16978,38 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 /* Composer /goal Hint Strip */
+/* Recall mode has to be obvious: Enter means "save this queued message", not "send". */
+.t3-recall-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  background: color-mix(in srgb, var(--ae-amber-bg) 55%, transparent);
+  border-radius: 14px 14px 0 0;
+  font-size: 11.5px;
+  color: var(--ae-amber-fg);
+}
+
+.t3-recall-bar__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.t3-recall-bar__label {
+  font-weight: 600;
+}
+
+.t3-recall-bar__keys {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+}
+
 .t3-goal-hint-bar {
   display: flex;
   align-items: center;
