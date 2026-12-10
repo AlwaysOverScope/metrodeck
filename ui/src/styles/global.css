@@ -852,3 +852,75 @@ textarea {
     font-size: 16px;
   }
 }
+
+/* ============================================================================
+ * Status Dots
+ * ============================================================================
+ *
+ * Global on purpose. These lived in three components' scoped blocks, each with a
+ * different subset, and scoped CSS does not reach another component's elements — so
+ * WorkView used `sdot--blue sdot--working` while defining neither, and the status dot
+ * for a working session rendered as a transparent 8px box. The one state you most need
+ * to see was the one state with no dot at all.
+ *
+ * A component may still override the size locally; only the colours and motion are
+ * settled here.
+ */
+
+.sdot {
+  width: 8px;
+  height: 8px;
+  border-radius: 99px;
+  flex-shrink: 0;
+}
+
+.sdot--blue { background: var(--ae-accent-primary); }
+.sdot--emerald { background: var(--ae-emerald-fg); }
+.sdot--amber { background: var(--ae-amber-fg); }
+.sdot--violet { background: var(--ae-violet-fg); }
+.sdot--rose { background: var(--ae-rose-fg); }
+.sdot--idle { background: var(--ae-text-muted); opacity: 0.6; }
+
+.sdot--pulse {
+  animation: ae-pulse 1.5s ease-in-out infinite;
+}
+
+.sdot--completed {
+  box-shadow: 0 0 0 3px var(--ae-emerald-bg);
+  animation: ae-pulse 1.6s ease-in-out infinite;
+}
+
+/*
+ * Working: the dot draws in as a ring travels out, so it reads as emitting rather than
+ * just blinking. The ring is a pseudo-element with `pointer-events: none` because it
+ * overflows the 8px dot and sits over the row's own click target.
+ */
+.sdot--working {
+  position: relative;
+  background: var(--ae-accent-primary);
+  box-shadow: 0 0 0 3px var(--ae-accent-primary-soft);
+  animation: ae-sdot-breathe 1.25s ease-in-out infinite;
+}
+
+.sdot--working::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1.5px solid var(--ae-accent-primary);
+  pointer-events: none;
+  animation: ae-sdot-beacon 1.8s ease-out infinite;
+}
+
+@keyframes ae-sdot-breathe {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(0.78); opacity: 0.68; }
+}
+
+/* Caps at 2.1x rather than reusing `ae-beacon`'s 2.35x, which on an 8px dot reached far
+   enough to crowd the label beside it. */
+@keyframes ae-sdot-beacon {
+  0% { transform: scale(1); opacity: 0.55; }
+  70% { transform: scale(2.1); opacity: 0; }
+  100% { transform: scale(2.1); opacity: 0; }
+}

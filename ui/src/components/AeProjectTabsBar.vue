@@ -1683,17 +1683,11 @@ async function submitProject() {
   white-space: nowrap;
 }
 
+/* Colours and motion are global (styles/global.css); the tab strip only runs smaller. */
 .sdot {
   width: 7px;
   height: 7px;
-  border-radius: 99px;
-  flex-shrink: 0;
 }
-
-.sdot--blue { background: var(--ae-accent-primary); }
-.sdot--amber { background: var(--ae-amber-fg); }
-.sdot--violet { background: var(--ae-violet-fg); }
-.sdot--idle { background: var(--ae-text-muted); }
 
 .project-modal-wide {
   max-width: 600px;
