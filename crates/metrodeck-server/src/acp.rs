@@ -3187,6 +3187,12 @@ async fn build_acp_spawn_config(
                 if let Some(model) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
                     args.extend(["--model".into(), model.trim().to_string()]);
                 }
+                // Reasoning effort, matching what the tmux launcher passes. Claude accepts
+                // `--effort <level>` as a global flag, so an ACP session honours the configured
+                // level instead of silently running at the default.
+                if let Some(effort) = spec.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+                    args.extend(["--effort".into(), effort.trim().to_string()]);
+                }
                 if let Some(cid) = spec
                     .conversation_id
                     .as_deref()
@@ -4277,6 +4283,33 @@ for line in sys.stdin:
                 .map(|s| !s.is_empty())
                 .unwrap_or(false),
             "Claude ACP --mcp-config must include a signed AE_MCP_TOKEN"
+        );
+
+        // Reasoning effort reaches the child, matching the tmux launcher. Without this an ACP
+        // session silently ignored the configured level.
+        let mut spec_effort = make_acp_spec("agt_claude_effort", AgentRuntime::Claude);
+        spec_effort.effort = Some("high".into());
+        let spawn_effort = build_acp_spawn_config(&state, &spec_effort, None).await.unwrap();
+        assert!(
+            spawn_effort
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--effort" && w[1] == "high"),
+            "Claude ACP must pass the configured effort: {:?}",
+            spawn_effort.args
+        );
+
+        // Blank or unset effort must not produce a dangling flag.
+        assert!(
+            !spawn_std.args.iter().any(|a| a == "--effort"),
+            "unset effort must not be passed at all"
+        );
+        let mut spec_blank = make_acp_spec("agt_claude_blank_effort", AgentRuntime::Claude);
+        spec_blank.effort = Some("   ".into());
+        let spawn_blank = build_acp_spawn_config(&state, &spec_blank, None).await.unwrap();
+        assert!(
+            !spawn_blank.args.iter().any(|a| a == "--effort"),
+            "whitespace-only effort must be ignored, not passed as an empty value"
         );
 
         // Standard ACP (AGY) mcpServers payload includes metrodeck with --mcp and AE_MCP_TOKEN
