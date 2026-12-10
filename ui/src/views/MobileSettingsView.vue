@@ -2,7 +2,11 @@
 import { computed } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
-import { useSettingsStore } from '@/stores/settings';
+import {
+  FILE_OPEN_EDITOR_OPTIONS,
+  useSettingsStore,
+  type FileOpenEditorId,
+} from '@/stores/settings';
 import { triggerHaptic } from '@/services/androidBridge';
 import AeThemePicker from '@/components/AeThemePicker.vue';
 
@@ -94,6 +98,13 @@ function toggleDevMode() {
   settings.toggleDeveloperMode();
 }
 
+function onEditorChange(ev: Event) {
+  const val = (ev.target as HTMLSelectElement | null)?.value;
+  if (!val) return;
+  triggerHaptic('tick');
+  settings.setFileOpenEditor(val as FileOpenEditorId);
+}
+
 function handleSignOut() {
   triggerHaptic('warning');
   app.signOutCloudSession();
@@ -111,6 +122,29 @@ function handleSignOut() {
       <h2 class="group-header">Appearance</h2>
       <div class="group-list appearance-card">
         <AeThemePicker />
+      </div>
+    </section>
+
+    <!-- File Links & Text Editor -->
+    <section class="settings-group">
+      <h2 class="group-header">File Links &amp; Text Editor</h2>
+      <div class="group-list">
+        <div class="settings-row settings-row--static">
+          <div class="row-body">
+            <label class="row-label" for="mobile-settings-file-editor">Click File Link Action</label>
+            <span class="row-desc">Open clicked file paths in your editor or copy path</span>
+          </div>
+          <select
+            id="mobile-settings-file-editor"
+            class="editor-select"
+            :value="settings.fileOpenEditor"
+            @change="onEditorChange"
+          >
+            <option v-for="editor in FILE_OPEN_EDITOR_OPTIONS" :key="editor.id" :value="editor.id">
+              {{ editor.name }}
+            </option>
+          </select>
+        </div>
       </div>
     </section>
 
@@ -303,6 +337,20 @@ function handleSignOut() {
   font-size: 11px;
   font-weight: 700;
   color: var(--ae-accent-primary);
+  flex-shrink: 0;
+}
+
+.editor-select {
+  min-height: 34px;
+  max-width: 170px;
+  padding: 5px 10px;
+  border-radius: var(--ae-radius-sm);
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
   flex-shrink: 0;
 }
 
