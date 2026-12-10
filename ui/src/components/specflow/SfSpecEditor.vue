@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import type { DispatchSelectionMode } from '@/components/AeCanvasBoard.vue';
 import AeObsidianEditor from '@/components/AeObsidianEditor.vue';
 import SfStatusIcon from './SfStatusIcon.vue';
 import {
@@ -39,6 +40,14 @@ const emit = defineEmits<{
   (e: 'close-comment-manual', commentId: string): void;
   (e: 'send-bottom-prompt', text: string): void;
   (e: 'open-wikilink', targetName: string): void;
+  (
+    e: 'dispatch-selection',
+    payload: {
+      excerpt: string;
+      preferredRuntime?: 'claude' | 'agy' | 'codex';
+      mode?: DispatchSelectionMode;
+    }
+  ): void;
 }>();
 
 const editorRef = ref<InstanceType<typeof AeObsidianEditor> | null>(null);
@@ -120,7 +129,14 @@ function submitBottomPrompt() {
   emit('send-bottom-prompt', text);
 }
 
-defineExpose({ openGeneralComment: () => openDraftComment(null) });
+function insertInlineCanvas() {
+  editorRef.value?.insertInlineCanvas();
+}
+
+defineExpose({
+  openGeneralComment: () => openDraftComment(null),
+  insertInlineCanvas,
+});
 </script>
 
 <template>
@@ -143,10 +159,11 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
           @update:model-value="emit('update:modelValue', $event)"
           @block-click="handleBlockClick"
           @open-wikilink="emit('open-wikilink', $event)"
+          @dispatch-selection="emit('dispatch-selection', $event)"
         >
           <template #block-gutter="{ block }">
             <button
-              v-if="commentsEnabled && block.text.trim()"
+              v-if="commentsEnabled && block.text.trim() && parseBlockMeta(block).kind !== 'canvas'"
               type="button"
               class="sf-cm-trigger"
               :title="findCommentForBlock(block) ? 'Focus comment card' : 'Open comment card on this line'"
@@ -171,6 +188,19 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
               placeholder="Ask or dispatch (use @agent to override Auto-Router)…"
               @keydown.enter.prevent="submitBottomPrompt"
             />
+            <button
+              type="button"
+              class="sf-canvas-insert-btn"
+              title="Insert inline canvas (/canvas)"
+              @click="insertInlineCanvas"
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                <rect x="2" y="2.5" width="5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" />
+                <rect x="9" y="9" width="5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" />
+                <path d="M7 4.75h2.2a1.8 1.8 0 0 1 1.8 1.8V9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+              <span>+ Canvas</span>
+            </button>
             <button type="button" class="sf-send-btn" @click="submitBottomPrompt">Send</button>
           </div>
         </div>
@@ -409,6 +439,26 @@ defineExpose({ openGeneralComment: () => openDraftComment(null) });
   background: transparent;
   outline: none;
   font-size: 13px;
+  color: var(--ae-text-primary);
+}
+.sf-canvas-insert-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+.sf-canvas-insert-btn:hover {
+  background: var(--ae-bg-hover);
+  border-color: var(--ae-border-default);
   color: var(--ae-text-primary);
 }
 .sf-send-btn {

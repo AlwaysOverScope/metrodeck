@@ -10,6 +10,7 @@ export type EditorBlockKind =
   | 'num'
   | 'quote'
   | 'code'
+  | 'canvas'
   | 'hr'
   | 'p'
   | 'empty';
@@ -20,14 +21,71 @@ export interface ParsedBlockMeta {
   checked?: boolean;
   num?: number;
   lang?: string;
+  /** Optional persisted viewport height (px) for inline `canvas` blocks */
+  height?: number;
   inner: string;
+}
+
+export const DEFAULT_INLINE_CANVAS_HEIGHT = 380;
+export const EMPTY_INLINE_CANVAS_JSON =
+  '{"version":1,"viewport":{"x":0,"y":0,"zoom":1},"nodes":[],"connectors":[],"strokes":[]}';
+
+export function isCanvasFenceHeader(line: string): boolean {
+  return /^\s*```(?:canvas|metrodeck-canvas)(?:\s|$)/i.test(line);
+}
+
+export function parseCanvasFenceHeight(firstLine: string): number {
+  const m = firstLine.match(/\bh=(\d{3,4})\b/i);
+  if (!m) return DEFAULT_INLINE_CANVAS_HEIGHT;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return DEFAULT_INLINE_CANVAS_HEIGHT;
+  return Math.max(220, Math.min(820, Math.round(n)));
+}
+
+export function summarizeInlineCanvasJson(raw: string): {
+  nodes: number;
+  connectors: number;
+  strokes: number;
+  label: string;
+} {
+  try {
+    const parsed = JSON.parse(raw || '{}') as {
+      nodes?: unknown[];
+      connectors?: unknown[];
+      strokes?: unknown[];
+    };
+    const nodes = Array.isArray(parsed.nodes) ? parsed.nodes.length : 0;
+    const connectors = Array.isArray(parsed.connectors) ? parsed.connectors.length : 0;
+    const strokes = Array.isArray(parsed.strokes) ? parsed.strokes.length : 0;
+    const parts: string[] = [];
+    if (nodes > 0) parts.push(`${nodes} node${nodes === 1 ? '' : 's'}`);
+    if (connectors > 0) parts.push(`${connectors} link${connectors === 1 ? '' : 's'}`);
+    if (strokes > 0) parts.push(`${strokes} stroke${strokes === 1 ? '' : 's'}`);
+    return {
+      nodes,
+      connectors,
+      strokes,
+      label: parts.length ? parts.join(' · ') : 'Empty canvas — double-click to add sticky',
+    };
+  } catch {
+    return {
+      nodes: 0,
+      connectors: 0,
+      strokes: 0,
+      label: 'Empty canvas — double-click to add sticky',
+    };
+  }
 }
 
 export function classifyBlockLine(
   line: string,
   blockKind: MarkdownBlock['kind']
 ): EditorBlockKind {
-  if (blockKind === 'code') return 'code';
+  if (blockKind === 'code') {
+    const firstLine = (line || '').split('\n')[0] || '';
+    if (isCanvasFenceHeader(firstLine)) return 'canvas';
+    return 'code';
+  }
   if (/^####\s/.test(line)) return 'h4';
   if (/^###\s/.test(line)) return 'h3';
   if (/^##\s/.test(line)) return 'h2';
@@ -69,6 +127,18 @@ export function parseBlockMeta(block: MarkdownBlock): ParsedBlockMeta {
     const m = t.match(/^(\s*)>\s?(.*)$/);
     return { kind: 'quote', indent: m ? m[1] : '', inner: m ? m[2] : t };
   }
+  if (k === 'canvas') {
+    const firstLine = t.split('\n')[0] || '```canvas';
+    const height = parseCanvasFenceHeight(firstLine);
+    const inner = t.replace(/^\s*```[^\n]*\n?/, '').replace(/\n?\s*```\s*$/, '').trim();
+    return {
+      kind: 'canvas',
+      indent: '',
+      lang: 'canvas',
+      height,
+      inner: inner || EMPTY_INLINE_CANVAS_JSON,
+    };
+  }
   if (k === 'code') {
     const firstLine = t.split('\n')[0] || '```';
     const lang = firstLine.replace(/^\s*```/, '').trim();
@@ -88,6 +158,14 @@ export function composeBlockMarkdown(meta: ParsedBlockMeta, inner: string): stri
   if (meta.kind === 'bullet') return `${ind}- ${inner}`;
   if (meta.kind === 'num') return `${ind}${meta.num || 1}. ${inner}`;
   if (meta.kind === 'quote') return `${ind}> ${inner}`;
+  if (meta.kind === 'canvas') {
+    const h =
+      meta.height && meta.height !== DEFAULT_INLINE_CANVAS_HEIGHT
+        ? ` h=${Math.max(220, Math.min(820, Math.round(meta.height)))}`
+        : '';
+    const body = (inner || '').trim() || EMPTY_INLINE_CANVAS_JSON;
+    return `\`\`\`canvas${h}\n${body}\n\`\`\``;
+  }
   if (meta.kind === 'code') return `\`\`\`${meta.lang || ''}\n${inner}\n\`\`\``;
   return inner;
 }

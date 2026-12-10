@@ -77,11 +77,14 @@ const attachmentBaseUrl = computed(() =>
 
 // Drafts follow the agent, the way they do in Work: switch away mid-sentence and it is still
 // there when you come back, and still there after a reload.
+const recallCursor = ref(DRAFT_CURSOR);
+const recallStashedDraft = ref('');
+const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
+
 const selectedAgentKey = computed(() => selectedAgent.value?.entity_id ?? null);
 const { text: agentComposer, flush: flushAgentDraft, clear: clearAgentDraft } = useChatDraft(
   selectedAgentKey,
-  // `isRecalling` is declared below; the getter is only read when the draft changes, long after
-  // setup. Paused during recall because the composer then holds a queued prompt, not a draft.
+  // Paused during recall because the composer then holds a queued prompt, not a draft.
   { storagePrefix: 'ae_specflow_agent_draft', paused: () => isRecalling.value }
 );
 
@@ -157,10 +160,29 @@ function onAgentComposerKeydown(e: KeyboardEvent) {
   }
 }
 
-// Slide-over drawer
+// Slide-over drawer & editor refs
 const activeDrawer = ref<'inbox' | 'contracts' | 'memory' | 'routing' | 'history' | null>(null);
+const specEditorRef = ref<InstanceType<typeof SfSpecEditor> | null>(null);
+const contextEditorRef = ref<InstanceType<typeof SfSpecEditor> | null>(null);
 const newMemDomain = ref('Core & Backend');
 const newMemItem = ref('');
+
+function handleInsertInlineCanvas() {
+  overflowOpen.value = false;
+  if (activeSubView.value === 'context') {
+    contextEditorRef.value?.insertInlineCanvas();
+    return;
+  }
+  if (activeIsBoard.value) return;
+  if (activeSubView.value !== 'doc') {
+    activeSubView.value = 'doc';
+    void nextTick(() => {
+      specEditorRef.value?.insertInlineCanvas();
+    });
+    return;
+  }
+  specEditorRef.value?.insertInlineCanvas();
+}
 
 // Modals (no window.prompt)
 const quickAskOpen = ref(false);
@@ -422,10 +444,6 @@ async function sendQueuedNow(item: QueuedPromptItem) {
  * Saving keeps the prompt's place in the running order: pulling it out and re-queueing it would
  * send it to the back of the queue.
  */
-const recallCursor = ref(DRAFT_CURSOR);
-const recallStashedDraft = ref('');
-
-const isRecalling = computed(() => recallCursor.value > DRAFT_CURSOR);
 const recalledQueueItem = computed(() => {
   const index = queueIndexForCursor(recallCursor.value, selectedAgentQueue.value.length);
   return index === null ? null : (selectedAgentQueue.value[index] ?? null);
@@ -1346,6 +1364,14 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                     v-if="!activeIsBoard || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
+                    @click="handleInsertInlineCanvas"
+                  >
+                    + Insert Inline Canvas
+                  </button>
+                  <button
+                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    type="button"
+                    class="sf-pop-item"
                     @click="
                       rawSourceMode = !rawSourceMode;
                       overflowOpen = false;
@@ -1531,6 +1557,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                 </div>
               </div>
               <SfSpecEditor
+                ref="contextEditorRef"
                 :title="`${activeBreadcrumb.title} — Context`"
                 :subtitle="activeContextPath ? `Twin layer · ${activeContextPath}` : ''"
                 :doc-key="activeContextPath || ''"
@@ -1543,6 +1570,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                 @update:model-value="sf.updateActiveContext"
                 @send-bottom-prompt="handleBottomNotePrompt"
                 @open-wikilink="handleOpenWikilink"
+                @dispatch-selection="handleCanvasDispatch"
               />
             </div>
 
@@ -1561,6 +1589,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
 
             <SfSpecEditor
               v-else
+              ref="specEditorRef"
               :title="activeBreadcrumb.title"
               :doc-key="activeSpecPath || ''"
               :model-value="sf.activeContent"
@@ -1575,6 +1604,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
               @close-comment-manual="handleCloseCommentManual"
               @send-bottom-prompt="handleBottomNotePrompt"
               @open-wikilink="handleOpenWikilink"
+              @dispatch-selection="handleCanvasDispatch"
             />
           </div>
         </template>

@@ -13,6 +13,11 @@ import {
   splitMarkdownBlocks,
   type MarkdownBlock,
 } from '@/utils/markdown';
+import {
+  composeBlockMarkdown,
+  DEFAULT_INLINE_CANVAS_HEIGHT,
+  EMPTY_INLINE_CANVAS_JSON,
+} from '@/utils/obsidianEditor';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
 import AeObsidianEditor from '@/components/AeObsidianEditor.vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
@@ -786,10 +791,15 @@ const checklistStats = computed(() => {
 let pointerDownInfo: { x: number; y: number; target: HTMLElement | null } | null = null;
 
 function handlePageMouseDown(e: MouseEvent) {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest('.ae-ed-canvas-card, .ae-ed-canvas-modal')) {
+    pointerDownInfo = null;
+    return;
+  }
   pointerDownInfo = {
     x: e.clientX,
     y: e.clientY,
-    target: e.target as HTMLElement | null,
+    target,
   };
 }
 
@@ -842,12 +852,23 @@ function handleCanvasEmptyClick(e?: MouseEvent) {
   }
 }
 
-function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task') {
+function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task' | 'canvas') {
   if (rawSourceMode.value && sourceEditorRef.value) {
     const el = sourceEditorRef.value;
     const start = el.selectionStart ?? 0;
     const end = el.selectionEnd ?? 0;
     const val = activeContent.value;
+    if (kind === 'canvas') {
+      const fence = composeBlockMarkdown(
+        { kind: 'canvas', indent: '', height: DEFAULT_INLINE_CANVAS_HEIGHT, inner: EMPTY_INLINE_CANVAS_JSON },
+        EMPTY_INLINE_CANVAS_JSON
+      );
+      const prefix = end > 0 && !val.slice(0, end).endsWith('\n') ? '\n\n' : end > 0 ? '\n' : '';
+      const suffix = val.slice(end).startsWith('\n') ? '\n' : '\n\n';
+      activeContent.value = `${val.slice(0, end)}${prefix}${fence}${suffix}${val.slice(end)}`;
+      scheduleSave(activeContent.value);
+      return;
+    }
     if (kind === 'h2' || kind === 'task') {
       const prefix = kind === 'h2' ? '## ' : '- [ ] ';
       const lineStart = val.lastIndexOf('\n', start - 1) + 1;
@@ -1130,7 +1151,7 @@ function syncSelectionFromDom(e?: MouseEvent) {
 
 function handlePageMouseUp(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
-  if (target?.closest('.selection-bar')) {
+  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal')) {
     return;
   }
   syncSelectionFromDom(e);
@@ -1149,7 +1170,7 @@ function handleDocumentSelectionChange() {
 function handleWindowMouseUp(e: MouseEvent) {
   if (isActiveBoard.value || showDispatchModal.value || quickNoteOpen.value) return;
   const target = e.target as HTMLElement | null;
-  if (target?.closest('.selection-bar')) return;
+  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal')) return;
   if (pointerDownInfo) {
     // Handles drag-selections that started in the page and released outside `.obsidian-page-scroll`
     syncSelectionFromDom(e);
@@ -3241,6 +3262,13 @@ const selectedWordCount = computed(() =>
                 <path d="M4.5 7.2l1.8 1.8 3.2-3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </button>
+            <button type="button" class="fmt-btn" title="Insert Inline Canvas (/canvas)" @click="insertMarkdownHelper('canvas')">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                <rect x="2" y="2.5" width="5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" />
+                <rect x="9" y="9" width="5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" />
+                <path d="M7 4.75h2.2a1.8 1.8 0 0 1 1.8 1.8V9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </button>
           </div>
 
           <div v-if="!isActiveBoard" class="ae-segmented">
@@ -3690,6 +3718,7 @@ const selectedWordCount = computed(() =>
                   @update:model-value="handleObsidianModelUpdate"
                   @textarea-select="(p) => handleTextareaSelect(p.el, p.blockIdx >= 0 ? charOffsetForBlock(p.blockIdx) : 0, p.event)"
                   @selection-shortcut="handleObsidianSelectionShortcut"
+                  @dispatch-selection="handleBoardDispatchSelection"
                 />
               </div>
 
