@@ -1,3 +1,19 @@
+export interface PendingSpawnPromptImage {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataUrl: string;
+}
+
+export interface PendingSpawnPrompt {
+  id: string;
+  text: string;
+  images: PendingSpawnPromptImage[];
+  immediate: boolean;
+  createdAt: string;
+}
+
 export interface PendingSpawnEntry {
   key: string;
   label: string;
@@ -5,6 +21,8 @@ export interface PendingSpawnEntry {
   requestedLabel: string;
   /** Latest name chosen by the user while the session was still spinning up. */
   pendingRename?: string | null;
+  /** Prompts sent by the user while the session was still spinning up, flushed FIFO once live. */
+  pendingPrompts?: PendingSpawnPrompt[];
   /** True once the user deleted/cancelled this placeholder while spin-up was still in flight. */
   markedForDelete?: boolean;
   /** Linked outbox command ID when the spawn fell back to offline durable queueing. */
@@ -81,6 +99,75 @@ export function applyPendingSpawnRename(
       label: trimmed,
       pendingRename: trimmed,
     };
+  });
+  return { updated, list: updated ? next : list };
+}
+
+/**
+ * Queue a user prompt (and optional pasted images) onto a still-spinning-up placeholder session
+ * so it dispatches automatically in FIFO order the instant the daemon creates the live agent.
+ */
+export function enqueuePendingSpawnPrompt(
+  list: PendingSpawnEntry[],
+  key: string,
+  prompt: PendingSpawnPrompt
+): { updated: boolean; list: PendingSpawnEntry[] } {
+  const hasPayload = prompt.text.trim().length > 0 || prompt.images.length > 0;
+  if (!hasPayload) return { updated: false, list };
+  let updated = false;
+  const next = list.map((entry) => {
+    if (entry.key !== key || entry.markedForDelete) return entry;
+    updated = true;
+    return {
+      ...entry,
+      pendingPrompts: [...(entry.pendingPrompts ?? []), prompt],
+    };
+  });
+  return { updated, list: updated ? next : list };
+}
+
+/**
+ * Edit the text of a queued prompt attached to a spinning-up placeholder session.
+ */
+export function updatePendingSpawnPrompt(
+  list: PendingSpawnEntry[],
+  key: string,
+  promptId: string,
+  nextText: string
+): { updated: boolean; list: PendingSpawnEntry[] } {
+  const trimmed = nextText.trim();
+  if (!trimmed) return { updated: false, list };
+  let updated = false;
+  const next = list.map((entry) => {
+    if (entry.key !== key || !entry.pendingPrompts?.length) return entry;
+    let itemChanged = false;
+    const nextPrompts = entry.pendingPrompts.map((p) => {
+      if (p.id !== promptId) return p;
+      itemChanged = true;
+      return { ...p, text: trimmed };
+    });
+    if (!itemChanged) return entry;
+    updated = true;
+    return { ...entry, pendingPrompts: nextPrompts };
+  });
+  return { updated, list: updated ? next : list };
+}
+
+/**
+ * Remove a queued prompt from a spinning-up placeholder session.
+ */
+export function removePendingSpawnPrompt(
+  list: PendingSpawnEntry[],
+  key: string,
+  promptId: string
+): { updated: boolean; list: PendingSpawnEntry[] } {
+  let updated = false;
+  const next = list.map((entry) => {
+    if (entry.key !== key || !entry.pendingPrompts?.length) return entry;
+    const filtered = entry.pendingPrompts.filter((p) => p.id !== promptId);
+    if (filtered.length === entry.pendingPrompts.length) return entry;
+    updated = true;
+    return { ...entry, pendingPrompts: filtered };
   });
   return { updated, list: updated ? next : list };
 }

@@ -25,9 +25,13 @@ import {
   attachPendingSpawnCommandId,
   consumeDirectPendingSpawn,
   dropPendingSpawnByCommandId,
+  enqueuePendingSpawnPrompt,
   markPendingSpawnForDelete,
   reconcilePendingSpawnList,
+  removePendingSpawnPrompt,
+  updatePendingSpawnPrompt,
   type PendingSpawnEntry,
+  type PendingSpawnPrompt,
 } from '@/utils/pendingSpawn';
 import {
   buildQueuedPromptNormSet,
@@ -1528,6 +1532,9 @@ function applyResolvedPendingSpawn(
       );
     });
   }
+  if (p.pendingPrompts && p.pendingPrompts.length > 0) {
+    void flushPendingSpawnPrompts(match.entity_id, p.pendingPrompts);
+  }
 }
 
 /**
@@ -1554,6 +1561,15 @@ function reconcilePendingSpawns() {
 
   for (const p of expired) {
     if (selectedKey.value === p.key) {
+      if (p.pendingPrompts?.length && !promptText.value.trim()) {
+        const unsent = p.pendingPrompts
+          .map((item) => item.text.trim())
+          .filter(Boolean)
+          .join('\n\n');
+        if (unsent) {
+          promptText.value = unsent;
+        }
+      }
       selectedKey.value = sessions.value.find((item) => item.key !== p.key)?.key ?? null;
     }
     app.addToast(
@@ -5941,9 +5957,10 @@ function onSessionSwipeEnd(e: TouchEvent) {
   }, 95);
 }
 
-// --- Queued Prompts (Unified Server Queue + Offline Outbox Tray) Inline Edit, Send Now & Revoke ---
+// --- Queued Prompts (Unified Server Queue + Offline Outbox + Pending Spawn Tray) Inline Edit, Send Now & Revoke ---
 interface UnifiedQueuedPrompt extends QueuedPromptItem {
-  origin?: 'server' | 'offline_outbox';
+  origin?: 'server' | 'offline_outbox' | 'pending_spawn';
+  pendingSpawnKey?: string;
   outboxCommandId?: string;
   outboxStatus?: 'queued' | 'in_flight' | 'ambiguous_retry' | 'failed';
 }
@@ -5967,6 +5984,20 @@ function setQueueItemSending(id: string, active: boolean) {
 const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
   const s = activeSession.value;
   if (!s) return [];
+  if (s.pending || (!s.entityId && s.key.startsWith('pending:'))) {
+    const pendingEntry = pendingSpawns.value.find((p) => p.key === s.key && !p.markedForDelete);
+    return (pendingEntry?.pendingPrompts ?? []).map((item) => ({
+      id: item.id,
+      agent_id: s.key,
+      prompt:
+        item.text.trim() ||
+        (item.images.length === 1 ? '[1 attached image]' : `[${item.images.length} attached images]`),
+      source: 'pending_spawn',
+      created_at: item.createdAt,
+      origin: 'pending_spawn' as const,
+      pendingSpawnKey: s.key,
+    }));
+  }
   const entityId = s.entityId;
   const serverItems: UnifiedQueuedPrompt[] = entityId
     ? (app.agentQueues[entityId] ?? []).map((q) => ({ ...q, origin: 'server' as const }))
@@ -6141,6 +6172,19 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
   if (!nextPrompt || savingQueueEdit.value) return;
   savingQueueEdit.value = true;
   try {
+    if (item.origin === 'pending_spawn' && item.pendingSpawnKey) {
+      const res = updatePendingSpawnPrompt(
+        pendingSpawns.value,
+        item.pendingSpawnKey,
+        item.id,
+        nextPrompt
+      );
+      if (res.updated) {
+        pendingSpawns.value = res.list;
+      }
+      cancelEditQueuedPrompt();
+      return;
+    }
     if (item.origin === 'offline_outbox' && item.outboxCommandId) {
       const entry = app.outbox.find((e) => e.command.command_id === item.outboxCommandId);
       if (entry) {
@@ -6202,6 +6246,13 @@ async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
   if (sendingQueueIds.value.has(item.id)) return;
   if (editingQueueId.value === item.id) {
     cancelEditQueuedPrompt();
+  }
+  if (item.origin === 'pending_spawn' && item.pendingSpawnKey) {
+    const res = removePendingSpawnPrompt(pendingSpawns.value, item.pendingSpawnKey, item.id);
+    if (res.updated) {
+      pendingSpawns.value = res.list;
+    }
+    return;
   }
   if (item.origin === 'offline_outbox' && item.outboxCommandId) {
     if (item.outboxStatus === 'failed') {
@@ -6372,6 +6423,94 @@ function findMatchingServerQueueItem(text: string): QueuedPromptItem | null {
   return findQueueItemForText(text, activeQueuedPrompts.value);
 }
 
+async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnPrompt[]) {
+  for (let i = 0; i < prompts.length; i++) {
+    const item = prompts[i];
+    let text = item.text.trim();
+    if (item.images.length > 0) {
+      try {
+        const uploaded = await Promise.all(
+          item.images.map((img) =>
+            app.uploadAgentAttachment(entityId, {
+              filename: img.name,
+              mime_type: img.mimeType,
+              data_base64: img.dataUrl,
+            })
+          )
+        );
+        const attachLines = uploaded.map((u) => `[Attached image: ${u.path}]`).join('\n');
+        text = text ? `${text}\n\n${attachLines}` : attachLines;
+      } catch (err) {
+        app.addToast(
+          'danger',
+          'Failed to upload queued image',
+          err instanceof Error ? err.message : String(err)
+        );
+        if (!text) continue;
+      }
+    }
+    if (!text) continue;
+
+    delete locallySettledIdleFp[entityId];
+    suppressNextFinalizingByAgent.delete(entityId);
+    transcriptStablePolls.set(entityId, 0);
+
+    let localId: string | null = null;
+    if (i === 0) {
+      localId = `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      if (!localPendingPrompts[entityId]) {
+        localPendingPrompts[entityId] = [];
+      }
+      localPendingPrompts[entityId].push({
+        id: localId,
+        text,
+        createdAt: item.createdAt,
+        sentAt: Date.now(),
+        afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
+      });
+      scrollChatToBottom(true);
+    }
+
+    try {
+      const promptRes = await app.promptAgent(entityId, {
+        prompt: text,
+        source: 'workspace',
+        metadata: item.immediate ? { immediate: 'true' } : undefined,
+      });
+      const serverResult = (
+        promptRes as { result?: { queued?: boolean; items?: QueuedPromptItem[] } } | undefined
+      )?.result;
+      if (serverResult?.queued) {
+        if (localId && localPendingPrompts[entityId]) {
+          localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+            (lp) => lp.id !== localId
+          );
+        }
+        if (Array.isArray(serverResult.items)) {
+          app.setAgentQueue(entityId, serverResult.items);
+        }
+      }
+    } catch (err) {
+      if (localId && localPendingPrompts[entityId]) {
+        localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+          (lp) => lp.id !== localId
+        );
+      }
+      app.addToast(
+        'danger',
+        'Could not send queued message',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+  void fetchLiveTranscript(entityId, false);
+  setTimeout(() => {
+    if (activeSession.value?.entityId === entityId && workMode.value === 'chat') {
+      void fetchLiveTranscript(entityId, false);
+    }
+  }, 450);
+}
+
 let sendingPrompt = false;
 
 async function sendPrompt(immediate = false) {
@@ -6383,6 +6522,38 @@ async function sendPrompt(immediate = false) {
   }
   sendingPrompt = true;
   try {
+  // If the user sends a prompt while a brand-new session placeholder is still spinning up,
+  // queue it on the pending spawn entry so it dispatches automatically the instant the daemon
+  // creates the live session — never clearing and dropping the message!
+  if (s.pending || (!s.entityId && s.key.startsWith('pending:'))) {
+    const pendingPrompt: PendingSpawnPrompt = {
+      id: `pending-p-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      text: rawText,
+      images: imagesToUpload,
+      immediate,
+      createdAt: new Date().toISOString(),
+    };
+    const res = enqueuePendingSpawnPrompt(pendingSpawns.value, s.key, pendingPrompt);
+    suppressDraftWatch = true;
+    promptText.value = '';
+    suppressDraftWatch = false;
+    pastedImages.value = [];
+    flushDraftSync(s.key, '');
+    void nextTick(() => autoResizeComposer());
+    if (res.updated) {
+      pendingSpawns.value = res.list;
+      return;
+    }
+    const resolvedEntityId = resolvedPendingAgentIds.get(s.key);
+    if (resolvedEntityId) {
+      void flushPendingSpawnPrompts(resolvedEntityId, [pendingPrompt]);
+      return;
+    }
+    // Placeholder was already dropped/cancelled: restore text so user does not lose it.
+    promptText.value = rawText;
+    pastedImages.value = imagesToUpload;
+    return;
+  }
 
   let text = rawText;
   if (imagesToUpload.length > 0 && s.entityId) {
@@ -11021,13 +11192,15 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
               <span class="t3-queue-tray__hint">
                 {{
-                  showOfflineBanner
-                    ? 'Queued offline — sends automatically when reconnected'
-                    : activeSessionOfflineInfra
-                      ? 'Waiting for Machine to reconnect — drains automatically'
-                      : activeSession.status === 'working'
-                        ? 'Runs automatically when turn finishes'
-                        : 'Paused — click Send now to run'
+                  activeSession.pending
+                    ? 'Starting session — sends automatically as soon as ready'
+                    : showOfflineBanner
+                      ? 'Queued offline — sends automatically when reconnected'
+                      : activeSessionOfflineInfra
+                        ? 'Waiting for Machine to reconnect — drains automatically'
+                        : activeSession.status === 'working'
+                          ? 'Runs automatically when turn finishes'
+                          : 'Paused — click Send now to run'
                 }}
               </span>
             </div>
@@ -11075,7 +11248,14 @@ async function quickApproveSessionReview(approvalId: string) {
                 <template v-else>
                   <span class="t3-queue-text" :title="qItem.prompt">{{ qItem.prompt }}</span>
                   <span
-                    v-if="qItem.origin === 'offline_outbox'"
+                    v-if="qItem.origin === 'pending_spawn'"
+                    class="ae-pill ae-pill--amber"
+                    style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
+                  >
+                    starting…
+                  </span>
+                  <span
+                    v-else-if="qItem.origin === 'offline_outbox'"
                     class="ae-pill"
                     :class="
                       qItem.outboxStatus === 'failed'
@@ -11107,7 +11287,10 @@ async function quickApproveSessionReview(approvalId: string) {
                   </span>
                   <div class="t3-queue-actions">
                     <button
-                      v-if="qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed'"
+                      v-if="
+                        qItem.origin !== 'pending_spawn' &&
+                        (qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed')
+                      "
                       type="button"
                       class="t3-queue-send-btn"
                       :class="{ 't3-queue-send-btn--sending': sendingQueueIds.has(qItem.id) }"
