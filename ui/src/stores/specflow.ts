@@ -3,6 +3,7 @@ import { shouldApplyTranscriptQueueSnapshot } from '@/utils/syncReconcile';
 import { computed, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
+import { pickActiveNotePath } from '@/utils/noteSelection';
 import { ApiHttpError } from '@/services/api';
 import { durableStorage, type NotesOutboxEntry } from '@/services/storage';
 import {
@@ -716,23 +717,30 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         }
       }
 
-      // Select first non-archived spec/board file (never a twin .context file) if none selected or missing
+      // Pick the note to show (never a twin .context file, never archived).
+      //
+      // Switching project leaves `activeSpecPath` pointing at the previous project's note, which
+      // is absent from this tree — so without the remembered path the fallback fires and you land
+      // on Scratchpad, losing whatever this project had open.
       const availableFiles = notesTree.value.filter(
         (e) =>
           e.kind === 'file' &&
           !isContextPath(e.rel_path) &&
           !state.value.specs[e.rel_path]?.archived
       );
-      if (
-        !activeSpecPath.value ||
-        (treeLoadedFromServer && !availableFiles.some((f) => f.rel_path === activeSpecPath.value))
-      ) {
-        const first =
-          availableFiles.find((f) => f.rel_path.toLowerCase() === 'scratchpad.md') ??
-          availableFiles[0] ??
-          null;
-        if (first) {
-          await openSpec(first.rel_path);
+      const availablePaths = availableFiles.map((f) => f.rel_path);
+      const picked = pickActiveNotePath({
+        currentPath: activeSpecPath.value,
+        rememberedPath: projectId.value
+          ? settings.lastNoteByProject[projectId.value]
+          : null,
+        availablePaths,
+        treeLoadedFromServer,
+      });
+
+      if (picked !== activeSpecPath.value) {
+        if (picked) {
+          await openSpec(picked);
         } else if (treeLoadedFromServer) {
           activeSpecPath.value = null;
           activeContent.value = '';
@@ -909,6 +917,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
     activeSpecPath.value = relPath;
     const pid = projectId.value;
+    // Recorded here rather than in a watcher: this is the one place a note becomes the open one,
+    // including the fallback pick, so there is no window where the selection is unremembered.
+    settings.rememberProjectNote(pid, relPath);
     if (!silent) {
       loadingFile.value = true;
       if (activeContextLoadedFor.value !== relPath) {
