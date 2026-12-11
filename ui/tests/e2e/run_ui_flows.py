@@ -2214,14 +2214,14 @@ def test_26_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -
     assert stage_box is not None and stage_box["width"] > 500 and stage_box["height"] > 400
 
     # 1. Place Sticky A and Sticky B
-    page.locator(".sf-canvas-wrap .dock-btn[title*='Sticky']").first.click()
+    page.locator(".sf-canvas-wrap .dock-tool[title*='Sticky']").first.click()
     page.mouse.click(stage_box["x"] + 300, stage_box["y"] + 220)
     ta_a = stage.locator(".sticky-textarea").first
     expect(ta_a).to_be_visible(timeout=5_000)
     ta_a.fill("Card A")
     page.keyboard.press("Escape")
 
-    page.locator(".sf-canvas-wrap .dock-btn[title*='Sticky']").first.click()
+    page.locator(".sf-canvas-wrap .dock-tool[title*='Sticky']").first.click()
     page.mouse.click(stage_box["x"] + 380, stage_box["y"] + 470)
     ta_b = stage.locator(".sticky-textarea").first
     expect(ta_b).to_be_visible(timeout=5_000)
@@ -2254,7 +2254,7 @@ def test_26_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -
     )
 
     # 3. Draw an Inner Section fully containing Sticky A -> auto-parents Sticky A
-    page.locator(".sf-canvas-wrap .dock-btn[title*='Section']").first.click()
+    page.locator(".sf-canvas-wrap .dock-tool[title*='Section']").first.click()
     page.mouse.move(box_a["x"] - 24, box_a["y"] - 24)
     page.mouse.down()
     page.mouse.move(box_a["x"] + box_a["width"] + 24, box_a["y"] + box_a["height"] + 24, steps=10)
@@ -2271,7 +2271,7 @@ def test_26_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -
     # 4. Draw an Outer Section fully containing Inner Section (and Sticky A) -> nested section parenting!
     inner_box = inner_sec.bounding_box()
     assert inner_box is not None
-    page.locator(".sf-canvas-wrap .dock-btn[title*='Section']").first.click()
+    page.locator(".sf-canvas-wrap .dock-tool[title*='Section']").first.click()
     page.mouse.move(inner_box["x"] - 34, inner_box["y"] - 34)
     page.mouse.down()
     page.mouse.move(
