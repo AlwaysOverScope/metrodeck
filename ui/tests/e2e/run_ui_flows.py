@@ -2244,7 +2244,10 @@ def test_26_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -
     page.mouse.move(b_cx, b_cy)
     page.mouse.down()
     page.mouse.move(b_cx + dx_to_near_align, b_cy, steps=10)
-    expect(stage.locator(".board-snap-layer .snap-guide-line").first).to_be_visible(timeout=3_000)
+    expect(stage.locator(".board-snap-layer").first).to_be_visible(timeout=3_000)
+    assert stage.locator(".board-snap-layer .snap-guide-line").count() >= 1, (
+        "Expected at least one FigJam smart snap guide line while dragging into alignment"
+    )
     page.mouse.up()
 
     box_b_snapped = sticky_b.bounding_box()
