@@ -377,12 +377,29 @@ fn strip_tmux_chrome_suffix(raw: &str) -> String {
     // `(esc to interrupt · 12s · ↓ 1.2k tokens)`), strip the whole parenthetical cleanly.
     if let Some(open_idx) = s.rfind('(') {
         let tail = s[open_idx..].to_ascii_lowercase();
-        if tail.contains("esc to interrupt")
+        // Anything that reads as a keyboard or slash-command hint rather than as part of what the
+        // agent is doing. These reach the chat verbatim otherwise: a real pane produced
+        // `Thinking… (use /memory to edit CLAUDE.md)` as the live activity label, and
+        // `Bash(…) (ctrl+o to expand)` left the hint inside the command detail with a stray
+        // bracket, because the tool parser reads to the LAST `)`.
+        let is_hint = tail.contains("esc to interrupt")
             || tail.contains("esc to cancel")
             || tail.contains("ctrl+c to interrupt")
             || tail.contains("ctrl+b to run")
             || tail.contains("token")
-        {
+            || tail.contains("to expand")
+            || tail.contains("to collapse")
+            || tail.contains("to cycle")
+            || tail.contains("to hide")
+            || tail.contains("to show")
+            || tail.contains("to toggle")
+            || tail.contains("use /")
+            || tail.contains("run /")
+            || tail.contains("type /")
+            || tail.contains("ctrl+")
+            || tail.contains("shift+tab")
+            || tail.contains("for shortcuts");
+        if is_hint {
             s = s[..open_idx].trim().to_string();
         }
     }
@@ -464,9 +481,19 @@ fn parse_tool_paren_syntax(text: &str) -> Option<AgentActivityInfo> {
     Some(activity_from_tool_call(tool, None, detail))
 }
 
+/// Structure glyph for a sub-row: a tool result, or a line of the agent's todo checklist.
+///
+/// Never the live status. A real pane showed `⎿  ✓ Install mermaid and build renderer` being
+/// reported as the current activity, which is a COMPLETED checklist item — it only lost to the
+/// real tool line above it by luck, and would have won outright had the agent been thinking.
+const SUBROW_MARKER: char = '⎿';
+
 fn classify_tmux_busy_line(raw_line: &str) -> Option<AgentActivityInfo> {
     let trimmed = raw_line.trim();
     if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with(SUBROW_MARKER) {
         return None;
     }
     let has_spinner_prefix = trimmed
@@ -657,6 +684,113 @@ pub fn activity_from_tmux_foreground_command(cmd: &str) -> Option<AgentActivityI
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    /// Lines taken from live panes on this box, because the leaks were all things no synthetic
+    /// fixture suggested: the CLI interleaves keyboard hints, slash-command tips and todo rows
+    /// into the same region the live status line lives in.
+    #[test]
+    fn keyboard_and_slash_command_hints_never_become_the_activity() {
+        // Reported symptom: the working text read `Thinking… (use /memory to edit CLAUDE.md)`.
+        let act = classify_tmux_busy_line("✻ Thinking… (use /memory to edit CLAUDE.md)").unwrap();
+        assert_eq!(act.kind, "thinking");
+        assert_eq!(act.label, "Thinking");
+        assert_eq!(act.detail, None);
+
+        let act = classify_tmux_busy_line("● Compacting conversation… (use /compact)").unwrap();
+        assert_eq!(act.label, "Compacting conversation");
+    }
+
+    #[test]
+    fn a_trailing_hint_does_not_end_up_inside_a_tool_detail() {
+        // The tool parser reads to the LAST `)`, so an un-stripped hint landed in the command
+        // itself — complete with a stray bracket: `cd … ) (ctrl+o to expand`.
+        let act =
+            classify_tmux_busy_line("● Bash(cd /x/ui && npx vue-tsc) (ctrl+o to expand)").unwrap();
+        assert_eq!(act.kind, "shell");
+        assert_eq!(act.detail.as_deref(), Some("cd /x/ui && npx vue-tsc"));
+
+        let act = classify_tmux_busy_line(
+            "● Read(/x/ui/src/utils/mermaidRenderer.ts) (ctrl+o to expand)",
+        )
+        .unwrap();
+        assert_eq!(act.kind, "read");
+        // Asserting the absence of the hint rather than the path shape: how a path is shortened
+        // is `short_file_label`'s business, while leaking a keyboard hint is this function's bug.
+        let detail = act.detail.unwrap();
+        assert!(detail.ends_with("mermaidRenderer.ts"), "{detail}");
+        assert!(!detail.contains("ctrl+"), "{detail}");
+        assert!(!detail.contains(')'), "stray bracket from the last-paren read: {detail}");
+    }
+
+    #[test]
+    fn every_hint_shape_the_clis_actually_print_is_stripped() {
+        // Deliberately includes shapes that match only ONE keyword each. The full-sentence hints
+        // match several, so a test built only from those cannot tell which keyword is carrying
+        // the case — removing any one of them still passed until these were added.
+        for line in [
+            // several keywords apiece
+            "● Editing src/main.rs (ctrl+o to expand)",
+            "● Editing src/main.rs (ctrl+r to collapse)",
+            "● Editing src/main.rs (shift+tab to cycle)",
+            "● Editing src/main.rs (ctrl+t to hide todos)",
+            "● Editing src/main.rs (use /model to switch)",
+            "● Editing src/main.rs (type /help for shortcuts)",
+            // one keyword apiece
+            "● Editing src/main.rs (ctrl+o)",
+            "● Editing src/main.rs (shift+tab)",
+            "● Editing src/main.rs (press o to expand)",
+            "● Editing src/main.rs (run /compact first)",
+        ] {
+            let act = classify_tmux_busy_line(line).unwrap_or_else(|| panic!("ignored: {line}"));
+            assert_eq!(act.detail.as_deref(), Some("src/main.rs"), "{line}");
+        }
+    }
+
+    #[test]
+    fn checklist_and_tool_result_rows_are_not_live_activity() {
+        // `⎿` marks a sub-row: a tool result, or a line of the todo list. A COMPLETED checklist
+        // item was being reported as the current activity, and only lost to the real tool line
+        // above it by luck — with the agent merely thinking, it would have won.
+        for line in [
+            "  ⎿  ✓ Install mermaid and build renderer",
+            "  ⎿  ● Verify build, open PR, watch CI",
+            "  ⎿  Read 420 lines",
+            "⎿  ✗ Add unit tests",
+        ] {
+            assert!(
+                classify_tmux_busy_line(line).is_none(),
+                "should be ignored: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_genuine_activity_line_is_still_reported() {
+        // The counterweight: none of the above may be achieved by ignoring real status lines.
+        assert!(classify_tmux_busy_line("● Bash(cargo test --workspace)").is_some());
+        assert!(classify_tmux_busy_line("✻ Thinking…").is_some());
+        assert!(classify_tmux_busy_line("⠋ Installing dependencies…").is_some());
+        assert!(classify_tmux_busy_line("● Editing src/main.rs").is_some());
+    }
+
+    #[test]
+    fn the_pane_scan_prefers_a_tool_line_over_surrounding_chrome() {
+        // Assembled in the order a real pane had them, hints and todo rows included.
+        let pane = "\
+● Read(/x/ui/src/utils/mermaidRenderer.ts) (ctrl+o to expand)
+⣟  5/6 steps · Unit tests confirm two subtle parsing flaws... 7s
+  ⎿  ✓ Install mermaid and build renderer
+     ● Verify build, open PR, watch CI
+────────────────────────────────────────────
+>
+esc to cancel                        auto · Gemini 4 Neon · high";
+        let act = extract_activity_from_tmux_pane(pane).expect("some activity");
+        assert_eq!(act.kind, "read");
+        let detail = act.detail.unwrap();
+        assert!(detail.ends_with("mermaidRenderer.ts"), "{detail}");
+        assert!(!detail.contains("ctrl+"), "{detail}");
+    }
 
     #[test]
     fn maps_claude_agy_codex_and_mcp_tools_to_descriptive_activities() {
