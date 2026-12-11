@@ -52,6 +52,11 @@ import { compareSessionStatus } from '@/utils/sessionOrder';
 import { nextNearBottomState, shouldAutoLoadOlderHistory } from '@/utils/chatScroll';
 import { backgroundWorkBadge } from '@/utils/backgroundWorkBadge';
 import {
+  BACKGROUND_POLL_BASE_MS,
+  nextUnchangedStreak,
+  shouldFetchBackgroundNow,
+} from '@/utils/backgroundPoll';
+import {
   canStartRecall,
   clampRecallCursor,
   DRAFT_CURSOR,
@@ -5663,7 +5668,11 @@ async function fetchBackgroundActivity(agentId?: string, manual = false) {
 
 // Reconcile any session reporting `waiting_on_subagents` against live `/background` activity
 // so stale federated/remote statuses without real background tasks never stay stuck as "waiting".
-const verifiedWaitingBgIds = new Set<string>();
+// Keyed by session rather than by `id:updated_at`: the composite key changes on every status
+// write, so as a Set it grew one entry per status change for as long as the view stayed open and
+// never dropped one. A Map still re-verifies when `updated_at` moves, but is bounded by session
+// count.
+const verifiedWaitingBgAt = new Map<string, string>();
 watch(
   () =>
     app.agents
@@ -5674,9 +5683,9 @@ watch(
     if (!isWorkViewActive.value) return;
     for (const a of app.agents) {
       if (mapEntityStatusToClawtree(a.status) !== 'waiting_on_subagents') continue;
-      const key = `${a.entity_id}:${a.updated_at}`;
-      if (verifiedWaitingBgIds.has(key)) continue;
-      verifiedWaitingBgIds.add(key);
+      const stamp = String(a.updated_at ?? '');
+      if (verifiedWaitingBgAt.get(a.entity_id) === stamp) continue;
+      verifiedWaitingBgAt.set(a.entity_id, stamp);
       void fetchBackgroundActivity(a.entity_id);
     }
   },
@@ -7035,16 +7044,59 @@ const activeSessionBackgroundBadge = computed(() =>
  * Only the session being looked at, and only while it is working: the server side of this walks
  * tmux panes, `/proc` and the subagent transcripts, so it is not something to ask about every
  * session on a timer.
+ *
+ * Paced by `backgroundPoll` rather than fetching on every tick: a fetch still outstanding is
+ * never doubled up on, and the gap widens while consecutive answers come back identical, which
+ * is most of a long turn. Any change snaps it straight back to the base cadence.
  */
 let bgDuringTurnTimer: ReturnType<typeof setInterval> | null = null;
+let bgPollInFlight = false;
+let bgPollLastFetchAt = 0;
+let bgPollUnchangedStreak = 0;
+let bgPollLastCount: number | null = null;
+let bgPollAgentId: string | null = null;
+
 if (typeof window !== 'undefined') {
   bgDuringTurnTimer = setInterval(() => {
     if (typeof document !== 'undefined' && document.hidden) return;
     if (!isWorkViewActive.value || workMode.value !== 'chat') return;
     if (!isSessionActivelyWorking.value) return;
     const id = activeSession.value?.entityId;
-    if (id) void fetchBackgroundActivity(id);
-  }, 5000);
+    if (!id) return;
+
+    // A different session is a different question, so none of the pacing state carries over.
+    if (id !== bgPollAgentId) {
+      bgPollAgentId = id;
+      bgPollInFlight = false;
+      bgPollLastFetchAt = 0;
+      bgPollUnchangedStreak = 0;
+      bgPollLastCount = null;
+    }
+
+    if (
+      !shouldFetchBackgroundNow({
+        nowMs: Date.now(),
+        lastFetchAtMs: bgPollLastFetchAt,
+        inFlight: bgPollInFlight,
+        unchangedStreak: bgPollUnchangedStreak,
+      })
+    ) {
+      return;
+    }
+
+    bgPollInFlight = true;
+    bgPollLastFetchAt = Date.now();
+    void fetchBackgroundActivity(id).finally(() => {
+      bgPollInFlight = false;
+      // Read back through the store so a failed fetch counts as "nothing changed" rather than
+      // resetting the cadence — a daemon that is struggling is the worst thing to poll harder.
+      const count = bgActivityByAgent[id]?.active_count ?? 0;
+      bgPollUnchangedStreak = nextUnchangedStreak(bgPollUnchangedStreak, bgPollLastCount, count);
+      bgPollLastCount = count;
+    });
+    // Still a 5s tick: every interval the pacing picks is a multiple of it, so a finer timer
+    // would only add wake-ups.
+  }, BACKGROUND_POLL_BASE_MS);
 }
 
 onUnmounted(() => {
