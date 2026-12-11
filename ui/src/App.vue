@@ -1278,6 +1278,13 @@ const isFullBleedWork = computed(
     route.name === 'code'
 );
 
+const isFullBleedContent = computed(
+  () =>
+    activeArea.value === 'dashboard' ||
+    activeArea.value === 'specflow' ||
+    (activeArea.value === 'work' && isFullBleedWork.value)
+);
+
 // --- Instant nav feedback ---
 // Lazy routes only change `route.path` once their chunk has resolved, so without this the
 // highlight lags a click behind. Track the click target and treat it as active right away.
@@ -1736,255 +1743,230 @@ function cancelOAuthFlow() {
       </Transition>
 
       <template v-if="!showBootScreen && !showCoreSetup">
-        <!-- DASHBOARD MODE: Standalone full-width IoT Wall-Panel Dashboard -->
-        <main v-if="activeArea === 'dashboard'" class="ae-content ae-content--flush dashboard-shell">
-          <div class="flush-inner">
-            <RouterView v-slot="{ Component, route: viewRoute }">
-              <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
-                <component :is="Component" :key="viewRoute.path" />
-              </Transition>
-              <component v-else :is="Component" :key="viewRoute.path" />
-            </RouterView>
-          </div>
-        </main>
-
-        <!-- SPECFLOW MODE: Standalone Spec-Driven Development & Agent Team Shell -->
-        <main v-else-if="activeArea === 'specflow'" class="ae-content ae-content--flush specflow-shell">
-          <div class="flush-inner">
-            <RouterView v-slot="{ Component, route: viewRoute }">
-              <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
-                <component :is="Component" :key="viewRoute.path" />
-              </Transition>
-              <component v-else :is="Component" :key="viewRoute.path" />
-            </RouterView>
-          </div>
-        </main>
-
-        <!-- WORK MODE: Persistent Project Tab List across project screens + slim 52px icon rail -->
-        <div v-else-if="activeArea === 'work'" class="work-area-wrap">
-      <AeProjectTabsBar v-if="!isMobileShell && settings.projectSwitcherMode !== 'dropdown'" />
-      <!-- Ghost landing preview when hovering "Show tabs" in the compact top-bar dropdown -->
-      <Transition name="ghost-tabbar">
-        <div
-          v-if="
-            !isMobileShell &&
-            settings.projectSwitcherMode === 'dropdown' &&
-            settings.projectSwitcherPreview === 'tabs'
-          "
-          class="project-tabbar-ghost"
-          aria-hidden="true"
-        >
-          <span class="project-tabbar-ghost__pill">Projects ▾</span>
-          <span
-            v-for="p in app.projects.slice(0, 4)"
-            :key="p.id"
-            class="project-tabbar-ghost__tab"
-            :class="{ 'project-tabbar-ghost__tab--active': app.activeProject?.id === p.id }"
-          >
-            {{ p.name }}
-          </span>
-          <span class="project-tabbar-ghost__add">+</span>
-        </div>
-      </Transition>
-      <div class="work-shell">
-      <aside class="work-icon-rail" aria-label="Work Navigation">
-        <RouterLink
-          v-for="item in workNavItems"
-          :key="item.path"
-          :to="item.path"
-          class="icon-rail-link"
-          :class="{ 'icon-rail-link--active': isNavItemActive(item.path) }"
-          :title="item.label"
-          :aria-label="item.label"
-          @pointerenter="prefetchRoutePath(item.path)"
-          @click="beginNav(item.path)"
-        >
-          <!-- Workspace / Terminal -->
-          <svg v-if="item.key === 'work'" viewBox="0 0 20 20" width="18" height="18" fill="none">
-            <rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5" />
-            <path d="M6.5 8.5l2.2 1.8-2.2 1.8M10.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <!-- Integrated VS Code & PR Reviews -->
-          <svg v-else-if="item.key === 'code'" viewBox="0 0 20 20" width="18" height="18" fill="none">
-            <path d="M7.2 6.2 3.4 10l3.8 3.8M12.8 6.2 16.6 10l-3.8 3.8M11.2 4.5 8.8 15.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <!-- Git & Resources (Dedicated Sidebar Section) -->
-          <svg v-else-if="item.key === 'git'" viewBox="0 0 20 20" width="18" height="18" fill="none">
-            <circle cx="6" cy="4.5" r="2" stroke="currentColor" stroke-width="1.5" />
-            <circle cx="6" cy="15.5" r="2" stroke="currentColor" stroke-width="1.5" />
-            <circle cx="14" cy="7.5" r="2" stroke="currentColor" stroke-width="1.5" />
-            <path d="M6 6.5v7M14 9.5v1a3 3 0 0 1-3 3H6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          </svg>
-          <!-- VM Terminals (Dedicated Interactive VM Shell View) -->
-          <svg v-else-if="item.key === 'terminals'" viewBox="0 0 20 20" width="18" height="18" fill="none">
-            <rect x="2.5" y="3.5" width="15" height="10.5" rx="2" stroke="currentColor" stroke-width="1.5" />
-            <path d="M6 7.5l2.2 1.75L6 11M10 11h3.5M7 16.5h6M10 14v2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <!-- Spec Notepad -->
-          <svg v-else-if="item.key === 'projects'" viewBox="0 0 20 20" width="18" height="18" fill="none">
-            <path
-              d="M4.5 3h7.5L15.5 6.5V16a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linejoin="round"
-            />
-            <path d="M12 3v3.5h3.5M7 10h6M7 13.2h4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <!-- Project Info / Local Folder & Repos -->
-          <svg v-else-if="item.key === 'project-info'" viewBox="0 0 20 20" width="18" height="18" fill="none">
-            <path
-              d="M2.8 5.2c0-.9.7-1.6 1.6-1.6h3.8l1.6 1.7h5.8c.9 0 1.6.7 1.6 1.6v7.9c0 .9-.7 1.6-1.6 1.6H4.4c-.9 0-1.6-.7-1.6-1.6V5.2Z"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linejoin="round"
-            />
-          </svg>
-          <!-- Inbox / Approvals -->
-          <svg v-else viewBox="0 0 20 20" width="18" height="18" fill="none">
-            <path d="M4.5 10.5l3.5 3.5 7.5-8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-            <rect x="2.5" y="2.5" width="15" height="15" rx="3" stroke="currentColor" stroke-width="1.4" opacity="0.5" />
-          </svg>
-
-          <span v-if="item.alert && item.badge > 0" class="icon-rail-badge mono">
-            {{ item.badge }}
-          </span>
-        </RouterLink>
-      </aside>
-
-      <main class="ae-content" :class="{ 'ae-content--flush': isFullBleedWork }">
-        <div :class="isFullBleedWork ? 'flush-inner' : 'ae-content-inner'">
-          <RouterView v-slot="{ Component, route: viewRoute }">
-            <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
-              <KeepAlive :max="6">
-                <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
-              </KeepAlive>
-            </Transition>
-            <KeepAlive v-else :max="8">
-              <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
-            </KeepAlive>
-          </RouterView>
-        </div>
-      </main>
-      </div>
-    </div>
-
-    <!-- CONFIGURATION MODE: Clean UniFi Console Sidebar (System / Infra / Tools / Setup) -->
-    <div v-else class="config-shell">
-      <aside class="ae-sidebar" aria-label="Configuration Navigation">
-        <div class="sidebar-top-row">
-          <span class="overline" style="padding-left: 8px">
-            Configuration
-          </span>
-        </div>
-
-        <nav class="sidebar-nav">
-          <RouterLink
-            v-for="item in configNavItems"
-            :key="item.path"
-            :to="item.path"
-            class="nav-link"
-            :class="{ 'nav-link--active': isNavItemActive(item.path) }"
-            @pointerenter="prefetchRoutePath(item.path)"
-            @click="beginNav(item.path)"
-          >
-            <span class="nav-icon" aria-hidden="true">
-              <svg v-if="item.key === 'overview'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <rect x="3" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
-                <rect x="11" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
-                <rect x="3" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
-                <rect x="11" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
-              </svg>
-              <svg v-else-if="item.key === 'usage'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <rect x="2.5" y="4" width="15" height="4" rx="2" stroke="currentColor" stroke-width="1.5" />
-                <path d="M8 4v4M13 4v4" stroke="currentColor" stroke-width="1.4" />
-                <path d="M3.5 13.5h13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.45" />
-                <path d="M3.5 13.5h8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-                <path d="M3.5 16.5h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.7" />
-              </svg>
-              <svg v-else-if="item.key === 'infra'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <rect x="3" y="3.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
-                <rect x="3" y="11.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
-                <circle cx="6.2" cy="6" r="1" fill="currentColor" />
-                <circle cx="6.2" cy="14" r="1" fill="currentColor" />
-              </svg>
-              <svg v-else-if="item.key === 'agents'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5" />
-                <path d="M6.5 8.5l2.2 1.8-2.2 1.8M10.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-              <svg v-else-if="item.key === 'integrations'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <circle cx="7" cy="10" r="3.2" stroke="currentColor" stroke-width="1.5" />
-                <path d="M10.2 10H17M14.5 10v2.5M17 10v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-              </svg>
-              <svg v-else-if="item.key === 'tools'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <path
-                  d="M10 2.8l6 2.4v4.6c0 3.7-2.5 6.4-6 7.5-3.5-1.1-6-3.8-6-7.5V5.2l6-2.4Z"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linejoin="round"
-                />
-              </svg>
-              <svg v-else-if="item.key === 'appearance'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5" />
-                <path d="M10 3v14" stroke="currentColor" stroke-width="1.4" opacity="0.55" />
-                <circle cx="7" cy="8" r="1.2" fill="currentColor" />
-                <circle cx="13" cy="8" r="1.2" fill="currentColor" />
-                <circle cx="13" cy="12" r="1.2" fill="currentColor" />
-              </svg>
-              <svg v-else-if="item.key === 'updates'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <path
-                  d="M15.6 10a5.6 5.6 0 1 1-1.65-3.95L16 8M16 4.2V8h-3.8"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-              <svg v-else-if="item.key === 'developer'" viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <path
-                  d="M7 6.5 3.5 10 7 13.5M13 6.5 16.5 10 13 13.5M11.2 4.5 8.8 15.5"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-              <svg v-else viewBox="0 0 20 20" width="17" height="17" fill="none">
-                <circle cx="10" cy="10" r="2.7" stroke="currentColor" stroke-width="1.5" />
-                <path
-                  d="M10 3v2M10 15v2M3 10h2M15 10h2M5.1 5.1l1.4 1.4M13.5 13.5l1.4 1.4M14.9 5.1l-1.4 1.4M6.5 13.5l-1.4 1.4"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </span>
-
-            <span class="nav-label">{{ item.label }}</span>
-            <span
-              v-if="item.alert && item.badge > 0"
-              class="nav-badge nav-badge--alert mono"
+        <!-- UNIFIED PERSISTENT SHELL: Work, Settings (Config), SpecFlow, and Dashboard all share
+             ONE <RouterView> + <KeepAlive> so toggling between Settings and Work (or any other
+             focus area) never unmounts WorkView or drops cached chat/status/scroll/terminal state. -->
+        <div class="work-area-wrap">
+          <AeProjectTabsBar
+            v-if="activeArea === 'work' && !isMobileShell && settings.projectSwitcherMode !== 'dropdown'"
+          />
+          <!-- Ghost landing preview when hovering "Show tabs" in the compact top-bar dropdown -->
+          <Transition name="ghost-tabbar">
+            <div
+              v-if="
+                activeArea === 'work' &&
+                !isMobileShell &&
+                settings.projectSwitcherMode === 'dropdown' &&
+                settings.projectSwitcherPreview === 'tabs'
+              "
+              class="project-tabbar-ghost"
+              aria-hidden="true"
             >
-              {{ item.badge }}
-            </span>
-          </RouterLink>
-        </nav>
-      </aside>
+              <span class="project-tabbar-ghost__pill">Projects ▾</span>
+              <span
+                v-for="p in app.projects.slice(0, 4)"
+                :key="p.id"
+                class="project-tabbar-ghost__tab"
+                :class="{ 'project-tabbar-ghost__tab--active': app.activeProject?.id === p.id }"
+              >
+                {{ p.name }}
+              </span>
+              <span class="project-tabbar-ghost__add">+</span>
+            </div>
+          </Transition>
 
-      <main class="ae-content">
-        <div class="ae-content-inner">
-          <RouterView v-slot="{ Component, route: viewRoute }">
-            <Transition v-if="isMobileShell" :name="mobilePageTransition" mode="out-in">
-              <KeepAlive :max="6">
-                <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
-              </KeepAlive>
-            </Transition>
-            <KeepAlive v-else :max="8">
-              <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
-            </KeepAlive>
-          </RouterView>
+          <div
+            class="app-shell"
+            :class="{
+              'work-shell': activeArea === 'work',
+              'config-shell': activeArea === 'config',
+              'dashboard-shell': activeArea === 'dashboard',
+              'specflow-shell': activeArea === 'specflow',
+            }"
+          >
+            <!-- WORK MODE LEFT RAIL -->
+            <aside v-if="activeArea === 'work'" class="work-icon-rail" aria-label="Work Navigation">
+              <RouterLink
+                v-for="item in workNavItems"
+                :key="item.path"
+                :to="item.path"
+                class="icon-rail-link"
+                :class="{ 'icon-rail-link--active': isNavItemActive(item.path) }"
+                :title="item.label"
+                :aria-label="item.label"
+                @pointerenter="prefetchRoutePath(item.path)"
+                @click="beginNav(item.path)"
+              >
+                <!-- Workspace / Terminal -->
+                <svg v-if="item.key === 'work'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5" />
+                  <path d="M6.5 8.5l2.2 1.8-2.2 1.8M10.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <!-- Integrated VS Code & PR Reviews -->
+                <svg v-else-if="item.key === 'code'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <path d="M7.2 6.2 3.4 10l3.8 3.8M12.8 6.2 16.6 10l-3.8 3.8M11.2 4.5 8.8 15.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <!-- Git & Resources (Dedicated Sidebar Section) -->
+                <svg v-else-if="item.key === 'git'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <circle cx="6" cy="4.5" r="2" stroke="currentColor" stroke-width="1.5" />
+                  <circle cx="6" cy="15.5" r="2" stroke="currentColor" stroke-width="1.5" />
+                  <circle cx="14" cy="7.5" r="2" stroke="currentColor" stroke-width="1.5" />
+                  <path d="M6 6.5v7M14 9.5v1a3 3 0 0 1-3 3H6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
+                <!-- VM Terminals (Dedicated Interactive VM Shell View) -->
+                <svg v-else-if="item.key === 'terminals'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <rect x="2.5" y="3.5" width="15" height="10.5" rx="2" stroke="currentColor" stroke-width="1.5" />
+                  <path d="M6 7.5l2.2 1.75L6 11M10 11h3.5M7 16.5h6M10 14v2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <!-- Spec Notepad -->
+                <svg v-else-if="item.key === 'projects'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <path
+                    d="M4.5 3h7.5L15.5 6.5V16a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linejoin="round"
+                  />
+                  <path d="M12 3v3.5h3.5M7 10h6M7 13.2h4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <!-- Project Info / Local Folder & Repos -->
+                <svg v-else-if="item.key === 'project-info'" viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <path
+                    d="M2.8 5.2c0-.9.7-1.6 1.6-1.6h3.8l1.6 1.7h5.8c.9 0 1.6.7 1.6 1.6v7.9c0 .9-.7 1.6-1.6 1.6H4.4c-.9 0-1.6-.7-1.6-1.6V5.2Z"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <!-- Inbox / Approvals -->
+                <svg v-else viewBox="0 0 20 20" width="18" height="18" fill="none">
+                  <path d="M4.5 10.5l3.5 3.5 7.5-8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                  <rect x="2.5" y="2.5" width="15" height="15" rx="3" stroke="currentColor" stroke-width="1.4" opacity="0.5" />
+                </svg>
+
+                <span v-if="item.alert && item.badge > 0" class="icon-rail-badge mono">
+                  {{ item.badge }}
+                </span>
+              </RouterLink>
+            </aside>
+
+            <!-- CONFIGURATION MODE LEFT SIDEBAR -->
+            <aside v-else-if="activeArea === 'config'" class="ae-sidebar" aria-label="Configuration Navigation">
+              <div class="sidebar-top-row">
+                <span class="overline" style="padding-left: 8px">
+                  Configuration
+                </span>
+              </div>
+
+              <nav class="sidebar-nav">
+                <RouterLink
+                  v-for="item in configNavItems"
+                  :key="item.path"
+                  :to="item.path"
+                  class="nav-link"
+                  :class="{ 'nav-link--active': isNavItemActive(item.path) }"
+                  @pointerenter="prefetchRoutePath(item.path)"
+                  @click="beginNav(item.path)"
+                >
+                  <span class="nav-icon" aria-hidden="true">
+                    <svg v-if="item.key === 'overview'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <rect x="3" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                      <rect x="11" y="3" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                      <rect x="3" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                      <rect x="11" y="11" width="6" height="6" rx="1.4" stroke="currentColor" stroke-width="1.5" />
+                    </svg>
+                    <svg v-else-if="item.key === 'usage'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <rect x="2.5" y="4" width="15" height="4" rx="2" stroke="currentColor" stroke-width="1.5" />
+                      <path d="M8 4v4M13 4v4" stroke="currentColor" stroke-width="1.4" />
+                      <path d="M3.5 13.5h13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.45" />
+                      <path d="M3.5 13.5h8.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                      <path d="M3.5 16.5h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.7" />
+                    </svg>
+                    <svg v-else-if="item.key === 'infra'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <rect x="3" y="3.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
+                      <rect x="3" y="11.5" width="14" height="5" rx="1.3" stroke="currentColor" stroke-width="1.5" />
+                      <circle cx="6.2" cy="6" r="1" fill="currentColor" />
+                      <circle cx="6.2" cy="14" r="1" fill="currentColor" />
+                    </svg>
+                    <svg v-else-if="item.key === 'agents'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" stroke-width="1.5" />
+                      <path d="M6.5 8.5l2.2 1.8-2.2 1.8M10.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <svg v-else-if="item.key === 'integrations'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <circle cx="7" cy="10" r="3.2" stroke="currentColor" stroke-width="1.5" />
+                      <path d="M10.2 10H17M14.5 10v2.5M17 10v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                    </svg>
+                    <svg v-else-if="item.key === 'tools'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <path
+                        d="M10 2.8l6 2.4v4.6c0 3.7-2.5 6.4-6 7.5-3.5-1.1-6-3.8-6-7.5V5.2l6-2.4Z"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <svg v-else-if="item.key === 'appearance'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="1.5" />
+                      <path d="M10 3v14" stroke="currentColor" stroke-width="1.4" opacity="0.55" />
+                      <circle cx="7" cy="8" r="1.2" fill="currentColor" />
+                      <circle cx="13" cy="8" r="1.2" fill="currentColor" />
+                      <circle cx="13" cy="12" r="1.2" fill="currentColor" />
+                    </svg>
+                    <svg v-else-if="item.key === 'updates'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <path
+                        d="M15.6 10a5.6 5.6 0 1 1-1.65-3.95L16 8M16 4.2V8h-3.8"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <svg v-else-if="item.key === 'developer'" viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <path
+                        d="M7 6.5 3.5 10 7 13.5M13 6.5 16.5 10 13 13.5M11.2 4.5 8.8 15.5"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <svg v-else viewBox="0 0 20 20" width="17" height="17" fill="none">
+                      <circle cx="10" cy="10" r="2.7" stroke="currentColor" stroke-width="1.5" />
+                      <path
+                        d="M10 3v2M10 15v2M3 10h2M15 10h2M5.1 5.1l1.4 1.4M13.5 13.5l1.4 1.4M14.9 5.1l-1.4 1.4M6.5 13.5l-1.4 1.4"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linecap="round"
+                      />
+                    </svg>
+                  </span>
+
+                  <span class="nav-label">{{ item.label }}</span>
+                  <span
+                    v-if="item.alert && item.badge > 0"
+                    class="nav-badge nav-badge--alert mono"
+                  >
+                    {{ item.badge }}
+                  </span>
+                </RouterLink>
+              </nav>
+            </aside>
+
+            <main class="ae-content" :class="{ 'ae-content--flush': isFullBleedContent }">
+              <div :class="isFullBleedContent ? 'flush-inner' : 'ae-content-inner'">
+                <RouterView v-slot="{ Component, route: viewRoute }">
+                  <Transition
+                    :name="isMobileShell ? mobilePageTransition : undefined"
+                    :css="isMobileShell"
+                    :mode="isMobileShell ? 'out-in' : undefined"
+                  >
+                    <KeepAlive :max="24">
+                      <component :is="Component" :key="String(viewRoute.name || viewRoute.path)" />
+                    </KeepAlive>
+                  </Transition>
+                </RouterView>
+              </div>
+            </main>
+          </div>
         </div>
-      </main>
-    </div>
       </template>
     </div>
 
@@ -2279,11 +2261,18 @@ function cancelOAuthFlow() {
   flex-shrink: 0;
 }
 
-/* ---- DASHBOARD & SPECFLOW SHELLS ---- */
-.dashboard-shell,
-.specflow-shell {
+/* ---- UNIFIED APP SHELL & AREA LAYOUTS ---- */
+.app-shell {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.dashboard-shell,
+.specflow-shell {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 /* ---- WORK SHELL (Persistent Project Tabs + Maximum FOV slim 52px icon rail) ---- */
@@ -2418,8 +2407,10 @@ function cancelOAuthFlow() {
 .config-shell {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   display: grid;
   grid-template-columns: 216px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
 }
 
 .ae-sidebar {

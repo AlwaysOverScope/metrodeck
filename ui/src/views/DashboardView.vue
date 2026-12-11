@@ -1245,7 +1245,10 @@ async function handleFullRefresh() {
   }
 }
 
+let isDashboardActive = true;
+
 function onGlobalKeydown(e: KeyboardEvent) {
+  if (!isDashboardActive) return;
   const tag = (e.target as HTMLElement | null)?.tagName;
   if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
     e.preventDefault();
@@ -1299,15 +1302,19 @@ onMounted(() => {
 });
 
 onActivated(() => {
+  isDashboardActive = true;
   startDashboardTimers();
   void refreshVisibleSnippets(false);
+  void fetchAllGitStatuses();
 });
 
 onDeactivated(() => {
+  isDashboardActive = false;
   stopDashboardTimers();
 });
 
 onUnmounted(() => {
+  isDashboardActive = false;
   stopDashboardTimers();
   window.removeEventListener('keydown', onGlobalKeydown);
   window.removeEventListener('click', onDocClick);
@@ -1315,12 +1322,18 @@ onUnmounted(() => {
 
 watch(
   () => app.projects.map((p) => p.id).join(','),
-  () => void fetchAllGitStatuses()
+  () => {
+    if (!isDashboardActive) return;
+    void fetchAllGitStatuses();
+  }
 );
 
 watch(
   () => displayedAgents.value.map((a) => a.entityId).join(','),
-  () => void refreshVisibleSnippets(false)
+  () => {
+    if (!isDashboardActive) return;
+    void refreshVisibleSnippets(false);
+  }
 );
 
 const criticalBannerItems = computed(() => {

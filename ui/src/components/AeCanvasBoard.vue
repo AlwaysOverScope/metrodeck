@@ -2497,6 +2497,7 @@ function hasExternalDialogOpen(): boolean {
 
 function onKeyDown(e: KeyboardEvent) {
   if (e.defaultPrevented) return;
+  if (!stageRef.value?.isConnected) return;
   if (props.embedded && !stageActive.value) return;
   if (hasExternalDialogOpen()) return;
   const typing = isTypingElement(e.target);
