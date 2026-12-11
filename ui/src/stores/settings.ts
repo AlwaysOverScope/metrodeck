@@ -39,6 +39,7 @@ export type MonoFontId =
   | 'system-mono';
 export type VoiceHotkeyMode = 'hold' | 'toggle';
 export type ProjectSwitcherMode = 'tabs' | 'dropdown';
+export type CollabEndpointMode = 'daemon' | 'relay';
 
 export interface UiFontMeta {
   id: UiFontId;
@@ -315,6 +316,12 @@ interface PersistedSettings {
   activeBranchName?: string | null;
   activeBranchMode?: string | null;
   branchReturnServerUrl?: string | null;
+  /** Optional WebSocket Realtime Collaboration overlay (live drafts, notes presence, org rooms) */
+  collabEnabled?: boolean;
+  collabEndpointMode?: CollabEndpointMode;
+  collabRelayUrl?: string;
+  collabDraftSync?: boolean;
+  collabNoteLiveSync?: boolean;
 }
 
 const STORAGE_KEY = 'metrodeck_settings_v1';
@@ -378,6 +385,11 @@ function loadInitialSettings(): PersistedSettings {
     activeBranchName: null,
     activeBranchMode: null,
     branchReturnServerUrl: null,
+    collabEnabled: true,
+    collabEndpointMode: 'daemon',
+    collabRelayUrl: '',
+    collabDraftSync: true,
+    collabNoteLiveSync: true,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -476,6 +488,11 @@ function loadInitialSettings(): PersistedSettings {
       lastSeenWhatsNewVersion:
         typeof parsed.lastSeenWhatsNewVersion === 'string' ? parsed.lastSeenWhatsNewVersion : null,
       whatsNewOptOut: Boolean(parsed.whatsNewOptOut),
+      collabEnabled: parsed.collabEnabled !== false,
+      collabEndpointMode: parsed.collabEndpointMode === 'relay' ? 'relay' : 'daemon',
+      collabRelayUrl: typeof parsed.collabRelayUrl === 'string' ? parsed.collabRelayUrl.trim() : '',
+      collabDraftSync: parsed.collabDraftSync !== false,
+      collabNoteLiveSync: parsed.collabNoteLiveSync !== false,
     };
   } catch {
     return defaults;
@@ -524,6 +541,11 @@ export const useSettingsStore = defineStore('settings', () => {
   const activeBranchName = ref<string | null>(initial.activeBranchName ?? null);
   const activeBranchMode = ref<string | null>(initial.activeBranchMode ?? null);
   const branchReturnServerUrl = ref<string | null>(initial.branchReturnServerUrl ?? null);
+  const collabEnabled = ref<boolean>(initial.collabEnabled !== false);
+  const collabEndpointMode = ref<CollabEndpointMode>(initial.collabEndpointMode ?? 'daemon');
+  const collabRelayUrl = ref<string>(initial.collabRelayUrl ?? '');
+  const collabDraftSync = ref<boolean>(initial.collabDraftSync !== false);
+  const collabNoteLiveSync = ref<boolean>(initial.collabNoteLiveSync !== false);
 
   async function applyUiZoom(scale: number = uiZoom.value) {
     const safe = clampUiZoom(scale);
@@ -677,6 +699,11 @@ export const useSettingsStore = defineStore('settings', () => {
         activeBranchName: activeBranchName.value,
         activeBranchMode: activeBranchMode.value,
         branchReturnServerUrl: branchReturnServerUrl.value,
+        collabEnabled: collabEnabled.value,
+        collabEndpointMode: collabEndpointMode.value,
+        collabRelayUrl: collabRelayUrl.value,
+        collabDraftSync: collabDraftSync.value,
+        collabNoteLiveSync: collabNoteLiveSync.value,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
@@ -751,6 +778,11 @@ export const useSettingsStore = defineStore('settings', () => {
       activeBranchName,
       activeBranchMode,
       branchReturnServerUrl,
+      collabEnabled,
+      collabEndpointMode,
+      collabRelayUrl,
+      collabDraftSync,
+      collabNoteLiveSync,
     ],
     () => {
       persist();
@@ -1005,6 +1037,11 @@ export const useSettingsStore = defineStore('settings', () => {
     activeBranchName,
     activeBranchMode,
     branchReturnServerUrl,
+    collabEnabled,
+    collabEndpointMode,
+    collabRelayUrl,
+    collabDraftSync,
+    collabNoteLiveSync,
     setUseAcpMode,
     toggleUseAcpMode,
     setDeveloperMode,

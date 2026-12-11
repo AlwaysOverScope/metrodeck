@@ -1,0 +1,354 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Role of a participant inside a realtime collaboration scope.
+/// Enforced server-side via `CollabAuthorizer` (read-only `Viewer` cannot mutate drafts or notes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollabRole {
+    Owner,
+    Admin,
+    Editor,
+    Viewer,
+}
+
+impl Default for CollabRole {
+    fn default() -> Self {
+        Self::Owner
+    }
+}
+
+impl CollabRole {
+    pub fn can_write(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin | Self::Editor)
+    }
+}
+
+/// Tenant boundary isolating rooms across Personal single-user setups and multi-user Teams/Orgs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CollabScope {
+    Personal {
+        profile_id: String,
+    },
+    Org {
+        org_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
+    },
+}
+
+impl CollabScope {
+    /// Canonical partition key used by the hub so rooms can never cross tenant boundaries.
+    pub fn partition_key(&self) -> String {
+        match self {
+            Self::Personal { profile_id } => format!("personal:{profile_id}"),
+            Self::Org {
+                org_id,
+                workspace_id,
+            } => match workspace_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(ws) => format!("org:{org_id}:ws:{ws}"),
+                None => format!("org:{org_id}"),
+            },
+        }
+    }
+}
+
+/// Verified participant descriptor attached to presence, live drafts, and note updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabActor {
+    /// Stable user identity (OIDC `sub` when authenticated, or `profile_id` in personal mode).
+    /// Same `user_id` across two devices enables live prompt mirroring; different `user_id`s
+    /// render non-destructive teammate previews.
+    pub user_id: String,
+    /// Per-device / per-tab client identifier.
+    pub client_id: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    pub device_name: String,
+    /// `"desktop"` | `"web"` | `"android"`
+    pub platform: String,
+    #[serde(default)]
+    pub role: CollabRole,
+}
+
+/// Daemon-side configuration for the optional WebSocket collaboration overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabConfig {
+    /// Master switch allowing clients to attach to `/api/v1/collab/ws`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Sync half-typed prompt drafts across the user's devices (and preview teammate drafts in orgs).
+    #[serde(default = "default_true")]
+    pub allow_draft_sync: bool,
+    /// Broadcast live note presence, cursors, buffers, and durable save notifications.
+    #[serde(default = "default_true")]
+    pub allow_note_live_sync: bool,
+    /// Broadcast workspace/session/note viewing presence.
+    #[serde(default = "default_true")]
+    pub allow_presence: bool,
+    /// Optional organization tenant ID (inherits `StorageBackendConfig.org_id` when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    /// Optional workspace sub-scope inside an organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Optional peer daemon or realtime relay URL (`ws://`, `wss://`, `http://`, `https://`)
+    /// recommended to standalone clients that want cross-machine live collaboration without
+    /// sharing a single daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// Upper bound on concurrent peers per room.
+    #[serde(default = "default_max_peers")]
+    pub max_peers_per_room: usize,
+    /// Maximum serialized byte size of an incoming collab frame.
+    #[serde(default = "default_max_payload_bytes")]
+    pub max_payload_bytes: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_peers() -> usize {
+    32
+}
+
+fn default_max_payload_bytes() -> usize {
+    262_144
+}
+
+impl Default for CollabConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_draft_sync: true,
+            allow_note_live_sync: true,
+            allow_presence: true,
+            org_id: None,
+            workspace_id: None,
+            relay_url: None,
+            max_peers_per_room: default_max_peers(),
+            max_payload_bytes: default_max_payload_bytes(),
+        }
+    }
+}
+
+/// Request payload for `PUT /api/v1/collab/config`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateCollabConfigRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_draft_sync: Option<bool>,
+    #[serde(default)]
+    pub allow_note_live_sync: Option<bool>,
+    #[serde(default)]
+    pub allow_presence: Option<bool>,
+    #[serde(default)]
+    pub org_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+}
+
+/// Active presence of a single connected device inside a room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabPresenceEntry {
+    pub actor: CollabActor,
+    pub room_id: String,
+    /// `"viewing"` | `"typing"` | `"editing"` | `"idle"`
+    pub activity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_col: Option<u32>,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+/// Ephemeral prompt composer draft state synced inside a `draft:<project_id>:<session_key>` room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabDraftState {
+    pub room_id: String,
+    pub project_id: String,
+    pub session_key: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_end: Option<u32>,
+    /// Monotonic Lamport clock per room/user to prevent echo loops and stale overwrites.
+    pub version: u64,
+    pub updated_by: CollabActor,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Ephemeral live editing overlay for a data-synced note (`note:<project_id>:<rel_path>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabNoteLiveState {
+    pub room_id: String,
+    pub project_id: String,
+    pub rel_path: String,
+    /// Durable note version that this live buffer is derived from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_col: Option<u32>,
+    pub revision: u64,
+    #[serde(default)]
+    pub dirty: bool,
+    pub updated_by: CollabActor,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Summary returned by `GET /api/v1/collab/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollabStatusResponse {
+    pub ok: bool,
+    pub config: CollabConfig,
+    pub scope: CollabScope,
+    pub active_connections: usize,
+    pub active_rooms: usize,
+    pub peers: Vec<CollabActor>,
+}
+
+/// Client -> Server WebSocket frames on `/api/v1/collab/ws`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CollabClientFrame {
+    Hello {
+        client_id: String,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        device_name: Option<String>,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
+        org_id: Option<String>,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    Join {
+        room_id: String,
+    },
+    Leave {
+        room_id: String,
+    },
+    Presence {
+        room_id: String,
+        activity: String,
+        #[serde(default)]
+        cursor_line: Option<u32>,
+        #[serde(default)]
+        cursor_col: Option<u32>,
+    },
+    DraftUpdate {
+        room_id: String,
+        project_id: String,
+        session_key: String,
+        text: String,
+        #[serde(default)]
+        cursor_start: Option<u32>,
+        #[serde(default)]
+        cursor_end: Option<u32>,
+        version: u64,
+    },
+    DraftClear {
+        room_id: String,
+        project_id: String,
+        session_key: String,
+        version: u64,
+    },
+    NoteLiveUpdate {
+        room_id: String,
+        project_id: String,
+        rel_path: String,
+        #[serde(default)]
+        base_version: Option<u64>,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        cursor_line: Option<u32>,
+        #[serde(default)]
+        cursor_col: Option<u32>,
+        revision: u64,
+        #[serde(default)]
+        dirty: bool,
+    },
+    NotePersisted {
+        room_id: String,
+        project_id: String,
+        rel_path: String,
+        persisted_version: u64,
+        #[serde(default)]
+        content_hash: Option<String>,
+    },
+    Ping {
+        ts: i64,
+    },
+}
+
+/// Server -> Client WebSocket frames on `/api/v1/collab/ws`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CollabServerFrame {
+    Welcome {
+        server_instance_id: String,
+        scope: CollabScope,
+        actor: CollabActor,
+        config: CollabConfig,
+        connected_peers: usize,
+    },
+    RoomSnapshot {
+        room_id: String,
+        peers: Vec<CollabPresenceEntry>,
+        drafts: Vec<CollabDraftState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<CollabNoteLiveState>,
+    },
+    PresenceUpdate {
+        room_id: String,
+        peer: CollabPresenceEntry,
+    },
+    PeerLeft {
+        room_id: String,
+        client_id: String,
+        user_id: String,
+    },
+    DraftBroadcast {
+        draft: CollabDraftState,
+    },
+    DraftCleared {
+        room_id: String,
+        project_id: String,
+        session_key: String,
+        version: u64,
+        cleared_by: CollabActor,
+    },
+    NoteLiveBroadcast {
+        note: CollabNoteLiveState,
+    },
+    NotePersistedBroadcast {
+        room_id: String,
+        project_id: String,
+        rel_path: String,
+        persisted_version: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_hash: Option<String>,
+        saved_by: CollabActor,
+    },
+    Pong {
+        ts: i64,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}

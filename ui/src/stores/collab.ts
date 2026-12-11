@@ -1,0 +1,467 @@
+import { defineStore } from 'pinia';
+import { ref, watch } from 'vue';
+import type {
+  CollabActor,
+  CollabConfig,
+  CollabDraftState,
+  CollabNoteLiveState,
+  CollabPresenceEntry,
+  CollabScope,
+  CollabStatusResponse,
+  UpdateCollabConfigRequest,
+} from '@/types/protocol';
+import { AeApiClient } from '@/services/api';
+import { isAndroidNativeApp } from '@/services/androidBridge';
+import {
+  RealtimeCollabClient,
+  type CollabConnectionState,
+} from '@/services/collabClient';
+import { isTauriRuntime } from '@/services/tauriBridge';
+import { useAppStore } from './app';
+import { useSettingsStore } from './settings';
+
+type DraftHandler = (draft: CollabDraftState) => void;
+type DraftClearHandler = (payload: {
+  roomId: string;
+  projectId: string;
+  sessionKey: string;
+  version: number;
+  clearedBy: CollabActor;
+}) => void;
+type NoteLiveHandler = (note: CollabNoteLiveState) => void;
+type NotePersistedHandler = (payload: {
+  roomId: string;
+  projectId: string;
+  relPath: string;
+  persistedVersion: number;
+  contentHash?: string | null;
+  savedBy: CollabActor;
+}) => void;
+
+export const useCollabStore = defineStore('collab', () => {
+  const settings = useSettingsStore();
+  const app = useAppStore();
+
+  const connectionState = ref<CollabConnectionState>(
+    settings.collabEnabled ? 'offline' : 'disabled'
+  );
+  const scope = ref<CollabScope | null>(null);
+  const selfActor = ref<CollabActor | null>(null);
+  const daemonConfig = ref<CollabConfig | null>(null);
+  const daemonStatus = ref<CollabStatusResponse | null>(null);
+  const connectedPeers = ref<number>(0);
+  const lastError = ref<string | null>(null);
+
+  const roomPeers = ref<Record<string, CollabPresenceEntry[]>>({});
+  const roomDrafts = ref<Record<string, Record<string, CollabDraftState>>>({});
+  const roomNotes = ref<Record<string, CollabNoteLiveState | null>>({});
+
+  const draftListeners = new Map<string, Set<DraftHandler>>();
+  const draftClearListeners = new Map<string, Set<DraftClearHandler>>();
+  const noteLiveListeners = new Map<string, Set<NoteLiveHandler>>();
+  const notePersistedListeners = new Map<string, Set<NotePersistedHandler>>();
+
+  const api = new AeApiClient(() => ({
+    baseUrl: settings.serverUrl,
+    authToken: settings.authToken,
+  }));
+
+  function detectDeviceName(): string {
+    const tsHost = app.localInfra?.tailscale?.dns_name?.split('.')[0]?.trim();
+    if (tsHost) return tsHost;
+    if (isAndroidNativeApp()) return 'Android';
+    if (typeof navigator !== 'undefined') {
+      const ua = navigator.userAgent || '';
+      if (/Macintosh|Mac OS/i.test(ua)) return 'Mac';
+      if (/Windows/i.test(ua)) return 'Windows PC';
+      if (/Linux/i.test(ua)) return 'Linux PC';
+    }
+    return isTauriRuntime() ? 'Desktop' : 'Browser';
+  }
+
+  function detectPlatform(): 'desktop' | 'web' | 'android' {
+    if (isAndroidNativeApp()) return 'android';
+    return isTauriRuntime() ? 'desktop' : 'web';
+  }
+
+  function isDeviceOffline(): boolean {
+    if (settings.simulatedOffline) return true;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+    return false;
+  }
+
+  function upsertPeer(roomId: string, peer: CollabPresenceEntry) {
+    const existing = roomPeers.value[roomId] ?? [];
+    const filtered = existing.filter((p) => p.actor.client_id !== peer.actor.client_id);
+    roomPeers.value = {
+      ...roomPeers.value,
+      [roomId]: [...filtered, peer],
+    };
+  }
+
+  function removePeer(roomId: string, clientId: string) {
+    const existing = roomPeers.value[roomId];
+    if (!existing) return;
+    roomPeers.value = {
+      ...roomPeers.value,
+      [roomId]: existing.filter((p) => p.actor.client_id !== clientId),
+    };
+  }
+
+  function notifyDraft(draft: CollabDraftState) {
+    const curRoom = { ...(roomDrafts.value[draft.room_id] ?? {}) };
+    if (draft.text) {
+      curRoom[draft.updated_by.user_id] = draft;
+    } else {
+      delete curRoom[draft.updated_by.user_id];
+    }
+    roomDrafts.value = { ...roomDrafts.value, [draft.room_id]: curRoom };
+
+    const set = draftListeners.get(draft.room_id);
+    if (set) {
+      for (const fn of set) {
+        try {
+          fn(draft);
+        } catch {
+          // ignore listener failure
+        }
+      }
+    }
+  }
+
+  function notifyNoteLive(note: CollabNoteLiveState) {
+    roomNotes.value = { ...roomNotes.value, [note.room_id]: note };
+    const set = noteLiveListeners.get(note.room_id);
+    if (set) {
+      for (const fn of set) {
+        try {
+          fn(note);
+        } catch {
+          // ignore listener failure
+        }
+      }
+    }
+  }
+
+  const client = new RealtimeCollabClient({
+    isEnabled: () => settings.collabEnabled,
+    isOffline: isDeviceOffline,
+    getMode: () => settings.collabEndpointMode,
+    getServerUrl: () => settings.serverUrl,
+    getCustomRelayUrl: () => settings.collabRelayUrl,
+    getAuthToken: () => settings.authToken,
+    getIdentity: () => ({
+      clientId: settings.clientId,
+      displayName:
+        app.accountProfile?.display_name ||
+        settings.operatorName ||
+        'Operator',
+      deviceName: detectDeviceName(),
+      platform: detectPlatform(),
+      orgId:
+        daemonConfig.value?.org_id ??
+        app.storageStatus?.config?.org_id ??
+        null,
+      workspaceId: daemonConfig.value?.workspace_id ?? null,
+    }),
+    onStateChange: (next, info) => {
+      connectionState.value = next;
+      if (info?.scope !== undefined) scope.value = info.scope;
+      if (info?.actor !== undefined) selfActor.value = info.actor;
+      if (info?.config !== undefined) daemonConfig.value = info.config;
+      if (typeof info?.connectedPeers === 'number') {
+        connectedPeers.value = info.connectedPeers;
+      }
+      lastError.value = info?.error ?? null;
+      if (next === 'disabled' || next === 'offline') {
+        roomPeers.value = {};
+      }
+    },
+    onRoomSnapshot: ({ roomId, peers, drafts, note }) => {
+      roomPeers.value = { ...roomPeers.value, [roomId]: peers };
+      const draftMap: Record<string, CollabDraftState> = {};
+      for (const d of drafts) {
+        draftMap[d.updated_by.user_id] = d;
+      }
+      roomDrafts.value = { ...roomDrafts.value, [roomId]: draftMap };
+      for (const d of drafts) {
+        const set = draftListeners.get(roomId);
+        if (set) {
+          for (const fn of set) {
+            try {
+              fn(d);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+      if (note) {
+        notifyNoteLive(note);
+      }
+    },
+    onPresenceUpdate: (roomId, peer) => {
+      upsertPeer(roomId, peer);
+    },
+    onPeerLeft: (roomId, clientId) => {
+      removePeer(roomId, clientId);
+    },
+    onDraftBroadcast: (draft) => {
+      notifyDraft(draft);
+    },
+    onDraftCleared: (payload) => {
+      const curRoom = { ...(roomDrafts.value[payload.roomId] ?? {}) };
+      delete curRoom[payload.clearedBy.user_id];
+      roomDrafts.value = { ...roomDrafts.value, [payload.roomId]: curRoom };
+      const set = draftClearListeners.get(payload.roomId);
+      if (set) {
+        for (const fn of set) {
+          try {
+            fn(payload);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    },
+    onNoteLiveBroadcast: (note) => {
+      notifyNoteLive(note);
+    },
+    onNotePersistedBroadcast: (payload) => {
+      const set = notePersistedListeners.get(payload.roomId);
+      if (set) {
+        for (const fn of set) {
+          try {
+            fn(payload);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    },
+  });
+
+  let onlineListenersBound = false;
+  function handleNetworkChange() {
+    client.reconcileConnection(true);
+  }
+
+  function start() {
+    if (!onlineListenersBound && typeof window !== 'undefined') {
+      onlineListenersBound = true;
+      window.addEventListener('online', handleNetworkChange);
+      window.addEventListener('offline', handleNetworkChange);
+    }
+    client.start();
+  }
+
+  function stop() {
+    if (onlineListenersBound && typeof window !== 'undefined') {
+      onlineListenersBound = false;
+      window.removeEventListener('online', handleNetworkChange);
+      window.removeEventListener('offline', handleNetworkChange);
+    }
+    client.stop();
+  }
+
+  function reconnectNow() {
+    client.reconcileConnection(true);
+  }
+
+  watch(
+    [
+      () => settings.collabEnabled,
+      () => settings.collabEndpointMode,
+      () => settings.collabRelayUrl,
+      () => settings.serverUrl,
+      () => settings.authToken,
+      () => settings.simulatedOffline,
+    ],
+    () => {
+      client.reconcileConnection(true);
+    }
+  );
+
+  function joinRoom(roomId: string): () => void {
+    return client.joinRoom(roomId);
+  }
+
+  function onDraftUpdate(roomId: string, fn: DraftHandler): () => void {
+    let set = draftListeners.get(roomId);
+    if (!set) {
+      set = new Set();
+      draftListeners.set(roomId, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+      if (set && set.size === 0) draftListeners.delete(roomId);
+    };
+  }
+
+  function onDraftClear(roomId: string, fn: DraftClearHandler): () => void {
+    let set = draftClearListeners.get(roomId);
+    if (!set) {
+      set = new Set();
+      draftClearListeners.set(roomId, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+      if (set && set.size === 0) draftClearListeners.delete(roomId);
+    };
+  }
+
+  function onNoteLiveUpdate(roomId: string, fn: NoteLiveHandler): () => void {
+    let set = noteLiveListeners.get(roomId);
+    if (!set) {
+      set = new Set();
+      noteLiveListeners.set(roomId, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+      if (set && set.size === 0) noteLiveListeners.delete(roomId);
+    };
+  }
+
+  function onNotePersisted(roomId: string, fn: NotePersistedHandler): () => void {
+    let set = notePersistedListeners.get(roomId);
+    if (!set) {
+      set = new Set();
+      notePersistedListeners.set(roomId, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+      if (set && set.size === 0) notePersistedListeners.delete(roomId);
+    };
+  }
+
+  function publishDraftUpdate(payload: {
+    roomId: string;
+    projectId: string;
+    sessionKey: string;
+    text: string;
+    cursorStart?: number | null;
+    cursorEnd?: number | null;
+    version: number;
+  }) {
+    if (!settings.collabEnabled || !settings.collabDraftSync) return;
+    client.sendDraftUpdate(payload);
+  }
+
+  function publishDraftClear(payload: {
+    roomId: string;
+    projectId: string;
+    sessionKey: string;
+    version: number;
+  }) {
+    if (!settings.collabEnabled || !settings.collabDraftSync) return;
+    client.sendDraftClear(payload);
+  }
+
+  function publishNoteLiveUpdate(payload: {
+    roomId: string;
+    projectId: string;
+    relPath: string;
+    baseVersion?: number | null;
+    content?: string | null;
+    cursorLine?: number | null;
+    cursorCol?: number | null;
+    revision: number;
+    dirty: boolean;
+  }) {
+    if (!settings.collabEnabled || !settings.collabNoteLiveSync) return;
+    client.sendNoteLiveUpdate(payload);
+  }
+
+  function publishNotePersisted(payload: {
+    roomId: string;
+    projectId: string;
+    relPath: string;
+    persistedVersion: number;
+    contentHash?: string | null;
+  }) {
+    if (!settings.collabEnabled || !settings.collabNoteLiveSync) return;
+    client.sendNotePersisted(payload);
+  }
+
+  function publishPresence(
+    roomId: string,
+    activity: string,
+    cursorLine?: number | null,
+    cursorCol?: number | null
+  ) {
+    if (!settings.collabEnabled) return;
+    client.sendPresence(roomId, activity, cursorLine, cursorCol);
+  }
+
+  function getOtherPeersInRoom(roomId: string): CollabPresenceEntry[] {
+    const list = roomPeers.value[roomId] ?? [];
+    return list.filter((p) => p.actor.client_id !== settings.clientId);
+  }
+
+  function getTeammateDraftsInRoom(roomId: string): CollabDraftState[] {
+    const map = roomDrafts.value[roomId];
+    if (!map) return [];
+    const myUserId = selfActor.value?.user_id;
+    return Object.values(map).filter(
+      (d) =>
+        d.text.trim().length > 0 &&
+        d.updated_by.client_id !== settings.clientId &&
+        (!myUserId || d.updated_by.user_id !== myUserId)
+    );
+  }
+
+  async function refreshDaemonCollabStatus(): Promise<CollabStatusResponse | null> {
+    try {
+      const res = await api.getCollabStatus();
+      daemonStatus.value = res;
+      daemonConfig.value = res.config;
+      scope.value = res.scope;
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
+  async function saveDaemonCollabConfig(req: UpdateCollabConfigRequest) {
+    const res = await api.updateCollabConfig(req);
+    daemonConfig.value = res.config;
+    scope.value = res.scope;
+    await refreshDaemonCollabStatus();
+    client.reconcileConnection(true);
+    return res;
+  }
+
+  return {
+    connectionState,
+    scope,
+    selfActor,
+    daemonConfig,
+    daemonStatus,
+    connectedPeers,
+    lastError,
+    roomPeers,
+    roomDrafts,
+    roomNotes,
+    start,
+    stop,
+    reconnectNow,
+    joinRoom,
+    onDraftUpdate,
+    onDraftClear,
+    onNoteLiveUpdate,
+    onNotePersisted,
+    publishDraftUpdate,
+    publishDraftClear,
+    publishNoteLiveUpdate,
+    publishNotePersisted,
+    publishPresence,
+    getOtherPeersInRoom,
+    getTeammateDraftsInRoom,
+    refreshDaemonCollabStatus,
+    saveDaemonCollabConfig,
+  };
+});

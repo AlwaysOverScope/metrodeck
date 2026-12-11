@@ -2614,4 +2614,22 @@ export class AeApiClient {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.request(`/api/v1/infra-leases/audit${suffix}`);
   }
+
+  // Optional WebSocket Realtime Collaboration status & config
+  async getCollabStatus(): Promise<import('@/types/protocol').CollabStatusResponse> {
+    return this.request('/api/v1/collab/status');
+  }
+
+  async updateCollabConfig(
+    req: import('@/types/protocol').UpdateCollabConfigRequest
+  ): Promise<{
+    ok: boolean;
+    config: import('@/types/protocol').CollabConfig;
+    scope: import('@/types/protocol').CollabScope;
+  }> {
+    return this.request('/api/v1/collab/config', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    });
+  }
 }

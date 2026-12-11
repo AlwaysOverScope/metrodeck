@@ -2,7 +2,14 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore, type QueuedPromptItem } from '@/stores/app';
+import { useCollabStore } from '@/stores/collab';
 import { useSettingsStore } from '@/stores/settings';
+import {
+  formatCollaboratorLabel,
+  makeDraftRoomId,
+  reconcileIncomingDraft,
+  reconcileIncomingDraftClear,
+} from '@/utils/collabReconcile';
 import { durableStorage } from '@/services/storage';
 import {
   formatCompactDuration,
@@ -158,6 +165,7 @@ import AeProjectGitFields, {
 
 const app = useAppStore();
 const settings = useSettingsStore();
+const collab = useCollabStore();
 const route = useRoute();
 const router = useRouter();
 
@@ -5099,6 +5107,16 @@ function flushDraftSync(
     // ignore storage quota errors
   }
   void durableStorage.saveDraft(`work:${sessionKey}`, text);
+  if (opts?.forceClear && !text && activeCollabDraftRoom.value) {
+    const nextVer = (collabDraftVersions[sessionKey] ?? 0) + 1;
+    collabDraftVersions[sessionKey] = nextVer;
+    collab.publishDraftClear({
+      roomId: activeCollabDraftRoom.value,
+      projectId: activeProject.value?.id ?? 'global',
+      sessionKey,
+      version: nextVer,
+    });
+  }
 }
 
 function flushCurrentDraft() {
@@ -5203,8 +5221,154 @@ watch(promptText, (val) => {
     } catch {
       // ignore storage quota errors
     }
-    void durableStorage.saveDraft(idbKey, val);
+  void durableStorage.saveDraft(idbKey, val);
   }, 200);
+  scheduleCollabDraftPublish(sessionKey, val);
+});
+
+// --- Optional WebSocket Realtime Collaboration (Live Cross-Device Prompt Drafts & Presence) ---
+const activeCollabDraftRoom = ref<string | null>(null);
+const collabDraftVersions: Record<string, number> = {};
+const collabMirrorSourceLabel = ref<string | null>(null);
+let collabMirrorClearTimer: ReturnType<typeof setTimeout> | null = null;
+let collabDraftPublishTimer: ReturnType<typeof setTimeout> | null = null;
+let leaveCollabDraftRoom: (() => void) | null = null;
+let unsubCollabDraftUpdate: (() => void) | null = null;
+let unsubCollabDraftClear: (() => void) | null = null;
+
+const collabDraftPeers = computed(() =>
+  activeCollabDraftRoom.value ? collab.getOtherPeersInRoom(activeCollabDraftRoom.value) : []
+);
+
+const collabTeammateDrafts = computed(() =>
+  activeCollabDraftRoom.value ? collab.getTeammateDraftsInRoom(activeCollabDraftRoom.value) : []
+);
+
+function detachCollabDraftRoom() {
+  if (collabDraftPublishTimer) {
+    clearTimeout(collabDraftPublishTimer);
+    collabDraftPublishTimer = null;
+  }
+  if (collabMirrorClearTimer) {
+    clearTimeout(collabMirrorClearTimer);
+    collabMirrorClearTimer = null;
+  }
+  unsubCollabDraftUpdate?.();
+  unsubCollabDraftUpdate = null;
+  unsubCollabDraftClear?.();
+  unsubCollabDraftClear = null;
+  leaveCollabDraftRoom?.();
+  leaveCollabDraftRoom = null;
+  activeCollabDraftRoom.value = null;
+  collabMirrorSourceLabel.value = null;
+}
+
+function attachCollabDraftRoom(sessionKey: string | null) {
+  detachCollabDraftRoom();
+  if (!sessionKey || sessionKey.startsWith('pending:') || !isWorkViewActive.value) return;
+  const pid = activeProject.value?.id ?? 'global';
+  const roomId = makeDraftRoomId(pid, sessionKey);
+  activeCollabDraftRoom.value = roomId;
+  leaveCollabDraftRoom = collab.joinRoom(roomId);
+  unsubCollabDraftUpdate = collab.onDraftUpdate(roomId, (incoming) => {
+    if (selectedKey.value !== sessionKey || isRecalling.value) return;
+    const res = reconcileIncomingDraft({
+      localText: promptText.value,
+      localVersion: collabDraftVersions[sessionKey] ?? 0,
+      incoming,
+      selfUserId: collab.selfActor?.user_id,
+      selfClientId: settings.clientId,
+    });
+    if (res.action === 'mirror_local') {
+      collabDraftVersions[sessionKey] = res.version;
+      draftCache[sessionKey] = res.text;
+      setDraftPreview(sessionKey, res.text);
+      hydratedDraftKey = sessionKey;
+      suppressDraftWatch = true;
+      promptText.value = res.text;
+      suppressDraftWatch = false;
+      void nextTick(() => autoResizeComposer());
+      try {
+        if (res.text) localStorage.setItem(lsDraftKey(sessionKey), res.text);
+        else localStorage.removeItem(lsDraftKey(sessionKey));
+      } catch {
+        // ignore storage quota errors
+      }
+      void durableStorage.saveDraft(`work:${sessionKey}`, res.text);
+      collabMirrorSourceLabel.value = formatCollaboratorLabel(res.actor, collab.selfActor?.user_id);
+      if (collabMirrorClearTimer) clearTimeout(collabMirrorClearTimer);
+      collabMirrorClearTimer = setTimeout(() => {
+        collabMirrorSourceLabel.value = null;
+      }, 4500);
+    }
+  });
+  unsubCollabDraftClear = collab.onDraftClear(roomId, (payload) => {
+    if (selectedKey.value !== sessionKey || isRecalling.value) return;
+    const res = reconcileIncomingDraftClear({
+      localVersion: collabDraftVersions[sessionKey] ?? 0,
+      incomingVersion: payload.version,
+      clearedByUserId: payload.clearedBy.user_id,
+      clearedByClientId: payload.clearedBy.client_id,
+      selfUserId: collab.selfActor?.user_id,
+      selfClientId: settings.clientId,
+    });
+    if (res.action === 'clear_local') {
+      collabDraftVersions[sessionKey] = res.version;
+      draftCache[sessionKey] = '';
+      setDraftPreview(sessionKey, '');
+      suppressDraftWatch = true;
+      promptText.value = '';
+      suppressDraftWatch = false;
+      collabMirrorSourceLabel.value = null;
+      void nextTick(() => autoResizeComposer());
+      try {
+        localStorage.removeItem(lsDraftKey(sessionKey));
+      } catch {
+        // ignore
+      }
+      void durableStorage.saveDraft(`work:${sessionKey}`, '');
+    }
+  });
+}
+
+function scheduleCollabDraftPublish(sessionKey: string, val: string) {
+  if (!settings.collabEnabled || !settings.collabDraftSync) return;
+  const roomId = activeCollabDraftRoom.value;
+  if (!roomId || sessionKey.startsWith('pending:')) return;
+  collabMirrorSourceLabel.value = null;
+  if (collabDraftPublishTimer) clearTimeout(collabDraftPublishTimer);
+  const pid = activeProject.value?.id ?? 'global';
+  collabDraftPublishTimer = setTimeout(() => {
+    collabDraftPublishTimer = null;
+    const nextVer = (collabDraftVersions[sessionKey] ?? 0) + 1;
+    collabDraftVersions[sessionKey] = nextVer;
+    const el = composerEl.value;
+    collab.publishDraftUpdate({
+      roomId,
+      projectId: pid,
+      sessionKey,
+      text: val,
+      cursorStart: typeof el?.selectionStart === 'number' ? el.selectionStart : null,
+      cursorEnd: typeof el?.selectionEnd === 'number' ? el.selectionEnd : null,
+      version: nextVer,
+    });
+  }, 80);
+}
+
+watch(
+  [selectedKey, () => activeProject.value?.id ?? 'global', isWorkViewActive],
+  ([key, , active]) => {
+    if (active && key) {
+      attachCollabDraftRoom(key);
+    } else {
+      detachCollabDraftRoom();
+    }
+  },
+  { immediate: true }
+);
+
+onUnmounted(() => {
+  detachCollabDraftRoom();
 });
 
 // --- Unified Subway-Tunnel Offline Banner ---
@@ -11757,6 +11921,42 @@ async function quickApproveSessionReview(approvalId: string) {
                 >
                   ×
                 </button>
+              </div>
+            </div>
+
+            <!-- Optional WebSocket Live Collab Indicator (Same-User Mirroring & Org Teammate Draft Previews) -->
+            <div
+              v-if="
+                settings.collabEnabled &&
+                (collabMirrorSourceLabel || collabTeammateDrafts.length > 0 || collabDraftPeers.length > 0)
+              "
+              class="t3-collab-strip"
+            >
+              <span v-if="collabMirrorSourceLabel" class="t3-collab-pill t3-collab-pill--live">
+                <span class="t3-collab-dot" aria-hidden="true" />
+                Live draft from {{ collabMirrorSourceLabel }}
+              </span>
+              <span
+                v-else-if="collabDraftPeers.length > 0 && collabTeammateDrafts.length === 0"
+                class="t3-collab-pill"
+              >
+                <span class="t3-collab-dot t3-collab-dot--idle" aria-hidden="true" />
+                {{
+                  collabDraftPeers.length === 1
+                    ? `${formatCollaboratorLabel(collabDraftPeers[0].actor, collab.selfActor?.user_id)} connected`
+                    : `${collabDraftPeers.length} devices connected`
+                }}
+              </span>
+              <div
+                v-for="td in collabTeammateDrafts"
+                :key="td.updated_by.user_id"
+                class="t3-collab-teammate"
+              >
+                <span class="t3-collab-dot" aria-hidden="true" />
+                <strong class="t3-collab-teammate__who">
+                  {{ formatCollaboratorLabel(td.updated_by, collab.selfActor?.user_id) }} drafting:
+                </strong>
+                <span class="t3-collab-teammate__text">{{ td.text }}</span>
               </div>
             </div>
 
@@ -19250,5 +19450,69 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .srs-del {
   color: #fb7185;
+}
+
+.t3-collab-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 0;
+  font-size: 11px;
+  color: var(--ae-text-muted);
+}
+
+.t3-collab-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+}
+
+.t3-collab-pill--live {
+  border-color: var(--ae-accent-border);
+  color: var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+}
+
+.t3-collab-teammate {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-secondary);
+}
+
+.t3-collab-teammate__who {
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  flex-shrink: 0;
+}
+
+.t3-collab-teammate__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t3-collab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ae-emerald-fg, #34d399);
+  flex-shrink: 0;
+}
+
+.t3-collab-dot--idle {
+  background: var(--ae-accent-primary);
+  opacity: 0.8;
 }
 </style>
