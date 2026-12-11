@@ -35,7 +35,12 @@ const emit = defineEmits<{
 }>();
 
 const statsLabel = computed(() => summarizeInlineCanvasJson(props.modelValue).label);
-const resizing = ref<{ startY: number; startHeight: number; currentHeight: number } | null>(null);
+const resizing = ref<{
+  startY: number;
+  startHeight: number;
+  currentHeight: number;
+  moved: boolean;
+} | null>(null);
 
 const displayHeight = computed(() =>
   resizing.value ? resizing.value.currentHeight : (props.height ?? DEFAULT_INLINE_CANVAS_HEIGHT)
@@ -44,34 +49,44 @@ const displayHeight = computed(() =>
 function onResizeMove(ev: PointerEvent) {
   const s = resizing.value;
   if (!s) return;
-  s.currentHeight = Math.round(Math.max(220, Math.min(820, s.startHeight + (ev.clientY - s.startY))));
+  const dy = ev.clientY - s.startY;
+  if (!s.moved && Math.abs(dy) < 3) return;
+  s.moved = true;
+  s.currentHeight = Math.round(Math.max(220, Math.min(820, s.startHeight + dy)));
 }
 
 function stopResize() {
   window.removeEventListener('pointermove', onResizeMove);
   window.removeEventListener('pointerup', stopResize);
   window.removeEventListener('pointercancel', stopResize);
+  window.removeEventListener('blur', stopResize);
+  document.body.style.cursor = '';
   const s = resizing.value;
   resizing.value = null;
-  if (s && s.currentHeight !== s.startHeight) {
+  if (s && s.moved && s.currentHeight !== s.startHeight) {
     emit('update:height', s.currentHeight);
   }
 }
 
 function startResize(ev: PointerEvent) {
+  if (ev.button !== 0) return;
   ev.preventDefault();
   ev.stopPropagation();
   const base = props.height ?? DEFAULT_INLINE_CANVAS_HEIGHT;
-  resizing.value = { startY: ev.clientY, startHeight: base, currentHeight: base };
+  resizing.value = { startY: ev.clientY, startHeight: base, currentHeight: base, moved: false };
+  document.body.style.cursor = 'ns-resize';
   window.addEventListener('pointermove', onResizeMove);
   window.addEventListener('pointerup', stopResize);
   window.addEventListener('pointercancel', stopResize);
+  window.addEventListener('blur', stopResize);
 }
 
 onUnmounted(() => {
   window.removeEventListener('pointermove', onResizeMove);
   window.removeEventListener('pointerup', stopResize);
   window.removeEventListener('pointercancel', stopResize);
+  window.removeEventListener('blur', stopResize);
+  document.body.style.cursor = '';
 });
 </script>
 
@@ -81,6 +96,8 @@ onUnmounted(() => {
     :class="{ 'ae-ed-canvas-card--resizing': Boolean(resizing) }"
     @mousedown.stop
     @click.stop
+    @dblclick.stop
+    @contextmenu.stop
   >
     <div class="ae-ed-canvas-header">
       <div class="ae-ed-canvas-title">
@@ -93,7 +110,7 @@ onUnmounted(() => {
         <span class="ae-ed-canvas-meta mono">{{ statsLabel }}</span>
       </div>
       <div class="ae-ed-canvas-actions">
-        <span class="ae-ed-canvas-hint">Ctrl+Scroll zoom</span>
+        <span class="ae-ed-canvas-hint">Ctrl+Scroll zoom · Space+Drag pan</span>
         <button
           type="button"
           class="ae-ed-canvas-btn"
@@ -171,7 +188,7 @@ onUnmounted(() => {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 6px 20px -12px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--ae-shadow-card, 0 6px 20px -12px rgba(0, 0, 0, 0.35));
   transition: border-color 140ms ease, box-shadow 140ms ease;
   cursor: default;
 }
