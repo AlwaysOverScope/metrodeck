@@ -75,6 +75,7 @@
   --ae-border-subtle: rgba(255, 255, 255, 0.085);
   --ae-border-default: rgba(255, 255, 255, 0.145);
   --ae-border-strong: rgba(255, 255, 255, 0.24);
+  --ae-canvas-grid-dot: rgba(255, 255, 255, 0.085);
   --ae-border-specular: rgba(255, 255, 255, 0.045);
   --ae-border-focus: #8B7DFF;
 
@@ -182,6 +183,7 @@
   --ae-border-subtle: rgba(24, 25, 32, 0.082);
   --ae-border-default: rgba(24, 25, 32, 0.135);
   --ae-border-strong: rgba(24, 25, 32, 0.24);
+  --ae-canvas-grid-dot: rgba(24, 25, 32, 0.095);
   --ae-border-specular: rgba(255, 255, 255, 0.88);
   --ae-border-focus: #5B4BEB;
 
@@ -284,6 +286,7 @@
   --ae-border-subtle: rgba(255, 255, 255, 0.095);
   --ae-border-default: rgba(255, 255, 255, 0.16);
   --ae-border-strong: rgba(255, 255, 255, 0.26);
+  --ae-canvas-grid-dot: rgba(255, 255, 255, 0.09);
   --ae-border-specular: rgba(255, 255, 255, 0.055);
 
   --ae-term-bg: #111318;
@@ -383,6 +386,7 @@
   --ae-border-subtle: rgba(255, 255, 255, 0.088);
   --ae-border-default: rgba(255, 255, 255, 0.145);
   --ae-border-strong: rgba(255, 255, 255, 0.25);
+  --ae-canvas-grid-dot: rgba(255, 255, 255, 0.09);
   --ae-border-focus: #FF6B2B;
   --ae-accent-primary: #FF6B2B;
   --ae-accent-primary-hover: #FF8149;
@@ -415,6 +419,7 @@
   --ae-border-subtle: rgba(22, 23, 26, 0.10);
   --ae-border-default: rgba(22, 23, 26, 0.16);
   --ae-border-strong: rgba(22, 23, 26, 0.28);
+  --ae-canvas-grid-dot: rgba(22, 23, 26, 0.10);
   --ae-border-focus: #D9480F;
   --ae-accent-primary: #D9480F;
   --ae-accent-primary-hover: #C23D0A;
@@ -456,6 +461,7 @@
   --ae-border-subtle: rgba(244, 239, 230, 0.075);
   --ae-border-default: rgba(244, 239, 230, 0.125);
   --ae-border-strong: rgba(244, 239, 230, 0.21);
+  --ae-canvas-grid-dot: rgba(244, 239, 230, 0.085);
   --ae-border-focus: #DF7B4B;
   --ae-accent-primary: #DF7B4B;
   --ae-accent-primary-hover: #EA8F63;
@@ -490,6 +496,7 @@
   --ae-border-subtle: rgba(36, 31, 26, 0.085);
   --ae-border-default: rgba(36, 31, 26, 0.14);
   --ae-border-strong: rgba(36, 31, 26, 0.24);
+  --ae-canvas-grid-dot: rgba(36, 31, 26, 0.095);
   --ae-border-focus: #C45D2F;
   --ae-accent-primary: #C45D2F;
   --ae-accent-primary-hover: #AD4F25;
@@ -530,6 +537,7 @@
   --ae-border-subtle: rgba(206, 224, 242, 0.075);
   --ae-border-default: rgba(206, 224, 242, 0.12);
   --ae-border-strong: rgba(206, 224, 242, 0.21);
+  --ae-canvas-grid-dot: rgba(206, 224, 242, 0.085);
   --ae-border-focus: #14B8A6;
   --ae-accent-primary: #14B8A6;
   --ae-accent-primary-hover: #2DD4BF;
@@ -600,6 +608,7 @@
   --ae-border-subtle: rgba(34, 229, 138, 0.11);
   --ae-border-default: rgba(34, 229, 138, 0.20);
   --ae-border-strong: rgba(34, 229, 138, 0.34);
+  --ae-canvas-grid-dot: rgba(34, 229, 138, 0.11);
   --ae-border-focus: #22E58A;
   --ae-accent-primary: #22E58A;
   --ae-accent-primary-hover: #43F09E;
@@ -633,6 +642,7 @@
   --ae-border-subtle: rgba(11, 31, 22, 0.10);
   --ae-border-default: rgba(11, 31, 22, 0.17);
   --ae-border-strong: rgba(11, 31, 22, 0.28);
+  --ae-canvas-grid-dot: rgba(11, 31, 22, 0.10);
   --ae-border-focus: #059669;
   --ae-accent-primary: #059669;
   --ae-accent-primary-hover: #047857;
@@ -680,6 +690,7 @@
   --ae-border-subtle: rgba(255, 255, 255, 0.08);
   --ae-border-default: rgba(255, 255, 255, 0.14);
   --ae-border-strong: rgba(255, 255, 255, 0.24);
+  --ae-canvas-grid-dot: rgba(255, 255, 255, 0.085);
   --ae-border-specular: rgba(255, 255, 255, 0.04);
   --ae-border-focus: #D4D4D4;
 
@@ -783,6 +794,7 @@
   --ae-border-subtle: rgba(0, 0, 0, 0.08);
   --ae-border-default: rgba(0, 0, 0, 0.13);
   --ae-border-strong: rgba(0, 0, 0, 0.22);
+  --ae-canvas-grid-dot: rgba(0, 0, 0, 0.09);
   --ae-border-specular: rgba(255, 255, 255, 0.90);
   --ae-border-focus: #171717;
 
