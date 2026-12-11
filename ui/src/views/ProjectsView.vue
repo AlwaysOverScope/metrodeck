@@ -18,6 +18,7 @@ import {
   DEFAULT_INLINE_CANVAS_HEIGHT,
   EMPTY_INLINE_CANVAS_JSON,
 } from '@/utils/obsidianEditor';
+import { DEFAULT_MERMAID_TEMPLATE } from '@/utils/mermaidRenderer';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
 import AeObsidianEditor from '@/components/AeObsidianEditor.vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
@@ -792,7 +793,7 @@ let pointerDownInfo: { x: number; y: number; target: HTMLElement | null } | null
 
 function handlePageMouseDown(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
-  if (target?.closest('.ae-ed-canvas-card, .ae-ed-canvas-modal')) {
+  if (target?.closest('.ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal')) {
     pointerDownInfo = null;
     return;
   }
@@ -852,17 +853,20 @@ function handleCanvasEmptyClick(e?: MouseEvent) {
   }
 }
 
-function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task' | 'canvas') {
+function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task' | 'canvas' | 'mermaid') {
   if (rawSourceMode.value && sourceEditorRef.value) {
     const el = sourceEditorRef.value;
     const start = el.selectionStart ?? 0;
     const end = el.selectionEnd ?? 0;
     const val = activeContent.value;
-    if (kind === 'canvas') {
-      const fence = composeBlockMarkdown(
-        { kind: 'canvas', indent: '', height: DEFAULT_INLINE_CANVAS_HEIGHT, inner: EMPTY_INLINE_CANVAS_JSON },
-        EMPTY_INLINE_CANVAS_JSON
-      );
+    if (kind === 'canvas' || kind === 'mermaid') {
+      const fence =
+        kind === 'canvas'
+          ? composeBlockMarkdown(
+              { kind: 'canvas', indent: '', height: DEFAULT_INLINE_CANVAS_HEIGHT, inner: EMPTY_INLINE_CANVAS_JSON },
+              EMPTY_INLINE_CANVAS_JSON
+            )
+          : `\`\`\`mermaid\n${DEFAULT_MERMAID_TEMPLATE}\n\`\`\``;
       const prefix = end > 0 && !val.slice(0, end).endsWith('\n') ? '\n\n' : end > 0 ? '\n' : '';
       const suffix = val.slice(end).startsWith('\n') ? '\n' : '\n\n';
       activeContent.value = `${val.slice(0, end)}${prefix}${fence}${suffix}${val.slice(end)}`;
@@ -1142,7 +1146,7 @@ function syncSelectionFromDom(e?: MouseEvent) {
 
 function handlePageMouseUp(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
-  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal')) {
+  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal')) {
     return;
   }
   syncSelectionFromDom(e);
@@ -1161,7 +1165,7 @@ function handleDocumentSelectionChange() {
 function handleWindowMouseUp(e: MouseEvent) {
   if (isActiveBoard.value || showDispatchModal.value || quickNoteOpen.value) return;
   const target = e.target as HTMLElement | null;
-  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal')) return;
+  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal')) return;
   if (pointerDownInfo) {
     // Handles drag-selections that started in the page and released outside `.obsidian-page-scroll`
     syncSelectionFromDom(e);
@@ -3259,6 +3263,14 @@ const selectedWordCount = computed(() =>
                 <rect x="2" y="2.5" width="5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" />
                 <rect x="9" y="9" width="5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" />
                 <path d="M7 4.75h2.2a1.8 1.8 0 0 1 1.8 1.8V9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </button>
+            <button type="button" class="fmt-btn" title="Insert Mermaid Diagram (/mermaid)" @click="insertMarkdownHelper('mermaid')">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                <rect x="1.8" y="2.2" width="4.4" height="3.6" rx="1" stroke="currentColor" stroke-width="1.35" />
+                <rect x="9.8" y="2.2" width="4.4" height="3.6" rx="1" stroke="currentColor" stroke-width="1.35" />
+                <rect x="5.8" y="10.2" width="4.4" height="3.6" rx="1" stroke="currentColor" stroke-width="1.35" />
+                <path d="M4 5.8v1.6a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V5.8M8 8.4v1.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </button>
           </div>

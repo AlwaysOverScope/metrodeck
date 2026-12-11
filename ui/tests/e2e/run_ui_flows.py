@@ -1790,6 +1790,81 @@ def test_21_obsidian_editor_editing_and_inline_canvas(page: Page, h: FlowHarness
     h.assert_no_runtime_errors("obsidian_editor_editing_and_inline_canvas")
 
 
+def test_22_mermaid_diagram_rendering(page: Page, h: FlowHarness) -> None:
+    """Mermaid diagrams render as live SVGs in Obsidian notepads and Spatial Canvas boards."""
+    h.goto_hash(page, "/specflow")
+    doc = page.locator(".ae-ed-doc").first
+    expect(doc).to_be_visible(timeout=8_000)
+
+    # Clear the editor and insert a Mermaid diagram via the /mermaid slash shortcut
+    doc_box = doc.bounding_box()
+    assert doc_box is not None
+    page.mouse.click(doc_box["x"] + 24, doc_box["y"] + 20)
+    page.wait_for_timeout(120)
+    page.keyboard.press("Control+a")
+    page.keyboard.press("Backspace")
+    page.keyboard.type("/mermaid")
+    page.keyboard.press("Enter")
+
+    # 1. Verify live SVG rendering inside the Obsidian editor block
+    mmd_card = page.locator(".ae-mmd-card").first
+    expect(mmd_card).to_be_visible(timeout=10_000)
+    mmd_svg = mmd_card.locator(".ae-mmd-stage svg").first
+    expect(mmd_svg).to_be_visible(timeout=10_000)
+    svg_box = mmd_svg.bounding_box()
+    assert svg_box is not None and svg_box["width"] > 20 and svg_box["height"] > 20, (
+        f"Expected rendered Mermaid SVG with real dimensions, got: {svg_box!r}"
+    )
+
+    # 2. Verify fullscreen Expand modal opens with SVG and closes cleanly
+    mmd_card.get_by_role("button", name="Expand").click()
+    modal = page.locator(".ae-mmd-modal").first
+    expect(modal).to_be_visible(timeout=5_000)
+    expect(modal.locator(".ae-mmd-modal-svg svg").first).to_be_visible(timeout=5_000)
+    modal.get_by_role("button", name="Done").click()
+    expect(modal).not_to_be_visible(timeout=5_000)
+
+    # 3. Toggle to Code mode and back to Render Diagram
+    mmd_card.get_by_role("button", name="Code").click()
+    render_btn = page.get_by_role("button", name="Render Diagram").first
+    expect(render_btn).to_be_visible(timeout=5_000)
+    render_btn.click()
+    expect(page.locator(".ae-mmd-card .ae-mmd-stage svg").first).to_be_visible(timeout=10_000)
+
+    # 4. Insert an inline Spatial Canvas and place a Mermaid diagram node via the dock tool
+    canvas_btn = page.get_by_role("button", name="+ Canvas").first
+    expect(canvas_btn).to_be_visible(timeout=5_000)
+    canvas_btn.click()
+    canvas_card = page.locator(".ae-ed-canvas-card").first
+    expect(canvas_card).to_be_visible(timeout=5_000)
+
+    mmd_dock_btn = canvas_card.locator(".board-dock button[title='Mermaid Diagram (M)']").first
+    expect(mmd_dock_btn).to_be_visible(timeout=5_000)
+    mmd_dock_btn.click()
+
+    stage = canvas_card.locator(".board-stage").first
+    stage_box = stage.bounding_box()
+    assert stage_box is not None
+    page.mouse.click(stage_box["x"] + stage_box["width"] * 0.5, stage_box["y"] + stage_box["height"] * 0.45)
+
+    node_card = canvas_card.locator(".mermaid-node-card").first
+    expect(node_card).to_be_visible(timeout=8_000)
+    node_svg = node_card.locator(".mmd-node-svg svg").first
+    expect(node_svg).to_be_visible(timeout=10_000)
+    node_svg_box = node_svg.bounding_box()
+    assert node_svg_box is not None and node_svg_box["width"] > 20 and node_svg_box["height"] > 20, (
+        f"Expected rendered Spatial Canvas Mermaid node SVG, got: {node_svg_box!r}"
+    )
+
+    # 5. Toggle canvas Mermaid node to Code view and back to rendered diagram
+    node_card.get_by_role("button", name="Code").click()
+    expect(node_card.locator(".mermaid-node-textarea").first).to_be_visible(timeout=5_000)
+    node_card.get_by_role("button", name="Done").click()
+    expect(node_card.locator(".mmd-node-svg svg").first).to_be_visible(timeout=10_000)
+
+    h.assert_no_runtime_errors("mermaid_diagram_rendering")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -1812,6 +1887,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("19_oidc_startup_connect_401_recovery_and_sign_out", test_19_oidc_startup_connect_401_recovery_and_sign_out),
     ("20_config_sidebar_no_collapse_and_host_machine_modal", test_20_config_sidebar_no_collapse_and_host_machine_modal),
     ("21_obsidian_editor_editing_and_inline_canvas", test_21_obsidian_editor_editing_and_inline_canvas),
+    ("22_mermaid_diagram_rendering", test_22_mermaid_diagram_rendering),
 ]
 
 
