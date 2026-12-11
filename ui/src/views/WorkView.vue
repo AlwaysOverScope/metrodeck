@@ -3063,11 +3063,18 @@ function saveCurrentSessionScroll(key = selectedKey.value) {
   if (feedItems.value.length === 0 && pendingPrompts.value.length === 0) return;
   const el = streamEl.value;
   if (!isStreamDomLive(el)) return;
-  sessionScrollStore.capture(key, {
-    scrollTop: el.scrollTop,
-    scrollHeight: el.scrollHeight,
-    clientHeight: el.clientHeight,
-  });
+  sessionScrollStore.capture(
+    key,
+    {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    },
+    // Which TURN was at the top, not just how far down we were. The pixel offset alone cannot
+    // survive a round trip: on the way back the turns report `content-visibility` placeholders,
+    // so the saved offset gets clamped into a much shorter `scrollHeight` and lands near the top.
+    { anchor: measureTurnAnchor(el) }
+  );
 }
 
 function applyProgrammaticScroll(
@@ -3413,6 +3420,24 @@ async function applyPendingSessionScrollRestore() {
     scrollHeight: el.scrollHeight,
     clientHeight: el.clientHeight,
   });
+
+  // Mid-history with a saved turn: put that turn back where it was and hold it there while the
+  // feed resolves its heights. This is the case the pixel offset could never get right — the
+  // offset was clamped into a `scrollHeight` built from `content-visibility` placeholders, which
+  // is why switching back to a long session sometimes landed at the top.
+  if (!target.atBottom && target.anchorTurnId) {
+    const anchor = { id: target.anchorTurnId, screenOffset: target.anchorOffset ?? 0 };
+    if (applyTurnAnchor(el, anchor)) {
+      isUserNearBottom.value = false;
+      pendingScrollRestoreKey = null;
+      holdTurnAnchorThroughGrowth(el, anchor);
+      return;
+    }
+    // The anchored turn is not in the DOM yet. Leaving the restore pending retries it on the
+    // next transcript update rather than falling back to the offset that lands wrong.
+    if (target.heightNotSettled) return;
+  }
+
   // Do not overwrite a saved mid-history offset before the post-paint layout pass finishes.
   // For the bottom case, overshoot and let the browser clamp — immune to measurement rounding.
   applyProgrammaticScroll(
