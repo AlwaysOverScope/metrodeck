@@ -140,21 +140,24 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
         write_checked_file(&pdir.join("tasks.json"), &tasks_json)?;
         count += 1;
 
-        // Copy notes/boards/contexts/SpecFlow state from workspace or fallback notes root (rejecting symlinks & escapes)
-        let src_notes_opt = if let Some(ws) = proj.workspace_seed.as_deref() {
-            if crate::routes::api::validate_workspace_seed(state, ws).is_ok() {
-                std::fs::canonicalize(Path::new(ws))
-                    .ok()
-                    .and_then(|canon_proj| crate::notes::validate_project_notes_root(&canon_proj).ok())
+        // In cloud-vault mode, user notes/boards/SpecFlow live on clients + cloud provider only
+        // (zero note files written to daemon disk). Local-only & Git/NAS backends keep disk export.
+        if !state.cloud_vault.is_cloud_notes_mode(state) {
+            let src_notes_opt = if let Some(ws) = proj.workspace_seed.as_deref() {
+                if crate::routes::api::validate_workspace_seed(state, ws).is_ok() {
+                    std::fs::canonicalize(Path::new(ws))
+                        .ok()
+                        .and_then(|canon_proj| crate::notes::validate_project_notes_root(&canon_proj).ok())
+                } else {
+                    None
+                }
             } else {
-                None
-            }
-        } else {
-            Some(crate::notes::notes_root_path(state, Some(&proj.id)))
-        };
-        if let Some(src_notes) = src_notes_opt {
-            if src_notes.is_dir() {
-                count += copy_markdown_notes_checked(&src_notes, &pdir.join("notes"))?;
+                Some(crate::notes::notes_root_path(state, Some(&proj.id)))
+            };
+            if let Some(src_notes) = src_notes_opt {
+                if src_notes.is_dir() {
+                    count += copy_markdown_notes_checked(&src_notes, &pdir.join("notes"))?;
+                }
             }
         }
     }
@@ -871,10 +874,10 @@ async fn run_homelab_peer_sync(
     ))
 }
 
-const GOOGLE_DRIVE_BUNDLE_NAME: &str = "metrodeck-portable-bundle.json";
+pub(crate) const GOOGLE_DRIVE_BUNDLE_NAME: &str = "metrodeck-portable-bundle.json";
 
-const MAX_DRIVE_LIST_JSON_BYTES: usize = 2 * 1024 * 1024;
-const MAX_DRIVE_BUNDLE_JSON_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_DRIVE_LIST_JSON_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_DRIVE_BUNDLE_JSON_BYTES: usize = 32 * 1024 * 1024;
 
 /// Returns `true` if a remote sync update changes the primary endpoint origin or introduces any
 /// new secondary endpoint origin not already present on the local `ManagedInfraSpec`.
@@ -1186,116 +1189,181 @@ pub fn merge_remote_sync_bundle(
     }
     state.integrations.reconcile_restored_vault_integrations();
 
-    // 7. Merge Markdown Notes, Canvases, Contexts, and SpecFlow state into project vaults
-    //    (supporting both workspace_seed projects and fallback data_dir vaults, guarded against
-    //    path traversal, symlinks, secret leaks, and stale bundle overwrites).
-    for (proj_id, proj_notes) in remote.notes {
-        let Ok(proj) = state.store.get_project(&proj_id) else {
-            continue;
-        };
-        // A project created on another machine carries that machine's path (e.g. a homelab
-        // `/storage3/...` or WSL `/mnt/m/...`). When it doesn't exist here, merge into the local
-        // notes vault the editor uses for such projects instead of dropping the notes.
-        let seed_here = proj
-            .workspace_seed
-            .as_deref()
-            .filter(|ws| Path::new(ws).exists());
-        if let Some(ws) = proj.workspace_seed.as_deref() {
-            if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
-                continue;
-            }
-        }
-        let canon_notes_root = if let Some(ws) = seed_here {
-            let Ok(canon_proj) = std::fs::canonicalize(Path::new(ws)) else {
-                continue;
-            };
-            let Ok(notes_root) = crate::notes::validate_project_notes_root(&canon_proj) else {
-                continue;
-            };
-            if !notes_root.exists() && std::fs::create_dir_all(&notes_root).is_err() {
-                continue;
-            }
-            let Ok(canon_nr) = std::fs::canonicalize(&notes_root) else {
-                continue;
-            };
-            if !canon_nr.starts_with(&canon_proj) {
-                continue;
-            }
-            canon_nr
-        } else {
-            let Ok(nr) = crate::notes::resolve_notes_root(state, Some(&proj_id)) else {
-                continue;
-            };
-            nr
-        };
-        let proj_note_meta = remote.note_meta.get(&proj_id);
-        for (rel_path, content) in proj_notes {
-            let trimmed = rel_path.trim().trim_start_matches('/');
-            if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
-                continue;
-            }
-            if scan_for_secrets(&content).is_err() {
-                continue;
-            }
-            let Ok(target) =
-                crate::notes::ensure_no_symlink_components(&canon_notes_root, Path::new(trimmed))
-            else {
-                continue;
-            };
-            if let Ok(meta) = std::fs::symlink_metadata(&target) {
-                if meta.file_type().is_symlink() {
+    // 7. Merge Markdown Notes, Canvases, Contexts, and SpecFlow state
+    //    - In cloud-vault mode (Google Drive, Apple iCloud, etc.), notes stay strictly in memory
+    //      on worker daemons (ZERO disk writes to `<workspace>/.metrodeck/notes/` or `<data>/notes/`).
+    //    - In local-only / Git / NAS mode, merge into the local disk vault while respecting per-note
+    //      tombstones so deletes & renames propagate cleanly.
+    if state.cloud_vault.is_cloud_notes_mode(state) {
+        merged_notes += state.cloud_vault.merge_remote_notes_in_memory_try(
+            &remote.notes,
+            &remote.note_meta,
+            &remote.note_tombstones,
+            remote.exported_at,
+        );
+    } else {
+        let mut local_note_tombstones = state
+            .store
+            .get_system_setting::<std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+            >>("sync_note_tombstones")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut note_tombs_changed = false;
+        for (proj_id, proj_tombs) in &remote.note_tombstones {
+            let entry_map = local_note_tombstones.entry(proj_id.clone()).or_default();
+            for (rel_path, del_at) in proj_tombs {
+                let trimmed = rel_path.trim().trim_start_matches('/');
+                if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
                     continue;
                 }
-            }
-            if trimmed == crate::specflow::SPECFLOW_STATE_REL_PATH {
-                let local_raw = std::fs::read_to_string(&target).ok();
-                if let Ok(Some(merged_json)) =
-                    crate::specflow::merge_specflow_state_json(local_raw.as_deref(), &content)
-                {
-                    if write_checked_file(&target, &merged_json).is_ok() {
-                        merged_notes += 1;
+                let cur = entry_map.entry(trimmed.to_string()).or_insert(*del_at);
+                if *del_at > *cur {
+                    *cur = *del_at;
+                }
+                note_tombs_changed = true;
+                if let Ok(proj) = state.store.get_project(proj_id) {
+                    let seed_here = proj.workspace_seed.as_deref().filter(|ws| Path::new(ws).exists());
+                    let root_opt = if let Some(ws) = seed_here {
+                        std::fs::canonicalize(Path::new(ws))
+                            .ok()
+                            .and_then(|cp| crate::notes::validate_project_notes_root(&cp).ok())
+                    } else {
+                        Some(crate::notes::notes_root_path(state, Some(proj_id)))
+                    };
+                    if let Some(root) = root_opt.filter(|r| r.is_dir()) {
+                        if let Ok(target) = crate::notes::ensure_no_symlink_components(&root, Path::new(trimmed)) {
+                            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                                if !meta.file_type().is_symlink() && meta.is_file() {
+                                    let should_del = meta
+                                        .modified()
+                                        .map(|m| *cur >= chrono::DateTime::<Utc>::from(m))
+                                        .unwrap_or(true);
+                                    if should_del && std::fs::remove_file(&target).is_ok() {
+                                        merged_notes += 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                continue;
             }
-            // Skip identical content so unchanged files never create noisy history entries
-            if let Ok(existing_text) = std::fs::read_to_string(&target) {
-                if existing_text == content {
+        }
+        if note_tombs_changed {
+            let _ = state
+                .store
+                .set_system_setting("sync_note_tombstones", &local_note_tombstones);
+        }
+
+        for (proj_id, proj_notes) in remote.notes {
+            let Ok(proj) = state.store.get_project(&proj_id) else {
+                continue;
+            };
+            let proj_note_tombs = local_note_tombstones.get(&proj_id);
+            let seed_here = proj
+                .workspace_seed
+                .as_deref()
+                .filter(|ws| Path::new(ws).exists());
+            if let Some(ws) = proj.workspace_seed.as_deref() {
+                if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
                     continue;
                 }
             }
-            // Prefer per-file modification timestamp from `note_meta`; fall back to bundle
-            // `exported_at` only for legacy bundles that predate `note_meta`.
-            let remote_file_dt = proj_note_meta
-                .and_then(|m| m.get(trimmed).copied())
-                .unwrap_or(remote.exported_at);
-            let should_write = match std::fs::symlink_metadata(&target).and_then(|m| m.modified()) {
-                Ok(mtime) => {
-                    let local_dt: chrono::DateTime<Utc> = mtime.into();
-                    remote_file_dt > local_dt
+            let canon_notes_root = if let Some(ws) = seed_here {
+                let Ok(canon_proj) = std::fs::canonicalize(Path::new(ws)) else {
+                    continue;
+                };
+                let Ok(notes_root) = crate::notes::validate_project_notes_root(&canon_proj) else {
+                    continue;
+                };
+                if !notes_root.exists() && std::fs::create_dir_all(&notes_root).is_err() {
+                    continue;
                 }
-                Err(_) => true,
+                let Ok(canon_nr) = std::fs::canonicalize(&notes_root) else {
+                    continue;
+                };
+                if !canon_nr.starts_with(&canon_proj) {
+                    continue;
+                }
+                canon_nr
+            } else {
+                let Ok(nr) = crate::notes::resolve_notes_root(state, Some(&proj_id)) else {
+                    continue;
+                };
+                nr
             };
-            if should_write {
-                // Record an undoable sync version checkpoint via `write_note_with_meta` when possible
-                let wrote = crate::notes::write_note_with_meta(
-                    state,
-                    &crate::notes::WriteNoteRequest {
-                        project_id: Some(proj_id.clone()),
-                        path: trimmed.to_string(),
-                        content: content.clone(),
-                        author_kind: Some("sync".into()),
-                        author_label: Some("Cloud Sync".into()),
-                        session_id: None,
-                        runtime: None,
-                        summary: Some("Merged from remote sync bundle".into()),
-                        base_version: None,
-                    },
-                )
-                .is_ok()
-                    || write_checked_file(&target, &content).is_ok();
-                if wrote {
-                    merged_notes += 1;
+            let proj_note_meta = remote.note_meta.get(&proj_id);
+            for (rel_path, content) in proj_notes {
+                let trimmed = rel_path.trim().trim_start_matches('/');
+                if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
+                    continue;
+                }
+                if scan_for_secrets(&content).is_err() {
+                    continue;
+                }
+                let remote_file_dt = proj_note_meta
+                    .and_then(|m| m.get(trimmed).copied())
+                    .unwrap_or(remote.exported_at);
+                if let Some(del_at) = proj_note_tombs.and_then(|m| m.get(trimmed)) {
+                    if *del_at >= remote_file_dt {
+                        continue;
+                    }
+                }
+                let Ok(target) =
+                    crate::notes::ensure_no_symlink_components(&canon_notes_root, Path::new(trimmed))
+                else {
+                    continue;
+                };
+                if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                }
+                if trimmed == crate::specflow::SPECFLOW_STATE_REL_PATH {
+                    let local_raw = std::fs::read_to_string(&target).ok();
+                    if let Ok(Some(merged_json)) =
+                        crate::specflow::merge_specflow_state_json(local_raw.as_deref(), &content)
+                    {
+                        if write_checked_file(&target, &merged_json).is_ok() {
+                            merged_notes += 1;
+                        }
+                    }
+                    continue;
+                }
+                if let Ok(existing_text) = std::fs::read_to_string(&target) {
+                    if existing_text == content {
+                        continue;
+                    }
+                }
+                let should_write = match std::fs::symlink_metadata(&target).and_then(|m| m.modified()) {
+                    Ok(mtime) => {
+                        let local_dt: chrono::DateTime<Utc> = mtime.into();
+                        remote_file_dt > local_dt
+                    }
+                    Err(_) => true,
+                };
+                if should_write {
+                    let wrote = crate::notes::write_note_with_meta(
+                        state,
+                        &crate::notes::WriteNoteRequest {
+                            project_id: Some(proj_id.clone()),
+                            path: trimmed.to_string(),
+                            content: content.clone(),
+                            author_kind: Some("sync".into()),
+                            author_label: Some("Cloud Sync".into()),
+                            session_id: None,
+                            runtime: None,
+                            summary: Some("Merged from remote sync bundle".into()),
+                            base_version: None,
+                        },
+                    )
+                    .is_ok()
+                        || write_checked_file(&target, &content).is_ok();
+                    if wrote {
+                        merged_notes += 1;
+                    }
                 }
             }
         }
@@ -1345,7 +1413,7 @@ pub fn merge_remote_sync_bundle(
 /// 2. Rebuild canonical secret-free bundle and push back to Google Drive `appDataFolder`.
 /// Drive bundle ids from a `files.list` response, newest `modifiedTime` first (the list is
 /// requested in that order; sorting again keeps this correct if Google ignores `orderBy`).
-fn bundle_ids_newest_first(listing: &Value) -> Vec<String> {
+pub(crate) fn bundle_ids_newest_first(listing: &Value) -> Vec<String> {
     let mut files: Vec<(String, String)> = listing
         .get("files")
         .and_then(Value::as_array)
@@ -1369,7 +1437,7 @@ fn bundle_ids_newest_first(listing: &Value) -> Vec<String> {
 }
 
 /// GET with one refresh-and-retry on 401. Network errors are returned, never swallowed.
-async fn drive_get_with_refresh(
+pub(crate) async fn drive_get_with_refresh(
     state: &AppState,
     client: &reqwest::Client,
     url: &str,
@@ -1396,7 +1464,7 @@ async fn drive_get_with_refresh(
         .map_err(|e| e.without_url().to_string())
 }
 
-const GOOGLE_DRIVE_SESSION_EXPIRED_ERR: &str =
+pub(crate) const GOOGLE_DRIVE_SESSION_EXPIRED_ERR: &str =
     "Google Drive session expired (HTTP 401 Unauthorized) — sign in again to resume sync.";
 
 pub fn is_google_drive_session_expired_error(err: &str) -> bool {
@@ -1414,6 +1482,25 @@ pub fn record_google_drive_session_expired_status(state: &AppState, _reason: &st
         cfg.updated_at = Utc::now();
         let _ = state.store.set_system_setting(STORAGE_SETTING_KEY, &cfg);
     }
+}
+
+async fn run_generic_cloud_vault_sync(
+    state: &AppState,
+    _cfg: &mut StorageBackendConfig,
+) -> Result<(usize, String), String> {
+    let Some(provider) = state.cloud_vault.active_provider(state) else {
+        return Err("No cloud sync provider is registered for the configured CloudVault backend.".into());
+    };
+    if let Some((remote_bundle, _rev)) = provider.pull_bundle(state).await? {
+        let _ = merge_remote_sync_bundle(state, remote_bundle);
+    }
+    state.cloud_vault.seed_legacy_disk_notes_once(state).await;
+    let bundle = crate::account_sync::build_sync_bundle_pub(state);
+    let rev = provider.push_bundle(state, &bundle).await?;
+    Ok((
+        bundle.projects.len() + bundle.tasks.len() + bundle.managed_infras.len(),
+        format!("Synced portable bundle via {} ({rev})", provider.display_name()),
+    ))
 }
 
 async fn run_google_drive_sync(
@@ -1533,12 +1620,17 @@ async fn run_google_drive_sync(
     }
     cfg.google_drive_file_id = file_id.clone();
 
-    // Export updated local tree + canonical merged bundle JSON
+    // Seed any legacy pre-migration disk notes read-only into memory once (without writing back to disk),
+    // then build the canonical merged bundle in memory.
+    state.cloud_vault.seed_legacy_disk_notes_once(state).await;
     let files = export_portable_tree(state, &dir)?;
     let bundle = crate::account_sync::build_sync_bundle_pub(state);
     let bundle_json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
     scan_for_secrets(&bundle_json)?;
-    write_checked_file(&dir.join(GOOGLE_DRIVE_BUNDLE_NAME), &bundle_json)?;
+    // Do NOT persist a copy of user notes onto daemon disk in cloud-vault mode.
+    if !state.cloud_vault.is_cloud_notes_mode(state) {
+        write_checked_file(&dir.join(GOOGLE_DRIVE_BUNDLE_NAME), &bundle_json)?;
+    }
 
     // 2. Upload or update the bundle JSON inside `appDataFolder` (with 401 token refresh + 404 stale-id fallback)
     let mut saved_id: Option<String> = None;
@@ -1852,6 +1944,7 @@ pub async fn execute_storage_sync(
         }
         StorageBackendKind::PrivateGit => run_git_sync(state, cfg).await?,
         StorageBackendKind::GoogleDrive => run_google_drive_sync(state, cfg).await?,
+        StorageBackendKind::CloudVault => run_generic_cloud_vault_sync(state, cfg).await?,
         StorageBackendKind::HomelabPeer => run_homelab_peer_sync(state, cfg).await?,
         StorageBackendKind::ExternalDb => {
             let dir = default_portable_dir(state);
@@ -2642,6 +2735,7 @@ mod tests {
             tasks: vec![android_task],
             notes,
             note_meta: Default::default(),
+            note_tombstones: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: std::collections::BTreeMap::new(),
@@ -2753,6 +2847,7 @@ mod tests {
             tasks: vec![],
             notes: stale_notes,
             note_meta: Default::default(),
+            note_tombstones: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: std::collections::BTreeMap::new(),
@@ -2785,6 +2880,7 @@ mod tests {
             tasks: vec![],
             notes: newer_notes,
             note_meta: Default::default(),
+            note_tombstones: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: std::collections::BTreeMap::new(),
@@ -3030,6 +3126,7 @@ mod tests {
             tasks: vec![],
             notes: Default::default(),
             note_meta: Default::default(),
+            note_tombstones: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: Default::default(),
@@ -3096,6 +3193,7 @@ mod tests {
             tasks: vec![],
             notes: all_notes,
             note_meta: Default::default(),
+            note_tombstones: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: Default::default(),
@@ -3183,6 +3281,7 @@ mod tests {
             tasks: vec![],
             notes: all_notes,
             note_meta: all_meta,
+            note_tombstones: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: Default::default(),
