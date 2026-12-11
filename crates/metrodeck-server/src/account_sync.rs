@@ -427,8 +427,139 @@ fn open_url_in_host_browser(url: &str) -> bool {
     false
 }
 
+fn vault_token_expiry_state(val: &Value) -> (bool, bool, bool) {
+    let has_refresh = val
+        .get("refresh_token")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let Some(saved_at) = val
+        .get("saved_at")
+        .and_then(|s| s.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    else {
+        return (has_refresh, false, false);
+    };
+    let expires = val
+        .get("expires_in")
+        .and_then(|n| n.as_i64())
+        .filter(|&n| n > 0)
+        .unwrap_or(3600);
+    let safe_window = (expires - 600).max(300).min(expires);
+    let age_secs = Utc::now()
+        .signed_duration_since(saved_at.with_timezone(&Utc))
+        .num_seconds();
+    let is_expired = age_secs >= expires;
+    let is_stale = age_secs >= safe_window;
+    (has_refresh, is_stale, is_expired)
+}
+
+fn is_permanent_oauth_refresh_rejection(status: reqwest::StatusCode, err_body: &str) -> bool {
+    if status != reqwest::StatusCode::BAD_REQUEST && status != reqwest::StatusCode::UNAUTHORIZED {
+        return false;
+    }
+    let err_lc = err_body.to_ascii_lowercase();
+    if err_lc.contains("invalid_grant")
+        || err_lc.contains("unauthorized_client")
+        || err_lc.contains("invalid_token")
+        || err_lc.contains("token_expired")
+        || err_lc.contains("revoked")
+        || err_lc.contains("expired")
+        || err_lc.contains("unauthorized")
+        || err_lc.contains("refresh_failed")
+        || err_lc.contains("deleted_client")
+        || err_lc.contains("re-auth")
+        || err_lc.contains("reauth")
+        || err_lc.contains("re_auth")
+    {
+        return true;
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        if err_body.trim().is_empty() {
+            return true;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(err_body) {
+            if v.get("ok").and_then(|b| b.as_bool()) == Some(false)
+                || v.get("error").and_then(|s| s.as_str()).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn has_account_vault_token(state: &AppState, account_id: &str) -> bool {
-    account_vault_path(state, account_id).is_file()
+    let path = account_vault_path(state, account_id);
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return !raw.trim().is_empty();
+    };
+    let has_access = val
+        .get("access_token")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let (has_refresh, _is_stale, is_expired) = vault_token_expiry_state(&val);
+    if has_refresh {
+        return true;
+    }
+    if !has_access {
+        return false;
+    }
+    !is_expired
+}
+
+fn has_stale_google_vault_token(state: &AppState, profile: &SetupSyncProfile) -> bool {
+    for acct in &profile.linked_accounts {
+        if acct.provider != SyncIdentityProvider::Google {
+            continue;
+        }
+        let path = account_vault_path(state, &acct.id);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let (_has_refresh, is_stale, is_expired) = vault_token_expiry_state(&val);
+        if is_stale || is_expired {
+            return true;
+        }
+    }
+    false
+}
+
+fn maybe_spawn_stale_google_token_check(state: &AppState, profile: &SetupSyncProfile) {
+    if !has_stale_google_vault_token(state, profile) {
+        return;
+    }
+    static LAST_CHECK_EPOCH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = Utc::now().timestamp();
+    let prev = LAST_CHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    if now - prev < 30 {
+        return;
+    }
+    if LAST_CHECK_EPOCH
+        .compare_exchange(
+            prev,
+            now,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let st = state.clone();
+    tokio::spawn(async move {
+        let _ = load_fresh_google_drive_token(&st, false).await;
+    });
 }
 
 pub fn load_oidc_id_token(state: &AppState) -> Option<String> {
@@ -475,6 +606,7 @@ pub fn invalidate_google_drive_vault_token(state: &AppState, reason: &str) -> bo
         }
     }
     if cleared {
+        crate::storage_sync::record_google_drive_session_expired_status(state, reason);
         tracing::warn!(
             %reason,
             accounts = ?invalidated_accounts,
@@ -556,17 +688,8 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
             .filter(|s| !s.is_empty())
             .map(String::from);
 
-        let is_stale = force_refresh
-            || val
-                .get("saved_at")
-                .and_then(|s| s.as_str())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| {
-                    let expires = val.get("expires_in").and_then(|n| n.as_i64()).unwrap_or(3600);
-                    let safe_window = (expires - 600).max(300);
-                    Utc::now().signed_duration_since(dt.with_timezone(&Utc)).num_seconds() >= safe_window
-                })
-                .unwrap_or(false);
+        let (_has_refresh, token_is_stale, token_is_expired) = vault_token_expiry_state(&val);
+        let is_stale = force_refresh || token_is_stale || token_is_expired;
 
         if is_stale {
             if let Some(ref_tok) = refresh_token.as_deref() {
@@ -626,6 +749,14 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
                                         if let Some(id_t) = tok_val.get("id_token").and_then(|s| s.as_str()) {
                                             obj.insert("id_token".into(), json!(id_t));
                                         }
+                                        if let Some(new_ref) = tok_val
+                                            .get("refresh_token")
+                                            .and_then(|s| s.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            obj.insert("refresh_token".into(), json!(new_ref));
+                                        }
                                     }
                                     if let Ok(updated) = serde_json::to_string_pretty(&val) {
                                         let _ = crate::net_security::write_secret_file_atomic(
@@ -640,12 +771,7 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
                             || status == reqwest::StatusCode::UNAUTHORIZED
                         {
                             let err_body = resp.text().await.unwrap_or_default();
-                            let err_lc = err_body.to_ascii_lowercase();
-                            if err_lc.contains("invalid_grant")
-                                || err_lc.contains("unauthorized_client")
-                                || err_lc.contains("revoked")
-                                || err_lc.contains("expired")
-                            {
+                            if is_permanent_oauth_refresh_rejection(status, &err_body) {
                                 invalidate_google_drive_vault_token(
                                     state,
                                     "Google OAuth refresh token was revoked or expired",
@@ -655,8 +781,8 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
                         }
                     }
                 }
-            } else if force_refresh {
-                // Access token was rejected with 401 and no refresh_token exists in the vault.
+            } else if force_refresh || token_is_expired {
+                // Access token expired (or was rejected with 401) and no refresh_token exists in the vault.
                 invalidate_google_drive_vault_token(
                     state,
                     "Google Drive access token expired without a refresh token",
@@ -665,7 +791,13 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
             }
         }
 
-        if existing_access.is_some() {
+        if !force_refresh && !token_is_expired && existing_access.is_some() {
+            return existing_access;
+        }
+        // When refresh failed due to a transient error on a non-forced call, still allow a
+        // probe only if the token hasn't definitively expired yet; never replay an expired
+        // token after a forced 401 refresh failure.
+        if !force_refresh && existing_access.is_some() && refresh_token.is_some() {
             return existing_access;
         }
     }
@@ -1264,6 +1396,7 @@ pub fn migrate_setup_sync_bundle(mut raw: Value) -> Result<(SetupSyncBundle, u32
 /// synced devices, OAuth availability, and linkable existing integrations.
 pub async fn api_get_profile(State(state): State<AppState>) -> ApiResult<Value> {
     let profile = get_or_init_profile(&state);
+    maybe_spawn_stale_google_token_check(&state, &profile);
     let linked_int_ids: std::collections::HashSet<String> = profile
         .linked_accounts
         .iter()
@@ -2662,5 +2795,115 @@ mod tests {
         assert!(raw_vault.contains("1//fresh-refresh"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn expired_google_token_without_refresh_is_detected_and_invalidated() {
+        let tmp = std::env::temp_dir().join(format!("ae-expire-noref-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Configure Google Drive storage backend so invalidation updates last_sync_status
+        let mut storage_cfg = crate::storage_sync::get_storage_config(&state);
+        storage_cfg.backend = metrodeck_protocol::StorageBackendKind::GoogleDrive;
+        storage_cfg.auto_sync_enabled = true;
+        state
+            .store
+            .set_system_setting("storage_backend_config", &storage_cfg)
+            .unwrap();
+
+        let mut profile = get_or_init_profile(&state);
+        let acct = upsert_linked_account_on_profile(
+            &state,
+            &mut profile,
+            LinkAccountRequest {
+                provider: SyncIdentityProvider::Google,
+                email: Some("alex@example.com".into()),
+                display_name: Some("Alex".into()),
+                subject: Some("google-sub-noref".into()),
+                avatar_url: None,
+                integration_id: None,
+                access_token: Some("ya29.short-lived".into()),
+                refresh_token: None,
+                id_token: None,
+                expires_in: Some(3600),
+                oidc_issuer_url: None,
+                make_primary: true,
+            },
+        )
+        .unwrap();
+        save_profile(&state, &mut profile).unwrap();
+
+        // While fresh, has_account_vault_token is true
+        assert!(has_account_vault_token(&state, &acct.id));
+
+        // Backdate saved_at to 2 hours ago (past expires_in=3600) with no refresh_token
+        let vp = account_vault_path(&state, &acct.id);
+        let expired_body = serde_json::to_string_pretty(&json!({
+            "access_token": "ya29.short-lived",
+            "refresh_token": null,
+            "id_token": null,
+            "expires_in": 3600,
+            "saved_at": (Utc::now() - chrono::Duration::hours(2)).to_rfc3339(),
+        }))
+        .unwrap();
+        std::fs::write(&vp, expired_body).unwrap();
+
+        // Synchronous profile read immediately reports has_vault_token == false
+        assert!(!has_account_vault_token(&state, &acct.id));
+        let prof_now = get_or_init_profile(&state);
+        assert!(!prof_now.linked_accounts[0].has_vault_token);
+
+        // Non-forced load_fresh_google_drive_token invalidates the dead vault file,
+        // updates storage last_sync_status, and returns None instead of replaying the dead token
+        let tok = load_fresh_google_drive_token(&state, false).await;
+        assert!(tok.is_none());
+        assert!(!vp.is_file(), "expired vault file without refresh token must be cleared");
+        let after_cfg = crate::storage_sync::get_storage_config(&state);
+        assert!(
+            after_cfg
+                .last_sync_status
+                .as_deref()
+                .is_some_and(crate::storage_sync::is_google_drive_session_expired_error),
+            "storage last_sync_status should reflect expired Google Drive session: {:?}",
+            after_cfg.last_sync_status
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn permanent_oauth_refresh_rejection_classifies_revoked_vs_transient() {
+        assert!(is_permanent_oauth_refresh_rejection(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#
+        ));
+        assert!(is_permanent_oauth_refresh_rejection(
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"ok":false,"error":"refresh_failed"}"#
+        ));
+        assert!(is_permanent_oauth_refresh_rejection(
+            reqwest::StatusCode::UNAUTHORIZED,
+            ""
+        ));
+        // Transient server/rate-limit errors must never invalidate the user's vault token
+        assert!(!is_permanent_oauth_refresh_rejection(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":"invalid_grant"}"#
+        ));
+        assert!(!is_permanent_oauth_refresh_rejection(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":"rate_limit_exceeded"}"#
+        ));
+        assert!(!is_permanent_oauth_refresh_rejection(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"temporarily_unavailable"}"#
+        ));
     }
 }

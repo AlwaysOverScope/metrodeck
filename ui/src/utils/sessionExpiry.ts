@@ -15,17 +15,49 @@ export interface AccountProfileLike {
   linked_accounts?: LinkedAccountLike[] | null;
 }
 
+export interface StorageConfigLike {
+  backend?: string | null;
+  last_sync_status?: string | null;
+}
+
+/**
+ * True when the daemon's active Google Drive storage backend recorded an auth/session-expired
+ * sync error (guards against older daemons or any desync between `storageStatus` and `profile`).
+ */
+export function isStorageSyncAuthExpired(
+  storageConfig: StorageConfigLike | null | undefined
+): boolean {
+  if (!storageConfig || storageConfig.backend !== 'google_drive') return false;
+  return isSessionExpiredSyncError(storageConfig.last_sync_status);
+}
+
+/**
+ * True when a client-side Google OAuth refresh failed permanently (`revoked` or
+ * `no_refresh_token`) rather than hitting a transient network/Doze hiccup.
+ */
+export function isCloudSessionRefreshExpired(
+  outcome: CloudRefreshOutcomeLike
+): boolean {
+  return outcome === 'revoked' || outcome === 'no_refresh_token';
+}
+
 /**
  * True when the daemon's primary non-local sync account (e.g. Google Drive) no longer has a
- * valid token in its local 0600 vault (expired, revoked, or cleared).
+ * valid token in its local 0600 vault (expired, revoked, or cleared), OR when a linked Google
+ * account's active Google Drive sync backend is failing with an auth-expired status.
  */
 export function isPrimaryAccountSessionExpired(
-  profile: AccountProfileLike | null | undefined
+  profile: AccountProfileLike | null | undefined,
+  storageConfig?: StorageConfigLike | null
 ): boolean {
   const accounts = profile?.linked_accounts ?? [];
   if (accounts.length === 0) return false;
   const primary = accounts.find((a) => a.is_primary) ?? accounts[0];
-  return Boolean(primary && primary.provider !== 'local' && !primary.has_vault_token);
+  if (primary && primary.provider !== 'local' && !primary.has_vault_token) {
+    return true;
+  }
+  const hasLinkedGoogle = accounts.some((a) => a.provider === 'google');
+  return Boolean(hasLinkedGoogle && isStorageSyncAuthExpired(storageConfig));
 }
 
 /**
@@ -56,8 +88,9 @@ export function isTransientAuthRefreshMiss({
 
 /**
  * True when the app must boot the user to a non-dismissible Sign-In screen because either:
- * - the connected daemon rejected our bearer/device session (`syncAuthExpired`), OR
- * - the primary cloud-sync account's vault token expired (`primaryAccountExpired`).
+ * - the connected daemon rejected our bearer/device session (`syncAuthExpired`),
+ * - the primary cloud-sync account's daemon vault token expired (`primaryAccountExpired`), OR
+ * - the client's direct Google Drive OAuth session expired / was revoked (`cloudSyncAuthExpired`).
  *
  * Intentionally ignores `firstRunDismissed` and applies on both Desktop and Mobile so a
  * mid-session token expiration never leaves the user silently failing to sync.
@@ -67,15 +100,17 @@ export function shouldForceSessionReauth({
   initialSyncDone = false,
   syncAuthExpired = false,
   primaryAccountExpired = false,
+  cloudSyncAuthExpired = false,
 }: {
   showCoreSetup?: boolean;
   initialSyncDone?: boolean;
   syncAuthExpired?: boolean;
   primaryAccountExpired?: boolean;
+  cloudSyncAuthExpired?: boolean;
 }): boolean {
   if (showCoreSetup) return false;
   if (syncAuthExpired) return true;
-  return Boolean(initialSyncDone && primaryAccountExpired);
+  return Boolean(initialSyncDone && (primaryAccountExpired || cloudSyncAuthExpired));
 }
 
 /** True when a storage/account sync error indicates an expired or revoked OAuth/OIDC session. */
