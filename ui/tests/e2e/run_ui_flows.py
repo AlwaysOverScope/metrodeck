@@ -2475,6 +2475,81 @@ def test_28_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -
     h.assert_no_runtime_errors("canvas_snapping_sections_and_backspace")
 
 
+def test_29_spec_note_side_click_preserves_scroll(page: Page, h: FlowHarness) -> None:
+    """Clicking the empty left/right side margins of Spec Notes must not jump scroll or cursor to the end."""
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+
+    # Create a long note (~75 lines) so .obsidian-page-scroll has plenty of vertical scroll
+    page.get_by_role("button", name="New note").first.click()
+    create_input = page.locator(".vault-create-input").first
+    expect(create_input).to_be_visible(timeout=5_000)
+    create_input.fill("LongScrollNote")
+    create_input.press("Enter")
+    expect(page.locator(".doc-title", has_text="LongScrollNote").first).to_be_visible(timeout=8_000)
+
+    long_md = "\n\n".join(
+        [f"## Section {i}\nParagraph line {i} with enough content to exercise scrolling." for i in range(1, 45)]
+    )
+    page.get_by_role("button", name="Source").first.click()
+    raw_ta = page.locator(".raw-source-textarea").first
+    expect(raw_ta).to_be_visible(timeout=5_000)
+    raw_ta.fill(long_md)
+    page.get_by_role("button", name="Live").first.click()
+
+    scroller = page.locator(".obsidian-page-scroll").first
+    expect(scroller).to_be_visible(timeout=5_000)
+    expect(page.locator(".obsidian-doc .cm-line").first).to_be_visible(timeout=5_000)
+
+    # Verify container actually overflows vertically, then scroll to y=140 near the top
+    scroll_metrics = scroller.evaluate(
+        "el => { el.scrollTop = 140; return { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight }; }"
+    )
+    assert scroll_metrics["scrollHeight"] > scroll_metrics["clientHeight"] + 400, (
+        f"Expected long scrollable note, got metrics: {scroll_metrics}"
+    )
+
+    # Click left and right side margins of .obsidian-page-scroll
+    box = scroller.bounding_box()
+    assert box is not None and box["width"] > 400
+    page.mouse.click(box["x"] + 12, box["y"] + 180)
+    page.wait_for_timeout(120)
+    after_left = scroller.evaluate("el => el.scrollTop")
+    assert abs(after_left - 140) <= 12, (
+        f"Left side-margin click jumped scrollTop from 140 to {after_left}"
+    )
+
+    page.mouse.click(box["x"] + box["width"] - 12, box["y"] + 180)
+    page.wait_for_timeout(120)
+    after_right = scroller.evaluate("el => el.scrollTop")
+    assert abs(after_right - 140) <= 12, (
+        f"Right side-margin click jumped scrollTop from 140 to {after_right}"
+    )
+
+    # Also verify SpecFlow note side-margin clicks preserve scrollTop
+    h.goto_hash(page, "/specflow")
+    sf_row = page.locator(".sf-tree-row--file", has_text="LongScrollNote").first
+    expect(sf_row).to_be_visible(timeout=8_000)
+    sf_row.click()
+    sf_pane = page.locator(".sf-editor-pane").first
+    expect(sf_pane).to_be_visible(timeout=5_000)
+    expect(sf_pane.locator(".cm-line").first).to_be_visible(timeout=5_000)
+    sf_metrics = sf_pane.evaluate(
+        "el => { el.scrollTop = 140; return { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight }; }"
+    )
+    assert sf_metrics["scrollHeight"] > sf_metrics["clientHeight"] + 300
+    sf_box = sf_pane.bounding_box()
+    assert sf_box is not None
+    page.mouse.click(sf_box["x"] + 10, sf_box["y"] + 180)
+    page.wait_for_timeout(120)
+    sf_after = sf_pane.evaluate("el => el.scrollTop")
+    assert abs(sf_after - 140) <= 12, (
+        f"SpecFlow side-margin click jumped scrollTop from 140 to {sf_after}"
+    )
+
+    h.assert_no_runtime_errors("spec_note_side_click_preserves_scroll")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -2504,6 +2579,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("26_specflow_right_click_context_menus", test_26_specflow_right_click_context_menus),
     ("27_canvas_ux_editing_and_grid", test_27_canvas_ux_editing_and_grid),
     ("28_canvas_snapping_sections_and_backspace", test_28_canvas_snapping_sections_and_backspace),
+    ("29_spec_note_side_click_preserves_scroll", test_29_spec_note_side_click_preserves_scroll),
 ]
 
 
