@@ -38,6 +38,7 @@ function evaluate() {
     lastSeenVersion: settings.lastSeenWhatsNewVersion,
     optOut: settings.whatsNewOptOut,
     notes: notes.value,
+    restartPending: app.updateRestartInFlight,
   });
 
   if (decision.recordSeen) {

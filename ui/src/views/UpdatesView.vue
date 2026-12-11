@@ -466,6 +466,9 @@ async function handleInstallDesktopAppUpdate(): Promise<boolean> {
 
 async function handleApplyUpdate() {
   desktopUpdateError.value = null;
+  // Covers the whole apply → restart chain, not just the restart: an update that completes and
+  // auto-restarts should be silent throughout, and the screen belongs to the session AFTER it.
+  app.beginUpdateRestart();
   const plan = planUpdateExecution({
     daemonUpdateAvailable: app.daemonUpdateAvailable,
     desktopUpdateAvailable: app.desktopUpdateAvailable,
@@ -543,6 +546,9 @@ async function waitForDaemonReady(prevInstanceId?: string, maxWaitMs = 15_000): 
 async function handleRestartDaemon() {
   if (restarting.value) return;
   restarting.value = true;
+  // The sequence below brings the NEW daemon version into this still-running page before the app
+  // relaunches. Without this the "What's New" screen opened in that window instead of after.
+  app.beginUpdateRestart();
   const prevInstanceId = (info.value as { instance_id?: string } | null)?.instance_id;
   const targetingLocal = isLocalhostUrl(settings.serverUrl);
   try {

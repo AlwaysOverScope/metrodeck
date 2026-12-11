@@ -4964,6 +4964,14 @@ export const useAppStore = defineStore('app', () => {
   let lastDesktopUpdateCheckMs = 0;
   const DESKTOP_UPDATE_CACHE_MS = 5 * 60 * 1000;
   const checkingUpdates = ref(false);
+  /**
+   * This session has started an update or restart and is about to be replaced.
+   *
+   * Never cleared: the page it belongs to is going away. Read by the "What's New" screen, which
+   * must stay quiet through the sequence — the restart refreshes the update status after the new
+   * daemon is up but before the app relaunches, and the screen used to open in that window.
+   */
+  const updateRestartInFlight = ref(false);
   const branchesOverview = ref<BranchesOverviewResponse | null>(null);
   const loadingBranches = ref(false);
 
@@ -5033,6 +5041,10 @@ export const useAppStore = defineStore('app', () => {
       releaseRepo: repo,
       targetVersion: targetVersion ?? desktopAppUpdate.value?.available_version ?? null,
     });
+  }
+
+  function beginUpdateRestart() {
+    updateRestartInFlight.value = true;
   }
 
   async function refreshUpdateStatus(silent = true) {
@@ -6428,6 +6440,8 @@ export const useAppStore = defineStore('app', () => {
     startOAuthLink,
     syncSetupBundleNow,
     systemUpdateStatus,
+    updateRestartInFlight,
+    beginUpdateRestart,
     desktopAppUpdate,
     checkingUpdates,
     daemonVersion,
