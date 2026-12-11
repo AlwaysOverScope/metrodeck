@@ -28,6 +28,12 @@ import AeObsidianEditor from '@/components/AeObsidianEditor.vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
+import {
+  ancestorFolderPaths,
+  buildNestedFolderTree,
+  flattenVisibleFolderTree,
+  isInvalidFolderDropTarget,
+} from '@/utils/folderTree';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -769,29 +775,16 @@ watch(
   { immediate: true }
 );
 
-// ---- Folder Tree Computation ----
+// ---- Folder Tree Computation (Multi-Layered Hierarchical Sort) ----
 const visibleTreeRows = computed<TreeRow[]>(() => {
-  const rows: TreeRow[] = [];
-  for (const entry of entries.value) {
-    const parts = entry.rel_path.split('/');
-    const depth = parts.length - 1;
-    const parentFolder = parts.slice(0, -1).join('/');
-
-    // Hide if any ancestor folder is collapsed
-    let hidden = false;
-    let acc = '';
-    for (let i = 0; i < parts.length - 1; i++) {
-      acc = acc ? `${acc}/${parts[i]}` : parts[i];
-      if (collapsedFolders.value.has(acc)) {
-        hidden = true;
-        break;
-      }
-    }
-    if (!hidden) {
-      rows.push({ entry, depth, parentFolder });
-    }
-  }
-  return rows;
+  const roots = buildNestedFolderTree(entries.value);
+  return flattenVisibleFolderTree(roots, (relPath) => collapsedFolders.value.has(relPath)).map(
+    (node) => ({
+      entry: node.entry,
+      depth: node.depth,
+      parentFolder: node.parentFolder,
+    })
+  );
 });
 
 function toggleFolder(relPath: string) {
@@ -815,25 +808,35 @@ async function submitCreate() {
   creatingName.value = '';
   if (!raw || !kind) return;
 
+  const cleanRaw = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   const prefix = selectedFolder.value ? `${selectedFolder.value}/` : '';
-  const targetPath = raw.includes('/') ? raw : `${prefix}${raw}`;
+  const targetPath = `${prefix}${cleanRaw}`;
+
+  const expandAncestorsOf = (relPath: string) => {
+    const next = new Set(collapsedFolders.value);
+    for (const anc of ancestorFolderPaths(relPath)) {
+      next.delete(anc);
+    }
+    next.delete(relPath);
+    collapsedFolders.value = next;
+  };
 
   try {
     if (kind === 'folder') {
       const folder = await app.notesCreateFolder(targetPath, activeProjectId.value);
       selectedFolder.value = folder.rel_path;
-      const next = new Set(collapsedFolders.value);
-      next.delete(folder.rel_path);
-      collapsedFolders.value = next;
+      expandAncestorsOf(folder.rel_path);
       await refreshVault(activeNotePath.value);
     } else if (kind === 'board') {
       const base = targetPath.replace(/\.board\.json$/i, '').replace(/\.md$/i, '');
       const boardPath = `${base}.board.json`;
       await app.notesWriteFile(boardPath, EMPTY_BOARD_JSON, activeProjectId.value);
+      expandAncestorsOf(boardPath);
       await refreshVault(boardPath);
     } else {
       const mdPath = targetPath.toLowerCase().endsWith('.md') ? targetPath : `${targetPath}.md`;
       await app.notesWriteFile(mdPath, '', activeProjectId.value);
+      expandAncestorsOf(mdPath);
       await refreshVault(mdPath);
       void nextTick(() => focusBlock(0));
     }
@@ -910,6 +913,18 @@ function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
           collapsedFolders.value = next;
           startCreate('board');
         },
+      },
+      {
+        id: 'new-subfolder-here',
+        label: 'New Subfolder Here',
+        icon: 'folder',
+        action: () => {
+          selectedFolder.value = entry.rel_path;
+          const next = new Set(collapsedFolders.value);
+          next.delete(entry.rel_path);
+          collapsedFolders.value = next;
+          startCreate('folder');
+        },
       }
     );
   } else {
@@ -960,14 +975,7 @@ const draggingKind = ref<'file' | 'folder' | null>(null);
 const dropTargetFolder = ref<string | null>(null); // '' = vault root, 'sub/dir' = folder
 
 function isInvalidDropTarget(fromPath: string, fromKind: 'file' | 'folder', targetFolder: string): boolean {
-  const parentOfFrom = fromPath.includes('/') ? fromPath.slice(0, fromPath.lastIndexOf('/')) : '';
-  if (parentOfFrom === targetFolder) return true;
-  if (fromKind === 'folder') {
-    if (targetFolder === fromPath || targetFolder.startsWith(`${fromPath}/`)) {
-      return true;
-    }
-  }
-  return false;
+  return isInvalidFolderDropTarget(fromPath, fromKind, targetFolder);
 }
 
 function handleTreeDragStart(entry: NoteTreeEntry, e: DragEvent) {
@@ -3347,7 +3355,17 @@ const selectedWordCount = computed(() =>
       <!-- Inline New Folder / New Note / New Board Input -->
       <form v-if="creatingKind" class="vault-create-form" @submit.prevent="submitCreate">
         <div class="vault-create-hint mono">
-          {{ selectedFolder ? `${selectedFolder}/` : '/' }}
+          <span>{{ selectedFolder ? `${selectedFolder}/` : '/' }}</span>
+          <button
+            v-if="selectedFolder"
+            type="button"
+            class="vault-create-root-btn"
+            title="Create at vault root instead"
+            @mousedown.prevent
+            @click="selectedFolder = ''"
+          >
+            Root
+          </button>
         </div>
         <input
           ref="createInputRef"
@@ -4919,8 +4937,27 @@ const selectedWordCount = computed(() =>
 }
 
 .vault-create-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   font-size: 10.5px;
   color: var(--ae-text-muted);
+}
+
+.vault-create-root-btn {
+  border: 1px solid var(--ae-border-subtle);
+  background: transparent;
+  color: var(--ae-text-secondary);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.vault-create-root-btn:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
 }
 
 .vault-create-input {
