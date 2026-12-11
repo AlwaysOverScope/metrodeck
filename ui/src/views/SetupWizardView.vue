@@ -930,10 +930,17 @@ const collabOrgInput = ref('');
 
 const collabStatusPill = computed(() => {
   if (!settings.collabEnabled) return { label: 'Off', cls: '' };
+  if (collab.probingAutoPeer) return { label: 'Finding peers…', cls: '' };
   if (collab.connectionState === 'connected') {
     const n = Math.max(1, collab.connectedPeers);
+    const via =
+      settings.collabEndpointMode === 'auto' && collab.electedHub?.source === 'auto_peer'
+        ? ` via ${collab.electedHub.hubLabel}`
+        : settings.collabEndpointMode === 'auto' && collab.electedHub?.source === 'elected_self'
+          ? ' (hosting hub)'
+          : '';
     return {
-      label: n > 1 ? `Connected · ${n} devices` : 'Connected',
+      label: n > 1 ? `Connected${via} · ${n} devices` : `Connected${via}`,
       cls: 'ae-pill--emerald',
     };
   }
@@ -1767,6 +1774,15 @@ onMounted(() => {
                     type="button"
                     role="tab"
                     class="pill-tab"
+                    :class="{ 'pill-tab--active': settings.collabEndpointMode === 'auto' }"
+                    @click="settings.collabEndpointMode = 'auto'"
+                  >
+                    Auto (Same Account)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="pill-tab"
                     :class="{ 'pill-tab--active': settings.collabEndpointMode === 'daemon' }"
                     @click="settings.collabEndpointMode = 'daemon'"
                   >
@@ -1779,12 +1795,31 @@ onMounted(() => {
                     :class="{ 'pill-tab--active': settings.collabEndpointMode === 'relay' }"
                     @click="settings.collabEndpointMode = 'relay'"
                   >
-                    Peer / Relay URL
+                    Custom Relay
                   </button>
                 </div>
               </div>
 
               <template v-if="settings.collabEnabled">
+                <div v-if="settings.collabEndpointMode === 'auto'" class="status-note">
+                  <template v-if="collab.electedHub?.source === 'auto_peer'">
+                    Automatically linked to <strong class="mono">{{ collab.electedHub.hubLabel }}</strong>
+                    (<span class="mono">{{ collab.electedHub.targetUrl }}</span>) on your account.
+                  </template>
+                  <template v-else-if="collab.electedHub?.source === 'elected_self'">
+                    Hosting the live hub on this machine — other standalone devices on your account will join automatically over Tailscale/LAN.
+                  </template>
+                  <template v-else-if="collab.electedHub?.source === 'connected_daemon'">
+                    Using your active remote daemon for live collaboration across all connected devices.
+                  </template>
+                  <template v-else-if="collab.electedHub?.source === 'daemon_relay'">
+                    Using your account's configured relay (<span class="mono">{{ collab.electedHub.targetUrl }}</span>).
+                  </template>
+                  <template v-else>
+                    Auto-discovers any reachable machine signed into the same account (Homelab peer or a standalone PC with Tailscale/LAN remote access enabled) with zero manual URL setup.
+                  </template>
+                </div>
+
                 <div v-if="settings.collabEndpointMode === 'relay'" class="ae-field">
                   <label class="ae-label">Standalone Peer Daemon or Realtime Relay URL</label>
                   <input
@@ -1828,14 +1863,25 @@ onMounted(() => {
                   <span class="section-lead mono">
                     Endpoint: <code class="mono">/api/v1/collab/ws</code>
                   </span>
-                  <button
-                    type="button"
-                    class="ae-btn ae-btn--sm"
-                    :disabled="collabSaving"
-                    @click="saveDaemonCollabSettings"
-                  >
-                    {{ collabSaving ? 'Saving…' : 'Save Live Layer' }}
-                  </button>
+                  <div class="inline-row">
+                    <button
+                      v-if="settings.collabEndpointMode === 'auto'"
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      :disabled="collab.probingAutoPeer"
+                      @click="collab.refreshAutoHubElection(true)"
+                    >
+                      {{ collab.probingAutoPeer ? 'Scanning…' : 'Scan Peers' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--sm"
+                      :disabled="collabSaving"
+                      @click="saveDaemonCollabSettings"
+                    >
+                      {{ collabSaving ? 'Saving…' : 'Save Live Layer' }}
+                    </button>
+                  </div>
                 </div>
 
                 <div v-if="collabFeedback || collab.lastError" class="status-note mono">

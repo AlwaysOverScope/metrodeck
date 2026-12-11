@@ -30,7 +30,10 @@ export interface CollabClientOptions {
   getMode: () => CollabEndpointMode;
   getServerUrl: () => string;
   getCustomRelayUrl: () => string;
+  getResolvedAutoUrl?: () => string | null;
   getAuthToken: () => string;
+  getResolvedAutoAuthToken?: () => string;
+  onUnexpectedDisconnect?: () => void;
   getIdentity: () => {
     clientId: string;
     displayName: string;
@@ -147,13 +150,24 @@ export class RealtimeCollabClient {
     const mode = this.opts.getMode();
     const serverUrl = this.opts.getServerUrl();
     const customRelayUrl = this.opts.getCustomRelayUrl();
-    const authToken = this.opts.getAuthToken();
+    const resolvedAutoUrl = this.opts.getResolvedAutoUrl?.() ?? null;
+    const effectiveBase =
+      mode === 'relay'
+        ? customRelayUrl
+        : mode === 'auto' && resolvedAutoUrl?.trim()
+          ? resolvedAutoUrl.trim()
+          : serverUrl;
+    const authToken =
+      mode === 'auto' && this.opts.getResolvedAutoAuthToken
+        ? this.opts.getResolvedAutoAuthToken()
+        : this.opts.getAuthToken();
     const targetUrl = buildCollabWsUrl({
       mode,
       serverUrl,
       customRelayUrl,
+      resolvedAutoUrl,
       authToken,
-      attachToken: mode === 'daemon' && isSafeBearerEndpoint(serverUrl),
+      attachToken: mode !== 'relay' && isSafeBearerEndpoint(effectiveBase),
     });
 
     if (!targetUrl) {
@@ -472,6 +486,7 @@ export class RealtimeCollabClient {
         }
       }
       this.setState('offline');
+      this.opts.onUnexpectedDisconnect?.();
       this.scheduleReconnect();
     };
   }

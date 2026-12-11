@@ -19,12 +19,18 @@ The WebSocket layer is **100% optional** and **strictly non-authoritative** for 
 - The server binds `actor.user_id` from the daemon's `SetupSyncProfile` (or verified OIDC `sub`), so all devices belonging to the same user share the same `user_id` with distinct `client_id`s.
 - **Live Prompt Drafts**: Opening a session joins `draft:<project_id>:<session_key>`. Keystrokes publish throttled `draft_update` frames with monotonic Lamport versions (`version`). Because `peer.user_id === self.user_id`, Computer B mirrors Computer A's half-typed prompt directly into its composer box and clears it immediately when either device sends (`draft_clear`).
 
-### 1b. Two Standalone PCs (Each Running a Local Daemon)
-- Because local daemons bind `127.0.0.1:8420`, two standalone laptops do not share a loopback socket.
-- Users can either:
-  1. Point **Live Collaboration → Peer / Relay URL** in Settings to a reachable peer daemon (e.g. a Tailscale/LAN machine running `metrodeck-daemon` at `https://desktop.tailnet.ts.net:8420` or `http://100.x.y.z:8420`), or
-  2. Point it to any dedicated **Realtime Relay** implementing the same `/api/v1/collab/ws` protocol (self-hosted or managed).
-- The client connects its durable REST/SSE sync to its local daemon while optionally attaching the WebSocket collab client to the chosen peer/relay endpoint—using the exact same room IDs (`project_id`, `session_key`, `rel_path`).
+### 1b. Two Standalone PCs Signed Into the Same Account (Automatic Hub Election)
+- Because local daemons bind `127.0.0.1:8420` by default, two standalone machines do not share a loopback socket.
+- In **`Auto (Same Account)`** mode (the default), MetroDeck automatically pairs standalone machines signed into the same account with zero manual URL configuration:
+  1. Each daemon that is reachable on Tailscale, NetBird, LAN, or Public HTTPS automatically advertises its non-loopback `collab_endpoints` on its `SyncedDeviceRecord` inside the synced `SetupSyncProfile` (and/or `managed_infras`).
+  2. Both computers compute the **exact same deterministic priority list**:
+     - Tier 0: Always-on `control_plane` hubs (e.g. Homelab daemon)
+     - Tier 1: Reachable standalone PCs / synced devices (`local_hosted` infras & devices with `collab_endpoints`)
+     - Tier 2: Other registered infras
+     - Ties broken identically by canonical ID (`id`), independent of boot order.
+  3. Each computer walks the list: if a reachable remote peer ranks ahead of it, it connects to that peer's `/api/v1/collab/ws` using the shared account's OIDC ID token (only over safe transports: HTTPS, Tailscale, NetBird, loopback) or saved pairing token. If the machine itself ranks first, it hosts locally so all other account devices converge onto it.
+  4. On the host daemon, `resolve_actor_from_profile` normalizes same-account OIDC callers to the exact same canonical `user_id` (`<provider>:<subject>`) as a loopback connection, enabling seamless live prompt mirroring.
+  5. If the elected peer sleeps or goes offline, clients automatically re-elect and fail over cleanly; manual **Active Daemon** and **Custom Relay** overrides remain available in Settings.
 
 ---
 
