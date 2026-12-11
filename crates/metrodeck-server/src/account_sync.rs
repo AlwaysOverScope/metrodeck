@@ -946,10 +946,13 @@ fn collect_project_notes_for_bundle(
     let mut by_project = std::collections::BTreeMap::new();
     let mut meta_by_project = std::collections::BTreeMap::new();
     for proj in projects {
-        let notes_dir = if let Some(ws) = proj.workspace_seed.as_deref() {
-            std::path::Path::new(ws).join(".metrodeck").join("notes")
-        } else {
-            crate::notes::notes_root_path(state, Some(&proj.id))
+        // A workspace path from another machine doesn't exist here: read the local notes vault
+        // the editor (and the sync merge) use for such projects, so they are still uploaded.
+        let notes_dir = match proj.workspace_seed.as_deref() {
+            Some(ws) if std::path::Path::new(ws).exists() => {
+                std::path::Path::new(ws).join(".metrodeck").join("notes")
+            }
+            _ => crate::notes::notes_root_path(state, Some(&proj.id)),
         };
         if notes_dir.is_dir() {
             let mut proj_notes = std::collections::BTreeMap::new();
