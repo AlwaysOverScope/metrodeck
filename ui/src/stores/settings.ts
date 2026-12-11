@@ -263,6 +263,14 @@ interface PersistedSettings {
   activeProjectId: string | null;
   lastProjectId?: string | null;
   lastSessionByProject?: Record<string, string>;
+  /**
+   * Tab each project was last left on, keyed by project id.
+   *
+   * Only project-scoped routes are ever stored — see `shouldRememberPathForProject`. Settings
+   * must never become a project's remembered tab, or switching project would drop you back into
+   * Settings later.
+   */
+  lastRouteByProject?: Record<string, string>;
   lastWorkMode?: 'chat' | 'tmux';
   pinnedProjectTabs: boolean;
   projectSwitcherMode: ProjectSwitcherMode;
@@ -340,6 +348,7 @@ function loadInitialSettings(): PersistedSettings {
     activeProjectId: null,
     lastProjectId: null,
     lastSessionByProject: {},
+    lastRouteByProject: {},
     lastWorkMode: 'chat',
     pinnedProjectTabs: true,
     projectSwitcherMode: 'tabs',
@@ -434,6 +443,14 @@ function loadInitialSettings(): PersistedSettings {
               )
             )
           : {},
+      lastRouteByProject:
+        parsed.lastRouteByProject && typeof parsed.lastRouteByProject === 'object'
+          ? Object.fromEntries(
+              Object.entries(parsed.lastRouteByProject).filter(
+                ([k, v]) => typeof k === 'string' && typeof v === 'string' && v.trim().length > 0
+              )
+            )
+          : {},
       lastWorkMode: parsed.lastWorkMode === 'tmux' ? 'tmux' : 'chat',
       uiZoom: clampUiZoom(parsed.uiZoom ?? defaults.uiZoom),
       developerMode: Boolean(parsed.developerMode),
@@ -467,6 +484,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const activeProjectId = ref<string | null>(initial.activeProjectId ?? null);
   const lastProjectId = ref<string | null>(initial.lastProjectId ?? null);
   const lastSessionByProject = ref<Record<string, string>>(initial.lastSessionByProject ?? {});
+  const lastRouteByProject = ref<Record<string, string>>(initial.lastRouteByProject ?? {});
   const lastWorkMode = ref<'chat' | 'tmux'>(initial.lastWorkMode ?? 'chat');
   const pinnedProjectTabs = ref<boolean>(initial.pinnedProjectTabs);
   const projectSwitcherMode = ref<ProjectSwitcherMode>(initial.projectSwitcherMode);
@@ -693,6 +711,7 @@ export const useSettingsStore = defineStore('settings', () => {
       activeProjectId,
       lastProjectId,
       lastSessionByProject,
+      lastRouteByProject,
       lastWorkMode,
       pinnedProjectTabs,
       projectSwitcherMode,
@@ -862,6 +881,13 @@ export const useSettingsStore = defineStore('settings', () => {
     return lastSessionByProject.value[sessionScopeKey(projectId)] ?? null;
   }
 
+  /** Record the tab a project was left on. Callers filter to project-scoped routes first. */
+  function rememberProjectRoute(projectId: string | null | undefined, path: string) {
+    if (!projectId || !path.trim()) return;
+    if (lastRouteByProject.value[projectId] === path) return;
+    lastRouteByProject.value = { ...lastRouteByProject.value, [projectId]: path };
+  }
+
   function setSelectedSessionForProject(
     projectId: string | null | undefined,
     sessionKey: string | null
@@ -919,6 +945,8 @@ export const useSettingsStore = defineStore('settings', () => {
     activeProjectId,
     lastProjectId,
     lastSessionByProject,
+    lastRouteByProject,
+    rememberProjectRoute,
     lastWorkMode,
     pinnedProjectTabs,
     projectSwitcherMode,

@@ -24,6 +24,11 @@ import {
   openExternalUrl,
 } from '@/services/tauriBridge';
 import { externalLinkToOpen } from '@/utils/externalLinks';
+import {
+  isProjectScopedArea,
+  nextPathForProjectSwitch,
+  shouldRememberPathForProject,
+} from '@/utils/projectTabMemory';
 import MobileConnectView from '@/views/MobileConnectView.vue';
 import {
   isAndroidNativeApp,
@@ -377,6 +382,50 @@ function dismissFirstRunModal() {
     sessionStorage.setItem('ae_first_run_dismissed', '1');
   }
 }
+
+/**
+ * Each project remembers the tab it was left on.
+ *
+ * Switching projects used to keep whatever tab was open, so choosing Notes for one project meant
+ * every project opened on Notes. Watched here rather than wired into the project switcher,
+ * because a project can also change from the project list, the command palette, a deep link or a
+ * sync restore — and all of those should behave the same.
+ *
+ * Only project-scoped areas are recorded, so Settings can never become a project's remembered
+ * tab. Switching project from Settings therefore leaves you in Settings.
+ */
+function rememberCurrentTab(projectId: string | null | undefined) {
+  if (
+    shouldRememberPathForProject({ area: route.meta?.area, path: route.path, projectId })
+  ) {
+    settings.rememberProjectRoute(projectId, route.path);
+  }
+}
+
+// Deliberately keyed on the PATH alone, not on the active project as well. A combined watcher
+// also fires when the project changes, recording the outgoing project's tab against the incoming
+// one — which overwrites the very value the switch below is about to read, leaving the whole
+// feature a no-op.
+watch(() => route.path, () => rememberCurrentTab(settings.activeProjectId), { immediate: true });
+
+watch(
+  () => settings.activeProjectId,
+  (projectId, prevProjectId) => {
+    if (!projectId || projectId === prevProjectId) return;
+    const target = nextPathForProjectSwitch({
+      currentIsProjectScoped: isProjectScopedArea(route.meta?.area),
+      currentPath: route.path,
+      rememberedPath: settings.lastRouteByProject[projectId],
+    });
+    if (target) {
+      void router.push(target);
+      return;
+    }
+    // Staying put is still a position worth recording, or a project first visited while already
+    // on a tab would have no memory of it and would not restore on the way back.
+    rememberCurrentTab(projectId);
+  }
+);
 
 /**
  * Open `target="_blank"` links ourselves.
