@@ -143,12 +143,39 @@ fn restart_desktop_app(app: tauri::AppHandle) {
     app.restart();
 }
 
+/// Restricts main WebView top-level navigations strictly to the trusted local app origin
+/// (`tauri://localhost`, `http(s)://tauri.localhost` with default port, or loopback `localhost` / `127.0.0.1`)
+/// so clicked links or Mermaid `click` directives can never hijack the Tauri WebView to an external origin.
+fn is_allowed_webview_navigation(url: &tauri::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    match url.scheme() {
+        "tauri" => host_lower == "localhost" && url.port().is_none(),
+        "http" | "https" => match host_lower.as_str() {
+            "tauri.localhost" => url.port().is_none(),
+            "localhost" | "127.0.0.1" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Enable pure-Rust hybrid Post-Quantum TLS 1.3 (`X25519MLKEM768`) before any reqwest/TLS client starts.
     let _ = pqc_tls::install_pqc_rustls_provider();
 
     tauri::Builder::default()
+        .plugin(
+            tauri::plugin::Builder::new("metrodeck-nav-guard")
+                .on_navigation(|_webview, url| is_allowed_webview_navigation(url))
+                .build(),
+        )
         .setup(|_app| {
             daemon_supervisor::spawn_startup_auto_ensure();
             #[cfg(desktop)]
@@ -264,5 +291,35 @@ mod tests {
             serde_json::Value::Bool(false),
             "main window should start hidden so window_state::init can restore bounds before showing"
         );
+    }
+
+    #[test]
+    fn webview_navigation_guard_restricts_to_trusted_app_origins() {
+        use super::is_allowed_webview_navigation;
+        for ok in [
+            "tauri://localhost/index.html",
+            "https://tauri.localhost/work",
+            "http://tauri.localhost/settings",
+            "http://localhost:1420/",
+            "http://127.0.0.1:1420/work",
+        ] {
+            let u = tauri::Url::parse(ok).unwrap();
+            assert!(is_allowed_webview_navigation(&u), "should allow {ok}");
+        }
+        for bad in [
+            "https://evil.example.com/phish",
+            "http://evil.example.com/",
+            "https://tauri.localhost:8443/evil",
+            "http://tauri.localhost:8080/evil",
+            "tauri://localhost:9999/evil",
+            "https://tauri.localhost.evil.com/",
+            "https://user:pass@tauri.localhost/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+        ] {
+            let u = tauri::Url::parse(bad).unwrap();
+            assert!(!is_allowed_webview_navigation(&u), "should block {bad}");
+        }
     }
 }

@@ -717,7 +717,7 @@ pub struct HubLeaseClientStatus {
 pub struct HubLeaseClient {
     storage_path: PathBuf,
     fallback_home_path: Option<PathBuf>,
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     rotate_lock: Mutex<()>,
     active_access: RwLock<Option<ActiveAccessLease>>,
     status: RwLock<HubLeaseClientStatus>,
@@ -738,8 +738,9 @@ impl HubLeaseClient {
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(|h| PathBuf::from(h).join(".config").join("metrodeck").join("hub-lease.json"));
 
-        let http = crate::net_security::build_lan_http_client(Duration::from_secs(15), false)
-            .unwrap_or_else(|_| reqwest::Client::new());
+        // Security (SRV-R5-H3): Never fall back to bare `reqwest::Client::new()` without
+        // redirect blocking and SSRF DNS guards.
+        let http = crate::net_security::build_lan_http_client(Duration::from_secs(15), false).ok();
 
         let client = Self {
             storage_path,
@@ -896,6 +897,8 @@ impl HubLeaseClient {
                     .to_string(),
             );
         }
+        crate::extensions::validate_outbound_http_url(&clean_url, &[])
+            .map_err(|e| format!("Invalid hub_url for enrollment: {e}"))?;
         {
             let _guard = self.rotate_lock.lock().await;
             let initial = StoredHubLeaseFile {
@@ -936,8 +939,13 @@ impl HubLeaseClient {
             "{}/api/v1/infra-leases/rotate",
             stored.hub_url.trim_end_matches('/')
         );
-        let resp = match self
+        crate::extensions::validate_outbound_http_url(&url, &[])
+            .map_err(|e| format!("Blocked hub lease rotate URL: {e}"))?;
+        let http = self
             .http
+            .as_ref()
+            .ok_or_else(|| "Hardened hub HTTP client unavailable".to_string())?;
+        let resp = match http
             .post(&url)
             .json(&RotateInfraLeaseRequest {
                 refresh_token: stored.refresh_token.clone(),
@@ -956,8 +964,7 @@ impl HubLeaseClient {
         };
 
         let status_code = resp.status();
-        let body_bytes = resp
-            .bytes()
+        let body_bytes = crate::net_security::read_bounded_response_bytes(resp, 512 * 1024)
             .await
             .map_err(|e| format!("Failed reading hub rotate response: {e}"))?;
 
@@ -1121,8 +1128,13 @@ impl HubLeaseClient {
             };
 
             let url = format!("{}/api/v1/infra-leases/secrets/resolve", hub_url.trim_end_matches('/'));
-            let resp = self
+            crate::extensions::validate_outbound_http_url(&url, &[])
+                .map_err(|e| format!("Blocked hub secret broker URL: {e}"))?;
+            let http = self
                 .http
+                .as_ref()
+                .ok_or_else(|| "Hardened hub HTTP client unavailable".to_string())?;
+            let resp = http
                 .post(&url)
                 .bearer_auth(&access_token)
                 .json(&payload)
@@ -1135,16 +1147,23 @@ impl HubLeaseClient {
             }
             if !resp.status().is_success() {
                 let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                let msg = serde_json::from_str::<Value>(&body)
+                let bytes = crate::net_security::read_bounded_response_bytes(resp, 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let body = String::from_utf8_lossy(&bytes);
+                let msg = serde_json::from_slice::<Value>(&bytes)
                     .ok()
                     .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-                    .unwrap_or_else(|| format!("Hub broker HTTP {status}: {body}"));
+                    .unwrap_or_else(|| {
+                        let snippet: String = body.trim().chars().take(256).collect();
+                        format!("Hub broker HTTP {status}: {snippet}")
+                    });
                 return Err(msg);
             }
-            return resp
-                .json::<BrokeredSecretResolveResponse>()
+            let ok_bytes = crate::net_security::read_bounded_response_bytes(resp, 1024 * 1024)
                 .await
+                .map_err(|e| format!("Hub broker response rejected: {e}"))?;
+            return serde_json::from_slice::<BrokeredSecretResolveResponse>(&ok_bytes)
                 .map_err(|e| format!("Invalid hub broker secret JSON: {e}"));
         }
 

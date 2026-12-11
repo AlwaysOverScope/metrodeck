@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(mobile))]
 use sha2::{Digest, Sha256};
 #[cfg(not(mobile))]
-use std::fs;
+use std::fs::{self, OpenOptions};
+#[cfg(not(mobile))]
+use std::io::Write;
 #[cfg(not(mobile))]
 use std::path::{Path, PathBuf};
 #[cfg(not(mobile))]
@@ -83,20 +85,12 @@ fn normalize_release_repo(raw: Option<&str>) -> Result<String, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_RELEASE_REPO);
-    let Some((owner, name)) = repo.split_once('/') else {
-        return Err(format!("Invalid GitHub release repository '{repo}'"));
-    };
-    let valid_part = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 100
-            && !s.contains("..")
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    };
-    if !valid_part(owner) || !valid_part(name) || name.contains('/') {
-        return Err(format!("Invalid GitHub release repository '{repo}'"));
+    if !repo.eq_ignore_ascii_case(DEFAULT_RELEASE_REPO) {
+        return Err(format!(
+            "Refusing untrusted release repository '{repo}'; Desktop App updates are pinned to {DEFAULT_RELEASE_REPO}"
+        ));
     }
-    Ok(format!("{owner}/{name}"))
+    Ok(DEFAULT_RELEASE_REPO.to_string())
 }
 
 #[cfg_attr(mobile, allow(dead_code))]
@@ -161,24 +155,93 @@ fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 #[cfg_attr(mobile, allow(dead_code))]
+fn has_unsafe_url_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("..")
+        || lower.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
 fn is_allowed_github_url(url: &reqwest::Url) -> bool {
     if url.scheme() != "https" {
         return false;
     }
-    if url.username() != "" || url.password().is_some() {
+    if !matches!(url.port(), None | Some(443)) {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
     let Some(host) = url.host_str() else {
         return false;
     };
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "github.com"
-            | "api.github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "github-releases.githubusercontent.com"
-    )
+    let host_lower = host.to_ascii_lowercase();
+    let path_lower = url.path().to_ascii_lowercase();
+    match host_lower.as_str() {
+        "api.github.com" => {
+            !has_unsafe_url_path(url.path())
+                && (path_lower == "/repos/alwaysoverscope/metrodeck/releases"
+                    || path_lower.starts_with("/repos/alwaysoverscope/metrodeck/releases/"))
+        }
+        "github.com" => {
+            !has_unsafe_url_path(url.path())
+                && path_lower.starts_with("/alwaysoverscope/metrodeck/releases/download/app-v")
+        }
+        "objects.githubusercontent.com"
+        | "release-assets.githubusercontent.com"
+        | "github-releases.githubusercontent.com" => true,
+        _ => false,
+    }
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn is_pinned_release_asset_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !matches!(url.port(), None | Some(443))
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("github.com")
+        && !has_unsafe_url_path(url.path())
+        && url
+            .path()
+            .to_ascii_lowercase()
+            .starts_with("/alwaysoverscope/metrodeck/releases/download/app-v")
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn is_pinned_release_html_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !matches!(url.port(), None | Some(443))
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("github.com")
+        && !has_unsafe_url_path(url.path())
+        && url
+            .path()
+            .to_ascii_lowercase()
+            .starts_with("/alwaysoverscope/metrodeck/releases/tag/app-v")
 }
 
 #[cfg_attr(mobile, allow(dead_code))]
@@ -264,6 +327,9 @@ fn select_best_app_release<'a>(
         let Some(sums_asset) = rel.assets.iter().find(|a| a.name == "SHA256SUMS.txt") else {
             continue;
         };
+        if !is_pinned_release_asset_url(&sums_asset.browser_download_url) {
+            continue;
+        }
         let candidates = candidate_asset_names(&ver, os, arch, is_appimage);
         let Some(installer_asset) = candidates
             .iter()
@@ -271,6 +337,9 @@ fn select_best_app_release<'a>(
         else {
             continue;
         };
+        if !is_pinned_release_asset_url(&installer_asset.browser_download_url) {
+            continue;
+        }
         let is_better = match &best {
             None => true,
             Some((_, best_ver, _, _)) => compare_semver(&ver, best_ver) == std::cmp::Ordering::Greater,
@@ -377,15 +446,188 @@ fn updates_staging_dir() -> Result<PathBuf, String> {
             dir.display()
         ));
     }
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("Could not create updates staging directory {}: {e}", dir.display()))?;
-    if is_reparse_or_symlink(&dir) {
-        return Err(format!(
-            "Refusing to stage desktop update inside a symlinked directory: {}",
-            dir.display()
-        ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !base.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&base)
+                .map_err(|e| {
+                    format!(
+                        "Could not create base updates directory {}: {e}",
+                        base.display()
+                    )
+                })?;
+        }
+        if !dir.exists() {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|e| {
+                    format!(
+                        "Could not create updates staging directory {}: {e}",
+                        dir.display()
+                    )
+                })?;
+        }
+        if is_reparse_or_symlink(&dir) {
+            return Err(format!(
+                "Refusing to stage desktop update inside a symlinked directory: {}",
+                dir.display()
+            ));
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "Could not restrict permissions on updates staging directory {}: {e}",
+                dir.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "Could not create updates staging directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        if is_reparse_or_symlink(&dir) {
+            return Err(format!(
+                "Refusing to stage desktop update inside a symlinked directory: {}",
+                dir.display()
+            ));
+        }
     }
     Ok(dir)
+}
+
+#[cfg(not(mobile))]
+fn random_stage_nonce() -> Result<String, String> {
+    let mut raw = [0u8; 16];
+    getrandom::getrandom(&mut raw)
+        .map_err(|e| format!("Failed generating secure staging filename nonce: {e}"))?;
+    Ok(hex_lower(&raw))
+}
+
+/// Atomically creates a new private temporary file with `O_CREAT | O_EXCL` (`create_new(true)`),
+/// eliminating check-then-write symlink TOCTOU races in staging directories.
+#[cfg(not(mobile))]
+fn write_staged_file_atomic(
+    dir: &Path,
+    prefix: &str,
+    bytes: &[u8],
+    executable: bool,
+) -> Result<PathBuf, String> {
+    let nonce = random_stage_nonce()?;
+    let staged_path = dir.join(format!(".{prefix}-{nonce}.tmp"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&staged_path)
+        .map_err(|e| format!("Failed creating staged update file {}: {e}", staged_path.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&staged_path);
+        return Err(format!(
+            "Failed writing staged update file {}: {e}",
+            staged_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o755)) {
+            drop(file);
+            let _ = fs::remove_file(&staged_path);
+            return Err(format!(
+                "Failed setting executable bit on staged update {}: {e}",
+                staged_path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    Ok(staged_path)
+}
+
+#[cfg(not(mobile))]
+fn verify_staged_installer_signature(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let running_in_app_bundle = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+            .unwrap_or(false);
+        if running_in_app_bundle {
+            let status = Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(path)
+                .status()
+                .map_err(|e| format!("Failed running macOS codesign verification: {e}"))?;
+            if !status.success() {
+                let _ = fs::remove_file(path);
+                return Err(format!(
+                    "macOS codesign verification failed for {}; refusing to open unverified installer",
+                    path.display()
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let ps = root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if let Ok(output) = Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-AuthenticodeSignature -LiteralPath $env:METRODECK_VERIFY_PATH).Status.ToString()",
+            ])
+            .env("METRODECK_VERIFY_PATH", path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                let status_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                // CI Windows installers may currently be unsigned (`NotSigned`), which remain
+                // protected by pinned `AlwaysOverScope/metrodeck` HTTPS + SHA-256 verification.
+                // Any tampered/revoked/untrusted signature is rejected immediately.
+                if !matches!(status_str.as_str(), "Valid" | "NotSigned" | "") {
+                    let _ = fs::remove_file(path);
+                    return Err(format!(
+                        "Windows Authenticode signature check failed ({status_str}) for {}; refusing to launch installer",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 #[cfg(not(mobile))]
@@ -420,7 +662,7 @@ async fn fetch_bytes_checked(
     if !is_allowed_github_url(&parsed) {
         return Err(format!("Blocked download from untrusted URL '{url_str}'"));
     }
-    let resp = client
+    let mut resp = client
         .get(parsed)
         .header("Accept", "application/vnd.github+json, application/octet-stream, text/plain")
         .send()
@@ -429,24 +671,40 @@ async fn fetch_bytes_checked(
     if !resp.status().is_success() {
         return Err(format!("GitHub returned HTTP {}", resp.status().as_u16()));
     }
+    if !is_allowed_github_url(resp.url()) {
+        return Err(format!(
+            "Blocked download after redirect to untrusted URL '{}'",
+            resp.url()
+        ));
+    }
     if let Some(len) = resp.content_length() {
-        if len as usize > max_bytes {
+        if len > max_bytes as u64 {
             return Err(format!(
                 "Download exceeded safety limit ({len} bytes > {max_bytes} bytes)"
             ));
         }
     }
-    let bytes = resp
-        .bytes()
+    let prealloc = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(1024 * 1024);
+    let mut out = Vec::with_capacity(prealloc);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Failed reading response body: {e}"))?;
-    if bytes.len() > max_bytes {
-        return Err(format!(
-            "Download exceeded safety limit ({} bytes > {max_bytes} bytes)",
-            bytes.len()
-        ));
+        .map_err(|e| format!("Failed reading response body: {e}"))?
+    {
+        let next_len = out.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(format!(
+                "Download exceeded safety limit ({next_len} bytes > {max_bytes} bytes)"
+            ));
+        }
+        out.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(out)
 }
 
 #[cfg(not(mobile))]
@@ -511,6 +769,12 @@ async fn check_desktop_update_inner(
         format!("Desktop App v{current} is up to date.")
     };
 
+    let safe_release_url = rel
+        .html_url
+        .as_deref()
+        .filter(|u| is_pinned_release_html_url(u))
+        .map(ToString::to_string);
+
     Ok(DesktopAppUpdateStatus {
         supported: true,
         current_version: current,
@@ -519,7 +783,7 @@ async fn check_desktop_update_inner(
         asset_name: Some(installer_asset.name.clone()),
         asset_url: Some(installer_asset.browser_download_url.clone()),
         sha256,
-        release_url: rel.html_url.clone(),
+        release_url: safe_release_url,
         release_notes: rel.body.clone(),
         auto_install_supported: auto_install,
         status_message,
@@ -635,6 +899,11 @@ pub async fn apply_desktop_app_update(
             .asset_url
             .clone()
             .ok_or_else(|| "Missing Desktop App installer download URL".to_string())?;
+        if !is_pinned_release_asset_url(&asset_url) {
+            return Err(format!(
+                "Refusing unpinned Desktop App installer download URL '{asset_url}'"
+            ));
+        }
         let expected_sha = check
             .sha256
             .clone()
@@ -654,23 +923,22 @@ pub async fn apply_desktop_app_update(
         if let Some(appimage_os) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
             let appimage_path = PathBuf::from(appimage_os);
             if appimage_path.is_file() && !is_reparse_or_symlink(&appimage_path) {
-                use std::os::unix::fs::PermissionsExt;
                 let parent = appimage_path
                     .parent()
                     .ok_or_else(|| "Invalid APPIMAGE parent directory".to_string())?;
                 if is_reparse_or_symlink(parent) {
                     return Err("Refusing to update AppImage in symlinked directory".to_string());
                 }
-                let staged = parent.join(format!(".metrodeck-appimage-{ver}.tmp"));
-                if is_reparse_or_symlink(&staged) {
-                    return Err("Refusing to write AppImage update over symlink".to_string());
+                let staged = write_staged_file_atomic(
+                    parent,
+                    &format!("metrodeck-appimage-{ver}"),
+                    &bytes,
+                    true,
+                )?;
+                if let Err(e) = fs::rename(&staged, &appimage_path) {
+                    let _ = fs::remove_file(&staged);
+                    return Err(format!("Failed replacing AppImage atomically: {e}"));
                 }
-                fs::write(&staged, &bytes)
-                    .map_err(|e| format!("Failed writing staged AppImage: {e}"))?;
-                fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
-                    .map_err(|e| format!("Failed setting AppImage executable bit: {e}"))?;
-                fs::rename(&staged, &appimage_path)
-                    .map_err(|e| format!("Failed replacing AppImage atomically: {e}"))?;
                 Command::new(&appimage_path)
                     .spawn()
                     .map_err(|e| format!("Replaced AppImage but failed to relaunch: {e}"))?;
@@ -686,20 +954,26 @@ pub async fn apply_desktop_app_update(
             }
         }
 
-        // Stage verified installer in MetroDeck's private _updates directory
+        // Stage verified installer in MetroDeck's private _updates directory using O_CREAT | O_EXCL
         let staging_dir = updates_staging_dir()?;
-        let staged_tmp = staging_dir.join(format!(".{asset_name}.part"));
+        let staged_tmp = write_staged_file_atomic(&staging_dir, &asset_name, &bytes, false)?;
         let final_path = staging_dir.join(&asset_name);
-        if is_reparse_or_symlink(&staged_tmp) || is_reparse_or_symlink(&final_path) {
+        if is_reparse_or_symlink(&final_path) {
+            let _ = fs::remove_file(&staged_tmp);
             return Err("Refusing to write desktop installer over a symlink".to_string());
         }
-        fs::write(&staged_tmp, &bytes)
-            .map_err(|e| format!("Failed saving verified installer {}: {e}", staged_tmp.display()))?;
+        #[cfg(windows)]
         if final_path.exists() {
             let _ = fs::remove_file(&final_path);
         }
-        fs::rename(&staged_tmp, &final_path)
-            .map_err(|e| format!("Failed finalizing installer {}: {e}", final_path.display()))?;
+        if let Err(e) = fs::rename(&staged_tmp, &final_path) {
+            let _ = fs::remove_file(&staged_tmp);
+            return Err(format!(
+                "Failed finalizing installer {}: {e}",
+                final_path.display()
+            ));
+        }
+        verify_staged_installer_signature(&final_path)?;
 
         #[cfg(target_os = "windows")]
         {
@@ -766,10 +1040,18 @@ mod tests {
     #[test]
     fn validates_release_repo_and_version_strings() {
         assert_eq!(normalize_release_repo(None).unwrap(), DEFAULT_RELEASE_REPO);
+        assert_eq!(normalize_release_repo(Some("")).unwrap(), DEFAULT_RELEASE_REPO);
         assert_eq!(
             normalize_release_repo(Some("AlwaysOverScope/metrodeck")).unwrap(),
             "AlwaysOverScope/metrodeck"
         );
+        assert_eq!(
+            normalize_release_repo(Some("alwaysoverscope/metrodeck")).unwrap(),
+            "AlwaysOverScope/metrodeck"
+        );
+        // Any non-AlwaysOverScope/metrodeck repo override must be rejected
+        assert!(normalize_release_repo(Some("attacker/evil-metrodeck")).is_err());
+        assert!(normalize_release_repo(Some("AlwaysOverScope/other-repo")).is_err());
         assert!(normalize_release_repo(Some("../evil/repo")).is_err());
         assert!(normalize_release_repo(Some("owner/repo/extra")).is_err());
         assert!(normalize_release_repo(Some("owner/repo;rm -rf /")).is_err());
@@ -795,7 +1077,9 @@ mod tests {
     fn enforces_strict_https_github_host_allowlist() {
         for ok in [
             "https://api.github.com/repos/AlwaysOverScope/metrodeck/releases",
+            "https://api.github.com/repos/AlwaysOverScope/metrodeck/releases?per_page=20",
             "https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.2.19/SHA256SUMS.txt",
+            "https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.2.19/MetroDeck_0.2.19_x64-setup.exe",
             "https://objects.githubusercontent.com/github-production-release-asset-123/foo",
             "https://release-assets.githubusercontent.com/foo",
         ] {
@@ -803,15 +1087,32 @@ mod tests {
             assert!(is_allowed_github_url(&u), "should allow {ok}");
         }
         for bad in [
-            "http://github.com/AlwaysOverScope/metrodeck/releases",
+            "http://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.2.19/SHA256SUMS.txt",
+            "https://github.com:8443/AlwaysOverScope/metrodeck/releases/download/app-v0.2.19/SHA256SUMS.txt",
+            "https://api.github.com:8443/repos/AlwaysOverScope/metrodeck/releases",
+            "https://api.github.com/repos/attacker/evil/releases",
+            "https://github.com/attacker/evil/releases/download/app-v0.2.19/MetroDeck_0.2.19_x64-setup.exe",
+            "https://github.com/AlwaysOverScope/metrodeck/releases/download/v0.2.19/not-app.exe",
+            "https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.2.19/%2e%2e/%2e%2e/evil",
+            "https://objects.githubusercontent.com:8443/foo",
             "https://evil.com/MetroDeck_0.2.19_x64-setup.exe",
             "https://github.com.evil.com/foo",
-            "https://user:pass@github.com/foo",
+            "https://user:pass@github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.2.19/SHA256SUMS.txt",
             "file:///etc/passwd",
         ] {
             let u = reqwest::Url::parse(bad).unwrap();
             assert!(!is_allowed_github_url(&u), "should block {bad}");
         }
+
+        assert!(is_pinned_release_asset_url(
+            "https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.2.19/SHA256SUMS.txt"
+        ));
+        assert!(!is_pinned_release_asset_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-123/foo"
+        ));
+        assert!(!is_pinned_release_asset_url(
+            "https://github.com/attacker/metrodeck/releases/download/app-v0.2.19/SHA256SUMS.txt"
+        ));
     }
 
     #[test]
@@ -900,5 +1201,49 @@ not-a-valid-sha  MetroDeck_0.2.19_aarch64.dmg
         assert_eq!(picked.1, "0.2.19");
         assert_eq!(picked.2.name, "MetroDeck_0.2.19_x64-setup.exe");
         assert_eq!(picked.3.name, "SHA256SUMS.txt");
+    }
+
+    #[test]
+    fn skips_release_with_unpinned_download_urls() {
+        let releases = vec![GithubRelease {
+            tag_name: "app-v0.2.99".into(),
+            draft: false,
+            html_url: Some("https://github.com/attacker/metrodeck/releases/tag/app-v0.2.99".into()),
+            body: None,
+            assets: vec![
+                GithubReleaseAsset {
+                    name: "MetroDeck_0.2.99_x64-setup.exe".into(),
+                    browser_download_url: "https://github.com/attacker/metrodeck/releases/download/app-v0.2.99/MetroDeck_0.2.99_x64-setup.exe".into(),
+                },
+                GithubReleaseAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    browser_download_url: "https://github.com/AlwaysOverScope/metrodeck/releases/download/app-v0.2.99/SHA256SUMS.txt".into(),
+                },
+            ],
+        }];
+        assert!(select_best_app_release(&releases, "windows", "x86_64", false, None).is_none());
+    }
+
+    #[cfg(all(unix, not(mobile)))]
+    #[test]
+    fn write_staged_file_atomic_creates_private_unique_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-updater-stage-test-{}",
+            random_stage_nonce().unwrap()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let staged = write_staged_file_atomic(&tmp_dir, "installer", b"hello-update", false).unwrap();
+        let meta = fs::symlink_metadata(&staged).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&staged).unwrap(), b"hello-update");
+
+        let staged_exec = write_staged_file_atomic(&tmp_dir, "appimage", b"#!/bin/sh\n", true).unwrap();
+        let exec_meta = fs::symlink_metadata(&staged_exec).unwrap();
+        assert_eq!(exec_meta.permissions().mode() & 0o777, 0o755);
+        assert_ne!(staged, staged_exec);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

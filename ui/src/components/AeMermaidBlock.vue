@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
+import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { openExternalUrl } from '@/services/tauriBridge';
 import { useSettingsStore } from '@/stores/settings';
 import {
   detectMermaidDiagramKind,
   renderMermaidToSvg,
 } from '@/utils/mermaidRenderer';
+import { safeHttpUrl } from '@/utils/urlSafety';
 
 const props = withDefaults(
   defineProps<{
@@ -99,6 +102,29 @@ function closeExpanded() {
 
 function stepZoom(delta: number) {
   modalZoom.value = Math.round(Math.max(0.4, Math.min(3, modalZoom.value + delta)) * 100) / 100;
+}
+
+/**
+ * Intercept every `<a>` click inside rendered Mermaid SVGs (inline and fullscreen modal)
+ * so Mermaid `click` directives can never trigger a `_self` WebView navigation hijack.
+ */
+function handleSvgLinkClick(ev: MouseEvent) {
+  const target = ev.target as Element | null;
+  const anchor = target?.closest?.('a') as Element | null;
+  if (!anchor) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const rawHref =
+    anchor.getAttribute('href') ??
+    anchor.getAttribute('xlink:href') ??
+    anchor.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+  const safe = safeHttpUrl(rawHref);
+  if (!safe) return;
+  if (isAndroidNativeApp()) {
+    openAuthBrowser(safe);
+  } else {
+    void openExternalUrl(safe);
+  }
 }
 
 function onWindowKeydown(ev: KeyboardEvent) {
@@ -219,7 +245,7 @@ onUnmounted(() => {
     </div>
 
     <!-- eslint-disable-next-line vue/no-v-html -->
-    <div v-else class="ae-mmd-stage" v-html="svgHtml" />
+    <div v-else class="ae-mmd-stage" @click="handleSvgLinkClick" v-html="svgHtml" />
   </div>
 
   <!-- Fullscreen Zoomable Diagram Modal -->
@@ -249,6 +275,7 @@ onUnmounted(() => {
           <div
             class="ae-mmd-modal-svg"
             :style="{ transform: `scale(${modalZoom})`, transformOrigin: 'center top' }"
+            @click="handleSvgLinkClick"
             v-html="svgHtml"
           />
         </div>

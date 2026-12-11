@@ -33,6 +33,8 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 const MAX_TOOL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MIN_TOOL_TIMEOUT_MS: u64 = 1_000;
+const MAX_TOOL_TIMEOUT_MS: u64 = 300_000;
 
 #[derive(Debug, Error)]
 pub enum ToolBridgeError {
@@ -435,6 +437,7 @@ impl ToolsBridge {
                 tool.name
             )));
         }
+        let mut overwriting_disabled = false;
         if let Ok(existing) = self.store.get_tool(&tool.name) {
             if existing.transport == ToolTransport::Builtin {
                 return Err(ToolBridgeError::PolicyDenied(format!(
@@ -454,13 +457,14 @@ impl ToolsBridge {
                     tool.name
                 )));
             }
+            overwriting_disabled = true;
         }
         tool.enabled = false;
         tool.declared_permissions.requires_operator_opt_in = true;
         if tool.default_effect == PolicyEffect::Allow {
             tool.default_effect = PolicyEffect::RequireApproval;
         }
-        self.persist_registered_tool(tool)
+        self.persist_registered_tool(tool, overwriting_disabled)
     }
 
     /// Register or update a tool definition from an untrusted / API caller.
@@ -487,16 +491,20 @@ impl ToolsBridge {
             tool.default_effect = PolicyEffect::RequireApproval;
             tool.declared_permissions.requires_operator_opt_in = true;
         }
-        self.persist_registered_tool(tool)
+        self.persist_registered_tool(tool, false)
     }
 
     fn persist_registered_tool(
         &self,
         mut tool: ToolDefinition,
+        expire_prior_pending_grants: bool,
     ) -> Result<ToolDefinition, ToolBridgeError> {
         if tool.timeout_ms == 0 {
             tool.timeout_ms = 15_000;
         }
+        tool.timeout_ms = tool
+            .timeout_ms
+            .clamp(MIN_TOOL_TIMEOUT_MS, MAX_TOOL_TIMEOUT_MS);
         match tool.transport {
             ToolTransport::Http => {
                 let has_auth_token = tool
@@ -510,6 +518,13 @@ impl ToolsBridge {
                 validate_exec_binary(&tool.endpoint)?;
             }
             ToolTransport::Builtin | ToolTransport::Unix => {}
+        }
+
+        if expire_prior_pending_grants {
+            self.store.expire_pending_tool_grant_approvals(
+                &tool.name,
+                "superseded by updated disabled tool registration",
+            )?;
         }
 
         let needs_opt_in = tool.declared_permissions.requires_operator_opt_in && !tool.enabled;
@@ -664,14 +679,18 @@ impl ToolsBridge {
                 }
                 Some(canonical)
             } else {
-                claimed.map(String::from)
+                // Unbound entity: NEVER trust caller-supplied `claimed_project_id` to grant
+                // a `project:<id>` policy scope.
+                None
             }
         } else {
-            claimed.map(String::from)
+            // Anonymous caller: NEVER trust caller-supplied `claimed_project_id` to grant
+            // a `project:<id>` policy scope.
+            None
         };
         if effective.is_none() && has_active_project_deny_rule_for_tool(rules, tool_name, now) {
             return Err(ToolBridgeError::PolicyDenied(format!(
-                "invocation of '{}' without project_id blocked because active project-scoped Deny rules exist for this tool",
+                "invocation of '{}' without verified project binding blocked because active project-scoped Deny rules exist for this tool",
                 tool_name
             )));
         }
@@ -712,12 +731,7 @@ impl ToolsBridge {
             .as_ref()
             .map(|e| e.kind.as_str().to_string());
         // Never trust caller-supplied `req.metadata["role"]`; derive role only from the persisted Entity.
-        let trusted_role = requester_entity.as_ref().and_then(|e| {
-            e.labels
-                .get("role")
-                .cloned()
-                .or_else(|| e.attributes.get("role").and_then(|v| v.as_str()).map(String::from))
-        });
+        let trusted_role = requester_entity.as_ref().and_then(extract_entity_role);
 
         let effective_project_id = self.resolve_effective_project_id(
             requester_entity.as_ref(),
@@ -726,13 +740,17 @@ impl ToolsBridge {
             &tool.name,
             now,
         )?;
-        req.project_id = effective_project_id;
+        // Enforce canonical project binding on bound requesters while evaluating policy strictly
+        // with `effective_project_id` so unbound/anonymous callers can never spoof `project:<id>` Allow rules.
+        if let Some(ref canonical) = effective_project_id {
+            req.project_id = Some(canonical.clone());
+        }
 
         let eval_ctx = EvalContext {
             entity_id: req.requester_entity_id.as_deref(),
             entity_kind: entity_kind.as_deref(),
             role: trusted_role.as_deref(),
-            project_id: req.project_id.as_deref(),
+            project_id: effective_project_id.as_deref(),
             capability: &tool.name,
         };
 
@@ -754,7 +772,7 @@ impl ToolsBridge {
                     ),
                     status: ApprovalStatus::Pending,
                     requester_entity_id: req.requester_entity_id.clone(),
-                    project_id: req.project_id.clone(),
+                    project_id: effective_project_id.clone(),
                     target: Some(tool.name.clone()),
                     preview: json!({
                         "tool": tool.name,
@@ -840,7 +858,7 @@ impl ToolsBridge {
                         summary: summary.clone(),
                         status: ApprovalStatus::Pending,
                         requester_entity_id: req.requester_entity_id.clone(),
-                        project_id: req.project_id.clone(),
+                        project_id: effective_project_id.clone(),
                         target: Some(wf.follow_up_tool.clone()),
                         preview: bound_preview.clone(),
                         on_approve_action: Some(ApprovalContinuation::InvokeTool {
@@ -907,7 +925,7 @@ impl ToolsBridge {
         tool_name: &str,
         requester_entity_id: Option<&str>,
         project_id: Option<&str>,
-    ) -> Result<ToolDefinition, ToolBridgeError> {
+    ) -> Result<(ToolDefinition, Option<String>), ToolBridgeError> {
         let tool = self.store.get_tool(tool_name)?;
         if !tool.enabled {
             return Err(ToolBridgeError::PolicyDenied(format!(
@@ -943,12 +961,7 @@ impl ToolsBridge {
         let entity_kind = requester_entity
             .as_ref()
             .map(|e| e.kind.as_str().to_string());
-        let trusted_role = requester_entity.as_ref().and_then(|e| {
-            e.labels
-                .get("role")
-                .cloned()
-                .or_else(|| e.attributes.get("role").and_then(|v| v.as_str()).map(String::from))
-        });
+        let trusted_role = requester_entity.as_ref().and_then(extract_entity_role);
 
         let effective_project_id = self.resolve_effective_project_id(
             requester_entity.as_ref(),
@@ -970,7 +983,7 @@ impl ToolsBridge {
         if decision.effect == PolicyEffect::Deny && decision.matched_rule_id.is_some() {
             return Err(ToolBridgeError::PolicyDenied(decision.reason));
         }
-        Ok(tool)
+        Ok((tool, effective_project_id))
     }
 
     /// Scoped variant of `execute_approved_tool` that threads `requester_entity_id`
@@ -985,7 +998,8 @@ impl ToolsBridge {
         requester_entity_id: Option<&str>,
         project_id: Option<&str>,
     ) -> Result<Value, ToolBridgeError> {
-        let tool = self.check_approved_tool_policy(tool_name, requester_entity_id, project_id)?;
+        let (tool, effective_project_id) =
+            self.check_approved_tool_policy(tool_name, requester_entity_id, project_id)?;
 
         let mut metadata = BTreeMap::new();
         if let Some(who) = decided_by.clone() {
@@ -994,7 +1008,7 @@ impl ToolsBridge {
         let req = ToolInvokeRequest {
             tool_name: tool.name.clone(),
             requester_entity_id: requester_entity_id.map(String::from),
-            project_id: project_id.map(String::from),
+            project_id: effective_project_id.clone(),
             args: args.clone(),
             metadata,
         };
@@ -1002,7 +1016,7 @@ impl ToolsBridge {
         let _ = self.store.append_event(
             "tool.executed_approved",
             requester_entity_id.map(String::from),
-            project_id.map(String::from),
+            effective_project_id,
             json!({
                 "tool": tool.name,
                 "approved_by": decided_by,
@@ -1110,7 +1124,10 @@ impl ToolsBridge {
         tool: &ToolDefinition,
         req: &ToolInvokeRequest,
     ) -> Result<Value, ToolBridgeError> {
-        let timeout = Duration::from_millis(tool.timeout_ms.max(1000));
+        let timeout = Duration::from_millis(
+            tool.timeout_ms
+                .clamp(MIN_TOOL_TIMEOUT_MS, MAX_TOOL_TIMEOUT_MS),
+        );
         match tool.transport {
             ToolTransport::Builtin => {
                 if let Some(delegate) = &self.builtin_delegate {
@@ -1206,16 +1223,23 @@ impl ToolsBridge {
                             let _ = stdin.write_all(&payload).await;
                             let _ = stdin.shutdown().await;
                         }
+                        Ok::<(), ToolBridgeError>(())
                     };
                     let stdout_fut = read_stream_capped(stdout_pipe, MAX_TOOL_RESPONSE_BYTES);
                     let stderr_fut = read_stream_capped(stderr_pipe, MAX_TOOL_RESPONSE_BYTES);
-                    let ((), stdout_res, stderr_res) =
-                        tokio::join!(write_fut, stdout_fut, stderr_fut);
+                    let ((), stdout_bytes, stderr_bytes) =
+                        match tokio::try_join!(write_fut, stdout_fut, stderr_fut) {
+                            Ok(tuple) => tuple,
+                            Err(e) => {
+                                let _ = child.kill().await;
+                                return Err(e);
+                            }
+                        };
                     let status = child
                         .wait()
                         .await
                         .map_err(|e| ToolBridgeError::Transport(e.to_string()))?;
-                    Ok::<_, ToolBridgeError>((status, stdout_res?, stderr_res?))
+                    Ok::<_, ToolBridgeError>((status, stdout_bytes, stderr_bytes))
                 };
 
                 let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(timeout, exec_fut)
@@ -1292,6 +1316,32 @@ impl ToolsBridge {
         };
         let _ = self.store.enqueue_notification(notif);
     }
+}
+
+fn extract_entity_role(entity: &Entity) -> Option<String> {
+    entity
+        .labels
+        .get("role")
+        .or_else(|| {
+            entity
+                .labels
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("role"))
+                .map(|(_, v)| v)
+        })
+        .cloned()
+        .or_else(|| {
+            entity.attributes.as_object().and_then(|obj| {
+                obj.get("role")
+                    .or_else(|| {
+                        obj.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("role"))
+                            .map(|(_, v)| v)
+                    })
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
+        })
 }
 
 fn has_active_deny_rule_for_tool(
@@ -1939,9 +1989,9 @@ mod tests {
             .await;
         assert!(matches!(omitted, Err(ToolBridgeError::PolicyDenied(_))));
 
-        // 3. Agent bound via entity.parent_id = Some("proj-trusted") succeeds when project_id is None or matches
+        // 3. Agent bound via privileged entity.parent_id = Some("proj-trusted") succeeds when project_id is None or matches
         store
-            .upsert_entity(UpsertEntityRequest {
+            .upsert_entity_privileged(UpsertEntityRequest {
                 id: Some("agent-trusted".into()),
                 kind: EntityKind::Agent,
                 name: "Trusted Agent".into(),
@@ -1995,5 +2045,329 @@ mod tests {
             })
             .await;
         assert!(matches!(unbound_no_proj, Err(ToolBridgeError::PolicyDenied(_))));
+    }
+
+    #[tokio::test]
+    async fn crt_r5_h1_unbound_and_anonymous_callers_cannot_spoof_project_allow_scope() {
+        use metrodeck_protocol::{EntityStatus, Project, ProjectStatus, UpsertEntityRequest};
+
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+        let now = Utc::now();
+
+        let mut tool = make_external_http_tool("deploy.prod", "");
+        tool.transport = ToolTransport::Builtin;
+        tool.default_effect = PolicyEffect::Deny;
+        tool.enabled = true;
+        store.upsert_tool(tool).unwrap();
+
+        store
+            .create_project(Project {
+                id: "proj-trusted".into(),
+                name: "Trusted".into(),
+                description: String::new(),
+                category: "app".into(),
+                status: ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: Default::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // ONLY an Allow rule for project:proj-trusted (no Deny rules at all!)
+        store
+            .upsert_permission_rule(PermissionRule {
+                id: "allow-proj-trusted".into(),
+                subject: "project:proj-trusted".into(),
+                capability: "deploy.prod".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "trusted project only".into(),
+            })
+            .unwrap();
+
+        // Unbound entity (even if created via unprivileged upsert trying to set parent_id)
+        store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-unbound-spoof".into()),
+                kind: EntityKind::Agent,
+                name: "Unbound Spoofer".into(),
+                status: EntityStatus::Active,
+                parent_id: Some("proj-trusted".into()),
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        // 1. Unbound entity claiming project_id = "proj-trusted" MUST be denied
+        let unbound_spoof = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "deploy.prod".into(),
+                requester_entity_id: Some("agent-unbound-spoof".into()),
+                project_id: Some("proj-trusted".into()),
+                args: json!({}),
+                metadata: Default::default(),
+            })
+            .await;
+        assert!(matches!(unbound_spoof, Err(ToolBridgeError::PolicyDenied(_))));
+
+        // 2. Anonymous caller claiming project_id = "proj-trusted" MUST be denied
+        let anon_spoof = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "deploy.prod".into(),
+                requester_entity_id: None,
+                project_id: Some("proj-trusted".into()),
+                args: json!({}),
+                metadata: Default::default(),
+            })
+            .await;
+        assert!(matches!(anon_spoof, Err(ToolBridgeError::PolicyDenied(_))));
+
+        // 3. Legitimately privileged-bound entity succeeds
+        store
+            .upsert_entity_privileged(UpsertEntityRequest {
+                id: Some("agent-legit".into()),
+                kind: EntityKind::Agent,
+                name: "Legit".into(),
+                status: EntityStatus::Active,
+                parent_id: Some("proj-trusted".into()),
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+        let legit = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "deploy.prod".into(),
+                requester_entity_id: Some("agent-legit".into()),
+                project_id: Some("proj-trusted".into()),
+                args: json!({}),
+                metadata: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert!(legit.ok);
+    }
+
+    #[tokio::test]
+    async fn crt_r5_m2_disabled_overwrite_expires_prior_grants_clamps_timeout_and_kills_oversized_exec() {
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None);
+
+        // 1. Register disabled external tool with extreme timeout -> clamped to MAX_TOOL_TIMEOUT_MS
+        let mut v1 = make_external_http_tool("ext.swap", "http://127.0.0.1:9111");
+        v1.provider_id = "prov-1".into();
+        v1.timeout_ms = 999_999_999;
+        let saved_v1 = bridge.register_external_tool(v1).unwrap();
+        assert_eq!(saved_v1.timeout_ms, MAX_TOOL_TIMEOUT_MS);
+
+        let pending_v1 = store.list_approvals(true).unwrap();
+        assert_eq!(pending_v1.len(), 1);
+        let first_card_id = pending_v1[0].id.clone();
+        assert_eq!(pending_v1[0].preview["endpoint"], "http://127.0.0.1:9111");
+
+        // 2. Overwrite disabled tool with tiny timeout & different endpoint -> prior card expires!
+        let mut v2 = make_external_http_tool("ext.swap", "http://127.0.0.1:9222");
+        v2.provider_id = "prov-1".into();
+        v2.timeout_ms = 50;
+        let saved_v2 = bridge.register_external_tool(v2).unwrap();
+        assert_eq!(saved_v2.timeout_ms, MIN_TOOL_TIMEOUT_MS);
+
+        let old_card = store.get_approval(&first_card_id).unwrap();
+        assert_eq!(old_card.status, ApprovalStatus::Expired);
+
+        let pending_v2 = store.list_approvals(true).unwrap();
+        assert_eq!(pending_v2.len(), 1);
+        assert_ne!(pending_v2[0].id, first_card_id);
+        assert_eq!(pending_v2[0].preview["endpoint"], "http://127.0.0.1:9222");
+
+        // 3. Exec child exceeding MAX_TOOL_RESPONSE_BYTES is killed immediately (not waiting 60s timeout)
+        let mut spam_tool = make_external_http_tool("exec.spam", "/bin/sh");
+        spam_tool.transport = ToolTransport::Exec;
+        spam_tool.args = vec![
+            "-c".into(),
+            "head -c 5242880 /dev/zero; sleep 30".into(),
+        ];
+        spam_tool.timeout_ms = 60_000;
+        spam_tool.enabled = true;
+        spam_tool.default_effect = PolicyEffect::Deny;
+        store.upsert_tool(spam_tool).unwrap();
+
+        let started = std::time::Instant::now();
+        let err = bridge
+            .execute_approved_tool("exec.spam", json!({}), Some("op".into()))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(matches!(err, Err(ToolBridgeError::Transport(_))));
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "oversized exec child should be killed immediately, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn crt_r5_l2_approved_tool_forwards_effective_project_id_and_case_insensitive_role() {
+        use metrodeck_protocol::{EntityStatus, Project, ProjectStatus, UpsertEntityRequest};
+
+        struct CaptureDelegate;
+        #[async_trait]
+        impl BuiltinToolDelegate for CaptureDelegate {
+            async fn execute(
+                &self,
+                _tool: &ToolDefinition,
+                req: &ToolInvokeRequest,
+            ) -> Option<Result<Value, ToolBridgeError>> {
+                Some(Ok(json!({ "captured_project_id": req.project_id })))
+            }
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None)
+            .with_builtin_delegate(Arc::new(CaptureDelegate));
+        let now = Utc::now();
+
+        let mut tool = make_external_http_tool("capture.proj", "");
+        tool.transport = ToolTransport::Builtin;
+        tool.default_effect = PolicyEffect::Deny;
+        tool.enabled = true;
+        store.upsert_tool(tool).unwrap();
+
+        store
+            .create_project(Project {
+                id: "proj-canon".into(),
+                name: "Canon".into(),
+                description: String::new(),
+                category: "app".into(),
+                status: ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: Vec::new(),
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: Default::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Bound entity: passing project_id = None forwards canonical "proj-canon" to tool & audit event
+        store
+            .upsert_entity_privileged(UpsertEntityRequest {
+                id: Some("ent-bound".into()),
+                kind: EntityKind::Agent,
+                name: "Bound".into(),
+                status: EntityStatus::Active,
+                parent_id: Some("proj-canon".into()),
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let res = bridge
+            .execute_approved_tool_scoped(
+                "capture.proj",
+                json!({}),
+                Some("op".into()),
+                Some("ent-bound"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["captured_project_id"], "proj-canon");
+        let events = store.list_events_for_entity("ent-bound", 10).unwrap();
+        let exec_ev = events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "tool.executed_approved")
+            .expect("audit event");
+        assert_eq!(exec_ev.project_id.as_deref(), Some("proj-canon"));
+
+        // Unbound entity passing fake project_id forwards None to tool & audit event
+        store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("ent-unbound".into()),
+                kind: EntityKind::Agent,
+                name: "Unbound".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+        let res_unbound = bridge
+            .execute_approved_tool_scoped(
+                "capture.proj",
+                json!({}),
+                Some("op".into()),
+                Some("ent-unbound"),
+                Some("proj-spoofed"),
+            )
+            .await
+            .unwrap();
+        assert!(res_unbound["captured_project_id"].is_null());
+        let events_u = store.list_events_for_entity("ent-unbound", 10).unwrap();
+        let exec_ev_u = events_u
+            .iter()
+            .rev()
+            .find(|e| e.event_type == "tool.executed_approved")
+            .expect("audit event");
+        assert_eq!(exec_ev_u.project_id, None);
+
+        // Case-insensitive "ROLE" in labels and "Role" in attributes match role:intern Deny rule
+        let mut upper_labels = BTreeMap::new();
+        upper_labels.insert("ROLE".into(), "intern".into());
+        store
+            .upsert_entity_privileged(UpsertEntityRequest {
+                id: Some("ent-upper-role".into()),
+                kind: EntityKind::Agent,
+                name: "Upper Role".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels: upper_labels,
+                attributes: json!({}),
+            })
+            .unwrap();
+        store
+            .upsert_entity_privileged(UpsertEntityRequest {
+                id: Some("ent-attr-role".into()),
+                kind: EntityKind::Agent,
+                name: "Attr Role".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({ "Role": "intern" }),
+            })
+            .unwrap();
+        store
+            .upsert_permission_rule(PermissionRule {
+                id: "deny-intern-capture".into(),
+                subject: "role:intern".into(),
+                capability: "capture.proj".into(),
+                effect: PolicyEffect::Deny,
+                expires_at: None,
+                reason: "intern denied".into(),
+            })
+            .unwrap();
+
+        for ent_id in ["ent-upper-role", "ent-attr-role"] {
+            assert!(matches!(
+                bridge
+                    .execute_approved_tool_scoped(
+                        "capture.proj",
+                        json!({}),
+                        Some("op".into()),
+                        Some(ent_id),
+                        None,
+                    )
+                    .await,
+                Err(ToolBridgeError::PolicyDenied(_))
+            ));
+        }
     }
 }
