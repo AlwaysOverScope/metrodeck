@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { generateUuidV7 } from '@/services/uuid7';
 import { syncAndroidStatusBar } from '@/services/androidBridge';
 import { resolveCanvasGridVisible } from '@/utils/canvasGrid';
+import { resolveSortSessionsByStatus } from '@/utils/sessionOrder';
 import {
   FILE_OPEN_EDITOR_OPTIONS,
   isValidFileOpenEditor,
@@ -277,6 +278,13 @@ interface PersistedSettings {
   useAcpMode?: boolean;
   fileOpenEditor?: FileOpenEditorId;
   /**
+   * Whether session lists reorder themselves by status.
+   *
+   * Off by default: a list that holds still is worth more than one sorted for triage, because a
+   * row moving as you reach for it means clicking the wrong session.
+   */
+  sortSessionsByStatus?: boolean;
+  /**
    * Whether the canvas draws its grid dots.
    *
    * A view preference rather than board content: kept here so toggling it cannot touch a board
@@ -346,6 +354,7 @@ function loadInitialSettings(): PersistedSettings {
     developerMode: false,
     useAcpMode: false,
     fileOpenEditor: 'vscode',
+    sortSessionsByStatus: false,
     canvasGridVisible: true,
     lastSeenWhatsNewVersion: null,
     whatsNewOptOut: false,
@@ -429,6 +438,7 @@ function loadInitialSettings(): PersistedSettings {
       uiZoom: clampUiZoom(parsed.uiZoom ?? defaults.uiZoom),
       developerMode: Boolean(parsed.developerMode),
       useAcpMode: Boolean(parsed.useAcpMode),
+      sortSessionsByStatus: resolveSortSessionsByStatus(parsed.sortSessionsByStatus),
       canvasGridVisible: resolveCanvasGridVisible(parsed.canvasGridVisible),
       lastSeenWhatsNewVersion:
         typeof parsed.lastSeenWhatsNewVersion === 'string' ? parsed.lastSeenWhatsNewVersion : null,
@@ -472,6 +482,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const uiZoom = ref<number>(initial.uiZoom);
   const developerMode = ref<boolean>(initial.developerMode);
   const fileOpenEditor = ref<FileOpenEditorId>(initial.fileOpenEditor ?? 'vscode');
+  const sortSessionsByStatus = ref<boolean>(initial.sortSessionsByStatus === true);
   const canvasGridVisible = ref<boolean>(initial.canvasGridVisible ?? true);
   const lastSeenWhatsNewVersion = ref<string | null>(initial.lastSeenWhatsNewVersion ?? null);
   const whatsNewOptOut = ref<boolean>(Boolean(initial.whatsNewOptOut));
@@ -624,6 +635,7 @@ export const useSettingsStore = defineStore('settings', () => {
         developerMode: developerMode.value,
         useAcpMode: useAcpMode.value,
         fileOpenEditor: fileOpenEditor.value,
+        sortSessionsByStatus: sortSessionsByStatus.value,
         canvasGridVisible: canvasGridVisible.value,
         lastSeenWhatsNewVersion: lastSeenWhatsNewVersion.value,
         whatsNewOptOut: whatsNewOptOut.value,
@@ -695,6 +707,7 @@ export const useSettingsStore = defineStore('settings', () => {
       developerMode,
       useAcpMode,
       fileOpenEditor,
+      sortSessionsByStatus,
       canvasGridVisible,
       lastSeenWhatsNewVersion,
       whatsNewOptOut,
@@ -740,6 +753,10 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function toggleSimulatedOffline() {
     simulatedOffline.value = !simulatedOffline.value;
+  }
+
+  function setSortSessionsByStatus(val: boolean) {
+    sortSessionsByStatus.value = val === true;
   }
 
   function setCanvasGridVisible(val: boolean) {
@@ -921,6 +938,8 @@ export const useSettingsStore = defineStore('settings', () => {
     useAcpMode,
     fileOpenEditor,
     setFileOpenEditor,
+    sortSessionsByStatus,
+    setSortSessionsByStatus,
     canvasGridVisible,
     setCanvasGridVisible,
     toggleCanvasGrid,

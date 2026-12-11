@@ -2,6 +2,8 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import { compareSessionStatus } from '@/utils/sessionOrder';
 import {
   formatKind,
   type AgentRuntime,
@@ -30,6 +32,7 @@ import {
 } from '@/composables/useContextMenu';
 
 const app = useAppStore();
+const settings = useSettingsStore();
 const router = useRouter();
 
 // ============================================================================
@@ -541,20 +544,24 @@ const allFleetAgents = computed<FleetAgent[]>(() => {
     });
   }
 
-  const priority: Record<ClawtreeStatus, number> = {
-    needs_input: 0,
-    working: 1,
-    waiting_on_subagents: 2,
-    idle: 3,
-  };
+  // Grouped by machine, then by name — an order that does not move. Sorting by status made the
+  // list reshuffle every time a session started or finished work, and sorting by `updatedAt`
+  // after it does the same thing more slowly: both move the row you were reaching for.
+  const stableCompare = (a: FleetAgent, b: FleetAgent) =>
+    a.projectName.localeCompare(b.projectName) || a.label.localeCompare(b.label) ||
+    a.key.localeCompare(b.key);
+
+  if (!settings.sortSessionsByStatus) {
+    return out.sort(stableCompare);
+  }
 
   return out.sort((a, b) => {
-    const pa = priority[a.status] ?? 4;
-    const pb = priority[b.status] ?? 4;
-    if (pa !== pb) return pa - pb;
+    const byStatus = compareSessionStatus(a.status, b.status);
+    if (byStatus !== 0) return byStatus;
     const ta = a.updatedAt ? Date.parse(a.updatedAt) : 0;
     const tb = b.updatedAt ? Date.parse(b.updatedAt) : 0;
-    return tb - ta;
+    if (ta !== tb) return tb - ta;
+    return stableCompare(a, b);
   });
 });
 

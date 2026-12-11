@@ -225,8 +225,8 @@ function resetToDefault() {
     <!-- Navigation & Layout Preferences -->
     <section class="ae-card picker-section">
       <div class="section-head">
-        <h2>Navigation &amp; Project Switcher</h2>
-        <span class="section-hint">Choose how projects appear on desktop</span>
+        <h2>Navigation &amp; Lists</h2>
+        <span class="section-hint">How projects and sessions are arranged</span>
       </div>
 
       <div class="layout-pref-row">
@@ -253,6 +253,36 @@ function resetToDefault() {
             @click="settings.setProjectSwitcherMode('dropdown')"
           >
             Compact Dropdown
+          </button>
+        </div>
+      </div>
+
+      <div class="layout-pref-row">
+        <div class="layout-pref-copy">
+          <div class="layout-pref-title">Session List Order</div>
+          <p class="layout-pref-desc">
+            Keep each session in the slot it first appeared in, or let the list reorder itself so
+            whatever needs attention floats to the top. Status stays visible either way — every
+            row carries a coloured dot and a state label.
+          </p>
+        </div>
+
+        <div class="ae-segmented" role="group" aria-label="Session list order">
+          <button
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': !settings.sortSessionsByStatus }"
+            @click="settings.setSortSessionsByStatus(false)"
+          >
+            Keep In Place
+          </button>
+          <button
+            type="button"
+            class="ae-segmented__btn"
+            :class="{ 'ae-segmented__btn--active': settings.sortSessionsByStatus }"
+            @click="settings.setSortSessionsByStatus(true)"
+          >
+            Sort By Status
           </button>
         </div>
       </div>
