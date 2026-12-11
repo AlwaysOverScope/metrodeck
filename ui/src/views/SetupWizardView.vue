@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
+import { useCollabStore } from '@/stores/collab';
 import { useSettingsStore } from '@/stores/settings';
 import {
   checkDaemonUpdate,
@@ -31,6 +32,7 @@ import { isLocalhostUrl } from '@/services/endpointRace';
 type ChecklistSectionId = 'daemon' | 'sync' | 'providers' | 'hosting';
 
 const app = useAppStore();
+const collab = useCollabStore();
 const settings = useSettingsStore();
 const route = useRoute();
 const router = useRouter();
@@ -921,12 +923,70 @@ watch(
   }
 );
 
+// Optional WebSocket Realtime Collaboration state
+const collabSaving = ref(false);
+const collabFeedback = ref<string | null>(null);
+const collabOrgInput = ref('');
+
+const collabStatusPill = computed(() => {
+  if (!settings.collabEnabled) return { label: 'Off', cls: '' };
+  if (collab.connectionState === 'connected') {
+    const n = Math.max(1, collab.connectedPeers);
+    return {
+      label: n > 1 ? `Connected · ${n} devices` : 'Connected',
+      cls: 'ae-pill--emerald',
+    };
+  }
+  if (collab.connectionState === 'connecting') return { label: 'Connecting…', cls: '' };
+  if (collab.connectionState === 'unavailable') return { label: 'Unavailable on daemon', cls: '' };
+  return { label: 'Standby', cls: '' };
+});
+
+const collabScopeLabel = computed(() => {
+  const s = collab.scope;
+  if (!s) return 'Personal';
+  if (s.kind === 'org') {
+    return s.workspace_id ? `Org: ${s.org_id} / ${s.workspace_id}` : `Org: ${s.org_id}`;
+  }
+  return 'Personal';
+});
+
+async function loadCollabStatus() {
+  const st = await collab.refreshDaemonCollabStatus();
+  if (st) {
+    collabOrgInput.value = st.config.org_id ?? '';
+    if (!settings.collabRelayUrl && st.config.relay_url) {
+      settings.collabRelayUrl = st.config.relay_url;
+    }
+  }
+}
+
+async function saveDaemonCollabSettings() {
+  collabSaving.value = true;
+  collabFeedback.value = null;
+  try {
+    await collab.saveDaemonCollabConfig({
+      enabled: settings.collabEnabled,
+      allow_draft_sync: settings.collabDraftSync,
+      allow_note_live_sync: settings.collabNoteLiveSync,
+      org_id: collabOrgInput.value.trim(),
+      relay_url: settings.collabEndpointMode === 'relay' ? settings.collabRelayUrl.trim() : '',
+    });
+    collabFeedback.value = 'Realtime WebSocket settings saved.';
+  } catch (err) {
+    collabFeedback.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    collabSaving.value = false;
+  }
+}
+
 onMounted(() => {
   initExpandedSections();
   void refreshSupervisor();
   void app.refreshStorageStatus();
   void app.refreshAccountProfile();
   void loadVaultSetupState();
+  void loadCollabStatus();
   if (route.query.sync) {
     applySyncQueryParam(route.query.sync);
   }
@@ -1675,6 +1735,113 @@ onMounted(() => {
               class="status-note mono"
             >
               {{ storageFeedback || app.storageStatus?.config.last_sync_status }}
+            </div>
+          </div>
+
+          <div class="sep" />
+
+          <!-- 2b. Live Collaboration (Optional WebSocket Overlay) -->
+          <div class="sync-section">
+            <div class="sync-section__head">
+              <div>
+                <div class="section-eyebrow">Live Collaboration (Optional WebSocket)</div>
+                <p class="section-lead">
+                  Real-time presence, half-typed prompt drafts across your devices, and live note
+                  awareness layered optionally over durable data sync.
+                </p>
+              </div>
+              <div class="inline-row">
+                <span class="ae-pill mono">{{ collabScopeLabel }}</span>
+                <span class="ae-pill" :class="collabStatusPill.cls">{{ collabStatusPill.label }}</span>
+              </div>
+            </div>
+
+            <div class="sync-panel">
+              <div class="action-bar" style="margin-top: 0">
+                <label class="check-inline">
+                  <input v-model="settings.collabEnabled" type="checkbox" />
+                  <span>Enable WebSocket live collaboration layer</span>
+                </label>
+                <div v-if="settings.collabEnabled" class="pill-tabs" role="tablist" aria-label="Realtime endpoint mode">
+                  <button
+                    type="button"
+                    role="tab"
+                    class="pill-tab"
+                    :class="{ 'pill-tab--active': settings.collabEndpointMode === 'daemon' }"
+                    @click="settings.collabEndpointMode = 'daemon'"
+                  >
+                    Active Daemon
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="pill-tab"
+                    :class="{ 'pill-tab--active': settings.collabEndpointMode === 'relay' }"
+                    @click="settings.collabEndpointMode = 'relay'"
+                  >
+                    Peer / Relay URL
+                  </button>
+                </div>
+              </div>
+
+              <template v-if="settings.collabEnabled">
+                <div v-if="settings.collabEndpointMode === 'relay'" class="ae-field">
+                  <label class="ae-label">Standalone Peer Daemon or Realtime Relay URL</label>
+                  <input
+                    v-model="settings.collabRelayUrl"
+                    type="text"
+                    class="ae-input mono"
+                    placeholder="wss://homelab.tailnet.ts.net:8420/api/v1/collab/ws"
+                  />
+                  <p class="section-lead" style="margin-top: 4px">
+                    Connect two standalone computers running local daemons through a shared peer
+                    daemon (Tailscale/LAN) or dedicated WebSocket relay.
+                  </p>
+                </div>
+
+                <div class="ae-grid-2">
+                  <label class="check-inline">
+                    <input v-model="settings.collabDraftSync" type="checkbox" />
+                    <span>Mirror half-typed prompt drafts across your devices</span>
+                  </label>
+                  <label class="check-inline">
+                    <input v-model="settings.collabNoteLiveSync" type="checkbox" />
+                    <span>Live note editing presence &amp; instant save handoff</span>
+                  </label>
+                </div>
+
+                <div class="ae-field">
+                  <label class="ae-label">Team / Organization Scope (optional)</label>
+                  <input
+                    v-model="collabOrgInput"
+                    type="text"
+                    class="ae-input mono"
+                    placeholder="Leave empty for Personal multi-device mode, or enter org_acme"
+                  />
+                  <p class="section-lead" style="margin-top: 4px">
+                    Your own devices mirror prompts directly into the composer; teammates in a
+                    shared org see non-destructive live draft previews and role-gated access.
+                  </p>
+                </div>
+
+                <div class="action-bar">
+                  <span class="section-lead mono">
+                    Endpoint: <code class="mono">/api/v1/collab/ws</code>
+                  </span>
+                  <button
+                    type="button"
+                    class="ae-btn ae-btn--sm"
+                    :disabled="collabSaving"
+                    @click="saveDaemonCollabSettings"
+                  >
+                    {{ collabSaving ? 'Saving…' : 'Save Live Layer' }}
+                  </button>
+                </div>
+
+                <div v-if="collabFeedback || collab.lastError" class="status-note mono">
+                  {{ collabFeedback || collab.lastError }}
+                </div>
+              </template>
             </div>
           </div>
 

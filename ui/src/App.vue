@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { prefetchAllRouteChunks, prefetchRoutePath } from '@/router';
 import { useAppStore } from '@/stores/app';
+import { useCollabStore } from '@/stores/collab';
 import { THEME_PRESET_OPTIONS, useSettingsStore } from '@/stores/settings';
 import AeWindowTitlebar, { type FocusArea } from '@/components/AeWindowTitlebar.vue';
 import AeProjectTabsBar from '@/components/AeProjectTabsBar.vue';
@@ -75,6 +76,7 @@ import { durableStorage } from '@/services/storage';
 
 const app = useAppStore();
 const settings = useSettingsStore();
+const collab = useCollabStore();
 const route = useRoute();
 const router = useRouter();
 
@@ -576,6 +578,7 @@ onMounted(async () => {
   if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
     startDriveAutoSyncTimer();
   }
+  collab.start();
   // Warm every lazy view once the first paint has settled so tab switches never block on a chunk.
   setTimeout(() => prefetchAllRouteChunks(), 1200);
   const activePreset =
@@ -1182,6 +1185,7 @@ onBeforeUnmount(() => {
   if (unsubDeepLinks) unsubDeepLinks();
   if (unsubBackHandler) unsubBackHandler();
   if (unsubSelectionAutoScroll) unsubSelectionAutoScroll();
+  collab.stop();
 });
 
 watch(

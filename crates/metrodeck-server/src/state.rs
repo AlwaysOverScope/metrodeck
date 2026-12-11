@@ -149,6 +149,8 @@ pub struct AppState {
     pub hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
     /// Daemon-lifetime random HMAC-SHA256 signing key for per-session MCP tokens.
     pub mcp_signing_key: Arc<[u8; 32]>,
+    /// Optional WebSocket realtime collaboration hub (presence, live prompt drafts, live note overlay).
+    pub collab: Arc<crate::collab::CollabHub>,
 }
 
 fn generate_daemon_signing_key() -> Arc<[u8; 32]> {
@@ -196,6 +198,7 @@ impl AppState {
             config.hub_refresh_token.as_deref(),
         ));
         let mcp_signing_key = generate_daemon_signing_key();
+        let collab = Arc::new(crate::collab::CollabHub::new());
         let git_delegate = Arc::new(GitBuiltinToolDelegate {
             config: config.clone(),
             store: store.clone(),
@@ -207,6 +210,7 @@ impl AppState {
             vault_plugins: vault_plugins.clone(),
             hub_lease: hub_lease.clone(),
             mcp_signing_key: mcp_signing_key.clone(),
+            collab: collab.clone(),
         });
         let tools = ToolsBridge::new(store.clone(), config.push_webhook_url.clone())
             .with_builtin_delegate(git_delegate);
@@ -228,6 +232,7 @@ impl AppState {
             vault_plugins,
             hub_lease,
             mcp_signing_key,
+            collab,
         };
         crate::extensions::ensure_default_core_extensions(&app);
         crate::compat::reconcile_compatibility_sync_on_startup(&app);
@@ -249,6 +254,7 @@ struct GitBuiltinToolDelegate {
     vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
     mcp_signing_key: Arc<[u8; 32]>,
+    collab: Arc<crate::collab::CollabHub>,
 }
 
 #[async_trait]
@@ -301,6 +307,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         vault_plugins: self.vault_plugins.clone(),
                         hub_lease: self.hub_lease.clone(),
                         mcp_signing_key: self.mcp_signing_key.clone(),
+                        collab: self.collab.clone(),
                     };
                     return Some(
                         crate::extensions::execute_extension_action(&temp_state, &ext, req)
@@ -333,6 +340,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             vault_plugins: self.vault_plugins.clone(),
             hub_lease: self.hub_lease.clone(),
             mcp_signing_key: self.mcp_signing_key.clone(),
+            collab: self.collab.clone(),
         };
 
         if tool.name.starts_with("notes.") {

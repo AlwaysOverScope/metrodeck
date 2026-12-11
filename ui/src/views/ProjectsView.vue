@@ -2,7 +2,13 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
+import { useCollabStore } from '@/stores/collab';
 import { useSettingsStore } from '@/stores/settings';
+import {
+  formatCollaboratorLabel,
+  makeNoteRoomId,
+  reconcileIncomingNote,
+} from '@/utils/collabReconcile';
 import { ApiHttpError } from '@/services/api';
 import { durableStorage } from '@/services/storage';
 import { mergeCanvasBoardJson, threeWayMergeText } from '@/utils/notesReconcile';
@@ -37,6 +43,7 @@ import {
 
 const app = useAppStore();
 const settings = useSettingsStore();
+const collab = useCollabStore();
 const router = useRouter();
 
 interface DispatchedSpec {
@@ -654,6 +661,14 @@ async function flushPendingSave() {
         void fetchNoteHistory();
       }
     }
+    if (settings.collabEnabled && settings.collabNoteLiveSync) {
+      collab.publishNotePersisted({
+        roomId: makeNoteRoomId(pid, path),
+        projectId: pid || 'global',
+        relPath: path,
+        persistedVersion: nextVer,
+      });
+    }
   } catch (err) {
     if (err instanceof ApiHttpError && err.status === 409) {
       const latestContent = String(err.payload?.current_content ?? '');
@@ -719,7 +734,117 @@ function scheduleSave(content: string) {
   saveTimer = setTimeout(() => {
     void flushPendingSave();
   }, 260);
+  scheduleCollabNotePublish(pid, path, content);
 }
+
+// --- Optional WebSocket Realtime Note Overlay (Presence, Live Buffer, Durable Save Handoff) ---
+const activeCollabNoteRoom = ref<string | null>(null);
+const isProjectsViewActive = ref(true);
+let collabNoteRev = 0;
+let collabNotePublishTimer: ReturnType<typeof setTimeout> | null = null;
+let leaveCollabNoteRoom: (() => void) | null = null;
+let unsubCollabNoteLive: (() => void) | null = null;
+let unsubCollabNotePersisted: (() => void) | null = null;
+
+const collabNotePeers = computed(() =>
+  activeCollabNoteRoom.value ? collab.getOtherPeersInRoom(activeCollabNoteRoom.value) : []
+);
+
+const collabNotePresenceLabel = computed(() => {
+  const peers = collabNotePeers.value;
+  if (peers.length === 0) return '';
+  const editingPeer = peers.find((p) => p.activity === 'editing');
+  if (editingPeer) {
+    return `${formatCollaboratorLabel(editingPeer.actor, collab.selfActor?.user_id)} editing`;
+  }
+  if (peers.length === 1) {
+    return `${formatCollaboratorLabel(peers[0].actor, collab.selfActor?.user_id)} viewing`;
+  }
+  return `${peers.length} devices viewing`;
+});
+
+function detachCollabNoteRoom() {
+  if (collabNotePublishTimer) {
+    clearTimeout(collabNotePublishTimer);
+    collabNotePublishTimer = null;
+  }
+  unsubCollabNoteLive?.();
+  unsubCollabNoteLive = null;
+  unsubCollabNotePersisted?.();
+  unsubCollabNotePersisted = null;
+  leaveCollabNoteRoom?.();
+  leaveCollabNoteRoom = null;
+  activeCollabNoteRoom.value = null;
+}
+
+function attachCollabNoteRoom(pid: string | null | undefined, path: string | null | undefined) {
+  detachCollabNoteRoom();
+  if (!path || !isProjectsViewActive.value) return;
+  const roomId = makeNoteRoomId(pid, path);
+  activeCollabNoteRoom.value = roomId;
+  leaveCollabNoteRoom = collab.joinRoom(roomId);
+  unsubCollabNoteLive = collab.onNoteLiveUpdate(roomId, (incoming) => {
+    if (activeNotePath.value !== path || (activeProjectId.value || 'global') !== (pid || 'global')) {
+      return;
+    }
+    const res = reconcileIncomingNote({
+      localContent: activeContent.value,
+      localDirty: Boolean(pendingSavePayload) || saveState.value === 'saving',
+      lastLocalEditMs,
+      nowMs: Date.now(),
+      incoming,
+      selfClientId: settings.clientId,
+    });
+    if (res.action === 'apply_live') {
+      collabNoteRev = Math.max(collabNoteRev, res.revision);
+      activeContent.value = res.content;
+    }
+  });
+  unsubCollabNotePersisted = collab.onNotePersisted(roomId, (payload) => {
+    if (
+      payload.savedBy.client_id === settings.clientId ||
+      activeNotePath.value !== path ||
+      (activeProjectId.value || 'global') !== (pid || 'global')
+    ) {
+      return;
+    }
+    if (!pendingSavePayload && saveState.value !== 'saving') {
+      void pollExternalDiskEdits();
+    }
+  });
+}
+
+function scheduleCollabNotePublish(pid: string | null | undefined, path: string, content: string) {
+  if (!settings.collabEnabled || !settings.collabNoteLiveSync) return;
+  const roomId = activeCollabNoteRoom.value;
+  if (!roomId || !path) return;
+  if (collabNotePublishTimer) clearTimeout(collabNotePublishTimer);
+  collabNotePublishTimer = setTimeout(() => {
+    collabNotePublishTimer = null;
+    collabNoteRev += 1;
+    collab.publishNoteLiveUpdate({
+      roomId,
+      projectId: pid || 'global',
+      relPath: path,
+      baseVersion: versionCount.value || null,
+      content,
+      revision: collabNoteRev,
+      dirty: true,
+    });
+  }, 150);
+}
+
+watch(
+  [activeProjectId, activeNotePath, isProjectsViewActive],
+  ([pid, path, active]) => {
+    if (active && path) {
+      attachCollabNoteRoom(pid, path);
+    } else {
+      detachCollabNoteRoom();
+    }
+  },
+  { immediate: true }
+);
 
 // Poll disk gently so agent edits (e.g. `- [ ]` -> `- [x]`) tick live in the UI!
 async function pollExternalDiskEdits() {
@@ -3276,17 +3401,22 @@ onMounted(() => {
 });
 
 onActivated(() => {
+  isProjectsViewActive.value = true;
   startNotesTimers();
   void refreshVault(activeNotePath.value || undefined);
   void pollExternalDiskEdits();
 });
 
 onDeactivated(() => {
+  isProjectsViewActive.value = false;
+  detachCollabNoteRoom();
   void flushPendingSave();
   stopNotesTimers();
 });
 
 onUnmounted(() => {
+  isProjectsViewActive.value = false;
+  detachCollabNoteRoom();
   void flushPendingSave();
   window.removeEventListener('keydown', handleGlobalKeydown);
   window.removeEventListener('mouseup', handleWindowMouseUp);
@@ -3676,6 +3806,15 @@ const selectedWordCount = computed(() =>
               </svg>
             </button>
           </div>
+
+          <span
+            v-if="settings.collabEnabled && collabNotePresenceLabel"
+            class="note-collab-pill"
+            title="Live collaborators on this note"
+          >
+            <span class="note-collab-dot" aria-hidden="true" />
+            {{ collabNotePresenceLabel }}
+          </span>
 
           <div v-if="!isActiveBoard" class="ae-segmented">
             <button
@@ -6640,5 +6779,25 @@ const selectedWordCount = computed(() =>
   .thread-bubble--positioned {
     position: static;
   }
+}
+
+.note-collab-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+  border: 1px solid var(--ae-accent-border);
+  white-space: nowrap;
+}
+
+.note-collab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ae-emerald-fg, #34d399);
 }
 </style>

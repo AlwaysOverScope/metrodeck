@@ -2961,6 +2961,92 @@ export interface ListInfraLeasesResponse {
   audit: InfraLeaseAuditEvent[];
 }
 
+// ============================================================================
+// Optional WebSocket Realtime Collaboration Layer (Presence, Live Drafts, Notes, Org)
+// ============================================================================
+
+export type CollabRole = 'owner' | 'admin' | 'editor' | 'viewer';
+
+export type CollabScope =
+  | { kind: 'personal'; profile_id: string }
+  | { kind: 'org'; org_id: string; workspace_id?: string | null };
+
+export interface CollabActor {
+  user_id: string;
+  client_id: string;
+  display_name: string;
+  email?: string | null;
+  device_name: string;
+  platform: string;
+  role: CollabRole;
+}
+
+export interface CollabConfig {
+  enabled: boolean;
+  allow_draft_sync: boolean;
+  allow_note_live_sync: boolean;
+  allow_presence: boolean;
+  org_id?: string | null;
+  workspace_id?: string | null;
+  relay_url?: string | null;
+  max_peers_per_room: number;
+  max_payload_bytes: number;
+}
+
+export interface UpdateCollabConfigRequest {
+  enabled?: boolean;
+  allow_draft_sync?: boolean;
+  allow_note_live_sync?: boolean;
+  allow_presence?: boolean;
+  org_id?: string | null;
+  workspace_id?: string | null;
+  relay_url?: string | null;
+}
+
+export interface CollabPresenceEntry {
+  actor: CollabActor;
+  room_id: string;
+  activity: string;
+  cursor_line?: number | null;
+  cursor_col?: number | null;
+  last_seen_at: string;
+}
+
+export interface CollabDraftState {
+  room_id: string;
+  project_id: string;
+  session_key: string;
+  text: string;
+  cursor_start?: number | null;
+  cursor_end?: number | null;
+  version: number;
+  updated_by: CollabActor;
+  updated_at: string;
+}
+
+export interface CollabNoteLiveState {
+  room_id: string;
+  project_id: string;
+  rel_path: string;
+  base_version?: number | null;
+  content?: string | null;
+  cursor_line?: number | null;
+  cursor_col?: number | null;
+  revision: number;
+  dirty: boolean;
+  updated_by: CollabActor;
+  updated_at: string;
+}
+
+export interface CollabStatusResponse {
+  ok: boolean;
+  config: CollabConfig;
+  scope: CollabScope;
+  active_connections: number;
+  active_rooms: number;
+  peers: CollabActor[];
+}
+
 // Helpers for Rust externally-tagged Custom(String) enums
 export function formatKind(
   kind:
