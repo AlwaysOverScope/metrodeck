@@ -96,3 +96,65 @@ test('a patch bump is not mistaken for a downgrade by string ordering', () => {
   assert.equal(decideWhatsNew({ currentVersion: '0.2.10', lastSeenVersion: '0.2.9', notes }).show, true);
   assert.equal(decideWhatsNew({ currentVersion: '0.2.9', lastSeenVersion: '0.2.10', notes }).show, false);
 });
+
+/**
+ * The restart window.
+ *
+ * `handleRestartDaemon` brings the new daemon up, refreshes the update status, and only THEN
+ * relaunches the app. For that moment the still-running page sees the new version — and used to
+ * open the changelog right there, before the restart, then throw it away. It also recorded the
+ * version as seen, so the screen never appeared at the moment it was for.
+ */
+
+test('an update in flight shows nothing and records nothing', () => {
+  // Recording is the half that made this more than cosmetic: it burned the upgrade, so the
+  // screen was lost after the restart too.
+  assert.deepEqual(
+    decideWhatsNew({
+      currentVersion: '0.2.20',
+      lastSeenVersion: '0.2.19',
+      notes,
+      restartPending: true,
+    }),
+    { show: false, recordSeen: null }
+  );
+});
+
+test('the same upgrade shows normally once the restart is behind it', () => {
+  // The counterweight: suppressing during the restart must not suppress it afterwards.
+  assert.deepEqual(
+    decideWhatsNew({
+      currentVersion: '0.2.20',
+      lastSeenVersion: '0.2.19',
+      notes,
+      restartPending: false,
+    }),
+    { show: true, recordSeen: '0.2.20' }
+  );
+});
+
+test('a restart in flight suppresses the silent recording cases too', () => {
+  // A first run or an opted-out upgrade normally records the version without showing anything.
+  // Doing that mid-restart would still burn the upgrade for the session that comes after.
+  assert.deepEqual(
+    decideWhatsNew({ currentVersion: '0.2.20', lastSeenVersion: null, notes, restartPending: true }),
+    { show: false, recordSeen: null }
+  );
+  assert.deepEqual(
+    decideWhatsNew({
+      currentVersion: '0.2.20',
+      lastSeenVersion: '0.2.19',
+      optOut: true,
+      notes,
+      restartPending: true,
+    }),
+    { show: false, recordSeen: null }
+  );
+});
+
+test('restartPending defaults to false, so an ordinary launch is unaffected', () => {
+  assert.equal(
+    decideWhatsNew({ currentVersion: '0.2.20', lastSeenVersion: '0.2.19', notes }).show,
+    true
+  );
+});
