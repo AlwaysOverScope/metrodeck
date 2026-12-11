@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { shouldPersistDraft } from '../src/utils/chatDraftGate.ts';
+import {
+  effectiveDraftTextForFlush,
+  resolveInitialSelectedSessionKey,
+  shouldFlushDraftValue,
+  shouldPersistDraft,
+} from '../src/utils/chatDraftGate.ts';
 
 /**
  * The draft composable's contract, exercised through the same ordering the composer uses.
@@ -144,4 +149,82 @@ test('any single reason is enough to withhold the write', () => {
       }
     }
   }
+});
+
+test('shouldFlushDraftValue refuses to wipe a saved draft with an unhydrated empty mount', () => {
+  // Returning from Settings remounts WorkView with `selectedKey` populated before draft hydration:
+  // an unhydrated empty string must NEVER clobber what is already saved on disk.
+  assert.equal(
+    shouldFlushDraftValue({ value: '', sessionKey: 'agent:1', hydratedKey: null }),
+    false
+  );
+  assert.equal(
+    shouldFlushDraftValue({ value: '', sessionKey: 'agent:1', hydratedKey: 'agent:2' }),
+    false
+  );
+  // Once hydrated for that session, intentionally deleting the text clears it.
+  assert.equal(
+    shouldFlushDraftValue({ value: '', sessionKey: 'agent:1', hydratedKey: 'agent:1' }),
+    true
+  );
+  // Explicit send clear always clears immediately.
+  assert.equal(
+    shouldFlushDraftValue({ value: '', sessionKey: 'agent:1', hydratedKey: null, forceClear: true }),
+    true
+  );
+  // Non-empty text is always safe to save.
+  assert.equal(
+    shouldFlushDraftValue({ value: 'my long prompt', sessionKey: 'agent:1', hydratedKey: null }),
+    true
+  );
+});
+
+test('resolveInitialSelectedSessionKey restores the session open before visiting Settings', () => {
+  const keys = ['agent:a', 'agent:b', 'agent:c'];
+  // Remount after Settings: currentKey is null, savedKey restores agent:b instead of jumping to agent:a
+  assert.equal(
+    resolveInitialSelectedSessionKey({ currentKey: null, savedKey: 'agent:b', sessionKeys: keys }),
+    'agent:b'
+  );
+  // If already selected and still present, keep it
+  assert.equal(
+    resolveInitialSelectedSessionKey({
+      currentKey: 'agent:c',
+      savedKey: 'agent:b',
+      sessionKeys: keys,
+    }),
+    'agent:c'
+  );
+  // If saved session was deleted, fall back cleanly to first available
+  assert.equal(
+    resolveInitialSelectedSessionKey({
+      currentKey: null,
+      savedKey: 'agent:gone',
+      sessionKeys: keys,
+    }),
+    'agent:a'
+  );
+  assert.equal(
+    resolveInitialSelectedSessionKey({ currentKey: null, savedKey: null, sessionKeys: [] }),
+    null
+  );
+});
+
+test('effectiveDraftTextForFlush protects stashed draft while recalling a queued prompt', () => {
+  assert.equal(
+    effectiveDraftTextForFlush({
+      liveText: 'recalled queued item',
+      isRecalling: true,
+      stashedDraft: 'my original unsent prompt',
+    }),
+    'my original unsent prompt'
+  );
+  assert.equal(
+    effectiveDraftTextForFlush({
+      liveText: 'typing normally',
+      isRecalling: false,
+      stashedDraft: '',
+    }),
+    'typing normally'
+  );
 });
