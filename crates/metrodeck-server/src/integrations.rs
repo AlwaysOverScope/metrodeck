@@ -93,9 +93,42 @@ pub struct IntegrationManager {
     /// RAM-only TTL cache for external-vault-backed integration secrets (`bws://`, `bw://`, `op://`).
     /// Never written to disk — ensures zero plaintext at rest for vault-referenced credentials.
     memory_secrets: Arc<Mutex<HashMap<String, (Instant, String)>>>,
-    /// Per-daemon random ephemeral token authenticating `POST /api/v1/internal/git-credential`
-    /// calls from `git-credential-ae` (lives strictly in RAM).
+    /// Persistent per-daemon HMAC signing key authenticating `POST /api/v1/internal/git-credential`
+    /// calls from `git-credential-ae` (persisted `0600` in `credentials_dir/.git_broker_key` so
+    /// surviving detached tmux/ACP agent sessions keep valid Git broker tokens across daemon restarts).
     git_broker_token: String,
+}
+
+fn load_or_create_git_broker_token(abs_credentials_dir: &Path) -> String {
+    let key_path = abs_credentials_dir.join(".git_broker_key");
+    if let Ok(meta) = std::fs::symlink_metadata(&key_path) {
+        if meta.file_type().is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&key_path) {
+                let trimmed = raw.trim();
+                if trimmed.len() >= 32
+                    && trimmed.len() <= 256
+                    && trimmed
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+
+    let token = {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0u8; 32];
+        if SystemRandom::new().fill(&mut bytes).is_ok() {
+            URL_SAFE_NO_PAD.encode(bytes)
+        } else {
+            format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+        }
+    };
+    let _ = crate::net_security::write_secret_file_atomic(&key_path, token.as_bytes());
+    token
 }
 
 impl IntegrationManager {
@@ -108,7 +141,7 @@ impl IntegrationManager {
                 .unwrap_or(credentials_dir)
         };
         let _ = ensure_private_dir(&abs_dir);
-        let broker_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let broker_token = load_or_create_git_broker_token(&abs_dir);
 
         let mgr = Self {
             store,
