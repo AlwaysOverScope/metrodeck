@@ -120,6 +120,20 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   const STATE_CACHE_PATH = '__specflow_state__.json';
 
   function isOfflineNow(): boolean {
+    if (app.isClientCloudNotesActive) {
+      // Client-owned notes & SpecFlow vault lives locally on this device and syncs directly with
+      // the active cloud provider — do NOT block vault reads/updates just because no daemon is live!
+      return settings.simulatedOffline;
+    }
+    return (
+      settings.simulatedOffline ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      app.syncState === 'offline' ||
+      app.syncState === 'reconnecting'
+    );
+  }
+
+  function isDaemonOfflineNow(): boolean {
     return (
       settings.simulatedOffline ||
       (typeof navigator !== 'undefined' && navigator.onLine === false) ||
@@ -2098,7 +2112,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   async function refreshAgentTranscript(agentId: string) {
     const startQueueSeq = app.getQueueMutationSeq(agentId);
-    if (isOfflineNow()) {
+    if (isDaemonOfflineNow()) {
       const pre = app.prefetchedTranscripts[agentId] ?? (await durableStorage.loadTranscriptSnapshot(agentId));
       if (pre && !transcriptsByAgent.value[agentId]) {
         transcriptsByAgent.value[agentId] = {
@@ -2176,12 +2190,14 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     const detail = (ev as CustomEvent<{
       kind?: string;
       project_id?: string | null;
+      projectId?: string | null;
       rel_path?: string;
       from_path?: string;
       to_path?: string;
     }>).detail;
     if (!detail) return;
-    if (detail.project_id && projectId.value && detail.project_id !== projectId.value) return;
+    const evProjectId = detail.project_id ?? detail.projectId ?? null;
+    if (evProjectId && projectId.value && evProjectId !== projectId.value) return;
 
     if (detail.kind === 'tree_changed') {
       try {
@@ -2197,6 +2213,20 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         if (detail.from_path && detail.to_path && activeSpecPath.value === detail.from_path) {
           activeSpecPath.value = detail.to_path;
           activeContentLoadedPath.value = detail.to_path;
+        }
+        const stillExists = Boolean(
+          activeSpecPath.value &&
+            notesTree.value.some((e) => e.kind === 'file' && e.rel_path === activeSpecPath.value)
+        );
+        if (stillExists && activeSpecPath.value && !contentDirty.value) {
+          await openSpec(activeSpecPath.value, true);
+        } else if (!stillExists) {
+          const firstFile = notesTree.value.find(
+            (e) => e.kind === 'file' && !e.rel_path.toLowerCase().endsWith('.context')
+          );
+          if (firstFile) {
+            await openSpec(firstFile.rel_path, true);
+          }
         }
       } catch {
         // ignore
@@ -2215,13 +2245,19 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   async function handleSseSpecFlowUpdated(ev: Event) {
     if (isOfflineNow()) return;
-    const detail = (ev as CustomEvent<{ project_id?: string | null; revision?: number }>).detail;
+    const detail = (ev as CustomEvent<{
+      project_id?: string | null;
+      projectId?: string | null;
+      revision?: number;
+      force?: boolean;
+    }>).detail;
     if (!detail) return;
-    if (detail.project_id && projectId.value && detail.project_id !== projectId.value) return;
-    if (typeof detail.revision === 'number' && detail.revision <= state.value.revision) return;
+    const evProjectId = detail.project_id ?? detail.projectId ?? null;
+    if (evProjectId && projectId.value && evProjectId !== projectId.value) return;
+    if (!detail.force && typeof detail.revision === 'number' && detail.revision <= state.value.revision) return;
     try {
       const sfRes = await app.getSpecFlowState(projectId.value);
-      if (sfRes.revision > state.value.revision) {
+      if (detail.force || sfRes.revision > state.value.revision) {
         state.value = normalizeSpecFlowState(sfRes.state);
         persistStateLocally(projectId.value, state.value);
       }
