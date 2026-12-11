@@ -1,3 +1,5 @@
+import { compareSemVer } from '../services/version.ts';
+
 /**
  * Which single button the Updates page should show.
  *
@@ -82,6 +84,29 @@ export function planUpdateExecution({
     updateDaemon: daemonUpdateAvailable,
     updateDesktop: !isBranchChannel && desktopUpdateAvailable,
   };
+}
+
+/**
+ * Detect when Desktop discovered a newer GitHub release (`app-v*`) before the connected daemon's
+ * cached `last_check` noticed it. In that window we must ask the daemon to refresh its own check
+ * first so pressing Update upgrades the daemon BEFORE replacing/relaunching the Desktop UI.
+ */
+export function shouldRefreshDaemonBeforeDesktopUpdate({
+  daemonVersion,
+  daemonUpdateAvailable,
+  desktopAvailableVersion,
+  isBranchChannel,
+}: {
+  daemonVersion?: string | null;
+  daemonUpdateAvailable: boolean;
+  desktopAvailableVersion?: string | null;
+  isBranchChannel: boolean;
+}): boolean {
+  if (isBranchChannel || daemonUpdateAvailable) return false;
+  const dv = (daemonVersion ?? '').trim();
+  const avail = (desktopAvailableVersion ?? '').trim();
+  if (!dv || !avail) return false;
+  return compareSemVer(avail, dv) > 0;
 }
 
 export function updateAction({
