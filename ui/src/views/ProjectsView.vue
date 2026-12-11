@@ -834,7 +834,7 @@ function focusBlock(blockIdx: number, cursorPos?: number | 'end') {
 function handleCanvasEmptyClick(e?: MouseEvent) {
   // Never jump cursor to the bottom if the user was dragging/selecting from a line
   if (e && isIntentionalSelectionGesture(e)) return;
-  if (pointerDownInfo?.target?.closest('.live-block, .ae-ed-block, textarea')) return;
+  if (pointerDownInfo?.target?.closest('.live-block, .ae-ed-block, .ae-ed-doc, .cm-editor, textarea')) return;
   if (hasActiveTextareaSelection() || hasDomSelection()) return;
 
   window.getSelection()?.removeAllRanges();
@@ -913,28 +913,19 @@ const floatingPos = reactive<{ visible: boolean; x: number; y: number }>({
 
 function selectEntireDocument() {
   if (isActiveBoard.value || rawSourceMode.value) return;
-  activeBlockIdx.value = null;
-  isAllDocSelected.value = true;
-  void nextTick(() => {
+  obsidianEditorRef.value?.selectAllDocument();
+  const full = activeContent.value.trim();
+  selectedText.value = full;
+  selectionOffset.value = 0;
+  selectedBlockStart.value = 0;
+  selectedBlockEnd.value = Math.max(0, blocks.value.length - 1);
+  if (full) {
     const liveEl = docElRef.value?.querySelector<HTMLElement>('.live-blocks');
-    if (!liveEl) return;
-    const sel = window.getSelection();
-    if (sel) {
-      const range = document.createRange();
-      range.selectNodeContents(liveEl);
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
-    const full = activeContent.value.trim();
-    selectedText.value = full;
-    selectionOffset.value = 0;
-    selectedBlockStart.value = 0;
-    selectedBlockEnd.value = Math.max(0, blocks.value.length - 1);
-    if (full) {
+    if (liveEl) {
       const rect = liveEl.getBoundingClientRect();
       positionFloatingNearPoint(rect.left + rect.width / 2, Math.max(rect.top, 90));
     }
-  });
+  }
 }
 
 function clearFloating() {
@@ -2510,12 +2501,13 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     activeEl?.tagName === 'INPUT' ||
     Boolean(activeEl?.closest('.ae-modal, .vault-create-form, .quick-note-form'));
 
-  // Ctrl/Cmd + A outside inputs/textareas in Live mode -> Select entire document (not page chrome!)
+  // Ctrl/Cmd + A outside inputs/textareas/CodeMirror in Live mode -> Select entire document (not page chrome!)
   if (
     !isActiveBoard.value &&
     !rawSourceMode.value &&
     !isFormInput &&
     activeEl?.tagName !== 'TEXTAREA' &&
+    !activeEl?.isContentEditable &&
     isMod &&
     !e.shiftKey &&
     !e.altKey &&

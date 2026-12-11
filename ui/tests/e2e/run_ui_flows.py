@@ -652,6 +652,47 @@ def test_11_all_desktop_routes_smoke(page: Page, h: FlowHarness) -> None:
             expect(page.locator(".sf-shell")).to_be_visible(timeout=5_000)
             expect(page.locator(".sf-sidebar")).to_be_visible(timeout=5_000)
             expect(page.locator(".sf-stage")).to_be_visible(timeout=5_000)
+            # Ensure a SpecFlow note is open and test Obsidian CM6 mid-line click, selection delete, and inline canvas
+            new_spec_btn = page.get_by_role("button", name="+ New Spec Note")
+            if new_spec_btn.is_visible():
+                new_spec_btn.click()
+                modal_input = page.locator(".sf-modal input.sf-input").first
+                expect(modal_input).to_be_visible(timeout=5_000)
+                modal_input.fill("E2E-Obsidian-Test")
+                page.locator(".sf-modal button[type='submit']").first.click()
+                page.wait_for_timeout(400)
+            cm_content = page.locator(".ae-ed-doc .cm-content").first
+            expect(cm_content).to_be_visible(timeout=8_000)
+            cm_content.click()
+            page.keyboard.press("Control+a")
+            page.keyboard.press("Backspace")
+            page.keyboard.type("Alpha Beta Gamma")
+            page.wait_for_timeout(150)
+            # Click in the middle of the first line (not the end) and insert text
+            first_line = page.locator(".ae-ed-doc .cm-line").first
+            box = first_line.bounding_box()
+            assert box is not None and box["width"] > 20, "First CM6 line should have valid geometry"
+            page.mouse.click(box["x"] + 42, box["y"] + box["height"] / 2)
+            page.keyboard.type("MID")
+            page.wait_for_timeout(100)
+            after_mid = first_line.inner_text()
+            assert "MID" in after_mid and not after_mid.endswith("MID"), (
+                f"Expected mid-line click to insert 'MID' inside line, got: {after_mid!r}"
+            )
+            # Highlight the 3 inserted characters and press Backspace -> must delete selection
+            for _ in range(3):
+                page.keyboard.press("Shift+ArrowLeft")
+            page.keyboard.press("Backspace")
+            page.wait_for_timeout(100)
+            after_del = first_line.inner_text()
+            assert "MID" not in after_del and "Alpha" in after_del and "Gamma" in after_del, (
+                f"Expected Backspace to delete highlighted text, got: {after_del!r}"
+            )
+            # Insert an inline spatial canvas and confirm it mounts cleanly
+            canvas_btn = page.get_by_role("button", name="+ Canvas").first
+            if canvas_btn.is_visible():
+                canvas_btn.click()
+                expect(page.locator(".ae-ed-canvas-card").first).to_be_visible(timeout=5_000)
     h.assert_no_runtime_errors("all_desktop_routes")
 
 
