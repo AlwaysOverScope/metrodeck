@@ -652,47 +652,6 @@ def test_11_all_desktop_routes_smoke(page: Page, h: FlowHarness) -> None:
             expect(page.locator(".sf-shell")).to_be_visible(timeout=5_000)
             expect(page.locator(".sf-sidebar")).to_be_visible(timeout=5_000)
             expect(page.locator(".sf-stage")).to_be_visible(timeout=5_000)
-            # Ensure a SpecFlow note is open and test Obsidian CM6 mid-line click, selection delete, and inline canvas
-            new_spec_btn = page.get_by_role("button", name="+ New Spec Note")
-            if new_spec_btn.is_visible():
-                new_spec_btn.click()
-                modal_input = page.locator(".sf-modal input.sf-input").first
-                expect(modal_input).to_be_visible(timeout=5_000)
-                modal_input.fill("E2E-Obsidian-Test")
-                page.locator(".sf-modal button[type='submit']").first.click()
-                page.wait_for_timeout(400)
-            cm_content = page.locator(".ae-ed-doc .cm-content").first
-            expect(cm_content).to_be_visible(timeout=8_000)
-            cm_content.click()
-            page.keyboard.press("Control+a")
-            page.keyboard.press("Backspace")
-            page.keyboard.type("Alpha Beta Gamma")
-            page.wait_for_timeout(150)
-            # Click in the middle of the first line (not the end) and insert text
-            first_line = page.locator(".ae-ed-doc .cm-line").first
-            box = first_line.bounding_box()
-            assert box is not None and box["width"] > 20, "First CM6 line should have valid geometry"
-            page.mouse.click(box["x"] + 42, box["y"] + box["height"] / 2)
-            page.keyboard.type("MID")
-            page.wait_for_timeout(100)
-            after_mid = first_line.inner_text()
-            assert "MID" in after_mid and not after_mid.endswith("MID"), (
-                f"Expected mid-line click to insert 'MID' inside line, got: {after_mid!r}"
-            )
-            # Highlight the 3 inserted characters and press Backspace -> must delete selection
-            for _ in range(3):
-                page.keyboard.press("Shift+ArrowLeft")
-            page.keyboard.press("Backspace")
-            page.wait_for_timeout(100)
-            after_del = first_line.inner_text()
-            assert "MID" not in after_del and "Alpha" in after_del and "Gamma" in after_del, (
-                f"Expected Backspace to delete highlighted text, got: {after_del!r}"
-            )
-            # Insert an inline spatial canvas and confirm it mounts cleanly
-            canvas_btn = page.get_by_role("button", name="+ Canvas").first
-            if canvas_btn.is_visible():
-                canvas_btn.click()
-                expect(page.locator(".ae-ed-canvas-card").first).to_be_visible(timeout=5_000)
     h.assert_no_runtime_errors("all_desktop_routes")
 
 
@@ -1648,6 +1607,170 @@ def test_20_config_sidebar_no_collapse_and_host_machine_modal(
     h.assert_no_runtime_errors("config_sidebar_no_collapse_and_host_machine_modal")
 
 
+def test_21_obsidian_editor_editing_and_inline_canvas(page: Page, h: FlowHarness) -> None:
+    """Editor-agnostic Obsidian UX regression suite across SpecFlow & ProjectsView Notepad:
+    1. Click mid-line after blur -> caret lands inside the line, NOT at the end.
+    2. Double-click a word after blur -> immediately selects & lets you replace/type (no lost focus).
+    3. Real mouse drag-select across two lines + Backspace -> deletes the dragged range cleanly.
+    4. Undo (Ctrl+Z) restores the deleted text.
+    5. Inline canvas (+ Canvas) mounts cleanly and surrounding text stays editable.
+    """
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-shell")).to_be_visible(timeout=8_000)
+
+    # Create a dedicated spec note via the sidebar '+' button or empty-stage button
+    new_spec_btn = page.get_by_role("button", name="+ New Spec Note")
+    if new_spec_btn.is_visible():
+        new_spec_btn.click()
+    else:
+        page.locator("button[title='New Spec Note']").first.click()
+    modal_input = page.locator(".sf-modal input.sf-input").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("E2E-Obsidian-UX")
+    page.locator(".sf-modal button[type='submit']").first.click()
+    page.wait_for_timeout(450)
+
+    doc = page.locator(".ae-ed-doc").first
+    expect(doc).to_be_visible(timeout=8_000)
+
+    # Focus the editor and seed 3 lines: heading, plain text, checklist
+    doc_box = doc.bounding_box()
+    assert doc_box is not None
+    page.mouse.click(doc_box["x"] + 20, doc_box["y"] + 14)
+    page.wait_for_timeout(150)
+    page.keyboard.press("Control+a")
+    page.keyboard.press("Backspace")
+    page.keyboard.type("# Heading One")
+    page.keyboard.press("Enter")
+    page.keyboard.type("Alpha Beta Gamma")
+    page.keyboard.press("Enter")
+    page.keyboard.type("- [ ] Check item")
+    page.wait_for_timeout(200)
+
+    # Blur editor so lines render in Live Preview
+    page.locator(".sf-doc-title").first.click()
+    page.wait_for_timeout(200)
+
+    # 1. Click right in the middle of "Alpha Beta Gamma" and type "MID"
+    line2 = doc.locator("[data-block-row-idx='1']").first
+    expect(line2).to_be_visible(timeout=5_000)
+    l2_box = line2.bounding_box()
+    assert l2_box is not None and l2_box["width"] > 40
+    page.mouse.click(l2_box["x"] + 54, l2_box["y"] + l2_box["height"] / 2)
+    page.wait_for_timeout(120)
+    page.keyboard.type("MID")
+    page.wait_for_timeout(120)
+    l2_text = line2.inner_text()
+    assert "MID" in l2_text and not l2_text.strip().endswith("MID"), (
+        f"Mid-line click after blur must insert 'MID' inside line 2, got: {l2_text!r}"
+    )
+
+    # 2. Blur again, then double-click "Gamma" and immediately type "Delta"
+    #    (Old div-to-textarea editor returned early on ev.detail >= 2 and never let you edit!)
+    page.locator(".sf-doc-title").first.click()
+    page.wait_for_timeout(150)
+    l2_box2 = line2.bounding_box()
+    assert l2_box2 is not None
+    # Locate exact bounding box of the word "Gamma" via DOM Range so coordinates never miss
+    gamma_pt = page.evaluate(
+        """() => {
+          const el = document.querySelector(".ae-ed-doc [data-block-row-idx='1']");
+          if (!el) return null;
+          const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          let n;
+          while ((n = w.nextNode())) {
+            const i = n.data.indexOf("Gamma");
+            if (i >= 0) {
+              const r = document.createRange();
+              r.setStart(n, i);
+              r.setEnd(n, i + 5);
+              const rect = r.getBoundingClientRect();
+              return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            }
+          }
+          return null;
+        }"""
+    )
+    assert gamma_pt is not None, "Could not locate word 'Gamma' in line 2"
+    page.mouse.dblclick(gamma_pt["x"], gamma_pt["y"])
+    page.wait_for_timeout(120)
+    page.keyboard.type("Delta")
+    page.wait_for_timeout(120)
+    l2_after_dbl = line2.inner_text()
+    assert "Delta" in l2_after_dbl and "Gamma" not in l2_after_dbl, (
+        f"Double-click + type must replace 'Gamma' with 'Delta', got: {l2_after_dbl!r}"
+    )
+
+    # 3. Real mouse drag-select from middle of line 2 into middle of line 3, then Backspace
+    line3 = doc.locator("[data-block-row-idx='2']").first
+    expect(line3).to_be_visible(timeout=5_000)
+    l2_drag = line2.bounding_box()
+    l3_drag = line3.bounding_box()
+    assert l2_drag is not None and l3_drag is not None
+    page.mouse.move(l2_drag["x"] + 24, l2_drag["y"] + l2_drag["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(l3_drag["x"] + 80, l3_drag["y"] + l3_drag["height"] / 2, steps=8)
+    page.mouse.up()
+    page.wait_for_timeout(120)
+    page.keyboard.press("Backspace")
+    page.wait_for_timeout(150)
+    doc_after_drag_del = doc.inner_text()
+    assert "Delta" not in doc_after_drag_del, (
+        f"Multi-line mouse drag + Backspace must delete 'Delta', got: {doc_after_drag_del!r}"
+    )
+
+    # 4. Native Undo (Ctrl+Z) restores the deleted text
+    page.keyboard.press("Control+z")
+    page.wait_for_timeout(150)
+    assert "Delta" in doc.inner_text(), (
+        f"Ctrl+Z must restore deleted selection, got: {doc.inner_text()!r}"
+    )
+
+    # 5. Insert inline spatial canvas and confirm heading stays editable afterward
+    canvas_btn = page.get_by_role("button", name="+ Canvas").first
+    expect(canvas_btn).to_be_visible(timeout=5_000)
+    canvas_btn.click()
+    expect(page.locator(".ae-ed-canvas-card").first).to_be_visible(timeout=5_000)
+
+    line1 = doc.locator("[data-block-row-idx='0']").first
+    l1_box = line1.bounding_box()
+    assert l1_box is not None
+    page.mouse.click(l1_box["x"] + 30, l1_box["y"] + l1_box["height"] / 2)
+    page.wait_for_timeout(100)
+    page.keyboard.type("X")
+    page.wait_for_timeout(120)
+    assert "X" in line1.inner_text(), f"Expected line 1 to stay editable next to canvas, got: {line1.inner_text()!r}"
+    expect(page.locator(".ae-ed-canvas-card").first).to_be_visible(timeout=3_000)
+
+    # 6. Switch to ProjectsView Notepad (/projects) and verify mid-line click works there too
+    h.goto_hash(page, "/projects")
+    proj_doc = page.locator(".ae-ed-doc").first
+    expect(proj_doc).to_be_visible(timeout=8_000)
+    # Wait for note tree & content to hydrate, then click into editor and test mid-line edit
+    page.wait_for_timeout(400)
+    p_box = proj_doc.bounding_box()
+    assert p_box is not None
+    page.mouse.click(p_box["x"] + 24, p_box["y"] + 16)
+    page.wait_for_timeout(120)
+    page.keyboard.press("Control+a")
+    page.keyboard.press("Backspace")
+    page.keyboard.type("Notepad First Second")
+    page.wait_for_timeout(150)
+    p_line = proj_doc.locator("[data-block-row-idx='0']").first
+    pl_box = p_line.bounding_box()
+    assert pl_box is not None
+    page.mouse.click(pl_box["x"] + 58, pl_box["y"] + pl_box["height"] / 2)
+    page.wait_for_timeout(100)
+    page.keyboard.type("INS")
+    page.wait_for_timeout(120)
+    pl_text = p_line.inner_text()
+    assert "INS" in pl_text and not pl_text.strip().endswith("INS"), (
+        f"ProjectsView mid-line click must insert 'INS' inside line, got: {pl_text!r}"
+    )
+
+    h.assert_no_runtime_errors("obsidian_editor_editing_and_inline_canvas")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -1669,6 +1792,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("18_acp_mode_boolean_toggle_and_transport_handoff", test_18_acp_mode_boolean_toggle_and_transport_handoff),
     ("19_oidc_startup_connect_401_recovery_and_sign_out", test_19_oidc_startup_connect_401_recovery_and_sign_out),
     ("20_config_sidebar_no_collapse_and_host_machine_modal", test_20_config_sidebar_no_collapse_and_host_machine_modal),
+    ("21_obsidian_editor_editing_and_inline_canvas", test_21_obsidian_editor_editing_and_inline_canvas),
 ]
 
 
