@@ -470,6 +470,19 @@ function resetToDatastore() {
   localError.value = null;
 }
 
+async function handleSignOutFromExpiredModal() {
+  if (busy.value) return;
+  busy.value = true;
+  localError.value = null;
+  try {
+    await app.signOutAccount();
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function chooseLocalOnly() {
   if (busy.value) return;
   busy.value = true;
@@ -1060,6 +1073,15 @@ async function finishStartWorkingLocally() {
             </button>
             <button type="button" class="alt-signin-pill" :disabled="busy" @click="selectProvider('oidc')">
               OIDC
+            </button>
+            <button
+              v-if="props.sessionExpired"
+              type="button"
+              class="alt-signin-pill"
+              :disabled="busy"
+              @click="handleSignOutFromExpiredModal"
+            >
+              Sign out
             </button>
           </div>
         </template>
