@@ -30,6 +30,7 @@ import {
   replaceRenderedSelection,
   summarizeInlineCanvasJson,
 } from '../src/utils/obsidianEditor.ts';
+import { findCanvasFences } from '../src/utils/cmObsidianLivePreview.ts';
 import type { SpecFlowCommentCard } from '../src/types/specflow.ts';
 
 function makeComment(
@@ -345,4 +346,36 @@ test('inline canvas blocks parse, persist height, summarize stats, and roundtrip
     ),
     `\`\`\`canvas\n${EMPTY_INLINE_CANVAS_JSON}\n\`\`\``
   );
+});
+
+test('findCanvasFences locates inline canvases while skipping regular code blocks', () => {
+  const sampleJson =
+    '{"version":1,"viewport":{"x":0,"y":0,"zoom":1},"nodes":[],"connectors":[],"strokes":[]}';
+  const doc = [
+    '# Architecture',
+    '```ts',
+    'const x = 1;',
+    '```',
+    '```canvas h=520',
+    sampleJson,
+    '```',
+    'Middle text',
+    '```metrodeck-canvas',
+    sampleJson,
+    '```',
+  ].join('\n');
+
+  const fences = findCanvasFences(doc);
+  assert.equal(fences.length, 2);
+  assert.equal(fences[0].ordinal, 0);
+  assert.equal(fences[0].startLine, 5);
+  assert.equal(fences[0].endLine, 7);
+  assert.equal(fences[0].height, 520);
+  assert.equal(fences[0].json, sampleJson);
+  assert.equal(doc.slice(fences[0].from, fences[0].to), `\`\`\`canvas h=520\n${sampleJson}\n\`\`\``);
+
+  assert.equal(fences[1].ordinal, 1);
+  assert.equal(fences[1].startLine, 9);
+  assert.equal(fences[1].endLine, 11);
+  assert.equal(fences[1].height, DEFAULT_INLINE_CANVAS_HEIGHT);
 });
