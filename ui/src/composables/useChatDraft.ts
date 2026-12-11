@@ -1,7 +1,7 @@
-import { ref, unref, watch, onUnmounted, type MaybeRefOrGetter, type Ref } from 'vue';
+import { ref, unref, watch, onDeactivated, onUnmounted, type MaybeRefOrGetter, type Ref } from 'vue';
 
 import { durableStorage } from '@/services/storage';
-import { shouldPersistDraft } from '@/utils/chatDraftGate';
+import { shouldFlushDraftValue, shouldPersistDraft } from '@/utils/chatDraftGate';
 
 /**
  * A per-conversation prompt draft that survives switching away and reloading.
@@ -57,6 +57,9 @@ export function useChatDraft(
   let timer: ReturnType<typeof setTimeout> | null = null;
   // Suppresses the persist watcher while we populate the field during a switch.
   let loading = false;
+  // Tracks which conversation key has actually been hydrated into `text` so an unhydrated empty
+  // mount can never overwrite a saved draft on disk.
+  let hydratedKey: string | null = null;
   // Guards against a slow IndexedDB read landing after the user moved on again.
   let loadSeq = 0;
 
@@ -73,8 +76,10 @@ export function useChatDraft(
     void durableStorage.saveDraft(idbKey(key), value);
   }
 
-  function flushKey(key: string | null | undefined, value: string) {
-    if (!key) return;
+  function flushKey(key: string | null | undefined, value: string, forceClear = false) {
+    if (!shouldFlushDraftValue({ value, sessionKey: key, hydratedKey, forceClear }) || !key) {
+      return;
+    }
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -84,6 +89,7 @@ export function useChatDraft(
   }
 
   function flush() {
+    if (isPaused()) return;
     flushKey(conversationKey.value, text.value);
   }
 
@@ -96,7 +102,7 @@ export function useChatDraft(
     loading = true;
     text.value = '';
     loading = false;
-    flushKey(key, '');
+    flushKey(key, '', true);
   }
 
   function readSync(key: string): string | undefined {
@@ -117,17 +123,19 @@ export function useChatDraft(
     conversationKey,
     async (nextKey, prevKey) => {
       // Flush synchronously BEFORE swapping, or the outgoing draft is lost.
-      if (prevKey && prevKey !== nextKey) flushKey(prevKey, text.value);
+      if (prevKey && prevKey !== nextKey && !isPaused()) flushKey(prevKey, text.value);
 
       const seq = ++loadSeq;
       loading = true;
-      text.value = nextKey ? readSync(nextKey) ?? '' : '';
+      const syncVal = nextKey ? readSync(nextKey) : undefined;
+      text.value = nextKey ? syncVal ?? '' : '';
+      hydratedKey = nextKey ?? null;
       loading = false;
       if (!nextKey) return;
 
       // Only consult IndexedDB when neither memory nor localStorage knew about this key,
       // e.g. a fresh tab where localStorage was cleared but the durable store survived.
-      if (readSync(nextKey) !== undefined) return;
+      if (syncVal !== undefined) return;
       const stored = await durableStorage.loadDraft(idbKey(nextKey));
       if (seq !== loadSeq || conversationKey.value !== nextKey) return;
       if (stored && !text.value) {
@@ -151,6 +159,7 @@ export function useChatDraft(
     }, debounceMs);
   });
 
+  onDeactivated(flush);
   onUnmounted(flush);
 
   return { text, flush, clear };

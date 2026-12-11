@@ -44,6 +44,11 @@ import {
   shouldOptimisticallyQueuePrompt,
 } from '@/utils/chatQueueDedup';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
+import {
+  effectiveDraftTextForFlush,
+  resolveInitialSelectedSessionKey,
+  shouldFlushDraftValue,
+} from '@/utils/chatDraftGate';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import { compareSessionStatus } from '@/utils/sessionOrder';
 import {
@@ -688,9 +693,17 @@ function selectSession(key: string, opts?: { focusComposer?: boolean }) {
   selectedTerminalId.value = null;
   selectedBrowserTabId.value = null;
   if (prevKey && prevKey !== key) {
-    flushDraftSync(prevKey, promptText.value);
+    flushDraftSync(
+      prevKey,
+      effectiveDraftTextForFlush({
+        liveText: promptText.value,
+        isRecalling: isRecalling.value,
+        stashedDraft: recallStashedDraft.value,
+      })
+    );
   }
   selectedKey.value = key;
+  saveLastSessionKey(activeProject.value?.id, key);
   if (switchingSession || wasViewingAuxPane) {
     requestSessionScrollRestore(key);
   }
@@ -1489,10 +1502,13 @@ watch(
       completedKeys.value = nextCompleted;
     }
 
-    if (!selectedKey.value && list.length > 0) {
-      selectedKey.value = list[0].key;
-    } else if (selectedKey.value && !list.some((s) => s.key === selectedKey.value)) {
-      selectedKey.value = list[0]?.key ?? null;
+    const nextSelected = resolveInitialSelectedSessionKey({
+      currentKey: selectedKey.value,
+      savedKey: readSavedSessionKey(activeProject.value?.id),
+      sessionKeys: list.map((s) => s.key),
+    });
+    if (selectedKey.value !== nextSelected) {
+      selectedKey.value = nextSelected;
     }
   },
   { immediate: true }
@@ -1505,8 +1521,23 @@ function applyResolvedPendingSpawn(
 ) {
   resolvedPendingAgentIds.set(p.key, match.entity_id);
   const liveKey = `agent:${match.entity_id}`;
+  // Carry over any half-written draft typed into the spinning-up placeholder so switching from
+  // `pending:...` to `agent:<id>` never wipes what the user was typing.
+  const pendingDraft =
+    selectedKey.value === p.key
+      ? effectiveDraftTextForFlush({
+          liveText: promptText.value,
+          isRecalling: isRecalling.value,
+          stashedDraft: recallStashedDraft.value,
+        })
+      : (readSyncDraft(p.key) ?? '');
+  if (pendingDraft && !readSyncDraft(liveKey)) {
+    flushDraftSync(liveKey, pendingDraft, { forceClear: true });
+    flushDraftSync(p.key, '', { forceClear: true });
+  }
   if (selectedKey.value === p.key) {
     selectedKey.value = liveKey;
+    saveLastSessionKey(activeProject.value?.id, liveKey);
   }
   if (renameTargetSession.value?.key === p.key) {
     renameTargetSession.value = {
@@ -4689,6 +4720,7 @@ function handleWorkResumeSync() {
 
 function onWorkVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    flushCurrentDraft();
     clearTranscriptPoll();
     return;
   }
@@ -4700,20 +4732,7 @@ function onWindowOnline() {
 }
 
 function onWindowBeforeUnload() {
-  if (selectedKey.value) {
-    flushDraftSync(selectedKey.value, promptText.value);
-  }
-}
-
-function onAndroidBackClearPrompt(ev: Event) {
-  if (promptText.value.trim().length > 0) {
-    promptText.value = '';
-    if (selectedKey.value) {
-      flushDraftSync(selectedKey.value, '');
-    }
-    void nextTick(() => autoResizeComposer());
-    ev.preventDefault();
-  }
+  flushCurrentDraft();
 }
 
 onMounted(() => {
@@ -4723,14 +4742,23 @@ onMounted(() => {
   window.addEventListener('paste', onWindowPaste);
   window.addEventListener('online', onWindowOnline);
   window.addEventListener('beforeunload', onWindowBeforeUnload);
-  window.addEventListener('ae-android-back-clear-prompt', onAndroidBackClearPrompt);
   document.addEventListener('visibilitychange', onWorkVisibilityChange);
   hydrateDraftPreviewsFromStorage();
+  // `watch(sessions, ..., { immediate: true })` may already have populated `selectedKey`
+  // synchronously during setup (e.g. returning from Settings, where WorkView remounts) before
+  // `watch(selectedKey)` was registered. Hydrate the saved draft immediately on mount so it
+  // never appears blank or gets overwritten with ''.
+  if (selectedKey.value && hydratedDraftKey !== selectedKey.value) {
+    void loadDraftIntoComposer(selectedKey.value);
+  }
   scheduleTranscriptPoll();
 });
 
 onActivated(() => {
   isWorkViewActive.value = true;
+  if (selectedKey.value && hydratedDraftKey !== selectedKey.value) {
+    void loadDraftIntoComposer(selectedKey.value);
+  }
   void refreshWorkspaceTerminals();
   scheduleTranscriptPoll();
   if (
@@ -4744,6 +4772,7 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
+  flushCurrentDraft();
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
   cancelBottomSettle();
@@ -4759,6 +4788,7 @@ onDeactivated(() => {
 });
 
 onUnmounted(() => {
+  flushCurrentDraft();
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
   cancelBottomSettle();
@@ -4768,16 +4798,12 @@ onUnmounted(() => {
   isStreamTouching = false;
   streamTouchDraggedUp = false;
   stopRailResize();
-  if (selectedKey.value) {
-    flushDraftSync(selectedKey.value, promptText.value);
-  }
   window.removeEventListener('keydown', onKeyDown, true);
   window.removeEventListener('keyup', onKeyUp, true);
   window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('paste', onWindowPaste);
   window.removeEventListener('online', onWindowOnline);
   window.removeEventListener('beforeunload', onWindowBeforeUnload);
-  window.removeEventListener('ae-android-back-clear-prompt', onAndroidBackClearPrompt);
   document.removeEventListener('visibilitychange', onWorkVisibilityChange);
   clearTranscriptPoll();
   clearSwipeTimers();
@@ -4799,12 +4825,34 @@ onUnmounted(() => {
 const draftCache: Record<string, string> = {};
 let draftLoadSeq = 0;
 let suppressDraftWatch = false;
+let hydratedDraftKey: string | null = null;
 let draftTimer: ReturnType<typeof setTimeout> | null = null;
 
 const DRAFT_LS_PREFIX = 'ae_draft:';
 
 function lsDraftKey(sessionKey: string): string {
   return `${DRAFT_LS_PREFIX}${sessionKey}`;
+}
+
+function lastSessionStorageKey(projectId: string | null | undefined): string {
+  return `ae_last_session:${projectId || '_default'}`;
+}
+
+function readSavedSessionKey(projectId: string | null | undefined): string | null {
+  try {
+    return localStorage.getItem(lastSessionStorageKey(projectId));
+  } catch {
+    return null;
+  }
+}
+
+function saveLastSessionKey(projectId: string | null | undefined, sessionKey: string | null | undefined) {
+  if (!sessionKey || sessionKey.startsWith('pending:')) return;
+  try {
+    localStorage.setItem(lastSessionStorageKey(projectId), sessionKey);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 /**
@@ -4866,8 +4914,22 @@ function readSyncDraft(sessionKey: string): string | undefined {
   return undefined;
 }
 
-function flushDraftSync(sessionKey: string | null | undefined, text: string) {
-  if (!sessionKey) return;
+function flushDraftSync(
+  sessionKey: string | null | undefined,
+  text: string,
+  opts?: { forceClear?: boolean }
+) {
+  if (
+    !shouldFlushDraftValue({
+      value: text,
+      sessionKey,
+      hydratedKey: hydratedDraftKey,
+      forceClear: opts?.forceClear,
+    }) ||
+    !sessionKey
+  ) {
+    return;
+  }
   if (draftTimer) {
     clearTimeout(draftTimer);
     draftTimer = null;
@@ -4886,25 +4948,31 @@ function flushDraftSync(sessionKey: string | null | undefined, text: string) {
   void durableStorage.saveDraft(`work:${sessionKey}`, text);
 }
 
-watch(selectedKey, async (nextKey, prevKey) => {
-  // Synchronously flush previous session's draft BEFORE switching
-  if (prevKey && prevKey !== nextKey) {
-    flushDraftSync(prevKey, promptText.value);
-  }
-  showDetails.value = false;
-  pastedImages.value = [];
-  editingQueueId.value = null;
-  editingPendingId.value = null;
+function flushCurrentDraft() {
+  if (!selectedKey.value) return;
+  flushDraftSync(
+    selectedKey.value,
+    effectiveDraftTextForFlush({
+      liveText: promptText.value,
+      isRecalling: isRecalling.value,
+      stashedDraft: recallStashedDraft.value,
+    })
+  );
+}
 
+async function loadDraftIntoComposer(nextKey: string | null) {
   const seq = ++draftLoadSeq;
   if (!nextKey) {
+    hydratedDraftKey = null;
     suppressDraftWatch = true;
     promptText.value = '';
     suppressDraftWatch = false;
     return;
   }
 
+  saveLastSessionKey(activeProject.value?.id, nextKey);
   const syncDraft = readSyncDraft(nextKey);
+  hydratedDraftKey = nextKey;
   suppressDraftWatch = true;
   promptText.value = syncDraft ?? '';
   suppressDraftWatch = false;
@@ -4930,6 +4998,26 @@ watch(selectedKey, async (nextKey, prevKey) => {
       draftCache[nextKey] = promptText.value;
     }
   }
+}
+
+watch(selectedKey, async (nextKey, prevKey) => {
+  // Synchronously flush previous session's draft BEFORE switching
+  if (prevKey && prevKey !== nextKey) {
+    flushDraftSync(
+      prevKey,
+      effectiveDraftTextForFlush({
+        liveText: promptText.value,
+        isRecalling: isRecalling.value,
+        stashedDraft: recallStashedDraft.value,
+      })
+    );
+  }
+  showDetails.value = false;
+  pastedImages.value = [];
+  editingQueueId.value = null;
+  editingPendingId.value = null;
+
+  await loadDraftIntoComposer(nextKey);
 });
 
 watch(promptText, (val) => {
@@ -4939,6 +5027,7 @@ watch(promptText, (val) => {
   // `exitQueueRecall` clears the cursor before restoring the draft, so the restore still lands.
   if (suppressDraftWatch || isRecalling.value || !selectedKey.value) return;
   const sessionKey = selectedKey.value;
+  hydratedDraftKey = sessionKey;
   draftCache[sessionKey] = val;
   setDraftPreview(sessionKey, val);
   // `draftCache` and the rail are already up to date; the two persisted mirrors are only there
@@ -6538,7 +6627,7 @@ async function sendPrompt(immediate = false) {
     promptText.value = '';
     suppressDraftWatch = false;
     pastedImages.value = [];
-    flushDraftSync(s.key, '');
+    flushDraftSync(s.key, '', { forceClear: true });
     void nextTick(() => autoResizeComposer());
     if (res.updated) {
       pendingSpawns.value = res.list;
@@ -6586,7 +6675,7 @@ async function sendPrompt(immediate = false) {
   promptText.value = '';
   suppressDraftWatch = false;
   pastedImages.value = [];
-  flushDraftSync(s.key, '');
+  flushDraftSync(s.key, '', { forceClear: true });
   void nextTick(() => autoResizeComposer());
 
   if (s.entityId) {
