@@ -96,6 +96,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/events/stream", get(sync::event_stream))
         // Optional Realtime Collaboration WebSocket Overlay (Presence, Live Drafts, Live Notes, Org Foundation)
         .route("/api/v1/collab/ws", get(crate::collab::api_collab_ws))
+        .route(
+            "/api/v1/collab/ws-ticket",
+            post(crate::collab::api_collab_ws_ticket),
+        )
         .route("/api/v1/collab/status", get(crate::collab::api_collab_status))
         .route(
             "/api/v1/collab/config",

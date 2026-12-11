@@ -3,6 +3,24 @@ import type { SpecFlowState } from '../../types/specflow.ts';
 
 export const SPECFLOW_STATE_REL_PATH = '.specflow/state.json';
 
+export function isForbiddenObjectKey(key: string): boolean {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+function createSafeRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+function safeCopyRecord<T>(src: Record<string, T> | null | undefined): Record<string, T> {
+  const out = createSafeRecord<T>();
+  if (!src || typeof src !== 'object') return out;
+  for (const [k, v] of Object.entries(src)) {
+    if (isForbiddenObjectKey(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 export interface NotesSnapshotMaps {
   notes: Record<string, Record<string, string>>;
   noteMeta: Record<string, Record<string, string>>;
@@ -23,7 +41,7 @@ export function isSyncableNotesRelPath(relPath: string): boolean {
   }
   if (trimmed === SPECFLOW_STATE_REL_PATH) return true;
   const segs = trimmed.split('/');
-  if (segs.some((seg) => !seg || seg.startsWith('.'))) return false;
+  if (segs.some((seg) => !seg || seg.startsWith('.') || isForbiddenObjectKey(seg))) return false;
   const low = trimmed.toLowerCase();
   return (
     low.endsWith('.md') ||
@@ -46,6 +64,7 @@ export function normalizeNoteRelPath(raw: string, requireExt: boolean): string {
       seg === '.git' ||
       seg === '.history' ||
       seg === '.specflow' ||
+      isForbiddenObjectKey(seg) ||
       seg.includes('\0')
     ) {
       throw new Error('path traversal or invalid path segment is not permitted');
@@ -101,6 +120,14 @@ export function createDefaultSpecFlowState(): SpecFlowState {
   };
 }
 
+function sanitizeSpecFlowState(state: SpecFlowState): SpecFlowState {
+  return {
+    ...state,
+    agent_meta: safeCopyRecord(state.agent_meta),
+    specs: safeCopyRecord(state.specs),
+  };
+}
+
 /**
  * Revision-guarded semantic merge of `.specflow/state.json` matching Rust `merge_specflow_state_json`.
  * Never lets a lower revision clobber a higher revision, while merging spec maps, comments,
@@ -116,30 +143,43 @@ export function mergeSpecFlowStateJson(
   } catch {
     return null;
   }
-  if (!remote || typeof remote !== 'object') return null;
-  if (!localRaw) return JSON.stringify(remote, null, 2);
+  if (!remote || typeof remote !== 'object' || Array.isArray(remote)) return null;
+  const cleanRemote = sanitizeSpecFlowState(remote);
+  if (!localRaw) return JSON.stringify(cleanRemote, null, 2);
 
   let local: SpecFlowState;
   try {
     local = JSON.parse(localRaw) as SpecFlowState;
   } catch {
-    return JSON.stringify(remote, null, 2);
+    return JSON.stringify(cleanRemote, null, 2);
   }
-  if (!local || typeof local !== 'object') return JSON.stringify(remote, null, 2);
+  if (!local || typeof local !== 'object' || Array.isArray(local)) {
+    return JSON.stringify(cleanRemote, null, 2);
+  }
+  const cleanLocal = sanitizeSpecFlowState(local);
 
-  const localRev = typeof local.revision === 'number' ? local.revision : 0;
-  const remoteRev = typeof remote.revision === 'number' ? remote.revision : 0;
-  const base = remoteRev > localRev ? remote : local;
-  const other = remoteRev > localRev ? local : remote;
+  const localRev = typeof cleanLocal.revision === 'number' ? cleanLocal.revision : 0;
+  const remoteRev = typeof cleanRemote.revision === 'number' ? cleanRemote.revision : 0;
+  const base = remoteRev > localRev ? cleanRemote : cleanLocal;
+  const other = remoteRev > localRev ? cleanLocal : cleanRemote;
 
-  // Merge specs map (union of spec keys, merging comment threads & auto-updates by ID)
-  const mergedSpecs: SpecFlowState['specs'] = { ...(other.specs ?? {}), ...(base.specs ?? {}) };
-  for (const [specPath, otherSpec] of Object.entries(other.specs ?? {})) {
-    const baseSpec = base.specs?.[specPath];
-    if (!baseSpec) {
+  // Merge specs map (union of spec keys, rejecting reserved prototype keys)
+  const baseSpecs = safeCopyRecord(base.specs);
+  const otherSpecs = safeCopyRecord(other.specs);
+  const mergedSpecs: SpecFlowState['specs'] = createSafeRecord();
+  for (const [k, v] of Object.entries(otherSpecs)) {
+    mergedSpecs[k] = v;
+  }
+  for (const [k, v] of Object.entries(baseSpecs)) {
+    mergedSpecs[k] = v;
+  }
+  for (const [specPath, otherSpec] of Object.entries(otherSpecs)) {
+    if (isForbiddenObjectKey(specPath)) continue;
+    if (!Object.hasOwn(baseSpecs, specPath)) {
       mergedSpecs[specPath] = otherSpec;
       continue;
     }
+    const baseSpec = baseSpecs[specPath];
     const commentById = new Map<string, (typeof baseSpec.comments)[number]>();
     for (const c of otherSpec.comments ?? []) commentById.set(c.id, c);
     for (const c of baseSpec.comments ?? []) {
@@ -178,26 +218,29 @@ export function mergeSpecFlowStateJson(
     if (!existing) {
       memMap.set(key, { ...m, items: [...(m.items ?? [])] });
     } else {
-      const seen = new Set(existing.items.map((x) => x.toLowerCase()));
       const mergedItems = [...(m.items ?? [])];
       for (const item of existing.items) {
         if (!mergedItems.some((x) => x.toLowerCase() === item.toLowerCase())) {
           mergedItems.push(item);
         }
       }
-      void seen;
       memMap.set(key, { ...m, items: mergedItems.slice(0, 30) });
     }
+  }
+
+  const mergedAgentMeta = safeCopyRecord(other.agent_meta);
+  for (const [k, v] of Object.entries(safeCopyRecord(base.agent_meta))) {
+    mergedAgentMeta[k] = v;
   }
 
   const merged: SpecFlowState = {
     ...base,
     revision: Math.max(localRev, remoteRev),
     updated_at:
-      (parseIsoMs(remote.updated_at) ?? 0) > (parseIsoMs(local.updated_at) ?? 0)
-        ? remote.updated_at
-        : local.updated_at,
-    agent_meta: { ...(other.agent_meta ?? {}), ...(base.agent_meta ?? {}) },
+      (parseIsoMs(cleanRemote.updated_at) ?? 0) > (parseIsoMs(cleanLocal.updated_at) ?? 0)
+        ? cleanRemote.updated_at
+        : cleanLocal.updated_at,
+    agent_meta: mergedAgentMeta,
     domain_memory: Array.from(memMap.values()),
     specs: mergedSpecs,
   };
@@ -213,18 +256,21 @@ export function mergeNotesSnapshots(
   remote: Partial<NotesSnapshotMaps>,
   fallbackExportedAt: string
 ): NotesMergeResult {
-  const notes: Record<string, Record<string, string>> = {};
-  const noteMeta: Record<string, Record<string, string>> = {};
-  const noteTombstones: Record<string, Record<string, string>> = {};
+  const notes: Record<string, Record<string, string>> = createSafeRecord();
+  const noteMeta: Record<string, Record<string, string>> = createSafeRecord();
+  const noteTombstones: Record<string, Record<string, string>> = createSafeRecord();
 
   for (const [pid, files] of Object.entries(local.notes ?? {})) {
-    notes[pid] = { ...files };
+    if (isForbiddenObjectKey(pid)) continue;
+    notes[pid] = safeCopyRecord(files);
   }
   for (const [pid, meta] of Object.entries(local.noteMeta ?? {})) {
-    noteMeta[pid] = { ...meta };
+    if (isForbiddenObjectKey(pid)) continue;
+    noteMeta[pid] = safeCopyRecord(meta);
   }
   for (const [pid, tombs] of Object.entries(local.noteTombstones ?? {})) {
-    noteTombstones[pid] = { ...tombs };
+    if (isForbiddenObjectKey(pid)) continue;
+    noteTombstones[pid] = safeCopyRecord(tombs);
   }
 
   const changedProjectsSet = new Set<string>();
@@ -234,23 +280,32 @@ export function mergeNotesSnapshots(
 
   // 1. Merge per-note deletion tombstones (newest deleted_at wins) & prune older local files.
   for (const [pid, projTombs] of Object.entries(remote.noteTombstones ?? {})) {
-    if (!noteTombstones[pid]) noteTombstones[pid] = {};
+    if (isForbiddenObjectKey(pid)) continue;
+    if (!Object.hasOwn(noteTombstones, pid)) noteTombstones[pid] = createSafeRecord();
     for (const [rawRel, delAt] of Object.entries(projTombs ?? {})) {
       const trimmed = rawRel.trim().replace(/^\/+/, '');
-      if (!isSyncableNotesRelPath(trimmed)) continue;
+      if (isForbiddenObjectKey(trimmed) || !isSyncableNotesRelPath(trimmed)) continue;
       const delMs = parseIsoMs(delAt);
       if (delMs === null) continue;
-      const curMs = parseIsoMs(noteTombstones[pid][trimmed]);
+      const curMs = parseIsoMs(
+        Object.hasOwn(noteTombstones[pid], trimmed) ? noteTombstones[pid][trimmed] : undefined
+      );
       if (curMs === null || delMs > curMs) {
         noteTombstones[pid][trimmed] = delAt;
       }
       const effectiveDelMs = parseIsoMs(noteTombstones[pid][trimmed]) ?? delMs;
-      const localTsMs = parseIsoMs(noteMeta[pid]?.[trimmed]);
-      const existsLocally = Boolean(notes[pid] && trimmed in notes[pid]);
+      const localMetaMap = Object.hasOwn(noteMeta, pid) ? noteMeta[pid] : undefined;
+      const localTsMs = parseIsoMs(
+        localMetaMap && Object.hasOwn(localMetaMap, trimmed) ? localMetaMap[trimmed] : undefined
+      );
+      const localNotesMap = Object.hasOwn(notes, pid) ? notes[pid] : undefined;
+      const existsLocally = Boolean(localNotesMap && Object.hasOwn(localNotesMap, trimmed));
       const shouldDelete = existsLocally && (localTsMs === null || effectiveDelMs >= localTsMs);
-      if (shouldDelete) {
-        delete notes[pid][trimmed];
-        if (noteMeta[pid]) delete noteMeta[pid][trimmed];
+      if (shouldDelete && localNotesMap) {
+        delete localNotesMap[trimmed];
+        if (localMetaMap && Object.hasOwn(localMetaMap, trimmed)) {
+          delete localMetaMap[trimmed];
+        }
         changedCount += 1;
         changedProjectsSet.add(pid);
         deletedPaths.push({ projectId: pid, relPath: trimmed });
@@ -262,26 +317,30 @@ export function mergeNotesSnapshots(
 
   // 2. Merge remote notes & timestamps (respecting tombstones & SpecFlow semantic merge).
   for (const [pid, projFiles] of Object.entries(remote.notes ?? {})) {
-    if (!notes[pid]) notes[pid] = {};
-    if (!noteMeta[pid]) noteMeta[pid] = {};
-    const remoteProjMeta = remote.noteMeta?.[pid] ?? {};
-    const tombs = noteTombstones[pid] ?? {};
+    if (isForbiddenObjectKey(pid)) continue;
+    if (!Object.hasOwn(notes, pid)) notes[pid] = createSafeRecord();
+    if (!Object.hasOwn(noteMeta, pid)) noteMeta[pid] = createSafeRecord();
+    const remoteMetaRoot = remote.noteMeta;
+    const remoteProjMeta =
+      remoteMetaRoot && Object.hasOwn(remoteMetaRoot, pid) ? safeCopyRecord(remoteMetaRoot[pid]) : createSafeRecord<string>();
+    const tombs = Object.hasOwn(noteTombstones, pid) ? noteTombstones[pid] : createSafeRecord<string>();
 
     for (const [rawRel, content] of Object.entries(projFiles ?? {})) {
       if (typeof content !== 'string') continue;
       const trimmed = rawRel.trim().replace(/^\/+/, '');
-      if (!isSyncableNotesRelPath(trimmed)) continue;
-      const remoteIso = remoteProjMeta[trimmed] || fallbackExportedAt;
+      if (isForbiddenObjectKey(trimmed) || !isSyncableNotesRelPath(trimmed)) continue;
+      const remoteIso =
+        (Object.hasOwn(remoteProjMeta, trimmed) && remoteProjMeta[trimmed]) || fallbackExportedAt;
       const remoteMs = parseIsoMs(remoteIso) ?? fallbackMs;
 
       // Skip if tombstoned at or after this file's timestamp.
-      const tombMs = parseIsoMs(tombs[trimmed]);
+      const tombMs = parseIsoMs(Object.hasOwn(tombs, trimmed) ? tombs[trimmed] : undefined);
       if (tombMs !== null && tombMs >= remoteMs) {
         continue;
       }
 
       if (trimmed === SPECFLOW_STATE_REL_PATH) {
-        const localRaw = notes[pid][trimmed];
+        const localRaw = Object.hasOwn(notes[pid], trimmed) ? notes[pid][trimmed] : undefined;
         const merged = mergeSpecFlowStateJson(localRaw, content);
         if (merged !== null && merged !== localRaw) {
           notes[pid][trimmed] = merged;
@@ -293,18 +352,19 @@ export function mergeNotesSnapshots(
         continue;
       }
 
-      if (notes[pid][trimmed] === content) {
-        const localMs = parseIsoMs(noteMeta[pid][trimmed]);
+      const hasLocal = Object.hasOwn(notes[pid], trimmed);
+      const localMs = parseIsoMs(
+        Object.hasOwn(noteMeta[pid], trimmed) ? noteMeta[pid][trimmed] : undefined
+      );
+      if (hasLocal && notes[pid][trimmed] === content) {
         if (localMs === null || remoteMs > localMs) {
           noteMeta[pid][trimmed] = remoteIso;
         }
         continue;
       }
 
-      const localMs = parseIsoMs(noteMeta[pid][trimmed]);
       const shouldWrite =
-        !(trimmed in notes[pid]) ||
-        (localMs !== null ? remoteMs > localMs : remoteMs >= fallbackMs);
+        !hasLocal || (localMs !== null ? remoteMs > localMs : remoteMs >= fallbackMs);
       if (shouldWrite) {
         notes[pid][trimmed] = content;
         noteMeta[pid][trimmed] = remoteIso;

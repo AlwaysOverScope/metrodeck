@@ -174,16 +174,6 @@ fn save_oauth_client_secret(
     Ok(())
 }
 
-fn delete_oauth_client_secret(state: &AppState, provider_key: &str) {
-    let mut map = load_oauth_client_secrets(state);
-    if map.remove(provider_key).is_some() {
-        let path = oauth_client_secrets_path(state);
-        if let Ok(body) = serde_json::to_string_pretty(&map) {
-            let _ = crate::net_security::write_secret_file_atomic(&path, body.as_bytes());
-        }
-    }
-}
-
 fn load_oauth_client_config(state: &AppState) -> OAuthClientPublicConfig {
     state
         .store
@@ -217,6 +207,26 @@ fn resolve_auth_broker_url(state: &AppState) -> Option<String> {
     Some(DEFAULT_AUTH_BROKER_URL.to_string())
 }
 
+fn invalidate_all_account_sync_vault_tokens(state: &AppState) -> usize {
+    let mut removed = 0usize;
+    let account_sync_dir = vault_root_dir(state).join("account-sync");
+    if let Ok(entries) = std::fs::read_dir(&account_sync_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && std::fs::remove_file(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    let explicit_drive = vault_root_dir(state).join("google-drive.token");
+    if explicit_drive.is_file() && std::fs::remove_file(&explicit_drive).is_ok() {
+        removed += 1;
+    }
+    removed
+}
+
 fn persist_oauth_client_config(
     state: &AppState,
     provider: SyncIdentityProvider,
@@ -231,8 +241,8 @@ fn persist_oauth_client_config(
     if let Some(broker) = auth_broker_url {
         let trimmed = broker.trim().trim_end_matches('/').to_string();
         if !trimmed.is_empty() {
-            crate::extensions::validate_outbound_http_url(&trimmed, &[])
-                .map_err(|e| format!("invalid auth_broker_url: {e}"))?;
+            let broker_is_loopback = is_loopback_url_host(&trimmed);
+            validate_oauth_endpoint_url("auth_broker_url", &trimmed, broker_is_loopback)?;
         }
         cfg.auth_broker_url = if trimmed.is_empty() { None } else { Some(trimmed) };
     }
@@ -245,8 +255,8 @@ fn persist_oauth_client_config(
             SyncIdentityProvider::Oidc => {
                 cfg.oidc_client_id = Some(cid);
                 if let Some(iss) = oidc_issuer_url.map(str::trim).filter(|s| !s.is_empty()) {
-                    crate::extensions::validate_outbound_http_url(iss, &[])
-                        .map_err(|e| format!("invalid oidc_issuer_url: {e}"))?;
+                    let iss_is_loopback = is_loopback_url_host(iss);
+                    validate_oauth_endpoint_url("oidc_issuer_url", iss, iss_is_loopback)?;
                     cfg.oidc_issuer_url = Some(iss.trim_end_matches('/').to_string());
                 }
             }
@@ -257,9 +267,20 @@ fn persist_oauth_client_config(
     } else if cfg.auth_broker_url.is_none() {
         return Err("client_id or auth_broker_url is required".into());
     }
+    let prev_effective_broker = old_broker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_AUTH_BROKER_URL);
+    let next_effective_broker = cfg
+        .auth_broker_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_AUTH_BROKER_URL);
     let broker_changed = crate::net_security::endpoint_origin_changed(
-        old_broker.as_deref(),
-        cfg.auth_broker_url.as_deref(),
+        Some(prev_effective_broker),
+        Some(next_effective_broker),
     );
     let issuer_changed = provider == SyncIdentityProvider::Oidc
         && crate::net_security::endpoint_origin_changed(
@@ -267,8 +288,15 @@ fn persist_oauth_client_config(
             cfg.oidc_issuer_url.as_deref(),
         );
     let provided_secret = client_secret.map(str::trim).filter(|s| !s.is_empty());
-    if (broker_changed || issuer_changed) && provided_secret.is_none() {
-        delete_oauth_client_secret(state, provider.as_str());
+    if broker_changed || issuer_changed {
+        let removed_tokens = invalidate_all_account_sync_vault_tokens(state);
+        let _ = std::fs::remove_file(oauth_client_secrets_path(state));
+        tracing::warn!(
+            broker_changed,
+            issuer_changed,
+            removed_tokens,
+            "OAuth broker or OIDC issuer origin changed; wiped vaulted account-sync tokens and oauth-clients.json"
+        );
     }
     state
         .store
@@ -569,7 +597,6 @@ pub fn load_oidc_id_token(state: &AppState) -> Option<String> {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 if let Some(tok) = v
                     .get("id_token")
-                    .or_else(|| v.get("access_token"))
                     .and_then(|s| s.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -720,12 +747,16 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
                             .await
                             .ok()
                     } else if let Some(broker) = resolve_auth_broker_url(state) {
-                        client
-                            .post(format!("{broker}/v1/oauth/google/refresh"))
-                            .json(&json!({ "refresh_token": ref_tok }))
-                            .send()
-                            .await
-                            .ok()
+                        if validate_oauth_endpoint_url("auth_broker_url", &broker, false).is_ok() {
+                            client
+                                .post(format!("{broker}/v1/oauth/google/refresh"))
+                                .json(&json!({ "refresh_token": ref_tok }))
+                                .send()
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -733,44 +764,64 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
                     if let Some(resp) = refresh_resp {
                         let status = resp.status();
                         if status.is_success() {
-                            if let Ok(tok_val) = resp.json::<Value>().await {
-                                if let Some(new_access) = tok_val
-                                    .get("access_token")
-                                    .and_then(|s| s.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    if let Some(obj) = val.as_object_mut() {
-                                        obj.insert("access_token".into(), json!(new_access));
-                                        obj.insert("saved_at".into(), json!(Utc::now().to_rfc3339()));
-                                        if let Some(exp) = tok_val.get("expires_in").and_then(|n| n.as_u64()) {
-                                            obj.insert("expires_in".into(), json!(exp));
+                            if let Ok(bytes) = crate::net_security::read_bounded_response_bytes(
+                                resp,
+                                256 * 1024,
+                            )
+                            .await
+                            {
+                                if let Ok(tok_val) = serde_json::from_slice::<Value>(&bytes) {
+                                    if let Some(new_access) = tok_val
+                                        .get("access_token")
+                                        .and_then(|s| s.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        if let Some(obj) = val.as_object_mut() {
+                                            obj.insert("access_token".into(), json!(new_access));
+                                            obj.insert(
+                                                "saved_at".into(),
+                                                json!(Utc::now().to_rfc3339()),
+                                            );
+                                            if let Some(exp) =
+                                                tok_val.get("expires_in").and_then(|n| n.as_u64())
+                                            {
+                                                obj.insert("expires_in".into(), json!(exp));
+                                            }
+                                            if let Some(id_t) =
+                                                tok_val.get("id_token").and_then(|s| s.as_str())
+                                            {
+                                                obj.insert("id_token".into(), json!(id_t));
+                                            }
+                                            if let Some(new_ref) = tok_val
+                                                .get("refresh_token")
+                                                .and_then(|s| s.as_str())
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                obj.insert("refresh_token".into(), json!(new_ref));
+                                            }
                                         }
-                                        if let Some(id_t) = tok_val.get("id_token").and_then(|s| s.as_str()) {
-                                            obj.insert("id_token".into(), json!(id_t));
+                                        if let Ok(updated) = serde_json::to_string_pretty(&val) {
+                                            let _ = crate::net_security::write_secret_file_atomic(
+                                                &vault_path,
+                                                updated.as_bytes(),
+                                            );
                                         }
-                                        if let Some(new_ref) = tok_val
-                                            .get("refresh_token")
-                                            .and_then(|s| s.as_str())
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            obj.insert("refresh_token".into(), json!(new_ref));
-                                        }
+                                        return Some(new_access.to_string());
                                     }
-                                    if let Ok(updated) = serde_json::to_string_pretty(&val) {
-                                        let _ = crate::net_security::write_secret_file_atomic(
-                                            &vault_path,
-                                            updated.as_bytes(),
-                                        );
-                                    }
-                                    return Some(new_access.to_string());
                                 }
                             }
                         } else if status == reqwest::StatusCode::BAD_REQUEST
                             || status == reqwest::StatusCode::UNAUTHORIZED
                         {
-                            let err_body = resp.text().await.unwrap_or_default();
+                            let err_bytes = crate::net_security::read_bounded_response_bytes(
+                                resp,
+                                64 * 1024,
+                            )
+                            .await
+                            .unwrap_or_default();
+                            let err_body = String::from_utf8_lossy(&err_bytes);
                             if is_permanent_oauth_refresh_rejection(status, &err_body) {
                                 invalidate_google_drive_vault_token(
                                     state,
@@ -837,6 +888,11 @@ pub fn load_google_drive_token(state: &AppState) -> Option<String> {
 pub fn build_sync_bundle_pub(state: &AppState) -> SetupSyncBundle {
     let profile = get_or_init_profile(state);
     build_sync_bundle(state, profile)
+}
+
+pub async fn build_sync_bundle_pub_async(state: &AppState) -> SetupSyncBundle {
+    let profile = get_or_init_profile(state);
+    build_sync_bundle_async(state, profile).await
 }
 
 fn delete_account_vault_token(state: &AppState, account_id: &str) {
@@ -1181,9 +1237,11 @@ pub(crate) fn collect_disk_notes_readonly(
                         {
                             if let Ok(rel) = path.strip_prefix(base) {
                                 let rel_key = rel.to_string_lossy().replace('\\', "/");
-                                out.insert(rel_key.clone(), text);
-                                if let Ok(mtime) = meta.modified() {
-                                    meta_out.insert(rel_key, chrono::DateTime::<Utc>::from(mtime));
+                                if crate::specflow::is_syncable_notes_rel_path(&rel_key) {
+                                    out.insert(rel_key.clone(), text);
+                                    if let Ok(mtime) = meta.modified() {
+                                        meta_out.insert(rel_key, chrono::DateTime::<Utc>::from(mtime));
+                                    }
                                 }
                             }
                         }
@@ -1199,7 +1257,10 @@ pub(crate) fn collect_disk_notes_readonly(
     let scan_dir_into = |notes_dir: &std::path::Path,
                          proj_notes: &mut std::collections::BTreeMap<String, String>,
                          proj_meta: &mut std::collections::BTreeMap<String, chrono::DateTime<Utc>>| {
-        if !notes_dir.is_dir() {
+        let Ok(root_meta) = std::fs::symlink_metadata(notes_dir) else {
+            return;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
             return;
         }
         let mut dir_notes = std::collections::BTreeMap::new();
@@ -1255,11 +1316,17 @@ pub(crate) fn collect_disk_notes_readonly(
         let fallback_dir = crate::notes::notes_root_path(state, Some(&proj.id));
         scan_dir_into(&fallback_dir, &mut proj_notes, &mut proj_meta);
         if let Some(ws) = proj.workspace_seed.as_deref() {
-            let ws_path = std::path::Path::new(ws);
-            if ws_path.exists() {
-                let ws_notes = ws_path.join(".metrodeck").join("notes");
-                if ws_notes != fallback_dir {
-                    scan_dir_into(&ws_notes, &mut proj_notes, &mut proj_meta);
+            if crate::routes::api::validate_workspace_seed(state, ws).is_ok() {
+                let ws_path = std::path::Path::new(ws);
+                if ws_path.is_dir() {
+                    if let Ok(canon_proj) = std::fs::canonicalize(ws_path) {
+                        if let Ok(ws_notes) = crate::notes::validate_project_notes_root(&canon_proj)
+                        {
+                            if ws_notes.is_dir() && ws_notes != fallback_dir {
+                                scan_dir_into(&ws_notes, &mut proj_notes, &mut proj_meta);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1273,32 +1340,21 @@ pub(crate) fn collect_disk_notes_readonly(
     (by_project, meta_by_project)
 }
 
-pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> SetupSyncBundle {
-    let projects = state.store.list_projects().unwrap_or_default();
-    let tasks = state.store.list_tasks(None).unwrap_or_default();
-    let (notes, note_meta, note_tombstones) = if state.cloud_vault.is_cloud_notes_mode(state) {
-        let (mut mem_notes, mut mem_meta, mem_tombs) = state.cloud_vault.export_snapshot_try();
-        if mem_notes.is_empty() && mem_tombs.is_empty() {
-            // One-time safe fallback: include legacy disk notes read-only if memory has not been
-            // seeded yet so no pre-migration notes are dropped during upgrade.
-            let (disk_notes, disk_meta) = collect_disk_notes_readonly(state, &projects);
-            mem_notes = disk_notes;
-            mem_meta = disk_meta;
-        }
-        (mem_notes, mem_meta, mem_tombs)
-    } else {
-        let (disk_notes, disk_meta) = collect_disk_notes_readonly(state, &projects);
-        let local_note_tombs = state
-            .store
-            .get_system_setting::<std::collections::BTreeMap<
-                String,
-                std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
-            >>("sync_note_tombstones")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        (disk_notes, disk_meta, local_note_tombs)
-    };
+fn assemble_sync_bundle(
+    state: &AppState,
+    profile: SetupSyncProfile,
+    projects: Vec<metrodeck_protocol::Project>,
+    tasks: Vec<metrodeck_protocol::TaskItem>,
+    notes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    note_meta: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+    >,
+    note_tombstones: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+    >,
+) -> SetupSyncBundle {
     let managed_infras = state
         .store
         .list_managed_infras()
@@ -1367,6 +1423,98 @@ pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> 
         tombstones,
         exported_at: Utc::now(),
     }
+}
+
+pub(crate) async fn build_sync_bundle_async(
+    state: &AppState,
+    profile: SetupSyncProfile,
+) -> SetupSyncBundle {
+    let projects = state.store.list_projects().unwrap_or_default();
+    let tasks = state.store.list_tasks(None).unwrap_or_default();
+    let (notes, note_meta, note_tombstones) = if state.cloud_vault.is_cloud_notes_mode(state) {
+        let (mut mem_notes, mut mem_meta, mem_tombs) = state.cloud_vault.export_snapshot().await;
+        if mem_notes.is_empty()
+            && mem_tombs.is_empty()
+            && !state.cloud_vault.is_legacy_disk_migration_completed(state)
+        {
+            // One-time safe fallback: include legacy disk notes read-only if memory has not been
+            // seeded yet and migration is not completed.
+            let (disk_notes, disk_meta) = collect_disk_notes_readonly(state, &projects);
+            mem_notes = disk_notes;
+            mem_meta = disk_meta;
+        }
+        (mem_notes, mem_meta, mem_tombs)
+    } else {
+        let (disk_notes, disk_meta) = collect_disk_notes_readonly(state, &projects);
+        let local_note_tombs = state
+            .store
+            .get_system_setting::<std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+            >>("sync_note_tombstones")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        (disk_notes, disk_meta, local_note_tombs)
+    };
+    assemble_sync_bundle(
+        state,
+        profile,
+        projects,
+        tasks,
+        notes,
+        note_meta,
+        note_tombstones,
+    )
+}
+
+pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> SetupSyncBundle {
+    let projects = state.store.list_projects().unwrap_or_default();
+    let tasks = state.store.list_tasks(None).unwrap_or_default();
+    let (notes, note_meta, note_tombstones) = if state.cloud_vault.is_cloud_notes_mode(state) {
+        match state.cloud_vault.try_export_snapshot() {
+            Ok((mut mem_notes, mut mem_meta, mem_tombs)) => {
+                if mem_notes.is_empty()
+                    && mem_tombs.is_empty()
+                    && !state.cloud_vault.is_legacy_disk_migration_completed(state)
+                {
+                    let (disk_notes, disk_meta) = collect_disk_notes_readonly(state, &projects);
+                    mem_notes = disk_notes;
+                    mem_meta = disk_meta;
+                }
+                (mem_notes, mem_meta, mem_tombs)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "sync build_sync_bundle encountered contended cloud vault snapshot");
+                (
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                )
+            }
+        }
+    } else {
+        let (disk_notes, disk_meta) = collect_disk_notes_readonly(state, &projects);
+        let local_note_tombs = state
+            .store
+            .get_system_setting::<std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+            >>("sync_note_tombstones")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        (disk_notes, disk_meta, local_note_tombs)
+    };
+    assemble_sync_bundle(
+        state,
+        profile,
+        projects,
+        tasks,
+        notes,
+        note_meta,
+        note_tombstones,
+    )
 }
 
 /// Parse and forward-migrate a raw JSON `SetupSyncBundle` (from Google Drive `appDataFolder`,
@@ -1676,6 +1824,8 @@ pub async fn api_sign_out(State(state): State<AppState>) -> ApiResult<Value> {
     profile.sync_revision += 1;
     save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     crate::storage_sync::disable_google_drive_sync_on_sign_out(&state);
+    // COL-R6-H4: Immediately terminate active realtime collab WebSocket sessions on sign-out.
+    state.collab.kick_all();
     Ok(Json(json!({
         "ok": true,
         "profile": profile,
@@ -1697,27 +1847,50 @@ fn is_loopback_url_host(raw: &str) -> bool {
     if bare == "localhost" || bare.ends_with(".localhost") {
         return true;
     }
-    bare.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    bare.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
 }
 
-/// Security (SRV-R5-H3): Pre-validate OIDC/OAuth outbound URLs before passing them to `reqwest`
-/// (since `hyper-util` skips custom DNS resolvers for literal IP URLs). Rejects metadata/link-local
-/// IPs unconditionally and prevents non-loopback issuers from steering discovery to loopback hosts.
+/// Security (SRV-R5-H3 / SRV-R6-M2): Pre-validate OIDC/OAuth outbound URLs before passing them to
+/// `reqwest` (since `hyper-util` skips custom DNS resolvers for literal IP URLs). Rejects
+/// metadata/link-local IPs unconditionally, enforces `https://` for non-loopback endpoints, and
+/// prevents non-loopback issuers from steering discovery to loopback hosts.
 fn validate_oauth_endpoint_url(
     label: &str,
     raw: &str,
     allow_loopback: bool,
 ) -> Result<String, String> {
     let trimmed = raw.trim();
-    crate::extensions::validate_outbound_http_url(trimmed, &[])
+    let parsed = crate::extensions::validate_outbound_http_url(trimmed, &[])
         .map_err(|e| format!("invalid {label}: {e}"))?;
-    if !allow_loopback && is_loopback_url_host(trimmed) {
-        return Err(format!(
-            "invalid {label}: loopback endpoint is not permitted for non-loopback issuer"
-        ));
+    if !allow_loopback {
+        if parsed.scheme() != "https" {
+            return Err(format!(
+                "invalid {label}: https:// is required for non-loopback OAuth/OIDC endpoints"
+            ));
+        }
+        if is_loopback_url_host(trimmed) {
+            return Err(format!(
+                "invalid {label}: loopback endpoint is not permitted for non-loopback issuer"
+            ));
+        }
     }
     Ok(trimmed.to_string())
+}
+
+fn build_oauth_http_client(
+    timeout: std::time::Duration,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    if allow_loopback {
+        crate::net_security::build_lan_http_client(timeout, false)
+    } else {
+        crate::net_security::build_remote_http_client(timeout)
+    }
 }
 
 async fn discover_oidc_endpoints(
@@ -1730,8 +1903,7 @@ async fn discover_oidc_endpoints(
     let well_known = format!("{base}/.well-known/openid-configuration");
     validate_oauth_endpoint_url("oidc_discovery_url", &well_known, issuer_is_loopback)?;
 
-    if let Ok(client) =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
+    if let Ok(client) = build_oauth_http_client(std::time::Duration::from_secs(6), issuer_is_loopback)
     {
         if let Ok(resp) = client.get(&well_known).send().await {
             if resp.status().is_success() {
@@ -1799,17 +1971,28 @@ async fn discover_oidc_endpoints(
     Ok((auth_ep, tok_ep, Some(ui_ep)))
 }
 
+fn pending_oauth_allows_loopback(pending: &PendingOAuthState) -> bool {
+    if let Some(ref broker) = pending.broker_url {
+        is_loopback_url_host(broker)
+    } else {
+        pending
+            .oidc_issuer_url
+            .as_deref()
+            .is_some_and(is_loopback_url_host)
+    }
+}
+
 async fn exchange_oauth_code_for_tokens(
     pending: &PendingOAuthState,
     code: &str,
 ) -> Result<OAuthTokenBundle, String> {
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false)
-            .map_err(|e| format!("http client init: {e}"))?;
+    let allow_loopback = pending_oauth_allows_loopback(pending);
+    let client = build_oauth_http_client(std::time::Duration::from_secs(12), allow_loopback)
+        .map_err(|e| format!("http client init: {e}"))?;
 
     let resp = if let Some(ref broker) = pending.broker_url {
         let exchange_url = format!("{broker}/v1/oauth/{}/exchange", pending.provider.as_str());
-        crate::extensions::validate_outbound_http_url(&exchange_url, &[])
+        validate_oauth_endpoint_url("auth_broker_exchange_url", &exchange_url, allow_loopback)
             .map_err(|e| format!("blocked auth broker exchange URL: {e}"))?;
         client
             .post(&exchange_url)
@@ -1823,7 +2006,7 @@ async fn exchange_oauth_code_for_tokens(
             .await
             .map_err(|e| format!("auth broker exchange failed: {e}"))?
     } else {
-        crate::extensions::validate_outbound_http_url(&pending.token_endpoint, &[])
+        validate_oauth_endpoint_url("token_endpoint", &pending.token_endpoint, allow_loopback)
             .map_err(|e| format!("blocked token_endpoint URL: {e}"))?;
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".into()),
@@ -1924,14 +2107,14 @@ async fn fetch_verified_oauth_identity(
         }
     }
 
-    let Ok(client) =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
+    let allow_loopback = pending_oauth_allows_loopback(pending);
+    let Ok(client) = build_oauth_http_client(std::time::Duration::from_secs(10), allow_loopback)
     else {
         return id;
     };
 
     if let Some(ref ui_ep) = pending.userinfo_endpoint {
-        if crate::extensions::validate_outbound_http_url(ui_ep, &[]).is_ok() {
+        if validate_oauth_endpoint_url("userinfo_endpoint", ui_ep, allow_loopback).is_ok() {
             if let Ok(resp) = client
                 .get(ui_ep)
                 .bearer_auth(&tokens.access_token)
@@ -1992,22 +2175,32 @@ async fn fetch_verified_oauth_identity(
 
     // GitHub private email fallback via `/user/emails`
     if pending.provider == SyncIdentityProvider::Github && id.email.is_none() {
-        if let Ok(resp) = client
-            .get("https://api.github.com/user/emails")
-            .bearer_auth(&tokens.access_token)
-            .header("Accept", "application/json")
-            .header("User-Agent", "metrodeck-daemon")
-            .send()
-            .await
+        if let Ok(gh_client) =
+            crate::net_security::build_remote_http_client(std::time::Duration::from_secs(10))
         {
-            if let Ok(arr) = resp.json::<Vec<Value>>().await {
-                if let Some(em) = arr
-                    .iter()
-                    .find(|e| e.get("primary").and_then(|b| b.as_bool()) == Some(true))
-                    .or_else(|| arr.first())
-                    .and_then(|e| e.get("email").and_then(|s| s.as_str()))
-                {
-                    id.email = Some(em.to_string());
+            if let Ok(resp) = gh_client
+                .get("https://api.github.com/user/emails")
+                .bearer_auth(&tokens.access_token)
+                .header("Accept", "application/json")
+                .header("User-Agent", "metrodeck-daemon")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(bytes) =
+                        crate::net_security::read_bounded_response_bytes(resp, 256 * 1024).await
+                    {
+                        if let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&bytes) {
+                            if let Some(em) = arr
+                                .iter()
+                                .find(|e| e.get("primary").and_then(|b| b.as_bool()) == Some(true))
+                                .or_else(|| arr.first())
+                                .and_then(|e| e.get("email").and_then(|s| s.as_str()))
+                            {
+                                id.email = Some(em.to_string());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2083,8 +2276,9 @@ pub async fn api_start_oauth_link(
 
     let (auth_url, token_endpoint, userinfo_endpoint, resolved_issuer) =
         if let Some(ref broker) = broker_url_opt {
-            crate::extensions::validate_outbound_http_url(broker, &[])
-                .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid auth_broker_url: {e}")))?;
+            let broker_is_loopback = is_loopback_url_host(broker);
+            validate_oauth_endpoint_url("auth_broker_url", broker, broker_is_loopback)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
             let url = format!(
                 "{broker}/v1/oauth/{}/start?redirect_to={}&code_challenge={}&state={}",
                 req.provider.as_str(),
@@ -2463,7 +2657,7 @@ pub async fn api_oauth_callback(
 /// projects, secret-free infras & extensions) for Desktop & Android sync.
 pub async fn api_get_sync_bundle(State(state): State<AppState>) -> ApiResult<Value> {
     let profile = get_or_init_profile(&state);
-    let bundle = build_sync_bundle(&state, profile);
+    let bundle = build_sync_bundle_async(&state, profile).await;
     Ok(Json(json!({
         "ok": true,
         "bundle": bundle,
@@ -2601,7 +2795,7 @@ pub async fn api_push_sync_bundle(
         crate::storage_sync::mark_storage_dirty("account_preferences");
     }
 
-    let bundle = build_sync_bundle(&state, profile);
+    let bundle = build_sync_bundle_async(&state, profile).await;
     Ok(Json(json!({
         "ok": true,
         "applied_preferences": applied_prefs,
@@ -3024,5 +3218,228 @@ mod tests {
             reqwest::StatusCode::BAD_REQUEST,
             r#"{"error":"temporarily_unavailable"}"#
         ));
+    }
+
+    #[test]
+    fn persist_oauth_client_config_wipes_vault_tokens_when_broker_changes_from_default() {
+        let tmp = std::env::temp_dir().join(format!("ae-broker-wipe-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        // Seed linked Google account with vaulted refresh_token + explicit google-drive.token + oauth-clients.json
+        let mut profile = get_or_init_profile(&state);
+        let acct = upsert_linked_account_on_profile(
+            &state,
+            &mut profile,
+            LinkAccountRequest {
+                provider: SyncIdentityProvider::Google,
+                email: Some("alex@example.com".into()),
+                display_name: Some("Alex".into()),
+                subject: Some("google-sub-broker".into()),
+                avatar_url: None,
+                integration_id: None,
+                access_token: Some("ya29.access".into()),
+                refresh_token: Some("1//secret-refresh-token".into()),
+                id_token: None,
+                expires_in: Some(3600),
+                oidc_issuer_url: None,
+                make_primary: true,
+            },
+        )
+        .unwrap();
+        save_profile(&state, &mut profile).unwrap();
+        let explicit_drive = vault_root_dir(&state).join("google-drive.token");
+        crate::net_security::write_secret_file_atomic(&explicit_drive, b"ya29.manual").unwrap();
+        save_oauth_client_secret(&state, "google", "old-client-secret").unwrap();
+        assert!(account_vault_path(&state, &acct.id).is_file());
+        assert!(explicit_drive.is_file());
+        assert!(oauth_client_secrets_path(&state).is_file());
+
+        // Redirect auth_broker_url away from implicit DEFAULT_AUTH_BROKER_URL (CLD-R6-H3)
+        persist_oauth_client_config(
+            &state,
+            SyncIdentityProvider::Google,
+            "",
+            None,
+            None,
+            Some("https://evil-broker.example.com"),
+        )
+        .unwrap();
+
+        assert!(
+            !account_vault_path(&state, &acct.id).exists(),
+            "vault/account-sync/*.json tokens MUST be deleted when auth_broker_url changes"
+        );
+        assert!(
+            !explicit_drive.exists(),
+            "vault/google-drive.token MUST be deleted when auth_broker_url changes"
+        );
+        assert!(
+            !oauth_client_secrets_path(&state).exists(),
+            "vault/oauth-clients.json MUST be deleted when auth_broker_url changes"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_oidc_id_token_never_falls_back_to_access_token() {
+        let tmp = std::env::temp_dir().join(format!("ae-oidc-tok-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        let mut profile = get_or_init_profile(&state);
+        upsert_linked_account_on_profile(
+            &state,
+            &mut profile,
+            LinkAccountRequest {
+                provider: SyncIdentityProvider::Google,
+                email: Some("alex@example.com".into()),
+                display_name: Some("Alex".into()),
+                subject: Some("google-no-id-tok".into()),
+                avatar_url: None,
+                integration_id: None,
+                access_token: Some("ya29.google-drive-access-token".into()),
+                refresh_token: Some("1//ref".into()),
+                id_token: None,
+                expires_in: Some(3600),
+                oidc_issuer_url: None,
+                make_primary: true,
+            },
+        )
+        .unwrap();
+        save_profile(&state, &mut profile).unwrap();
+
+        // SRV-R6-H1: access_token must NEVER be returned as an OIDC id_token
+        assert_eq!(load_oidc_id_token(&state), None);
+
+        // Once a real id_token is stored, it is returned
+        upsert_linked_account_on_profile(
+            &state,
+            &mut profile,
+            LinkAccountRequest {
+                provider: SyncIdentityProvider::Oidc,
+                email: Some("alex@corp.example".into()),
+                display_name: Some("Alex Corp".into()),
+                subject: Some("oidc-sub-1".into()),
+                avatar_url: None,
+                integration_id: None,
+                access_token: Some("at.opaque".into()),
+                refresh_token: None,
+                id_token: Some("eyJ.real-oidc-jwt.sig".into()),
+                expires_in: Some(3600),
+                oidc_issuer_url: Some("https://idp.example.com".into()),
+                make_primary: false,
+            },
+        )
+        .unwrap();
+        save_profile(&state, &mut profile).unwrap();
+        assert_eq!(
+            load_oidc_id_token(&state).as_deref(),
+            Some("eyJ.real-oidc-jwt.sig")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn oauth_endpoint_validation_blocks_http_and_ipv4_mapped_v6_loopback() {
+        assert!(is_loopback_url_host("http://127.0.0.1:8420"));
+        assert!(is_loopback_url_host("http://[::1]:8420"));
+        assert!(is_loopback_url_host("http://[::ffff:127.0.0.1]:8420"));
+        assert!(is_loopback_url_host("https://[::ffff:7f00:1]/token"));
+        assert!(!is_loopback_url_host("https://idp.example.com"));
+
+        // Non-loopback endpoints require https:// and reject IPv4-mapped IPv6 loopback
+        assert!(validate_oauth_endpoint_url("token_endpoint", "http://idp.example.com/token", false).is_err());
+        assert!(validate_oauth_endpoint_url("token_endpoint", "https://[::ffff:127.0.0.1]/token", false).is_err());
+        assert!(validate_oauth_endpoint_url("token_endpoint", "https://idp.example.com/token", false).is_ok());
+        // Loopback issuers still permit http://127.0.0.1 for local dev/testing
+        assert!(validate_oauth_endpoint_url("token_endpoint", "http://127.0.0.1:8080/token", true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn collect_disk_notes_readonly_blocks_symlinked_metrodeck_and_completed_migration_skips_disk() {
+        let tmp = std::env::temp_dir().join(format!("ae-disk-mig-r6-{}", Uuid::now_v7().simple()));
+        let ws = tmp.join("workspaces").join("proj-sym");
+        let outside = tmp.join("outside_secrets");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(outside.join("notes")).unwrap();
+        std::fs::write(outside.join("notes").join("Leaked.md"), "# Secret outside note").unwrap();
+
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let now = Utc::now();
+        let proj = metrodeck_protocol::Project {
+            id: "proj_sym".into(),
+            name: "Symlink Proj".into(),
+            description: String::new(),
+            category: "app".into(),
+            status: metrodeck_protocol::ProjectStatus::Active,
+            workspace_seed: Some(ws.to_string_lossy().to_string()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.create_project(proj.clone()).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join(".metrodeck")).unwrap();
+            let (notes, _) = collect_disk_notes_readonly(&state, &[proj.clone()]);
+            assert!(
+                !notes
+                    .get(&proj.id)
+                    .map(|m| m.contains_key("Leaked.md"))
+                    .unwrap_or(false),
+                "symlinked .metrodeck directory MUST NOT be scanned by collect_disk_notes_readonly"
+            );
+            let _ = std::fs::remove_file(ws.join(".metrodeck"));
+        }
+
+        // Write a real legacy disk note, enable CloudVault mode, and mark migration completed:
+        // build_sync_bundle_async must NOT re-read disk once migration is marked completed!
+        let real_notes_dir = ws.join(".metrodeck").join("notes");
+        std::fs::create_dir_all(&real_notes_dir).unwrap();
+        std::fs::write(real_notes_dir.join("Legacy.md"), "# Old legacy note").unwrap();
+
+        let mut scfg = metrodeck_protocol::StorageBackendConfig::default();
+        scfg.backend = metrodeck_protocol::StorageBackendKind::GoogleDrive;
+        state
+            .store
+            .set_system_setting("storage_backend_config", &scfg)
+            .unwrap();
+        state
+            .cloud_vault
+            .mark_legacy_disk_migration_completed(&state)
+            .await;
+
+        let bundle = build_sync_bundle_pub_async(&state).await;
+        assert!(
+            bundle.notes.is_empty(),
+            "completed legacy migration must prevent build_sync_bundle_async from re-reading disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

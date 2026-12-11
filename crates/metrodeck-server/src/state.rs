@@ -326,13 +326,28 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             return None;
         }
 
-        let project_id = req
+        let req_project_id = req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let arg_project_id = req
             .args
             .get("project_id")
             .and_then(|v| v.as_str())
-            .map(String::from)
-            .or_else(|| req.project_id.clone())
-            .filter(|s| !s.trim().is_empty());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let (Some(rpid), Some(apid)) = (&req_project_id, &arg_project_id) {
+            if rpid != apid {
+                return Some(Err(ToolBridgeError::PolicyDenied(format!(
+                    "tool '{}' argument project_id '{}' conflicts with authoritative request project_id '{}'",
+                    tool.name, apid, rpid
+                ))));
+            }
+        }
+        let project_id = req_project_id.or(arg_project_id);
 
         let temp_state = AppState {
             config: self.config.clone(),

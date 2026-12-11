@@ -1219,6 +1219,7 @@ def test_19_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHa
         for k, v in os.environ.items()
         if k not in ("METRODECK_OIDC_AUDIENCE", "AE_OIDC_AUDIENCE", "GOOGLE_OAUTH_CLIENT_ID")
     }
+    clean_env["METRODECK_ALLOWED_ORIGINS"] = h.ui_url
 
     # --- 1. Google OIDC daemon boots ready out of the box without manual env vars ---
     oidc_dir = Path(tempfile.mkdtemp(prefix="mdt-e2e-oidc-"))
@@ -1339,6 +1340,7 @@ def test_19_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHa
             "--pairing-token",
             valid_token,
         ],
+        env={**os.environ, "METRODECK_ALLOWED_ORIGINS": h.ui_url},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -2611,6 +2613,10 @@ def main() -> int:
     daemon_url = f"http://127.0.0.1:{daemon_port}"
     daemon_log_path = tmp_dir / "daemon.log"
 
+    httpd, ui_port = start_static_server(ui_dist, exclude_port=daemon_port)
+    ui_url = f"http://127.0.0.1:{ui_port}"
+    print(f"==> Serving {ui_dist} on {ui_url}")
+
     print(f"==> Starting isolated metrodeck-daemon ({daemon_bin}) on {daemon_url}")
     daemon_log = open(daemon_log_path, "wb")
     daemon_proc = subprocess.Popen(
@@ -2625,13 +2631,10 @@ def main() -> int:
             "--workspaces-dir",
             str(tmp_dir / "workspaces"),
         ],
+        env={**os.environ, "METRODECK_ALLOWED_ORIGINS": ui_url},
         stdout=daemon_log,
         stderr=subprocess.STDOUT,
     )
-
-    httpd, ui_port = start_static_server(ui_dist, exclude_port=daemon_port)
-    ui_url = f"http://127.0.0.1:{ui_port}"
-    print(f"==> Serving {ui_dist} on {ui_url}")
 
     passed = 0
     failed = 0

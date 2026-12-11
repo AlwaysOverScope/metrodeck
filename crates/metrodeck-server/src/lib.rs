@@ -119,7 +119,18 @@ pub fn build_router(state: AppState) -> Router {
         .layer(CompressionLayer::new())
         .layer(cors)
         .layer(axum::middleware::from_fn(private_network_access_middleware))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &Request<axum::body::Body>| {
+                // Security (COL-R6-M1): Log ONLY `req.uri().path()` and never the query string
+                // so `?token=` / `?ticket=` credentials never leak into daemon traces or logs.
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                    version = ?req.version(),
+                )
+            }),
+        )
 }
 
 #[cfg(test)]

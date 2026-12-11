@@ -11,8 +11,9 @@
 //!      identity binding, per-user draft slots (non-destructive teammate previews), and pluggable
 //!      `CollabAuthorizer` RBAC enforcement (`Owner` / `Admin` / `Editor` / `Viewer`).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -20,26 +21,57 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use metrodeck_protocol::{
     CollabActor, CollabClientFrame, CollabConfig, CollabDraftState, CollabNoteLiveState,
     CollabPresenceEntry, CollabRole, CollabScope, CollabServerFrame, CollabStatusResponse,
-    UpdateCollabConfigRequest,
+    InfraAuthMode, UpdateCollabConfigRequest,
 };
+use ring::digest::{digest, SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::auth::VerifiedOidcIdentity;
+use crate::auth::{VerifiedOidcIdentity, VerifiedOperatorAuth};
 use crate::state::AppState;
 
 const COLLAB_CONFIG_KEY: &str = "collab_ws_config";
+const COLLAB_MEMBER_ROLES_KEY: &str = "collab_member_roles";
+const COLLAB_CONFIG_CACHE_TTL: Duration = Duration::from_secs(5);
+
+const OUTBOUND_CHANNEL_CAPACITY: usize = 64;
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_AUTH_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const WS_IDLE_PONG_TIMEOUT: Duration = Duration::from_secs(90);
+
+const WS_RATE_LIMIT_PER_SEC: f64 = 40.0;
+const WS_RATE_LIMIT_BURST: f64 = 80.0;
+const WS_RATE_LIMIT_MAX_STRIKES: u32 = 5;
+
+const MAX_GLOBAL_CONNECTIONS: usize = 256;
+const MAX_CONNECTIONS_PER_USER: usize = 16;
 const MAX_ACTIVE_ROOMS: usize = 256;
 const MAX_JOINED_ROOMS_PER_CONN: usize = 32;
+const MAX_WARM_DRAFT_ROOMS_PER_USER: usize = 16;
+const MAX_DRAFTS_PER_ROOM: usize = 32;
+const MAX_DRAFT_TEXT_BYTES: usize = 64 * 1024;
 const MAX_ROOM_ID_LEN: usize = 256;
 const MAX_TEXT_FIELD_LEN: usize = 128;
 const STALE_ROOM_DRAFT_TTL: Duration = Duration::from_secs(15 * 60);
+
+const WS_TICKET_PREFIX: &str = "mdk_wst_";
+const WS_TICKET_TTL: Duration = Duration::from_secs(30);
+const WS_TICKET_TTL_SECS: u64 = 30;
+const MAX_PENDING_WS_TICKETS: usize = 512;
+
+/// JavaScript `Number.MAX_SAFE_INTEGER` (`2^53 - 1`), ensuring monotonic server versions/revisions
+/// round-trip losslessly through JSON and browser clients and cannot be poisoned to `u64::MAX`.
+const MAX_SAFE_JS_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// Pluggable RBAC & tenant authorizer seam for the realtime collaboration hub.
 /// Core enforces `CollabRole` + room format + tenant matching; enterprise plugins can attach
@@ -60,7 +92,10 @@ pub trait CollabAuthorizer: Send + Sync {
         actor: &CollabActor,
         room_id: &str,
     ) -> Result<(), &'static str> {
-        validate_room_id(room_id)?;
+        match parse_room_id(room_id)? {
+            ParsedRoom::Draft { .. } => {}
+            _ => return Err("draft writes require a draft: room"),
+        }
         if !actor.role.can_write() {
             return Err("read-only viewer role cannot edit drafts");
         }
@@ -73,7 +108,10 @@ pub trait CollabAuthorizer: Send + Sync {
         actor: &CollabActor,
         room_id: &str,
     ) -> Result<(), &'static str> {
-        validate_room_id(room_id)?;
+        match parse_room_id(room_id)? {
+            ParsedRoom::Note { .. } => {}
+            _ => return Err("note writes require a note: room"),
+        }
         if !actor.role.can_write() {
             return Err("read-only viewer role cannot edit notes");
         }
@@ -84,23 +122,117 @@ pub trait CollabAuthorizer: Send + Sync {
 pub struct DefaultCollabAuthorizer;
 impl CollabAuthorizer for DefaultCollabAuthorizer {}
 
-pub fn validate_room_id(room_id: &str) -> Result<(), &'static str> {
-    let trimmed = room_id.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_ROOM_ID_LEN {
-        return Err("invalid room_id length");
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedRoom<'a> {
+    Draft {
+        project_id: &'a str,
+        session_key: &'a str,
+    },
+    Note {
+        project_id: &'a str,
+        rel_path: &'a str,
+    },
+    Project {
+        project_id: &'a str,
+    },
+}
+
+impl<'a> ParsedRoom<'a> {
+    pub fn project_id(&self) -> &'a str {
+        match self {
+            Self::Draft { project_id, .. }
+            | Self::Note { project_id, .. }
+            | Self::Project { project_id } => project_id,
+        }
     }
-    if !(trimmed.starts_with("draft:")
-        || trimmed.starts_with("note:")
-        || trimmed.starts_with("project:"))
-    {
-        return Err("room_id must start with draft:, note:, or project:");
+}
+
+fn is_valid_room_project_id(pid: &str) -> bool {
+    !pid.is_empty()
+        && !pid.contains('/')
+        && !pid.contains('\\')
+        && !pid.contains(':')
+        && !pid.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn normalize_note_rel_path(rel_path: &str) -> String {
+    rel_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_string()
+}
+
+pub fn parse_room_id(room_id: &str) -> Result<ParsedRoom<'_>, &'static str> {
+    let trimmed = room_id.trim();
+    if trimmed != room_id || trimmed.is_empty() || trimmed.len() > MAX_ROOM_ID_LEN {
+        return Err("invalid room_id length or whitespace");
     }
     if trimmed.contains("..")
         || trimmed.contains('\0')
         || trimmed.contains('\r')
         || trimmed.contains('\n')
+        || trimmed.chars().any(char::is_control)
     {
         return Err("room_id contains forbidden sequence");
+    }
+    if let Some(rest) = trimmed.strip_prefix("draft:") {
+        let Some((project_id, session_key)) = rest.split_once(':') else {
+            return Err("draft room_id must match draft:<project_id>:<session_key>");
+        };
+        if !is_valid_room_project_id(project_id) || session_key.trim().is_empty() {
+            return Err("invalid draft room_id components");
+        }
+        return Ok(ParsedRoom::Draft {
+            project_id,
+            session_key,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("note:") {
+        let Some((project_id, rel_path)) = rest.split_once(':') else {
+            return Err("note room_id must match note:<project_id>:<rel_path>");
+        };
+        if !is_valid_room_project_id(project_id)
+            || rel_path.trim().is_empty()
+            || rel_path.starts_with('/')
+            || rel_path.starts_with('\\')
+            || rel_path.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return Err("invalid note room_id components");
+        }
+        return Ok(ParsedRoom::Note {
+            project_id,
+            rel_path,
+        });
+    }
+    if let Some(project_id) = trimmed.strip_prefix("project:") {
+        if !is_valid_room_project_id(project_id) {
+            return Err("invalid project room_id component");
+        }
+        return Ok(ParsedRoom::Project { project_id });
+    }
+    Err("room_id must start with draft:, note:, or project:")
+}
+
+pub fn validate_room_id(room_id: &str) -> Result<(), &'static str> {
+    parse_room_id(room_id).map(|_| ())
+}
+
+fn validate_room_project_exists(
+    state: &AppState,
+    room_id: &str,
+) -> Result<(), (&'static str, String)> {
+    let parsed = parse_room_id(room_id).map_err(|msg| ("invalid_room", msg.to_string()))?;
+    let project_id = parsed.project_id();
+    // "__global__" (and legacy UI "global") represent cross-project global scratchpad/chat rooms.
+    if project_id == "__global__" || project_id == "global" {
+        return Ok(());
+    }
+    if state.store.get_project(project_id).is_err() {
+        return Err((
+            "project_not_found",
+            format!("project '{project_id}' does not exist"),
+        ));
     }
     Ok(())
 }
@@ -119,8 +251,24 @@ fn sanitize_short(raw: &str, fallback: &str) -> String {
     }
 }
 
+fn sha256_b64(raw: &str) -> String {
+    let d = digest(&SHA256, raw.as_bytes());
+    URL_SAFE_NO_PAD.encode(d.as_ref())
+}
+
+fn generate_ws_ticket() -> String {
+    let mut bytes = [0u8; 32];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        bytes[..16].copy_from_slice(u1.as_bytes());
+        bytes[16..].copy_from_slice(u2.as_bytes());
+    }
+    format!("{WS_TICKET_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
 fn validate_collab_relay_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
@@ -141,24 +289,120 @@ fn validate_collab_relay_url(raw: &str) -> Result<String, String> {
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "relay_url must include a host".to_string())?;
-    let host_lc = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    if host_lc == "169.254.169.254" || host_lc == "metadata.google.internal" || host_lc == "fd00:ec2::254" {
+    let bare_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare_host.is_empty() {
+        return Err("relay_url must include a valid host".into());
+    }
+    if crate::net_security::is_blocked_metadata_hostname(&bare_host) {
         return Err("relay_url cannot target cloud metadata hosts".into());
     }
-    if let Ok(ip) = host_lc.parse::<std::net::Ipv4Addr>() {
-        if crate::net_security::is_metadata_or_special_v4(ip) && !ip.is_loopback() {
-            return Err("relay_url targets a blocked IP address".into());
+    let parsed_ip = bare_host.parse::<IpAddr>().ok();
+    if let Some(ip) = parsed_ip {
+        if crate::net_security::is_metadata_or_special_ip(ip) {
+            return Err("relay_url targets a blocked metadata or special-use IP address".into());
         }
     }
-    Ok(trimmed.to_string())
+    let is_local_private_or_tailscale = bare_host == "localhost"
+        || bare_host.ends_with(".localhost")
+        || bare_host.ends_with(".ts.net")
+        || bare_host.ends_with(".local")
+        || parsed_ip.is_some_and(crate::net_security::is_private_or_loopback_ip);
+    if !is_local_private_or_tailscale && matches!(parsed.scheme(), "ws" | "http") {
+        return Err(
+            "remote relay_url must use wss:// (or https://) for transport encryption".into(),
+        );
+    }
+    Ok(parsed.as_str().to_string())
 }
 
-#[derive(Debug, Clone)]
+/// Auth session metadata attached to each active WebSocket connection for lifecycle enforcement
+/// and active revocation (`kick_device_session` / `kick_subject` / `kick_all`).
+#[derive(Debug, Clone, Default)]
+pub struct ConnAuthMeta {
+    pub sub: Option<String>,
+    pub email: Option<String>,
+    pub device_session_id: Option<String>,
+    pub expires_at: Option<i64>,
+    pub pairing_token_hash: Option<String>,
+}
+
+impl ConnAuthMeta {
+    pub fn from_auth(
+        identity: Option<&VerifiedOidcIdentity>,
+        pairing_token_hash: Option<String>,
+    ) -> Self {
+        match identity {
+            Some(id) => Self {
+                sub: Some(id.sub.clone()),
+                email: id.email.clone(),
+                device_session_id: id.device_session_id.clone(),
+                expires_at: id.expires_at,
+                pairing_token_hash,
+            },
+            None => Self {
+                sub: None,
+                email: None,
+                device_session_id: None,
+                expires_at: None,
+                pairing_token_hash,
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(rate_per_sec: f64, burst: f64) -> Self {
+        Self {
+            tokens: burst,
+            capacity: burst,
+            refill_per_sec: rate_per_sec,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct WsTicketEntry {
+    identity: Option<VerifiedOidcIdentity>,
+    pairing_hash: Option<String>,
+    expires_at: Instant,
+}
+
+#[derive(Debug)]
 struct ConnectedPeer {
     scope: CollabScope,
     actor: CollabActor,
-    tx: mpsc::UnboundedSender<CollabServerFrame>,
+    tx: mpsc::Sender<CollabServerFrame>,
+    kick_tx: Option<oneshot::Sender<(&'static str, String)>>,
     rooms: HashSet<String>,
+    auth_meta: ConnAuthMeta,
+    hello_completed: bool,
+    verified_oidc: bool,
 }
 
 #[derive(Debug)]
@@ -168,8 +412,12 @@ struct RoomState {
     /// Per-user draft slots (`user_id -> latest draft`). Same-user devices share a slot and
     /// mirror live; different users in an org keep independent slots for non-destructive previews.
     drafts: HashMap<String, CollabDraftState>,
+    /// Monotonic server-assigned draft version per user (survives `DraftClear`).
+    draft_versions: HashMap<String, u64>,
     /// Latest ephemeral live note buffer / cursor overlay.
     note: Option<CollabNoteLiveState>,
+    /// Monotonic server-assigned note revision.
+    note_revision: u64,
     last_activity: Instant,
 }
 
@@ -178,7 +426,9 @@ impl RoomState {
         Self {
             peers: HashMap::new(),
             drafts: HashMap::new(),
+            draft_versions: HashMap::new(),
             note: None,
+            note_revision: 0,
             last_activity: Instant::now(),
         }
     }
@@ -194,12 +444,122 @@ pub struct CollabHub {
     instance_id: String,
     inner: Mutex<HubInner>,
     authorizer: Arc<dyn CollabAuthorizer>,
+    config_cache: RwLock<Option<(CollabConfig, Instant)>>,
+    ws_tickets: Mutex<HashMap<String, WsTicketEntry>>,
 }
 
 impl Default for CollabHub {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn ensure_unique_client_id(
+    connections: &HashMap<String, ConnectedPeer>,
+    scope_key: &str,
+    self_conn_id: &str,
+    candidate: &str,
+) -> String {
+    let base = sanitize_short(candidate, self_conn_id);
+    let collision = connections.iter().any(|(cid, peer)| {
+        cid != self_conn_id
+            && peer.scope.partition_key() == scope_key
+            && peer.actor.client_id == base
+    });
+    if !collision {
+        return base;
+    }
+    let suffix_start = self_conn_id.len().saturating_sub(6);
+    let suffix = &self_conn_id[suffix_start..];
+    let max_prefix = MAX_TEXT_FIELD_LEN.saturating_sub(suffix.len() + 1);
+    let prefix: String = base.chars().take(max_prefix).collect();
+    format!("{prefix}-{suffix}")
+}
+
+fn broadcast_or_evict_locked(
+    inner: &mut HubInner,
+    recipients: Vec<String>,
+    frame: CollabServerFrame,
+) {
+    let mut slow_conns: Vec<String> = Vec::new();
+    for rid in recipients {
+        if let Some(peer_conn) = inner.connections.get(&rid) {
+            if peer_conn.tx.try_send(frame.clone()).is_err() {
+                slow_conns.push(rid);
+            }
+        }
+    }
+    if !slow_conns.is_empty() {
+        let initial: Vec<(String, Option<(&'static str, String)>)> = slow_conns
+            .into_iter()
+            .map(|cid| {
+                (
+                    cid,
+                    Some((
+                        "slow_consumer",
+                        "outbound frame queue full; disconnecting slow consumer".into(),
+                    )),
+                )
+            })
+            .collect();
+        disconnect_connections_locked(inner, initial);
+    }
+}
+
+fn disconnect_connections_locked(
+    inner: &mut HubInner,
+    initial: Vec<(String, Option<(&'static str, String)>)>,
+) {
+    let mut queue: VecDeque<(String, Option<(&'static str, String)>)> = initial.into();
+    while let Some((conn_id, reason)) = queue.pop_front() {
+        let Some(mut conn) = inner.connections.remove(&conn_id) else {
+            continue;
+        };
+        if let Some((code, msg)) = reason {
+            let _ = conn.tx.try_send(CollabServerFrame::Error {
+                code: code.into(),
+                message: msg.clone(),
+            });
+            if let Some(kick_tx) = conn.kick_tx.take() {
+                let _ = kick_tx.send((code, msg));
+            }
+        }
+        drop(conn.tx);
+
+        let scope_key = conn.scope.partition_key();
+        for room_id in conn.rooms {
+            let key = (scope_key.clone(), room_id.clone());
+            let recipients: Vec<String> = if let Some(room) = inner.rooms.get_mut(&key) {
+                room.peers.remove(&conn_id);
+                room.last_activity = Instant::now();
+                room.peers.keys().cloned().collect()
+            } else {
+                Vec::new()
+            };
+            if recipients.is_empty() {
+                continue;
+            }
+            let left_frame = CollabServerFrame::PeerLeft {
+                room_id,
+                client_id: conn.actor.client_id.clone(),
+                user_id: conn.actor.user_id.clone(),
+            };
+            for rid in recipients {
+                if let Some(peer_conn) = inner.connections.get(&rid) {
+                    if peer_conn.tx.try_send(left_frame.clone()).is_err() {
+                        queue.push_back((
+                            rid,
+                            Some((
+                                "slow_consumer",
+                                "outbound frame queue full; disconnecting slow consumer".into(),
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    prune_stale_rooms(inner);
 }
 
 impl CollabHub {
@@ -215,6 +575,8 @@ impl CollabHub {
                 rooms: HashMap::new(),
             }),
             authorizer,
+            config_cache: RwLock::new(None),
+            ws_tickets: Mutex::new(HashMap::new()),
         }
     }
 
@@ -222,22 +584,245 @@ impl CollabHub {
         &self.instance_id
     }
 
+    /// Return the cached `CollabConfig` if it is still within the 5-second TTL.
+    pub fn cached_config(&self) -> Option<CollabConfig> {
+        let guard = self.config_cache.read().unwrap_or_else(|e| e.into_inner());
+        let (cfg, fetched_at) = guard.as_ref()?;
+        if fetched_at.elapsed() < COLLAB_CONFIG_CACHE_TTL {
+            Some(cfg.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Store a freshly loaded or updated `CollabConfig` in the in-memory TTL cache.
+    pub fn set_cached_config(&self, cfg: CollabConfig) {
+        let mut guard = self.config_cache.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((cfg, Instant::now()));
+    }
+
+    /// Immediately invalidate the cached `CollabConfig` (called on config mutation).
+    pub fn invalidate_config_cache(&self) {
+        let mut guard = self.config_cache.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    /// Mint a short-lived (30s TTL), single-use CSPRNG WebSocket ticket bound to the caller's
+    /// verified identity / pairing token hash. Capped at `MAX_PENDING_WS_TICKETS`.
+    pub fn mint_ws_ticket(
+        &self,
+        identity: Option<VerifiedOidcIdentity>,
+        pairing_hash: Option<String>,
+    ) -> String {
+        let ticket = generate_ws_ticket();
+        let key = sha256_b64(&ticket);
+        let now = Instant::now();
+        let mut tickets = self.ws_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        tickets.retain(|_, entry| entry.expires_at > now);
+        if tickets.len() >= MAX_PENDING_WS_TICKETS {
+            if let Some(oldest_key) = tickets
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                tickets.remove(&oldest_key);
+            }
+        }
+        tickets.insert(
+            key,
+            WsTicketEntry {
+                identity,
+                pairing_hash,
+                expires_at: now + WS_TICKET_TTL,
+            },
+        );
+        ticket
+    }
+
+    /// Atomically consume a single-use WebSocket ticket if valid and unexpired.
+    pub fn consume_ws_ticket(
+        &self,
+        ticket: &str,
+    ) -> Option<(Option<VerifiedOidcIdentity>, Option<String>)> {
+        let trimmed = ticket.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return None;
+        }
+        let key = sha256_b64(trimmed);
+        let now = Instant::now();
+        let mut tickets = self.ws_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        tickets.retain(|_, entry| entry.expires_at > now);
+        let entry = tickets.remove(&key)?;
+        if entry.expires_at > now {
+            Some((entry.identity, entry.pairing_hash))
+        } else {
+            None
+        }
+    }
+
+    /// Actively disconnect every WebSocket session bound to a revoked device session ID
+    /// and invalidate any pending WS tickets for that session.
+    pub fn kick_device_session(&self, session_id: &str) {
+        {
+            let mut tickets = self.ws_tickets.lock().unwrap_or_else(|e| e.into_inner());
+            tickets.retain(|_, entry| {
+                entry
+                    .identity
+                    .as_ref()
+                    .and_then(|id| id.device_session_id.as_deref())
+                    != Some(session_id)
+            });
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let targets: Vec<(String, Option<(&'static str, String)>)> = inner
+            .connections
+            .iter()
+            .filter(|(_, c)| c.auth_meta.device_session_id.as_deref() == Some(session_id))
+            .map(|(cid, _)| {
+                (
+                    cid.clone(),
+                    Some(("session_revoked", "device session was revoked".into())),
+                )
+            })
+            .collect();
+        if !targets.is_empty() {
+            disconnect_connections_locked(&mut inner, targets);
+        }
+    }
+
+    /// Actively disconnect every WebSocket session belonging to a revoked OIDC subject (`sub`)
+    /// and invalidate any pending WS tickets for that subject.
+    pub fn kick_subject(&self, sub: &str) {
+        {
+            let mut tickets = self.ws_tickets.lock().unwrap_or_else(|e| e.into_inner());
+            tickets.retain(|_, entry| {
+                entry.identity.as_ref().map(|id| id.sub.as_str()) != Some(sub)
+            });
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let targets: Vec<(String, Option<(&'static str, String)>)> = inner
+            .connections
+            .iter()
+            .filter(|(_, c)| c.auth_meta.sub.as_deref() == Some(sub) || c.actor.user_id == sub)
+            .map(|(cid, _)| {
+                (
+                    cid.clone(),
+                    Some(("session_revoked", "user session was revoked".into())),
+                )
+            })
+            .collect();
+        if !targets.is_empty() {
+            disconnect_connections_locked(&mut inner, targets);
+        }
+    }
+
+    /// Actively disconnect all WebSocket connections and purge all pending WS tickets.
+    pub fn kick_all(&self) {
+        self.kick_all_with_reason("session_revoked", "all sessions were terminated by server");
+    }
+
+    /// Actively disconnect all WebSocket connections with a custom error code/message.
+    pub fn kick_all_with_reason(&self, code: &'static str, message: impl Into<String>) {
+        let msg = message.into();
+        {
+            let mut tickets = self.ws_tickets.lock().unwrap_or_else(|e| e.into_inner());
+            tickets.clear();
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let targets: Vec<(String, Option<(&'static str, String)>)> = inner
+            .connections
+            .keys()
+            .map(|cid| (cid.clone(), Some((code, msg.clone()))))
+            .collect();
+        if !targets.is_empty() {
+            disconnect_connections_locked(&mut inner, targets);
+        }
+    }
+
+    /// Pre-upgrade admission check for global and per-user connection limits.
+    pub fn can_accept_connection(&self, user_id: &str) -> Result<(), (&'static str, String)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.connections.len() >= MAX_GLOBAL_CONNECTIONS {
+            return Err((
+                "hub_full",
+                "maximum concurrent collaboration connections reached".into(),
+            ));
+        }
+        let user_conns = inner
+            .connections
+            .values()
+            .filter(|c| c.actor.user_id == user_id)
+            .count();
+        if user_conns >= MAX_CONNECTIONS_PER_USER {
+            return Err((
+                "connection_limit",
+                "maximum concurrent collaboration connections per user reached".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn register_connection(
         &self,
         scope: CollabScope,
         actor: CollabActor,
-        tx: mpsc::UnboundedSender<CollabServerFrame>,
-    ) -> (String, usize) {
+        tx: mpsc::Sender<CollabServerFrame>,
+    ) -> Result<(String, usize), (&'static str, String)> {
+        self.register_connection_with_auth(
+            scope,
+            actor,
+            tx,
+            None,
+            ConnAuthMeta::default(),
+            false,
+        )
+        .map(|(cid, count, _)| (cid, count))
+    }
+
+    pub fn register_connection_with_auth(
+        &self,
+        scope: CollabScope,
+        mut actor: CollabActor,
+        tx: mpsc::Sender<CollabServerFrame>,
+        kick_tx: Option<oneshot::Sender<(&'static str, String)>>,
+        auth_meta: ConnAuthMeta,
+        verified_oidc: bool,
+    ) -> Result<(String, usize, CollabActor), (&'static str, String)> {
         let conn_id = format!("conn_{}", Uuid::now_v7().simple());
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.connections.len() >= MAX_GLOBAL_CONNECTIONS {
+            return Err((
+                "hub_full",
+                "maximum concurrent collaboration connections reached".into(),
+            ));
+        }
+        let user_conns = inner
+            .connections
+            .values()
+            .filter(|c| c.actor.user_id == actor.user_id)
+            .count();
+        if user_conns >= MAX_CONNECTIONS_PER_USER {
+            return Err((
+                "connection_limit",
+                "maximum concurrent collaboration connections per user reached".into(),
+            ));
+        }
+
         let scope_key = scope.partition_key();
+        actor.client_id =
+            ensure_unique_client_id(&inner.connections, &scope_key, &conn_id, &actor.client_id);
+        let registered_actor = actor.clone();
         inner.connections.insert(
             conn_id.clone(),
             ConnectedPeer {
                 scope,
                 actor,
                 tx,
+                kick_tx,
                 rooms: HashSet::new(),
+                auth_meta,
+                hello_completed: false,
+                verified_oidc,
             },
         );
         let peer_count = inner
@@ -245,9 +830,10 @@ impl CollabHub {
             .values()
             .filter(|c| c.scope.partition_key() == scope_key)
             .count();
-        (conn_id, peer_count)
+        Ok((conn_id, peer_count, registered_actor))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_connection_hello(
         &self,
         conn_id: &str,
@@ -258,52 +844,200 @@ impl CollabHub {
         requested_org_id: Option<String>,
         requested_workspace_id: Option<String>,
         enforce_org_id: Option<&str>,
+        enforce_workspace_id: Option<&str>,
     ) -> Result<(CollabScope, CollabActor, usize), (&'static str, String)> {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(conn) = inner.connections.get_mut(conn_id) else {
-            return Err(("not_connected", "connection not registered".into()));
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (
+            current_scope,
+            current_client_id,
+            hello_completed,
+            has_rooms,
+            verified_oidc,
+            has_verified_email,
+        ) = match inner.connections.get(conn_id) {
+            Some(c) => (
+                c.scope.clone(),
+                c.actor.client_id.clone(),
+                c.hello_completed,
+                !c.rooms.is_empty(),
+                c.verified_oidc,
+                c.actor.email.is_some(),
+            ),
+            None => return Err(("not_connected", "connection not registered".into())),
         };
 
-        if let Some(required_org) = enforce_org_id.filter(|s| !s.trim().is_empty()) {
-            if let Some(req_org) = requested_org_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if req_org != required_org {
+        let req_org = requested_org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_ws = requested_workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Enforce immutable tenant scope after initial handshake or once rooms are joined.
+        if hello_completed || has_rooms {
+            match &current_scope {
+                CollabScope::Org {
+                    org_id,
+                    workspace_id,
+                } => {
+                    if let Some(ro) = req_org {
+                        if ro != org_id {
+                            return Err((
+                                "scope_locked",
+                                "cannot change org_id after initial handshake".into(),
+                            ));
+                        }
+                    }
+                    if let Some(rw) = req_ws {
+                        if workspace_id.as_deref() != Some(rw) {
+                            return Err((
+                                "scope_locked",
+                                "cannot change workspace_id after initial handshake".into(),
+                            ));
+                        }
+                    }
+                }
+                CollabScope::Personal { .. } => {
+                    if req_org.is_some() || req_ws.is_some() {
+                        return Err((
+                            "scope_locked",
+                            "cannot change scope after initial handshake".into(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Bind scope strictly from server-side daemon config (`org_id` + `workspace_id`).
+        let bound_scope = if !hello_completed {
+            if let Some(required_org) = enforce_org_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(ro) = req_org {
+                    if ro != required_org {
+                        return Err((
+                            "org_mismatch",
+                            format!(
+                                "requested org '{ro}' does not match daemon org '{required_org}'"
+                            ),
+                        ));
+                    }
+                }
+                let required_ws = enforce_workspace_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match required_ws {
+                    Some(ws) => {
+                        if let Some(rw) = req_ws {
+                            if rw != ws {
+                                return Err((
+                                    "workspace_mismatch",
+                                    format!(
+                                        "requested workspace '{rw}' does not match daemon workspace '{ws}'"
+                                    ),
+                                ));
+                            }
+                        }
+                        CollabScope::Org {
+                            org_id: required_org.to_string(),
+                            workspace_id: Some(ws.to_string()),
+                        }
+                    }
+                    None => {
+                        if req_ws.is_some() {
+                            return Err((
+                                "workspace_mismatch",
+                                "workspace_id cannot be set by client when daemon workspace_id is unset".into(),
+                            ));
+                        }
+                        CollabScope::Org {
+                            org_id: required_org.to_string(),
+                            workspace_id: None,
+                        }
+                    }
+                }
+            } else {
+                if req_org.is_some() || req_ws.is_some() {
                     return Err((
                         "org_mismatch",
-                        format!("requested org '{req_org}' does not match daemon org '{required_org}'"),
+                        "cannot attach org/workspace scope on a personal-mode daemon".into(),
                     ));
                 }
+                current_scope
             }
-            if let Some(ws) = requested_workspace_id
-                .as_deref()
-                .map(|s| sanitize_short(s, ""))
-                .filter(|s| !s.is_empty())
-            {
-                if conn.rooms.is_empty() {
-                    conn.scope = CollabScope::Org {
-                        org_id: required_org.to_string(),
-                        workspace_id: Some(ws),
-                    };
+        } else {
+            current_scope
+        };
+
+        let scope_key = bound_scope.partition_key();
+        let requested_cid = sanitize_short(&client_id, &current_client_id);
+
+        // Disallow changing `client_id` once handshake completed or rooms were joined (prevents ghost presence).
+        let final_client_id = if (hello_completed || has_rooms) && requested_cid != current_client_id
+        {
+            return Err((
+                "client_id_locked",
+                "cannot change client_id after initial handshake or joining rooms".into(),
+            ));
+        } else if hello_completed || has_rooms {
+            current_client_id
+        } else {
+            ensure_unique_client_id(&inner.connections, &scope_key, conn_id, &requested_cid)
+        };
+
+        let (scope, actor, joined_rooms) = {
+            let conn = inner
+                .connections
+                .get_mut(conn_id)
+                .ok_or_else(|| ("not_connected", "connection not registered".to_string()))?;
+            conn.scope = bound_scope;
+            conn.actor.client_id = final_client_id;
+            conn.hello_completed = true;
+
+            if let Some(dn) = display_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                // When authenticated via OIDC with verified claims, keep display_name bound to
+                // verified identity (or sanitize and forbid '@' to prevent spoofing another user's email).
+                if verified_oidc {
+                    if !has_verified_email {
+                        let clean = sanitize_short(dn, &conn.actor.display_name);
+                        if !clean.contains('@') {
+                            conn.actor.display_name = clean;
+                        }
+                    }
+                } else {
+                    let clean = sanitize_short(dn, &conn.actor.display_name);
+                    if !clean.contains('@') {
+                        conn.actor.display_name = clean;
+                    }
+                }
+            }
+            if let Some(dev) = device_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                conn.actor.device_name = sanitize_short(dev, &conn.actor.device_name);
+            }
+            if let Some(plat) = platform.as_deref().filter(|s| !s.trim().is_empty()) {
+                let p = plat.trim().to_ascii_lowercase();
+                if matches!(p.as_str(), "desktop" | "web" | "android") {
+                    conn.actor.platform = p;
+                }
+            }
+            (
+                conn.scope.clone(),
+                conn.actor.clone(),
+                conn.rooms.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        // Atomically sync updated actor metadata into any already-joined rooms (prevents ghost presence).
+        for room_id in joined_rooms {
+            let key = (scope_key.clone(), room_id);
+            if let Some(room) = inner.rooms.get_mut(&key) {
+                if let Some(entry) = room.peers.get_mut(conn_id) {
+                    entry.actor = actor.clone();
+                    entry.last_seen_at = Utc::now();
                 }
             }
         }
 
-        conn.actor.client_id = sanitize_short(&client_id, &conn.actor.client_id);
-        if let Some(dn) = display_name.as_deref().filter(|s| !s.trim().is_empty()) {
-            conn.actor.display_name = sanitize_short(dn, &conn.actor.display_name);
-        }
-        if let Some(dev) = device_name.as_deref().filter(|s| !s.trim().is_empty()) {
-            conn.actor.device_name = sanitize_short(dev, &conn.actor.device_name);
-        }
-        if let Some(plat) = platform.as_deref().filter(|s| !s.trim().is_empty()) {
-            let p = plat.trim().to_ascii_lowercase();
-            if matches!(p.as_str(), "desktop" | "web" | "android") {
-                conn.actor.platform = p;
-            }
-        }
-
-        let scope = conn.scope.clone();
-        let actor = conn.actor.clone();
-        let scope_key = scope.partition_key();
         let peer_count = inner
             .connections
             .values()
@@ -319,7 +1053,7 @@ impl CollabHub {
         max_peers_per_room: usize,
         allow_presence: bool,
     ) -> Result<CollabServerFrame, (&'static str, String)> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         prune_stale_rooms(&mut inner);
 
         let (scope, actor, already_joined, joined_count) = match inner.connections.get(conn_id) {
@@ -336,12 +1070,27 @@ impl CollabHub {
             return Err(("forbidden", msg.to_string()));
         }
         if !already_joined && joined_count >= MAX_JOINED_ROOMS_PER_CONN {
-            return Err(("room_limit", "maximum concurrent rooms per connection reached".into()));
+            return Err((
+                "room_limit",
+                "maximum concurrent rooms per connection reached".into(),
+            ));
         }
 
         let key = (scope.partition_key(), room_id.to_string());
         if !inner.rooms.contains_key(&key) && inner.rooms.len() >= MAX_ACTIVE_ROOMS {
-            return Err(("hub_full", "maximum active collaboration rooms reached".into()));
+            // Security (COL-R6-H3): LRU-evict the oldest empty warm-draft room before refusing
+            // new active rooms so sticky 15-min warm drafts can never lock out the hub.
+            let lru_empty_key = inner
+                .rooms
+                .iter()
+                .filter(|(_, r)| r.peers.is_empty())
+                .min_by_key(|(_, r)| r.last_activity)
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = lru_empty_key {
+                inner.rooms.remove(&evict_key);
+            } else {
+                return Err(("hub_full", "maximum active collaboration rooms reached".into()));
+            }
         }
 
         let peer_limit = max_peers_per_room.clamp(2, 128);
@@ -378,23 +1127,19 @@ impl CollabHub {
             c.rooms.insert(room_id.to_string());
         }
 
-        if allow_presence {
+        if allow_presence && !recipient_ids.is_empty() {
             let update_frame = CollabServerFrame::PresenceUpdate {
                 room_id: room_id.to_string(),
                 peer: presence,
             };
-            for rid in recipient_ids {
-                if let Some(peer_conn) = inner.connections.get(&rid) {
-                    let _ = peer_conn.tx.send(update_frame.clone());
-                }
-            }
+            broadcast_or_evict_locked(&mut inner, recipient_ids, update_frame);
         }
 
         Ok(snapshot)
     }
 
     pub fn leave_room(&self, conn_id: &str, room_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (scope_key, client_id, user_id) = match inner.connections.get_mut(conn_id) {
             Some(c) => {
                 c.rooms.remove(room_id);
@@ -416,46 +1161,20 @@ impl CollabHub {
             Vec::new()
         };
 
-        let left_frame = CollabServerFrame::PeerLeft {
-            room_id: room_id.to_string(),
-            client_id,
-            user_id,
-        };
-        for rid in recipients {
-            if let Some(peer_conn) = inner.connections.get(&rid) {
-                let _ = peer_conn.tx.send(left_frame.clone());
-            }
+        if !recipients.is_empty() {
+            let left_frame = CollabServerFrame::PeerLeft {
+                room_id: room_id.to_string(),
+                client_id,
+                user_id,
+            };
+            broadcast_or_evict_locked(&mut inner, recipients, left_frame);
         }
         prune_stale_rooms(&mut inner);
     }
 
     pub fn unregister_connection(&self, conn_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(conn) = inner.connections.remove(conn_id) else {
-            return;
-        };
-        let scope_key = conn.scope.partition_key();
-        for room_id in conn.rooms {
-            let key = (scope_key.clone(), room_id.clone());
-            let recipients: Vec<String> = if let Some(room) = inner.rooms.get_mut(&key) {
-                room.peers.remove(conn_id);
-                room.last_activity = Instant::now();
-                room.peers.keys().cloned().collect()
-            } else {
-                Vec::new()
-            };
-            let left_frame = CollabServerFrame::PeerLeft {
-                room_id,
-                client_id: conn.actor.client_id.clone(),
-                user_id: conn.actor.user_id.clone(),
-            };
-            for rid in recipients {
-                if let Some(peer_conn) = inner.connections.get(&rid) {
-                    let _ = peer_conn.tx.send(left_frame.clone());
-                }
-            }
-        }
-        prune_stale_rooms(&mut inner);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        disconnect_connections_locked(&mut inner, vec![(conn_id.to_string(), None)]);
     }
 
     pub fn handle_presence(
@@ -470,7 +1189,7 @@ impl CollabHub {
         if !allow_presence {
             return Ok(());
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (scope_key, actor) = match inner.connections.get(conn_id) {
             Some(c) if c.rooms.contains(room_id) => (c.scope.partition_key(), c.actor.clone()),
             Some(_) => return Err(("not_joined", "join the room before sending presence".into())),
@@ -496,18 +1215,17 @@ impl CollabHub {
         } else {
             return Ok(());
         };
-        let frame = CollabServerFrame::PresenceUpdate {
-            room_id: room_id.to_string(),
-            peer: entry,
-        };
-        for rid in recipients {
-            if let Some(peer_conn) = inner.connections.get(&rid) {
-                let _ = peer_conn.tx.send(frame.clone());
-            }
+        if !recipients.is_empty() {
+            let frame = CollabServerFrame::PresenceUpdate {
+                room_id: room_id.to_string(),
+                peer: entry,
+            };
+            broadcast_or_evict_locked(&mut inner, recipients, frame);
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_draft_update(
         &self,
         conn_id: &str,
@@ -521,9 +1239,40 @@ impl CollabHub {
         allow_draft_sync: bool,
     ) -> Result<(), (&'static str, String)> {
         if !allow_draft_sync {
-            return Err(("disabled", "live draft sync is disabled on this daemon".into()));
+            return Err((
+                "disabled",
+                "live draft sync is disabled on this daemon".into(),
+            ));
         }
-        let mut inner = self.inner.lock().unwrap();
+        // Security (COL-R6-M4): Enforce draft room prefix & exact component match.
+        match parse_room_id(&room_id) {
+            Ok(ParsedRoom::Draft {
+                project_id: room_proj,
+                session_key: room_sess,
+            }) => {
+                if project_id != room_proj || session_key != room_sess {
+                    return Err((
+                        "room_mismatch",
+                        "draft_update project_id/session_key does not match room_id".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    "invalid_room",
+                    "draft_update requires a draft:<project_id>:<session_key> room".into(),
+                ));
+            }
+        }
+        // Security (COL-R6-H3): Cap draft text size separately from note payload size.
+        if text.len() > MAX_DRAFT_TEXT_BYTES {
+            return Err((
+                "draft_too_large",
+                format!("draft text exceeds maximum size of {MAX_DRAFT_TEXT_BYTES} bytes"),
+            ));
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (scope, actor) = match inner.connections.get(conn_id) {
             Some(c) if c.rooms.contains(&room_id) => (c.scope.clone(), c.actor.clone()),
             Some(_) => return Err(("not_joined", "join the draft room before updating".into())),
@@ -538,12 +1287,52 @@ impl CollabHub {
             return Ok(());
         };
 
-        // Lamport ordering: reject strictly older revisions for the same user slot
-        let next_version = match room.drafts.get(&actor.user_id) {
-            Some(existing) if version < existing.version => return Ok(()),
-            Some(existing) if version == existing.version => existing.version.saturating_add(1),
-            _ => version.max(1),
-        };
+        // Prune expired drafts in this room before checking the per-room slot cap.
+        let now_utc = Utc::now();
+        let draft_ttl = chrono::Duration::seconds(STALE_ROOM_DRAFT_TTL.as_secs() as i64);
+        room.drafts
+            .retain(|_, d| now_utc.signed_duration_since(d.updated_at) < draft_ttl);
+
+        if !text.is_empty()
+            && !room.drafts.contains_key(&actor.user_id)
+            && room.drafts.len() >= MAX_DRAFTS_PER_ROOM
+        {
+            return Err((
+                "draft_limit",
+                "maximum distinct user draft slots per room reached".into(),
+            ));
+        }
+
+        // Security (COL-R6-M4): Server-monotonic version (ignore strictly stale frames, never
+        // accept arbitrary client jumps to u64::MAX, cap at JS MAX_SAFE_INTEGER).
+        let current_ver = room
+            .drafts
+            .get(&actor.user_id)
+            .map(|d| d.version)
+            .or_else(|| room.draft_versions.get(&actor.user_id).copied())
+            .unwrap_or(0);
+        if current_ver > 0 && version < current_ver {
+            return Ok(());
+        }
+        let next_version = current_ver.saturating_add(1);
+        if next_version > MAX_SAFE_JS_INTEGER {
+            return Err((
+                "version_overflow",
+                "draft version exceeded maximum safe integer limit".into(),
+            ));
+        }
+        room.draft_versions
+            .insert(actor.user_id.clone(), next_version);
+        if room.draft_versions.len() > MAX_DRAFTS_PER_ROOM * 2 {
+            let active_users: HashSet<String> = room
+                .peers
+                .values()
+                .map(|p| p.actor.user_id.clone())
+                .chain(room.drafts.keys().cloned())
+                .collect();
+            room.draft_versions
+                .retain(|uid, _| uid == &actor.user_id || active_users.contains(uid));
+        }
 
         let draft = CollabDraftState {
             room_id: room_id.clone(),
@@ -554,7 +1343,7 @@ impl CollabHub {
             cursor_end,
             version: next_version,
             updated_by: actor.clone(),
-            updated_at: Utc::now(),
+            updated_at: now_utc,
         };
         if draft.text.is_empty() {
             room.drafts.remove(&actor.user_id);
@@ -567,7 +1356,7 @@ impl CollabHub {
             } else {
                 "typing".into()
             };
-            p.last_seen_at = Utc::now();
+            p.last_seen_at = now_utc;
         }
         room.last_activity = Instant::now();
 
@@ -577,11 +1366,9 @@ impl CollabHub {
             .filter(|id| id.as_str() != conn_id)
             .cloned()
             .collect();
-        let frame = CollabServerFrame::DraftBroadcast { draft };
-        for rid in recipients {
-            if let Some(peer_conn) = inner.connections.get(&rid) {
-                let _ = peer_conn.tx.send(frame.clone());
-            }
+        if !recipients.is_empty() {
+            let frame = CollabServerFrame::DraftBroadcast { draft };
+            broadcast_or_evict_locked(&mut inner, recipients, frame);
         }
         Ok(())
     }
@@ -598,7 +1385,28 @@ impl CollabHub {
         if !allow_draft_sync {
             return Ok(());
         }
-        let mut inner = self.inner.lock().unwrap();
+        // Security (COL-R6-M4): Enforce draft room prefix & exact component match.
+        match parse_room_id(&room_id) {
+            Ok(ParsedRoom::Draft {
+                project_id: room_proj,
+                session_key: room_sess,
+            }) => {
+                if project_id != room_proj || session_key != room_sess {
+                    return Err((
+                        "room_mismatch",
+                        "draft_clear project_id/session_key does not match room_id".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    "invalid_room",
+                    "draft_clear requires a draft:<project_id>:<session_key> room".into(),
+                ));
+            }
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (scope, actor) = match inner.connections.get(conn_id) {
             Some(c) if c.rooms.contains(&room_id) => (c.scope.clone(), c.actor.clone()),
             Some(_) => return Ok(()),
@@ -612,11 +1420,25 @@ impl CollabHub {
         let Some(room) = inner.rooms.get_mut(&key) else {
             return Ok(());
         };
-        let next_version = room
+        let current_ver = room
             .drafts
-            .remove(&actor.user_id)
-            .map(|d| d.version.max(version).saturating_add(1))
-            .unwrap_or_else(|| version.max(1));
+            .get(&actor.user_id)
+            .map(|d| d.version)
+            .or_else(|| room.draft_versions.get(&actor.user_id).copied())
+            .unwrap_or(0);
+        if current_ver > 0 && version < current_ver {
+            return Ok(());
+        }
+        let next_version = current_ver.saturating_add(1);
+        if next_version > MAX_SAFE_JS_INTEGER {
+            return Err((
+                "version_overflow",
+                "draft version exceeded maximum safe integer limit".into(),
+            ));
+        }
+        room.drafts.remove(&actor.user_id);
+        room.draft_versions
+            .insert(actor.user_id.clone(), next_version);
         if let Some(p) = room.peers.get_mut(conn_id) {
             p.activity = "viewing".into();
             p.last_seen_at = Utc::now();
@@ -629,21 +1451,20 @@ impl CollabHub {
             .filter(|id| id.as_str() != conn_id)
             .cloned()
             .collect();
-        let frame = CollabServerFrame::DraftCleared {
-            room_id,
-            project_id,
-            session_key,
-            version: next_version,
-            cleared_by: actor,
-        };
-        for rid in recipients {
-            if let Some(peer_conn) = inner.connections.get(&rid) {
-                let _ = peer_conn.tx.send(frame.clone());
-            }
+        if !recipients.is_empty() {
+            let frame = CollabServerFrame::DraftCleared {
+                room_id,
+                project_id,
+                session_key,
+                version: next_version,
+                cleared_by: actor,
+            };
+            broadcast_or_evict_locked(&mut inner, recipients, frame);
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_note_live_update(
         &self,
         conn_id: &str,
@@ -659,9 +1480,34 @@ impl CollabHub {
         allow_note_live_sync: bool,
     ) -> Result<(), (&'static str, String)> {
         if !allow_note_live_sync {
-            return Err(("disabled", "live note sync is disabled on this daemon".into()));
+            return Err((
+                "disabled",
+                "live note sync is disabled on this daemon".into(),
+            ));
         }
-        let mut inner = self.inner.lock().unwrap();
+        // Security (COL-R6-M4): Enforce note room prefix & exact component match.
+        let norm_rel = normalize_note_rel_path(&rel_path);
+        match parse_room_id(&room_id) {
+            Ok(ParsedRoom::Note {
+                project_id: room_proj,
+                rel_path: room_rel,
+            }) => {
+                if project_id != room_proj || norm_rel != room_rel {
+                    return Err((
+                        "room_mismatch",
+                        "note_live_update project_id/rel_path does not match room_id".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    "invalid_room",
+                    "note_live_update requires a note:<project_id>:<rel_path> room".into(),
+                ));
+            }
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (scope, actor) = match inner.connections.get(conn_id) {
             Some(c) if c.rooms.contains(&room_id) => (c.scope.clone(), c.actor.clone()),
             Some(_) => return Err(("not_joined", "join the note room before updating".into())),
@@ -675,16 +1521,28 @@ impl CollabHub {
         let Some(room) = inner.rooms.get_mut(&key) else {
             return Ok(());
         };
-        let next_rev = match room.note.as_ref() {
-            Some(existing) if revision < existing.revision => return Ok(()),
-            Some(existing) if revision == existing.revision => existing.revision.saturating_add(1),
-            _ => revision.max(1),
-        };
+        // Security (COL-R6-M4): Server-monotonic revision capped at JS MAX_SAFE_INTEGER.
+        let current_rev = room
+            .note
+            .as_ref()
+            .map(|n| n.revision)
+            .unwrap_or(room.note_revision);
+        if current_rev > 0 && revision < current_rev {
+            return Ok(());
+        }
+        let next_rev = current_rev.saturating_add(1);
+        if next_rev > MAX_SAFE_JS_INTEGER {
+            return Err((
+                "revision_overflow",
+                "note revision exceeded maximum safe integer limit".into(),
+            ));
+        }
+        room.note_revision = next_rev;
 
         let note = CollabNoteLiveState {
             room_id: room_id.clone(),
             project_id,
-            rel_path,
+            rel_path: norm_rel,
             base_version,
             content,
             cursor_line,
@@ -709,15 +1567,14 @@ impl CollabHub {
             .filter(|id| id.as_str() != conn_id)
             .cloned()
             .collect();
-        let frame = CollabServerFrame::NoteLiveBroadcast { note };
-        for rid in recipients {
-            if let Some(peer_conn) = inner.connections.get(&rid) {
-                let _ = peer_conn.tx.send(frame.clone());
-            }
+        if !recipients.is_empty() {
+            let frame = CollabServerFrame::NoteLiveBroadcast { note };
+            broadcast_or_evict_locked(&mut inner, recipients, frame);
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_note_persisted(
         &self,
         conn_id: &str,
@@ -731,7 +1588,34 @@ impl CollabHub {
         if !allow_note_live_sync {
             return Ok(());
         }
-        let mut inner = self.inner.lock().unwrap();
+        let norm_rel = normalize_note_rel_path(&rel_path);
+        match parse_room_id(&room_id) {
+            Ok(ParsedRoom::Note {
+                project_id: room_proj,
+                rel_path: room_rel,
+            }) => {
+                if project_id != room_proj || norm_rel != room_rel {
+                    return Err((
+                        "room_mismatch",
+                        "note_persisted project_id/rel_path does not match room_id".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    "invalid_room",
+                    "note_persisted requires a note:<project_id>:<rel_path> room".into(),
+                ));
+            }
+        }
+        if persisted_version > MAX_SAFE_JS_INTEGER {
+            return Err((
+                "invalid_version",
+                "persisted_version exceeded maximum safe integer limit".into(),
+            ));
+        }
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (scope, actor) = match inner.connections.get(conn_id) {
             Some(c) if c.rooms.contains(&room_id) => (c.scope.clone(), c.actor.clone()),
             Some(_) => return Ok(()),
@@ -757,24 +1641,22 @@ impl CollabHub {
             .filter(|id| id.as_str() != conn_id)
             .cloned()
             .collect();
-        let frame = CollabServerFrame::NotePersistedBroadcast {
-            room_id,
-            project_id,
-            rel_path,
-            persisted_version,
-            content_hash,
-            saved_by: actor,
-        };
-        for rid in recipients {
-            if let Some(peer_conn) = inner.connections.get(&rid) {
-                let _ = peer_conn.tx.send(frame.clone());
-            }
+        if !recipients.is_empty() {
+            let frame = CollabServerFrame::NotePersistedBroadcast {
+                room_id,
+                project_id,
+                rel_path: norm_rel,
+                persisted_version,
+                content_hash,
+                saved_by: actor,
+            };
+            broadcast_or_evict_locked(&mut inner, recipients, frame);
         }
         Ok(())
     }
 
     pub fn status_snapshot(&self, scope: &CollabScope) -> (usize, usize, Vec<CollabActor>) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let scope_key = scope.partition_key();
         let peers: Vec<CollabActor> = inner
             .connections
@@ -801,13 +1683,49 @@ fn prune_stale_rooms(inner: &mut HubInner) {
         // still hydrates the half-typed prompt; drop empty rooms immediately.
         !room.drafts.is_empty() && now.duration_since(room.last_activity) < STALE_ROOM_DRAFT_TTL
     });
+
+    // Security (COL-R6-H3): Enforce per-user empty warm-draft room quota so a single user can
+    // never monopolize global room capacity via sticky warm drafts.
+    let mut user_warm_rooms: HashMap<String, Vec<((String, String), Instant)>> = HashMap::new();
+    for (key, room) in &inner.rooms {
+        if room.peers.is_empty() && !room.drafts.is_empty() {
+            for uid in room.drafts.keys() {
+                user_warm_rooms
+                    .entry(uid.clone())
+                    .or_default()
+                    .push((key.clone(), room.last_activity));
+            }
+        }
+    }
+
+    let mut evictions: Vec<((String, String), String)> = Vec::new();
+    for (uid, mut entries) in user_warm_rooms {
+        if entries.len() > MAX_WARM_DRAFT_ROOMS_PER_USER {
+            entries.sort_by_key(|(_, ts)| *ts);
+            let excess = entries.len() - MAX_WARM_DRAFT_ROOMS_PER_USER;
+            for (room_key, _) in entries.into_iter().take(excess) {
+                evictions.push((room_key, uid.clone()));
+            }
+        }
+    }
+    for (room_key, uid) in evictions {
+        if let Some(room) = inner.rooms.get_mut(&room_key) {
+            room.drafts.remove(&uid);
+        }
+    }
+    inner
+        .rooms
+        .retain(|_, room| !room.peers.is_empty() || !room.drafts.is_empty());
 }
 
 // ============================================================================
-// Daemon Config & Scope Resolution
+// Daemon Config, Role & Scope Resolution
 // ============================================================================
 
 pub fn get_collab_config(state: &AppState) -> CollabConfig {
+    if let Some(cached) = state.collab.cached_config() {
+        return cached;
+    }
     let mut cfg = state
         .store
         .get_system_setting::<CollabConfig>(COLLAB_CONFIG_KEY)
@@ -821,6 +1739,7 @@ pub fn get_collab_config(state: &AppState) -> CollabConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
     }
+    state.collab.set_cached_config(cfg.clone());
     cfg
 }
 
@@ -847,9 +1766,146 @@ pub fn resolve_daemon_collab_scope(state: &AppState, cfg: &CollabConfig) -> Coll
     }
 }
 
+fn current_pairing_token_hash(state: &AppState) -> Option<String> {
+    let tok = state
+        .config
+        .pairing_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            if state.config.auth_mode == InfraAuthMode::PairingToken {
+                crate::infra_registry::load_infra_token(state, "local-pc")
+            } else {
+                None
+            }
+        })?;
+    Some(sha256_b64(&tok))
+}
+
+/// Resolve the server-authoritative `CollabRole` for an authenticated caller.
+/// - Personal/single-owner mode or matching daemon owner / verified pairing-token operator -> `Owner`.
+/// - Org mode checks optional `collab_member_roles` (keyed by `sub` or lowercase `email`) so
+///   explicit `Owner` / `Admin` / `Editor` / `Viewer` grants are enforced server-side.
+/// - Non-owner OIDC identities in Org mode without an explicit write role default fail-closed to `Viewer`.
+pub fn resolve_actor_role(
+    state: &AppState,
+    scope: &CollabScope,
+    oidc: Option<&VerifiedOidcIdentity>,
+    verified_op: Option<&VerifiedOperatorAuth>,
+) -> CollabRole {
+    let profile = crate::account_sync::get_or_init_profile(state);
+
+    // 1. Check explicit member role overrides configured on the daemon (by `sub` or lowercase `email`).
+    if let Some(id) = oidc {
+        if let Ok(Some(role_map)) = state
+            .store
+            .get_system_setting::<HashMap<String, CollabRole>>(COLLAB_MEMBER_ROLES_KEY)
+        {
+            if let Some(&role) = role_map.get(&id.sub) {
+                return role;
+            }
+            if let Some(em) = id.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let em_lc = em.to_ascii_lowercase();
+                if let Some(&role) = role_map.get(&em_lc).or_else(|| {
+                    role_map
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(em))
+                        .map(|(_, v)| v)
+                }) {
+                    return role;
+                }
+            }
+        }
+    }
+
+    let is_profile_owner = |id: &VerifiedOidcIdentity| -> bool {
+        let linked_match = profile.linked_accounts.iter().any(|acct| {
+            (!acct.subject.trim().is_empty() && acct.subject == id.sub)
+                || acct.email.as_deref().is_some_and(|ae| {
+                    id.email
+                        .as_deref()
+                        .is_some_and(|ie| ae.eq_ignore_ascii_case(ie))
+                })
+        });
+        if linked_match {
+            return true;
+        }
+        if profile.primary_email.as_deref().is_some_and(|pe| {
+            id.email
+                .as_deref()
+                .is_some_and(|ie| pe.eq_ignore_ascii_case(ie))
+        }) {
+            return true;
+        }
+        // If no linked accounts exist on the profile yet, treat the first explicitly configured
+        // OIDC owner sub/email in daemon config as owner.
+        if profile.linked_accounts.is_empty() {
+            let first_sub = state
+                .config
+                .oidc_allowed_subs
+                .first()
+                .is_some_and(|s| s == &id.sub);
+            let first_email = state.config.oidc_allowed_emails.first().is_some_and(|e| {
+                id.email
+                    .as_deref()
+                    .is_some_and(|ie| e.eq_ignore_ascii_case(ie))
+            });
+            if first_sub || first_email {
+                return true;
+            }
+        }
+        false
+    };
+
+    match scope {
+        CollabScope::Personal { .. } => {
+            if let Some(id) = oidc {
+                if is_profile_owner(id) {
+                    CollabRole::Owner
+                } else {
+                    // Non-owner identity allowed on a personal daemon gets Editor only if no owner
+                    // is bound at all; otherwise fail-safe Viewer.
+                    if profile.linked_accounts.is_empty()
+                        && profile.primary_email.is_none()
+                        && state.config.oidc_allowed_subs.len() <= 1
+                        && state.config.oidc_allowed_emails.len() <= 1
+                    {
+                        CollabRole::Owner
+                    } else {
+                        CollabRole::Viewer
+                    }
+                }
+            } else if state.config.auth_mode == InfraAuthMode::Disabled || verified_op.is_some() {
+                CollabRole::Owner
+            } else {
+                CollabRole::Viewer
+            }
+        }
+        CollabScope::Org { .. } => {
+            if let Some(id) = oidc {
+                if is_profile_owner(id) {
+                    CollabRole::Owner
+                } else {
+                    CollabRole::Viewer
+                }
+            } else if state.config.auth_mode == InfraAuthMode::Disabled
+                || verified_op.is_some_and(|op| op.method == "pairing_token")
+                || verified_op.is_some_and(|op| op.method == "ws_ticket")
+            {
+                CollabRole::Owner
+            } else {
+                CollabRole::Viewer
+            }
+        }
+    }
+}
+
 fn resolve_actor_from_profile(
     profile: &metrodeck_protocol::SetupSyncProfile,
     oidc: Option<&VerifiedOidcIdentity>,
+    role: CollabRole,
 ) -> CollabActor {
     if let Some(id) = oidc {
         // Normalize same-account OIDC callers to the exact same canonical `user_id` as a local
@@ -865,6 +1921,8 @@ fn resolve_actor_from_profile(
         let user_id = matched_account
             .map(|a| format!("{}:{}", a.provider.as_str(), a.subject))
             .unwrap_or_else(|| format!("oidc:{}", id.sub));
+        // Bind display_name & email strictly from verified OIDC claims (or matching linked account),
+        // never falling back to an unrelated daemon owner's profile display_name.
         let display = matched_account
             .map(|a| a.display_name.clone())
             .filter(|s| !s.trim().is_empty())
@@ -872,17 +1930,18 @@ fn resolve_actor_from_profile(
                 id.email
                     .as_deref()
                     .and_then(|e| e.split('@').next())
+                    .filter(|s| !s.trim().is_empty())
                     .map(String::from)
             })
-            .unwrap_or_else(|| profile.display_name.clone());
+            .unwrap_or_else(|| sanitize_short(&id.sub, "Collaborator"));
         return CollabActor {
             user_id,
             client_id: format!("peer-{}", &Uuid::now_v7().simple().to_string()[..8]),
-            display_name: display,
+            display_name: sanitize_short(&display, "Collaborator"),
             email: id.email.clone(),
             device_name: "Device".into(),
             platform: "desktop".into(),
-            role: CollabRole::Owner,
+            role,
         };
     }
 
@@ -911,13 +1970,19 @@ fn resolve_actor_from_profile(
         email,
         device_name: "Device".into(),
         platform: "desktop".into(),
-        role: CollabRole::Owner,
+        role,
     }
 }
 
-fn resolve_initial_actor(state: &AppState, oidc: Option<&VerifiedOidcIdentity>) -> CollabActor {
+fn resolve_initial_actor(
+    state: &AppState,
+    scope: &CollabScope,
+    oidc: Option<&VerifiedOidcIdentity>,
+    verified_op: Option<&VerifiedOperatorAuth>,
+) -> CollabActor {
     let profile = crate::account_sync::get_or_init_profile(state);
-    resolve_actor_from_profile(&profile, oidc)
+    let role = resolve_actor_role(state, scope, oidc, verified_op);
+    resolve_actor_from_profile(&profile, oidc, role)
 }
 
 // ============================================================================
@@ -939,12 +2004,88 @@ pub async fn api_collab_status(State(state): State<AppState>) -> Json<CollabStat
     })
 }
 
+/// `POST /api/v1/collab/ws-ticket` — Mint a short-lived (30s), single-use WebSocket ticket
+/// so browser/WebView clients do not need to put long-lived bearer/OIDC tokens in `?token=`.
+pub async fn api_collab_ws_ticket(
+    State(state): State<AppState>,
+    oidc: Option<Extension<VerifiedOidcIdentity>>,
+    verified_op: Option<Extension<VerifiedOperatorAuth>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if state.config.auth_mode != InfraAuthMode::Disabled && verified_op.is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "verified authentication is required to mint a collab WS ticket"
+            })),
+        ));
+    }
+    let cfg = get_collab_config(&state);
+    if !cfg.enabled {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": "Realtime WebSocket collaboration is disabled on this daemon."
+            })),
+        ));
+    }
+    let pairing_hash = if verified_op
+        .as_ref()
+        .is_some_and(|op| op.0.method == "pairing_token")
+    {
+        current_pairing_token_hash(&state)
+    } else {
+        None
+    };
+    let ticket = state
+        .collab
+        .mint_ws_ticket(oidc.map(|e| e.0), pairing_hash);
+    Ok(Json(json!({
+        "ok": true,
+        "ticket": ticket,
+        "expires_in_secs": WS_TICKET_TTL_SECS,
+    })))
+}
+
 /// `PUT /api/v1/collab/config` — Configure the optional WebSocket collaboration overlay.
 pub async fn api_update_collab_config(
     State(state): State<AppState>,
+    oidc: Option<Extension<VerifiedOidcIdentity>>,
+    verified_op: Option<Extension<VerifiedOperatorAuth>>,
     Json(req): Json<UpdateCollabConfigRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // Security (COL-R6-H5): Gate config mutations behind verified operator/owner auth.
+    if state.config.auth_mode != InfraAuthMode::Disabled && verified_op.is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "verified operator authentication is required to update collab config"
+            })),
+        ));
+    }
+
     let mut cfg = get_collab_config(&state);
+    let current_scope = resolve_daemon_collab_scope(&state, &cfg);
+    if let Some(Extension(ref id)) = oidc {
+        let role = resolve_actor_role(
+            &state,
+            &current_scope,
+            Some(id),
+            verified_op.as_ref().map(|e| &e.0),
+        );
+        if !matches!(role, CollabRole::Owner | CollabRole::Admin) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": "only daemon owners or admins can update collaboration configuration"
+                })),
+            ));
+        }
+    }
+
     if let Some(enabled) = req.enabled {
         cfg.enabled = enabled;
     }
@@ -991,10 +2132,21 @@ pub async fn api_update_collab_config(
                 Json(json!({ "ok": false, "error": e.to_string() })),
             )
         })?;
-    let scope = resolve_daemon_collab_scope(&state, &cfg);
+
+    // Immediately invalidate and refresh the CollabHub config cache.
+    state.collab.invalidate_config_cache();
+    let effective_cfg = get_collab_config(&state);
+    if !effective_cfg.enabled {
+        state.collab.kick_all_with_reason(
+            "disabled",
+            "realtime collaboration was disabled on this daemon",
+        );
+    }
+
+    let scope = resolve_daemon_collab_scope(&state, &effective_cfg);
     Ok(Json(json!({
         "ok": true,
-        "config": cfg,
+        "config": effective_cfg,
         "scope": scope,
     })))
 }
@@ -1005,7 +2157,18 @@ pub async fn api_collab_ws(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     oidc: Option<Extension<VerifiedOidcIdentity>>,
+    verified_op: Option<Extension<VerifiedOperatorAuth>>,
 ) -> impl IntoResponse {
+    if state.config.auth_mode != InfraAuthMode::Disabled && verified_op.is_none() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "verified authentication is required for /api/v1/collab/ws"
+            })),
+        )
+            .into_response();
+    }
     let cfg = get_collab_config(&state);
     if !cfg.enabled {
         return (
@@ -1018,9 +2181,35 @@ pub async fn api_collab_ws(
             .into_response();
     }
     let scope = resolve_daemon_collab_scope(&state, &cfg);
-    let actor = resolve_initial_actor(&state, oidc.as_ref().map(|e| &e.0));
+    let auth_identity = oidc.map(|e| e.0);
+    let pairing_hash = if auth_identity.is_none() && state.config.auth_mode != InfraAuthMode::Disabled
+    {
+        current_pairing_token_hash(&state)
+    } else {
+        None
+    };
+    let actor = resolve_initial_actor(
+        &state,
+        &scope,
+        auth_identity.as_ref(),
+        verified_op.as_ref().map(|e| &e.0),
+    );
+    if let Err((code, msg)) = state.collab.can_accept_connection(&actor.user_id) {
+        let status = if code == "connection_limit" {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        return (
+            status,
+            Json(json!({ "ok": false, "code": code, "error": msg })),
+        )
+            .into_response();
+    }
     ws.max_message_size(cfg.max_payload_bytes.clamp(4096, 512 * 1024))
-        .on_upgrade(move |socket| handle_collab_ws(socket, state, scope, actor, cfg))
+        .on_upgrade(move |socket| {
+            handle_collab_ws(socket, state, scope, actor, cfg, auth_identity, pairing_hash)
+        })
         .into_response()
 }
 
@@ -1030,252 +2219,436 @@ async fn handle_collab_ws(
     initial_scope: CollabScope,
     initial_actor: CollabActor,
     initial_cfg: CollabConfig,
+    auth_identity: Option<VerifiedOidcIdentity>,
+    pairing_hash: Option<String>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<CollabServerFrame>();
+    let (tx, mut rx) = mpsc::channel::<CollabServerFrame>(OUTBOUND_CHANNEL_CAPACITY);
+    let (kick_tx, mut kick_rx) = oneshot::channel::<(&'static str, String)>();
 
-    let (conn_id, peer_count) = state
-        .collab
-        .register_connection(initial_scope.clone(), initial_actor.clone(), tx.clone());
+    let auth_meta = ConnAuthMeta::from_auth(auth_identity.as_ref(), pairing_hash.clone());
+    let verified_oidc = auth_identity.is_some();
 
-    let _ = tx.send(CollabServerFrame::Welcome {
+    let (conn_id, peer_count, registered_actor) = match state.collab.register_connection_with_auth(
+        initial_scope.clone(),
+        initial_actor,
+        tx.clone(),
+        Some(kick_tx),
+        auth_meta,
+        verified_oidc,
+    ) {
+        Ok(res) => res,
+        Err((code, message)) => {
+            if let Ok(payload) = serde_json::to_string(&CollabServerFrame::Error {
+                code: code.into(),
+                message,
+            }) {
+                let _ = tokio::time::timeout(
+                    WS_WRITE_TIMEOUT,
+                    ws_tx.send(Message::Text(payload.into())),
+                )
+                .await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws_tx.close()).await;
+            return;
+        }
+    };
+
+    let _ = tx.try_send(CollabServerFrame::Welcome {
         server_instance_id: state.collab.instance_id().to_string(),
         scope: initial_scope.clone(),
-        actor: initial_actor,
+        actor: registered_actor,
         config: initial_cfg.clone(),
         connected_peers: peer_count,
     });
 
-    let send_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if let Ok(payload) = serde_json::to_string(&frame) {
-                if ws_tx.send(Message::Text(payload.into())).await.is_err() {
-                    break;
+    let mut send_task = tokio::spawn(async move {
+        let mut ws_ping = tokio::time::interval(WS_PING_INTERVAL);
+        ws_ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ws_ping.tick().await;
+        loop {
+            tokio::select! {
+                maybe_frame = rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        break;
+                    };
+                    if let Ok(payload) = serde_json::to_string(&frame) {
+                        match tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            ws_tx.send(Message::Text(payload.into())),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => break,
+                        }
+                    }
+                }
+                _ = ws_ping.tick() => {
+                    match tokio::time::timeout(
+                        WS_WRITE_TIMEOUT,
+                        ws_tx.send(Message::Ping(axum::body::Bytes::new())),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        _ => break,
+                    }
                 }
             }
         }
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws_tx.close()).await;
     });
 
     let max_bytes = initial_cfg.max_payload_bytes.clamp(4096, 512 * 1024);
+    let mut rate_limiter = TokenBucket::new(WS_RATE_LIMIT_PER_SEC, WS_RATE_LIMIT_BURST);
+    let mut rate_limit_strikes: u32 = 0;
+    let mut hello_received = false;
+    let mut last_inbound_at = Instant::now();
+    let mut send_task_finished = false;
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        match msg {
-            Message::Text(raw) => {
-                if raw.len() > max_bytes {
-                    let _ = tx.send(CollabServerFrame::Error {
-                        code: "payload_too_large".into(),
-                        message: "collab frame exceeded maximum payload size".into(),
-                    });
-                    continue;
-                }
-                let Ok(frame) = serde_json::from_str::<CollabClientFrame>(raw.as_str()) else {
-                    let _ = tx.send(CollabServerFrame::Error {
-                        code: "invalid_frame".into(),
-                        message: "could not parse collab client frame".into(),
-                    });
-                    continue;
-                };
-                // Re-read config cheaply so daemon toggles take effect without forcing restarts
-                let cfg = get_collab_config(&state);
-                if !cfg.enabled {
-                    let _ = tx.send(CollabServerFrame::Error {
-                        code: "disabled".into(),
-                        message: "realtime collaboration was disabled on this daemon".into(),
+    let mut auth_check_interval = tokio::time::interval(WS_AUTH_CHECK_INTERVAL);
+    auth_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    auth_check_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = &mut kick_rx => {
+                // Hub already queued any Error frame before signaling kick_rx.
+                break;
+            }
+            _ = &mut send_task => {
+                send_task_finished = true;
+                break;
+            }
+            _ = auth_check_interval.tick() => {
+                if !crate::auth::is_ws_identity_active(
+                    &state,
+                    auth_identity.as_ref(),
+                    pairing_hash.as_deref(),
+                ) {
+                    let _ = tx.try_send(CollabServerFrame::Error {
+                        code: "session_expired".into(),
+                        message: "authentication session expired or revoked".into(),
                     });
                     break;
                 }
-                match frame {
-                    CollabClientFrame::Hello {
-                        client_id,
-                        display_name,
-                        device_name,
-                        platform,
-                        org_id,
-                        workspace_id,
-                    } => {
-                        match state.collab.update_connection_hello(
-                            &conn_id,
-                            client_id,
-                            display_name,
-                            device_name,
-                            platform,
-                            org_id,
-                            workspace_id,
-                            cfg.org_id.as_deref(),
-                        ) {
-                            Ok((scope, actor, connected_peers)) => {
-                                let _ = tx.send(CollabServerFrame::Welcome {
-                                    server_instance_id: state.collab.instance_id().to_string(),
-                                    scope,
-                                    actor,
-                                    config: cfg,
-                                    connected_peers,
-                                });
+                if last_inbound_at.elapsed() > WS_IDLE_PONG_TIMEOUT {
+                    break;
+                }
+            }
+            maybe_msg = ws_rx.next() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
+                last_inbound_at = Instant::now();
+                match msg {
+                    Message::Text(raw) => {
+                        if !rate_limiter.allow(Instant::now()) {
+                            rate_limit_strikes = rate_limit_strikes.saturating_add(1);
+                            let _ = tx.try_send(CollabServerFrame::Error {
+                                code: "rate_limited".into(),
+                                message: "too many collab frames; slow down".into(),
+                            });
+                            if rate_limit_strikes >= WS_RATE_LIMIT_MAX_STRIKES {
+                                break;
                             }
-                            Err((code, message)) => {
-                                let _ = tx.send(CollabServerFrame::Error {
-                                    code: code.into(),
-                                    message,
-                                });
+                            continue;
+                        }
+                        rate_limit_strikes = 0;
+
+                        if raw.len() > max_bytes {
+                            let _ = tx.try_send(CollabServerFrame::Error {
+                                code: "payload_too_large".into(),
+                                message: "collab frame exceeded maximum payload size".into(),
+                            });
+                            continue;
+                        }
+                        let Ok(frame) = serde_json::from_str::<CollabClientFrame>(raw.as_str()) else {
+                            let _ = tx.try_send(CollabServerFrame::Error {
+                                code: "invalid_frame".into(),
+                                message: "could not parse collab client frame".into(),
+                            });
+                            continue;
+                        };
+                        // Cached config lookup (5s TTL + immediate invalidation on PUT /config)
+                        let cfg = get_collab_config(&state);
+                        if !cfg.enabled {
+                            let _ = tx.try_send(CollabServerFrame::Error {
+                                code: "disabled".into(),
+                                message: "realtime collaboration was disabled on this daemon".into(),
+                            });
+                            break;
+                        }
+
+                        // Security (COL-R6-H4): Re-verify active session before every mutating frame.
+                        let is_mutating = !matches!(frame, CollabClientFrame::Ping { .. } | CollabClientFrame::Leave { .. });
+                        if is_mutating
+                            && !crate::auth::is_ws_identity_active(
+                                &state,
+                                auth_identity.as_ref(),
+                                pairing_hash.as_deref(),
+                            )
+                        {
+                            let _ = tx.try_send(CollabServerFrame::Error {
+                                code: "session_expired".into(),
+                                message: "authentication session expired or revoked".into(),
+                            });
+                            break;
+                        }
+
+                        match frame {
+                            CollabClientFrame::Hello {
+                                client_id,
+                                display_name,
+                                device_name,
+                                platform,
+                                org_id,
+                                workspace_id,
+                            } => {
+                                match state.collab.update_connection_hello(
+                                    &conn_id,
+                                    client_id,
+                                    display_name,
+                                    device_name,
+                                    platform,
+                                    org_id,
+                                    workspace_id,
+                                    cfg.org_id.as_deref(),
+                                    cfg.workspace_id.as_deref(),
+                                ) {
+                                    Ok((scope, actor, connected_peers)) => {
+                                        hello_received = true;
+                                        if tx.try_send(CollabServerFrame::Welcome {
+                                            server_instance_id: state.collab.instance_id().to_string(),
+                                            scope,
+                                            actor,
+                                            config: cfg,
+                                            connected_peers,
+                                        }).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err((code, message)) => {
+                                        if tx.try_send(CollabServerFrame::Error {
+                                            code: code.into(),
+                                            message,
+                                        }).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            CollabClientFrame::Join { room_id } => {
+                                // Security (COL-R6-M2): Require Hello handshake before joining rooms.
+                                if !hello_received {
+                                    if tx.try_send(CollabServerFrame::Error {
+                                        code: "hello_required".into(),
+                                        message: "send hello handshake before joining rooms".into(),
+                                    }).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                // Security (COL-R6-H5): Verify project_id exists in store (fail-closed).
+                                if let Err((code, message)) = validate_room_project_exists(&state, &room_id) {
+                                    if tx.try_send(CollabServerFrame::Error {
+                                        code: code.into(),
+                                        message,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                match state.collab.join_room(
+                                    &conn_id,
+                                    &room_id,
+                                    cfg.max_peers_per_room,
+                                    cfg.allow_presence,
+                                ) {
+                                    Ok(snapshot) => {
+                                        if tx.try_send(snapshot).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err((code, message)) => {
+                                        if tx.try_send(CollabServerFrame::Error {
+                                            code: code.into(),
+                                            message,
+                                        }).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            CollabClientFrame::Leave { room_id } => {
+                                state.collab.leave_room(&conn_id, &room_id);
+                            }
+                            CollabClientFrame::Presence {
+                                room_id,
+                                activity,
+                                cursor_line,
+                                cursor_col,
+                            } => {
+                                if let Err((code, message)) = state.collab.handle_presence(
+                                    &conn_id,
+                                    &room_id,
+                                    activity,
+                                    cursor_line,
+                                    cursor_col,
+                                    cfg.allow_presence,
+                                ) {
+                                    if tx.try_send(CollabServerFrame::Error {
+                                        code: code.into(),
+                                        message,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            CollabClientFrame::DraftUpdate {
+                                room_id,
+                                project_id,
+                                session_key,
+                                text,
+                                cursor_start,
+                                cursor_end,
+                                version,
+                            } => {
+                                if let Err((code, message)) = state.collab.handle_draft_update(
+                                    &conn_id,
+                                    room_id,
+                                    project_id,
+                                    session_key,
+                                    text,
+                                    cursor_start,
+                                    cursor_end,
+                                    version,
+                                    cfg.allow_draft_sync,
+                                ) {
+                                    if tx.try_send(CollabServerFrame::Error {
+                                        code: code.into(),
+                                        message,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            CollabClientFrame::DraftClear {
+                                room_id,
+                                project_id,
+                                session_key,
+                                version,
+                            } => {
+                                if let Err((code, message)) = state.collab.handle_draft_clear(
+                                    &conn_id,
+                                    room_id,
+                                    project_id,
+                                    session_key,
+                                    version,
+                                    cfg.allow_draft_sync,
+                                ) {
+                                    if tx.try_send(CollabServerFrame::Error {
+                                        code: code.into(),
+                                        message,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            CollabClientFrame::NoteLiveUpdate {
+                                room_id,
+                                project_id,
+                                rel_path,
+                                base_version,
+                                content,
+                                cursor_line,
+                                cursor_col,
+                                revision,
+                                dirty,
+                            } => {
+                                if let Err((code, message)) = state.collab.handle_note_live_update(
+                                    &conn_id,
+                                    room_id,
+                                    project_id,
+                                    rel_path,
+                                    base_version,
+                                    content,
+                                    cursor_line,
+                                    cursor_col,
+                                    revision,
+                                    dirty,
+                                    cfg.allow_note_live_sync,
+                                ) {
+                                    if tx.try_send(CollabServerFrame::Error {
+                                        code: code.into(),
+                                        message,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            CollabClientFrame::NotePersisted {
+                                room_id,
+                                project_id,
+                                rel_path,
+                                persisted_version,
+                                content_hash,
+                            } => {
+                                if let Err((code, message)) = state.collab.handle_note_persisted(
+                                    &conn_id,
+                                    room_id,
+                                    project_id,
+                                    rel_path,
+                                    persisted_version,
+                                    content_hash,
+                                    cfg.allow_note_live_sync,
+                                ) {
+                                    if tx.try_send(CollabServerFrame::Error {
+                                        code: code.into(),
+                                        message,
+                                    }).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            CollabClientFrame::Ping { ts } => {
+                                if tx.try_send(CollabServerFrame::Pong { ts }).is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
-                    CollabClientFrame::Join { room_id } => {
-                        match state.collab.join_room(
-                            &conn_id,
-                            &room_id,
-                            cfg.max_peers_per_room,
-                            cfg.allow_presence,
-                        ) {
-                            Ok(snapshot) => {
-                                let _ = tx.send(snapshot);
-                            }
-                            Err((code, message)) => {
-                                let _ = tx.send(CollabServerFrame::Error {
-                                    code: code.into(),
-                                    message,
-                                });
-                            }
-                        }
-                    }
-                    CollabClientFrame::Leave { room_id } => {
-                        state.collab.leave_room(&conn_id, &room_id);
-                    }
-                    CollabClientFrame::Presence {
-                        room_id,
-                        activity,
-                        cursor_line,
-                        cursor_col,
-                    } => {
-                        if let Err((code, message)) = state.collab.handle_presence(
-                            &conn_id,
-                            &room_id,
-                            activity,
-                            cursor_line,
-                            cursor_col,
-                            cfg.allow_presence,
-                        ) {
-                            let _ = tx.send(CollabServerFrame::Error {
-                                code: code.into(),
-                                message,
-                            });
-                        }
-                    }
-                    CollabClientFrame::DraftUpdate {
-                        room_id,
-                        project_id,
-                        session_key,
-                        text,
-                        cursor_start,
-                        cursor_end,
-                        version,
-                    } => {
-                        if let Err((code, message)) = state.collab.handle_draft_update(
-                            &conn_id,
-                            room_id,
-                            project_id,
-                            session_key,
-                            text,
-                            cursor_start,
-                            cursor_end,
-                            version,
-                            cfg.allow_draft_sync,
-                        ) {
-                            let _ = tx.send(CollabServerFrame::Error {
-                                code: code.into(),
-                                message,
-                            });
-                        }
-                    }
-                    CollabClientFrame::DraftClear {
-                        room_id,
-                        project_id,
-                        session_key,
-                        version,
-                    } => {
-                        if let Err((code, message)) = state.collab.handle_draft_clear(
-                            &conn_id,
-                            room_id,
-                            project_id,
-                            session_key,
-                            version,
-                            cfg.allow_draft_sync,
-                        ) {
-                            let _ = tx.send(CollabServerFrame::Error {
-                                code: code.into(),
-                                message,
-                            });
-                        }
-                    }
-                    CollabClientFrame::NoteLiveUpdate {
-                        room_id,
-                        project_id,
-                        rel_path,
-                        base_version,
-                        content,
-                        cursor_line,
-                        cursor_col,
-                        revision,
-                        dirty,
-                    } => {
-                        if let Err((code, message)) = state.collab.handle_note_live_update(
-                            &conn_id,
-                            room_id,
-                            project_id,
-                            rel_path,
-                            base_version,
-                            content,
-                            cursor_line,
-                            cursor_col,
-                            revision,
-                            dirty,
-                            cfg.allow_note_live_sync,
-                        ) {
-                            let _ = tx.send(CollabServerFrame::Error {
-                                code: code.into(),
-                                message,
-                            });
-                        }
-                    }
-                    CollabClientFrame::NotePersisted {
-                        room_id,
-                        project_id,
-                        rel_path,
-                        persisted_version,
-                        content_hash,
-                    } => {
-                        if let Err((code, message)) = state.collab.handle_note_persisted(
-                            &conn_id,
-                            room_id,
-                            project_id,
-                            rel_path,
-                            persisted_version,
-                            content_hash,
-                            cfg.allow_note_live_sync,
-                        ) {
-                            let _ = tx.send(CollabServerFrame::Error {
-                                code: code.into(),
-                                message,
-                            });
-                        }
-                    }
-                    CollabClientFrame::Ping { ts } => {
-                        let _ = tx.send(CollabServerFrame::Pong { ts });
+                    Message::Close(_) => break,
+                    Message::Pong(_) | Message::Ping(_) => {}
+                    Message::Binary(_) => {
+                        let _ = tx.try_send(CollabServerFrame::Error {
+                            code: "unsupported_frame".into(),
+                            message: "binary collab frames are not supported".into(),
+                        });
                     }
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 
+    drop(tx);
     state.collab.unregister_connection(&conn_id);
-    send_task.abort();
+    if !send_task_finished {
+        if tokio::time::timeout(Duration::from_secs(2), &mut send_task)
+            .await
+            .is_err()
+        {
+            send_task.abort();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AppConfig;
+    use metrodeck_store::Store;
 
     fn make_actor(user_id: &str, client_id: &str, device: &str, role: CollabRole) -> CollabActor {
         CollabActor {
@@ -1295,19 +2668,23 @@ mod tests {
         let scope = CollabScope::Personal {
             profile_id: "prof_1".into(),
         };
-        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
-        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let (tx_a, mut rx_a) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_b, mut rx_b) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
 
-        let (conn_a, _) = hub.register_connection(
-            scope.clone(),
-            make_actor("user_alex", "pc-a", "Workstation", CollabRole::Owner),
-            tx_a,
-        );
-        let (conn_b, _) = hub.register_connection(
-            scope.clone(),
-            make_actor("user_alex", "pc-b", "MacBook Pro", CollabRole::Owner),
-            tx_b,
-        );
+        let (conn_a, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "pc-a", "Workstation", CollabRole::Owner),
+                tx_a,
+            )
+            .unwrap();
+        let (conn_b, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "pc-b", "MacBook Pro", CollabRole::Owner),
+                tx_b,
+            )
+            .unwrap();
 
         let room = "draft:proj_1:agent_1";
         let snap_a = hub.join_room(&conn_a, room, 32, true).unwrap();
@@ -1361,12 +2738,14 @@ mod tests {
         // Computer A disconnects, Computer C joins within TTL and STILL gets the warm draft!
         hub.unregister_connection(&conn_a);
         hub.unregister_connection(&conn_b);
-        let (tx_c, _rx_c) = mpsc::unbounded_channel();
-        let (conn_c, _) = hub.register_connection(
-            scope,
-            make_actor("user_alex", "phone-c", "Pixel", CollabRole::Owner),
-            tx_c,
-        );
+        let (tx_c, _rx_c) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (conn_c, _) = hub
+            .register_connection(
+                scope,
+                make_actor("user_alex", "phone-c", "Pixel", CollabRole::Owner),
+                tx_c,
+            )
+            .unwrap();
         match hub.join_room(&conn_c, room, 32, true).unwrap() {
             CollabServerFrame::RoomSnapshot { drafts, .. } => {
                 assert_eq!(drafts.len(), 1);
@@ -1376,8 +2755,15 @@ mod tests {
         }
 
         // Clearing draft removes it and broadcasts DraftCleared
-        hub.handle_draft_clear(&conn_c, room.into(), "proj_1".into(), "agent_1".into(), 2, true)
-            .unwrap();
+        hub.handle_draft_clear(
+            &conn_c,
+            room.into(),
+            "proj_1".into(),
+            "agent_1".into(),
+            2,
+            true,
+        )
+        .unwrap();
         match hub.join_room(&conn_c, room, 32, true).unwrap() {
             CollabServerFrame::RoomSnapshot { drafts, .. } => {
                 assert!(drafts.is_empty());
@@ -1398,31 +2784,39 @@ mod tests {
             workspace_id: None,
         };
 
-        let (tx_alice, mut rx_alice) = mpsc::unbounded_channel();
-        let (tx_bob, mut rx_bob) = mpsc::unbounded_channel();
-        let (tx_viewer, mut rx_viewer) = mpsc::unbounded_channel();
-        let (tx_other, mut rx_other) = mpsc::unbounded_channel();
+        let (tx_alice, mut rx_alice) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_bob, mut rx_bob) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_viewer, mut rx_viewer) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_other, mut rx_other) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
 
-        let (c_alice, _) = hub.register_connection(
-            org_a.clone(),
-            make_actor("alice", "c-alice", "Linux", CollabRole::Editor),
-            tx_alice,
-        );
-        let (c_bob, _) = hub.register_connection(
-            org_a.clone(),
-            make_actor("bob", "c-bob", "Mac", CollabRole::Editor),
-            tx_bob,
-        );
-        let (c_viewer, _) = hub.register_connection(
-            org_a.clone(),
-            make_actor("carol", "c-carol", "Web", CollabRole::Viewer),
-            tx_viewer,
-        );
-        let (c_other, _) = hub.register_connection(
-            org_b,
-            make_actor("mallory", "c-mallory", "Web", CollabRole::Owner),
-            tx_other,
-        );
+        let (c_alice, _) = hub
+            .register_connection(
+                org_a.clone(),
+                make_actor("alice", "c-alice", "Linux", CollabRole::Editor),
+                tx_alice,
+            )
+            .unwrap();
+        let (c_bob, _) = hub
+            .register_connection(
+                org_a.clone(),
+                make_actor("bob", "c-bob", "Mac", CollabRole::Editor),
+                tx_bob,
+            )
+            .unwrap();
+        let (c_viewer, _) = hub
+            .register_connection(
+                org_a.clone(),
+                make_actor("carol", "c-carol", "Web", CollabRole::Viewer),
+                tx_viewer,
+            )
+            .unwrap();
+        let (c_other, _) = hub
+            .register_connection(
+                org_b,
+                make_actor("mallory", "c-mallory", "Web", CollabRole::Owner),
+                tx_other,
+            )
+            .unwrap();
 
         let room = "draft:proj_shared:sess_1";
         hub.join_room(&c_alice, room, 32, true).unwrap();
@@ -1436,17 +2830,55 @@ mod tests {
         while rx_other.try_recv().is_ok() {}
 
         // Alice and Bob each type their own drafts in org_acme
-        hub.handle_draft_update(&c_alice, room.into(), "proj_shared".into(), "sess_1".into(), "Alice draft".into(), None, None, 1, true).unwrap();
-        hub.handle_draft_update(&c_bob, room.into(), "proj_shared".into(), "sess_1".into(), "Bob draft".into(), None, None, 1, true).unwrap();
+        hub.handle_draft_update(
+            &c_alice,
+            room.into(),
+            "proj_shared".into(),
+            "sess_1".into(),
+            "Alice draft".into(),
+            None,
+            None,
+            1,
+            true,
+        )
+        .unwrap();
+        hub.handle_draft_update(
+            &c_bob,
+            room.into(),
+            "proj_shared".into(),
+            "sess_1".into(),
+            "Bob draft".into(),
+            None,
+            None,
+            1,
+            true,
+        )
+        .unwrap();
 
         // Other org NEVER receives any broadcast from org_acme
         assert!(rx_other.try_recv().is_err());
 
         // Viewer in org_acme receives both previews, but CANNOT write drafts or notes
-        assert!(matches!(rx_viewer.try_recv().unwrap(), CollabServerFrame::DraftBroadcast { .. }));
-        assert!(matches!(rx_viewer.try_recv().unwrap(), CollabServerFrame::DraftBroadcast { .. }));
+        assert!(matches!(
+            rx_viewer.try_recv().unwrap(),
+            CollabServerFrame::DraftBroadcast { .. }
+        ));
+        assert!(matches!(
+            rx_viewer.try_recv().unwrap(),
+            CollabServerFrame::DraftBroadcast { .. }
+        ));
         let viewer_err = hub
-            .handle_draft_update(&c_viewer, room.into(), "proj_shared".into(), "sess_1".into(), "Hacked".into(), None, None, 1, true)
+            .handle_draft_update(
+                &c_viewer,
+                room.into(),
+                "proj_shared".into(),
+                "sess_1".into(),
+                "Hacked".into(),
+                None,
+                None,
+                1,
+                true,
+            )
             .unwrap_err();
         assert_eq!(viewer_err.0, "forbidden");
 
@@ -1465,18 +2897,22 @@ mod tests {
         let scope = CollabScope::Personal {
             profile_id: "prof_notes".into(),
         };
-        let (tx_a, _rx_a) = mpsc::unbounded_channel();
-        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
-        let (c_a, _) = hub.register_connection(
-            scope.clone(),
-            make_actor("u1", "pc-a", "Desktop", CollabRole::Owner),
-            tx_a,
-        );
-        let (c_b, _) = hub.register_connection(
-            scope,
-            make_actor("u1", "pc-b", "Laptop", CollabRole::Owner),
-            tx_b,
-        );
+        let (tx_a, _rx_a) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_b, mut rx_b) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (c_a, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("u1", "pc-a", "Desktop", CollabRole::Owner),
+                tx_a,
+            )
+            .unwrap();
+        let (c_b, _) = hub
+            .register_connection(
+                scope,
+                make_actor("u1", "pc-b", "Laptop", CollabRole::Owner),
+                tx_b,
+            )
+            .unwrap();
 
         let room = "note:proj_1:Spec.md";
         hub.join_room(&c_a, room, 32, true).unwrap();
@@ -1532,17 +2968,502 @@ mod tests {
     #[test]
     fn room_and_relay_url_validation_blocks_traversal_and_metadata_ssrf() {
         assert!(validate_room_id("draft:proj_1:agent_1").is_ok());
+        assert!(validate_room_id("draft:proj_1:specflow:agent_1").is_ok());
         assert!(validate_room_id("note:proj_1:folder/Spec.md").is_ok());
         assert!(validate_room_id("project:proj_1").is_ok());
         assert!(validate_room_id("note:proj_1:../secret").is_err());
         assert!(validate_room_id("unknown:foo").is_err());
         assert!(validate_room_id("").is_err());
 
+        // Safe relays: wss:// public, https:// Tailscale, ws:// loopback/private
         assert!(validate_collab_relay_url("wss://relay.example.com/api/v1/collab/ws").is_ok());
         assert!(validate_collab_relay_url("https://homelab.tailnet.ts.net:8420").is_ok());
+        assert!(validate_collab_relay_url("ws://127.0.0.1:8420/api/v1/collab/ws").is_ok());
+        assert!(validate_collab_relay_url("ws://192.168.1.50:8420").is_ok());
+        assert!(validate_collab_relay_url("ws://100.64.0.5:8420").is_ok());
+
+        // Blocked: plaintext remote, cloud metadata (IPv4/IPv6/mapped/trailing-dot), credentials
+        assert!(validate_collab_relay_url("ws://relay.example.com/api/v1/collab/ws").is_err());
+        assert!(validate_collab_relay_url("http://relay.example.com:8420").is_err());
         assert!(validate_collab_relay_url("http://169.254.169.254/latest").is_err());
+        assert!(validate_collab_relay_url("wss://metadata.google.internal./computeMetadata").is_err());
+        assert!(validate_collab_relay_url("wss://metadata.goog/").is_err());
+        assert!(validate_collab_relay_url("wss://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_collab_relay_url("wss://[fd00:ec2::254]/").is_err());
+        assert!(validate_collab_relay_url("wss://100.100.100.200/").is_err());
         assert!(validate_collab_relay_url("ftp://example.com").is_err());
         assert!(validate_collab_relay_url("wss://user:pass@example.com").is_err());
+    }
+
+    #[test]
+    fn slow_consumer_bounded_channel_evicts_without_blocking() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_slow".into(),
+        };
+        let (tx_fast, _rx_fast) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_slow, _rx_slow) = mpsc::channel(2);
+        let (kick_tx, mut kick_rx) = oneshot::channel();
+
+        let (c_fast, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("u1", "fast", "PC", CollabRole::Owner),
+                tx_fast,
+            )
+            .unwrap();
+        let (c_slow, _, _) = hub
+            .register_connection_with_auth(
+                scope.clone(),
+                make_actor("u1", "slow", "Stalled", CollabRole::Owner),
+                tx_slow,
+                Some(kick_tx),
+                ConnAuthMeta::default(),
+                false,
+            )
+            .unwrap();
+
+        let room = "draft:proj_1:sess_1";
+        hub.join_room(&c_fast, room, 32, true).unwrap();
+        hub.join_room(&c_slow, room, 32, true).unwrap();
+
+        // Overflow c_slow's bounded channel (cap 2) -> c_slow is disconnected cleanly
+        for i in 1..=5 {
+            hub.handle_presence(&c_fast, room, format!("typing-{i}"), None, None, true)
+                .unwrap();
+        }
+        assert!(kick_rx.try_recv().is_ok());
+        let (active_conns, _, _) = hub.status_snapshot(&scope);
+        assert_eq!(active_conns, 1);
+    }
+
+    #[test]
+    fn per_user_connection_cap_enforced() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_cap".into(),
+        };
+        let mut _rxs = Vec::new();
+        for i in 0..MAX_CONNECTIONS_PER_USER {
+            let (tx, rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+            _rxs.push(rx);
+            hub.register_connection(
+                scope.clone(),
+                make_actor("u_flood", &format!("c-{i}"), "Dev", CollabRole::Owner),
+                tx,
+            )
+            .unwrap();
+        }
+        let (tx_extra, _rx_extra) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let err = hub
+            .register_connection(
+                scope,
+                make_actor("u_flood", "c-extra", "Dev", CollabRole::Owner),
+                tx_extra,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, "connection_limit");
+    }
+
+    #[test]
+    fn warm_draft_per_user_cap_and_draft_size_cap_prevent_room_exhaustion() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_quota".into(),
+        };
+        let (tx, _rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (cid, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("u_quota", "c1", "Dev", CollabRole::Owner),
+                tx,
+            )
+            .unwrap();
+
+        // Exceeding 64 KiB draft text is rejected
+        let room0 = "draft:proj_1:big";
+        hub.join_room(&cid, room0, 32, true).unwrap();
+        let huge = "a".repeat(MAX_DRAFT_TEXT_BYTES + 1);
+        let err = hub
+            .handle_draft_update(
+                &cid,
+                room0.into(),
+                "proj_1".into(),
+                "big".into(),
+                huge,
+                None,
+                None,
+                1,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, "draft_too_large");
+        hub.leave_room(&cid, room0);
+
+        // Creating 25 warm-draft rooms and leaving caps retained empty warm rooms at 16 per user
+        for i in 0..25 {
+            let room = format!("draft:proj_1:s{i}");
+            hub.join_room(&cid, &room, 32, true).unwrap();
+            hub.handle_draft_update(
+                &cid,
+                room.clone(),
+                "proj_1".into(),
+                format!("s{i}"),
+                format!("draft {i}"),
+                None,
+                None,
+                1,
+                true,
+            )
+            .unwrap();
+            hub.leave_room(&cid, &room);
+        }
+        let inner = hub.inner.lock().unwrap();
+        assert!(
+            inner.rooms.len() <= MAX_WARM_DRAFT_ROOMS_PER_USER,
+            "expected <= {} warm rooms, got {}",
+            MAX_WARM_DRAFT_ROOMS_PER_USER,
+            inner.rooms.len()
+        );
+    }
+
+    #[test]
+    fn ws_tickets_are_single_use_and_revoked_on_kick() {
+        let hub = CollabHub::new();
+        let id = VerifiedOidcIdentity {
+            sub: "sub-alice".into(),
+            email: Some("alice@example.com".into()),
+            from_device_session: true,
+            expires_at: Some(i64::MAX),
+            device_session_id: Some("ds_123".into()),
+        };
+
+        let ticket = hub.mint_ws_ticket(Some(id.clone()), None);
+        assert!(ticket.starts_with(WS_TICKET_PREFIX));
+        // First consume succeeds
+        let (got_id, got_ph) = hub.consume_ws_ticket(&ticket).expect("valid ticket");
+        assert_eq!(got_id.unwrap().sub, "sub-alice");
+        assert!(got_ph.is_none());
+        // Replay fails (single-use)
+        assert!(hub.consume_ws_ticket(&ticket).is_none());
+
+        // Revoking device session kicks active WS AND purges pending ticket
+        let pending = hub.mint_ws_ticket(Some(id.clone()), None);
+        let (tx, _rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (kick_tx, mut kick_rx) = oneshot::channel();
+        let scope = CollabScope::Personal {
+            profile_id: "p1".into(),
+        };
+        hub.register_connection_with_auth(
+            scope,
+            make_actor("sub-alice", "phone", "Pixel", CollabRole::Owner),
+            tx,
+            Some(kick_tx),
+            ConnAuthMeta::from_auth(Some(&id), None),
+            true,
+        )
+        .unwrap();
+
+        hub.kick_device_session("ds_123");
+        assert!(kick_rx.try_recv().is_ok());
+        assert!(hub.consume_ws_ticket(&pending).is_none());
+    }
+
+    #[test]
+    fn hello_enforces_workspace_binding_client_id_uniqueness_and_oidc_claims() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Org {
+            org_id: "org_acme".into(),
+            workspace_id: Some("ws_prod".into()),
+        };
+        let (tx_a, _rx_a) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_b, _rx_b) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+
+        let (c_a, _, _) = hub
+            .register_connection_with_auth(
+                scope.clone(),
+                make_actor("alice", "init-a", "Linux", CollabRole::Owner),
+                tx_a,
+                None,
+                ConnAuthMeta::default(),
+                true,
+            )
+            .unwrap();
+        let (c_b, _, _) = hub
+            .register_connection_with_auth(
+                scope.clone(),
+                make_actor("bob", "init-b", "Mac", CollabRole::Editor),
+                tx_b,
+                None,
+                ConnAuthMeta::default(),
+                true,
+            )
+            .unwrap();
+
+        // Attempting to hop to another workspace_id is rejected
+        let ws_err = hub
+            .update_connection_hello(
+                &c_a,
+                "alice-desktop".into(),
+                Some("spoof@other.com".into()),
+                None,
+                None,
+                Some("org_acme".into()),
+                Some("ws_other".into()),
+                Some("org_acme"),
+                Some("ws_prod"),
+            )
+            .unwrap_err();
+        assert_eq!(ws_err.0, "workspace_mismatch");
+
+        // Valid hello binds workspace_id and preserves verified OIDC display_name
+        let (bound_scope, actor_a, _) = hub
+            .update_connection_hello(
+                &c_a,
+                "alice-desktop".into(),
+                Some("evil@spoof.com".into()),
+                Some("Workstation".into()),
+                Some("desktop".into()),
+                Some("org_acme".into()),
+                Some("ws_prod".into()),
+                Some("org_acme"),
+                Some("ws_prod"),
+            )
+            .unwrap();
+        assert_eq!(bound_scope, scope);
+        assert_eq!(actor_a.client_id, "alice-desktop");
+        assert_eq!(actor_a.display_name, "User alice");
+
+        // Re-sending hello to switch scope or client_id after handshake is rejected
+        let lock_err = hub
+            .update_connection_hello(
+                &c_a,
+                "new-client-id".into(),
+                None,
+                None,
+                None,
+                Some("org_acme".into()),
+                Some("ws_prod".into()),
+                Some("org_acme"),
+                Some("ws_prod"),
+            )
+            .unwrap_err();
+        assert_eq!(lock_err.0, "client_id_locked");
+
+        // Peer B trying to impersonate Alice's client_id gets a server-assigned unique suffix
+        let (_, actor_b, _) = hub
+            .update_connection_hello(
+                &c_b,
+                "alice-desktop".into(),
+                None,
+                None,
+                None,
+                Some("org_acme".into()),
+                Some("ws_prod".into()),
+                Some("org_acme"),
+                Some("ws_prod"),
+            )
+            .unwrap();
+        assert_ne!(actor_b.client_id, "alice-desktop");
+        assert!(actor_b.client_id.starts_with("alice-desktop-"));
+    }
+
+    #[test]
+    fn server_monotonic_versions_block_u64_max_poisoning_and_room_mismatches() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_mono".into(),
+        };
+        let (tx_a, _rx_a) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_b, mut rx_b) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (c_a, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("u1", "a", "PC", CollabRole::Owner),
+                tx_a,
+            )
+            .unwrap();
+        let (c_b, _) = hub
+            .register_connection(
+                scope,
+                make_actor("u1", "b", "Laptop", CollabRole::Owner),
+                tx_b,
+            )
+            .unwrap();
+
+        let draft_room = "draft:proj_1:sess_1";
+        let note_room = "note:proj_1:Spec.md";
+        hub.join_room(&c_a, draft_room, 32, true).unwrap();
+        hub.join_room(&c_b, draft_room, 32, true).unwrap();
+        hub.join_room(&c_a, note_room, 32, true).unwrap();
+        hub.join_room(&c_b, note_room, 32, true).unwrap();
+        while rx_b.try_recv().is_ok() {}
+
+        // Cross-room prefix / component mismatch is rejected
+        assert_eq!(
+            hub.handle_draft_update(
+                &c_a,
+                note_room.into(),
+                "proj_1".into(),
+                "Spec.md".into(),
+                "wrong".into(),
+                None,
+                None,
+                1,
+                true,
+            )
+            .unwrap_err()
+            .0,
+            "invalid_room"
+        );
+        assert_eq!(
+            hub.handle_draft_update(
+                &c_a,
+                draft_room.into(),
+                "other_proj".into(),
+                "sess_1".into(),
+                "wrong".into(),
+                None,
+                None,
+                1,
+                true,
+            )
+            .unwrap_err()
+            .0,
+            "room_mismatch"
+        );
+        assert_eq!(
+            hub.handle_note_live_update(
+                &c_a,
+                note_room.into(),
+                "proj_1".into(),
+                "Other.md".into(),
+                None,
+                Some("x".into()),
+                None,
+                None,
+                1,
+                true,
+                true,
+            )
+            .unwrap_err()
+            .0,
+            "room_mismatch"
+        );
+
+        // Client claiming u64::MAX gets server-monotonic version 1 (not u64::MAX!)
+        hub.handle_draft_update(
+            &c_a,
+            draft_room.into(),
+            "proj_1".into(),
+            "sess_1".into(),
+            "first".into(),
+            None,
+            None,
+            u64::MAX,
+            true,
+        )
+        .unwrap();
+        match rx_b.try_recv().unwrap() {
+            CollabServerFrame::DraftBroadcast { draft } => {
+                assert_eq!(draft.version, 1);
+            }
+            other => panic!("expected DraftBroadcast, got {other:?}"),
+        }
+
+        hub.handle_note_live_update(
+            &c_a,
+            note_room.into(),
+            "proj_1".into(),
+            "Spec.md".into(),
+            Some(1),
+            Some("hello".into()),
+            None,
+            None,
+            u64::MAX,
+            true,
+            true,
+        )
+        .unwrap();
+        match rx_b.try_recv().unwrap() {
+            CollabServerFrame::NoteLiveBroadcast { note } => {
+                assert_eq!(note.revision, 1);
+            }
+            other => panic!("expected NoteLiveBroadcast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn room_project_acl_and_org_viewer_role_fail_closed() {
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(
+            AppConfig {
+                auth_mode: InfraAuthMode::Oidc,
+                oidc_allowed_subs: vec!["owner-sub".into(), "guest-sub".into()],
+                ..AppConfig::default()
+            },
+            store,
+        );
+
+        // Nonexistent project fails closed; global rooms pass
+        assert!(validate_room_project_exists(&state, "draft:__global__:chat").is_ok());
+        assert!(validate_room_project_exists(&state, "note:global:Scratchpad.md").is_ok());
+        assert_eq!(
+            validate_room_project_exists(&state, "draft:nonexistent_proj:s1")
+                .unwrap_err()
+                .0,
+            "project_not_found"
+        );
+        assert_eq!(
+            validate_room_project_exists(&state, "note:nonexistent_proj:Spec.md")
+                .unwrap_err()
+                .0,
+            "project_not_found"
+        );
+
+        // Org role resolution: owner gets Owner, unprivileged teammate gets Viewer
+        let org_scope = CollabScope::Org {
+            org_id: "acme".into(),
+            workspace_id: None,
+        };
+        let owner_id = VerifiedOidcIdentity {
+            sub: "owner-sub".into(),
+            email: Some("owner@acme.com".into()),
+            from_device_session: false,
+            expires_at: Some(i64::MAX),
+            device_session_id: None,
+        };
+        let guest_id = VerifiedOidcIdentity {
+            sub: "guest-sub".into(),
+            email: Some("guest@acme.com".into()),
+            from_device_session: false,
+            expires_at: Some(i64::MAX),
+            device_session_id: None,
+        };
+        assert_eq!(
+            resolve_actor_role(&state, &org_scope, Some(&owner_id), None),
+            CollabRole::Owner
+        );
+        assert_eq!(
+            resolve_actor_role(&state, &org_scope, Some(&guest_id), None),
+            CollabRole::Viewer
+        );
+    }
+
+    #[test]
+    fn token_bucket_enforces_burst_and_rate() {
+        let start = Instant::now();
+        let mut bucket = TokenBucket::new(40.0, 80.0);
+        bucket.last_refill = start;
+        for _ in 0..80 {
+            assert!(bucket.allow(start));
+        }
+        assert!(!bucket.allow(start));
+        // After 50ms at 40/sec, 2 tokens are refilled
+        let later = start + Duration::from_millis(50);
+        assert!(bucket.allow(later));
+        assert!(bucket.allow(later));
+        assert!(!bucket.allow(later));
     }
 
     #[test]
@@ -1581,14 +3502,17 @@ mod tests {
             updated_at: now,
         };
 
-        let loopback_actor = resolve_actor_from_profile(&profile, None);
+        let loopback_actor = resolve_actor_from_profile(&profile, None, CollabRole::Owner);
         let remote_same_sub = resolve_actor_from_profile(
             &profile,
             Some(&VerifiedOidcIdentity {
                 sub: "10987654321".into(),
                 email: Some("alex@example.com".into()),
                 from_device_session: false,
+                expires_at: None,
+                device_session_id: None,
             }),
+            CollabRole::Owner,
         );
         let remote_same_email = resolve_actor_from_profile(
             &profile,
@@ -1596,7 +3520,10 @@ mod tests {
                 sub: "different-sub-same-email".into(),
                 email: Some("ALEX@EXAMPLE.COM".into()),
                 from_device_session: true,
+                expires_at: None,
+                device_session_id: None,
             }),
+            CollabRole::Owner,
         );
         let teammate_actor = resolve_actor_from_profile(
             &profile,
@@ -1604,7 +3531,10 @@ mod tests {
                 sub: "99999999".into(),
                 email: Some("bob@example.com".into()),
                 from_device_session: false,
+                expires_at: None,
+                device_session_id: None,
             }),
+            CollabRole::Viewer,
         );
 
         assert_eq!(loopback_actor.user_id, "google:10987654321");
@@ -1612,5 +3542,6 @@ mod tests {
         assert_eq!(remote_same_email.user_id, loopback_actor.user_id);
         assert_ne!(teammate_actor.user_id, loopback_actor.user_id);
         assert_eq!(teammate_actor.user_id, "oidc:99999999");
+        assert_eq!(teammate_actor.role, CollabRole::Viewer);
     }
 }

@@ -824,13 +824,21 @@ async fn run_homelab_peer_sync(
     }
     if let Ok(resp) = get_req.send().await {
         if resp.status().is_success() {
-            if let Ok(raw) = resp.json::<Value>().await {
-                if let Some(bundle_val) = raw.get("bundle").cloned() {
-                    if let Ok((bundle, _from_ver)) =
-                        crate::account_sync::migrate_setup_sync_bundle(bundle_val)
-                    {
-                        let (rp, rt, ri, rn) = merge_remote_sync_bundle(state, bundle);
-                        pulled_items = rp + rt + ri + rn;
+            if let Ok(bytes) = crate::net_security::read_bounded_response_bytes(
+                resp,
+                MAX_DRIVE_BUNDLE_JSON_BYTES,
+            )
+            .await
+            {
+                if let Ok(raw) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(bundle_val) = raw.get("bundle").cloned() {
+                        if let Ok((bundle, _from_ver)) =
+                            crate::account_sync::migrate_setup_sync_bundle(bundle_val)
+                        {
+                            let (rp, rt, ri, rn) =
+                                merge_remote_sync_bundle_async(state, bundle).await;
+                            pulled_items = rp + rt + ri + rn;
+                        }
                     }
                 }
             }
@@ -841,7 +849,7 @@ async fn run_homelab_peer_sync(
     let dir = default_portable_dir(state);
     let files = export_portable_tree(state, &dir)?;
     let profile = crate::account_sync::get_or_init_profile(state);
-    let bundle = crate::account_sync::build_sync_bundle(state, profile);
+    let bundle = crate::account_sync::build_sync_bundle_async(state, profile).await;
     let mut post_req = client
         .post(format!("{peer_url}/api/v1/setup/sync/push"))
         .json(&json!({ "bundle": bundle }));
@@ -854,8 +862,14 @@ async fn run_homelab_peer_sync(
         .map_err(|e| format!("Homelab peer '{peer_url}' unreachable: {e}"))?;
     if !push_resp.status().is_success() {
         let code = push_resp.status();
-        let body = push_resp.text().await.unwrap_or_default();
-        return Err(format!("Homelab peer sync failed (HTTP {code}): {}", body.trim()));
+        let body_bytes = crate::net_security::read_bounded_response_bytes(push_resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body_bytes);
+        return Err(format!(
+            "Homelab peer sync failed (HTTP {code}): {}",
+            body.trim()
+        ));
     }
 
     // 3. If Tier 2 E2EE vault sync is enabled, merge opaque ciphertext envelopes with peer!
@@ -911,14 +925,77 @@ fn infra_endpoint_origin_changed(local: &ManagedInfraSpec, remote: &ManagedInfra
 /// Bidirectional Last-Write-Wins (LWW) merge of a remote `SetupSyncBundle` (e.g. pushed by Android
 /// in Serverless Cloud Mode) into this host's SQLite store & workspace markdown notes.
 /// Returns `(merged_projects, merged_tasks, merged_infras, merged_notes)`.
+pub async fn merge_remote_sync_bundle_async(
+    state: &AppState,
+    remote: metrodeck_protocol::SetupSyncBundle,
+) -> (usize, usize, usize, usize) {
+    let notes = remote.notes;
+    let note_meta = remote.note_meta;
+    let note_tombstones = remote.note_tombstones;
+    let exported_at = remote.exported_at;
+    let meta_bundle = metrodeck_protocol::SetupSyncBundle {
+        notes: Default::default(),
+        note_meta: Default::default(),
+        note_tombstones: Default::default(),
+        ..remote
+    };
+    let (merged_projects, merged_tasks, merged_infras) =
+        merge_remote_sync_bundle_metadata(state, meta_bundle);
+    let merged_notes = if state.cloud_vault.is_cloud_notes_mode(state) {
+        state
+            .cloud_vault
+            .merge_remote_notes_in_memory(&notes, &note_meta, &note_tombstones, exported_at)
+            .await
+    } else {
+        merge_remote_disk_notes(state, notes, &note_meta, &note_tombstones, exported_at)
+    };
+    (merged_projects, merged_tasks, merged_infras, merged_notes)
+}
+
+/// Synchronous wrapper for `merge_remote_sync_bundle` (for synchronous tests and non-async callers).
+/// Async sync paths should always call [`merge_remote_sync_bundle_async`].
 pub fn merge_remote_sync_bundle(
     state: &AppState,
     remote: metrodeck_protocol::SetupSyncBundle,
 ) -> (usize, usize, usize, usize) {
+    let notes = remote.notes;
+    let note_meta = remote.note_meta;
+    let note_tombstones = remote.note_tombstones;
+    let exported_at = remote.exported_at;
+    let meta_bundle = metrodeck_protocol::SetupSyncBundle {
+        notes: Default::default(),
+        note_meta: Default::default(),
+        note_tombstones: Default::default(),
+        ..remote
+    };
+    let (merged_projects, merged_tasks, merged_infras) =
+        merge_remote_sync_bundle_metadata(state, meta_bundle);
+    let merged_notes = if state.cloud_vault.is_cloud_notes_mode(state) {
+        match state.cloud_vault.try_merge_remote_notes_in_memory(
+            &notes,
+            &note_meta,
+            &note_tombstones,
+            exported_at,
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                tracing::warn!(%err, "sync merge_remote_sync_bundle encountered contended cloud vault lock");
+                0
+            }
+        }
+    } else {
+        merge_remote_disk_notes(state, notes, &note_meta, &note_tombstones, exported_at)
+    };
+    (merged_projects, merged_tasks, merged_infras, merged_notes)
+}
+
+fn merge_remote_sync_bundle_metadata(
+    state: &AppState,
+    remote: metrodeck_protocol::SetupSyncBundle,
+) -> (usize, usize, usize) {
     let mut merged_projects = 0usize;
     let mut merged_tasks = 0usize;
     let mut merged_infras = 0usize;
-    let mut merged_notes = 0usize;
 
     // 1. Merge tombstones (newest deletion timestamp per item_id wins)
     let mut tombstones = state
@@ -1189,186 +1266,6 @@ pub fn merge_remote_sync_bundle(
     }
     state.integrations.reconcile_restored_vault_integrations();
 
-    // 7. Merge Markdown Notes, Canvases, Contexts, and SpecFlow state
-    //    - In cloud-vault mode (Google Drive, Apple iCloud, etc.), notes stay strictly in memory
-    //      on worker daemons (ZERO disk writes to `<workspace>/.metrodeck/notes/` or `<data>/notes/`).
-    //    - In local-only / Git / NAS mode, merge into the local disk vault while respecting per-note
-    //      tombstones so deletes & renames propagate cleanly.
-    if state.cloud_vault.is_cloud_notes_mode(state) {
-        merged_notes += state.cloud_vault.merge_remote_notes_in_memory_try(
-            &remote.notes,
-            &remote.note_meta,
-            &remote.note_tombstones,
-            remote.exported_at,
-        );
-    } else {
-        let mut local_note_tombstones = state
-            .store
-            .get_system_setting::<std::collections::BTreeMap<
-                String,
-                std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
-            >>("sync_note_tombstones")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let mut note_tombs_changed = false;
-        for (proj_id, proj_tombs) in &remote.note_tombstones {
-            let entry_map = local_note_tombstones.entry(proj_id.clone()).or_default();
-            for (rel_path, del_at) in proj_tombs {
-                let trimmed = rel_path.trim().trim_start_matches('/');
-                if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
-                    continue;
-                }
-                let cur = entry_map.entry(trimmed.to_string()).or_insert(*del_at);
-                if *del_at > *cur {
-                    *cur = *del_at;
-                }
-                note_tombs_changed = true;
-                if let Ok(proj) = state.store.get_project(proj_id) {
-                    let seed_here = proj.workspace_seed.as_deref().filter(|ws| Path::new(ws).exists());
-                    let root_opt = if let Some(ws) = seed_here {
-                        std::fs::canonicalize(Path::new(ws))
-                            .ok()
-                            .and_then(|cp| crate::notes::validate_project_notes_root(&cp).ok())
-                    } else {
-                        Some(crate::notes::notes_root_path(state, Some(proj_id)))
-                    };
-                    if let Some(root) = root_opt.filter(|r| r.is_dir()) {
-                        if let Ok(target) = crate::notes::ensure_no_symlink_components(&root, Path::new(trimmed)) {
-                            if let Ok(meta) = std::fs::symlink_metadata(&target) {
-                                if !meta.file_type().is_symlink() && meta.is_file() {
-                                    let should_del = meta
-                                        .modified()
-                                        .map(|m| *cur >= chrono::DateTime::<Utc>::from(m))
-                                        .unwrap_or(true);
-                                    if should_del && std::fs::remove_file(&target).is_ok() {
-                                        merged_notes += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if note_tombs_changed {
-            let _ = state
-                .store
-                .set_system_setting("sync_note_tombstones", &local_note_tombstones);
-        }
-
-        for (proj_id, proj_notes) in remote.notes {
-            let Ok(proj) = state.store.get_project(&proj_id) else {
-                continue;
-            };
-            let proj_note_tombs = local_note_tombstones.get(&proj_id);
-            let seed_here = proj
-                .workspace_seed
-                .as_deref()
-                .filter(|ws| Path::new(ws).exists());
-            if let Some(ws) = proj.workspace_seed.as_deref() {
-                if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
-                    continue;
-                }
-            }
-            let canon_notes_root = if let Some(ws) = seed_here {
-                let Ok(canon_proj) = std::fs::canonicalize(Path::new(ws)) else {
-                    continue;
-                };
-                let Ok(notes_root) = crate::notes::validate_project_notes_root(&canon_proj) else {
-                    continue;
-                };
-                if !notes_root.exists() && std::fs::create_dir_all(&notes_root).is_err() {
-                    continue;
-                }
-                let Ok(canon_nr) = std::fs::canonicalize(&notes_root) else {
-                    continue;
-                };
-                if !canon_nr.starts_with(&canon_proj) {
-                    continue;
-                }
-                canon_nr
-            } else {
-                let Ok(nr) = crate::notes::resolve_notes_root(state, Some(&proj_id)) else {
-                    continue;
-                };
-                nr
-            };
-            let proj_note_meta = remote.note_meta.get(&proj_id);
-            for (rel_path, content) in proj_notes {
-                let trimmed = rel_path.trim().trim_start_matches('/');
-                if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
-                    continue;
-                }
-                if scan_for_secrets(&content).is_err() {
-                    continue;
-                }
-                let remote_file_dt = proj_note_meta
-                    .and_then(|m| m.get(trimmed).copied())
-                    .unwrap_or(remote.exported_at);
-                if let Some(del_at) = proj_note_tombs.and_then(|m| m.get(trimmed)) {
-                    if *del_at >= remote_file_dt {
-                        continue;
-                    }
-                }
-                let Ok(target) =
-                    crate::notes::ensure_no_symlink_components(&canon_notes_root, Path::new(trimmed))
-                else {
-                    continue;
-                };
-                if let Ok(meta) = std::fs::symlink_metadata(&target) {
-                    if meta.file_type().is_symlink() {
-                        continue;
-                    }
-                }
-                if trimmed == crate::specflow::SPECFLOW_STATE_REL_PATH {
-                    let local_raw = std::fs::read_to_string(&target).ok();
-                    if let Ok(Some(merged_json)) =
-                        crate::specflow::merge_specflow_state_json(local_raw.as_deref(), &content)
-                    {
-                        if write_checked_file(&target, &merged_json).is_ok() {
-                            merged_notes += 1;
-                        }
-                    }
-                    continue;
-                }
-                if let Ok(existing_text) = std::fs::read_to_string(&target) {
-                    if existing_text == content {
-                        continue;
-                    }
-                }
-                let should_write = match std::fs::symlink_metadata(&target).and_then(|m| m.modified()) {
-                    Ok(mtime) => {
-                        let local_dt: chrono::DateTime<Utc> = mtime.into();
-                        remote_file_dt > local_dt
-                    }
-                    Err(_) => true,
-                };
-                if should_write {
-                    let wrote = crate::notes::write_note_with_meta(
-                        state,
-                        &crate::notes::WriteNoteRequest {
-                            project_id: Some(proj_id.clone()),
-                            path: trimmed.to_string(),
-                            content: content.clone(),
-                            author_kind: Some("sync".into()),
-                            author_label: Some("Cloud Sync".into()),
-                            session_id: None,
-                            runtime: None,
-                            summary: Some("Merged from remote sync bundle".into()),
-                            base_version: None,
-                        },
-                    )
-                    .is_ok()
-                        || write_checked_file(&target, &content).is_ok();
-                    if wrote {
-                        merged_notes += 1;
-                    }
-                }
-            }
-        }
-    }
-
     // 8. Merge Setup Profile devices & preferences (keep local linked_accounts vault status intact)
     let mut local_prof = crate::account_sync::get_or_init_profile(state);
     let mut prof_changed = false;
@@ -1404,7 +1301,189 @@ pub fn merge_remote_sync_bundle(
         let _ = crate::account_sync::save_profile(state, &mut local_prof);
     }
 
-    (merged_projects, merged_tasks, merged_infras, merged_notes)
+    (merged_projects, merged_tasks, merged_infras)
+}
+
+fn merge_remote_disk_notes(
+    state: &AppState,
+    remote_notes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    remote_note_meta: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+    >,
+    remote_note_tombstones: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+    >,
+    exported_at: chrono::DateTime<Utc>,
+) -> usize {
+    let mut merged_notes = 0usize;
+    let mut local_note_tombstones = state
+        .store
+        .get_system_setting::<std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+        >>("sync_note_tombstones")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut note_tombs_changed = false;
+    for (proj_id, proj_tombs) in remote_note_tombstones {
+        let entry_map = local_note_tombstones.entry(proj_id.clone()).or_default();
+        for (rel_path, del_at) in proj_tombs {
+            let trimmed = rel_path.trim().trim_start_matches('/');
+            if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
+                continue;
+            }
+            let cur = entry_map.entry(trimmed.to_string()).or_insert(*del_at);
+            if *del_at > *cur {
+                *cur = *del_at;
+            }
+            note_tombs_changed = true;
+            if let Ok(proj) = state.store.get_project(proj_id) {
+                let seed_here = proj.workspace_seed.as_deref().filter(|ws| Path::new(ws).exists());
+                let root_opt = if let Some(ws) = seed_here {
+                    std::fs::canonicalize(Path::new(ws))
+                        .ok()
+                        .and_then(|cp| crate::notes::validate_project_notes_root(&cp).ok())
+                } else {
+                    Some(crate::notes::notes_root_path(state, Some(proj_id)))
+                };
+                if let Some(root) = root_opt.filter(|r| r.is_dir()) {
+                    if let Ok(target) = crate::notes::ensure_no_symlink_components(&root, Path::new(trimmed)) {
+                        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                            if !meta.file_type().is_symlink() && meta.is_file() {
+                                let should_del = meta
+                                    .modified()
+                                    .map(|m| *cur >= chrono::DateTime::<Utc>::from(m))
+                                    .unwrap_or(true);
+                                if should_del && std::fs::remove_file(&target).is_ok() {
+                                    merged_notes += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if note_tombs_changed {
+        let _ = state
+            .store
+            .set_system_setting("sync_note_tombstones", &local_note_tombstones);
+    }
+
+    for (proj_id, proj_notes) in remote_notes {
+        let Ok(proj) = state.store.get_project(&proj_id) else {
+            continue;
+        };
+        let proj_note_tombs = local_note_tombstones.get(&proj_id);
+        let seed_here = proj
+            .workspace_seed
+            .as_deref()
+            .filter(|ws| Path::new(ws).exists());
+        if let Some(ws) = proj.workspace_seed.as_deref() {
+            if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
+                continue;
+            }
+        }
+        let canon_notes_root = if let Some(ws) = seed_here {
+            let Ok(canon_proj) = std::fs::canonicalize(Path::new(ws)) else {
+                continue;
+            };
+            let Ok(notes_root) = crate::notes::validate_project_notes_root(&canon_proj) else {
+                continue;
+            };
+            if !notes_root.exists() && std::fs::create_dir_all(&notes_root).is_err() {
+                continue;
+            }
+            let Ok(canon_nr) = std::fs::canonicalize(&notes_root) else {
+                continue;
+            };
+            if !canon_nr.starts_with(&canon_proj) {
+                continue;
+            }
+            canon_nr
+        } else {
+            let Ok(nr) = crate::notes::resolve_notes_root(state, Some(&proj_id)) else {
+                continue;
+            };
+            nr
+        };
+        let proj_note_meta = remote_note_meta.get(&proj_id);
+        for (rel_path, content) in proj_notes {
+            let trimmed = rel_path.trim().trim_start_matches('/');
+            if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
+                continue;
+            }
+            if scan_for_secrets(&content).is_err() {
+                continue;
+            }
+            let remote_file_dt = proj_note_meta
+                .and_then(|m| m.get(trimmed).copied())
+                .unwrap_or(exported_at);
+            if let Some(del_at) = proj_note_tombs.and_then(|m| m.get(trimmed)) {
+                if *del_at >= remote_file_dt {
+                    continue;
+                }
+            }
+            let Ok(target) =
+                crate::notes::ensure_no_symlink_components(&canon_notes_root, Path::new(trimmed))
+            else {
+                continue;
+            };
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+            }
+            if trimmed == crate::specflow::SPECFLOW_STATE_REL_PATH {
+                let local_raw = std::fs::read_to_string(&target).ok();
+                if let Ok(Some(merged_json)) =
+                    crate::specflow::merge_specflow_state_json(local_raw.as_deref(), &content)
+                {
+                    if write_checked_file(&target, &merged_json).is_ok() {
+                        merged_notes += 1;
+                    }
+                }
+                continue;
+            }
+            if let Ok(existing_text) = std::fs::read_to_string(&target) {
+                if existing_text == content {
+                    continue;
+                }
+            }
+            let should_write = match std::fs::symlink_metadata(&target).and_then(|m| m.modified()) {
+                Ok(mtime) => {
+                    let local_dt: chrono::DateTime<Utc> = mtime.into();
+                    remote_file_dt > local_dt
+                }
+                Err(_) => true,
+            };
+            if should_write {
+                let wrote = crate::notes::write_note_with_meta(
+                    state,
+                    &crate::notes::WriteNoteRequest {
+                        project_id: Some(proj_id.clone()),
+                        path: trimmed.to_string(),
+                        content: content.clone(),
+                        author_kind: Some("sync".into()),
+                        author_label: Some("Cloud Sync".into()),
+                        session_id: None,
+                        runtime: None,
+                        summary: Some("Merged from remote sync bundle".into()),
+                        base_version: None,
+                    },
+                )
+                .is_ok()
+                    || write_checked_file(&target, &content).is_ok();
+                if wrote {
+                    merged_notes += 1;
+                }
+            }
+        }
+    }
+    merged_notes
 }
 
 /// Bidirectional secret-free Google Drive `appDataFolder` sync:
@@ -1473,11 +1552,11 @@ pub fn is_google_drive_session_expired_error(err: &str) -> bool {
         || (lc.contains("google drive") && (lc.contains("401") || lc.contains("unauthorized")))
 }
 
-/// Record the Google Drive session-expired message on `StorageBackendConfig` when Google Drive
-/// sync is active so `/api/v1/storage/status` and UI clients immediately see sync has paused.
+/// Record the Google Drive session-expired message on `StorageBackendConfig` when a cloud vault
+/// sync backend is active so `/api/v1/storage/status` and UI clients immediately see sync has paused.
 pub fn record_google_drive_session_expired_status(state: &AppState, _reason: &str) {
     let mut cfg = get_storage_config(state);
-    if cfg.backend == StorageBackendKind::GoogleDrive {
+    if cfg.backend.is_cloud_vault() {
         cfg.last_sync_status = Some(GOOGLE_DRIVE_SESSION_EXPIRED_ERR.to_string());
         cfg.updated_at = Utc::now();
         let _ = state.store.set_system_setting(STORAGE_SETTING_KEY, &cfg);
@@ -1488,15 +1567,25 @@ async fn run_generic_cloud_vault_sync(
     state: &AppState,
     _cfg: &mut StorageBackendConfig,
 ) -> Result<(usize, String), String> {
+    let _vault_guard = state.cloud_vault.lock_write().await;
     let Some(provider) = state.cloud_vault.active_provider(state) else {
         return Err("No cloud sync provider is registered for the configured CloudVault backend.".into());
     };
     if let Some((remote_bundle, _rev)) = provider.pull_bundle(state).await? {
-        let _ = merge_remote_sync_bundle(state, remote_bundle);
+        let _ = merge_remote_sync_bundle_async(state, remote_bundle).await;
     }
     state.cloud_vault.seed_legacy_disk_notes_once(state).await;
-    let bundle = crate::account_sync::build_sync_bundle_pub(state);
+    let bundle = crate::account_sync::build_sync_bundle_pub_async(state).await;
+    let bundle_json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    if bundle_json.len() > MAX_DRIVE_BUNDLE_JSON_BYTES {
+        return Err(format!(
+            "sync bundle size ({} bytes) exceeds maximum allowed size ({MAX_DRIVE_BUNDLE_JSON_BYTES} bytes)",
+            bundle_json.len()
+        ));
+    }
+    scan_for_secrets(&bundle_json)?;
     let rev = provider.push_bundle(state, &bundle).await?;
+    state.cloud_vault.set_remote_revision(rev.clone()).await;
     state.cloud_vault.mark_legacy_disk_migration_completed(state).await;
     Ok((
         bundle.projects.len() + bundle.tasks.len() + bundle.managed_infras.len(),
@@ -1508,15 +1597,18 @@ async fn run_google_drive_sync(
     state: &AppState,
     cfg: &mut StorageBackendConfig,
 ) -> Result<(usize, String), String> {
+    let _vault_guard = state.cloud_vault.lock_write().await;
     let dir = default_portable_dir(state);
     let Some(mut access_token) =
         crate::account_sync::load_fresh_google_drive_token(state, false).await
     else {
         let files = export_portable_tree(state, &dir)?;
-        let bundle = crate::account_sync::build_sync_bundle_pub(state);
+        let bundle = crate::account_sync::build_sync_bundle_pub_async(state).await;
         let bundle_json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
         scan_for_secrets(&bundle_json)?;
-        write_checked_file(&dir.join(GOOGLE_DRIVE_BUNDLE_NAME), &bundle_json)?;
+        if !state.cloud_vault.is_cloud_notes_mode(state) {
+            write_checked_file(&dir.join(GOOGLE_DRIVE_BUNDLE_NAME), &bundle_json)?;
+        }
         if crate::account_sync::has_linked_google_account(state) {
             return Err(GOOGLE_DRIVE_SESSION_EXPIRED_ERR.to_string());
         }
@@ -1603,7 +1695,7 @@ async fn run_google_drive_sync(
             .map_err(|e| format!("Google Drive bundle is not valid JSON; sync aborted before pushing: {e}"))?;
         let (remote_bundle, from_ver) = crate::account_sync::migrate_setup_sync_bundle(raw_bundle)
             .map_err(|e| format!("Google Drive bundle schema migration failed: {e}"))?;
-        let (mp, mt, mi, mn) = merge_remote_sync_bundle(state, remote_bundle);
+        let (mp, mt, mi, mn) = merge_remote_sync_bundle_async(state, remote_bundle).await;
         if mp > 0 || mt > 0 || mi > 0 || mn > 0 || from_ver < metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION {
             tracing::info!(
                 file_id = %fid,
@@ -1625,8 +1717,14 @@ async fn run_google_drive_sync(
     // then build the canonical merged bundle in memory.
     state.cloud_vault.seed_legacy_disk_notes_once(state).await;
     let files = export_portable_tree(state, &dir)?;
-    let bundle = crate::account_sync::build_sync_bundle_pub(state);
+    let bundle = crate::account_sync::build_sync_bundle_pub_async(state).await;
     let bundle_json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    if bundle_json.len() > MAX_DRIVE_BUNDLE_JSON_BYTES {
+        return Err(format!(
+            "sync bundle size ({} bytes) exceeds maximum allowed size ({MAX_DRIVE_BUNDLE_JSON_BYTES} bytes)",
+            bundle_json.len()
+        ));
+    }
     scan_for_secrets(&bundle_json)?;
     // Do NOT persist a copy of user notes onto daemon disk in cloud-vault mode.
     if !state.cloud_vault.is_cloud_notes_mode(state) {
@@ -1677,10 +1775,13 @@ async fn run_google_drive_sync(
             return Err(GOOGLE_DRIVE_SESSION_EXPIRED_ERR.to_string());
         } else {
             let st = resp.status();
-            let err_txt = resp.text().await.unwrap_or_default();
-            return Ok((
-                files + 1,
-                format!("Saved secret-free bundle locally (Google Drive upload returned HTTP {st}: {err_txt})"),
+            let err_bytes = crate::net_security::read_bounded_response_bytes(resp, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            let err_txt = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "Google Drive upload returned HTTP {st}: {}",
+                err_txt.trim()
             ));
         }
     }
@@ -1736,10 +1837,13 @@ async fn run_google_drive_sync(
         }
         if !resp.status().is_success() {
             let st = resp.status();
-            let err_txt = resp.text().await.unwrap_or_default();
-            return Ok((
-                files + 1,
-                format!("Saved secret-free bundle locally (Google Drive create returned HTTP {st}: {err_txt})"),
+            let err_bytes = crate::net_security::read_bounded_response_bytes(resp, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            let err_txt = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "Google Drive create returned HTTP {st}: {}",
+                err_txt.trim()
             ));
         }
         let body_bytes = crate::net_security::read_bounded_response_bytes(
@@ -1773,6 +1877,7 @@ async fn restore_from_google_drive(
     state: &AppState,
     cfg: &StorageBackendConfig,
 ) -> Result<(usize, usize, usize), String> {
+    let _vault_guard = state.cloud_vault.lock_write().await;
     let Some(mut access_token) =
         crate::account_sync::load_fresh_google_drive_token(state, false).await
     else {
@@ -1872,7 +1977,26 @@ async fn restore_from_google_drive(
     let (bundle, _from_ver) = crate::account_sync::migrate_setup_sync_bundle(raw_bundle)?;
 
     let (restored_projects, restored_tasks, restored_infras, _restored_notes) =
-        merge_remote_sync_bundle(state, bundle);
+        merge_remote_sync_bundle_async(state, bundle).await;
+    Ok((restored_projects, restored_tasks, restored_infras))
+}
+
+async fn restore_from_cloud_vault(
+    state: &AppState,
+) -> Result<(usize, usize, usize), String> {
+    let _vault_guard = state.cloud_vault.lock_write().await;
+    let Some(provider) = state.cloud_vault.active_provider(state) else {
+        return Err("No cloud sync provider is registered for the configured CloudVault backend.".into());
+    };
+    let Some((bundle, rev)) = provider.pull_bundle(state).await? else {
+        return Err(format!(
+            "No MetroDeck sync bundle found in {}",
+            provider.display_name()
+        ));
+    };
+    let (restored_projects, restored_tasks, restored_infras, _restored_notes) =
+        merge_remote_sync_bundle_async(state, bundle).await;
+    state.cloud_vault.set_remote_revision(rev).await;
     Ok((restored_projects, restored_tasks, restored_infras))
 }
 
@@ -2056,12 +2180,14 @@ pub async fn auto_enable_google_drive_sync(
     }
 }
 
-/// Reset Google Drive auto-sync back to local when the user signs out or unlinks their Google account.
+/// Reset cloud vault / Google Drive auto-sync back to local when the user signs out or unlinks
+/// their Google account.
 pub fn disable_google_drive_sync_on_sign_out(state: &AppState) {
     let mut cfg = get_storage_config(state);
-    if cfg.backend == StorageBackendKind::GoogleDrive {
+    if cfg.backend.is_cloud_vault() {
         cfg.backend = StorageBackendKind::Local;
         cfg.auto_sync_enabled = false;
+        cfg.cloud_provider = None;
         cfg.google_drive_email = None;
         cfg.google_drive_file_id = None;
         cfg.updated_at = Utc::now();
@@ -2109,12 +2235,12 @@ pub fn mark_storage_dirty(reason: &str) {
     b.notify.notify_one();
 }
 
-fn compute_portable_fingerprint(state: &AppState) -> u64 {
+async fn compute_portable_fingerprint(state: &AppState) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
     let mut h = DefaultHasher::new();
-    let bundle = crate::account_sync::build_sync_bundle_pub(state);
+    let bundle = crate::account_sync::build_sync_bundle_pub_async(state).await;
     // Hash ONLY durable portable data (exclude volatile `exported_at`, `last_seen_at`, `health`
     // probe timestamps so background health polling never triggers redundant cloud uploads).
     let stable_infras: Vec<_> = bundle
@@ -2225,13 +2351,27 @@ async fn fetch_google_drive_modified_time(
         .map(String::from)
 }
 
+async fn fetch_cloud_vault_remote_revision(
+    state: &AppState,
+    cfg: &StorageBackendConfig,
+) -> Option<String> {
+    if cfg.backend == StorageBackendKind::GoogleDrive {
+        fetch_google_drive_modified_time(state, cfg).await
+    } else if cfg.backend.is_cloud_vault() {
+        let provider = state.cloud_vault.active_provider(state)?;
+        provider.stat_remote_revision(state).await.ok().flatten()
+    } else {
+        None
+    }
+}
+
 /// Spawns an event-driven, batched background storage sync worker:
 /// 1. Upgrades an already-linked Google account from `Local` -> `GoogleDrive` auto-sync on boot.
 /// 2. Coalesces rapid local mutations / drained offline command queues via `mark_storage_dirty`
 ///    into a single batched save (4s quiet debounce, 15s max burst wait, zero upload if fingerprint
 ///    didn't net-change, and safe exponential retry backoff if offline).
-/// 3. Performs a quiet remote `modifiedTime` check every 180s while idle so edits from Android
-///    pull in automatically without spamming Drive every minute.
+/// 3. Performs a quiet remote `modifiedTime` / revision check every 180s while idle so edits from
+///    Android pull in automatically without spamming Drive every minute.
 pub fn spawn_storage_auto_sync_watcher(state: AppState) {
     tokio::spawn(async move {
         // Boot-time upgrade: if Google OAuth is already linked with a vault token while storage
@@ -2253,10 +2393,10 @@ pub fn spawn_storage_auto_sync_watcher(state: AppState) {
         }
 
         let batcher = storage_batcher();
-        let mut last_fp = compute_portable_fingerprint(&state);
+        let mut last_fp = compute_portable_fingerprint(&state).await;
         let init_cfg = get_storage_config(&state);
-        let mut last_drive_mtime = if init_cfg.backend == StorageBackendKind::GoogleDrive {
-            fetch_google_drive_modified_time(&state, &init_cfg).await
+        let mut last_remote_rev = if init_cfg.backend.is_cloud_vault() {
+            fetch_cloud_vault_remote_revision(&state, &init_cfg).await
         } else {
             None
         };
@@ -2306,11 +2446,11 @@ pub fn spawn_storage_auto_sync_watcher(state: AppState) {
                 .swap(0, std::sync::atomic::Ordering::AcqRel);
             batcher.dirty.store(false, std::sync::atomic::Ordering::Release);
 
-            let fp = compute_portable_fingerprint(&state);
+            let fp = compute_portable_fingerprint(&state).await;
             let local_changed = fp != last_fp;
-            let remote_changed = if !local_changed && cfg.backend == StorageBackendKind::GoogleDrive {
-                let cur_mtime = fetch_google_drive_modified_time(&state, &cfg).await;
-                cur_mtime.is_some() && cur_mtime != last_drive_mtime
+            let remote_changed = if !local_changed && cfg.backend.is_cloud_vault() {
+                let cur_rev = fetch_cloud_vault_remote_revision(&state, &cfg).await;
+                cur_rev.is_some() && cur_rev != last_remote_rev
             } else {
                 false
             };
@@ -2323,9 +2463,10 @@ pub fn spawn_storage_auto_sync_watcher(state: AppState) {
                             batched_events,
                             "batched event-driven storage sync completed"
                         );
-                        last_fp = compute_portable_fingerprint(&state);
-                        if cfg.backend == StorageBackendKind::GoogleDrive {
-                            last_drive_mtime = fetch_google_drive_modified_time(&state, &cfg).await;
+                        last_fp = compute_portable_fingerprint(&state).await;
+                        if cfg.backend.is_cloud_vault() {
+                            last_remote_rev =
+                                fetch_cloud_vault_remote_revision(&state, &cfg).await;
                         }
                         retry_backoff_sec = 15;
                     }
@@ -2357,19 +2498,24 @@ pub fn spawn_storage_auto_sync_watcher(state: AppState) {
                 }
             } else if remote_changed {
                 // Remote-only edit (e.g. from Android): pull & merge cleanly without pushing back!
-                match restore_from_google_drive(&state, &cfg).await {
+                let restore_res = if cfg.backend == StorageBackendKind::GoogleDrive {
+                    restore_from_google_drive(&state, &cfg).await
+                } else {
+                    restore_from_cloud_vault(&state).await
+                };
+                match restore_res {
                     Ok((rp, rt, ri)) => {
                         tracing::info!(
                             restored_projects = rp,
                             restored_tasks = rt,
                             restored_infras = ri,
-                            "pulled remote Google Drive updates while idle"
+                            "pulled remote cloud vault updates while idle"
                         );
-                        last_fp = compute_portable_fingerprint(&state);
-                        last_drive_mtime = fetch_google_drive_modified_time(&state, &cfg).await;
+                        last_fp = compute_portable_fingerprint(&state).await;
+                        last_remote_rev = fetch_cloud_vault_remote_revision(&state, &cfg).await;
                     }
                     Err(err) => {
-                        tracing::debug!(%err, "idle Google Drive pull skipped");
+                        tracing::debug!(%err, "idle cloud vault pull skipped");
                     }
                 }
             }
@@ -2548,21 +2694,24 @@ pub async fn api_storage_restore(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let cfg = get_storage_config(&state);
-    let (projects, tasks, infras) = if cfg.backend == StorageBackendKind::GoogleDrive {
-        restore_from_google_drive(&state, &cfg)
-            .await
-            .map_err(|e| {
-                let expired = is_google_drive_session_expired_error(&e);
-                let status = if expired {
-                    StatusCode::UNAUTHORIZED
-                } else {
-                    StatusCode::BAD_REQUEST
-                };
-                (
-                    status,
-                    Json(json!({ "ok": false, "session_expired": expired, "error": e })),
-                )
-            })?
+    let (projects, tasks, infras) = if cfg.backend.is_cloud_vault() {
+        let res = if cfg.backend == StorageBackendKind::GoogleDrive {
+            restore_from_google_drive(&state, &cfg).await
+        } else {
+            restore_from_cloud_vault(&state).await
+        };
+        res.map_err(|e| {
+            let expired = is_google_drive_session_expired_error(&e);
+            let status = if expired {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(json!({ "ok": false, "session_expired": expired, "error": e })),
+            )
+        })?
     } else if cfg.backend == StorageBackendKind::HomelabPeer {
         let _ = run_homelab_peer_sync(&state, &cfg)
             .await
