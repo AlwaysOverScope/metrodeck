@@ -232,7 +232,9 @@ function makeId(prefix: string): string {
 }
 
 function validColor(c: unknown, fallback: BoardColor = 'amber'): BoardColor {
-  if (typeof c === 'string' && c in COLOR_MAP) return c as BoardColor;
+  if (typeof c === 'string' && Object.prototype.hasOwnProperty.call(COLOR_MAP, c)) {
+    return c as BoardColor;
+  }
   return fallback;
 }
 

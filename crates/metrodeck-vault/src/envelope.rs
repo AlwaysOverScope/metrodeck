@@ -152,14 +152,19 @@ pub fn merge_envelopes(
     };
 
     for r in remote {
+        // Enforce structural validity on ALL incoming envelopes (both new entries and overwrites).
+        if !is_structurally_valid_envelope(r) {
+            continue;
+        }
         match map.get(&r.entry_id) {
             None => {
                 map.insert(r.entry_id.clone(), r.clone());
                 report.updated_from_remote += 1;
             }
             Some(existing) => {
-                // Never allow a malformed or empty-ciphertext envelope to clobber a valid local envelope.
-                if is_structurally_valid_envelope(existing) && !is_structurally_valid_envelope(r) {
+                // Never allow an unauthenticated-timestamp legacy envelope (v < 3) to supersede
+                // a v3+ authenticated-metadata envelope (prevents v2->v3 rollback + timestamp forgery).
+                if existing.version >= 3 && r.version < 3 {
                     continue;
                 }
                 let remote_wins = r.updated_at > existing.updated_at
@@ -192,12 +197,19 @@ pub fn merge_envelopes_verified(
 ) -> (Vec<EncryptedVaultEntry>, MergeReport) {
     let verified_remote: Vec<EncryptedVaultEntry> = remote
         .iter()
-        .filter(|env| match verifier.open_entry(env) {
-            Ok(mut pt) => {
-                pt.zeroize();
-                true
+        .filter(|env| {
+            // Require v3+ envelopes with authenticated metadata AAD in verified sync
+            // so legacy v2 envelopes with unauthenticated timestamps can never supersede v3 secrets.
+            if env.version < 3 || !is_structurally_valid_envelope(env) {
+                return false;
             }
-            Err(_) => false,
+            match verifier.open_entry(env) {
+                Ok(mut pt) => {
+                    pt.zeroize();
+                    true
+                }
+                Err(_) => false,
+            }
         })
         .cloned()
         .collect();

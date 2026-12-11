@@ -71,6 +71,19 @@ test('MainActivity.kt exposes MetroDeckAndroid bridge, Chrome Custom Tabs, and d
     /try\s*\{[\s\S]*?WebViewCompat\.addDocumentStartJavaScript/.test(kt),
     'WebViewCompat.addDocumentStartJavaScript must be guarded by try/catch so OEM WebViews cannot crash launch'
   );
+  // UI-R5-M2: Reject non-default ports on tauri.localhost and fail closed if bridge token was not enforced
+  assert.ok(
+    kt.includes('if (uri.port != -1) return false'),
+    'isTrustedUrl must assert uri.port == -1 so https://tauri.localhost:8443 is rejected'
+  );
+  assert.ok(
+    kt.includes('if (!bridgeTokenEnforced) return false'),
+    'isAuthorizedBridgeCall must fail closed when bridgeTokenEnforced is false'
+  );
+  assert.ok(
+    !kt.includes('if (!bridgeTokenEnforced) return true'),
+    'isAuthorizedBridgeCall must never fail open when bridgeTokenEnforced is false'
+  );
 });
 
 test('AndroidManifest.xml registers metrodeck:// deep link, singleTask, and LiveStatusService', () => {

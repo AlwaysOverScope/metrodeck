@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue';
+import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { openExternalUrl } from '@/services/tauriBridge';
 import { useSettingsStore } from '@/stores/settings';
 import {
   detectMermaidDiagramKind,
   extractMermaidSvgDimensions,
   renderMermaidToSvg,
 } from '@/utils/mermaidRenderer';
+import { safeHttpUrl } from '@/utils/urlSafety';
 import {
   clampMermaidZoom,
   computeMermaidCenteredViewport,
@@ -296,6 +299,28 @@ function closeExpanded() {
   expanded.value = false;
 }
 
+/**
+ * Intercept every `<a>` click inside rendered Mermaid SVGs (inline and fullscreen modal)
+ * so Mermaid `click` directives can never trigger a `_self` WebView navigation hijack.
+ */
+function handleSvgLinkClick(ev: MouseEvent) {
+  const target = ev.target as Element | null;
+  const anchor = target?.closest?.('a') as Element | null;
+  if (!anchor) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const rawHref =
+    anchor.getAttribute('href') ??
+    anchor.getAttribute('xlink:href') ??
+    anchor.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+  const safe = safeHttpUrl(rawHref);
+  if (!safe) return;
+  if (isAndroidNativeApp()) {
+    openAuthBrowser(safe);
+  } else {
+    void openExternalUrl(safe);
+  }
+}
 function onWindowKeydown(ev: KeyboardEvent) {
   if (!expanded.value) return;
   if (ev.key === 'Escape') {
@@ -446,6 +471,7 @@ onUnmounted(() => {
           class="ae-mmd-stage-svg"
           :class="{ 'ae-mmd-stage-svg--scaled': inlineZoom !== 1 }"
           :style="inlineCanvasStyle"
+          @click="handleSvgLinkClick"
           v-html="svgHtml"
         />
       </div>
@@ -562,6 +588,7 @@ onUnmounted(() => {
             ref="modalCanvasRef"
             class="ae-mmd-modal-svg"
             :style="modalSvgTransformStyle"
+            @click="handleSvgLinkClick"
             v-html="svgHtml"
           />
         </div>

@@ -1368,39 +1368,121 @@ pub async fn api_sign_out(State(state): State<AppState>) -> ApiResult<Value> {
     })))
 }
 
+fn is_loopback_url_host(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare == "localhost" || bare.ends_with(".localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Security (SRV-R5-H3): Pre-validate OIDC/OAuth outbound URLs before passing them to `reqwest`
+/// (since `hyper-util` skips custom DNS resolvers for literal IP URLs). Rejects metadata/link-local
+/// IPs unconditionally and prevents non-loopback issuers from steering discovery to loopback hosts.
+fn validate_oauth_endpoint_url(
+    label: &str,
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    crate::extensions::validate_outbound_http_url(trimmed, &[])
+        .map_err(|e| format!("invalid {label}: {e}"))?;
+    if !allow_loopback && is_loopback_url_host(trimmed) {
+        return Err(format!(
+            "invalid {label}: loopback endpoint is not permitted for non-loopback issuer"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn discover_oidc_endpoints(
     issuer: &str,
-) -> (String, String, Option<String>) {
-    let base = issuer.trim_end_matches('/');
+) -> Result<(String, String, Option<String>), String> {
+    let base = issuer.trim().trim_end_matches('/');
+    let issuer_is_loopback = is_loopback_url_host(base);
+    validate_oauth_endpoint_url("oidc_issuer_url", base, issuer_is_loopback)?;
+
     let well_known = format!("{base}/.well-known/openid-configuration");
+    validate_oauth_endpoint_url("oidc_discovery_url", &well_known, issuer_is_loopback)?;
+
     if let Ok(client) =
         crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
     {
         if let Ok(resp) = client.get(&well_known).send().await {
-            if let Ok(doc) = resp.json::<Value>().await {
-                let auth_ep = doc
-                    .get("authorization_endpoint")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("{base}/authorize"));
-                let tok_ep = doc
-                    .get("token_endpoint")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("{base}/oauth/token"));
-                let ui_ep = doc
-                    .get("userinfo_endpoint")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                return (auth_ep, tok_ep, ui_ep);
+            if resp.status().is_success() {
+                if let Ok(bytes) =
+                    crate::net_security::read_bounded_response_bytes(resp, 256 * 1024).await
+                {
+                    if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+                        let raw_auth_ep = doc
+                            .get("authorization_endpoint")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("{base}/authorize"));
+                        let raw_tok_ep = doc
+                            .get("token_endpoint")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("{base}/oauth/token"));
+                        let raw_ui_ep = doc
+                            .get("userinfo_endpoint")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+
+                        let auth_ep = validate_oauth_endpoint_url(
+                            "authorization_endpoint",
+                            &raw_auth_ep,
+                            issuer_is_loopback,
+                        )?;
+                        let tok_ep = validate_oauth_endpoint_url(
+                            "token_endpoint",
+                            &raw_tok_ep,
+                            issuer_is_loopback,
+                        )?;
+                        let ui_ep = match raw_ui_ep {
+                            Some(ref u) if !u.trim().is_empty() => Some(
+                                validate_oauth_endpoint_url(
+                                    "userinfo_endpoint",
+                                    u,
+                                    issuer_is_loopback,
+                                )?,
+                            ),
+                            _ => None,
+                        };
+                        return Ok((auth_ep, tok_ep, ui_ep));
+                    }
+                }
             }
         }
     }
-    (
-        format!("{base}/authorize"),
-        format!("{base}/oauth/token"),
-        Some(format!("{base}/userinfo")),
-    )
+
+    let auth_ep = validate_oauth_endpoint_url(
+        "authorization_endpoint",
+        &format!("{base}/authorize"),
+        issuer_is_loopback,
+    )?;
+    let tok_ep = validate_oauth_endpoint_url(
+        "token_endpoint",
+        &format!("{base}/oauth/token"),
+        issuer_is_loopback,
+    )?;
+    let ui_ep = validate_oauth_endpoint_url(
+        "userinfo_endpoint",
+        &format!("{base}/userinfo"),
+        issuer_is_loopback,
+    )?;
+    Ok((auth_ep, tok_ep, Some(ui_ep)))
 }
 
 async fn exchange_oauth_code_for_tokens(
@@ -1412,8 +1494,11 @@ async fn exchange_oauth_code_for_tokens(
             .map_err(|e| format!("http client init: {e}"))?;
 
     let resp = if let Some(ref broker) = pending.broker_url {
+        let exchange_url = format!("{broker}/v1/oauth/{}/exchange", pending.provider.as_str());
+        crate::extensions::validate_outbound_http_url(&exchange_url, &[])
+            .map_err(|e| format!("blocked auth broker exchange URL: {e}"))?;
         client
-            .post(format!("{broker}/v1/oauth/{}/exchange", pending.provider.as_str()))
+            .post(&exchange_url)
             .header("Accept", "application/json")
             .header("User-Agent", "metrodeck-daemon")
             .json(&json!({
@@ -1424,6 +1509,8 @@ async fn exchange_oauth_code_for_tokens(
             .await
             .map_err(|e| format!("auth broker exchange failed: {e}"))?
     } else {
+        crate::extensions::validate_outbound_http_url(&pending.token_endpoint, &[])
+            .map_err(|e| format!("blocked token_endpoint URL: {e}"))?;
         let mut form: Vec<(&str, String)> = vec![
             ("grant_type", "authorization_code".into()),
             ("code", code.to_string()),
@@ -1447,19 +1534,28 @@ async fn exchange_oauth_code_for_tokens(
     };
 
     let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
-    let val: Value = serde_json::from_str(&body_text)
-        .map_err(|_| format!("provider token endpoint returned HTTP {status}: {body_text}"))?;
+    // Security (SRV-R5-H3): Enforce bounded response reading and truncate error snippets so
+    // an upstream token endpoint can never OOM the daemon or reflect unbounded response bodies.
+    let body_bytes = crate::net_security::read_bounded_response_bytes(resp, 256 * 1024)
+        .await
+        .map_err(|e| format!("token endpoint response rejected: {e}"))?;
+    let body_text = String::from_utf8_lossy(&body_bytes);
+    let body_snippet: String = body_text.trim().chars().take(256).collect();
+    let val: Value = serde_json::from_slice(&body_bytes)
+        .map_err(|_| format!("provider token endpoint returned HTTP {status}: {body_snippet}"))?;
 
     if !status.is_success() || val.get("error").is_some() {
         let err_code = val
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("token_exchange_failed");
-        let err_desc = val
+        let err_desc: String = val
             .get("error_description")
             .and_then(|v| v.as_str())
-            .unwrap_or(&body_text);
+            .unwrap_or(&body_snippet)
+            .chars()
+            .take(256)
+            .collect();
         return Err(format!("{err_code}: {err_desc}"));
     }
 
@@ -1521,51 +1617,59 @@ async fn fetch_verified_oauth_identity(
     };
 
     if let Some(ref ui_ep) = pending.userinfo_endpoint {
-        if let Ok(resp) = client
-            .get(ui_ep)
-            .bearer_auth(&tokens.access_token)
-            .header("Accept", "application/json")
-            .header("User-Agent", "metrodeck-daemon")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<Value>().await {
-                    if let Some(sub) = val
-                        .get("sub")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                        .or_else(|| val.get("id").and_then(|v| v.as_u64()).map(|n| n.to_string()))
-                        .or_else(|| val.get("id").and_then(|v| v.as_str()).map(String::from))
+        if crate::extensions::validate_outbound_http_url(ui_ep, &[]).is_ok() {
+            if let Ok(resp) = client
+                .get(ui_ep)
+                .bearer_auth(&tokens.access_token)
+                .header("Accept", "application/json")
+                .header("User-Agent", "metrodeck-daemon")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(bytes) =
+                        crate::net_security::read_bounded_response_bytes(resp, 256 * 1024).await
                     {
-                        id.subject = Some(sub);
-                    }
-                    if let Some(em) = val
-                        .get("email")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        id.email = Some(em.to_string());
-                    }
-                    if let Some(name) = val
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| val.get("login").and_then(|v| v.as_str()))
-                        .or_else(|| val.get("username").and_then(|v| v.as_str()))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        id.display_name = Some(name.to_string());
-                    }
-                    if let Some(pic) = val
-                        .get("picture")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| val.get("avatar_url").and_then(|v| v.as_str()))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        id.avatar_url = Some(pic.to_string());
+                        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                            if let Some(sub) = val
+                                .get("sub")
+                                .and_then(|v| v.as_str())
+                                .map(String::from)
+                                .or_else(|| {
+                                    val.get("id").and_then(|v| v.as_u64()).map(|n| n.to_string())
+                                })
+                                .or_else(|| val.get("id").and_then(|v| v.as_str()).map(String::from))
+                            {
+                                id.subject = Some(sub);
+                            }
+                            if let Some(em) = val
+                                .get("email")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                id.email = Some(em.to_string());
+                            }
+                            if let Some(name) = val
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| val.get("login").and_then(|v| v.as_str()))
+                                .or_else(|| val.get("username").and_then(|v| v.as_str()))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                id.display_name = Some(name.to_string());
+                            }
+                            if let Some(pic) = val
+                                .get("picture")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| val.get("avatar_url").and_then(|v| v.as_str()))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                id.avatar_url = Some(pic.to_string());
+                            }
+                        }
                     }
                 }
             }
@@ -1665,6 +1769,8 @@ pub async fn api_start_oauth_link(
 
     let (auth_url, token_endpoint, userinfo_endpoint, resolved_issuer) =
         if let Some(ref broker) = broker_url_opt {
+            crate::extensions::validate_outbound_http_url(broker, &[])
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid auth_broker_url: {e}")))?;
             let url = format!(
                 "{broker}/v1/oauth/{}/start?redirect_to={}&code_challenge={}&state={}",
                 req.provider.as_str(),
@@ -1733,7 +1839,11 @@ pub async fn api_start_oauth_link(
                 SyncIdentityProvider::Oidc => {
                     let issuer = resolve_oidc_issuer(&state, req.oidc_issuer_url.as_deref())
                         .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "OIDC Issuer URL is required"))?;
-                    let (auth_ep, tok_ep, ui_ep) = discover_oidc_endpoints(&issuer).await;
+                    // Security (SRV-R5-H3): Always validate `oidc_issuer_url` (even when
+                    // `save_client_config == false`) and all discovered OIDC endpoints!
+                    let (auth_ep, tok_ep, ui_ep) = discover_oidc_endpoints(&issuer)
+                        .await
+                        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
                     let sep = if auth_ep.contains('?') { '&' } else { '?' };
                     let url = format!(
                         "{auth_ep}{sep}client_id={}&redirect_uri={}&response_type=code&scope=openid%20profile%20email&code_challenge={}&code_challenge_method=S256&state={}",
@@ -2244,5 +2354,77 @@ mod tests {
         assert!(!body.contains("<img "));
         assert!(body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(body.contains("&lt;img src=x onerror=alert(2)&gt;"));
+    }
+
+    #[tokio::test]
+    async fn oidc_discovery_rejects_literal_metadata_ips_and_poisoned_discovered_endpoints() {
+        use axum::routing::get;
+
+        // 1. Direct literal cloud metadata issuers MUST be rejected even with save_client_config=false
+        for bad_issuer in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/oidc",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "https://[fd00:ec2::254]/oidc",
+            "http://100.100.100.200/latest",
+            "http://metadata.google.internal/computeMetadata/v1",
+        ] {
+            assert!(
+                discover_oidc_endpoints(bad_issuer).await.is_err(),
+                "discover_oidc_endpoints must reject metadata issuer {bad_issuer}"
+            );
+        }
+
+        // 2. api_start_oauth_link with save_client_config=false must reject metadata issuer with 400
+        let tmp = std::env::temp_dir().join(format!("ae-oidc-ssrf-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let res = api_start_oauth_link(
+            State(state),
+            Json(StartOAuthLinkRequest {
+                provider: SyncIdentityProvider::Oidc,
+                client_id: Some("cid-1".into()),
+                client_secret: None,
+                oidc_issuer_url: Some("http://169.254.169.254/latest/meta-data".into()),
+                redirect_base_url: None,
+                mobile_redirect_uri: None,
+                save_client_config: false,
+                open_host_browser: false,
+            }),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // 3. Local mock OIDC discovery document returning a metadata IP for token_endpoint/userinfo_endpoint
+        //    MUST be rejected (SRV-R5-H3)!
+        let mock_oidc = axum::Router::new().route(
+            "/.well-known/openid-configuration",
+            get(|| async {
+                Json(json!({
+                    "authorization_endpoint": "https://idp.example.com/authorize",
+                    "token_endpoint": "http://169.254.169.254/latest/meta-data/iam",
+                    "userinfo_endpoint": "http://[fd00:ec2::254]/latest/meta-data"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_oidc).await;
+        });
+
+        let disc_res = discover_oidc_endpoints(&format!("http://{addr}")).await;
+        srv.abort();
+        assert!(
+            disc_res.is_err(),
+            "poisoned discovery doc pointing token_endpoint at 169.254.169.254 must fail: {disc_res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

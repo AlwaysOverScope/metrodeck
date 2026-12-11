@@ -175,7 +175,7 @@ class MainActivity : TauriActivity() {
                 bridgeTokenEnforced = true
             } catch (_: Throwable) {
                 // Never crash Activity startup if an OEM WebView rejects document-start scripts;
-                // top-level origin validation (`isTrustedTopLevelOrigin`) still guards every call.
+                // sensitive bridge operations fail closed when the per-launch token is not enforced.
                 bridgeTokenEnforced = false
             }
         }
@@ -195,6 +195,8 @@ class MainActivity : TauriActivity() {
         val scheme = uri.scheme?.lowercase() ?: return false
         val host = uri.host?.lowercase() ?: return false
         if (host != "tauri.localhost") return false
+        if (uri.port != -1) return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
         return scheme == "https" || scheme == "http" || scheme == "tauri"
     }
 
@@ -221,7 +223,8 @@ class MainActivity : TauriActivity() {
 
     private fun isAuthorizedBridgeCall(token: String?): Boolean {
         if (!isTrustedTopLevelOrigin()) return false
-        if (!bridgeTokenEnforced) return true
+        // Fail closed if DOCUMENT_START_SCRIPT could not inject the per-launch bridge token.
+        if (!bridgeTokenEnforced) return false
         val provided = token ?: return false
         return MessageDigest.isEqual(
             provided.toByteArray(Charsets.UTF_8),
