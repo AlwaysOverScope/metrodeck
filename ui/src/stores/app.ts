@@ -148,6 +148,7 @@ import {
 } from '@/services/authBroker';
 import { APP_VERSION } from '@/services/version';
 import { safeVsCodeUri } from '@/utils/urlSafety';
+import { shouldRefreshDaemonBeforeDesktopUpdate } from '@/utils/updateAction';
 import {
   clearAllDeviceSessions,
   clearCloudSyncSession,
@@ -5231,7 +5232,9 @@ export const useAppStore = defineStore('app', () => {
   const systemUpdateStatus = ref<SystemUpdateStatusResponse | null>(null);
   const desktopAppUpdate = ref<DesktopAppUpdateStatus | null>(null);
   let lastDesktopUpdateCheckMs = 0;
+  let lastDaemonNudgeCheckMs = 0;
   const DESKTOP_UPDATE_CACHE_MS = 5 * 60 * 1000;
+  const DAEMON_NUDGE_COOLDOWN_MS = 60 * 1000;
   const checkingUpdates = ref(false);
   /**
    * This session has started an update or restart and is about to be replaced.
@@ -5283,6 +5286,22 @@ export const useAppStore = defineStore('app', () => {
     return Boolean(dv && dv !== APP_VERSION);
   });
 
+  async function syncDaemonUpdateCheck(): Promise<SystemUpdateStatusResponse | null> {
+    if (settings.simulatedOffline) return null;
+    try {
+      const daemonRes = await api.checkForUpdates();
+      const merged: SystemUpdateStatusResponse = {
+        ...daemonRes,
+        last_check: daemonRes.check ?? daemonRes.last_check ?? null,
+      };
+      systemUpdateStatus.value = merged;
+      lastDaemonNudgeCheckMs = Date.now();
+      return merged;
+    } catch {
+      return systemUpdateStatus.value;
+    }
+  }
+
   async function refreshDesktopAppUpdate(force = false): Promise<DesktopAppUpdateStatus | null> {
     if (settings.simulatedOffline || !isTauriRuntime() || isAndroidNativeApp()) return null;
     const now = Date.now();
@@ -5296,6 +5315,21 @@ export const useAppStore = defineStore('app', () => {
       if (res) {
         desktopAppUpdate.value = res;
         lastDesktopUpdateCheckMs = Date.now();
+        // If Desktop saw a newer release before the connected daemon's cached `last_check` did,
+        // nudge the daemon to check GitHub too so pressing Update upgrades the daemon FIRST.
+        if (
+          res.update_available &&
+          Date.now() - lastDaemonNudgeCheckMs >= DAEMON_NUDGE_COOLDOWN_MS &&
+          shouldRefreshDaemonBeforeDesktopUpdate({
+            daemonVersion: daemonVersion.value,
+            daemonUpdateAvailable: daemonUpdateAvailable.value,
+            desktopAvailableVersion: res.available_version,
+            isBranchChannel: isBranchUpdateChannel.value,
+          })
+        ) {
+          lastDaemonNudgeCheckMs = Date.now();
+          void syncDaemonUpdateCheck();
+        }
       }
       return res;
     } catch {
@@ -6752,6 +6786,7 @@ export const useAppStore = defineStore('app', () => {
     updateAvailable,
     versionMismatch,
     refreshUpdateStatus,
+    syncDaemonUpdateCheck,
     refreshDesktopAppUpdate,
     applyDesktopAppUpdate,
     checkForUpdates,
