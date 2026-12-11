@@ -414,11 +414,20 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
+  let savingState = false;
+  let saveStatePending = false;
+
   function scheduleSaveState() {
     const pid = projectId.value;
     persistStateLocally(pid, state.value);
     if (saveStateTimer) clearTimeout(saveStateTimer);
     saveStateTimer = setTimeout(async () => {
+      saveStateTimer = null;
+      if (savingState) {
+        saveStatePending = true;
+        return;
+      }
+      savingState = true;
       const snapshot = JSON.parse(JSON.stringify(state.value)) as SpecFlowState;
       try {
         const saved = await pushSpecFlowStateWithReconcile(pid, snapshot);
@@ -437,6 +446,12 @@ export const useSpecFlowStore = defineStore('specflow', () => {
             attempts: 0,
           });
           void refreshPendingOutboxCount();
+        }
+      } finally {
+        savingState = false;
+        if (saveStatePending) {
+          saveStatePending = false;
+          scheduleSaveState();
         }
       }
     }, 350);
@@ -978,6 +993,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       clearTimeout(saveContentTimer);
       saveContentTimer = null;
     }
+    if (savingFile.value) {
+      // Another write is already in flight; re-schedule so we never fire two concurrent PUTs with the same baseVersion.
+      scheduleActiveContentSave();
+      return;
+    }
     const path = activeSpecPath.value;
     if (!path || !contentDirty.value) return;
     const pid = projectId.value;
@@ -1095,6 +1115,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     if (saveContextTimer) {
       clearTimeout(saveContextTimer);
       saveContextTimer = null;
+    }
+    if (savingContext.value) {
+      scheduleActiveContextSave();
+      return;
     }
     const path = activeSpecPath.value;
     if (!path || !contextDirty.value) return;
@@ -1380,7 +1404,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         ? JSON.stringify({ version: 1, viewport: { x: 24, y: 24, zoom: 1 }, nodes: [], connectors: [], strokes: [] }, null, 2)
         : `# ${base}\n\n`);
 
-    await app.notesWriteFile(relPath, content, projectId.value);
+    const created = await app.notesWriteFile(relPath, content, projectId.value);
+    if (typeof created?.version_count === 'number') {
+      versionCountByPath.value[relPath] = created.version_count;
+    }
+    baseContentByPath.value[relPath] = content;
     ensureSpecMeta(relPath);
     if (opts?.folder) collapsedFolders.value[opts.folder] = false;
     scheduleSaveState();

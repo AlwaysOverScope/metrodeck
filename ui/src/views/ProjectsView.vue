@@ -1391,6 +1391,16 @@ function syncSelectionFromDom(e?: MouseEvent) {
   const container = pageRef.value;
   const sel = window.getSelection();
   if (sel && !sel.isCollapsed && container) {
+    const anchorEl =
+      sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement;
+    const focusEl =
+      sel.focusNode instanceof Element ? sel.focusNode : sel.focusNode?.parentElement;
+    if (
+      anchorEl?.closest('.ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal') ||
+      focusEl?.closest('.ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal')
+    ) {
+      return;
+    }
     const inContainer =
       (sel.anchorNode && container.contains(sel.anchorNode)) ||
       (sel.focusNode && container.contains(sel.focusNode));
@@ -2829,6 +2839,12 @@ async function copyActiveFilePath() {
 function handleGlobalKeydown(e: KeyboardEvent) {
   const isMod = e.metaKey || e.ctrlKey;
   const activeEl = document.activeElement as HTMLElement | null;
+  if (
+    activeEl?.closest('.ae-ed-canvas-card, .ae-ed-canvas-modal') ||
+    document.querySelector('.ae-ed-canvas-modal, .board-stage--active')
+  ) {
+    return;
+  }
   const isFormInput =
     activeEl?.tagName === 'INPUT' ||
     Boolean(activeEl?.closest('.ae-modal, .vault-create-form, .quick-note-form'));
