@@ -4907,10 +4907,42 @@ export const useAppStore = defineStore('app', () => {
       return { ok: Boolean(live?.online), infra: updated };
     }
     const res = await api.probeManagedInfra(id);
+    const daemonReportedHealthy = Boolean(res.ok && res.infra.health !== 'offline');
+    if (!daemonReportedHealthy) {
+      // Fallback: if the connected daemon couldn't reach this Machine (e.g. different subnet
+      // or older daemon), race LAN + Tailscale endpoints directly from this client as well.
+      const directLive = await resolveLiveEndpointForInfra(res.infra, true).catch(() => null);
+      if (directLive?.online) {
+        const patched: ManagedInfraSpec = {
+          ...res.infra,
+          health: 'healthy',
+          version: directLive.version ?? res.infra.version,
+          last_seen_at: new Date().toISOString(),
+        };
+        managedInfras.value = managedInfras.value.map((m) => (m.id === id ? patched : m));
+        addToast(
+          'success',
+          `Probed ${patched.name}`,
+          `Online via ${directLive.kind.toUpperCase()} (${directLive.latencyMs}ms)${patched.version ? ` • v${patched.version}` : ''}`
+        );
+        return { ...res, ok: true, infra: patched };
+      }
+    }
+    const routeHint = res.probed_endpoint
+      ? (() => {
+          try {
+            return ` • ${new URL(res.probed_endpoint).host}`;
+          } catch {
+            return '';
+          }
+        })()
+      : '';
     addToast(
-      res.ok ? 'success' : 'warning',
+      daemonReportedHealthy ? 'success' : 'warning',
       `Probed ${res.infra.name}`,
-      `Health: ${res.infra.health}${res.infra.version ? ` • v${res.infra.version}` : ''}${res.update_recommended ? ' • Update available' : ''}`
+      daemonReportedHealthy
+        ? `Health: ${res.infra.health}${routeHint}${res.infra.version ? ` • v${res.infra.version}` : ''}${res.update_recommended ? ' • Update available' : ''}`
+        : `Health: ${res.infra.health}${res.probe_error ? ` • ${res.probe_error}` : ' • Unreachable over Tailscale and LAN'}`
     );
     await refreshAll(true);
     return res;
