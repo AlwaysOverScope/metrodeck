@@ -254,3 +254,94 @@ export function shouldIgnoreProgrammaticScrollEvent(params: {
  * (mobile navigation & Desktop Work <-> Dashboard/Config switches).
  */
 export const sessionScrollStore = new ChatScrollStore();
+
+/**
+ * The "is the reader at the bottom" state machine.
+ *
+ * Extracted from the scroll handler because every recurrence of "the chat jumped" has come back
+ * to this transition, and inline in a view it could not be tested. The inputs are deliberately
+ * plain numbers: no DOM, no refs.
+ *
+ * The defect it was extracted to fix: `clientHeight` was never carried between events, so a
+ * scroll event caused by the VIEWPORT changing size was indistinguishable from the reader
+ * scrolling. Growing the composer by a line shrinks the stream's viewport, and the browser then
+ * clamps `scrollTop` — which arrives as a scroll event moving "up", unpins the view, raises the
+ * jump-to-bottom pill, and suppresses auto-scroll for the next 400ms. Nobody scrolled.
+ */
+export interface NearBottomInput {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  /** `scrollTop` and `clientHeight` as of the previous scroll event. */
+  prevScrollTop: number;
+  prevClientHeight: number;
+  /** Highest `scrollTop` seen since the view was last pinned, for touch-inertia detection. */
+  peakScrollTop: number;
+  wasNearBottom: boolean;
+  isTouching: boolean;
+  touchDraggedUp: boolean;
+  scrolledUpAtMs: number;
+  nowMs: number;
+}
+
+export interface NearBottomState {
+  nearBottom: boolean;
+  peakScrollTop: number;
+  scrolledUpAtMs: number;
+  /**
+   * The reader deliberately moved away from the bottom. The caller saves the position on this,
+   * so it must never be true for a layout artefact.
+   */
+  sawScrollUp: boolean;
+  /** This event came from the viewport resizing, so it carries no intent either way. */
+  viewportResized: boolean;
+}
+
+export function nextNearBottomState(input: NearBottomInput): NearBottomState {
+  const maxScroll = Math.max(0, input.scrollHeight - input.clientHeight);
+  const top = Math.max(0, Math.min(input.scrollTop, maxScroll));
+  const dist = Math.max(0, maxScroll - top);
+
+  // A viewport-size change moves `maxScroll`, and with it every number this decision rests on —
+  // including the peak, which is a `scrollTop` and means something different at a new height.
+  // So: carry the pinned state through untouched and rebase the peak. Deciding either way here
+  // is what produced the phantom "scrolled up" when the composer grew a line.
+  if (input.clientHeight !== input.prevClientHeight) {
+    return {
+      nearBottom: input.wasNearBottom,
+      peakScrollTop: top,
+      scrolledUpAtMs: input.scrolledUpAtMs,
+      sawScrollUp: false,
+      viewportResized: true,
+    };
+  }
+
+  const movedDown = top > input.prevScrollTop + 0.5;
+  const peak = Math.max(input.peakScrollTop, top);
+  const movedUp = top < peak - 2 || (input.isTouching && input.touchDraggedUp);
+
+  if (movedUp && dist > 2) {
+    return {
+      nearBottom: false,
+      peakScrollTop: peak,
+      scrolledUpAtMs: input.nowMs,
+      sawScrollUp: true,
+      viewportResized: false,
+    };
+  }
+
+  const recentlyScrolledUp = input.nowMs - input.scrolledUpAtMs < 400;
+  const nearBottom = input.wasNearBottom
+    ? !recentlyScrolledUp && !input.touchDraggedUp && dist <= NEAR_BOTTOM_PX
+    : !input.touchDraggedUp &&
+      ((movedDown && dist <= 8) || (!recentlyScrolledUp && dist <= REPIN_BOTTOM_PX));
+
+  return {
+    nearBottom,
+    // Re-pinning resets the high-water mark, so a later drag is measured from here.
+    peakScrollTop: nearBottom ? top : peak,
+    scrolledUpAtMs: nearBottom && movedDown && dist <= 8 ? 0 : input.scrolledUpAtMs,
+    sawScrollUp: false,
+    viewportResized: false,
+  };
+}

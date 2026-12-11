@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ChatScrollStore,
+  nextNearBottomState,
   shouldAutoScrollOnUpdate,
   shouldIgnoreProgrammaticScrollEvent,
 } from '../src/utils/chatScroll.ts';
@@ -366,4 +367,151 @@ test('capturing without an anchor keeps the plain snapshot shape', () => {
   });
   assert.equal(snap?.anchorTurnId, undefined);
   assert.equal(snap?.anchorOffset, undefined);
+});
+
+/**
+ * The near-bottom state machine.
+ *
+ * Extracted from the scroll handler because every recurrence of "the chat jumped" traced back to
+ * this transition, and inline in a 17k-line view it could not be tested at all.
+ */
+
+const PINNED = {
+  scrollTop: 9300,
+  scrollHeight: 10000,
+  clientHeight: 700,
+  prevScrollTop: 9300,
+  prevClientHeight: 700,
+  peakScrollTop: 9300,
+  wasNearBottom: true,
+  isTouching: false,
+  touchDraggedUp: false,
+  scrolledUpAtMs: 0,
+  nowMs: 1_000_000,
+};
+
+// ── the reported bug ────────────────────────────────────────────────────────
+
+test('growing the composer does not look like scrolling up', () => {
+  // A taller composer shrinks the stream's viewport, `maxScroll` grows, and the browser clamps
+  // `scrollTop` — arriving as a scroll event that moved "up". That unpinned the chat, raised the
+  // jump-to-bottom pill, and suppressed auto-scroll for 400ms. Nobody scrolled.
+  const next = nextNearBottomState({
+    ...PINNED,
+    clientHeight: 678, // one line of composer
+    scrollTop: 9300,
+  });
+  assert.equal(next.nearBottom, true, 'still pinned');
+  assert.equal(next.sawScrollUp, false, 'nothing to save — there was no intent');
+  assert.equal(next.viewportResized, true);
+});
+
+test('shrinking the composer does not look like scrolling up either', () => {
+  // The other direction clamps `scrollTop` DOWN, which is even more convincingly "upward".
+  const next = nextNearBottomState({
+    ...PINNED,
+    clientHeight: 722,
+    scrollTop: 9278,
+  });
+  assert.equal(next.nearBottom, true);
+  assert.equal(next.sawScrollUp, false);
+});
+
+test('a resize does not resurrect a position the reader had left', () => {
+  // Carried through in both directions: a resize is not a reason to re-pin either.
+  const next = nextNearBottomState({
+    ...PINNED,
+    wasNearBottom: false,
+    clientHeight: 500,
+  });
+  assert.equal(next.nearBottom, false);
+  assert.equal(next.viewportResized, true);
+});
+
+test('a resize rebases the peak, which is meaningless at a new height', () => {
+  // The peak is a `scrollTop`, so it has to be re-anchored or the next real event is measured
+  // against a number from a viewport that no longer exists.
+  const next = nextNearBottomState({ ...PINNED, clientHeight: 400, scrollTop: 9000 });
+  assert.equal(next.peakScrollTop, 9000);
+});
+
+test('a resize preserves when the reader last scrolled up', () => {
+  // Clearing it would let auto-scroll fire during the 400ms grace the reader is owed.
+  const next = nextNearBottomState({
+    ...PINNED,
+    scrolledUpAtMs: 999_900,
+    clientHeight: 678,
+  });
+  assert.equal(next.scrolledUpAtMs, 999_900);
+});
+
+// ── the behaviour that must survive ─────────────────────────────────────────
+
+test('scrolling up unpins and is recorded as intent', () => {
+  const next = nextNearBottomState({ ...PINNED, scrollTop: 4000 });
+  assert.equal(next.nearBottom, false);
+  assert.equal(next.sawScrollUp, true, 'the caller saves the position on this');
+  assert.equal(next.scrolledUpAtMs, PINNED.nowMs);
+});
+
+test('staying at the bottom stays pinned', () => {
+  const next = nextNearBottomState(PINNED);
+  assert.equal(next.nearBottom, true);
+  assert.equal(next.sawScrollUp, false);
+});
+
+test('drifting just past the near-bottom band unpins', () => {
+  // 36px is the band; at 9300 of 9300 max, dropping scrollHeight shifts dist without a move.
+  const next = nextNearBottomState({ ...PINNED, scrollHeight: 10_100, prevScrollTop: 9300 });
+  assert.equal(next.nearBottom, false);
+});
+
+test('returning to the very bottom re-pins, but drifting near it does not', () => {
+  const unpinned = { ...PINNED, wasNearBottom: false, peakScrollTop: 9300 };
+  // Deliberately back at the edge.
+  assert.equal(
+    nextNearBottomState({ ...unpinned, prevScrollTop: 9280, scrollTop: 9300 }).nearBottom,
+    true
+  );
+  // Close, but not a deliberate return — stays unpinned so the feed does not yank.
+  assert.equal(
+    nextNearBottomState({ ...unpinned, prevScrollTop: 9270, scrollTop: 9275 }).nearBottom,
+    false
+  );
+});
+
+test('re-pinning rebases the peak to where the reader actually is', () => {
+  // Re-pinning is allowed up to 2px below the peak, so the two values can differ. Keeping the
+  // stale peak makes the very next pixel of movement read as "scrolled up" and unpins again.
+  const next = nextNearBottomState({
+    ...PINNED,
+    wasNearBottom: false,
+    peakScrollTop: 9300,
+    prevScrollTop: 9290,
+    scrollTop: 9299,
+  });
+  assert.equal(next.nearBottom, true, 'a deliberate return to the bottom edge');
+  assert.equal(next.peakScrollTop, 9299, 'measured from here, not from the old high-water mark');
+});
+
+test('a touch drag upward unpins even at the bottom edge', () => {
+  // Inertia can land back at the bottom while the finger is still moving up.
+  const next = nextNearBottomState({ ...PINNED, isTouching: true, touchDraggedUp: true });
+  assert.equal(next.nearBottom, false);
+});
+
+test('a recent scroll-up keeps the view unpinned through the grace window', () => {
+  const next = nextNearBottomState({ ...PINNED, scrolledUpAtMs: PINNED.nowMs - 100 });
+  assert.equal(next.nearBottom, false, 'inside 400ms the reader is still owed their position');
+});
+
+test('a feed shorter than the viewport is always at the bottom', () => {
+  const next = nextNearBottomState({
+    ...PINNED,
+    scrollTop: 0,
+    scrollHeight: 300,
+    clientHeight: 700,
+    prevClientHeight: 700,
+  });
+  assert.equal(next.nearBottom, true);
 });
