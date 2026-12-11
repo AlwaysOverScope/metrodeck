@@ -9,7 +9,7 @@
 
 import { isLoopbackHost } from './urlSafety.ts';
 
-export type CollabEndpointMode = 'daemon' | 'relay';
+export type CollabEndpointMode = 'auto' | 'daemon' | 'relay';
 
 export interface CollabActorLike {
   user_id: string;
@@ -151,6 +151,7 @@ export function buildCollabWsUrl(opts: {
   mode: CollabEndpointMode;
   serverUrl: string;
   customRelayUrl?: string | null;
+  resolvedAutoUrl?: string | null;
   authToken?: string | null;
   wsTicket?: string | null;
   attachToken?: boolean;
@@ -158,7 +159,9 @@ export function buildCollabWsUrl(opts: {
   const rawBase =
     opts.mode === 'relay'
       ? (opts.customRelayUrl ?? '').trim()
-      : (opts.serverUrl ?? '').trim();
+      : opts.mode === 'auto' && opts.resolvedAutoUrl?.trim()
+        ? opts.resolvedAutoUrl.trim()
+        : (opts.serverUrl ?? '').trim();
   if (!rawBase || /[\u0000-\u001f\u007f]/.test(rawBase)) return null;
 
   let parsed: URL;
@@ -202,7 +205,7 @@ export function buildCollabWsUrl(opts: {
 
   const ticket = (opts.wsTicket ?? '').trim();
   const token = (opts.authToken ?? '').trim();
-  if (opts.mode === 'daemon') {
+  if (opts.mode !== 'relay') {
     if (ticket) {
       parsed.searchParams.delete('token');
       parsed.searchParams.set('ticket', ticket);

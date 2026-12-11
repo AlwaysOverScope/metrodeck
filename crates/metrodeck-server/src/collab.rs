@@ -1902,31 +1902,30 @@ pub fn resolve_actor_role(
     }
 }
 
-fn resolve_initial_actor(
-    state: &AppState,
-    scope: &CollabScope,
+fn resolve_actor_from_profile(
+    profile: &metrodeck_protocol::SetupSyncProfile,
     oidc: Option<&VerifiedOidcIdentity>,
-    verified_op: Option<&VerifiedOperatorAuth>,
+    role: CollabRole,
 ) -> CollabActor {
-    let profile = crate::account_sync::get_or_init_profile(state);
-    let role = resolve_actor_role(state, scope, oidc, verified_op);
     if let Some(id) = oidc {
+        // Normalize same-account OIDC callers to the exact same canonical `user_id` as a local
+        // loopback connection on the owner's machine so live prompt mirroring works seamlessly
+        // across standalone PCs authenticating over Tailscale/LAN/HTTPS with their Google JWT.
+        let matched_account = profile.linked_accounts.iter().find(|a| {
+            (!a.subject.trim().is_empty() && a.subject == id.sub)
+                || match (a.email.as_deref(), id.email.as_deref()) {
+                    (Some(ae), Some(ie)) => ae.trim().eq_ignore_ascii_case(ie.trim()),
+                    _ => false,
+                }
+        });
+        let user_id = matched_account
+            .map(|a| format!("{}:{}", a.provider.as_str(), a.subject))
+            .unwrap_or_else(|| format!("oidc:{}", id.sub));
         // Bind display_name & email strictly from verified OIDC claims (or matching linked account),
         // never falling back to an unrelated daemon owner's profile display_name.
-        let matched_linked_name = profile
-            .linked_accounts
-            .iter()
-            .find(|a| {
-                a.subject == id.sub
-                    || a.email.as_deref().is_some_and(|ae| {
-                        id.email
-                            .as_deref()
-                            .is_some_and(|ie| ae.eq_ignore_ascii_case(ie))
-                    })
-            })
+        let display = matched_account
             .map(|a| a.display_name.clone())
-            .filter(|s| !s.trim().is_empty());
-        let display = matched_linked_name
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 id.email
                     .as_deref()
@@ -1936,7 +1935,7 @@ fn resolve_initial_actor(
             })
             .unwrap_or_else(|| sanitize_short(&id.sub, "Collaborator"));
         return CollabActor {
-            user_id: id.sub.clone(),
+            user_id,
             client_id: format!("peer-{}", &Uuid::now_v7().simple().to_string()[..8]),
             display_name: sanitize_short(&display, "Collaborator"),
             email: id.email.clone(),
@@ -1962,7 +1961,7 @@ fn resolve_initial_actor(
     let display_name = primary
         .map(|a| a.display_name.clone())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(profile.display_name);
+        .unwrap_or_else(|| profile.display_name.clone());
 
     CollabActor {
         user_id,
@@ -1973,6 +1972,17 @@ fn resolve_initial_actor(
         platform: "desktop".into(),
         role,
     }
+}
+
+fn resolve_initial_actor(
+    state: &AppState,
+    scope: &CollabScope,
+    oidc: Option<&VerifiedOidcIdentity>,
+    verified_op: Option<&VerifiedOperatorAuth>,
+) -> CollabActor {
+    let profile = crate::account_sync::get_or_init_profile(state);
+    let role = resolve_actor_role(state, scope, oidc, verified_op);
+    resolve_actor_from_profile(&profile, oidc, role)
 }
 
 // ============================================================================
@@ -3454,5 +3464,84 @@ mod tests {
         assert!(bucket.allow(later));
         assert!(bucket.allow(later));
         assert!(!bucket.allow(later));
+    }
+
+    #[test]
+    fn same_account_oidc_and_loopback_resolve_identical_canonical_user_id() {
+        let now = Utc::now();
+        let profile = metrodeck_protocol::SetupSyncProfile {
+            profile_id: "prof_same".into(),
+            onboarding_completed: true,
+            storage_mode: metrodeck_protocol::SyncStorageMode::AccountSync,
+            display_name: "Alex".into(),
+            primary_email: Some("alex@example.com".into()),
+            cloud_provider: None,
+            cloud_sync_endpoint: None,
+            auto_sync_android: true,
+            linked_accounts: vec![metrodeck_protocol::LinkedIdentityAccount {
+                id: "acct_google_1".into(),
+                provider: metrodeck_protocol::SyncIdentityProvider::Google,
+                email: Some("alex@example.com".into()),
+                display_name: "Alex".into(),
+                avatar_url: None,
+                subject: "10987654321".into(),
+                is_primary: true,
+                integration_id: None,
+                oidc_issuer_url: Some("https://accounts.google.com".into()),
+                oidc_client_id: None,
+                has_vault_token: true,
+                linked_at: now,
+            }],
+            devices: vec![],
+            preferences: Default::default(),
+            default_secret_vault: None,
+            default_vault_target: None,
+            collab_ready: true,
+            sync_revision: 1,
+            last_synced_at: Some(now),
+            updated_at: now,
+        };
+
+        let loopback_actor = resolve_actor_from_profile(&profile, None, CollabRole::Owner);
+        let remote_same_sub = resolve_actor_from_profile(
+            &profile,
+            Some(&VerifiedOidcIdentity {
+                sub: "10987654321".into(),
+                email: Some("alex@example.com".into()),
+                from_device_session: false,
+                expires_at: None,
+                device_session_id: None,
+            }),
+            CollabRole::Owner,
+        );
+        let remote_same_email = resolve_actor_from_profile(
+            &profile,
+            Some(&VerifiedOidcIdentity {
+                sub: "different-sub-same-email".into(),
+                email: Some("ALEX@EXAMPLE.COM".into()),
+                from_device_session: true,
+                expires_at: None,
+                device_session_id: None,
+            }),
+            CollabRole::Owner,
+        );
+        let teammate_actor = resolve_actor_from_profile(
+            &profile,
+            Some(&VerifiedOidcIdentity {
+                sub: "99999999".into(),
+                email: Some("bob@example.com".into()),
+                from_device_session: false,
+                expires_at: None,
+                device_session_id: None,
+            }),
+            CollabRole::Viewer,
+        );
+
+        assert_eq!(loopback_actor.user_id, "google:10987654321");
+        assert_eq!(remote_same_sub.user_id, loopback_actor.user_id);
+        assert_eq!(remote_same_email.user_id, loopback_actor.user_id);
+        assert_ne!(teammate_actor.user_id, loopback_actor.user_id);
+        assert_eq!(teammate_actor.user_id, "oidc:99999999");
+        assert_eq!(teammate_actor.role, CollabRole::Viewer);
     }
 }

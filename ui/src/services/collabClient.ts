@@ -36,9 +36,12 @@ export interface CollabClientOptions {
   getMode: () => CollabEndpointMode;
   getServerUrl: () => string;
   getCustomRelayUrl: () => string;
+  getResolvedAutoUrl?: () => string | null;
   getAuthToken: () => string;
   mintWsTicket?: () => Promise<CollabWsTicketResult>;
   onAuthError?: (reason: string) => void;
+  getResolvedAutoAuthToken?: () => string;
+  onUnexpectedDisconnect?: () => void;
   getIdentity: () => {
     clientId: string;
     displayName: string;
@@ -228,12 +231,29 @@ export class RealtimeCollabClient {
     const mode = this.opts.getMode();
     const serverUrl = this.opts.getServerUrl();
     const customRelayUrl = this.opts.getCustomRelayUrl();
-    const authToken = this.opts.getAuthToken();
+    const resolvedAutoUrl = this.opts.getResolvedAutoUrl?.() ?? null;
+    const effectiveBase =
+      mode === 'relay'
+        ? customRelayUrl
+        : mode === 'auto' && resolvedAutoUrl?.trim()
+          ? resolvedAutoUrl.trim()
+          : serverUrl;
+    const authToken =
+      mode === 'auto' && this.opts.getResolvedAutoAuthToken
+        ? this.opts.getResolvedAutoAuthToken()
+        : this.opts.getAuthToken();
+    const isTargetingLocalServer =
+      mode === 'daemon' ||
+      (mode === 'auto' &&
+        (!resolvedAutoUrl?.trim() ||
+          resolvedAutoUrl.trim().replace(/\/+$/, '').toLowerCase() ===
+            serverUrl.trim().replace(/\/+$/, '').toLowerCase()));
     // Validate base endpoint without credentials first to obtain a stable target identity
     const canonicalBaseUrl = buildCollabWsUrl({
       mode,
       serverUrl,
       customRelayUrl,
+      resolvedAutoUrl,
       attachToken: false,
     });
 
@@ -267,7 +287,12 @@ export class RealtimeCollabClient {
     this.activeTargetKey = targetKey;
     this.setState('connecting');
 
-    if (mode === 'daemon' && authToken.trim() && isSafeBearerEndpoint(serverUrl) && this.opts.mintWsTicket) {
+    if (
+      isTargetingLocalServer &&
+      authToken.trim() &&
+      isSafeBearerEndpoint(effectiveBase) &&
+      this.opts.mintWsTicket
+    ) {
       void this.opts
         .mintWsTicket()
         .then((ticketRes) => {
@@ -278,6 +303,7 @@ export class RealtimeCollabClient {
             const ticketUrl = buildCollabWsUrl({
               mode,
               serverUrl,
+              resolvedAutoUrl,
               wsTicket: ticketRes.ticket.trim(),
               attachToken: false,
             });
@@ -293,8 +319,9 @@ export class RealtimeCollabClient {
             const legacyUrl = buildCollabWsUrl({
               mode,
               serverUrl,
+              resolvedAutoUrl,
               authToken,
-              attachToken: isSafeBearerEndpoint(serverUrl),
+              attachToken: isSafeBearerEndpoint(effectiveBase),
             });
             if (legacyUrl) {
               this.openSocket(legacyUrl, targetKey, seq);
@@ -325,13 +352,20 @@ export class RealtimeCollabClient {
       return;
     }
 
-    // Relay mode or unauthenticated local loopback daemon (no token attached)
+    // Relay mode, remote auto-elected peer, or unauthenticated local loopback daemon
     const directUrl = buildCollabWsUrl({
       mode,
       serverUrl,
       customRelayUrl,
-      authToken: mode === 'daemon' && !this.opts.mintWsTicket ? authToken : undefined,
-      attachToken: mode === 'daemon' && !this.opts.mintWsTicket && isSafeBearerEndpoint(serverUrl),
+      resolvedAutoUrl,
+      authToken:
+        mode !== 'relay' && (!isTargetingLocalServer || !this.opts.mintWsTicket)
+          ? authToken
+          : undefined,
+      attachToken:
+        mode !== 'relay' &&
+        (!isTargetingLocalServer || !this.opts.mintWsTicket) &&
+        isSafeBearerEndpoint(effectiveBase),
     });
     if (!directUrl) {
       this.activeTargetKey = null;
@@ -708,6 +742,7 @@ export class RealtimeCollabClient {
         this.consecutiveQuickFails = 0;
       }
       this.setState('offline');
+      this.opts.onUnexpectedDisconnect?.();
       this.scheduleReconnect();
     };
   }
