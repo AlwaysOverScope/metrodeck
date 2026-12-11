@@ -809,7 +809,16 @@ function attachCollabNoteRoom(pid: string | null | undefined, path: string | nul
       return;
     }
     if (!pendingSavePayload && saveState.value !== 'saving') {
-      void pollExternalDiskEdits();
+      if (app.isClientCloudNotesActive) {
+        void app
+          .checkCloudProviderForUpdates(true)
+          .catch(() => false)
+          .finally(() => {
+            void pollExternalDiskEdits();
+          });
+      } else {
+        void pollExternalDiskEdits();
+      }
     }
   });
 }

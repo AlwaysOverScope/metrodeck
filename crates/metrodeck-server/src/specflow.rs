@@ -46,7 +46,7 @@ fn specflow_project_lock(key: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
-fn validate_spec_rel_path(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_spec_rel_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains('\0') || trimmed.contains('\\') {
         return Err("invalid spec_path".to_string());
@@ -880,7 +880,7 @@ pub enum SpecFlowSaveError {
     Other(String),
 }
 
-fn emit_specflow_state_updated(
+pub(crate) fn emit_specflow_state_updated(
     state: &AppState,
     project_id: Option<&str>,
     revision: u64,
@@ -1012,16 +1012,13 @@ pub fn sync_specflow_on_note_delete(
     Ok(())
 }
 
-pub fn mutate_specflow_comment(
-    state: &AppState,
+/// Pure in-memory SpecFlow comment mutation shared by disk-backed and cloud-vault backends.
+pub(crate) fn apply_comment_mutation_in_memory(
+    sf: &mut SpecFlowState,
     req: &SpecFlowCommentMutationRequest,
-) -> Result<SpecFlowCommentCard, String> {
+) -> Result<(String, SpecFlowCommentCard), String> {
     let spec_path = validate_spec_rel_path(&req.spec_path)?;
-    let notes_root = resolve_notes_root(state, req.project_id.as_deref())?;
-    let lock = specflow_project_lock(&notes_root.to_string_lossy());
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sf = read_state_from_path(&notes_root)?;
-    let spec = sf.specs.entry(spec_path).or_default();
+    let spec = sf.specs.entry(spec_path.clone()).or_default();
     let now = Utc::now().to_rfc3339();
 
     let result_card = match req.action.trim().to_lowercase().as_str() {
@@ -1150,20 +1147,12 @@ pub fn mutate_specflow_comment(
         }
         other => return Err(format!("unsupported comment action '{other}'")),
     };
-
-    let saved = save_specflow_state_unlocked(&notes_root, sf)?;
-    emit_specflow_state_updated(
-        state,
-        req.project_id.as_deref(),
-        saved.revision,
-        &format!("comment_{}", req.action.trim().to_lowercase()),
-        Some(&req.spec_path),
-    );
-    Ok(result_card)
+    Ok((spec_path, result_card))
 }
 
-pub fn save_specflow_memory_item(
-    state: &AppState,
+/// Pure in-memory SpecFlow domain memory mutation shared by disk-backed and cloud-vault backends.
+pub(crate) fn apply_memory_save_in_memory(
+    sf: &mut SpecFlowState,
     req: &SpecFlowMemorySaveRequest,
 ) -> Result<SpecFlowDomainMemory, String> {
     let domain = req.domain.trim();
@@ -1175,10 +1164,6 @@ pub fn save_specflow_memory_item(
         Some(sp) => Some(validate_spec_rel_path(sp)?),
         None => None,
     };
-    let notes_root = resolve_notes_root(state, req.project_id.as_deref())?;
-    let lock = specflow_project_lock(&notes_root.to_string_lossy());
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sf = read_state_from_path(&notes_root)?;
     let entry = if let Some(existing) = sf
         .domain_memory
         .iter_mut()
@@ -1227,6 +1212,109 @@ pub fn save_specflow_memory_item(
             },
         );
     }
+    Ok(entry)
+}
+
+pub(crate) fn finalize_specflow_state_for_save(
+    current_rev: u64,
+    mut sf: SpecFlowState,
+) -> SpecFlowState {
+    sf.version = SPECFLOW_SCHEMA_VERSION;
+    sf.schema_version = SPECFLOW_SCHEMA_VERSION;
+    sf.min_reader_version = SPECFLOW_MIN_READER_VERSION;
+    sf.revision = current_rev.saturating_add(1);
+    sf.updated_at = Utc::now().to_rfc3339();
+    clamp_state_limits(&mut sf);
+    sf
+}
+
+pub(crate) fn apply_specflow_move_in_memory(
+    sf: &mut SpecFlowState,
+    from_rel: &str,
+    to_rel: &str,
+    is_dir: bool,
+) -> bool {
+    if from_rel == to_rel {
+        return false;
+    }
+    let mut changed = false;
+    if is_dir {
+        let old_prefix = format!("{}/", from_rel.trim_end_matches('/'));
+        let new_prefix = format!("{}/", to_rel.trim_end_matches('/'));
+        let matching: Vec<String> = sf
+            .specs
+            .keys()
+            .filter(|k| k.starts_with(&old_prefix))
+            .cloned()
+            .collect();
+        for old_key in matching {
+            if let Some(meta) = sf.specs.remove(&old_key) {
+                let suffix = &old_key[old_prefix.len()..];
+                sf.specs.insert(format!("{new_prefix}{suffix}"), meta);
+                changed = true;
+            }
+        }
+    } else if let Some(meta) = sf.specs.remove(from_rel) {
+        sf.specs.insert(to_rel.to_string(), meta);
+        changed = true;
+    }
+    changed
+}
+
+pub(crate) fn apply_specflow_delete_in_memory(
+    sf: &mut SpecFlowState,
+    rel: &str,
+    is_dir: bool,
+) -> bool {
+    let before = sf.specs.len();
+    if is_dir {
+        let prefix = format!("{}/", rel.trim_end_matches('/'));
+        sf.specs.retain(|k, _| k != rel && !k.starts_with(&prefix));
+    } else {
+        sf.specs.remove(rel);
+    }
+    sf.specs.len() != before
+}
+
+pub fn mutate_specflow_comment(
+    state: &AppState,
+    req: &SpecFlowCommentMutationRequest,
+) -> Result<SpecFlowCommentCard, String> {
+    let _ = validate_spec_rel_path(&req.spec_path)?;
+    let notes_root = resolve_notes_root(state, req.project_id.as_deref())?;
+    let lock = specflow_project_lock(&notes_root.to_string_lossy());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sf = read_state_from_path(&notes_root)?;
+    let (_, result_card) = apply_comment_mutation_in_memory(&mut sf, req)?;
+
+    let saved = save_specflow_state_unlocked(&notes_root, sf)?;
+    emit_specflow_state_updated(
+        state,
+        req.project_id.as_deref(),
+        saved.revision,
+        &format!("comment_{}", req.action.trim().to_lowercase()),
+        Some(&req.spec_path),
+    );
+    Ok(result_card)
+}
+
+pub fn save_specflow_memory_item(
+    state: &AppState,
+    req: &SpecFlowMemorySaveRequest,
+) -> Result<SpecFlowDomainMemory, String> {
+    let domain = req.domain.trim();
+    let item = req.item.trim();
+    if domain.is_empty() || item.is_empty() {
+        return Err("domain and item are required".to_string());
+    }
+    if let Some(sp) = req.spec_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = validate_spec_rel_path(sp)?;
+    }
+    let notes_root = resolve_notes_root(state, req.project_id.as_deref())?;
+    let lock = specflow_project_lock(&notes_root.to_string_lossy());
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sf = read_state_from_path(&notes_root)?;
+    let entry = apply_memory_save_in_memory(&mut sf, req)?;
 
     let saved = save_specflow_state_unlocked(&notes_root, sf)?;
     emit_specflow_state_updated(
@@ -1415,7 +1503,16 @@ pub async fn api_get_state(
     State(state): State<AppState>,
     Query(query): Query<SpecFlowQuery>,
 ) -> Result<Json<SpecFlowStateResponse>, (StatusCode, Json<Value>)> {
-    let (root, sf) = load_specflow_state(&state, query.project_id.as_deref()).map_err(|e| {
+    let (root_dir, sf) = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state
+            .cloud_vault
+            .specflow_get_state(&state, query.project_id.as_deref())
+            .await
+    } else {
+        load_specflow_state(&state, query.project_id.as_deref())
+            .map(|(r, s)| (r.to_string_lossy().to_string(), s))
+    }
+    .map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
@@ -1424,7 +1521,7 @@ pub async fn api_get_state(
     Ok(Json(SpecFlowStateResponse {
         ok: true,
         project_id: query.project_id,
-        root_dir: root.to_string_lossy().to_string(),
+        root_dir,
         revision: sf.revision,
         state: sf,
     }))
@@ -1434,13 +1531,26 @@ pub async fn api_put_state(
     State(state): State<AppState>,
     Json(req): Json<PutSpecFlowStateRequest>,
 ) -> Result<Json<SpecFlowStateResponse>, (StatusCode, Json<Value>)> {
-    let (root, sf) = save_specflow_state_checked(
-        &state,
-        req.project_id.as_deref(),
-        req.state,
-        req.base_revision,
-    )
-    .map_err(|e| match e {
+    let put_res = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state
+            .cloud_vault
+            .specflow_put_state_checked(
+                &state,
+                req.project_id.as_deref(),
+                req.state,
+                req.base_revision,
+            )
+            .await
+    } else {
+        save_specflow_state_checked(
+            &state,
+            req.project_id.as_deref(),
+            req.state,
+            req.base_revision,
+        )
+        .map(|(r, s)| (r.to_string_lossy().to_string(), s))
+    };
+    let (root_dir, sf) = put_res.map_err(|e| match e {
         SpecFlowSaveError::Conflict {
             current_revision,
             base_revision,
@@ -1466,7 +1576,7 @@ pub async fn api_put_state(
     Ok(Json(SpecFlowStateResponse {
         ok: true,
         project_id: req.project_id,
-        root_dir: root.to_string_lossy().to_string(),
+        root_dir,
         revision: sf.revision,
         state: sf,
     }))
@@ -1476,15 +1586,36 @@ pub async fn api_mutate_comment(
     State(state): State<AppState>,
     Json(req): Json<SpecFlowCommentMutationRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let card = mutate_specflow_comment(&state, &req).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e })),
-        )
-    })?;
-    let revision = load_specflow_state(&state, req.project_id.as_deref())
-        .map(|(_, s)| s.revision)
-        .ok();
+    let (card, revision) = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        let card = state
+            .cloud_vault
+            .specflow_mutate_comment(&state, &req)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
+        let rev = state
+            .cloud_vault
+            .specflow_get_state(&state, req.project_id.as_deref())
+            .await
+            .map(|(_, s)| s.revision)
+            .ok();
+        (card, rev)
+    } else {
+        let card = mutate_specflow_comment(&state, &req).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+        let rev = load_specflow_state(&state, req.project_id.as_deref())
+            .map(|(_, s)| s.revision)
+            .ok();
+        (card, rev)
+    };
     Ok(Json(json!({ "ok": true, "comment": card, "revision": revision })))
 }
 
@@ -1492,15 +1623,36 @@ pub async fn api_save_memory(
     State(state): State<AppState>,
     Json(req): Json<SpecFlowMemorySaveRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let entry = save_specflow_memory_item(&state, &req).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e })),
-        )
-    })?;
-    let revision = load_specflow_state(&state, req.project_id.as_deref())
-        .map(|(_, s)| s.revision)
-        .ok();
+    let (entry, revision) = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        let entry = state
+            .cloud_vault
+            .specflow_save_memory(&state, &req)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
+        let rev = state
+            .cloud_vault
+            .specflow_get_state(&state, req.project_id.as_deref())
+            .await
+            .map(|(_, s)| s.revision)
+            .ok();
+        (entry, rev)
+    } else {
+        let entry = save_specflow_memory_item(&state, &req).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+        let rev = load_specflow_state(&state, req.project_id.as_deref())
+            .map(|(_, s)| s.revision)
+            .ok();
+        (entry, rev)
+    };
     Ok(Json(json!({ "ok": true, "memory": entry, "revision": revision })))
 }
 
@@ -1508,13 +1660,20 @@ pub async fn api_get_context(
     State(state): State<AppState>,
     Query(query): Query<SpecFlowContextQuery>,
 ) -> Result<Json<SpecFlowContextResponse>, (StatusCode, Json<Value>)> {
-    let resp = read_specflow_context(&state, query.project_id.as_deref(), &query.spec_path)
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": e })),
-            )
-        })?;
+    let resp = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state
+            .cloud_vault
+            .specflow_read_context(&state, query.project_id.as_deref(), &query.spec_path)
+            .await
+    } else {
+        read_specflow_context(&state, query.project_id.as_deref(), &query.spec_path)
+    }
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
     Ok(Json(resp))
 }
 
@@ -1522,7 +1681,15 @@ pub async fn api_put_context(
     State(state): State<AppState>,
     Json(req): Json<SpecFlowContextWriteRequest>,
 ) -> Result<Json<SpecFlowContextResponse>, (StatusCode, Json<Value>)> {
-    let resp = write_specflow_context_checked(&state, &req).map_err(|e| match e {
+    let put_res = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state
+            .cloud_vault
+            .specflow_write_context_checked(&state, &req)
+            .await
+    } else {
+        write_specflow_context_checked(&state, &req)
+    };
+    let resp = put_res.map_err(|e| match e {
         crate::notes::NoteWriteError::Conflict {
             rel_path,
             current_version,

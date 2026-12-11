@@ -270,11 +270,12 @@ function startDriveAutoSyncTimer() {
     if (typeof document !== 'undefined' && document.hidden) return;
     if (needsMobileLogin.value) return;
     if (app.isCloudSyncMode && !app.cloudSyncing) {
-      void app.syncFromGoogleDrive(true);
+      void app.checkCloudProviderForUpdates(false);
     } else if (app.cloudSession) {
       void app.ensureFreshSessionTokens(false).catch(() => null);
+      void app.checkCloudProviderForUpdates(false);
     }
-  }, 60_000);
+  }, 30_000);
 }
 
 function stopDriveAutoSyncTimer() {
@@ -297,15 +298,26 @@ async function handleVisibilityOrOnlineSync() {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   if (app.isCloudSyncMode && !app.cloudSyncing) {
     app.handleForegroundResume();
-    void app.syncFromGoogleDrive(true);
+    void app.checkCloudProviderForUpdates(false);
   } else {
     if (app.cloudSession || settings.authToken) {
       await app.ensureFreshSessionTokens(false).catch(() => null);
+    }
+    if (app.isClientCloudNotesActive) {
+      void app.checkCloudProviderForUpdates(false);
     }
     if (!settings.simulatedOffline) {
       app.handleForegroundResume();
       void app.refreshAll(true);
     }
+  }
+}
+
+function handleWindowFocusSync() {
+  if (needsMobileLogin.value || !app.initialSyncDone) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (app.isClientCloudNotesActive && !app.cloudSyncing) {
+    void app.checkCloudProviderForUpdates(false);
   }
 }
 const firstRunDismissed = ref<boolean>(
@@ -566,6 +578,7 @@ onMounted(async () => {
   window.addEventListener('resize', handleResize);
   window.addEventListener('keydown', handleGlobalZoomKeydown, true);
   window.addEventListener('online', handleVisibilityOrOnlineSync);
+  window.addEventListener('focus', handleWindowFocusSync);
   window.addEventListener('ae-ime-visibility', handleNativeImeVisibility);
   document.addEventListener('visibilitychange', handleVisibilityOrOnlineSync);
   document.addEventListener('focusin', handleEditableFocusIn, true);
@@ -1175,6 +1188,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', handleResize);
   window.removeEventListener('keydown', handleGlobalZoomKeydown, true);
   window.removeEventListener('online', handleVisibilityOrOnlineSync);
+  window.removeEventListener('focus', handleWindowFocusSync);
   window.removeEventListener('ae-ime-visibility', handleNativeImeVisibility);
   document.removeEventListener('visibilitychange', handleVisibilityOrOnlineSync);
   document.removeEventListener('focusin', handleEditableFocusIn, true);
