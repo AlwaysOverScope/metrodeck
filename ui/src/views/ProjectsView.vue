@@ -1161,7 +1161,7 @@ function focusBlock(blockIdx: number, cursorPos?: number | 'end') {
 }
 
 function handleCanvasEmptyClick(e?: MouseEvent) {
-  // Never jump cursor to the bottom if the user was dragging/selecting from a line
+  // Never disturb an active drag/selection gesture
   if (e && isIntentionalSelectionGesture(e)) return;
   if (pointerDownInfo?.target?.closest('.live-block, .ae-ed-block, .ae-ed-doc, .cm-editor, textarea')) return;
   if (hasActiveTextareaSelection() || hasDomSelection()) return;
@@ -1170,15 +1170,9 @@ function handleCanvasEmptyClick(e?: MouseEvent) {
   selectedText.value = '';
   isAllDocSelected.value = false;
   clearFloating();
-  const list = blocks.value;
-  const last = list[list.length - 1];
-  if (last && last.text.trim() === '') {
-    focusBlock(list.length - 1, 0);
-  } else {
-    activeContent.value = activeContent.value + '\n';
-    scheduleSave(activeContent.value);
-    focusBlock(blocks.value.length - 1, 0);
-  }
+  // Clicking the empty side margins should simply unfocus the editor without
+  // appending trailing newlines, moving the cursor to the end, or dropping scroll.
+  obsidianEditorRef.value?.blurBlock();
 }
 
 function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task' | 'canvas' | 'mermaid') {
