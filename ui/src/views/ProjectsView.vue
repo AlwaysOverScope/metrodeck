@@ -20,6 +20,7 @@ import {
 } from '@/utils/obsidianEditor';
 import { DEFAULT_MERMAID_TEMPLATE } from '@/utils/mermaidRenderer';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
+import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeObsidianEditor from '@/components/AeObsidianEditor.vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
@@ -545,12 +546,35 @@ async function submitCreate() {
   }
 }
 
-async function handleDeleteEntry(entry: NoteTreeEntry) {
+const pendingDeleteEntry = ref<NoteTreeEntry | null>(null);
+const deletingEntry = ref(false);
+const deleteEntryError = ref('');
+
+function requestDeleteEntry(entry: NoteTreeEntry) {
+  deleteEntryError.value = '';
+  pendingDeleteEntry.value = entry;
+}
+
+function cancelDeleteEntry() {
+  if (deletingEntry.value) return;
+  pendingDeleteEntry.value = null;
+  deleteEntryError.value = '';
+}
+
+async function confirmDeleteEntry() {
+  const entry = pendingDeleteEntry.value;
+  if (!entry || deletingEntry.value) return;
+  deletingEntry.value = true;
+  deleteEntryError.value = '';
   try {
     await app.notesDeleteEntry(entry.rel_path, activeProjectId.value);
+    pendingDeleteEntry.value = null;
     await refreshVault();
   } catch (err) {
+    deleteEntryError.value = err instanceof Error ? err.message : String(err);
     app.addToast('danger', 'Delete failed', String(err));
+  } finally {
+    deletingEntry.value = false;
   }
 }
 
@@ -623,7 +647,7 @@ function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
       icon: 'trash',
       danger: true,
       separatorBefore: true,
-      action: () => void handleDeleteEntry(entry),
+      action: () => requestDeleteEntry(entry),
     });
   }
 
@@ -3093,14 +3117,17 @@ const selectedWordCount = computed(() =>
           </template>
 
           <button
-            v-if="entries.length > 1"
             type="button"
-            class="tree-del-btn"
-            title="Delete"
-            aria-label="Delete"
-            @click.stop="handleDeleteEntry(row.entry)"
+            class="tree-more-btn"
+            title="More actions"
+            aria-label="More actions"
+            @click.stop="openNoteTreeContextMenu($event, row.entry)"
           >
-            ×
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+              <circle cx="4" cy="8" r="1.2" fill="currentColor" />
+              <circle cx="8" cy="8" r="1.2" fill="currentColor" />
+              <circle cx="12" cy="8" r="1.2" fill="currentColor" />
+            </svg>
           </button>
         </div>
       </div>
@@ -4363,6 +4390,15 @@ const selectedWordCount = computed(() =>
         </div>
       </Transition>
     </Teleport>
+
+    <AeNoteDeleteModal
+      :target="pendingDeleteEntry"
+      :entries="entries"
+      :deleting="deletingEntry"
+      :error-msg="deleteEntryError"
+      @cancel="cancelDeleteEntry"
+      @confirm="confirmDeleteEntry"
+    />
   </div>
 </template>
 
@@ -4652,27 +4688,34 @@ const selectedWordCount = computed(() =>
   font-weight: 550;
 }
 
-.tree-del-btn {
+.tree-more-btn {
   opacity: 0;
   border: none;
   background: transparent;
   color: var(--ae-text-muted);
-  font-size: 14px;
-  line-height: 1;
-  padding: 0 3px;
-  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
   cursor: pointer;
-  transition: opacity var(--ae-duration-instant) ease;
+  flex-shrink: 0;
+  transition: opacity var(--ae-duration-instant) ease, background var(--ae-duration-instant) ease,
+    color var(--ae-duration-instant) ease;
 }
 
-.tree-row:hover .tree-del-btn {
+.tree-row:hover .tree-more-btn,
+.tree-row:focus-within .tree-more-btn {
   opacity: 1;
 }
 
 @media (hover: none), (pointer: coarse) {
-  .tree-del-btn {
+  .tree-more-btn {
     opacity: 0.72;
-    padding: 4px 6px;
+    width: 26px;
+    height: 26px;
   }
 }
 
@@ -4684,9 +4727,9 @@ const selectedWordCount = computed(() =>
   }
 }
 
-.tree-del-btn:hover {
-  color: var(--ae-rose-fg);
-  background: var(--ae-rose-bg);
+.tree-more-btn:hover {
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-hover);
 }
 
 .vault-foot {

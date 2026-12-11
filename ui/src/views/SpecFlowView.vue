@@ -10,6 +10,7 @@ import SfActivityFeed from '@/components/specflow/SfActivityFeed.vue';
 import SfHistoryDrawer from '@/components/specflow/SfHistoryDrawer.vue';
 import SfStatusIcon from '@/components/specflow/SfStatusIcon.vue';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
+import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
@@ -872,10 +873,44 @@ function confirmShipContract() {
   shipModal.value = null;
 }
 
-async function handleDeleteActiveSpec() {
+const pendingDeleteSpec = ref<{ rel_path: string; name: string; kind: 'file' | 'folder' } | null>(
+  null
+);
+const deletingSpec = ref(false);
+const deleteSpecError = ref('');
+
+function handleDeleteActiveSpec() {
   overflowOpen.value = false;
   if (!activeSpecPath.value) return;
-  await sf.deleteSpecEntry(activeSpecPath.value);
+  const match = sf.notesTree.find((e) => e.rel_path === activeSpecPath.value);
+  const name = match?.name || activeSpecPath.value.split('/').pop() || activeSpecPath.value;
+  deleteSpecError.value = '';
+  pendingDeleteSpec.value = {
+    rel_path: activeSpecPath.value,
+    name,
+    kind: match?.kind === 'folder' ? 'folder' : 'file',
+  };
+}
+
+function cancelDeleteActiveSpec() {
+  if (deletingSpec.value) return;
+  pendingDeleteSpec.value = null;
+  deleteSpecError.value = '';
+}
+
+async function confirmDeleteActiveSpec() {
+  const target = pendingDeleteSpec.value;
+  if (!target || deletingSpec.value) return;
+  deletingSpec.value = true;
+  deleteSpecError.value = '';
+  try {
+    await sf.deleteSpecEntry(target.rel_path);
+    pendingDeleteSpec.value = null;
+  } catch (err) {
+    deleteSpecError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    deletingSpec.value = false;
+  }
 }
 
 function openNewAgentModal() {
@@ -2445,6 +2480,16 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
         </div>
       </form>
     </div>
+
+    <AeNoteDeleteModal
+      :target="pendingDeleteSpec"
+      :entries="sf.notesTree"
+      :deleting="deletingSpec"
+      :error-msg="deleteSpecError"
+      noun-override="Spec"
+      @cancel="cancelDeleteActiveSpec"
+      @confirm="confirmDeleteActiveSpec"
+    />
   </div>
 </template>
 
