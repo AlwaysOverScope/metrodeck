@@ -5290,8 +5290,9 @@ export const useAppStore = defineStore('app', () => {
       return desktopAppUpdate.value;
     }
     try {
-      const repo = systemUpdateStatus.value?.config?.release_repo ?? null;
-      const res = await tauriCheckDesktopAppUpdate(repo);
+      // Desktop app self-updates are hard-pinned to AlwaysOverScope/metrodeck in Rust;
+      // never forward remote daemon `config.release_repo` overrides to the native updater.
+      const res = await tauriCheckDesktopAppUpdate();
       if (res) {
         desktopAppUpdate.value = res;
         lastDesktopUpdateCheckMs = Date.now();
@@ -5305,9 +5306,7 @@ export const useAppStore = defineStore('app', () => {
   async function applyDesktopAppUpdate(
     targetVersion?: string | null
   ): Promise<DesktopAppApplyResult> {
-    const repo = systemUpdateStatus.value?.config?.release_repo ?? null;
     return await tauriApplyDesktopAppUpdate({
-      releaseRepo: repo,
       targetVersion: targetVersion ?? desktopAppUpdate.value?.available_version ?? null,
     });
   }

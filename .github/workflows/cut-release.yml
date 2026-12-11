@@ -61,7 +61,7 @@ jobs:
       - name: Mint Org Release GitHub App token
         id: app_token
         if: steps.detect_app.outputs.has_app == 'true'
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ secrets.ORG_RELEASE_APP_ID }}
           private-key: ${{ secrets.ORG_RELEASE_APP_PRIVATE_KEY }}
@@ -98,7 +98,7 @@ jobs:
             echo "mode=github_token_fallback" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
           fetch-depth: 0

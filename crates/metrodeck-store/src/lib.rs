@@ -7,9 +7,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use metrodeck_protocol::{
-    AgentRuntime, AgentSessionSpec, AiProviderKind, ApprovalItem, ApprovalStatus, BillingMode,
-    CommandAck, Entity, EntityKind, EntityStatus, ExtensionPackage, HealthState, HostSpec,
-    InfraLeaseAuditAction, InfraLeaseAuditEvent, InfraLeaseStatus, InfraSnapshot,
+    AgentRuntime, AgentSessionSpec, AiProviderKind, ApprovalItem, ApprovalKind, ApprovalStatus,
+    BillingMode, CommandAck, Entity, EntityKind, EntityStatus, ExtensionPackage, HealthState,
+    HostSpec, InfraLeaseAuditAction, InfraLeaseAuditEvent, InfraLeaseStatus, InfraSnapshot,
     InfraTelemetryIngest, InfraTokenFamilyInfo, IntegrationStatus, IntegrationUsageConfig,
     ManagedInfraSpec, NotificationRecord, PermissionRule, Project, ProjectInfraBinding,
     ProjectResource, ProjectSecretSpec, ProviderIntegration, ServerEvent, TaskItem, TaskStatus,
@@ -38,6 +38,10 @@ pub enum StoreError {
     LockPoisoned,
     #[error("invalid database path: {0}")]
     InvalidPath(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -483,15 +487,17 @@ impl Store {
     // -------------------------------------------------------------------------
 
     /// Upsert an entity while preventing self-escalation on creation and updates:
-    /// - On creation, unprivileged callers cannot assign `labels["role"]` or `attributes["role"]`.
-    /// - On update, `kind`, `labels["role"]`, `attributes["role"]`, and `granted_capabilities`
-    ///   are preserved from the persisted record (even if `req.attributes` is non-object).
+    /// - On creation, unprivileged callers cannot create `EntityKind::Project`, cannot assign
+    ///   `labels["role"]` or `attributes["role"]`, and cannot bind `parent_id` to an existing project.
+    /// - On update, `kind`, `parent_id`, `labels["role"]`, `attributes["role"]`, and
+    ///   `granted_capabilities` are preserved from the persisted record (even if `req.attributes`
+    ///   is non-object).
     pub fn upsert_entity(&self, req: UpsertEntityRequest) -> StoreResult<(Entity, i64)> {
         self.upsert_entity_inner(req, false)
     }
 
     /// Privileged entity upsert for trusted internal control-plane operations that
-    /// intentionally modify `kind` or `role`.
+    /// intentionally modify `kind`, `parent_id`, or `role`.
     pub fn upsert_entity_privileged(&self, req: UpsertEntityRequest) -> StoreResult<(Entity, i64)> {
         self.upsert_entity_inner(req, true)
     }
@@ -518,7 +524,7 @@ impl Store {
                 )
                 .optional()?;
 
-            let (created_at, kind, mut labels, mut attributes, granted_capabilities) =
+            let (created_at, kind, parent_id, mut labels, mut attributes, granted_capabilities) =
                 match existing {
                     Some(prev) if !allow_privileged_fields => {
                         let mut labels = req.labels;
@@ -564,6 +570,7 @@ impl Store {
                         (
                             prev.created_at,
                             prev.kind,
+                            prev.parent_id,
                             labels,
                             attributes,
                             prev.granted_capabilities,
@@ -572,20 +579,51 @@ impl Store {
                     Some(prev) => (
                         prev.created_at,
                         req.kind,
+                        req.parent_id,
                         req.labels,
                         req.attributes,
                         prev.granted_capabilities,
                     ),
                     None if !allow_privileged_fields => {
+                        if req.kind == EntityKind::Project {
+                            return Err(StoreError::Forbidden(
+                                "unprivileged entity creation cannot create EntityKind::Project"
+                                    .into(),
+                            ));
+                        }
                         let mut labels = req.labels;
                         labels.retain(|k, _| !k.eq_ignore_ascii_case("role"));
                         let mut attributes = req.attributes;
                         if let Some(obj) = attributes.as_object_mut() {
                             obj.retain(|k, _| !k.eq_ignore_ascii_case("role"));
                         }
-                        (now, req.kind, labels, attributes, Vec::new())
+                        let parent_id = match req.parent_id {
+                            Some(ref pid) if !pid.trim().is_empty() => {
+                                let trimmed = pid.trim();
+                                let points_to_project: bool = conn.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)
+                                         OR EXISTS(SELECT 1 FROM entities WHERE id = ?1 AND kind = 'project')",
+                                    params![trimmed],
+                                    |r| r.get(0),
+                                )?;
+                                if points_to_project {
+                                    None
+                                } else {
+                                    Some(pid.clone())
+                                }
+                            }
+                            _ => None,
+                        };
+                        (now, req.kind, parent_id, labels, attributes, Vec::new())
                     }
-                    None => (now, req.kind, req.labels, req.attributes, Vec::new()),
+                    None => (
+                        now,
+                        req.kind,
+                        req.parent_id,
+                        req.labels,
+                        req.attributes,
+                        Vec::new(),
+                    ),
                 };
 
             // Suppress unused-mut warnings
@@ -596,7 +634,7 @@ impl Store {
                 kind,
                 name: req.name,
                 status: req.status,
-                parent_id: req.parent_id,
+                parent_id,
                 labels,
                 attributes,
                 granted_capabilities,
@@ -738,8 +776,25 @@ impl Store {
     // -------------------------------------------------------------------------
 
     pub fn create_project(&self, project: Project) -> StoreResult<(Project, i64)> {
-        {
+        let existing_mirrored: Option<Entity> = {
             let conn = self.lock()?;
+            let existing_entity: Option<Entity> = conn
+                .query_row(
+                    "SELECT id, kind, name, status, parent_id, labels_json, attributes_json, granted_capabilities_json, created_at, updated_at
+                     FROM entities WHERE id = ?1",
+                    params![&project.id],
+                    row_to_entity,
+                )
+                .optional()?;
+            if let Some(ref ent) = existing_entity {
+                if ent.kind != EntityKind::Project {
+                    return Err(StoreError::Conflict(format!(
+                        "cannot create project '{}': entity already exists with kind '{}'",
+                        project.id,
+                        ent.kind.as_str()
+                    )));
+                }
+            }
             conn.execute(
                 "INSERT INTO projects
                  (id, name, description, category, status, workspace_seed, default_host_id, default_infra_id, infra_bindings_json, allowed_capabilities_json, resources_json, metadata_json, created_at, updated_at)
@@ -761,12 +816,50 @@ impl Store {
                     project.updated_at.to_rfc3339(),
                 ],
             )?;
-        }
+            existing_entity
+        };
         // Mirror project into the unified entity graph so dashboards can query uniformly.
         // Strip any case-insensitive `role` key from mirrored labels so unprivileged
         // project metadata cannot inject privileged RBAC roles into `entities.labels`.
         let mut mirrored_labels = project.metadata.clone();
         mirrored_labels.retain(|k, _| !k.eq_ignore_ascii_case("role"));
+        let mut mirrored_attrs = serde_json::json!({
+            "category": project.category,
+            "workspace_seed": project.workspace_seed,
+            "default_host_id": project.default_host_id,
+            "resources": project.resources,
+        });
+        if let Some(prev) = existing_mirrored.as_ref() {
+            if let Some(prev_label_role) = prev
+                .labels
+                .get("role")
+                .or_else(|| {
+                    prev.labels
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("role"))
+                        .map(|(_, v)| v)
+                })
+                .cloned()
+            {
+                mirrored_labels.insert("role".into(), prev_label_role);
+            }
+            if let Some(prev_attr_role) = prev
+                .attributes
+                .as_object()
+                .and_then(|o| {
+                    o.get("role").or_else(|| {
+                        o.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("role"))
+                            .map(|(_, v)| v)
+                    })
+                })
+                .cloned()
+            {
+                if let Some(obj) = mirrored_attrs.as_object_mut() {
+                    obj.insert("role".into(), prev_attr_role);
+                }
+            }
+        }
         let _ = self.save_entity_row(&Entity {
             id: project.id.clone(),
             kind: EntityKind::Project,
@@ -774,12 +867,7 @@ impl Store {
             status: EntityStatus::Active,
             parent_id: None,
             labels: mirrored_labels,
-            attributes: serde_json::json!({
-                "category": project.category,
-                "workspace_seed": project.workspace_seed,
-                "default_host_id": project.default_host_id,
-                "resources": project.resources,
-            }),
+            attributes: mirrored_attrs,
             granted_capabilities: project.allowed_capabilities.clone(),
             created_at: project.created_at,
             updated_at: project.updated_at,
@@ -826,8 +914,46 @@ impl Store {
                 return Err(StoreError::NotFound(format!("project {}", project.id)));
             }
         }
+        let existing_mirrored = self.get_entity(&project.id).ok();
         let mut mirrored_labels = project.metadata.clone();
         mirrored_labels.retain(|k, _| !k.eq_ignore_ascii_case("role"));
+        let mut mirrored_attrs = serde_json::json!({
+            "category": project.category,
+            "workspace_seed": project.workspace_seed,
+            "default_host_id": project.default_host_id,
+            "resources": project.resources,
+        });
+        if let Some(prev) = existing_mirrored.as_ref() {
+            if let Some(prev_label_role) = prev
+                .labels
+                .get("role")
+                .or_else(|| {
+                    prev.labels
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("role"))
+                        .map(|(_, v)| v)
+                })
+                .cloned()
+            {
+                mirrored_labels.insert("role".into(), prev_label_role);
+            }
+            if let Some(prev_attr_role) = prev
+                .attributes
+                .as_object()
+                .and_then(|o| {
+                    o.get("role").or_else(|| {
+                        o.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("role"))
+                            .map(|(_, v)| v)
+                    })
+                })
+                .cloned()
+            {
+                if let Some(obj) = mirrored_attrs.as_object_mut() {
+                    obj.insert("role".into(), prev_attr_role);
+                }
+            }
+        }
         let _ = self.save_entity_row(&Entity {
             id: project.id.clone(),
             kind: EntityKind::Project,
@@ -835,14 +961,12 @@ impl Store {
             status: EntityStatus::Active,
             parent_id: None,
             labels: mirrored_labels,
-            attributes: serde_json::json!({
-                "category": project.category,
-                "workspace_seed": project.workspace_seed,
-                "default_host_id": project.default_host_id,
-                "resources": project.resources,
-            }),
+            attributes: mirrored_attrs,
             granted_capabilities: project.allowed_capabilities.clone(),
-            created_at: project.created_at,
+            created_at: existing_mirrored
+                .as_ref()
+                .map(|e| e.created_at)
+                .unwrap_or(project.created_at),
             updated_at: project.updated_at,
         });
         let ev = self.append_event(
@@ -982,6 +1106,10 @@ impl Store {
             if deleted == 0 {
                 return Err(StoreError::NotFound(format!("project {id}")));
             }
+            conn.execute(
+                "DELETE FROM entities WHERE id = ?1 AND kind = ?2",
+                params![id, EntityKind::Project.as_str()],
+            )?;
         }
         let ev = self.append_event(
             "project.deleted",
@@ -1508,6 +1636,45 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Atomically expire all `Pending` `ToolPermissionGrant` approvals targeting `tool_name`
+    /// (without pagination cap) so overwriting a disabled tool invalidates any outdated opt-in cards.
+    pub fn expire_pending_tool_grant_approvals(
+        &self,
+        tool_name: &str,
+        reason: &str,
+    ) -> StoreResult<usize> {
+        let pending_status = serde_json::to_string(&ApprovalStatus::Pending)?;
+        let matching: Vec<ApprovalItem> = {
+            let conn = self.lock()?;
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM approvals WHERE status = ?1",
+            )?;
+            let rows = stmt.query_map(params![pending_status], |r| r.get::<_, String>(0))?;
+            let mut items = Vec::new();
+            for row in rows {
+                let item: ApprovalItem = serde_json::from_str(&row?)?;
+                if item.kind == ApprovalKind::ToolPermissionGrant
+                    && item.target.as_deref() == Some(tool_name)
+                {
+                    items.push(item);
+                }
+            }
+            items
+        };
+
+        let now = Utc::now();
+        let mut expired_count = 0usize;
+        for mut item in matching {
+            item.status = ApprovalStatus::Expired;
+            item.decision_note = Some(reason.to_string());
+            item.updated_at = now;
+            if self.claim_approval_decision(&item)?.is_some() {
+                expired_count += 1;
+            }
+        }
+        Ok(expired_count)
     }
 
     // -------------------------------------------------------------------------
@@ -3627,5 +3794,208 @@ mod tests {
         symlink(&real_db, &link_db).unwrap();
         assert!(matches!(Store::open(&link_db), Err(StoreError::InvalidPath(_))));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn crt_r5_h1_unprivileged_upsert_blocks_reparenting_and_project_forgery() {
+        use metrodeck_protocol::ProjectStatus;
+
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        for pid in ["proj-locked", "proj-trusted"] {
+            store
+                .create_project(Project {
+                    id: pid.into(),
+                    name: pid.into(),
+                    description: String::new(),
+                    category: "app".into(),
+                    status: ProjectStatus::Active,
+                    workspace_seed: None,
+                    default_host_id: None,
+                    default_infra_id: None,
+                    infra_bindings: Vec::new(),
+                    allowed_capabilities: Vec::new(),
+                    resources: Vec::new(),
+                    metadata: Default::default(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        // 1. Unprivileged creation of EntityKind::Project must be rejected
+        let forged_proj = store.upsert_entity(UpsertEntityRequest {
+            id: Some("proj-forged".into()),
+            kind: EntityKind::Project,
+            name: "Forged Project".into(),
+            status: EntityStatus::Active,
+            parent_id: None,
+            labels: Default::default(),
+            attributes: serde_json::json!({}),
+        });
+        assert!(matches!(forged_proj, Err(StoreError::Forbidden(_))));
+        assert!(store.get_entity("proj-forged").is_err());
+
+        // 2. Unprivileged creation with parent_id pointing to an existing project strips parent_id
+        let (created, _) = store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-sneaky".into()),
+                kind: EntityKind::Agent,
+                name: "Sneaky".into(),
+                status: EntityStatus::Active,
+                parent_id: Some("proj-trusted".into()),
+                labels: Default::default(),
+                attributes: serde_json::json!({}),
+            })
+            .unwrap();
+        assert_eq!(created.parent_id, None);
+
+        // 3. Privileged creation CAN bind parent_id to a project, and subsequent unprivileged
+        //    update MUST preserve prev.parent_id (cannot re-parent to proj-trusted or None)
+        let (bound, _) = store
+            .upsert_entity_privileged(UpsertEntityRequest {
+                id: Some("agent-bound".into()),
+                kind: EntityKind::Agent,
+                name: "Bound".into(),
+                status: EntityStatus::Active,
+                parent_id: Some("proj-locked".into()),
+                labels: Default::default(),
+                attributes: serde_json::json!({}),
+            })
+            .unwrap();
+        assert_eq!(bound.parent_id.as_deref(), Some("proj-locked"));
+
+        let (reparent_attempt, _) = store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-bound".into()),
+                kind: EntityKind::Agent,
+                name: "Bound Renamed".into(),
+                status: EntityStatus::Working,
+                parent_id: Some("proj-trusted".into()),
+                labels: Default::default(),
+                attributes: serde_json::json!({}),
+            })
+            .unwrap();
+        assert_eq!(reparent_attempt.parent_id.as_deref(), Some("proj-locked"));
+
+        let (clear_parent_attempt, _) = store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-bound".into()),
+                kind: EntityKind::Agent,
+                name: "Bound Cleared".into(),
+                status: EntityStatus::Working,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: serde_json::json!({}),
+            })
+            .unwrap();
+        assert_eq!(clear_parent_attempt.parent_id.as_deref(), Some("proj-locked"));
+    }
+
+    #[test]
+    fn crt_r5_m1_project_entity_mirror_lifecycle_and_conflict_protection() {
+        use metrodeck_protocol::ProjectStatus;
+
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        // 1. Pre-existing non-Project entity with privileged role
+        let mut agent_labels = std::collections::BTreeMap::new();
+        agent_labels.insert("role".into(), "worker".into());
+        store
+            .upsert_entity_privileged(UpsertEntityRequest {
+                id: Some("shared-id".into()),
+                kind: EntityKind::Agent,
+                name: "Existing Agent".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels: agent_labels,
+                attributes: serde_json::json!({ "role": "worker" }),
+            })
+            .unwrap();
+
+        // create_project with conflicting non-Project entity ID MUST be rejected
+        let conflict = store.create_project(Project {
+            id: "shared-id".into(),
+            name: "Clobber Attempt".into(),
+            description: String::new(),
+            category: "app".into(),
+            status: ProjectStatus::Active,
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: Vec::new(),
+            allowed_capabilities: Vec::new(),
+            resources: Vec::new(),
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        });
+        assert!(matches!(conflict, Err(StoreError::Conflict(_))));
+        assert!(store.get_project("shared-id").is_err());
+        let intact = store.get_entity("shared-id").unwrap();
+        assert_eq!(intact.kind, EntityKind::Agent);
+        assert_eq!(intact.labels.get("role").map(String::as_str), Some("worker"));
+
+        // 2. update_project preserves privileged role fields on mirrored Project entity
+        let mut proj = Project {
+            id: "proj-priv-role".into(),
+            name: "Priv Role Project".into(),
+            description: String::new(),
+            category: "app".into(),
+            status: ProjectStatus::Active,
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: Vec::new(),
+            allowed_capabilities: Vec::new(),
+            resources: Vec::new(),
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_project(proj.clone()).unwrap();
+
+        let mut priv_labels = std::collections::BTreeMap::new();
+        priv_labels.insert("role".into(), "restricted-project".into());
+        store
+            .upsert_entity_privileged(UpsertEntityRequest {
+                id: Some("proj-priv-role".into()),
+                kind: EntityKind::Project,
+                name: "Priv Role Project".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels: priv_labels,
+                attributes: serde_json::json!({ "role": "restricted-attr" }),
+            })
+            .unwrap();
+
+        proj.name = "Priv Role Project Updated".into();
+        proj.metadata.insert("ROLE".into(), "admin".into());
+        proj.metadata.insert("env".into(), "staging".into());
+        store.update_project(proj).unwrap();
+
+        let mirrored = store.get_entity("proj-priv-role").unwrap();
+        assert_eq!(mirrored.kind, EntityKind::Project);
+        assert_eq!(
+            mirrored.labels.get("role").map(String::as_str),
+            Some("restricted-project"),
+            "update_project must preserve existing privileged label role"
+        );
+        assert_eq!(
+            mirrored.attributes.get("role").and_then(|v| v.as_str()),
+            Some("restricted-attr"),
+            "update_project must preserve existing privileged attribute role"
+        );
+        assert_eq!(mirrored.labels.get("env").map(String::as_str), Some("staging"));
+
+        // 3. delete_project also removes the mirrored EntityKind::Project row
+        store.delete_project("proj-priv-role").unwrap();
+        assert!(store.get_project("proj-priv-role").is_err());
+        assert!(matches!(
+            store.get_entity("proj-priv-role"),
+            Err(StoreError::NotFound(_))
+        ));
     }
 }

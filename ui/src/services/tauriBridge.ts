@@ -283,24 +283,21 @@ export interface DesktopAppApplyResult {
   message: string;
 }
 
-export async function checkDesktopAppUpdate(
-  releaseRepo?: string | null
-): Promise<DesktopAppUpdateStatus | null> {
+export async function checkDesktopAppUpdate(): Promise<DesktopAppUpdateStatus | null> {
   if (!isTauriRuntime()) return null;
   return await invoke<DesktopAppUpdateStatus>('check_desktop_app_update', {
-    releaseRepo: releaseRepo || null,
+    releaseRepo: null,
   });
 }
 
 export async function applyDesktopAppUpdate(opts?: {
-  releaseRepo?: string | null;
   targetVersion?: string | null;
 }): Promise<DesktopAppApplyResult> {
   if (!isTauriRuntime()) {
     throw new Error('Desktop app self-updater is only available in the native Desktop app.');
   }
   return await invoke<DesktopAppApplyResult>('apply_desktop_app_update', {
-    releaseRepo: opts?.releaseRepo || null,
+    releaseRepo: null,
     targetVersion: opts?.targetVersion || null,
   });
 }

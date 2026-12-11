@@ -684,7 +684,7 @@ impl AcpManager {
         prompt_text: &str,
     ) -> Result<(String, String), String> {
         let handle = self.ensure_session(state, agent_id).await?;
-        let parsed = parse_prompt_with_images(state, prompt_text);
+        let parsed = parse_prompt_with_images(state, agent_id, prompt_text);
 
         // A new prompt may arrive while the agent is still blocked on a permission request (a
         // pending prompt leaves the session `NeedsInput`, which does not gate new prompts).
@@ -2993,7 +2993,7 @@ impl ParsedPrompt {
     }
 }
 
-const MAX_ATTACHED_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+pub(crate) const MAX_ATTACHED_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
 
 #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
 const ACP_O_NOFOLLOW: i32 = 0x10000;
@@ -3023,7 +3023,7 @@ fn check_no_symlinks_from_prefix(prefix: &Path, target: &Path) -> bool {
     true
 }
 
-fn image_magic_matches_ext(ext: &str, bytes: &[u8]) -> bool {
+pub(crate) fn image_magic_matches_ext(ext: &str, bytes: &[u8]) -> bool {
     match ext {
         "png" => bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "jpg" | "jpeg" => bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
@@ -3033,12 +3033,14 @@ fn image_magic_matches_ext(ext: &str, bytes: &[u8]) -> bool {
     }
 }
 
-/// Security (SRV-R4-C1): Strictly validate `[attached image: <path>]` directives before reading
-/// any bytes from disk — rejects path traversal, symlinks on every component, files outside
-/// `uploads_root_dir` or validated AGY `.user_uploaded` directories under `credentials_dir`,
-/// non-image extensions/magic bytes, and payloads over 15 MiB.
+/// Security (SRV-R4-C1 & SRV-R5-L1): Strictly validate `[attached image: <path>]` directives
+/// before reading any bytes from disk — rejects path traversal, symlinks on every component,
+/// cross-agent upload reads (scoping uploads strictly to `uploads_root_dir/<safe_agent_id>`),
+/// files outside that agent's upload dir or validated AGY `.user_uploaded` directories under
+/// `credentials_dir`, non-image extensions/magic bytes, and payloads over 15 MiB.
 fn validate_and_read_attached_image(
     state: &AppState,
+    agent_id: &str,
     path_str: &str,
 ) -> Option<(String, &'static str, Vec<u8>)> {
     use std::io::Read as _;
@@ -3120,9 +3122,17 @@ fn validate_and_read_attached_image(
         return None;
     }
 
-    let in_uploads = canon_uploads
-        .as_ref()
-        .is_some_and(|root| canonical.starts_with(root));
+    let safe_agent_id = crate::routes::api::sanitize_path_segment(agent_id);
+    let in_uploads = if !safe_agent_id.is_empty()
+        && safe_agent_id == agent_id
+        && !agent_id.contains("..")
+    {
+        canon_uploads
+            .as_ref()
+            .is_some_and(|root| canonical.starts_with(root.join(&safe_agent_id)))
+    } else {
+        false
+    };
     let in_agy_uploaded = canon_creds.as_ref().is_some_and(|root| {
         canonical
             .strip_prefix(root)
@@ -3174,7 +3184,11 @@ fn validate_and_read_attached_image(
     Some((canonical.to_string_lossy().into_owned(), mime, bytes))
 }
 
-fn parse_prompt_with_images(state: &AppState, prompt_text: &str) -> ParsedPrompt {
+fn parse_prompt_with_images(
+    state: &AppState,
+    agent_id: &str,
+    prompt_text: &str,
+) -> ParsedPrompt {
     let mut text_lines = Vec::new();
     let mut image_paths = Vec::new();
     let mut image_entries = Vec::new();
@@ -3185,7 +3199,9 @@ fn parse_prompt_with_images(state: &AppState, prompt_text: &str) -> ParsedPrompt
             .strip_prefix("[attached image:")
             .and_then(|s| s.strip_suffix(']'))
         {
-            if let Some((canon_path, mime, bytes)) = validate_and_read_attached_image(state, rest) {
+            if let Some((canon_path, mime, bytes)) =
+                validate_and_read_attached_image(state, agent_id, rest)
+            {
                 let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 image_paths.push(canon_path.clone());
                 image_entries.push((canon_path, mime.to_string(), data));
@@ -5117,10 +5133,22 @@ for line in sys.stdin:
         std::fs::write(&valid_png, png_bytes).unwrap();
         let parsed = parse_prompt_with_images(
             &state,
+            "agt-1",
             &format!("Look at this\n[attached image: {}]", valid_png.display()),
         );
         assert_eq!(parsed.image_entries.len(), 1);
         assert_eq!(parsed.image_entries[0].1, "image/png");
+
+        // 1b. Security (SRV-R5-L1): Another agent ("agt-2") MUST NOT be able to read agt-1's uploads
+        let parsed_cross_agent = parse_prompt_with_images(
+            &state,
+            "agt-2",
+            &format!("[attached image: {}]", valid_png.display()),
+        );
+        assert!(
+            parsed_cross_agent.image_entries.is_empty(),
+            "cross-agent upload read must be blocked"
+        );
 
         // 2. Valid JPEG inside AGY `.user_uploaded` under credentials_dir succeeds
         let agy_dir = creds.join("int_agy").join("home").join(".user_uploaded");
@@ -5129,6 +5157,7 @@ for line in sys.stdin:
         std::fs::write(&valid_jpg, &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
         let parsed_agy = parse_prompt_with_images(
             &state,
+            "agt-1",
             &format!("[attached image: {}]", valid_jpg.display()),
         );
         assert_eq!(parsed_agy.image_entries.len(), 1);
@@ -5139,6 +5168,7 @@ for line in sys.stdin:
         std::fs::write(&outside_png, png_bytes).unwrap();
         let parsed_out = parse_prompt_with_images(
             &state,
+            "agt-1",
             &format!("[attached image: {}]", outside_png.display()),
         );
         assert!(parsed_out.image_entries.is_empty());
@@ -5148,6 +5178,7 @@ for line in sys.stdin:
         std::fs::write(&fake_png, b"NOT_A_PNG_SECRET_TOKEN").unwrap();
         let parsed_fake = parse_prompt_with_images(
             &state,
+            "agt-1",
             &format!("[attached image: {}]", fake_png.display()),
         );
         assert!(parsed_fake.image_entries.is_empty());
@@ -5157,6 +5188,7 @@ for line in sys.stdin:
         std::fs::write(&fake_agy, png_bytes).unwrap();
         let parsed_sub = parse_prompt_with_images(
             &state,
+            "agt-1",
             &format!("[attached image: {}]", fake_agy.display()),
         );
         assert!(parsed_sub.image_entries.is_empty());
@@ -5168,6 +5200,7 @@ for line in sys.stdin:
             std::os::unix::fs::symlink(&outside_png, &link_path).unwrap();
             let parsed_link = parse_prompt_with_images(
                 &state,
+                "agt-1",
                 &format!("[attached image: {}]", link_path.display()),
             );
             assert!(parsed_link.image_entries.is_empty());
@@ -5181,6 +5214,7 @@ for line in sys.stdin:
         std::fs::write(&big_png, &big).unwrap();
         let parsed_big = parse_prompt_with_images(
             &state,
+            "agt-1",
             &format!("[attached image: {}]", big_png.display()),
         );
         assert!(parsed_big.image_entries.is_empty());

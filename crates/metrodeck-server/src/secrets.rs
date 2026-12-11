@@ -3681,17 +3681,39 @@ mod tests {
             nonce_b64: String::new(),
             ciphertext_b64: String::new(),
         };
-        FilesystemEnvelopeTransport::new(&pdir, SyncTier::Tier2Hosted)
-            .write_merged_sync(&[forged_tomb])
-            .unwrap();
+        let transport = FilesystemEnvelopeTransport::new(&pdir, SyncTier::Tier2Hosted);
+        assert!(
+            transport.write_merged_sync(&[forged_tomb.clone()]).is_err(),
+            "transport must reject structurally invalid empty tombstone on write"
+        );
+        // Also simulate direct on-disk tampering in the synced folder and ensure import fails closed
+        let e2ee_dir = transport.envelopes_dir();
+        std::fs::create_dir_all(e2ee_dir).unwrap();
+        let tomb_path = e2ee_dir.join(format!("{}.enc", forged_tomb.entry_id));
+        std::fs::write(&tomb_path, serde_json::to_vec(&forged_tomb).unwrap()).unwrap();
 
+        assert!(
+            import_encrypted_vault(&state, "correct horse battery staple", None).is_err(),
+            "empty forged tombstone must fail closed"
+        );
+        assert!(victim.exists(), "forged empty tombstone must not delete local secret file");
+
+        // Structurally valid but unauthenticated forged tombstone must fail AEAD verification
+        let forged_aead_tomb = EncryptedVaultEntry {
+            salt_b64: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            nonce_b64: "AAAAAAAAAAAAAAAA".into(),
+            ciphertext_b64: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            ..forged_tomb
+        };
+        std::fs::write(&tomb_path, serde_json::to_vec(&forged_aead_tomb).unwrap()).unwrap();
         let unlock_err = import_encrypted_vault(&state, "correct horse battery staple", None)
             .unwrap_err();
         assert!(
-            unlock_err.contains("tombstone missing authenticated AEAD payload"),
+            unlock_err.contains("tombstone AEAD verification failed")
+                || unlock_err.contains("tombstone missing authenticated AEAD payload"),
             "unexpected error: {unlock_err}"
         );
-        assert!(victim.exists(), "forged empty tombstone must not delete local secret file");
+        assert!(victim.exists(), "forged AEAD tombstone must not delete local secret file");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
