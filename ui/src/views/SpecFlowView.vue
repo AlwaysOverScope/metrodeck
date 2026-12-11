@@ -625,6 +625,7 @@ const allTeamInteractivePrompts = computed(() =>
 );
 
 watch(selectedAgent, (ag) => {
+  if (!isSpecFlowActive) return;
   if (ag) {
     selectedAgentId.value = ag.entity_id;
     void sf.refreshAgentTranscript(ag.entity_id);
@@ -731,6 +732,9 @@ onActivated(() => {
   isSpecFlowActive = true;
   sf.startBackgroundSync();
   void sf.refreshNotesTree();
+  if (selectedAgent.value) {
+    void sf.refreshAgentTranscript(selectedAgent.value.entity_id);
+  }
 });
 
 onDeactivated(() => {

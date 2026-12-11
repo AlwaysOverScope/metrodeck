@@ -4922,6 +4922,8 @@ onDeactivated(() => {
   hotkeyHeld.value = false;
   stopRailResize();
   clearTranscriptPoll();
+  activeTranscriptAbort?.abort();
+  activeTranscriptAbort = null;
 });
 
 onUnmounted(() => {

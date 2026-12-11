@@ -1305,6 +1305,7 @@ onActivated(() => {
   isDashboardActive = true;
   startDashboardTimers();
   void refreshVisibleSnippets(false);
+  void fetchAllGitStatuses();
 });
 
 onDeactivated(() => {
@@ -1321,12 +1322,18 @@ onUnmounted(() => {
 
 watch(
   () => app.projects.map((p) => p.id).join(','),
-  () => void fetchAllGitStatuses()
+  () => {
+    if (!isDashboardActive) return;
+    void fetchAllGitStatuses();
+  }
 );
 
 watch(
   () => displayedAgents.value.map((a) => a.entityId).join(','),
-  () => void refreshVisibleSnippets(false)
+  () => {
+    if (!isDashboardActive) return;
+    void refreshVisibleSnippets(false);
+  }
 );
 
 const criticalBannerItems = computed(() => {
