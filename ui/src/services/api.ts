@@ -144,6 +144,8 @@ export interface ApiClientConfig {
   authToken?: string;
   /** Called once on HTTP 401 to refresh an expired OIDC JWT and retry the request seamlessly. */
   onUnauthorized?: () => Promise<string | null>;
+  /** Called when an authenticated request still returns HTTP 401 after refresh failed. */
+  onAuthExpired?: (path: string, payload?: Record<string, unknown>) => void;
 }
 
 export class AeApiClient {
@@ -230,6 +232,9 @@ export class AeApiClient {
         }
       } catch {
         // ignore parse failure
+      }
+      if (resp.status === 401) {
+        this.getConfig().onAuthExpired?.(path, payload);
       }
       throw new ApiHttpError(resp.status, msg, payload);
     }

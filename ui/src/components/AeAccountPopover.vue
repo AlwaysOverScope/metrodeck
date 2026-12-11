@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import AePairPhoneModal from '@/components/AePairPhoneModal.vue';
+import { isSessionExpiredSyncError } from '@/utils/sessionExpiry';
 
 const props = defineProps<{
   open: boolean;
@@ -136,13 +137,18 @@ async function handleSyncNow() {
     await app.refreshAccountProfile().catch(() => null);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const expired = isSessionExpiredSyncError(err);
     app.addToast(
       'warning',
-      'Sync failed',
-      /401|unauthenticated|expired|invalid.*token/i.test(msg)
-        ? 'Your session expired — sign in again to refresh sync.'
+      expired ? 'Session expired' : 'Sync failed',
+      expired
+        ? 'Your session expired — sign in again to resume sync. Your synced data is preserved.'
         : msg
     );
+    if (expired) {
+      emit('close');
+      app.requestLoginModal();
+    }
   } finally {
     syncing.value = false;
   }
