@@ -3375,9 +3375,6 @@ function onProjectsSseNotesUpdated(ev: Event) {
       activeNotePath.value = detail.to_path;
     }
     void refreshVault(activeNotePath.value);
-    if (activeNotePath.value && !pendingSavePayload) {
-      void pollExternalDiskEdits();
-    }
     return;
   }
   if (detail.rel_path && detail.rel_path === activeNotePath.value && !pendingSavePayload) {

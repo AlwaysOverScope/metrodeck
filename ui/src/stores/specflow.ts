@@ -2214,9 +2214,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           activeSpecPath.value = detail.to_path;
           activeContentLoadedPath.value = detail.to_path;
         }
-        if (activeSpecPath.value && !contentDirty.value) {
+        const stillExists = Boolean(
+          activeSpecPath.value &&
+            notesTree.value.some((e) => e.kind === 'file' && e.rel_path === activeSpecPath.value)
+        );
+        if (stillExists && activeSpecPath.value && !contentDirty.value) {
           await openSpec(activeSpecPath.value, true);
-        } else if (!activeSpecPath.value) {
+        } else if (!stillExists) {
           const firstFile = notesTree.value.find(
             (e) => e.kind === 'file' && !e.rel_path.toLowerCase().endsWith('.context')
           );
