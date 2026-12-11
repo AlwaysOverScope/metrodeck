@@ -41,6 +41,7 @@ import {
 } from '@/utils/chatQueueDedup';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import { resizeTextareaToContent } from '@/utils/composerResize';
+import { compareSessionStatus } from '@/utils/sessionOrder';
 import {
   canStartRecall,
   clampRecallCursor,
@@ -821,6 +822,12 @@ const sessions = computed<UnifiedSession[]>(() => {
     const aOrch = app.isOrchestratorRole(a.role);
     const bOrch = app.isOrchestratorRole(b.role);
     if (aOrch !== bOrch) return aOrch ? -1 : 1;
+    // Opt-in triage ordering. Off by default, because this is the list you build muscle memory
+    // for — the first-seen slot below is what makes that possible.
+    if (settings.sortSessionsByStatus) {
+      const byStatus = compareSessionStatus(a.status, b.status);
+      if (byStatus !== 0) return byStatus;
+    }
     return sessionOrderOf(a.key) - sessionOrderOf(b.key);
   });
 });
