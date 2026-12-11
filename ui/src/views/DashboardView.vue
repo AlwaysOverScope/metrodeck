@@ -1245,7 +1245,10 @@ async function handleFullRefresh() {
   }
 }
 
+let isDashboardActive = true;
+
 function onGlobalKeydown(e: KeyboardEvent) {
+  if (!isDashboardActive) return;
   const tag = (e.target as HTMLElement | null)?.tagName;
   if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
     e.preventDefault();
@@ -1299,15 +1302,18 @@ onMounted(() => {
 });
 
 onActivated(() => {
+  isDashboardActive = true;
   startDashboardTimers();
   void refreshVisibleSnippets(false);
 });
 
 onDeactivated(() => {
+  isDashboardActive = false;
   stopDashboardTimers();
 });
 
 onUnmounted(() => {
+  isDashboardActive = false;
   stopDashboardTimers();
   window.removeEventListener('keydown', onGlobalKeydown);
   window.removeEventListener('click', onDocClick);

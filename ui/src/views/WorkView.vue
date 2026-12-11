@@ -4873,6 +4873,15 @@ onActivated(() => {
     void loadDraftIntoComposer(selectedKey.value);
   }
   void refreshWorkspaceTerminals();
+  const entityId = activeSession.value?.entityId;
+  if (entityId) {
+    // Silently catch up any messages/activity that arrived while viewing Settings/other tabs,
+    // without clearing the kept-alive transcript cache or flashing a loading state.
+    if (workMode.value === 'chat') {
+      void fetchLiveTranscript(entityId, false);
+    }
+    void fetchBackgroundActivity(entityId);
+  }
   scheduleTranscriptPoll();
   if (
     selectedKey.value &&
