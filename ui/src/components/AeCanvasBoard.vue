@@ -340,12 +340,14 @@ const effectiveCanRedo = computed(() =>
   props.controlledHistory ? props.canRedo : localHistory.value.future.length > 0
 );
 
-function applySerializedBoard(nextVal: string) {
+function applySerializedBoard(nextVal: string, preserveViewport = false) {
   const parsed = parseBoardJson(nextVal);
   board.version = parsed.version;
-  board.viewport.x = parsed.viewport.x;
-  board.viewport.y = parsed.viewport.y;
-  board.viewport.zoom = parsed.viewport.zoom;
+  if (!preserveViewport) {
+    board.viewport.x = parsed.viewport.x;
+    board.viewport.y = parsed.viewport.y;
+    board.viewport.zoom = parsed.viewport.zoom;
+  }
   board.nodes = parsed.nodes;
   board.connectors = parsed.connectors;
   board.strokes = parsed.strokes;
@@ -356,7 +358,7 @@ function applySerializedBoard(nextVal: string) {
   closeContextMenu();
 }
 
-function emitBoardState() {
+function emitBoardState(opts?: { coalesce?: boolean }) {
   const payload: BoardState = {
     version: 1,
     viewport: {
@@ -372,14 +374,18 @@ function emitBoardState() {
     })),
   };
   const serialized = props.embedded ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
+  if (serialized === lastEmittedJson) return;
   if (!props.controlledHistory) {
-    localHistory.value = recordHistoryEdit(localHistory.value, serialized, { coalesceMs: 0 });
+    localHistory.value = recordHistoryEdit(localHistory.value, serialized, {
+      coalesceMs: opts?.coalesce ? 1200 : 0,
+    });
   }
   lastEmittedJson = serialized;
   emit('update:modelValue', serialized);
 }
 
 function triggerUndo() {
+  finishInlineNodeEdit();
   closeContextMenu();
   if (props.controlledHistory) {
     emit('undo');
@@ -389,11 +395,12 @@ function triggerUndo() {
   if (!res) return;
   localHistory.value = res.stack;
   lastEmittedJson = res.value;
-  applySerializedBoard(res.value);
+  applySerializedBoard(res.value, true);
   emit('update:modelValue', res.value);
 }
 
 function triggerRedo() {
+  finishInlineNodeEdit();
   closeContextMenu();
   if (props.controlledHistory) {
     emit('redo');
@@ -403,46 +410,79 @@ function triggerRedo() {
   if (!res) return;
   localHistory.value = res.stack;
   lastEmittedJson = res.value;
-  applySerializedBoard(res.value);
+  applySerializedBoard(res.value, true);
   emit('update:modelValue', res.value);
 }
 
 let pendingExternalBoardJson: string | null = null;
 let textEmitTimer: ReturnType<typeof setTimeout> | null = null;
 
+function flushPendingExternalBoard() {
+  if (
+    pendingExternalBoardJson === null ||
+    editingNodeId.value !== null ||
+    editingConnectorId.value !== null ||
+    interaction.mode !== 'none' ||
+    activePointers.size > 0
+  ) {
+    return;
+  }
+  const deferred = pendingExternalBoardJson;
+  pendingExternalBoardJson = null;
+  if (deferred !== lastEmittedJson) {
+    lastEmittedJson = deferred;
+    if (!props.controlledHistory) {
+      localHistory.value = createHistoryStack(deferred);
+    }
+    applySerializedBoard(deferred, true);
+  }
+}
+
 function scheduleTextEmit() {
   if (textEmitTimer) clearTimeout(textEmitTimer);
   textEmitTimer = setTimeout(() => {
     textEmitTimer = null;
-    emitBoardState();
+    emitBoardState({ coalesce: true });
   }, 350);
 }
 
 function finishInlineNodeEdit() {
+  const hadTimer = textEmitTimer !== null;
   if (textEmitTimer) {
     clearTimeout(textEmitTimer);
     textEmitTimer = null;
   }
+  const wasEditing = editingNodeId.value !== null || editingConnectorId.value !== null;
+  if (!wasEditing && !hadTimer) return;
   editingNodeId.value = null;
   editingConnectorId.value = null;
-  emitBoardState();
   pendingExternalBoardJson = null;
+  emitBoardState();
 }
 
 watch(
   () => props.modelValue,
   (nextVal) => {
     if (nextVal === lastEmittedJson) return;
-    // Never blow away an in-progress sticky/shape/text edit when a background poll arrives.
-    if (editingNodeId.value !== null || editingConnectorId.value !== null) {
+    // Never blow away an in-progress edit or drag/resize/draw when a background poll arrives.
+    if (
+      editingNodeId.value !== null ||
+      editingConnectorId.value !== null ||
+      interaction.mode !== 'none' ||
+      activePointers.size > 0
+    ) {
       pendingExternalBoardJson = nextVal;
       return;
     }
+    const wasEmpty = board.nodes.length === 0 && board.strokes.length === 0;
     lastEmittedJson = nextVal;
     if (!props.controlledHistory) {
       localHistory.value = createHistoryStack(nextVal);
     }
-    applySerializedBoard(nextVal);
+    applySerializedBoard(nextVal, !wasEmpty);
+    if (wasEmpty && board.nodes.length > 0 && board.viewport.x === 0 && board.viewport.y === 0) {
+      void nextTick(() => fitToView());
+    }
   }
 );
 
@@ -462,16 +502,8 @@ const editingNodeId = ref<string | null>(null);
 const editingConnectorId = ref<string | null>(null);
 
 watch([editingNodeId, editingConnectorId], ([nodeId, connId]) => {
-  if (nodeId === null && connId === null && pendingExternalBoardJson !== null) {
-    const deferred = pendingExternalBoardJson;
-    pendingExternalBoardJson = null;
-    if (deferred !== lastEmittedJson) {
-      lastEmittedJson = deferred;
-      if (!props.controlledHistory) {
-        localHistory.value = createHistoryStack(deferred);
-      }
-      applySerializedBoard(deferred);
-    }
+  if (nodeId === null && connId === null) {
+    flushPendingExternalBoard();
   }
 });
 const pendingConnectorFromId = ref<string | null>(null);
@@ -479,8 +511,11 @@ const cursorWorld = reactive({ x: 0, y: 0 });
 const spacePressed = ref(false);
 const stageActive = ref(false);
 
-function onStageActivate() {
+function onStageActivate(e?: PointerEvent) {
   stageActive.value = true;
+  if (e && !isTypingElement(e.target)) {
+    stageRef.value?.focus({ preventScroll: true });
+  }
 }
 
 // ---- Context Menu & Internal Clipboard State ----
@@ -598,6 +633,7 @@ const showColorSubbar = computed(
   () =>
     activeTool.value === 'sticky' ||
     activeTool.value === 'shape' ||
+    activeTool.value === 'text' ||
     activeTool.value === 'pen' ||
     activeTool.value === 'section' ||
     activeTool.value === 'mermaid'
@@ -651,6 +687,7 @@ type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se';
 
 const interaction = reactive<{
   mode: 'none' | 'pan' | 'drag-nodes' | 'marquee' | 'resize' | 'draw' | 'create-drag';
+  pointerId: number | null;
   startClientX: number;
   startClientY: number;
   startVpX: number;
@@ -660,14 +697,17 @@ const interaction = reactive<{
   dragMoved: boolean;
   dragOrigins: Record<string, { x: number; y: number }>;
   clickedStickyId: string | null;
+  pendingSingleSelectId: string | null;
   resizeNodeId: string | null;
   resizeHandle: ResizeHandle | null;
   resizeOrig: { x: number; y: number; w: number; h: number };
   marquee: { x: number; y: number; w: number; h: number } | null;
+  marqueeBase: { nodes: Set<string>; strokes: Set<string>; connectors: Set<string> } | null;
   activeStroke: BoardStroke | null;
   draftNodeId: string | null;
 }>({
   mode: 'none',
+  pointerId: null,
   startClientX: 0,
   startClientY: 0,
   startVpX: 0,
@@ -677,16 +717,15 @@ const interaction = reactive<{
   dragMoved: false,
   dragOrigins: {},
   clickedStickyId: null,
+  pendingSingleSelectId: null,
   resizeNodeId: null,
   resizeHandle: null,
   resizeOrig: { x: 0, y: 0, w: 0, h: 0 },
   marquee: null,
+  marqueeBase: null,
   activeStroke: null,
   draftNodeId: null,
 });
-
-let spaceUsedForPan = false;
-let spaceDownHadSelection = false;
 
 function isNodeInsideSection(node: BoardNode, section: BoardNode): boolean {
   if (node.id === section.id || node.type === 'section') return false;
@@ -697,15 +736,13 @@ function isNodeInsideSection(node: BoardNode, section: BoardNode): boolean {
 
 function startPan(e: PointerEvent) {
   closeContextMenu();
-  if (spacePressed.value) {
-    spaceUsedForPan = true;
-  }
   interaction.mode = 'pan';
+  interaction.pointerId = e.pointerId;
   interaction.startClientX = e.clientX;
   interaction.startClientY = e.clientY;
   interaction.startVpX = board.viewport.x;
   interaction.startVpY = board.viewport.y;
-  (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+  stageRef.value?.setPointerCapture?.(e.pointerId);
 }
 
 function focusNodeEditor(nodeId: string, selectAll = true) {
@@ -718,7 +755,7 @@ function focusNodeEditor(nodeId: string, selectAll = true) {
       | HTMLInputElement
       | null;
     if (el) {
-      el.focus();
+      el.focus({ preventScroll: true });
       if (selectAll) {
         el.select();
       } else {
@@ -729,6 +766,14 @@ function focusNodeEditor(nodeId: string, selectAll = true) {
   });
 }
 
+function onTextNodeInput(node: BoardNode, e: Event) {
+  const el = e.target as HTMLTextAreaElement | null;
+  if (el && el.scrollHeight + 10 > node.h) {
+    node.h = Math.min(600, Math.round(el.scrollHeight + 10));
+  }
+  scheduleTextEmit();
+}
+
 function focusConnectorEditor(connId: string) {
   if (editingConnectorId.value === connId) return;
   editingConnectorId.value = connId;
@@ -736,10 +781,30 @@ function focusConnectorEditor(connId: string) {
   void nextTick(() => {
     const el = stageRef.value?.querySelector(`[data-edit-conn="${connId}"]`) as HTMLInputElement | null;
     if (el) {
-      el.focus();
+      el.focus({ preventScroll: true });
       el.select();
     }
   });
+}
+
+function onNodeDoubleClick(node: BoardNode, e: MouseEvent) {
+  e.stopPropagation();
+  if (activeTool.value !== 'select') return;
+  selectSingleNode(node.id);
+  focusNodeEditor(node.id, node.type !== 'mermaid');
+}
+
+function editSelectedItem() {
+  if (selectedNodeIds.value.size === 1) {
+    const id = Array.from(selectedNodeIds.value)[0];
+    const n = nodeById(id);
+    if (n) focusNodeEditor(id, n.type !== 'mermaid');
+    return;
+  }
+  if (selectedConnectorIds.value.size === 1) {
+    const cid = Array.from(selectedConnectorIds.value)[0];
+    focusConnectorEditor(cid);
+  }
 }
 
 function createNodeAt(
@@ -858,9 +923,8 @@ function onStagePointerDown(e: PointerEvent) {
     closeContextMenu();
   }
 
-  // Clicking blank canvas ends any active inline edit
-  editingNodeId.value = null;
-  editingConnectorId.value = null;
+  // Clicking blank canvas commits and closes any active inline edit
+  finishInlineNodeEdit();
 
   const world = clientToWorld(e.clientX, e.clientY);
   cursorWorld.x = world.x;
@@ -872,33 +936,38 @@ function onStagePointerDown(e: PointerEvent) {
   }
 
   if (activeTool.value === 'sticky') {
+    e.preventDefault();
     createNodeAt('sticky', world.x, world.y, true);
     activeTool.value = 'select';
     return;
   }
 
   if (activeTool.value === 'text') {
+    e.preventDefault();
     createNodeAt('text', world.x, world.y, true);
     activeTool.value = 'select';
     return;
   }
 
   if (activeTool.value === 'mermaid') {
+    e.preventDefault();
     createNodeAt('mermaid', world.x, world.y, false);
     activeTool.value = 'select';
     return;
   }
 
   if (activeTool.value === 'shape' || activeTool.value === 'section') {
+    e.preventDefault();
     const node = createNodeAt(activeTool.value, world.x, world.y, false, undefined, true);
     node.x = Math.round(world.x);
     node.y = Math.round(world.y);
     interaction.mode = 'create-drag';
+    interaction.pointerId = e.pointerId;
     interaction.startWorldX = world.x;
     interaction.startWorldY = world.y;
     interaction.draftNodeId = node.id;
     interaction.dragMoved = false;
-    (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+    stageRef.value?.setPointerCapture?.(e.pointerId);
     return;
   }
 
@@ -911,13 +980,14 @@ function onStagePointerDown(e: PointerEvent) {
     };
     board.strokes.push(stroke);
     interaction.mode = 'draw';
+    interaction.pointerId = e.pointerId;
     interaction.activeStroke = stroke;
-    (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+    stageRef.value?.setPointerCapture?.(e.pointerId);
     return;
   }
 
   // Select tool on empty canvas: check world-space connector/stroke proximity first (100% browser-proof),
-  // otherwise begin marquee selection (or touch pan on single finger touch in select mode? Keep marquee/long-press consistent).
+  // otherwise begin marquee selection.
   if (activeTool.value === 'select') {
     const hitConn = hitTestConnectorAtWorld(world.x, world.y);
     if (hitConn) {
@@ -932,14 +1002,22 @@ function onStagePointerDown(e: PointerEvent) {
     beginTouchLongPress(e, 'canvas');
   }
 
-  if (!e.shiftKey) {
+  if (e.shiftKey) {
+    interaction.marqueeBase = {
+      nodes: new Set(selectedNodeIds.value),
+      strokes: new Set(selectedStrokeIds.value),
+      connectors: new Set(selectedConnectorIds.value),
+    };
+  } else {
+    interaction.marqueeBase = null;
     clearSelection();
   }
   interaction.mode = 'marquee';
+  interaction.pointerId = e.pointerId;
   interaction.startWorldX = world.x;
   interaction.startWorldY = world.y;
   interaction.marquee = { x: world.x, y: world.y, w: 0, h: 0 };
-  (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId);
+  stageRef.value?.setPointerCapture?.(e.pointerId);
 }
 
 function onStageDoubleClick(e: MouseEvent) {
@@ -952,8 +1030,16 @@ function onStageDoubleClick(e: MouseEvent) {
   ) {
     return;
   }
+  // Never spawn accidental sticky notes on blank-canvas double-click;
+  // only edit a nearby connector label if the user double-clicked right over an arrow.
   const world = clientToWorld(e.clientX, e.clientY);
-  createNodeAt('sticky', world.x, world.y, true);
+  const hitConn = hitTestConnectorAtWorld(world.x, world.y);
+  if (hitConn) {
+    selectedNodeIds.value = new Set();
+    selectedStrokeIds.value = new Set();
+    selectedConnectorIds.value = new Set([hitConn.id]);
+    focusConnectorEditor(hitConn.id);
+  }
 }
 
 function onNodePointerDown(node: BoardNode, e: PointerEvent) {
@@ -981,13 +1067,43 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
   // Allow pen drawing over sections/nodes
   if (activeTool.value === 'pen') return;
 
+  // Clicking empty interior space of a Section in select mode lets users marquee-select
+  // nodes inside the section cleanly; drag/select the section via its header pill or border.
+  if (node.type === 'section' && activeTool.value === 'select') {
+    const targetEl = e.target as HTMLElement | null;
+    const onPill = Boolean(targetEl?.closest('.section-pill'));
+    if (!onPill) {
+      const worldPt = clientToWorld(e.clientX, e.clientY);
+      const edgePad = 14 / Math.max(0.25, board.viewport.zoom);
+      const nearBorder =
+        worldPt.x - node.x <= edgePad ||
+        node.x + node.w - worldPt.x <= edgePad ||
+        worldPt.y - node.y <= edgePad ||
+        node.y + node.h - worldPt.y <= edgePad;
+      if (!nearBorder) {
+        // Fall through to stage pointerdown so marquee selection works inside sections
+        return;
+      }
+    }
+  }
+
+  // Placement tools always place on canvas even when starting over a node or section
+  if (
+    activeTool.value === 'sticky' ||
+    activeTool.value === 'text' ||
+    activeTool.value === 'mermaid' ||
+    activeTool.value === 'shape' ||
+    activeTool.value === 'section'
+  ) {
+    return;
+  }
+
   e.stopPropagation();
 
   // If currently editing this node, let browser handle text cursor/selection inside textarea/input
   if (editingNodeId.value === node.id) return;
 
-  editingNodeId.value = null;
-  editingConnectorId.value = null;
+  finishInlineNodeEdit();
 
   if (activeTool.value === 'connector') {
     if (!pendingConnectorFromId.value) {
@@ -1016,24 +1132,16 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     return;
   }
 
-  // If clicking a node while in placement tool (e.g., sticky/text/shape/mermaid on top of a section), place on canvas instead!
-  if (
-    node.type === 'section' &&
-    (activeTool.value === 'sticky' ||
-      activeTool.value === 'text' ||
-      activeTool.value === 'shape' ||
-      activeTool.value === 'mermaid')
-  ) {
-    const world = clientToWorld(e.clientX, e.clientY);
-    createNodeAt(activeTool.value, world.x, world.y, activeTool.value !== 'mermaid');
-    activeTool.value = 'select';
-    return;
-  }
-
   const wasAlreadySoleSelected =
     selectedNodeIds.value.size === 1 && selectedNodeIds.value.has(node.id);
+  const wasInMultiSelection =
+    !e.shiftKey && selectedNodeIds.value.size > 1 && selectedNodeIds.value.has(node.id);
+
   if (e.shiftKey) {
     toggleNodeSelection(node.id);
+    if (!selectedNodeIds.value.has(node.id)) {
+      return;
+    }
   } else if (!selectedNodeIds.value.has(node.id)) {
     selectSingleNode(node.id);
   }
@@ -1056,28 +1164,38 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
 
   const world = clientToWorld(e.clientX, e.clientY);
   interaction.mode = 'drag-nodes';
+  interaction.pointerId = e.pointerId;
   interaction.startClientX = e.clientX;
   interaction.startClientY = e.clientY;
   interaction.startWorldX = world.x;
   interaction.startWorldY = world.y;
   interaction.dragOrigins = origins;
   interaction.dragMoved = false;
-  // Clicking a sticky OR tapping an already-selected shape/text/section opens inline edit cleanly on touch!
+  interaction.pendingSingleSelectId = wasInMultiSelection ? node.id : null;
+  // Touch-only tap-to-edit on already-selected text/sticky/shape; desktop mouse uses double-click or Enter!
   interaction.clickedStickyId =
-    activeTool.value === 'select' && !e.shiftKey && (node.type === 'sticky' || wasAlreadySoleSelected)
+    e.pointerType === 'touch' &&
+    activeTool.value === 'select' &&
+    !e.shiftKey &&
+    wasAlreadySoleSelected &&
+    node.type !== 'mermaid' &&
+    node.type !== 'section'
       ? node.id
       : null;
   beginTouchLongPress(e, 'node', { nodeId: node.id });
-  stageRef.value?.setPointerCapture?.(e.pointerId);
+  // NOTE: Do NOT call stageRef.setPointerCapture here! Capturing on stageRef before drag
+  // retargets `dblclick` away from `.board-node` onto `.board-stage`. Capture starts in
+  // onStagePointerMove once the 4px drag threshold is crossed.
 }
 
 function onResizePointerDown(node: BoardNode, handle: ResizeHandle, e: PointerEvent) {
   e.stopPropagation();
   e.preventDefault();
   closeContextMenu();
-  editingNodeId.value = null;
+  finishInlineNodeEdit();
   const world = clientToWorld(e.clientX, e.clientY);
   interaction.mode = 'resize';
+  interaction.pointerId = e.pointerId;
   interaction.startWorldX = world.x;
   interaction.startWorldY = world.y;
   interaction.resizeNodeId = node.id;
@@ -1095,7 +1213,7 @@ function onConnectorPointerDown(conn: BoardConnector, e: PointerEvent) {
   if (activeTool.value !== 'select' && activeTool.value !== 'connector') return;
   e.stopPropagation();
   closeContextMenu();
-  editingNodeId.value = null;
+  finishInlineNodeEdit();
   if (e.shiftKey) {
     const next = new Set(selectedConnectorIds.value);
     if (next.has(conn.id)) next.delete(conn.id);
@@ -1111,7 +1229,8 @@ function onConnectorPointerDown(conn: BoardConnector, e: PointerEvent) {
 function onConnectorClick(conn: BoardConnector, e: MouseEvent) {
   e.stopPropagation();
   closeContextMenu();
-  editingNodeId.value = null;
+  if (editingConnectorId.value === conn.id) return;
+  finishInlineNodeEdit();
   if (e.shiftKey) {
     const next = new Set(selectedConnectorIds.value);
     if (next.has(conn.id)) next.delete(conn.id);
@@ -1131,7 +1250,7 @@ function onStrokePointerDown(stroke: BoardStroke, e: PointerEvent) {
   if (e.button !== 0 || activeTool.value !== 'select') return;
   e.stopPropagation();
   closeContextMenu();
-  editingNodeId.value = null;
+  finishInlineNodeEdit();
   if (e.shiftKey) {
     const next = new Set(selectedStrokeIds.value);
     if (next.has(stroke.id)) next.delete(stroke.id);
@@ -1191,6 +1310,11 @@ function onStagePointerMove(e: PointerEvent) {
       const moveDist = Math.hypot(e.clientX - interaction.startClientX, e.clientY - interaction.startClientY);
       if (moveDist <= 4) return;
       interaction.dragMoved = true;
+      try {
+        stageRef.value?.setPointerCapture?.(e.pointerId);
+      } catch {
+        // ignore if pointer already ended
+      }
     }
     const dx = world.x - interaction.startWorldX;
     const dy = world.y - interaction.startWorldY;
@@ -1233,11 +1357,17 @@ function onStagePointerMove(e: PointerEvent) {
       nextY = orig.y + (orig.h - proposedH);
       nextH = proposedH;
     }
-    n.x = Math.round(nextX);
-    n.y = Math.round(nextY);
-    n.w = Math.round(nextW);
-    n.h = Math.round(nextH);
-    interaction.dragMoved = true;
+    const rx = Math.round(nextX);
+    const ry = Math.round(nextY);
+    const rw = Math.round(nextW);
+    const rh = Math.round(nextH);
+    if (rx !== n.x || ry !== n.y || rw !== n.w || rh !== n.h) {
+      n.x = rx;
+      n.y = ry;
+      n.w = rw;
+      n.h = rh;
+      interaction.dragMoved = true;
+    }
     return;
   }
 
@@ -1263,14 +1393,20 @@ function onStagePointerMove(e: PointerEvent) {
     const h = Math.abs(world.y - interaction.startWorldY);
     interaction.marquee = { x, y, w, h };
 
-    const hitNodes = new Set<string>();
+    const hitNodes = new Set<string>(interaction.marqueeBase?.nodes ?? []);
     for (const n of board.nodes) {
-      const intersects = n.x < x + w && n.x + n.w > x && n.y < y + h && n.y + n.h > y;
-      if (intersects) hitNodes.add(n.id);
+      if (n.type === 'section') {
+        // Only marquee-select a section when the marquee fully contains it so dragging inside a section selects child nodes cleanly
+        const contained = n.x >= x && n.x + n.w <= x + w && n.y >= y && n.y + n.h <= y + h;
+        if (contained) hitNodes.add(n.id);
+      } else {
+        const intersects = n.x < x + w && n.x + n.w > x && n.y < y + h && n.y + n.h > y;
+        if (intersects) hitNodes.add(n.id);
+      }
     }
     selectedNodeIds.value = hitNodes;
 
-    const hitStrokes = new Set<string>();
+    const hitStrokes = new Set<string>(interaction.marqueeBase?.strokes ?? []);
     for (const s of board.strokes) {
       if (s.points.some(([px, py]) => px >= x && px <= x + w && py >= y && py <= y + h)) {
         hitStrokes.add(s.id);
@@ -1278,7 +1414,7 @@ function onStagePointerMove(e: PointerEvent) {
     }
     selectedStrokeIds.value = hitStrokes;
 
-    const hitConnectors = new Set<string>();
+    const hitConnectors = new Set<string>(interaction.marqueeBase?.connectors ?? []);
     for (const item of renderedConnectors.value) {
       if (
         (item.midX >= x && item.midX <= x + w && item.midY >= y && item.midY <= y + h) ||
@@ -1316,6 +1452,8 @@ function onStagePointerUp(e: PointerEvent) {
   if (interaction.mode === 'drag-nodes') {
     if (interaction.dragMoved) {
       emitBoardState();
+    } else if (interaction.pendingSingleSelectId) {
+      selectSingleNode(interaction.pendingSingleSelectId);
     } else if (interaction.clickedStickyId) {
       const stickyId = interaction.clickedStickyId;
       selectSingleNode(stickyId);
@@ -1346,38 +1484,68 @@ function onStagePointerUp(e: PointerEvent) {
   }
 
   interaction.mode = 'none';
+  interaction.pointerId = null;
   interaction.marquee = null;
+  interaction.marqueeBase = null;
   interaction.activeStroke = null;
   interaction.resizeNodeId = null;
   interaction.resizeHandle = null;
   interaction.draftNodeId = null;
   interaction.dragOrigins = {};
   interaction.clickedStickyId = null;
+  interaction.pendingSingleSelectId = null;
+  flushPendingExternalBoard();
 }
 
 // ---- Wheel Pan & Pinch/Ctrl+Wheel Zoom ----
 function onWheel(e: WheelEvent) {
+  const isZoom = e.ctrlKey || e.metaKey;
+  // Let scrollable children (long sticky notes, Mermaid source textareas, context menus) scroll normally
+  if (!isZoom) {
+    const target = e.target as HTMLElement | null;
+    const scrollable = target?.closest(
+      '.sticky-textarea, .mermaid-node-textarea, .sticky-text, .board-context-menu'
+    ) as HTMLElement | null;
+    if (scrollable && scrollable.scrollHeight > scrollable.clientHeight + 2) {
+      const canScrollDown =
+        e.deltaY > 0 && scrollable.scrollTop + scrollable.clientHeight < scrollable.scrollHeight - 1;
+      const canScrollUp = e.deltaY < 0 && scrollable.scrollTop > 1;
+      if (canScrollDown || canScrollUp) {
+        return;
+      }
+    }
+  }
+
   // In embedded notepad mode, let plain wheel scroll the parent document;
   // Ctrl/Cmd + wheel (and trackpad pinch) still zooms the canvas.
-  if (props.embedded && !(e.ctrlKey || e.metaKey)) {
+  if (props.embedded && !isZoom) {
     return;
   }
   e.preventDefault();
   if (contextMenu.open) closeContextMenu();
-  if (e.ctrlKey || e.metaKey) {
+
+  // Normalize line/page wheel modes (Firefox / Linux mice)
+  const scale = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? (stageRef.value?.clientHeight || 600) : 1;
+  const dx = e.deltaX * scale;
+  const dy = e.deltaY * scale;
+
+  if (isZoom) {
     const rect = stageRef.value?.getBoundingClientRect();
     if (!rect) return;
     const mouseX = e.clientX - rect.left;
     const mouseY = e.clientY - rect.top;
-    const factor = Math.exp(-e.deltaY * 0.0045);
+    const clampedDy = Math.max(-140, Math.min(140, dy));
+    const factor = Math.exp(-clampedDy * 0.0045);
     const nextZoom = Math.max(0.2, Math.min(3, board.viewport.zoom * factor));
     const ratio = nextZoom / board.viewport.zoom;
     board.viewport.x = mouseX - (mouseX - board.viewport.x) * ratio;
     board.viewport.y = mouseY - (mouseY - board.viewport.y) * ratio;
     board.viewport.zoom = nextZoom;
+  } else if (e.shiftKey && dx === 0) {
+    board.viewport.x -= dy;
   } else {
-    board.viewport.x -= e.deltaX;
-    board.viewport.y -= e.deltaY;
+    board.viewport.x -= dx;
+    board.viewport.y -= dy;
   }
 }
 
@@ -1693,8 +1861,7 @@ function onStageContextMenu(e: MouseEvent) {
     return;
   }
   e.preventDefault();
-  editingNodeId.value = null;
-  editingConnectorId.value = null;
+  finishInlineNodeEdit();
   openContextMenuAt(e, 'canvas');
 }
 
@@ -1707,13 +1874,11 @@ function onNodeContextMenu(node: BoardNode, e: MouseEvent) {
   e.preventDefault();
   e.stopPropagation();
 
-  if (editingNodeId.value && editingNodeId.value !== node.id) {
-    editingNodeId.value = null;
-    emitBoardState();
-  }
-  if (editingConnectorId.value) {
-    editingConnectorId.value = null;
-    emitBoardState();
+  if (
+    (editingNodeId.value && editingNodeId.value !== node.id) ||
+    editingConnectorId.value
+  ) {
+    finishInlineNodeEdit();
   }
 
   if (!selectedNodeIds.value.has(node.id)) {
@@ -1731,13 +1896,11 @@ function onConnectorContextMenu(conn: BoardConnector, e: MouseEvent) {
   e.preventDefault();
   e.stopPropagation();
 
-  if (editingNodeId.value) {
-    editingNodeId.value = null;
-    emitBoardState();
-  }
-  if (editingConnectorId.value && editingConnectorId.value !== conn.id) {
-    editingConnectorId.value = null;
-    emitBoardState();
+  if (
+    editingNodeId.value ||
+    (editingConnectorId.value && editingConnectorId.value !== conn.id)
+  ) {
+    finishInlineNodeEdit();
   }
 
   if (!selectedConnectorIds.value.has(conn.id)) {
@@ -2146,11 +2309,37 @@ function handleDispatchSelection(
 function isTypingElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    target.isContentEditable ||
+    target.getAttribute('role') === 'textbox'
+  );
+}
+
+function isInteractiveControl(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === 'BUTTON' || tag === 'A') return true;
+  const role = target.getAttribute('role');
+  return role === 'menuitem' || role === 'switch' || role === 'button';
+}
+
+function hasExternalDialogOpen(): boolean {
+  if (typeof document === 'undefined') return false;
+  const dialogs = document.querySelectorAll('[role="dialog"], .ae-modal');
+  for (const el of dialogs) {
+    if (stageRef.value && el.contains(stageRef.value)) continue;
+    return true;
+  }
+  return false;
 }
 
 function onKeyDown(e: KeyboardEvent) {
+  if (e.defaultPrevented) return;
   if (props.embedded && !stageActive.value) return;
+  if (hasExternalDialogOpen()) return;
   const typing = isTypingElement(e.target);
 
   if (e.key === 'Escape') {
@@ -2159,9 +2348,8 @@ function onKeyDown(e: KeyboardEvent) {
       return;
     }
     if (editingNodeId.value || editingConnectorId.value) {
-      editingNodeId.value = null;
-      editingConnectorId.value = null;
-      emitBoardState();
+      finishInlineNodeEdit();
+      stageRef.value?.focus({ preventScroll: true });
       return;
     }
     if (pendingConnectorFromId.value) {
@@ -2237,7 +2425,23 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
 
+  // Enter or F2 edits a single selected node or connector cleanly
+  if (
+    !isMod &&
+    !e.altKey &&
+    !e.shiftKey &&
+    (e.key === 'Enter' || e.key === 'F2') &&
+    !isInteractiveControl(e.target) &&
+    (selectedNodeIds.value.size === 1 || selectedConnectorIds.value.size === 1)
+  ) {
+    e.preventDefault();
+    closeContextMenu();
+    editSelectedItem();
+    return;
+  }
+
   if (e.code === 'Space') {
+    if (isInteractiveControl(e.target)) return;
     if (e.ctrlKey && !e.metaKey && !e.altKey) {
       if (totalSelectedCount.value > 0) {
         e.preventDefault();
@@ -2251,8 +2455,6 @@ function onKeyDown(e: KeyboardEvent) {
       e.preventDefault();
       if (!spacePressed.value) {
         spacePressed.value = true;
-        spaceUsedForPan = false;
-        spaceDownHadSelection = totalSelectedCount.value > 0;
       }
       return;
     }
@@ -2279,21 +2481,8 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onKeyUp(e: KeyboardEvent) {
-  if (props.embedded && !stageActive.value) return;
   if (e.code === 'Space') {
-    const shouldQuickNote =
-      spacePressed.value &&
-      !spaceUsedForPan &&
-      spaceDownHadSelection &&
-      totalSelectedCount.value > 0 &&
-      !isTypingElement(e.target) &&
-      !contextMenu.open;
     spacePressed.value = false;
-    spaceUsedForPan = false;
-    spaceDownHadSelection = false;
-    if (shouldQuickNote) {
-      handleDispatchSelection(undefined, 'quick-note');
-    }
   }
 }
 
@@ -2302,19 +2491,41 @@ function onWindowPointerDown(e: PointerEvent) {
   if (props.embedded && stageActive.value && (!target || !stageRef.value?.contains(target))) {
     stageActive.value = false;
     spacePressed.value = false;
-    spaceUsedForPan = false;
-    spaceDownHadSelection = false;
   }
   if (!contextMenu.open) return;
   if (target && contextMenuRef.value?.contains(target)) return;
   closeContextMenu();
 }
 
+function onWindowPointerUp(e: PointerEvent) {
+  if (activePointers.has(e.pointerId)) {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) pinchState = null;
+  }
+}
+
+function onWindowFocusIn(e: FocusEvent) {
+  const target = e.target as Node | null;
+  if (props.embedded && stageActive.value && (!target || !stageRef.value?.contains(target))) {
+    stageActive.value = false;
+    spacePressed.value = false;
+  }
+}
+
 function onWindowBlur() {
   stageActive.value = false;
   spacePressed.value = false;
-  spaceUsedForPan = false;
-  spaceDownHadSelection = false;
+  activePointers.clear();
+  pinchState = null;
+  clearTouchLongPress();
+  interaction.mode = 'none';
+  interaction.pointerId = null;
+  interaction.marquee = null;
+  interaction.marqueeBase = null;
+  interaction.activeStroke = null;
+  interaction.draftNodeId = null;
+  interaction.pendingSingleSelectId = null;
+  interaction.clickedStickyId = null;
   closeContextMenu();
 }
 
@@ -2326,6 +2537,9 @@ onMounted(() => {
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('pointerdown', onWindowPointerDown, true);
+  window.addEventListener('pointerup', onWindowPointerUp, true);
+  window.addEventListener('pointercancel', onWindowPointerUp, true);
+  window.addEventListener('focusin', onWindowFocusIn, true);
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('resize', onWindowResize);
   if (board.nodes.length > 0 && board.viewport.x === 0 && board.viewport.y === 0) {
@@ -2334,9 +2548,18 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  clearTouchLongPress();
+  if (textEmitTimer) {
+    clearTimeout(textEmitTimer);
+    textEmitTimer = null;
+    emitBoardState();
+  }
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('keyup', onKeyUp);
   window.removeEventListener('pointerdown', onWindowPointerDown, true);
+  window.removeEventListener('pointerup', onWindowPointerUp, true);
+  window.removeEventListener('pointercancel', onWindowPointerUp, true);
+  window.removeEventListener('focusin', onWindowFocusIn, true);
   window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('resize', onWindowResize);
 });
@@ -2358,6 +2581,7 @@ const uid = Math.random().toString(36).slice(2, 7);
 <template>
   <div
     ref="stageRef"
+    tabindex="-1"
     class="board-stage"
     :class="[
       stageCursorClass,
@@ -2367,7 +2591,7 @@ const uid = Math.random().toString(36).slice(2, 7);
       },
     ]"
     :style="gridStyle"
-    @pointerdown.capture="onStageActivate"
+    @pointerdown.capture="onStageActivate($event)"
     @pointerdown="onStagePointerDown"
     @pointermove="onStagePointerMove"
     @pointerup="onStagePointerUp"
@@ -2398,7 +2622,6 @@ const uid = Math.random().toString(36).slice(2, 7);
             : COLOR_MAP[sec.color].sectionBorder,
         }"
         @pointerdown="onNodePointerDown(sec, $event)"
-        @dblclick.stop="focusNodeEditor(sec.id)"
         @contextmenu="onNodeContextMenu(sec, $event)"
       >
         <div
@@ -2406,6 +2629,7 @@ const uid = Math.random().toString(36).slice(2, 7);
           :style="{
             background: COLOR_MAP[sec.color].dot,
           }"
+          @dblclick.stop="onNodeDoubleClick(sec, $event)"
         >
           <input
             v-if="editingNodeId === sec.id"
@@ -2422,13 +2646,21 @@ const uid = Math.random().toString(36).slice(2, 7);
         </div>
 
         <!-- Resize Handles when single selected -->
-        <template v-if="selectedNodeIds.size === 1 && selectedNodeIds.has(sec.id) && activeTool === 'select'">
+        <template
+          v-if="
+            selectedNodeIds.size === 1 &&
+            selectedNodeIds.has(sec.id) &&
+            activeTool === 'select' &&
+            editingNodeId !== sec.id
+          "
+        >
           <span
             v-for="h in (['nw', 'ne', 'sw', 'se'] as const)"
             :key="h"
             class="resize-handle"
             :class="`resize-handle--${h}`"
             @pointerdown="onResizePointerDown(sec, h, $event)"
+            @dblclick.stop
           />
         </template>
       </div>
@@ -2483,6 +2715,7 @@ const uid = Math.random().toString(36).slice(2, 7);
             class="svg-hit"
             @pointerdown="onStrokePointerDown(s, $event)"
             @click.stop
+            @dblclick.stop
           />
           <path
             v-if="selectedStrokeIds.has(s.id)"
@@ -2571,14 +2804,10 @@ const uid = Math.random().toString(36).slice(2, 7);
           type="text"
           class="connector-label-input"
           placeholder="Label…"
-          @blur="
-            editingConnectorId = null;
-            emitBoardState();
-          "
-          @keydown.enter.prevent="
-            editingConnectorId = null;
-            emitBoardState();
-          "
+          @click.stop
+          @input="scheduleTextEmit"
+          @blur="finishInlineNodeEdit"
+          @keydown.enter.prevent="finishInlineNodeEdit"
         />
         <span v-else>{{ item.conn.label || '+ label' }}</span>
       </div>
@@ -2605,7 +2834,7 @@ const uid = Math.random().toString(36).slice(2, 7);
           height: `${node.h}px`,
         }"
         @pointerdown="onNodePointerDown(node, $event)"
-        @dblclick.stop="focusNodeEditor(node.id)"
+        @dblclick.stop="onNodeDoubleClick(node, $event)"
         @contextmenu="onNodeContextMenu(node, $event)"
       >
         <!-- Sticky Note -->
@@ -2627,10 +2856,12 @@ const uid = Math.random().toString(36).slice(2, 7);
             placeholder="Write a note…"
             @pointerdown.stop
             @input="scheduleTextEmit"
+            @keydown.meta.enter.prevent="finishInlineNodeEdit"
+            @keydown.ctrl.enter.prevent="finishInlineNodeEdit"
             @blur="finishInlineNodeEdit"
           />
           <div v-else class="sticky-text" :class="{ 'node-placeholder': !node.text.trim() }">
-            {{ node.text || 'Click to type…' }}
+            {{ node.text || 'Double-click to type…' }}
           </div>
         </div>
 
@@ -2676,6 +2907,8 @@ const uid = Math.random().toString(36).slice(2, 7);
               placeholder="Label…"
               @pointerdown.stop
               @input="scheduleTextEmit"
+              @keydown.meta.enter.prevent="finishInlineNodeEdit"
+              @keydown.ctrl.enter.prevent="finishInlineNodeEdit"
               @blur="finishInlineNodeEdit"
             />
             <div v-else class="shape-label">{{ node.text || 'Label' }}</div>
@@ -2683,7 +2916,13 @@ const uid = Math.random().toString(36).slice(2, 7);
         </div>
 
         <!-- Clean Canvas Text Node -->
-        <div v-else-if="node.type === 'text'" class="text-node-shell">
+        <div
+          v-else-if="node.type === 'text'"
+          class="text-node-shell"
+          :style="{
+            color: node.color === 'slate' ? 'var(--ae-text-primary)' : COLOR_MAP[node.color].dot,
+          }"
+        >
           <textarea
             v-if="editingNodeId === node.id"
             :data-edit-node="node.id"
@@ -2691,7 +2930,9 @@ const uid = Math.random().toString(36).slice(2, 7);
             class="node-textarea text-node-textarea"
             placeholder="Heading or note…"
             @pointerdown.stop
-            @input="scheduleTextEmit"
+            @input="onTextNodeInput(node, $event)"
+            @keydown.meta.enter.prevent="finishInlineNodeEdit"
+            @keydown.ctrl.enter.prevent="finishInlineNodeEdit"
             @blur="finishInlineNodeEdit"
           />
           <div v-else class="text-node-display" :class="{ 'node-placeholder': !node.text.trim() }">
@@ -2719,10 +2960,9 @@ const uid = Math.random().toString(36).slice(2, 7);
               @dblclick.stop
               @click.stop="
                 if (editingNodeId === node.id) {
-                  editingNodeId = null;
-                  emitBoardState();
+                  finishInlineNodeEdit();
                 } else {
-                  focusNodeEditor(node.id);
+                  focusNodeEditor(node.id, false);
                 }
               "
             >
@@ -2738,31 +2978,38 @@ const uid = Math.random().toString(36).slice(2, 7);
               placeholder="flowchart LR&#10;  A[Start] --> B[End]"
               spellcheck="false"
               @pointerdown.stop
-              @keydown.stop
-              @blur="
-                editingNodeId = null;
-                emitBoardState();
-              "
+              @input="scheduleTextEmit"
+              @keydown.meta.enter.prevent="finishInlineNodeEdit"
+              @keydown.ctrl.enter.prevent="finishInlineNodeEdit"
+              @blur="finishInlineNodeEdit"
             />
             <AeCanvasMermaidBody v-else :code="node.text" />
           </div>
         </div>
 
         <!-- Selection Resize Handles -->
-        <template v-if="selectedNodeIds.size === 1 && selectedNodeIds.has(node.id) && activeTool === 'select'">
+        <template
+          v-if="
+            selectedNodeIds.size === 1 &&
+            selectedNodeIds.has(node.id) &&
+            activeTool === 'select' &&
+            editingNodeId !== node.id
+          "
+        >
           <span
             v-for="h in (['nw', 'ne', 'sw', 'se'] as const)"
             :key="h"
             class="resize-handle"
             :class="`resize-handle--${h}`"
             @pointerdown="onResizePointerDown(node, h, $event)"
+            @dblclick.stop
           />
         </template>
       </div>
 
       <!-- Marquee Selection Box -->
       <div
-        v-if="interaction.marquee"
+        v-if="interaction.marquee && (interaction.marquee.w > 3 || interaction.marquee.h > 3)"
         class="marquee-box"
         :style="{
           left: `${interaction.marquee.x}px`,
@@ -2775,19 +3022,18 @@ const uid = Math.random().toString(36).slice(2, 7);
 
     <!-- Subtle Empty Canvas Guide -->
     <div v-if="isBoardEmpty" class="board-empty-hint">
-      <div class="board-empty-hint__title">
-        {{ embedded ? 'Inline Canvas' : 'Infinite Scratchpad Canvas' }}
+      <div v-if="!embedded" class="board-empty-hint__title">
+        Spatial Canvas
       </div>
       <div class="board-empty-hint__sub">
         <template v-if="embedded">
-          Double-click to drop a sticky note · <span class="mono">Ctrl+Scroll</span> zoom ·
-          <span class="mono">Space+Drag</span> pan
+          Pick a tool below or right-click to add nodes · Double-click any item to edit
         </template>
         <template v-else>
-          Double-click anywhere to drop a sticky note, or pick a tool below ·
-          <span class="mono">S</span> Sticky · <span class="mono">R</span> Shape ·
-          <span class="mono">C</span> Connect · <span class="mono">P</span> Marker ·
-          <span class="mono">F</span> Section · <span class="mono">M</span> Mermaid
+          Pick a tool below or right-click to add items · Double-click or press <span class="mono">Enter</span> to edit ·
+          <span class="mono">S</span> Sticky · <span class="mono">T</span> Text ·
+          <span class="mono">R</span> Shape · <span class="mono">C</span> Connect ·
+          <span class="mono">M</span> Mermaid · <span class="mono">G</span> Grid
         </template>
       </div>
     </div>
@@ -2809,12 +3055,22 @@ const uid = Math.random().toString(36).slice(2, 7);
     <!-- Floating Selection-to-Session SDD Action Bar -->
     <Transition name="ae-modal">
       <div
-        v-if="totalSelectedCount > 0"
+        v-if="totalSelectedCount > 0 && activeTool !== 'connector'"
         class="board-selection-bar"
         @pointerdown.stop
         @dblclick.stop
       >
         <span class="sel-count mono">{{ totalSelectedCount }} selected</span>
+
+        <button
+          v-if="selectedNodeIds.size === 1 || selectedConnectorIds.size === 1"
+          type="button"
+          class="sel-secondary-btn sel-edit-btn"
+          title="Edit text (Enter)"
+          @click="editSelectedItem"
+        >
+          <span>Edit</span>
+        </button>
 
         <!-- Inline Quick Recolor Swatches -->
         <div v-if="selectedNodeIds.size > 0 || selectedStrokeIds.size > 0" class="sel-swatches">
@@ -2823,6 +3079,7 @@ const uid = Math.random().toString(36).slice(2, 7);
             :key="sw.id"
             type="button"
             class="swatch-dot"
+            :class="{ 'swatch-dot--active': activeContextNodeColor === sw.id }"
             :title="`Color: ${sw.label}`"
             :style="{ background: sw.dot }"
             @click="applyColor(sw.id)"
@@ -2835,7 +3092,7 @@ const uid = Math.random().toString(36).slice(2, 7);
           v-if="selectedNodeIds.size > 0"
           type="button"
           class="dock-mini-action"
-          title="Duplicate (⌘D)"
+          title="Duplicate (Ctrl/⌘D)"
           @click="duplicateSelected"
         >
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
@@ -2861,7 +3118,7 @@ const uid = Math.random().toString(36).slice(2, 7);
         <button
           type="button"
           class="sel-secondary-btn"
-          title="Add an extra note & send to default session (Space)"
+          title="Add an extra note & send to default session"
           @click="handleDispatchSelection(undefined, 'quick-note')"
         >
           <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
@@ -2873,7 +3130,6 @@ const uid = Math.random().toString(36).slice(2, 7);
             />
           </svg>
           <span>Note</span>
-          <span class="sel-kbd sel-kbd--subtle mono">Space</span>
         </button>
 
         <button
@@ -2985,32 +3241,21 @@ const uid = Math.random().toString(36).slice(2, 7);
       <span class="zoom-sep" />
       <button
         type="button"
-        class="zoom-btn"
+        class="zoom-grid-btn"
         role="switch"
         :aria-checked="settings.canvasGridVisible"
-        :class="{ 'zoom-btn--off': !settings.canvasGridVisible }"
-        :title="settings.canvasGridVisible ? 'Hide grid dots (G)' : 'Show grid dots (G)'"
-        :aria-label="settings.canvasGridVisible ? 'Hide grid dots' : 'Show grid dots'"
+        :class="{ 'zoom-grid-btn--active': settings.canvasGridVisible }"
+        :title="settings.canvasGridVisible ? 'Hide grid (G)' : 'Show grid (G)'"
+        :aria-label="settings.canvasGridVisible ? 'Hide grid' : 'Show grid'"
         @click="settings.toggleCanvasGrid()"
       >
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-          <circle cx="4" cy="4" r="1.1" fill="currentColor" />
-          <circle cx="8" cy="4" r="1.1" fill="currentColor" />
-          <circle cx="12" cy="4" r="1.1" fill="currentColor" />
-          <circle cx="4" cy="8" r="1.1" fill="currentColor" />
-          <circle cx="8" cy="8" r="1.1" fill="currentColor" />
-          <circle cx="12" cy="8" r="1.1" fill="currentColor" />
-          <circle cx="4" cy="12" r="1.1" fill="currentColor" />
-          <circle cx="8" cy="12" r="1.1" fill="currentColor" />
-          <circle cx="12" cy="12" r="1.1" fill="currentColor" />
-          <path
-            v-if="!settings.canvasGridVisible"
-            d="m2.6 13.4 10.8-10.8"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-          />
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+          <circle cx="4.5" cy="4.5" r="1.15" fill="currentColor" />
+          <circle cx="11.5" cy="4.5" r="1.15" fill="currentColor" />
+          <circle cx="4.5" cy="11.5" r="1.15" fill="currentColor" />
+          <circle cx="11.5" cy="11.5" r="1.15" fill="currentColor" />
         </svg>
+        <span>Grid</span>
       </button>
     </div>
 
@@ -3829,17 +4074,21 @@ const uid = Math.random().toString(36).slice(2, 7);
   overflow: hidden;
   user-select: none;
   touch-action: none;
+  outline: none;
   background-color: var(--ae-bg-canvas);
-  background-image: radial-gradient(circle, var(--ae-border-strong) 1.15px, transparent 1.15px);
+  background-image: radial-gradient(
+    circle,
+    var(--ae-canvas-grid-dot, rgba(148, 163, 184, 0.14)) 0.9px,
+    transparent 1.35px
+  );
 }
 
 .board-stage--embedded {
   min-height: 220px;
 }
 
-/* Grid hidden: the control dims so the state is legible without reading the icon's slash. */
-.zoom-btn--off {
-  opacity: 0.55;
+.board-stage--embedded:not(.board-stage--active) {
+  touch-action: pan-y;
 }
 
 .board-stage--embedded .board-zoom-pill {
@@ -3848,7 +4097,7 @@ const uid = Math.random().toString(36).slice(2, 7);
 }
 
 .board-stage--embedded .board-selection-bar {
-  top: 8px;
+  top: 46px;
 }
 
 .board-stage--embedded .board-dock {
@@ -3856,7 +4105,7 @@ const uid = Math.random().toString(36).slice(2, 7);
 }
 
 .board-stage--embedded .board-subbar {
-  bottom: 60px;
+  bottom: 68px;
 }
 
 .board-stage--embedded .board-empty-hint {
@@ -4062,12 +4311,12 @@ const uid = Math.random().toString(36).slice(2, 7);
 .text-node-textarea {
   width: 100%;
   height: 100%;
-  color: var(--ae-text-primary);
+  color: inherit;
   font-family: var(--ae-font-sans);
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: -0.025em;
-  line-height: 1.3;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.38;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -4101,7 +4350,6 @@ const uid = Math.random().toString(36).slice(2, 7);
 
 .board-node--selected .mermaid-node-card {
   border-color: var(--ae-accent-primary);
-  box-shadow: 0 0 0 1px var(--ae-accent-primary), 0 10px 28px rgba(0, 0, 0, 0.3);
 }
 
 .mermaid-node-header {
@@ -4169,7 +4417,7 @@ const uid = Math.random().toString(36).slice(2, 7);
   font-size: 12px;
   line-height: 1.5;
   color: var(--ae-text-primary);
-  background: var(--ae-bg-inset, rgba(0, 0, 0, 0.2));
+  background: var(--ae-bg-sunken, var(--ae-bg-surface));
   overflow: auto;
 }
 
@@ -4215,7 +4463,7 @@ const uid = Math.random().toString(36).slice(2, 7);
   width: 10px;
   height: 10px;
   border-radius: 3px;
-  background: #ffffff;
+  background: var(--ae-bg-surface);
   border: 2px solid var(--ae-accent-primary);
   z-index: 15;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
@@ -4247,7 +4495,7 @@ const uid = Math.random().toString(36).slice(2, 7);
   gap: 6px;
   pointer-events: none;
   text-align: center;
-  padding: 24px;
+  padding: 24px 24px 68px;
 }
 
 .board-empty-hint__title {
@@ -4289,7 +4537,7 @@ const uid = Math.random().toString(36).slice(2, 7);
 /* Floating Selection-to-Session Action Bar */
 .board-selection-bar {
   position: absolute;
-  top: 14px;
+  top: 52px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 35;
@@ -4302,8 +4550,14 @@ const uid = Math.random().toString(36).slice(2, 7);
   backdrop-filter: blur(22px) saturate(180%);
   -webkit-backdrop-filter: blur(22px) saturate(180%);
   border: 1px solid var(--ae-accent-border);
-  box-shadow: var(--ae-shadow-popover), 0 0 24px -6px rgba(46, 139, 255, 0.35);
+  box-shadow: var(--ae-shadow-popover);
   max-width: calc(100% - 24px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.board-selection-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .sel-count {
@@ -4502,6 +4756,38 @@ const uid = Math.random().toString(36).slice(2, 7);
 .zoom-fit-btn {
   padding: 0 9px;
   font-size: 11px;
+}
+
+.zoom-grid-btn {
+  border: none;
+  background: transparent;
+  color: var(--ae-text-muted);
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.zoom-grid-btn--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+}
+
+.zoom-grid-btn:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.zoom-grid-btn--active:hover {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
 }
 
 .zoom-btn:hover:not(:disabled),
