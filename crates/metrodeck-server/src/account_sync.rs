@@ -2470,6 +2470,62 @@ pub async fn api_get_sync_bundle(State(state): State<AppState>) -> ApiResult<Val
     })))
 }
 
+fn is_loopback_bind_addr(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    let host = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .or_else(|| trimmed.rsplit_once(':').map(|(h, _)| h))
+        .unwrap_or(trimmed)
+        .trim();
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return true;
+    };
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1"
+}
+
+/// Returns non-loopback daemon base URLs that peers on the same account can reach directly
+/// for automatic standalone WebSocket collaboration hub election.
+pub(crate) fn detect_advertisable_collab_endpoints(state: &AppState) -> Vec<String> {
+    let local_cfg = get_local_infra_config(state);
+    let effective_bind = if !is_loopback_bind_addr(&state.config.bind_addr) {
+        state.config.bind_addr.as_str()
+    } else if local_cfg.enabled && !is_loopback_bind_addr(&local_cfg.bind_addr) {
+        local_cfg.bind_addr.as_str()
+    } else if local_cfg
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        local_cfg.bind_addr.as_str()
+    } else {
+        return Vec::new();
+    };
+    let tls_enabled =
+        state.config.tls_cert_path.is_some() && state.config.tls_key_path.is_some();
+    let mut urls = Vec::new();
+    for ep in crate::infra_registry::detect_local_endpoints_with_tls(
+        effective_bind,
+        local_cfg.public_url.as_deref(),
+        tls_enabled,
+    ) {
+        let clean = ep.url.trim().trim_end_matches('/').to_string();
+        if !clean.is_empty() && !is_loopback_http_url(&clean) && !urls.contains(&clean) {
+            urls.push(clean);
+        }
+    }
+    urls
+}
+
 /// `POST /api/v1/account/sync-bundle` — Push updated project/UI preferences from Desktop or Android,
 /// register the calling device, bump `sync_revision`, and return the canonical merged bundle.
 pub async fn api_push_sync_bundle(
@@ -2481,7 +2537,20 @@ pub async fn api_push_sync_bundle(
 
     // Upsert calling device (Desktop / Android / Web)
     let client_id = req.client_id.trim();
+    let mut collab_endpoints_changed = false;
     if !client_id.is_empty() {
+        let platform = req
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("desktop")
+            .to_string();
+        let advertised_endpoints = if platform.eq_ignore_ascii_case("android") {
+            Vec::new()
+        } else {
+            detect_advertisable_collab_endpoints(&state)
+        };
         let dev = SyncedDeviceRecord {
             client_id: client_id.to_string(),
             device_name: req
@@ -2491,18 +2560,19 @@ pub async fn api_push_sync_bundle(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("MetroDeck Client")
                 .to_string(),
-            platform: req
-                .platform
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("desktop")
-                .to_string(),
+            platform,
             last_sync_at: now,
+            collab_endpoints: advertised_endpoints,
         };
         if let Some(existing) = profile.devices.iter_mut().find(|d| d.client_id == client_id) {
+            if existing.collab_endpoints != dev.collab_endpoints {
+                collab_endpoints_changed = true;
+            }
             *existing = dev;
         } else {
+            if !dev.collab_endpoints.is_empty() {
+                collab_endpoints_changed = true;
+            }
             profile.devices.push(dev);
         }
     }
@@ -2527,7 +2597,7 @@ pub async fn api_push_sync_bundle(
     save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     // Queue a batched, event-driven storage sync (never blocks the HTTP request or spams Drive on bursts)
-    if applied_prefs || was_never_synced {
+    if applied_prefs || was_never_synced || collab_endpoints_changed {
         crate::storage_sync::mark_storage_dirty("account_preferences");
     }
 
