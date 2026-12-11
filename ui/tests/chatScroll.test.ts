@@ -249,3 +249,121 @@ test('shouldIgnoreProgrammaticScrollEvent filters synthetic echoes without dropp
     true
   );
 });
+
+/**
+ * Turn-anchored restore.
+ *
+ * The pixel offset alone could not survive switching away and back: turns set
+ * `content-visibility: auto`, so on return they report 96px placeholders, `scrollHeight` is a
+ * large underestimate, and `Math.min(saved, maxScroll)` clamps the offset down into it — landing
+ * the reader near the TOP of a long session. These pin the anchor that replaces it.
+ */
+
+const ANCHOR = { id: 'turn-42', screenOffset: -120 };
+
+test('a mid-history position remembers which turn was on screen', () => {
+  const store = new ChatScrollStore();
+  const snap = store.capture(
+    'agent:a',
+    { scrollTop: 8200, scrollHeight: 30000, clientHeight: 700 },
+    { anchor: ANCHOR }
+  );
+  assert.equal(snap?.anchorTurnId, 'turn-42');
+  assert.equal(snap?.anchorOffset, -120);
+});
+
+test('a bottom-pinned position does not keep an anchor', () => {
+  // The bottom restores by overshooting and letting the browser clamp, which needs no anchor and
+  // could only be thrown off by one.
+  const store = new ChatScrollStore();
+  const snap = store.capture(
+    'agent:a',
+    { scrollTop: 29300, scrollHeight: 30000, clientHeight: 700 },
+    { anchor: ANCHOR }
+  );
+  assert.equal(snap?.atBottom, true);
+  assert.equal(snap?.anchorTurnId, undefined);
+});
+
+test('the anchor comes back on restore, so the caller can position by element', () => {
+  const store = new ChatScrollStore();
+  store.capture(
+    'agent:a',
+    { scrollTop: 8200, scrollHeight: 30000, clientHeight: 700 },
+    { anchor: ANCHOR }
+  );
+  // Returning to a feed whose turns have not resolved: 3000px where 30000 was captured.
+  const target = store.computeRestoreTarget('agent:a', {
+    scrollTop: 0,
+    scrollHeight: 3000,
+    clientHeight: 700,
+  });
+  assert.equal(target.anchorTurnId, 'turn-42');
+  assert.equal(target.anchorOffset, -120);
+  assert.equal(target.atBottom, false);
+});
+
+test('a much shorter feed is reported as unsettled, but only when an anchor can act on it', () => {
+  const store = new ChatScrollStore();
+  store.capture(
+    'agent:a',
+    { scrollTop: 8200, scrollHeight: 30000, clientHeight: 700 },
+    { anchor: ANCHOR }
+  );
+  const unsettled = store.computeRestoreTarget('agent:a', {
+    scrollTop: 0,
+    scrollHeight: 3000,
+    clientHeight: 700,
+  });
+  assert.equal(unsettled.heightNotSettled, true, 'placeholder heights are not the real height');
+
+  // Without an anchor there is nothing to wait for, so this must NOT be reported — deferring on
+  // a transcript that genuinely shrank would leave the restore pending forever.
+  const plain = new ChatScrollStore();
+  plain.capture('agent:b', { scrollTop: 2800, scrollHeight: 4000, clientHeight: 600 });
+  const shrunk = plain.computeRestoreTarget('agent:b', {
+    scrollTop: 0,
+    scrollHeight: 2000,
+    clientHeight: 600,
+  });
+  assert.equal(shrunk.heightNotSettled, undefined);
+  assert.equal(shrunk.scrollTop, 1400, 'still clamps, exactly as before');
+});
+
+test('a settled feed is not reported as unsettled', () => {
+  const store = new ChatScrollStore();
+  store.capture(
+    'agent:a',
+    { scrollTop: 8200, scrollHeight: 30000, clientHeight: 700 },
+    { anchor: ANCHOR }
+  );
+  const target = store.computeRestoreTarget('agent:a', {
+    scrollTop: 0,
+    scrollHeight: 29000,
+    clientHeight: 700,
+  });
+  assert.equal(target.heightNotSettled, undefined);
+});
+
+test('a snapshot saved before anchors existed restores exactly as it used to', () => {
+  // Upgrade path: stored snapshots carry no anchor, and must not start behaving differently.
+  const store = new ChatScrollStore();
+  store.capture('agent:old', { scrollTop: 1450, scrollHeight: 5000, clientHeight: 700 });
+  const target = store.computeRestoreTarget('agent:old', {
+    scrollTop: 0,
+    scrollHeight: 5000,
+    clientHeight: 700,
+  });
+  assert.deepEqual(target, { scrollTop: 1450, atBottom: false });
+});
+
+test('capturing without an anchor keeps the plain snapshot shape', () => {
+  const store = new ChatScrollStore();
+  const snap = store.capture('agent:a', {
+    scrollTop: 900,
+    scrollHeight: 5000,
+    clientHeight: 700,
+  });
+  assert.equal(snap?.anchorTurnId, undefined);
+  assert.equal(snap?.anchorOffset, undefined);
+});
