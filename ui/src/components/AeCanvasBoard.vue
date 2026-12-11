@@ -15,6 +15,22 @@ import {
   undoHistory,
   type HistoryStackState,
 } from '@/utils/historyStack';
+import {
+  computeDragSnap,
+  computeResizeSnap,
+  type SnapAlignmentGuide,
+  type SnapSpacingGuide,
+} from '@/utils/canvasSnap';
+import {
+  collectSectionDescendants,
+  countSectionChildren,
+  detachChildrenOfDeletedSections,
+  findEnclosingSection,
+  findNodesFullyContainedByRect,
+  reparentAfterDrag,
+  reparentForSectionBounds,
+  sortSectionsForRender,
+} from '@/utils/canvasSections';
 
 export type BoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type ShapeVariant = 'rect' | 'pill' | 'diamond' | 'circle';
@@ -39,6 +55,7 @@ export interface BoardNode {
   text: string;
   color: BoardColor;
   shape?: ShapeVariant;
+  parentId?: string | null;
 }
 
 export interface BoardConnector {
@@ -277,6 +294,7 @@ function parseBoardJson(raw: string): BoardState {
                 : n.type === 'shape'
                   ? 'rect'
                   : undefined,
+            parentId: typeof n.parentId === 'string' && n.parentId ? n.parentId : undefined,
           }))
       : [];
     const connectors: BoardConnector[] = Array.isArray(parsed.connectors)
@@ -458,6 +476,18 @@ function finishInlineNodeEdit() {
   editingConnectorId.value = null;
   pendingExternalBoardJson = null;
   emitBoardState();
+  // Return keyboard focus to the canvas stage so Backspace/Delete and shortcuts work immediately
+  // after finishing an inline edit (unless focus deliberately moved to an external typing control).
+  if (!props.embedded || stageActive.value) {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedExternalTyping =
+      active instanceof HTMLElement &&
+      isTypingElement(active) &&
+      (!stageRef.value || !stageRef.value.contains(active));
+    if (!focusedExternalTyping) {
+      stageRef.value?.focus({ preventScroll: true });
+    }
+  }
 }
 
 watch(
@@ -620,8 +650,30 @@ function openContextMenuAt(
   });
 }
 
-const sectionNodes = computed(() => board.nodes.filter((n) => n.type === 'section'));
+const sectionNodes = computed(() =>
+  sortSectionsForRender(
+    board.nodes,
+    board.nodes.filter((n) => n.type === 'section')
+  )
+);
 const regularNodes = computed(() => board.nodes.filter((n) => n.type !== 'section'));
+
+const smartSnapEnabled = ref(true);
+const activeSnapGuides = ref<SnapAlignmentGuide[]>([]);
+const activeSpacingGuides = ref<SnapSpacingGuide[]>([]);
+const capturePreviewNodeIds = ref<Set<string>>(new Set());
+const dropTargetSectionId = ref<string | null>(null);
+
+function clearTransientGuides() {
+  activeSnapGuides.value = [];
+  activeSpacingGuides.value = [];
+  capturePreviewNodeIds.value = new Set();
+  dropTargetSectionId.value = null;
+}
+
+function sectionChildCount(sectionId: string): number {
+  return countSectionChildren(board.nodes, sectionId);
+}
 
 const totalSelectedCount = computed(
   () => selectedNodeIds.value.size + selectedConnectorIds.value.size + selectedStrokeIds.value.size
@@ -840,7 +892,16 @@ function createNodeAt(
     color: cfg.color,
     shape: type === 'shape' ? shapeVariant : undefined,
   };
+  if (type !== 'section') {
+    const enclosing = findEnclosingSection(board.nodes, node);
+    if (enclosing) {
+      node.parentId = enclosing.id;
+    }
+  }
   board.nodes.push(node);
+  if (type === 'section' && !skipEmit) {
+    reparentForSectionBounds(board.nodes, node.id);
+  }
   selectSingleNode(node.id);
   if (!skipEmit) {
     emitBoardState();
@@ -1146,19 +1207,13 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     selectSingleNode(node.id);
   }
 
-  // Begin drag move for all selected nodes (and children of selected sections!)
+  // Begin drag move for all selected nodes and all recursively nested section children
   const origins: Record<string, { x: number; y: number }> = {};
-  for (const id of selectedNodeIds.value) {
+  const movingIds = collectSectionDescendants(board.nodes, selectedNodeIds.value);
+  for (const id of movingIds) {
     const n = nodeById(id);
     if (n) {
       origins[n.id] = { x: n.x, y: n.y };
-      if (n.type === 'section') {
-        for (const child of board.nodes) {
-          if (isNodeInsideSection(child, n) && !origins[child.id]) {
-            origins[child.id] = { x: child.x, y: child.y };
-          }
-        }
-      }
     }
   }
 
@@ -1316,8 +1371,52 @@ function onStagePointerMove(e: PointerEvent) {
         // ignore if pointer already ended
       }
     }
-    const dx = world.x - interaction.startWorldX;
-    const dy = world.y - interaction.startWorldY;
+    let dx = world.x - interaction.startWorldX;
+    let dy = world.y - interaction.startWorldY;
+
+    // Context-based FigJam smart snapping against non-moving neighboring items (hold Alt to bypass)
+    const movingIdSet = new Set(Object.keys(interaction.dragOrigins));
+    if (smartSnapEnabled.value && !e.altKey) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      // Snap using the explicitly selected root items' bounding box (feels crisp when dragging sections or multi-select)
+      const snapRoots =
+        selectedNodeIds.value.size > 0
+          ? [...selectedNodeIds.value].filter((id) => interaction.dragOrigins[id])
+          : Object.keys(interaction.dragOrigins);
+      for (const id of snapRoots) {
+        const orig = interaction.dragOrigins[id];
+        const n = nodeById(id);
+        if (!orig || !n) continue;
+        minX = Math.min(minX, orig.x + dx);
+        minY = Math.min(minY, orig.y + dy);
+        maxX = Math.max(maxX, orig.x + dx + n.w);
+        maxY = Math.max(maxY, orig.y + dy + n.h);
+      }
+      if (Number.isFinite(minX)) {
+        const others = board.nodes
+          .filter((n) => !movingIdSet.has(n.id))
+          .map((n) => ({ id: n.id, x: n.x, y: n.y, w: n.w, h: n.h }));
+        const snap = computeDragSnap(
+          { x: minX, y: minY, w: maxX - minX, h: maxY - minY },
+          others,
+          board.viewport.zoom
+        );
+        dx += snap.dx;
+        dy += snap.dy;
+        activeSnapGuides.value = snap.guides;
+        activeSpacingGuides.value = snap.spacingGuides;
+      } else {
+        activeSnapGuides.value = [];
+        activeSpacingGuides.value = [];
+      }
+    } else {
+      activeSnapGuides.value = [];
+      activeSpacingGuides.value = [];
+    }
+
     for (const [id, orig] of Object.entries(interaction.dragOrigins)) {
       const n = nodeById(id);
       if (n) {
@@ -1325,6 +1424,19 @@ function onStagePointerMove(e: PointerEvent) {
         n.y = Math.round(orig.y + dy);
       }
     }
+
+    // Highlight potential parent section drop target when dragging a node/section over another section
+    let nextDropSec: string | null = null;
+    for (const id of selectedNodeIds.value) {
+      const n = nodeById(id);
+      if (!n) continue;
+      const target = findEnclosingSection(board.nodes, n, movingIdSet);
+      if (target) {
+        nextDropSec = target.id;
+        break;
+      }
+    }
+    dropTargetSectionId.value = nextDropSec;
     return;
   }
 
@@ -1357,6 +1469,28 @@ function onStagePointerMove(e: PointerEvent) {
       nextY = orig.y + (orig.h - proposedH);
       nextH = proposedH;
     }
+
+    if (smartSnapEnabled.value && !e.altKey) {
+      const others = board.nodes
+        .filter((o) => o.id !== n.id)
+        .map((o) => ({ id: o.id, x: o.x, y: o.y, w: o.w, h: o.h }));
+      const snapped = computeResizeSnap(
+        { x: nextX, y: nextY, w: nextW, h: nextH },
+        interaction.resizeHandle,
+        others,
+        minW,
+        minH,
+        board.viewport.zoom
+      );
+      nextX = snapped.x;
+      nextY = snapped.y;
+      nextW = snapped.w;
+      nextH = snapped.h;
+      activeSnapGuides.value = snapped.guides;
+    } else {
+      activeSnapGuides.value = [];
+    }
+
     const rx = Math.round(nextX);
     const ry = Math.round(nextY);
     const rw = Math.round(nextW);
@@ -1367,6 +1501,9 @@ function onStagePointerMove(e: PointerEvent) {
       n.w = rw;
       n.h = rh;
       interaction.dragMoved = true;
+    }
+    if (n.type === 'section') {
+      capturePreviewNodeIds.value = new Set(findNodesFullyContainedByRect(board.nodes, n, n.id));
     }
     return;
   }
@@ -1382,6 +1519,9 @@ function onStagePointerMove(e: PointerEvent) {
       n.y = Math.round(Math.min(interaction.startWorldY, world.y));
       n.w = Math.max(n.type === 'section' ? 160 : 80, Math.round(Math.abs(dx)));
       n.h = Math.max(n.type === 'section' ? 100 : 56, Math.round(Math.abs(dy)));
+      if (n.type === 'section') {
+        capturePreviewNodeIds.value = new Set(findNodesFullyContainedByRect(board.nodes, n, n.id));
+      }
     }
     return;
   }
@@ -1451,6 +1591,7 @@ function onStagePointerUp(e: PointerEvent) {
 
   if (interaction.mode === 'drag-nodes') {
     if (interaction.dragMoved) {
+      reparentAfterDrag(board.nodes, selectedNodeIds.value);
       emitBoardState();
     } else if (interaction.pendingSingleSelectId) {
       selectSingleNode(interaction.pendingSingleSelectId);
@@ -1460,7 +1601,17 @@ function onStagePointerUp(e: PointerEvent) {
       focusNodeEditor(stickyId, false);
     }
   } else if (interaction.mode === 'resize') {
-    if (interaction.dragMoved) emitBoardState();
+    if (interaction.dragMoved) {
+      if (interaction.resizeNodeId) {
+        const resized = nodeById(interaction.resizeNodeId);
+        if (resized?.type === 'section') {
+          reparentForSectionBounds(board.nodes, resized.id);
+        } else if (resized) {
+          reparentAfterDrag(board.nodes, [resized.id]);
+        }
+      }
+      emitBoardState();
+    }
   } else if (interaction.mode === 'create-drag') {
     const draftId = interaction.draftNodeId;
     if (draftId) {
@@ -1469,6 +1620,12 @@ function onStagePointerUp(e: PointerEvent) {
         // Click without dragging: center the default-sized shape/section on the click point
         n.x = Math.round(interaction.startWorldX - n.w / 2);
         n.y = Math.round(interaction.startWorldY - n.h / 2);
+      }
+      if (n?.type === 'section') {
+        reparentForSectionBounds(board.nodes, n.id);
+      } else if (n) {
+        const enclosing = findEnclosingSection(board.nodes, n);
+        if (enclosing) n.parentId = enclosing.id;
       }
       emitBoardState();
       activeTool.value = 'select';
@@ -1483,6 +1640,7 @@ function onStagePointerUp(e: PointerEvent) {
     emitBoardState();
   }
 
+  clearTransientGuides();
   interaction.mode = 'none';
   interaction.pointerId = null;
   interaction.marquee = null;
@@ -1647,10 +1805,12 @@ function applyColor(color: BoardColor) {
 
 function duplicateSelected() {
   if (selectedNodeIds.value.size === 0) return;
+  const sourceIds = collectSectionDescendants(board.nodes, selectedNodeIds.value);
   const idMap = new Map<string, string>();
   const newSelected = new Set<string>();
+  const copies: Array<{ orig: BoardNode; copy: BoardNode }> = [];
 
-  for (const id of selectedNodeIds.value) {
+  for (const id of sourceIds) {
     const orig = nodeById(id);
     if (!orig) continue;
     const copy: BoardNode = {
@@ -1658,10 +1818,20 @@ function duplicateSelected() {
       id: makeId(orig.type),
       x: orig.x + 28,
       y: orig.y + 28,
+      parentId: undefined,
     };
     board.nodes.push(copy);
     idMap.set(orig.id, copy.id);
-    newSelected.add(copy.id);
+    copies.push({ orig, copy });
+    if (selectedNodeIds.value.has(orig.id)) {
+      newSelected.add(copy.id);
+    }
+  }
+
+  for (const { orig, copy } of copies) {
+    if (orig.parentId && idMap.has(orig.parentId)) {
+      copy.parentId = idMap.get(orig.parentId);
+    }
   }
 
   // Clone connectors whose endpoints were both duplicated
@@ -1692,6 +1862,7 @@ function deleteSelected() {
   const delStrokes = selectedStrokeIds.value;
 
   if (delNodes.size > 0) {
+    detachChildrenOfDeletedSections(board.nodes, delNodes);
     board.nodes = board.nodes.filter((n) => !delNodes.has(n.id));
     board.connectors = board.connectors.filter(
       (c) => !delNodes.has(c.fromId) && !delNodes.has(c.toId) && !delConns.has(c.id)
@@ -2209,19 +2380,8 @@ function formatNodeLine(n: BoardNode): string {
 }
 
 function buildSelectionSpecExcerpt(): string {
-  const includedNodeIds = new Set<string>(selectedNodeIds.value);
-
-  // When a section is selected, automatically include its contained nodes!
-  for (const id of selectedNodeIds.value) {
-    const n = nodeById(id);
-    if (n?.type === 'section') {
-      for (const child of board.nodes) {
-        if (isNodeInsideSection(child, n)) {
-          includedNodeIds.add(child.id);
-        }
-      }
-    }
-  }
+  // When a section is selected, automatically include all recursively nested children & sub-sections
+  const includedNodeIds = collectSectionDescendants(board.nodes, selectedNodeIds.value);
 
   // Also include endpoints of explicitly selected connectors
   for (const cid of selectedConnectorIds.value) {
@@ -2419,6 +2579,7 @@ function onKeyDown(e: KeyboardEvent) {
 
   if ((e.key === 'Backspace' || e.key === 'Delete') && totalSelectedCount.value > 0) {
     e.preventDefault();
+    e.stopPropagation();
     closeContextMenu();
     deleteSelected();
     return;
@@ -2601,14 +2762,18 @@ const uid = Math.random().toString(36).slice(2, 7);
   >
     <!-- Infinite World Layer -->
     <div class="board-world" :style="worldTransformStyle">
-      <!-- Layer 1: Section Frames (behind stickies & shapes) -->
+      <!-- Layer 1: Section Frames (sorted outermost-first so nested sections hit-test cleanly) -->
       <div
         v-for="sec in sectionNodes"
         :key="sec.id"
         class="board-node board-section"
+        :data-node-id="sec.id"
+        :data-parent-id="sec.parentId || ''"
         :class="{
           'board-node--selected': selectedNodeIds.has(sec.id),
           'board-node--connect-src': pendingConnectorFromId === sec.id,
+          'board-node--capture-preview': capturePreviewNodeIds.has(sec.id),
+          'board-section--drop-target': dropTargetSectionId === sec.id,
         }"
         :style="{
           left: `${sec.x}px`,
@@ -2616,9 +2781,10 @@ const uid = Math.random().toString(36).slice(2, 7);
           width: `${sec.w}px`,
           height: `${sec.h}px`,
           background: COLOR_MAP[sec.color].sectionBg,
-          borderColor: selectedNodeIds.has(sec.id)
-            ? 'var(--ae-accent-primary)'
-            : COLOR_MAP[sec.color].sectionBorder,
+          borderColor:
+            selectedNodeIds.has(sec.id) || dropTargetSectionId === sec.id
+              ? 'var(--ae-accent-primary)'
+              : COLOR_MAP[sec.color].sectionBorder,
         }"
         @pointerdown="onNodePointerDown(sec, $event)"
         @contextmenu="onNodeContextMenu(sec, $event)"
@@ -2641,7 +2807,12 @@ const uid = Math.random().toString(36).slice(2, 7);
             @blur="finishInlineNodeEdit"
             @keydown.enter.prevent="finishInlineNodeEdit"
           />
-          <span v-else>{{ sec.text || 'Section' }}</span>
+          <template v-else>
+            <span>{{ sec.text || 'Section' }}</span>
+            <span v-if="sectionChildCount(sec.id) > 0" class="section-pill-count mono">
+              {{ sectionChildCount(sec.id) }}
+            </span>
+          </template>
         </div>
 
         <!-- Resize Handles when single selected -->
@@ -2816,6 +2987,8 @@ const uid = Math.random().toString(36).slice(2, 7);
         v-for="node in regularNodes"
         :key="node.id"
         class="board-node"
+        :data-node-id="node.id"
+        :data-parent-id="node.parentId || ''"
         :class="[
           `board-node--${node.type}`,
           node.shape ? `board-shape--${node.shape}` : '',
@@ -2824,6 +2997,7 @@ const uid = Math.random().toString(36).slice(2, 7);
             'board-node--connect-src': pendingConnectorFromId === node.id,
             'board-node--connect-target':
               activeTool === 'connector' && pendingConnectorFromId && pendingConnectorFromId !== node.id,
+            'board-node--capture-preview': capturePreviewNodeIds.has(node.id),
           },
         ]"
         :style="{
@@ -3005,6 +3179,116 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
         </template>
       </div>
+
+      <!-- Layer 4: FigJam-Style Context Smart Alignment & Equal-Spacing Guides -->
+      <svg
+        v-if="activeSnapGuides.length > 0 || activeSpacingGuides.length > 0"
+        class="board-snap-layer"
+        :style="{
+          left: `${svgBounds.x}px`,
+          top: `${svgBounds.y}px`,
+          width: `${svgBounds.w}px`,
+          height: `${svgBounds.h}px`,
+        }"
+        :viewBox="`${svgBounds.x} ${svgBounds.y} ${svgBounds.w} ${svgBounds.h}`"
+        aria-hidden="true"
+      >
+        <g v-for="(g, idx) in activeSnapGuides" :key="`sg-${idx}`" class="snap-guide">
+          <line
+            v-if="g.axis === 'x'"
+            :x1="g.pos"
+            :y1="g.start"
+            :x2="g.pos"
+            :y2="g.end"
+            class="snap-guide-line"
+            :stroke-width="1.25 / board.viewport.zoom"
+            :stroke-dasharray="g.kind === 'center' ? `${4 / board.viewport.zoom} ${3 / board.viewport.zoom}` : undefined"
+          />
+          <line
+            v-else
+            :x1="g.start"
+            :y1="g.pos"
+            :x2="g.end"
+            :y2="g.pos"
+            class="snap-guide-line"
+            :stroke-width="1.25 / board.viewport.zoom"
+            :stroke-dasharray="g.kind === 'center' ? `${4 / board.viewport.zoom} ${3 / board.viewport.zoom}` : undefined"
+          />
+        </g>
+
+        <g v-for="(sp, idx) in activeSpacingGuides" :key="`sp-${idx}`" class="snap-spacing-guide">
+          <template v-for="(seg, sIdx) in sp.segments" :key="`seg-${idx}-${sIdx}`">
+            <template v-if="sp.axis === 'x'">
+              <line
+                :x1="seg.start"
+                :y1="sp.crossPos"
+                :x2="seg.end"
+                :y2="sp.crossPos"
+                class="snap-spacing-line"
+                :stroke-width="1.25 / board.viewport.zoom"
+              />
+              <line
+                :x1="seg.start"
+                :y1="sp.crossPos - 5 / board.viewport.zoom"
+                :x2="seg.start"
+                :y2="sp.crossPos + 5 / board.viewport.zoom"
+                class="snap-spacing-line"
+                :stroke-width="1.25 / board.viewport.zoom"
+              />
+              <line
+                :x1="seg.end"
+                :y1="sp.crossPos - 5 / board.viewport.zoom"
+                :x2="seg.end"
+                :y2="sp.crossPos + 5 / board.viewport.zoom"
+                class="snap-spacing-line"
+                :stroke-width="1.25 / board.viewport.zoom"
+              />
+              <g
+                :transform="`translate(${(seg.start + seg.end) / 2}, ${sp.crossPos - 12 / board.viewport.zoom}) scale(${1 / board.viewport.zoom})`"
+              >
+                <rect x="-15" y="-8" width="30" height="16" rx="4" class="snap-spacing-pill-bg" />
+                <text x="0" y="3.5" text-anchor="middle" class="snap-spacing-pill-text">
+                  {{ sp.distance }}
+                </text>
+              </g>
+            </template>
+            <template v-else>
+              <line
+                :x1="sp.crossPos"
+                :y1="seg.start"
+                :x2="sp.crossPos"
+                :y2="seg.end"
+                class="snap-spacing-line"
+                :stroke-width="1.25 / board.viewport.zoom"
+              />
+              <line
+                :x1="sp.crossPos - 5 / board.viewport.zoom"
+                :y1="seg.start"
+                :x2="sp.crossPos + 5 / board.viewport.zoom"
+                :y2="seg.start"
+                class="snap-spacing-line"
+                :stroke-width="1.25 / board.viewport.zoom"
+              />
+              <line
+                :x1="sp.crossPos - 5 / board.viewport.zoom"
+                :y1="seg.end"
+                :x2="sp.crossPos + 5 / board.viewport.zoom"
+                :y2="seg.end"
+                class="snap-spacing-line"
+                :stroke-width="1.25 / board.viewport.zoom"
+              />
+              <g
+                :transform="`translate(${sp.crossPos + 20 / board.viewport.zoom}, ${(seg.start + seg.end) / 2}) scale(${1 / board.viewport.zoom})`"
+              >
+                <rect x="-15" y="-8" width="30" height="16" rx="4" class="snap-spacing-pill-bg" />
+                <text x="0" y="3.5" text-anchor="middle" class="snap-spacing-pill-text">
+                  {{ sp.distance }}
+                </text>
+              </g>
+            </template>
+          </template>
+        </g>
+      </svg>
 
       <!-- Marquee Selection Box -->
       <div
@@ -3954,6 +4238,22 @@ const uid = Math.random().toString(36).slice(2, 7);
             type="button"
             role="menuitem"
             class="ctx-item"
+            @click="runCtxAction(() => { smartSnapEnabled = !smartSnapEnabled; })"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2v12M2 8h12" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-dasharray="2 2" />
+              <circle cx="8" cy="8" r="2" fill="currentColor" />
+            </svg>
+            <span class="ctx-label">Smart snapping</span>
+            <span class="ctx-kbd mono">{{ smartSnapEnabled ? 'On' : 'Off' }}</span>
+          </button>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
             :disabled="!hasClipboard"
             @click="onCtxPasteHere"
           >
@@ -4155,7 +4455,16 @@ const uid = Math.random().toString(36).slice(2, 7);
   border-radius: 16px;
   border: 1.5px dashed;
   z-index: 1;
-  transition: box-shadow 120ms ease;
+  transition: box-shadow 120ms ease, border-color 120ms ease;
+}
+
+.board-section--drop-target {
+  border-style: solid;
+  box-shadow: 0 0 0 2px var(--ae-accent-primary-soft), inset 0 0 0 1px var(--ae-accent-primary);
+}
+
+.board-node--capture-preview {
+  box-shadow: 0 0 0 2px var(--ae-accent-primary), 0 0 0 5px var(--ae-accent-primary-soft);
 }
 
 .section-pill {
@@ -4170,8 +4479,47 @@ const uid = Math.random().toString(36).slice(2, 7);
   letter-spacing: 0.01em;
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   min-height: 24px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+}
+
+.section-pill-count {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(11, 15, 23, 0.16);
+  color: #0b0f17;
+}
+
+/* FigJam-Style Smart Alignment & Spacing Guides */
+.board-snap-layer {
+  position: absolute;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 18;
+}
+
+.snap-guide-line {
+  stroke: #f43f5e;
+  opacity: 0.92;
+}
+
+.snap-spacing-line {
+  stroke: #f43f5e;
+  opacity: 0.95;
+}
+
+.snap-spacing-pill-bg {
+  fill: #f43f5e;
+}
+
+.snap-spacing-pill-text {
+  fill: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--ae-font-mono, ui-monospace, monospace);
 }
 
 .section-pill-input {
