@@ -1493,6 +1493,62 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
+  async function duplicateSpecEntry(fromPath: string): Promise<string | null> {
+    const existing = notesTree.value.find((e) => e.rel_path === fromPath);
+    if (!existing || existing.kind === 'folder') return null;
+    const isBoard = isBoardPath(fromPath);
+    const ext = isBoard ? '.board.json' : '.md';
+    const slashIdx = fromPath.lastIndexOf('/');
+    const folder = slashIdx >= 0 ? fromPath.slice(0, slashIdx) : '';
+    const fileName = slashIdx >= 0 ? fromPath.slice(slashIdx + 1) : fromPath;
+    const stem = fileName.endsWith(ext) ? fileName.slice(0, -ext.length) : fileName;
+
+    const taken = new Set(notesTree.value.map((e) => e.rel_path.toLowerCase()));
+    let candidate = folder ? `${folder}/${stem} Copy${ext}` : `${stem} Copy${ext}`;
+    let counter = 2;
+    while (taken.has(candidate.toLowerCase())) {
+      candidate = folder ? `${folder}/${stem} Copy ${counter}${ext}` : `${stem} Copy ${counter}${ext}`;
+      counter += 1;
+    }
+
+    const content =
+      activeSpecPath.value === fromPath
+        ? activeContent.value
+        : (await app.notesReadFile(fromPath, projectId.value)).content;
+    await app.notesWriteFile(candidate, content, projectId.value);
+    const tree = await app.notesList(projectId.value);
+    notesTree.value = tree.entries ?? [];
+    for (const anc of ancestorFolderPaths(candidate)) {
+      collapsedFolders.value[anc] = false;
+    }
+    ensureSpecMeta(candidate);
+    scheduleSaveState();
+    await openSpec(candidate);
+    app.addToast('success', isBoard ? 'Duplicated canvas board' : 'Duplicated spec', displayNameForPath(candidate));
+    return candidate;
+  }
+
+  function expandAllFolders() {
+    for (const entry of notesTree.value) {
+      if (entry.kind === 'folder') {
+        collapsedFolders.value[entry.rel_path] = false;
+      }
+    }
+  }
+
+  function collapseAllFolders() {
+    for (const entry of notesTree.value) {
+      if (entry.kind === 'folder') {
+        collapsedFolders.value[entry.rel_path] = true;
+      }
+    }
+  }
+
+  async function refreshNotesTree() {
+    const tree = await app.notesList(projectId.value);
+    notesTree.value = tree.entries ?? [];
+  }
+
   function toggleCheckboxLine(lineIndex: number) {
     if (!activeSpecPath.value || isBoardPath(activeSpecPath.value)) return;
     const next = toggleMarkdownCheckbox(activeContent.value, lineIndex);
@@ -2329,6 +2385,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     createFolder,
     moveSpecToFolder,
     deleteSpecEntry,
+    duplicateSpecEntry,
+    expandAllFolders,
+    collapseAllFolders,
+    refreshNotesTree,
     toggleCheckboxLine,
     setSpecStatus,
     cycleSpecStatus,
