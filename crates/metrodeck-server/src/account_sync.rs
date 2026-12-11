@@ -427,31 +427,6 @@ fn open_url_in_host_browser(url: &str) -> bool {
     false
 }
 
-fn save_account_vault_token(
-    state: &AppState,
-    account_id: &str,
-    token: &str,
-    issuer: Option<&str>,
-) -> Result<(), String> {
-    let path = account_vault_path(state, account_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir account vault: {e}"))?;
-    }
-    let body = serde_json::to_string_pretty(&json!({
-        "access_token": token,
-        "oidc_issuer_url": issuer,
-        "saved_at": Utc::now().to_rfc3339(),
-    }))
-    .map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| format!("write account vault: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
-
 fn has_account_vault_token(state: &AppState, account_id: &str) -> bool {
     account_vault_path(state, account_id).is_file()
 }
@@ -474,6 +449,70 @@ pub fn load_oidc_id_token(state: &AppState) -> Option<String> {
         }
     }
     None
+}
+
+/// Clear expired/revoked Google OAuth vault token(s) without deleting linked accounts,
+/// local projects, tasks, notes, or disabling Google Drive sync configuration.
+/// Emits `account.session_expired` + `account.profile_updated` SSE events so connected UIs
+/// immediately detect `has_vault_token == false` and prompt the user to sign in again.
+pub fn invalidate_google_drive_vault_token(state: &AppState, reason: &str) -> bool {
+    let mut cleared = false;
+    let explicit = vault_root_dir(state).join("google-drive.token");
+    if explicit.is_file() && std::fs::remove_file(&explicit).is_ok() {
+        cleared = true;
+    }
+    let profile = get_or_init_profile(state);
+    let mut invalidated_accounts = Vec::new();
+    for acct in &profile.linked_accounts {
+        if acct.provider != SyncIdentityProvider::Google {
+            continue;
+        }
+        let vp = account_vault_path(state, &acct.id);
+        if vp.is_file() {
+            delete_account_vault_token(state, &acct.id);
+            cleared = true;
+            invalidated_accounts.push(acct.id.clone());
+        }
+    }
+    if cleared {
+        tracing::warn!(
+            %reason,
+            accounts = ?invalidated_accounts,
+            "invalidated expired/revoked Google Drive vault token; prompting user to sign in again"
+        );
+        let _ = state.store.append_event(
+            "account.session_expired",
+            Some(profile.profile_id.clone()),
+            None,
+            json!({
+                "provider": "google",
+                "profile_id": profile.profile_id,
+                "reason": reason,
+                "account_ids": invalidated_accounts,
+            }),
+        );
+        let _ = state.store.append_event(
+            "account.profile_updated",
+            Some(profile.profile_id.clone()),
+            None,
+            json!({
+                "profile_id": profile.profile_id,
+                "storage_mode": profile.storage_mode,
+                "linked_accounts": profile.linked_accounts.len(),
+                "sync_revision": profile.sync_revision,
+                "session_expired": true,
+            }),
+        );
+    }
+    cleared
+}
+
+pub fn has_linked_google_account(state: &AppState) -> bool {
+    let profile = get_or_init_profile(state);
+    profile
+        .linked_accounts
+        .iter()
+        .any(|a| a.provider == SyncIdentityProvider::Google)
 }
 
 /// Returns a fresh Google Drive `access_token`, automatically refreshing via the vaulted
@@ -569,7 +608,8 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
                     };
 
                     if let Some(resp) = refresh_resp {
-                        if resp.status().is_success() {
+                        let status = resp.status();
+                        if status.is_success() {
                             if let Ok(tok_val) = resp.json::<Value>().await {
                                 if let Some(new_access) = tok_val
                                     .get("access_token")
@@ -588,14 +628,40 @@ pub async fn load_fresh_google_drive_token(state: &AppState, force_refresh: bool
                                         }
                                     }
                                     if let Ok(updated) = serde_json::to_string_pretty(&val) {
-                                        let _ = std::fs::write(&vault_path, updated);
+                                        let _ = crate::net_security::write_secret_file_atomic(
+                                            &vault_path,
+                                            updated.as_bytes(),
+                                        );
                                     }
                                     return Some(new_access.to_string());
                                 }
                             }
+                        } else if status == reqwest::StatusCode::BAD_REQUEST
+                            || status == reqwest::StatusCode::UNAUTHORIZED
+                        {
+                            let err_body = resp.text().await.unwrap_or_default();
+                            let err_lc = err_body.to_ascii_lowercase();
+                            if err_lc.contains("invalid_grant")
+                                || err_lc.contains("unauthorized_client")
+                                || err_lc.contains("revoked")
+                                || err_lc.contains("expired")
+                            {
+                                invalidate_google_drive_vault_token(
+                                    state,
+                                    "Google OAuth refresh token was revoked or expired",
+                                );
+                                return None;
+                            }
                         }
                     }
                 }
+            } else if force_refresh {
+                // Access token was rejected with 401 and no refresh_token exists in the vault.
+                invalidate_google_drive_vault_token(
+                    state,
+                    "Google Drive access token expired without a refresh token",
+                );
+                return None;
             }
         }
 
@@ -780,7 +846,58 @@ fn upsert_linked_account_on_profile(
     };
 
     if let Some(tok) = req.access_token.as_deref().filter(|s| !s.trim().is_empty()) {
-        save_account_vault_token(state, &acct_id, tok.trim(), req.oidc_issuer_url.as_deref())?;
+        // Preserve any previously vaulted refresh_token / id_token if the re-link request only
+        // supplied an updated access_token, and persist the full OAuth bundle atomically (0600).
+        let existing_vault = std::fs::read_to_string(account_vault_path(state, &acct_id))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let merged_refresh = req
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                existing_vault
+                    .as_ref()
+                    .and_then(|v| v.get("refresh_token"))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+        let merged_id = req
+            .id_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                existing_vault
+                    .as_ref()
+                    .and_then(|v| v.get("id_token"))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+        let bundle = OAuthTokenBundle {
+            access_token: tok.trim().to_string(),
+            refresh_token: merged_refresh,
+            id_token: merged_id,
+            scope: existing_vault
+                .as_ref()
+                .and_then(|v| v.get("scope"))
+                .and_then(|s| s.as_str())
+                .map(String::from),
+            expires_in: req.expires_in.or_else(|| {
+                existing_vault
+                    .as_ref()
+                    .and_then(|v| v.get("expires_in"))
+                    .and_then(|n| n.as_u64())
+            }),
+        };
+        save_account_vault_bundle(state, &acct_id, &bundle, req.oidc_issuer_url.as_deref())?;
     }
 
     let default_issuer = match req.provider {
@@ -1277,14 +1394,26 @@ pub async fn api_link_account(
     State(state): State<AppState>,
     Json(req): Json<LinkAccountRequest>,
 ) -> ApiResult<Value> {
+    let has_fresh_token = req
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
     let mut profile = get_or_init_profile(&state);
     let linked = upsert_linked_account_on_profile(&state, &mut profile, req)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let google_drive_sync = if linked.provider == SyncIdentityProvider::Google && has_fresh_token {
+        let em = linked.email.as_deref().or(profile.primary_email.as_deref());
+        crate::storage_sync::auto_enable_google_drive_sync(&state, em).await
+    } else {
+        None
+    };
     Ok(Json(json!({
         "ok": true,
         "account": linked,
         "profile": profile,
+        "google_drive_sync": google_drive_sync,
     })))
 }
 
@@ -2061,6 +2190,9 @@ pub async fn api_oauth_callback(
             avatar_url: identity.avatar_url.clone(),
             integration_id: None,
             access_token: Some(tokens.access_token.clone()),
+            refresh_token: tokens.refresh_token.clone(),
+            id_token: tokens.id_token.clone(),
+            expires_in: tokens.expires_in,
             oidc_issuer_url: pending.oidc_issuer_url.clone(),
             make_primary: is_first,
         },
@@ -2277,6 +2409,9 @@ mod tests {
                 avatar_url: None,
                 integration_id: None,
                 access_token: Some("ya29.secret-google-token".into()),
+                refresh_token: Some("1//refresh-secret".into()),
+                id_token: None,
+                expires_in: Some(3600),
                 oidc_issuer_url: None,
                 make_primary: true,
             },
@@ -2297,6 +2432,9 @@ mod tests {
                 avatar_url: None,
                 integration_id: None,
                 access_token: None,
+                refresh_token: None,
+                id_token: None,
+                expires_in: None,
                 oidc_issuer_url: None,
                 make_primary: false,
             },
@@ -2427,6 +2565,101 @@ mod tests {
             disc_res.is_err(),
             "poisoned discovery doc pointing token_endpoint at 169.254.169.254 must fail: {disc_res:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn invalidate_google_drive_vault_token_preserves_data_and_relink_restores_bundle() {
+        let tmp = std::env::temp_dir().join(format!("ae-expire-test-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Create a project so we can prove session expiry never deletes local workspace data
+        let now = Utc::now();
+        let proj = metrodeck_protocol::Project {
+            id: "proj_keep_me".into(),
+            name: "Important Workspace".into(),
+            description: String::new(),
+            category: "personal".into(),
+            status: metrodeck_protocol::ProjectStatus::Active,
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: Vec::new(),
+            allowed_capabilities: Vec::new(),
+            resources: Vec::new(),
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.create_project(proj).unwrap();
+
+        let mut profile = get_or_init_profile(&state);
+        let acct = upsert_linked_account_on_profile(
+            &state,
+            &mut profile,
+            LinkAccountRequest {
+                provider: SyncIdentityProvider::Google,
+                email: Some("alex@example.com".into()),
+                display_name: Some("Alex".into()),
+                subject: Some("google-sub-expire".into()),
+                avatar_url: None,
+                integration_id: None,
+                access_token: Some("ya29.expired-token".into()),
+                refresh_token: Some("1//revoked-refresh".into()),
+                id_token: Some("eyJ.id-token".into()),
+                expires_in: Some(3600),
+                oidc_issuer_url: None,
+                make_primary: true,
+            },
+        )
+        .unwrap();
+        save_profile(&state, &mut profile).unwrap();
+        assert!(acct.has_vault_token);
+
+        // Invalidate expired Google token
+        assert!(invalidate_google_drive_vault_token(&state, "Google Drive returned HTTP 401"));
+        assert!(!invalidate_google_drive_vault_token(&state, "second call is idempotent"));
+
+        // Profile keeps linked account + AccountSync mode + projects, while has_vault_token flips false
+        let after = get_or_init_profile(&state);
+        assert_eq!(after.linked_accounts.len(), 1);
+        assert!(!after.linked_accounts[0].has_vault_token);
+        assert_eq!(after.storage_mode, SyncStorageMode::AccountSync);
+        assert_eq!(state.store.list_projects().unwrap().len(), 1);
+
+        // Re-linking with fresh tokens restores has_vault_token and keeps refresh_token in vault
+        let mut relink_prof = after;
+        let relinked = upsert_linked_account_on_profile(
+            &state,
+            &mut relink_prof,
+            LinkAccountRequest {
+                provider: SyncIdentityProvider::Google,
+                email: Some("alex@example.com".into()),
+                display_name: Some("Alex".into()),
+                subject: Some("google-sub-expire".into()),
+                avatar_url: None,
+                integration_id: None,
+                access_token: Some("ya29.fresh-token".into()),
+                refresh_token: Some("1//fresh-refresh".into()),
+                id_token: Some("eyJ.fresh-id".into()),
+                expires_in: Some(3600),
+                oidc_issuer_url: None,
+                make_primary: true,
+            },
+        )
+        .unwrap();
+        assert!(relinked.has_vault_token);
+        let raw_vault = std::fs::read_to_string(account_vault_path(&state, &relinked.id)).unwrap();
+        assert!(raw_vault.contains("ya29.fresh-token"));
+        assert!(raw_vault.contains("1//fresh-refresh"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

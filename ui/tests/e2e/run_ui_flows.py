@@ -1392,7 +1392,7 @@ def test_19_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHa
             expect(status_btn).to_contain_text("Online", timeout=10_000)
             assert not p2_page_errors, f"Page errors during authenticated startup: {p2_page_errors}"
 
-            # Step B: Corrupt/expire token -> UI shows `Sign in` (NOT stuck Syncing) + real 401 detail
+            # Step B: Corrupt/expire token -> UI immediately boots user to non-dismissible Session Expired modal
             p2.evaluate(
                 """([daemonUrl]) => {
                     localStorage.setItem('metrodeck_settings_v1', JSON.stringify({
@@ -1422,37 +1422,32 @@ def test_19_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHa
             p2.reload(wait_until="domcontentloaded")
             expect(status_btn).to_contain_text("Sign in", timeout=10_000)
 
-            # Open Sync & Outbox drawer with Ctrl+. and verify real server 401 error + recovery button
-            p2.keyboard.press("Control+.")
-            expect(p2.locator(".sync-error-strip")).to_contain_text(
-                "Authentication required (HTTP 401): invalid pairing token",
-                timeout=8_000,
-            )
-            sign_in_drawer_btn = p2.get_by_role("button", name="Sign in / Switch Mode").first
-            expect(sign_in_drawer_btn).to_be_visible(timeout=5_000)
-            sign_in_drawer_btn.click()
+            # Session expiration must immediately boot the user to the non-dismissible login modal
+            # (ignoring any prior `ae_first_run_dismissed` flag) and reassure that synced data is safe.
+            expect(p2.locator(".login-scrim")).to_be_visible(timeout=8_000)
+            expect(p2.locator(".login-title")).to_contain_text("Session expired", timeout=8_000)
+            expect(p2.locator("body")).to_contain_text("All your synced projects, notes, and machines are preserved", timeout=8_000)
             expect(p2.locator("body")).to_contain_text("Store data on this machine", timeout=8_000)
 
-            # Close modal and verify clicking the top `Sign in` pill also opens the modal directly
+            # Pressing Escape must NOT dismiss the expired-session gate
             p2.keyboard.press("Escape")
             p2.wait_for_timeout(250)
-            status_btn.click()
-            expect(p2.locator("body")).to_contain_text("Store data on this machine", timeout=8_000)
-            p2.keyboard.press("Escape")
-            p2.wait_for_timeout(250)
+            expect(p2.locator(".login-scrim")).to_be_visible(timeout=5_000)
 
-            # Step C: Sign Out while daemon returns 401 -> clears local credentials & opens login picker
-            account_pill = p2.locator("button.account-pill").first
-            expect(account_pill).to_be_visible(timeout=5_000)
-            account_pill.click()
-            sign_out_btn = p2.get_by_role("button", name="Sign out").first
+            # Step C: Sign Out from the expired-session modal -> clears local credentials cleanly
+            sign_out_btn = p2.locator(".login-scrim").get_by_role("button", name="Sign out").first
             expect(sign_out_btn).to_be_visible(timeout=5_000)
             sign_out_btn.click()
-            confirm_btn = p2.get_by_role("button", name="Click again to sign out").first
-            expect(confirm_btn).to_be_visible(timeout=5_000)
-            confirm_btn.click()
 
-            # Modal opens automatically and local auth/cloud credentials are completely wiped
+            # Modal remains open as a clean sign-in picker and local auth/cloud credentials are wiped
+            p2.wait_for_function(
+                """() => {
+                    const cloud = localStorage.getItem('ae_cloud_sync_session_v1');
+                    const settings = JSON.parse(localStorage.getItem('metrodeck_settings_v1') || '{}');
+                    return cloud === null && !settings.authToken;
+                }""",
+                timeout=8_000,
+            )
             expect(p2.locator("body")).to_contain_text("Store data on this machine", timeout=8_000)
             cleared = p2.evaluate(
                 """() => {
