@@ -2,6 +2,8 @@ mod bitwarden_sm;
 mod daemon_supervisor;
 mod desktop_oauth;
 mod desktop_updater;
+#[cfg(target_os = "macos")]
+mod macos_updater;
 mod native_ssh;
 mod pqc_tls;
 mod private_http;
