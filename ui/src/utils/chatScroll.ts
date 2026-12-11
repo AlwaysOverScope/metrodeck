@@ -5,6 +5,17 @@ export interface SessionScrollSnapshot {
   scrollTop: number;
   /** Observed scrollHeight when captured. */
   scrollHeight: number;
+  /**
+   * Id of the turn at the top of the viewport, and where it sat relative to that top edge.
+   *
+   * The pixel offset above cannot be trusted on its own. Turns set `content-visibility: auto`, so
+   * an offscreen one reports a 96px placeholder instead of its height — at restore time
+   * `scrollHeight` is therefore a large underestimate, and clamping the saved offset into it
+   * lands the reader near the TOP of a long session instead of where they were. An element is
+   * immune to that: it is found by id and positioned by its real geometry.
+   */
+  anchorTurnId?: string;
+  anchorOffset?: number;
   /** Capture timestamp for LRU eviction. */
   updatedAt: number;
 }
@@ -18,6 +29,15 @@ export interface ScrollMetrics {
 export interface RestoreScrollTarget {
   scrollTop: number;
   atBottom: boolean;
+  /** Prefer these over `scrollTop` when present — see `SessionScrollSnapshot.anchorTurnId`. */
+  anchorTurnId?: string;
+  anchorOffset?: number;
+  /**
+   * True when the live `scrollHeight` is still far below what was captured, i.e. the turns have
+   * not resolved their heights yet. The pixel fallback would be clamped into that short height,
+   * so a caller with no anchor should wait rather than scroll somewhere wrong.
+   */
+  heightNotSettled?: boolean;
 }
 
 export const NEAR_BOTTOM_PX = 36;
@@ -53,7 +73,12 @@ export class ChatScrollStore {
   capture(
     sessionKey: string,
     metrics: ScrollMetrics,
-    opts?: { nearBottomPx?: number; nowMs?: number }
+    opts?: {
+      nearBottomPx?: number;
+      nowMs?: number;
+      /** Turn at the top of the viewport, from `measureTurnAnchor`. */
+      anchor?: { id: string; screenOffset: number } | null;
+    }
   ): SessionScrollSnapshot | null {
     if (!sessionKey) return null;
     // Never overwrite a valid saved position with detached/hidden/unmounted DOM metrics
@@ -78,6 +103,11 @@ export class ChatScrollStore {
       scrollTop: clampedTop,
       scrollHeight: metrics.scrollHeight,
       updatedAt: opts?.nowMs ?? Date.now(),
+      // Only worth keeping for a mid-history position: the bottom restores by overshooting and
+      // letting the browser clamp, which needs no anchor and cannot be thrown off by one.
+      ...(!atBottom && opts?.anchor
+        ? { anchorTurnId: opts.anchor.id, anchorOffset: opts.anchor.screenOffset }
+        : {}),
     };
     this.setLru(sessionKey, snap);
     return snap;
@@ -121,9 +151,27 @@ export class ChatScrollStore {
         atBottom: true,
       };
     }
+    // A live height well short of the captured one means one of two things that look identical
+    // from here: the turns are still reporting `content-visibility` placeholders, or the
+    // transcript genuinely shrank. Only reported alongside an anchor, where it is actionable —
+    // the caller can wait for that turn to render. Without an anchor there is nothing to wait
+    // for, and deferring on a genuine shrink would leave the restore pending forever.
+    const liveHeight = Number.isFinite(metrics.scrollHeight) ? metrics.scrollHeight : 0;
+    const heightNotSettled =
+      saved.anchorTurnId !== undefined &&
+      saved.scrollHeight > 0 &&
+      liveHeight > 0 &&
+      liveHeight < saved.scrollHeight * 0.75;
+
+    // Fields are omitted rather than set to `undefined` so a caller comparing the whole object
+    // for the ordinary case still sees the ordinary shape.
     return {
       scrollTop: Math.max(0, Math.min(saved.scrollTop, maxScroll)),
       atBottom: false,
+      ...(saved.anchorTurnId !== undefined
+        ? { anchorTurnId: saved.anchorTurnId, anchorOffset: saved.anchorOffset ?? 0 }
+        : {}),
+      ...(heightNotSettled ? { heightNotSettled: true } : {}),
     };
   }
 
