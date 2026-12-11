@@ -26,7 +26,9 @@ import { defaultKeymap, history, historyKeymap, selectAll } from '@codemirror/co
 import { markdown } from '@codemirror/lang-markdown';
 import AeCanvasBoard, { type DispatchSelectionMode } from '@/components/AeCanvasBoard.vue';
 import AeInlineCanvasCard from '@/components/AeInlineCanvasCard.vue';
+import AeMermaidBlock from '@/components/AeMermaidBlock.vue';
 import { splitMarkdownBlocks, type MarkdownBlock } from '@/utils/markdown';
+import { DEFAULT_MERMAID_TEMPLATE } from '@/utils/mermaidRenderer';
 import {
   composeBlockMarkdown,
   DEFAULT_INLINE_CANVAS_HEIGHT,
@@ -43,6 +45,7 @@ import {
   obsidianDomEventHandlers,
   obsidianLineClassesField,
   obsidianLivePreviewPlugin,
+  obsidianMermaidField,
   obsidianSmartInputHandler,
   obsidianTheme,
   setExpandedCanvasOrdinalEffect,
@@ -280,8 +283,24 @@ function buildExtensions() {
           setExpandedCanvas(ordinal);
         },
       },
+      mermaidBridge: {
+        mountMermaidCard: (container, params) => {
+          const vnode = h(AeMermaidBlock, {
+            code: params.code,
+            editable: true,
+            onEditCode: params.onEditCode,
+            onDelete: params.onDelete,
+          });
+          vnode.appContext = parentAppContext;
+          render(vnode, container);
+        },
+        unmountMermaidCard: (container) => {
+          render(null, container);
+        },
+      },
     }),
     obsidianCanvasField,
+    obsidianMermaidField,
     obsidianLineClassesField,
     obsidianLivePreviewPlugin,
     obsidianSmartInputHandler,
@@ -517,9 +536,62 @@ function insertInlineCanvas(targetIdx?: number) {
   });
 }
 
-function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task' | 'canvas') {
+function insertMermaidDiagram(targetIdx?: number) {
+  const fence = `\`\`\`mermaid\n${DEFAULT_MERMAID_TEMPLATE}\n\`\`\``;
+  if (props.rawSourceMode || !cmView) {
+    const val = props.modelValue || '';
+    const el = rawTextareaRef.value;
+    const pos = el ? (el.selectionEnd ?? val.length) : val.length;
+    const prefix = pos > 0 && !val.slice(0, pos).endsWith('\n') ? '\n\n' : pos > 0 ? '\n' : '';
+    const suffix = val.slice(pos).startsWith('\n') ? '\n' : '\n\n';
+    const next = `${val.slice(0, pos)}${prefix}${fence}${suffix}${val.slice(pos)}`;
+    lastEmittedDoc = next;
+    emit('update:modelValue', next);
+    return;
+  }
+
+  const view = cmView;
+  const doc = view.state.doc;
+  let lineNo: number;
+  if (targetIdx !== undefined) {
+    const b = blocks.value[Math.max(0, Math.min(blocks.value.length - 1, targetIdx))];
+    lineNo = b ? Math.max(1, Math.min(doc.lines, b.endLine + 1)) : doc.lines;
+  } else if (view.hasFocus) {
+    lineNo = doc.lineAt(view.state.selection.main.head).number;
+  } else {
+    lineNo = doc.lines;
+  }
+
+  const line = doc.line(lineNo);
+  const hasBlankAfter = lineNo < doc.lines && doc.line(lineNo + 1).text.trim() === '';
+  let from: number;
+  let to: number;
+  let insert: string;
+
+  if (line.text.trim() === '') {
+    from = line.from;
+    to = line.to;
+    insert = hasBlankAfter ? fence : `${fence}\n`;
+  } else {
+    from = line.to;
+    to = line.to;
+    insert = hasBlankAfter ? `\n${fence}` : `\n${fence}\n`;
+  }
+
+  view.dispatch({
+    changes: { from, to, insert },
+    selection: EditorSelection.cursor(from + insert.length),
+    scrollIntoView: true,
+  });
+}
+
+function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task' | 'canvas' | 'mermaid') {
   if (kind === 'canvas') {
     insertInlineCanvas();
+    return;
+  }
+  if (kind === 'mermaid') {
+    insertMermaidDiagram();
     return;
   }
 
@@ -646,6 +718,7 @@ defineExpose({
   selectAllDocument,
   insertMarkdownHelper,
   insertInlineCanvas,
+  insertMermaidDiagram,
   getActiveBlockIdx,
   getActiveTextarea: () => (props.rawSourceMode ? rawTextareaRef.value : null),
   getDocEl: () => docElRef.value,
