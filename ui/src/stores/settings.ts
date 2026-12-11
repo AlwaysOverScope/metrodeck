@@ -271,6 +271,13 @@ interface PersistedSettings {
    * Settings later.
    */
   lastRouteByProject?: Record<string, string>;
+  /**
+   * Note each project was last editing, keyed by project id.
+   *
+   * Without it, switching project leaves `activeSpecPath` pointing at the previous project's
+   * note, which is absent from the new tree — so the fallback fires and you land on Scratchpad.
+   */
+  lastNoteByProject?: Record<string, string>;
   lastWorkMode?: 'chat' | 'tmux';
   pinnedProjectTabs: boolean;
   projectSwitcherMode: ProjectSwitcherMode;
@@ -349,6 +356,7 @@ function loadInitialSettings(): PersistedSettings {
     lastProjectId: null,
     lastSessionByProject: {},
     lastRouteByProject: {},
+    lastNoteByProject: {},
     lastWorkMode: 'chat',
     pinnedProjectTabs: true,
     projectSwitcherMode: 'tabs',
@@ -451,6 +459,14 @@ function loadInitialSettings(): PersistedSettings {
               )
             )
           : {},
+      lastNoteByProject:
+        parsed.lastNoteByProject && typeof parsed.lastNoteByProject === 'object'
+          ? Object.fromEntries(
+              Object.entries(parsed.lastNoteByProject).filter(
+                ([k, v]) => typeof k === 'string' && typeof v === 'string' && v.trim().length > 0
+              )
+            )
+          : {},
       lastWorkMode: parsed.lastWorkMode === 'tmux' ? 'tmux' : 'chat',
       uiZoom: clampUiZoom(parsed.uiZoom ?? defaults.uiZoom),
       developerMode: Boolean(parsed.developerMode),
@@ -485,6 +501,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const lastProjectId = ref<string | null>(initial.lastProjectId ?? null);
   const lastSessionByProject = ref<Record<string, string>>(initial.lastSessionByProject ?? {});
   const lastRouteByProject = ref<Record<string, string>>(initial.lastRouteByProject ?? {});
+  const lastNoteByProject = ref<Record<string, string>>(initial.lastNoteByProject ?? {});
   const lastWorkMode = ref<'chat' | 'tmux'>(initial.lastWorkMode ?? 'chat');
   const pinnedProjectTabs = ref<boolean>(initial.pinnedProjectTabs);
   const projectSwitcherMode = ref<ProjectSwitcherMode>(initial.projectSwitcherMode);
@@ -712,6 +729,7 @@ export const useSettingsStore = defineStore('settings', () => {
       lastProjectId,
       lastSessionByProject,
       lastRouteByProject,
+      lastNoteByProject,
       lastWorkMode,
       pinnedProjectTabs,
       projectSwitcherMode,
@@ -881,6 +899,13 @@ export const useSettingsStore = defineStore('settings', () => {
     return lastSessionByProject.value[sessionScopeKey(projectId)] ?? null;
   }
 
+  /** Record the note a project was last editing. */
+  function rememberProjectNote(projectId: string | null | undefined, relPath: string) {
+    if (!projectId || !relPath.trim()) return;
+    if (lastNoteByProject.value[projectId] === relPath) return;
+    lastNoteByProject.value = { ...lastNoteByProject.value, [projectId]: relPath };
+  }
+
   /** Record the tab a project was left on. Callers filter to project-scoped routes first. */
   function rememberProjectRoute(projectId: string | null | undefined, path: string) {
     if (!projectId || !path.trim()) return;
@@ -947,6 +972,8 @@ export const useSettingsStore = defineStore('settings', () => {
     lastSessionByProject,
     lastRouteByProject,
     rememberProjectRoute,
+    lastNoteByProject,
+    rememberProjectNote,
     lastWorkMode,
     pinnedProjectTabs,
     projectSwitcherMode,
