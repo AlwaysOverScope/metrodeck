@@ -49,7 +49,7 @@ import {
 } from '@/utils/chatDraftGate';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import { compareSessionStatus } from '@/utils/sessionOrder';
-import { nextNearBottomState } from '@/utils/chatScroll';
+import { nextNearBottomState, shouldAutoLoadOlderHistory } from '@/utils/chatScroll';
 import { backgroundWorkBadge } from '@/utils/backgroundWorkBadge';
 import {
   canStartRecall,
@@ -3388,6 +3388,23 @@ function onStreamScroll() {
   // A resize carries no intent, so it must not save a position or clear the unseen badge.
   if (next.viewportResized) return;
 
+  // Deliberately above the scroll-up early return: reaching the top of the stream IS a scroll up,
+  // so this check never ran where it used to sit at the end of this function, and history only
+  // ever loaded from the explicit button. The loader anchors the turn the reader is on.
+  if (
+    shouldAutoLoadOlderHistory({
+      scrollTop: top,
+      viewportResized: next.viewportResized,
+      nearBottom: next.nearBottom,
+      hasMore: activeTranscriptPagination.value.hasMore,
+      alreadyLoading: activeTranscriptPagination.value.loading,
+      transcriptLoading: isSessionTranscriptLoading.value,
+      isTouching: isStreamTouching,
+    })
+  ) {
+    void loadOlderTranscriptMessages();
+  }
+
   if (next.sawScrollUp) {
     if (key) {
       saveCurrentSessionScroll(key);
@@ -3400,16 +3417,6 @@ function onStreamScroll() {
   }
   if (key) {
     saveCurrentSessionScroll(key);
-  }
-  // Auto-load older paginated history smoothly as the user scrolls near the top
-  if (
-    top < 110 &&
-    !next.nearBottom &&
-    activeTranscriptPagination.value.hasMore &&
-    !activeTranscriptPagination.value.loading &&
-    !isSessionTranscriptLoading.value
-  ) {
-    void loadOlderTranscriptMessages();
   }
 }
 
