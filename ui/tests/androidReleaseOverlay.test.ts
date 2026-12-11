@@ -29,6 +29,7 @@ test('tracked android-overlay contains all required native Android files', () =>
     'app/src/main/res/values/colors.xml',
     'app/src/main/res/values/strings.xml',
     'app/src/main/res/values/themes.xml',
+    'app/src/main/res/xml/data_extraction_rules.xml',
     'app/src/main/res/xml/file_paths.xml',
     'app/src/main/res/xml/network_security_config.xml',
   ];
@@ -83,7 +84,25 @@ test('AndroidManifest.xml registers metrodeck:// deep link, singleTask, and Live
   assert.ok(manifest.includes('android:name=".LiveStatusService"'));
   assert.ok(manifest.includes('android:foregroundServiceType="dataSync"'));
   assert.ok(manifest.includes('android:networkSecurityConfig="@xml/network_security_config"'));
+  assert.ok(manifest.includes('android:dataExtractionRules="@xml/data_extraction_rules"'));
   assert.ok(manifest.includes('android:theme="@style/Theme.MetroDeck"'));
+
+  const rules = fs.readFileSync(
+    path.join(overlayRoot, 'app/src/main/res/xml/data_extraction_rules.xml'),
+    'utf8'
+  );
+  assert.ok(rules.includes('<cloud-backup'));
+  assert.ok(rules.includes('<device-transfer>'));
+  assert.ok(rules.includes('<exclude domain="database"'));
+  assert.ok(rules.includes('<exclude domain="sharedpref"'));
+
+  const netSec = fs.readFileSync(
+    path.join(overlayRoot, 'app/src/main/res/xml/network_security_config.xml'),
+    'utf8'
+  );
+  assert.ok(netSec.includes('cleartextTrafficPermitted="false"'));
+  assert.ok(netSec.includes('ts.net'));
+  assert.ok(netSec.includes('netbird.cloud'));
 });
 
 test('proguard-rules.pro preserves @JavascriptInterface annotations and AndroidBridge under R8', () => {

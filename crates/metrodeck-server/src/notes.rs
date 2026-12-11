@@ -13,6 +13,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
+use ring::digest as ring_digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -491,7 +492,7 @@ fn validated_history_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(canon_hist)
 }
 
-fn history_file_for(root: &Path, rel_str: &str) -> Result<PathBuf, String> {
+fn legacy_history_file_for(root: &Path, rel_str: &str) -> Result<PathBuf, String> {
     let _ = validated_history_dir(root)?;
     let safe_key: String = rel_str
         .chars()
@@ -507,17 +508,77 @@ fn history_file_for(root: &Path, rel_str: &str) -> Result<PathBuf, String> {
     ensure_no_symlink_components(root, &rel_hist)
 }
 
+/// Collision-free per-note history file path (`<safe_key>__<sha256_8>.jsonl`) so paths like
+/// `a/b.md` and `a_b.md` never collide and corrupt each other's undo history.
+fn history_file_for(root: &Path, rel_str: &str) -> Result<PathBuf, String> {
+    let _ = validated_history_dir(root)?;
+    let safe_key: String = rel_str
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let digest = ring_digest::digest(&ring_digest::SHA256, rel_str.as_bytes());
+    let mut hash_hex = String::with_capacity(8);
+    for b in &digest.as_ref()[..4] {
+        hash_hex.push_str(&format!("{b:02x}"));
+    }
+    let rel_hist = Path::new(HISTORY_DIR_NAME).join(format!("{safe_key}__{hash_hex}.jsonl"));
+    ensure_no_symlink_components(root, &rel_hist)
+}
+
 fn load_versions(root: &Path, rel_str: &str) -> Vec<StoredVersion> {
-    let Ok(path) = history_file_for(root, rel_str) else {
-        return Vec::new();
-    };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+    let raw = match history_file_for(root, rel_str).and_then(|p| fs::read_to_string(p).map_err(|e| e.to_string())) {
+        Ok(s) => s,
+        Err(_) => {
+            // Backward-compatible fallback for pre-hash history files on disk
+            let Ok(legacy) = legacy_history_file_for(root, rel_str) else {
+                return Vec::new();
+            };
+            let Ok(s) = fs::read_to_string(legacy) else {
+                return Vec::new();
+            };
+            s
+        }
     };
     raw.lines()
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| serde_json::from_str::<StoredVersion>(l).ok())
         .collect()
+}
+
+fn remove_history_files_for(root: &Path, rel_str: &str) {
+    if let Ok(p) = history_file_for(root, rel_str) {
+        if p.is_file() {
+            let _ = fs::remove_file(p);
+        }
+    }
+    if let Ok(legacy) = legacy_history_file_for(root, rel_str) {
+        if legacy.is_file() {
+            let _ = fs::remove_file(legacy);
+        }
+    }
+}
+
+fn rename_history_files_for(root: &Path, old_rel: &str, new_rel: &str) {
+    if let (Ok(old_hist), Ok(new_hist)) = (history_file_for(root, old_rel), history_file_for(root, new_rel)) {
+        if old_hist.is_file() {
+            let _ = fs::rename(old_hist, new_hist);
+            return;
+        }
+    }
+    if let (Ok(old_legacy), Ok(new_hist)) = (
+        legacy_history_file_for(root, old_rel),
+        history_file_for(root, new_rel),
+    ) {
+        if old_legacy.is_file() {
+            let _ = fs::rename(old_legacy, new_hist);
+        }
+    }
 }
 
 fn save_versions(root: &Path, rel_str: &str, mut list: Vec<StoredVersion>) {
@@ -1161,46 +1222,132 @@ fn check_base_version(rel_str: &str, current: usize, base: Option<usize>) -> Res
     ))
 }
 
+/// Structured error for `write_note_with_meta_checked` so HTTP routes can return `409 Conflict`
+/// with the latest disk content and version number for automatic client 3-way merge.
+#[derive(Debug, Clone)]
+pub enum NoteWriteError {
+    Conflict {
+        rel_path: String,
+        current_version: usize,
+        base_version: usize,
+        current_content: String,
+        latest_author_label: Option<String>,
+        message: String,
+    },
+    Other(String),
+}
+
+impl NoteWriteError {
+    pub fn into_string(self) -> String {
+        match self {
+            NoteWriteError::Conflict { message, .. } => message,
+            NoteWriteError::Other(msg) => msg,
+        }
+    }
+}
+
+pub fn emit_notes_file_updated(
+    state: &AppState,
+    project_id: Option<&str>,
+    rel_path: &str,
+    version_count: usize,
+    author_kind: &str,
+) {
+    let _ = state.store.append_event(
+        "notes.file_updated",
+        Some(rel_path.to_string()),
+        project_id.map(str::to_string),
+        json!({
+            "project_id": project_id,
+            "rel_path": rel_path,
+            "version_count": version_count,
+            "author_kind": author_kind,
+        }),
+    );
+}
+
+pub fn emit_notes_tree_changed(
+    state: &AppState,
+    project_id: Option<&str>,
+    action: &str,
+    path: &str,
+    dest_path: Option<&str>,
+) {
+    let _ = state.store.append_event(
+        "notes.tree_changed",
+        Some(path.to_string()),
+        project_id.map(str::to_string),
+        json!({
+            "project_id": project_id,
+            "action": action,
+            "path": path,
+            "dest_path": dest_path,
+        }),
+    );
+}
+
 pub fn write_note_with_meta(
     state: &AppState,
     req: &WriteNoteRequest,
 ) -> Result<NoteFileResponse, String> {
-    let root = resolve_notes_root(state, req.project_id.as_deref())?;
+    write_note_with_meta_checked(state, req).map_err(NoteWriteError::into_string)
+}
+
+pub fn write_note_with_meta_checked(
+    state: &AppState,
+    req: &WriteNoteRequest,
+) -> Result<NoteFileResponse, NoteWriteError> {
+    let root = resolve_notes_root(state, req.project_id.as_deref()).map_err(NoteWriteError::Other)?;
     let canon_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let rel = sanitize_rel_path(&req.path, true)?;
+    let rel = sanitize_rel_path(&req.path, true).map_err(NoteWriteError::Other)?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    let full = ensure_no_symlink_components(&canon_root, &rel)?;
+    let full = ensure_no_symlink_components(&canon_root, &rel).map_err(NoteWriteError::Other)?;
     if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create parent folder: {e}"))?;
-        let canon_parent =
-            fs::canonicalize(parent).map_err(|e| format!("resolve parent folder: {e}"))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| NoteWriteError::Other(format!("create parent folder: {e}")))?;
+        let canon_parent = fs::canonicalize(parent)
+            .map_err(|e| NoteWriteError::Other(format!("resolve parent folder: {e}")))?;
         if !canon_parent.starts_with(&canon_root) {
-            return Err("note parent folder escapes vault root".into());
+            return Err(NoteWriteError::Other("note parent folder escapes vault root".into()));
         }
     }
     if let Ok(meta) = fs::symlink_metadata(&full) {
         if meta.file_type().is_symlink() {
-            return Err("refusing to write through symlink in notes vault".into());
+            return Err(NoteWriteError::Other(
+                "refusing to write through symlink in notes vault".into(),
+            ));
         }
     }
 
     // Preserve any prior external disk edit before applying this write
+    let mut disk_content = String::new();
     if full.is_file() {
         if let Ok(prev_disk) = fs::read_to_string(&full) {
             sync_external_disk_change(&canon_root, &rel_str, &prev_disk);
+            disk_content = prev_disk;
         }
     }
 
     // Optimistic concurrency: a caller that read, thought, then wrote must not clobber edits
     // made in between. Opt-in so existing callers keep working, but once a `base_version` is
-    // supplied a stale write fails loudly instead of silently losing the other author's text.
-    let current_version = current_note_version(&load_versions(&canon_root, &rel_str));
-    check_base_version(&rel_str, current_version, req.base_version)?;
+    // supplied a stale write fails with structured Conflict instead of silently losing text.
+    let existing_versions = load_versions(&canon_root, &rel_str);
+    let current_version = current_note_version(&existing_versions);
+    if let Err(message) = check_base_version(&rel_str, current_version, req.base_version) {
+        return Err(NoteWriteError::Conflict {
+            rel_path: rel_str,
+            current_version,
+            base_version: req.base_version.unwrap_or(0),
+            current_content: disk_content,
+            latest_author_label: existing_versions.last().map(|v| v.author_label.clone()),
+            message,
+        });
+    }
 
-    fs::write(&full, &req.content).map_err(|e| format!("write note: {e}"))?;
+    fs::write(&full, &req.content).map_err(|e| NoteWriteError::Other(format!("write note: {e}")))?;
     let canonical = fs::canonicalize(&full).unwrap_or(full);
     if !canonical.starts_with(&canon_root) {
-        return Err("note path escapes vault root".into());
+        return Err(NoteWriteError::Other("note path escapes vault root".into()));
     }
 
     let author_kind = req.author_kind.as_deref().unwrap_or("user");
@@ -1226,13 +1373,22 @@ pub fn write_note_with_meta(
         .and_then(|m| m.modified().ok())
         .map(DateTime::<Utc>::from);
 
+    let version_count = current_note_version(&versions);
+    emit_notes_file_updated(
+        state,
+        req.project_id.as_deref(),
+        &rel_str,
+        version_count,
+        author_kind,
+    );
+
     Ok(NoteFileResponse {
         rel_path: rel_str,
         abs_path: canonical.to_string_lossy().into_owned(),
         root_dir: root.to_string_lossy().into_owned(),
         content: req.content.clone(),
         updated_at,
-        version_count: current_note_version(&versions),
+        version_count,
         latest_author_kind: latest.map(|v| v.author_kind.clone()),
         latest_author_label: latest.map(|v| v.author_label.clone()),
     })
@@ -1391,13 +1547,16 @@ pub fn restore_note_version(
         .and_then(|m| m.modified().ok())
         .map(DateTime::<Utc>::from);
 
+    let version_count = current_note_version(&versions);
+    emit_notes_file_updated(state, req.project_id.as_deref(), &rel_str, version_count, "restore");
+
     Ok(NoteFileResponse {
         rel_path: rel_str,
         abs_path: canonical.to_string_lossy().into_owned(),
         root_dir: root.to_string_lossy().into_owned(),
         content: target.content,
         updated_at,
-        version_count: current_note_version(&versions),
+        version_count,
         latest_author_kind: latest.map(|v| v.author_kind.clone()),
         latest_author_label: latest.map(|v| v.author_label.clone()),
     })
@@ -1443,9 +1602,11 @@ pub fn create_folder(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    emit_notes_tree_changed(state, project_id, "create_folder", &rel_str, None);
     Ok(NoteTreeEntry {
         name,
-        rel_path: rel.to_string_lossy().replace('\\', "/"),
+        rel_path: rel_str,
         abs_path: canonical.to_string_lossy().into_owned(),
         kind: "folder".into(),
         updated_at: Some(Utc::now()),
@@ -1471,13 +1632,22 @@ pub fn delete_entry(
     if !canonical.starts_with(&canon_root) || canonical == canon_root {
         return Err("cannot delete vault root or outside vault".into());
     }
-    if meta.is_dir() {
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let is_dir = meta.is_dir();
+    if is_dir {
+        let mut nested_before: Vec<NoteTreeEntry> = Vec::new();
+        scan_notes_recursive(&canon_root, &canonical, 0, &mut nested_before);
         fs::remove_dir_all(&canonical).map_err(|e| format!("remove folder: {e}"))?;
+        for item in nested_before {
+            if item.kind == "file" {
+                remove_history_files_for(&canon_root, &item.rel_path);
+            }
+        }
     } else {
         fs::remove_file(&canonical).map_err(|e| format!("remove note: {e}"))?;
-        // If deleting a spec/board (not a .context file itself), also remove its twin .context file if present.
+        remove_history_files_for(&canon_root, &rel_str);
+        // If deleting a spec/board (not a .context file itself), also remove its twin .context file & history if present.
         if !is_context_path(&rel) {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
             if let Ok(ctx_rel_str) = context_path_for_spec(&rel_str) {
                 if let Ok(ctx_full) = ensure_no_symlink_components(&canon_root, Path::new(&ctx_rel_str)) {
                     if let Ok(ctx_meta) = fs::symlink_metadata(&ctx_full) {
@@ -1486,9 +1656,12 @@ pub fn delete_entry(
                         }
                     }
                 }
+                remove_history_files_for(&canon_root, &ctx_rel_str);
             }
         }
     }
+    let _ = crate::specflow::sync_specflow_on_note_delete(&canon_root, &rel_str, is_dir);
+    emit_notes_tree_changed(state, project_id, "delete", &rel_str, None);
     Ok(())
 }
 
@@ -1566,33 +1739,19 @@ fn move_entry_in_root(
     fs::rename(&from_canon, &dest_full).map_err(|e| format!("move entry: {e}"))?;
     let dest_canon = fs::canonicalize(&dest_full).unwrap_or(dest_full);
 
-    // Migrate .history/*.jsonl files
+    // Migrate .history/*.jsonl files (handling both hashed and legacy filenames)
     if is_dir {
         let old_prefix = format!("{from_str}/");
         for item in nested_before {
             if item.kind == "file" {
                 if let Some(suffix) = item.rel_path.strip_prefix(&old_prefix) {
                     let new_rel = format!("{dest_rel_str}/{suffix}");
-                    if let (Ok(old_hist), Ok(new_hist)) = (
-                        history_file_for(root, &item.rel_path),
-                        history_file_for(root, &new_rel),
-                    ) {
-                        if old_hist.is_file() {
-                            let _ = fs::rename(old_hist, new_hist);
-                        }
-                    }
+                    rename_history_files_for(root, &item.rel_path, &new_rel);
                 }
             }
         }
     } else {
-        if let (Ok(old_hist), Ok(new_hist)) = (
-            history_file_for(root, &from_str),
-            history_file_for(root, &dest_rel_str),
-        ) {
-            if old_hist.is_file() {
-                let _ = fs::rename(old_hist, new_hist);
-            }
-        }
+        rename_history_files_for(root, &from_str, &dest_rel_str);
         // If moving a spec/board (not a .context file itself), also move its twin .context file + history.
         if !is_context_path(&from_rel) {
             if let (Ok(old_ctx_rel), Ok(new_ctx_rel)) = (
@@ -1609,14 +1768,7 @@ fn move_entry_in_root(
                                 let _ = fs::create_dir_all(parent);
                             }
                             if fs::rename(&old_ctx_full, &new_ctx_full).is_ok() {
-                                if let (Ok(old_ctx_hist), Ok(new_ctx_hist)) = (
-                                    history_file_for(root, &old_ctx_rel),
-                                    history_file_for(root, &new_ctx_rel),
-                                ) {
-                                    if old_ctx_hist.is_file() {
-                                        let _ = fs::rename(old_ctx_hist, new_ctx_hist);
-                                    }
-                                }
+                                rename_history_files_for(root, &old_ctx_rel, &new_ctx_rel);
                             }
                         }
                     }
@@ -1624,6 +1776,9 @@ fn move_entry_in_root(
             }
         }
     }
+
+    // Keep `.specflow/state.json` spec metadata & comment threads aligned across file/folder moves
+    let _ = crate::specflow::sync_specflow_on_note_move(&canon_root, &from_str, &dest_rel_str, is_dir);
 
     let updated_at = fs::metadata(&dest_canon)
         .ok()
@@ -1644,7 +1799,15 @@ pub fn move_entry(
     req: &MoveNoteEntryRequest,
 ) -> Result<NoteTreeEntry, String> {
     let root = resolve_notes_root(state, req.project_id.as_deref())?;
-    move_entry_in_root(&root, &req.from_path, &req.to_folder)
+    let entry = move_entry_in_root(&root, &req.from_path, &req.to_folder)?;
+    emit_notes_tree_changed(
+        state,
+        req.project_id.as_deref(),
+        "move",
+        &req.from_path,
+        Some(&entry.rel_path),
+    );
+    Ok(entry)
 }
 
 /// Flip a Markdown checklist line matching `needle` (`- [ ]` <-> `- [x]`) directly on disk.
@@ -2584,6 +2747,153 @@ mod tests {
             assert!(history_file_for(&sym_root, "Spec.md").is_err());
             let _ = fs::remove_dir_all(&outside);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn history_filenames_do_not_collide_and_legacy_fallback_reads() {
+        let tmp = std::env::temp_dir().join(format!("ae_notes_hist_hash_{}", Uuid::now_v7()));
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+
+        let p_slash = history_file_for(&root, "a/b.md").unwrap();
+        let p_under = history_file_for(&root, "a_b.md").unwrap();
+        assert_ne!(p_slash, p_under, "a/b.md and a_b.md must not share a history file");
+
+        record_version(&root, "a/b.md", "from slash", "user", "You", None, None, None, false);
+        record_version(&root, "a_b.md", "from underscore", "user", "You", None, None, None, false);
+        assert_eq!(load_versions(&root, "a/b.md").last().unwrap().content, "from slash");
+        assert_eq!(load_versions(&root, "a_b.md").last().unwrap().content, "from underscore");
+
+        // Legacy `{safe_key}.jsonl` file is still readable transparently
+        let legacy_path = root.join(".history").join("legacy_note.md.jsonl");
+        let legacy_ver = StoredVersion {
+            version: 1,
+            version_id: "v_legacy0001".into(),
+            rel_path: "legacy/note.md".into(),
+            created_at: Utc::now(),
+            author_kind: "user".into(),
+            author_label: "You".into(),
+            session_id: None,
+            runtime: None,
+            summary: "Legacy".into(),
+            added_lines: 1,
+            removed_lines: 0,
+            content: "legacy body".into(),
+        };
+        fs::write(&legacy_path, format!("{}\n", serde_json::to_string(&legacy_ver).unwrap())).unwrap();
+        let loaded = load_versions(&root, "legacy/note.md");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].content, "legacy body");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_note_checked_detects_stale_base_version_and_move_delete_sync_specflow() {
+        let tmp = std::env::temp_dir().join(format!("ae_notes_occ_sf_{}", Uuid::now_v7()));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        let v1 = write_note_with_meta_checked(
+            &state,
+            &WriteNoteRequest {
+                project_id: None,
+                path: "Spec.md".into(),
+                content: "# Spec\n- [ ] Task A".into(),
+                author_kind: Some("user".into()),
+                author_label: Some("You".into()),
+                session_id: None,
+                runtime: None,
+                summary: None,
+                base_version: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(v1.version_count, 1);
+
+        let v2 = write_note_with_meta_checked(
+            &state,
+            &WriteNoteRequest {
+                project_id: None,
+                path: "Spec.md".into(),
+                content: "# Spec\n- [x] Task A".into(),
+                author_kind: Some("session".into()),
+                author_label: Some("agent-1".into()),
+                session_id: None,
+                runtime: None,
+                summary: None,
+                base_version: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(v2.version_count, 2);
+
+        // Stale base_version=1 must return NoteWriteError::Conflict with latest content & version=2
+        let err = write_note_with_meta_checked(
+            &state,
+            &WriteNoteRequest {
+                project_id: None,
+                path: "Spec.md".into(),
+                content: "# Spec\n- [ ] Task A\n- [ ] Task B".into(),
+                author_kind: Some("user".into()),
+                author_label: Some("Mobile".into()),
+                session_id: None,
+                runtime: None,
+                summary: None,
+                base_version: Some(1),
+            },
+        )
+        .unwrap_err();
+        match err {
+            NoteWriteError::Conflict {
+                current_version,
+                current_content,
+                ..
+            } => {
+                assert_eq!(current_version, 2);
+                assert_eq!(current_content, "# Spec\n- [x] Task A");
+            }
+            NoteWriteError::Other(msg) => panic!("expected Conflict, got Other({msg})"),
+        }
+
+        // Attach SpecFlow metadata to Spec.md, then move it into archive/ and verify state.json follows
+        let mut sf = crate::specflow::SpecFlowState::default();
+        let mut meta = crate::specflow::SpecFlowSpecMeta::default();
+        meta.status = "ready_review".into();
+        sf.specs.insert("Spec.md".into(), meta);
+        crate::specflow::save_specflow_state(&state, None, sf).unwrap();
+
+        create_folder(&state, None, "archive").unwrap();
+        let moved = move_entry(
+            &state,
+            &MoveNoteEntryRequest {
+                project_id: None,
+                from_path: "Spec.md".into(),
+                to_folder: "archive".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(moved.rel_path, "archive/Spec.md");
+        let (_, sf_after_move) = crate::specflow::load_specflow_state(&state, None).unwrap();
+        assert!(!sf_after_move.specs.contains_key("Spec.md"));
+        assert_eq!(
+            sf_after_move.specs.get("archive/Spec.md").map(|m| m.status.as_str()),
+            Some("ready_review")
+        );
+
+        // Deleting archive/Spec.md removes its entry from SpecFlow state as well
+        delete_entry(&state, None, "archive/Spec.md").unwrap();
+        let (_, sf_after_del) = crate::specflow::load_specflow_state(&state, None).unwrap();
+        assert!(!sf_after_del.specs.contains_key("archive/Spec.md"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

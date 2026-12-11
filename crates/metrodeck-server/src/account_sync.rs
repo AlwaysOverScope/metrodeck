@@ -878,12 +878,17 @@ fn urlencoding_minimal(s: &str) -> String {
 }
 
 fn collect_project_notes_for_bundle(
+    state: &AppState,
     projects: &[metrodeck_protocol::Project],
-) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+) -> (
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, chrono::DateTime<Utc>>>,
+) {
     fn walk(
         base: &std::path::Path,
         dir: &std::path::Path,
         out: &mut std::collections::BTreeMap<String, String>,
+        meta_out: &mut std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
     ) {
         let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
             return;
@@ -908,12 +913,12 @@ fn collect_project_notes_for_bundle(
                 continue;
             }
             if meta.is_dir() {
-                walk(base, &path, out);
+                walk(base, &path, out, meta_out);
             } else if meta.is_file() {
                 let low = name_str.to_lowercase();
                 let max_bytes = if low.ends_with(".board.json") || low.ends_with(".context") {
                     512 * 1024
-                } else if low.ends_with(".md") {
+                } else if low.ends_with(".md") || low.ends_with(".txt") {
                     256 * 1024
                 } else {
                     0
@@ -926,7 +931,10 @@ fn collect_project_notes_for_bundle(
                         {
                             if let Ok(rel) = path.strip_prefix(base) {
                                 let rel_key = rel.to_string_lossy().replace('\\', "/");
-                                out.insert(rel_key, text);
+                                out.insert(rel_key.clone(), text);
+                                if let Ok(mtime) = meta.modified() {
+                                    meta_out.insert(rel_key, chrono::DateTime::<Utc>::from(mtime));
+                                }
                             }
                         }
                     }
@@ -936,46 +944,61 @@ fn collect_project_notes_for_bundle(
     }
 
     let mut by_project = std::collections::BTreeMap::new();
+    let mut meta_by_project = std::collections::BTreeMap::new();
     for proj in projects {
-        if let Some(ws) = proj.workspace_seed.as_deref() {
-            let notes_dir = std::path::Path::new(ws).join(".metrodeck").join("notes");
-            if notes_dir.is_dir() {
-                let mut proj_notes = std::collections::BTreeMap::new();
-                walk(&notes_dir, &notes_dir, &mut proj_notes);
-                // Explicitly include versioned SpecFlow state (`.specflow/state.json`) when secret-clean & non-symlink
-                let sf_dir = notes_dir.join(".specflow");
-                let sf_file = sf_dir.join("state.json");
-                let sf_dir_ok = std::fs::symlink_metadata(&sf_dir)
-                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                    .unwrap_or(false);
-                let sf_file_ok = std::fs::symlink_metadata(&sf_file)
-                    .map(|m| m.is_file() && !m.file_type().is_symlink())
-                    .unwrap_or(false);
-                if sf_dir_ok && sf_file_ok {
-                    if let Ok(text) = std::fs::read_to_string(&sf_file) {
-                        if text.len() <= 512 * 1024
-                            && crate::storage_sync::scan_for_secrets(&text).is_ok()
-                        {
-                            proj_notes.insert(
+        let notes_dir = if let Some(ws) = proj.workspace_seed.as_deref() {
+            std::path::Path::new(ws).join(".metrodeck").join("notes")
+        } else {
+            crate::notes::notes_root_path(state, Some(&proj.id))
+        };
+        if notes_dir.is_dir() {
+            let mut proj_notes = std::collections::BTreeMap::new();
+            let mut proj_meta = std::collections::BTreeMap::new();
+            walk(&notes_dir, &notes_dir, &mut proj_notes, &mut proj_meta);
+            // Explicitly include versioned SpecFlow state (`.specflow/state.json`) when secret-clean & non-symlink
+            let sf_dir = notes_dir.join(".specflow");
+            let sf_file = sf_dir.join("state.json");
+            let sf_dir_ok = std::fs::symlink_metadata(&sf_dir)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            let sf_file_meta = std::fs::symlink_metadata(&sf_file).ok();
+            let sf_file_ok = sf_file_meta
+                .as_ref()
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if sf_dir_ok && sf_file_ok {
+                if let Ok(text) = std::fs::read_to_string(&sf_file) {
+                    if text.len() <= 512 * 1024
+                        && crate::storage_sync::scan_for_secrets(&text).is_ok()
+                    {
+                        proj_notes.insert(
+                            crate::specflow::SPECFLOW_STATE_REL_PATH.to_string(),
+                            text,
+                        );
+                        if let Some(Ok(mtime)) = sf_file_meta.map(|m| m.modified()) {
+                            proj_meta.insert(
                                 crate::specflow::SPECFLOW_STATE_REL_PATH.to_string(),
-                                text,
+                                chrono::DateTime::<Utc>::from(mtime),
                             );
                         }
                     }
                 }
-                if !proj_notes.is_empty() {
-                    by_project.insert(proj.id.clone(), proj_notes);
+            }
+            if !proj_notes.is_empty() {
+                by_project.insert(proj.id.clone(), proj_notes);
+                if !proj_meta.is_empty() {
+                    meta_by_project.insert(proj.id.clone(), proj_meta);
                 }
             }
         }
     }
-    by_project
+    (by_project, meta_by_project)
 }
 
 pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> SetupSyncBundle {
     let projects = state.store.list_projects().unwrap_or_default();
     let tasks = state.store.list_tasks(None).unwrap_or_default();
-    let notes = collect_project_notes_for_bundle(&projects);
+    let (notes, note_meta) = collect_project_notes_for_bundle(state, &projects);
     let managed_infras = state
         .store
         .list_managed_infras()
@@ -1037,6 +1060,7 @@ pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> 
         extensions,
         tasks,
         notes,
+        note_meta,
         secrets,
         integrations,
         tombstones,

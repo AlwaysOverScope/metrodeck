@@ -6026,6 +6026,7 @@ mod tests {
             extensions: vec![],
             tasks: vec![],
             notes: Default::default(),
+            note_meta: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: Default::default(),

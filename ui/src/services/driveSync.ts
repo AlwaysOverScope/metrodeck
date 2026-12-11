@@ -4,6 +4,7 @@ import {
   DesktopNotSetUpError,
   fetchGoogleDriveSyncBundle,
   isSafeBearerEndpoint,
+  transportAwareFetch,
 } from './endpointRace';
 import { durableStorage } from './storage';
 
@@ -32,6 +33,12 @@ let lastCloudRefreshOutcome: CloudRefreshOutcome = 'ok';
 
 export function getLastCloudRefreshOutcome(): CloudRefreshOutcome {
   return lastCloudRefreshOutcome;
+}
+
+export function markCloudRefreshTransientError(): void {
+  if (lastCloudRefreshOutcome !== 'revoked') {
+    lastCloudRefreshOutcome = 'transient_error';
+  }
 }
 
 /**
@@ -235,11 +242,14 @@ export async function refreshDeviceSession(
   if (existingFlight) return existingFlight;
 
   const task = (async (): Promise<DeviceSessionRecord | null> => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const ctrl = new AbortController();
-        const tid = setTimeout(() => ctrl.abort(), 12_000);
-        const resp = await fetch(`${base}/api/v1/auth/device-session/refresh`, {
+    // Single-use rotating refresh tokens (`mdk_dr_`) MUST NOT be blindly retried after a
+    // post-send transport drop (replaying a rotated token triggers family reuse revocation).
+    try {
+      const ctrl = new AbortController();
+      const tid = setTimeout(() => ctrl.abort(), 12_000);
+      const resp = await transportAwareFetch(
+        `${base}/api/v1/auth/device-session/refresh`,
+        {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -250,52 +260,52 @@ export async function refreshDeviceSession(
             client_id: clientId || current.clientId,
           }),
           signal: ctrl.signal,
-        }).finally(() => clearTimeout(tid));
-        if (resp.status === 401 || resp.status === 403) {
+        },
+        12_000
+      ).finally(() => clearTimeout(tid));
+      if (resp.status === 401 || resp.status === 403) {
+        // Guard against station Wi-Fi captive portals returning HTML 401/403: only clear the
+        // 30-day device session when the response is a genuine JSON auth rejection from MetroDeck.
+        const ct = resp.headers.get('content-type') || '';
+        const errBody = ct.includes('json')
+          ? ((await resp.json().catch(() => null)) as { ok?: boolean; error?: string } | null)
+          : null;
+        if (errBody && (errBody.ok === false || typeof errBody.error === 'string')) {
           clearDeviceSession(base);
-          return null;
-        }
-        if (!resp.ok) {
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 900));
-            continue;
-          }
-          return null;
-        }
-        const data = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          session_id?: string;
-          access_token?: string;
-          refresh_token?: string;
-          expires_in?: number;
-          refresh_expires_in?: number;
-          expires_at?: number;
-          refresh_expires_at?: number;
-        } | null;
-        if (!data?.ok || !data.access_token || !data.refresh_token) return null;
-        const ts = Date.now();
-        const next: DeviceSessionRecord = {
-          serverOrigin: origin,
-          sessionId: data.session_id || current.sessionId,
-          accessToken: data.access_token,
-          refreshToken: data.refresh_token,
-          accessExpiresAt: data.expires_at ? data.expires_at * 1000 : ts + (data.expires_in ?? 86400) * 1000,
-          refreshExpiresAt: data.refresh_expires_at
-            ? data.refresh_expires_at * 1000
-            : ts + (data.refresh_expires_in ?? 30 * 86400) * 1000,
-          clientId: clientId || current.clientId,
-        };
-        saveDeviceSession(base, next);
-        return next;
-      } catch {
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 900));
-          continue;
         }
         return null;
       }
+      if (!resp.ok) {
+        return null;
+      }
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        session_id?: string;
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        refresh_expires_in?: number;
+        expires_at?: number;
+        refresh_expires_at?: number;
+      } | null;
+      if (!data?.ok || !data.access_token || !data.refresh_token) return null;
+      const ts = Date.now();
+      const next: DeviceSessionRecord = {
+        serverOrigin: origin,
+        sessionId: data.session_id || current.sessionId,
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token,
+        accessExpiresAt: data.expires_at ? data.expires_at * 1000 : ts + (data.expires_in ?? 86400) * 1000,
+        refreshExpiresAt: data.refresh_expires_at
+          ? data.refresh_expires_at * 1000
+          : ts + (data.refresh_expires_in ?? 30 * 86400) * 1000,
+        clientId: clientId || current.clientId,
+      };
+      saveDeviceSession(base, next);
+      return next;
+    } catch {
+      return null;
     }
-    return null;
   })().finally(() => {
     deviceRefreshInFlight.delete(origin);
   });

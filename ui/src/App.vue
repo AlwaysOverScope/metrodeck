@@ -61,9 +61,11 @@ import {
   createInitialCloudBundle,
   fetchGoogleUserInfo,
   getFreshCloudSession,
+  hydrateAuthSessionsFromDurableStorage,
   pullDriveBundleDirect,
   pushDriveBundleDirect,
 } from '@/services/driveSync';
+import { durableStorage } from '@/services/storage';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -78,9 +80,11 @@ const isMobileShell = computed(
     viewportWidth.value <= 959
 );
 
-// Synchronous gate on Android: never flash the main UI before signing in / pairing
+// Synchronous gate on Android: never flash the main UI before signing in / pairing,
+// EXCEPT while checking IndexedDB backup recovery (handles WebView localStorage eviction offline).
+const recoveringMobileSession = ref(isAndroidNativeApp() && !settings.setupComplete);
 const needsMobileLogin = computed(
-  () => isAndroidNativeApp() && !settings.setupComplete
+  () => isAndroidNativeApp() && !settings.setupComplete && !recoveringMobileSession.value
 );
 
 function handleResize() {
@@ -543,7 +547,7 @@ onMounted(async () => {
       // Let active views close open modals/sheets/popovers via synthetic Escape first
       const modalOpen = Boolean(
         document.querySelector(
-          '.ae-modal-backdrop, .modal-backdrop, .fab-backdrop, .drawer-scrim, .ctx-backdrop, .sheet-backdrop, .t3-lightbox, .ae-scrim, .more-backdrop, .plist-popover, .mobile-rail-scrim, .mobile-project-modal-backdrop, .vault-mobile-scrim, .runs-mobile-scrim'
+          '.ae-modal-backdrop, .modal-backdrop, .fab-backdrop, .drawer-scrim, .ctx-backdrop, .sheet-backdrop, .t3-lightbox, .ae-scrim, .more-backdrop, .plist-popover, .mobile-rail-scrim, .mobile-project-modal-backdrop, .vault-mobile-scrim, .runs-mobile-scrim, .sf-backdrop, .sf-modal-overlay'
         )
       );
       if (modalOpen) {
@@ -1045,6 +1049,28 @@ onMounted(async () => {
       await router.replace('/');
     })();
   });
+
+  // Recover from Android WebView localStorage eviction using IndexedDB auth + connection backup
+  // BEFORE locking onto `<MobileConnectView />` so subway-tunnel cold starts stay signed in.
+  if (recoveringMobileSession.value) {
+    try {
+      const [connBackup, restoredCloud] = await Promise.all([
+        durableStorage.loadMobileConnectionBackup().catch(() => null),
+        hydrateAuthSessionsFromDurableStorage().catch(() => null),
+      ]);
+      if (connBackup?.setupComplete || restoredCloud) {
+        if (connBackup?.serverUrl) {
+          settings.setServerUrl(connBackup.serverUrl);
+        }
+        if (connBackup?.activeProjectId && !settings.activeProjectId) {
+          settings.activeProjectId = connBackup.activeProjectId;
+        }
+        settings.setupComplete = true;
+      }
+    } finally {
+      recoveringMobileSession.value = false;
+    }
+  }
 
   if (!needsMobileLogin.value) {
     await app.init();

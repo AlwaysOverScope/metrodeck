@@ -693,12 +693,12 @@ watch(
   cursor: default;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 959px) {
   .sf-hist-drawer {
     position: fixed;
-    top: 0;
+    top: calc(50px + var(--ae-safe-top, 0px));
     right: 0;
-    bottom: 0;
+    bottom: calc(var(--ae-bottom-nav-height, 58px) + var(--ae-safe-bottom, 0px));
     z-index: 45;
     box-shadow: -8px 0 28px rgba(0, 0, 0, 0.45);
   }

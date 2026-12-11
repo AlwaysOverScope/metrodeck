@@ -126,12 +126,13 @@ import type {
   SpecFlowState,
   SpecFlowStateResponse,
 } from '@/types/specflow';
-import { isSafeBearerEndpoint } from './endpointRace';
+import { isSafeBearerEndpoint, transportAwareFetch } from './endpointRace';
 
 export class ApiHttpError extends Error {
   constructor(
     public readonly status: number,
-    message: string
+    message: string,
+    public readonly payload?: Record<string, unknown>
   ) {
     super(message);
     this.name = 'ApiHttpError';
@@ -177,7 +178,7 @@ export class AeApiClient {
     }
     const tid = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await fetch(url, { ...init, signal: controller.signal });
+      return await transportAwareFetch(url, { ...init, signal: controller.signal }, timeoutMs);
     } finally {
       clearTimeout(tid);
       if (outerSignal) {
@@ -220,13 +221,17 @@ export class AeApiClient {
     }
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
+      let payload: Record<string, unknown> | undefined;
       try {
-        const body = (await resp.json()) as { error?: string };
-        if (body?.error) msg = body.error;
+        const body = (await resp.json()) as Record<string, unknown>;
+        if (body && typeof body === 'object') {
+          payload = body;
+          if (typeof body.error === 'string' && body.error) msg = body.error;
+        }
       } catch {
         // ignore parse failure
       }
-      throw new ApiHttpError(resp.status, msg);
+      throw new ApiHttpError(resp.status, msg, payload);
     }
     return (await resp.json()) as T;
   }
@@ -996,15 +1001,20 @@ export class AeApiClient {
   async notesWriteFile(
     path: string,
     content: string,
-    projectId?: string | null
+    projectId?: string | null,
+    baseVersion?: number | null
   ): Promise<NoteFileResponse> {
+    const payload: Record<string, unknown> = {
+      project_id: projectId || null,
+      path,
+      content,
+    };
+    if (typeof baseVersion === 'number' && Number.isFinite(baseVersion)) {
+      payload.base_version = baseVersion;
+    }
     return this.request<NoteFileResponse>('/api/v1/notes/file', {
       method: 'PUT',
-      body: JSON.stringify({
-        project_id: projectId || null,
-        path,
-        content,
-      }),
+      body: JSON.stringify(payload),
     });
   }
 
@@ -1025,33 +1035,44 @@ export class AeApiClient {
 
   async putSpecFlowState(
     state: SpecFlowState,
-    projectId?: string | null
+    projectId?: string | null,
+    baseRevision?: number | null
   ): Promise<SpecFlowStateResponse> {
+    const payload: Record<string, unknown> = {
+      project_id: projectId || null,
+      state,
+    };
+    if (typeof baseRevision === 'number' && Number.isFinite(baseRevision)) {
+      payload.base_revision = baseRevision;
+    }
     return this.request<SpecFlowStateResponse>('/api/v1/specflow/state', {
       method: 'PUT',
-      body: JSON.stringify({
-        project_id: projectId || null,
-        state,
-      }),
+      body: JSON.stringify(payload),
     });
   }
 
   async mutateSpecFlowComment(
     req: SpecFlowCommentMutationRequest
-  ): Promise<{ ok: boolean; comment: SpecFlowCommentCard }> {
-    return this.request<{ ok: boolean; comment: SpecFlowCommentCard }>('/api/v1/specflow/comments', {
-      method: 'POST',
-      body: JSON.stringify(req),
-    });
+  ): Promise<{ ok: boolean; comment: SpecFlowCommentCard; revision?: number }> {
+    return this.request<{ ok: boolean; comment: SpecFlowCommentCard; revision?: number }>(
+      '/api/v1/specflow/comments',
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      }
+    );
   }
 
   async saveSpecFlowMemory(
     req: SpecFlowMemorySaveRequest
-  ): Promise<{ ok: boolean; memory: SpecFlowDomainMemory }> {
-    return this.request<{ ok: boolean; memory: SpecFlowDomainMemory }>('/api/v1/specflow/memory', {
-      method: 'POST',
-      body: JSON.stringify(req),
-    });
+  ): Promise<{ ok: boolean; memory: SpecFlowDomainMemory; revision?: number }> {
+    return this.request<{ ok: boolean; memory: SpecFlowDomainMemory; revision?: number }>(
+      '/api/v1/specflow/memory',
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      }
+    );
   }
 
   async getSpecFlowContext(

@@ -140,17 +140,21 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
         write_checked_file(&pdir.join("tasks.json"), &tasks_json)?;
         count += 1;
 
-        // Copy markdown notes from `<workspace>/.metrodeck/notes/` if present (rejecting symlinks & escapes)
-        if let Some(ws) = proj.workspace_seed.as_deref() {
+        // Copy notes/boards/contexts/SpecFlow state from workspace or fallback notes root (rejecting symlinks & escapes)
+        let src_notes_opt = if let Some(ws) = proj.workspace_seed.as_deref() {
             if crate::routes::api::validate_workspace_seed(state, ws).is_ok() {
-                let ws_path = Path::new(ws);
-                if let Ok(canon_proj) = std::fs::canonicalize(ws_path) {
-                    if let Ok(src_notes) = crate::notes::validate_project_notes_root(&canon_proj) {
-                        if src_notes.is_dir() {
-                            count += copy_markdown_notes_checked(&src_notes, &pdir.join("notes"))?;
-                        }
-                    }
-                }
+                std::fs::canonicalize(Path::new(ws))
+                    .ok()
+                    .and_then(|canon_proj| crate::notes::validate_project_notes_root(&canon_proj).ok())
+            } else {
+                None
+            }
+        } else {
+            Some(crate::notes::notes_root_path(state, Some(&proj.id)))
+        };
+        if let Some(src_notes) = src_notes_opt {
+            if src_notes.is_dir() {
+                count += copy_markdown_notes_checked(&src_notes, &pdir.join("notes"))?;
             }
         }
     }
@@ -289,7 +293,11 @@ fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> 
                 written += walk_non_hidden(&path, &dst.join(&name))?;
             } else if meta.is_file() {
                 let low = name_str.to_lowercase();
-                if low.ends_with(".md") || low.ends_with(".context") || low.ends_with(".board.json") {
+                if low.ends_with(".md")
+                    || low.ends_with(".txt")
+                    || low.ends_with(".context")
+                    || low.ends_with(".board.json")
+                {
                     if let Ok(text) = std::fs::read_to_string(&path) {
                         write_checked_file(&dst.join(&name), &text)?;
                         written += 1;
@@ -319,6 +327,72 @@ fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> 
     }
 
     Ok(written)
+}
+
+fn restore_portable_notes_dir(src_notes: &Path, dst_notes_root: &Path) -> Result<usize, String> {
+    fn walk_restore(base: &Path, dir: &Path, dst_root: &Path) -> Result<usize, String> {
+        let mut restored = 0usize;
+        if let Ok(dir_meta) = std::fs::symlink_metadata(dir) {
+            if dir_meta.file_type().is_symlink() {
+                return Ok(0);
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(0);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if name_str.starts_with('.') && name_str != ".specflow" {
+                    continue;
+                }
+                restored += walk_restore(base, &path, dst_root)?;
+            } else if meta.is_file() {
+                let Ok(rel) = path.strip_prefix(base) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if !crate::specflow::is_syncable_notes_rel_path(&rel_str) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                if scan_for_secrets(&text).is_err() {
+                    continue;
+                }
+                let Ok(target) = crate::notes::ensure_no_symlink_components(dst_root, Path::new(&rel_str)) else {
+                    continue;
+                };
+                if rel_str == crate::specflow::SPECFLOW_STATE_REL_PATH {
+                    let local_raw = std::fs::read_to_string(&target).ok();
+                    if let Ok(Some(merged)) =
+                        crate::specflow::merge_specflow_state_json(local_raw.as_deref(), &text)
+                    {
+                        if write_checked_file(&target, &merged).is_ok() {
+                            restored += 1;
+                        }
+                    }
+                    continue;
+                }
+                if write_checked_file(&target, &text).is_ok() {
+                    restored += 1;
+                }
+            }
+        }
+        Ok(restored)
+    }
+
+    let canon_dst = std::fs::canonicalize(dst_notes_root).unwrap_or_else(|_| dst_notes_root.to_path_buf());
+    walk_restore(src_notes, src_notes, &canon_dst)
 }
 
 /// Validate and harden an imported/synced extension package before persisting locally.
@@ -399,6 +473,7 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
             if !pdir.is_dir() {
                 continue;
             }
+            let mut restored_project_id: Option<String> = None;
             let pfile = pdir.join("project.json");
             if let Ok(raw) = std::fs::read_to_string(&pfile) {
                 if let Ok(mut proj) = serde_json::from_str::<Project>(&raw) {
@@ -412,12 +487,22 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
                             proj.metadata.remove("git_local_path");
                         }
                     }
+                    restored_project_id = Some(proj.id.clone());
                     if state.store.get_project(&proj.id).is_ok() {
                         let _ = state.store.update_project(proj);
                     } else {
                         let _ = state.store.create_project(proj);
                     }
                     restored_projects += 1;
+                }
+            }
+            // Restore project notes, canvases, contexts, and SpecFlow state from `projects/<id>/notes/`
+            let notes_src = pdir.join("notes");
+            if notes_src.is_dir() {
+                if let Some(ref pid) = restored_project_id {
+                    if let Ok(dst_notes_root) = crate::notes::resolve_notes_root(state, Some(pid)) {
+                        let _ = restore_portable_notes_dir(&notes_src, &dst_notes_root);
+                    }
                 }
             }
             let tfile = pdir.join("tasks.json");
@@ -1101,33 +1186,40 @@ pub fn merge_remote_sync_bundle(
     }
     state.integrations.reconcile_restored_vault_integrations();
 
-    // 7. Merge Markdown Notes into project workspaces (guarded against path traversal, symlinks & secret leaks)
+    // 7. Merge Markdown Notes, Canvases, Contexts, and SpecFlow state into project vaults
+    //    (supporting both workspace_seed projects and fallback data_dir vaults, guarded against
+    //    path traversal, symlinks, secret leaks, and stale bundle overwrites).
     for (proj_id, proj_notes) in remote.notes {
         let Ok(proj) = state.store.get_project(&proj_id) else {
             continue;
         };
-        let Some(ws) = proj.workspace_seed.as_deref() else {
-            continue;
+        let canon_notes_root = if let Some(ws) = proj.workspace_seed.as_deref() {
+            if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
+                continue;
+            }
+            let Ok(canon_proj) = std::fs::canonicalize(Path::new(ws)) else {
+                continue;
+            };
+            let Ok(notes_root) = crate::notes::validate_project_notes_root(&canon_proj) else {
+                continue;
+            };
+            if !notes_root.exists() && std::fs::create_dir_all(&notes_root).is_err() {
+                continue;
+            }
+            let Ok(canon_nr) = std::fs::canonicalize(&notes_root) else {
+                continue;
+            };
+            if !canon_nr.starts_with(&canon_proj) {
+                continue;
+            }
+            canon_nr
+        } else {
+            let Ok(nr) = crate::notes::resolve_notes_root(state, Some(&proj_id)) else {
+                continue;
+            };
+            nr
         };
-        if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
-            continue;
-        }
-        let ws_path = Path::new(ws);
-        let Ok(canon_proj) = std::fs::canonicalize(ws_path) else {
-            continue;
-        };
-        let Ok(notes_root) = crate::notes::validate_project_notes_root(&canon_proj) else {
-            continue;
-        };
-        if !notes_root.exists() && std::fs::create_dir_all(&notes_root).is_err() {
-            continue;
-        }
-        let Ok(canon_notes_root) = std::fs::canonicalize(&notes_root) else {
-            continue;
-        };
-        if !canon_notes_root.starts_with(&canon_proj) {
-            continue;
-        }
+        let proj_note_meta = remote.note_meta.get(&proj_id);
         for (rel_path, content) in proj_notes {
             let trimmed = rel_path.trim().trim_start_matches('/');
             if !crate::specflow::is_syncable_notes_rel_path(trimmed) {
@@ -1157,15 +1249,45 @@ pub fn merge_remote_sync_bundle(
                 }
                 continue;
             }
+            // Skip identical content so unchanged files never create noisy history entries
+            if let Ok(existing_text) = std::fs::read_to_string(&target) {
+                if existing_text == content {
+                    continue;
+                }
+            }
+            // Prefer per-file modification timestamp from `note_meta`; fall back to bundle
+            // `exported_at` only for legacy bundles that predate `note_meta`.
+            let remote_file_dt = proj_note_meta
+                .and_then(|m| m.get(trimmed).copied())
+                .unwrap_or(remote.exported_at);
             let should_write = match std::fs::symlink_metadata(&target).and_then(|m| m.modified()) {
                 Ok(mtime) => {
                     let local_dt: chrono::DateTime<Utc> = mtime.into();
-                    remote.exported_at > local_dt
+                    remote_file_dt > local_dt
                 }
                 Err(_) => true,
             };
-            if should_write && write_checked_file(&target, &content).is_ok() {
-                merged_notes += 1;
+            if should_write {
+                // Record an undoable sync version checkpoint via `write_note_with_meta` when possible
+                let wrote = crate::notes::write_note_with_meta(
+                    state,
+                    &crate::notes::WriteNoteRequest {
+                        project_id: Some(proj_id.clone()),
+                        path: trimmed.to_string(),
+                        content: content.clone(),
+                        author_kind: Some("sync".into()),
+                        author_label: Some("Cloud Sync".into()),
+                        session_id: None,
+                        runtime: None,
+                        summary: Some("Merged from remote sync bundle".into()),
+                        base_version: None,
+                    },
+                )
+                .is_ok()
+                    || write_checked_file(&target, &content).is_ok();
+                if wrote {
+                    merged_notes += 1;
+                }
             }
         }
     }
@@ -2351,6 +2473,7 @@ mod tests {
             extensions: vec![],
             tasks: vec![android_task],
             notes,
+            note_meta: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: std::collections::BTreeMap::new(),
@@ -2461,6 +2584,7 @@ mod tests {
             extensions: vec![],
             tasks: vec![],
             notes: stale_notes,
+            note_meta: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: std::collections::BTreeMap::new(),
@@ -2492,6 +2616,7 @@ mod tests {
             extensions: vec![],
             tasks: vec![],
             notes: newer_notes,
+            note_meta: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: std::collections::BTreeMap::new(),
@@ -2736,6 +2861,7 @@ mod tests {
             extensions: vec![],
             tasks: vec![],
             notes: Default::default(),
+            note_meta: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: Default::default(),
@@ -2751,6 +2877,118 @@ mod tests {
         assert!(
             crate::infra_registry::load_infra_token(&state, "infra-homelab").is_none(),
             "vaulted infra token must be wiped when endpoint origin changes"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_remote_sync_bundle_uses_per_file_note_meta_and_portable_restore_restores_notes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-sync-notes-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Project WITHOUT workspace_seed (stored in data_dir notes root)
+        let now = Utc::now();
+        let proj = metrodeck_protocol::Project {
+            id: "proj-notes-sync".into(),
+            name: "Notes Sync".into(),
+            description: String::new(),
+            category: "personal".into(),
+            status: metrodeck_protocol::ProjectStatus::Active,
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.create_project(proj.clone()).unwrap();
+
+        // Write a fresh local note
+        crate::notes::write_note(&state, Some(&proj.id), "FreshLocal.md", "# Fresh Local").unwrap();
+        crate::notes::write_note(&state, Some(&proj.id), "ToUpdate.md", "# Old Local").unwrap();
+
+        // Remote bundle has an OLDER per-file timestamp for FreshLocal.md, even though exported_at is newer,
+        // and a NEWER per-file timestamp for ToUpdate.md.
+        let mut proj_notes = std::collections::BTreeMap::new();
+        proj_notes.insert("FreshLocal.md".to_string(), "# Stale Remote".to_string());
+        proj_notes.insert("ToUpdate.md".to_string(), "# Newer Remote".to_string());
+
+        let mut proj_meta = std::collections::BTreeMap::new();
+        proj_meta.insert("FreshLocal.md".to_string(), now - chrono::Duration::hours(2));
+        proj_meta.insert("ToUpdate.md".to_string(), now + chrono::Duration::hours(1));
+
+        let mut all_notes = std::collections::BTreeMap::new();
+        all_notes.insert(proj.id.clone(), proj_notes);
+        let mut all_meta = std::collections::BTreeMap::new();
+        all_meta.insert(proj.id.clone(), proj_meta);
+
+        let bundle = metrodeck_protocol::SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
+            profile: crate::account_sync::get_or_init_profile(&state),
+            projects: vec![proj.clone()],
+            managed_infras: vec![],
+            extensions: vec![],
+            tasks: vec![],
+            notes: all_notes,
+            note_meta: all_meta,
+            secrets: vec![],
+            integrations: vec![],
+            tombstones: Default::default(),
+            exported_at: now + chrono::Duration::hours(2),
+        };
+
+        let (_, _, _, merged_notes) = merge_remote_sync_bundle(&state, bundle);
+        assert_eq!(merged_notes, 1, "only ToUpdate.md should be overwritten");
+        assert_eq!(
+            crate::notes::read_note(&state, Some(&proj.id), "FreshLocal.md")
+                .unwrap()
+                .content,
+            "# Fresh Local"
+        );
+        let updated = crate::notes::read_note(&state, Some(&proj.id), "ToUpdate.md").unwrap();
+        assert_eq!(updated.content, "# Newer Remote");
+        assert!(
+            updated.version_count >= 2,
+            "sync write must record an undoable history checkpoint"
+        );
+
+        // Export portable tree, wipe local notes, and verify restore_portable_tree brings notes back!
+        let export_dir = tmp.join("portable_export");
+        export_portable_tree(&state, &export_dir).unwrap();
+        let nr = crate::notes::resolve_notes_root(&state, Some(&proj.id)).unwrap();
+        let _ = std::fs::remove_dir_all(&nr);
+        assert!(crate::notes::read_note(&state, Some(&proj.id), "FreshLocal.md").is_err());
+
+        let (restored_projects, _restored_tasks, _restored_infras) =
+            restore_portable_tree(&state, &export_dir).unwrap();
+        assert!(restored_projects >= 1);
+        assert_eq!(
+            crate::notes::read_note(&state, Some(&proj.id), "FreshLocal.md")
+                .unwrap()
+                .content,
+            "# Fresh Local"
+        );
+        assert_eq!(
+            crate::notes::read_note(&state, Some(&proj.id), "ToUpdate.md")
+                .unwrap()
+                .content,
+            "# Newer Remote"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

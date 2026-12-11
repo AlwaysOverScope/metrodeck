@@ -37,6 +37,8 @@ export interface EndpointRaceResult {
 
 export interface RaceEndpointOptions {
   preferTailscale?: boolean;
+  /** Tight 120ms failover window so deadlocked Tailscale/LAN sockets switch to the fastest live route immediately. */
+  fastFailover?: boolean;
 }
 
 function looksLikeCoreDaemon(info?: Record<string, unknown>): boolean {
@@ -111,6 +113,141 @@ export function isSafeBearerEndpoint(url: string): boolean {
   }
 }
 
+/**
+ * Returns true when `url` is plaintext `http://` targeting a raw RFC1918 LAN IP,
+ * Tailscale/NetBird CGNAT IP (`100.64.0.0/10`), or IPv6 ULA (`fc00::/7`).
+ * Android's XML `network_security_config.xml` cannot express IP CIDRs when global cleartext
+ * is disabled, so Android Tauri routes these through `mobile_private_http_fetch` in Rust.
+ */
+export function isRawPrivateIpHttpUrl(url: string): boolean {
+  const raw = url.trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:') return false;
+    const clean = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(clean);
+    if (ipv4) {
+      const a = Number(ipv4[1]);
+      const b = Number(ipv4[2]);
+      const c = Number(ipv4[3]);
+      const d = Number(ipv4[4]);
+      if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+      if (a === 10) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      return false;
+    }
+    if (clean.includes(':') && clean !== '::1') {
+      const firstHextet = clean.split(':')[0];
+      if (firstHextet && /^[0-9a-f]{1,4}$/i.test(firstHextet)) {
+        const val = Number.parseInt(firstHextet, 16);
+        if ((val & 0xfe00) === 0xfc00) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function getAndroidTauriInvoke():
+  | ((cmd: string, args?: Record<string, unknown>) => Promise<unknown>)
+  | null {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return null;
+  if (!/Android/i.test(navigator.userAgent)) return null;
+  const internals = (
+    window as unknown as {
+      __TAURI_INTERNALS__?: {
+        invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+      };
+    }
+  ).__TAURI_INTERNALS__;
+  return typeof internals?.invoke === 'function' ? internals.invoke : null;
+}
+
+/**
+ * Drop-in `fetch()` wrapper that routes raw private-IP `http://` calls on Android Tauri
+ * through Rust's CIDR-validated `mobile_private_http_fetch` command while keeping all HTTPS,
+ * Tailscale MagicDNS (`*.ts.net`), and Desktop calls on native WebView `fetch()`.
+ */
+export async function transportAwareFetch(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 15_000
+): Promise<Response> {
+  const nativeInvoke = isRawPrivateIpHttpUrl(url) ? getAndroidTauriInvoke() : null;
+  const bodyCanBridge =
+    init.body === undefined || init.body === null || typeof init.body === 'string';
+  if (!nativeInvoke || !bodyCanBridge) {
+    return fetch(url, init);
+  }
+
+  if (init.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const hdrs: Record<string, string> = {};
+  if (init.headers instanceof Headers) {
+    init.headers.forEach((v, k) => {
+      hdrs[k] = v;
+    });
+  } else if (Array.isArray(init.headers)) {
+    for (const [k, v] of init.headers) {
+      hdrs[k] = v;
+    }
+  } else if (init.headers && typeof init.headers === 'object') {
+    for (const [k, v] of Object.entries(init.headers)) {
+      if (v !== undefined) hdrs[k] = String(v);
+    }
+  }
+
+  const resPromise = nativeInvoke('mobile_private_http_fetch', {
+    req: {
+      url,
+      method: (init.method ?? 'GET').toUpperCase(),
+      headers: hdrs,
+      body: typeof init.body === 'string' ? init.body : null,
+      timeout_ms: timeoutMs,
+    },
+  }) as Promise<{
+    status: number;
+    ok: boolean;
+    body: string;
+    content_type?: string | null;
+  }>;
+
+  const bridged = await new Promise<{
+    status: number;
+    ok: boolean;
+    body: string;
+    content_type?: string | null;
+  }>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    init.signal?.addEventListener('abort', onAbort, { once: true });
+    resPromise.then(
+      (val) => {
+        init.signal?.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        init.signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+
+  const respHeaders = new Headers();
+  if (bridged.content_type) {
+    respHeaders.set('content-type', bridged.content_type);
+  }
+  return new Response(bridged.body, {
+    status: bridged.status,
+    headers: respHeaders,
+  });
+}
+
 async function probeSingleEndpoint(
   cand: InfraEndpointCandidate,
   bearerToken?: string,
@@ -145,11 +282,15 @@ async function probeSingleEndpoint(
   try {
     // Check /health unauthenticated first — /health is public and must never leak Bearer tokens
     // to unverified plaintext LAN endpoints during parallel endpoint races.
-    const healthResp = await fetch(`${base}/health`, {
-      method: 'GET',
-      headers: publicHeaders,
-      signal: ctrl.signal,
-    });
+    const healthResp = await transportAwareFetch(
+      `${base}/health`,
+      {
+        method: 'GET',
+        headers: publicHeaders,
+        signal: ctrl.signal,
+      },
+      timeoutMs
+    );
     const latencyMs = Math.round(performance.now() - start);
     if (healthResp.ok) {
       const info = (await healthResp.json().catch(() => ({}))) as Record<string, unknown>;
@@ -162,11 +303,15 @@ async function probeSingleEndpoint(
       };
     }
 
-    const resp = await fetch(`${base}/infra/v1/info`, {
-      method: 'GET',
-      headers: authHeaders,
-      signal: ctrl.signal,
-    });
+    const resp = await transportAwareFetch(
+      `${base}/infra/v1/info`,
+      {
+        method: 'GET',
+        headers: authHeaders,
+        signal: ctrl.signal,
+      },
+      timeoutMs
+    );
     const infoMs = Math.round(performance.now() - start);
     if (resp.ok) {
       const info = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
@@ -275,6 +420,8 @@ export async function raceInfraEndpoints(
   const completed: SingleRes[] = [];
   const healthy: SingleRes[] = [];
 
+  const graceWindowMs = opts.fastFailover ? 120 : 350;
+
   await new Promise<void>((resolve) => {
     let settled = false;
     let remaining = deduped.length;
@@ -301,9 +448,9 @@ export async function raceInfraEndpoints(
             finish();
             return;
           }
-          // Lower-priority route responded first — allow a 350ms window for Tailscale DERP / higher-priority route
+          // Lower-priority route responded first — allow a short grace window for higher-priority route
           if (!graceTimer) {
-            graceTimer = setTimeout(finish, 350);
+            graceTimer = setTimeout(finish, graceWindowMs);
           }
         }
 
@@ -328,7 +475,7 @@ export async function raceInfraEndpoints(
     }
     const pa = effectivePriority(a.cand);
     const pb = effectivePriority(b.cand);
-    if (pa !== pb && Math.abs(a.latencyMs - b.latencyMs) <= 350) {
+    if (pa !== pb && Math.abs(a.latencyMs - b.latencyMs) <= graceWindowMs) {
       return pa - pb;
     }
     return a.latencyMs - b.latencyMs;
