@@ -2571,6 +2571,8 @@ const uid = Math.random().toString(36).slice(2, 7);
               class="mermaid-node-toggle"
               :title="editingNodeId === node.id ? 'Render diagram' : 'Edit Mermaid source'"
               @pointerdown.stop
+              @mousedown.prevent.stop
+              @dblclick.stop
               @click.stop="
                 if (editingNodeId === node.id) {
                   editingNodeId = null;
