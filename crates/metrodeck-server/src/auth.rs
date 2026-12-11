@@ -252,7 +252,7 @@ struct CachedJwks {
 }
 
 struct DaemonOidcVerifier {
-    http: reqwest::Client,
+    http: Option<reqwest::Client>,
     jwks_cache: RwLock<HashMap<String, CachedJwks>>,
     last_force_refresh: RwLock<HashMap<String, Instant>>,
 }
@@ -261,8 +261,9 @@ static OIDC_VERIFIER: OnceLock<DaemonOidcVerifier> = OnceLock::new();
 
 fn oidc_verifier() -> &'static DaemonOidcVerifier {
     OIDC_VERIFIER.get_or_init(|| DaemonOidcVerifier {
-        http: crate::net_security::build_lan_http_client(Duration::from_secs(10), false)
-            .unwrap_or_else(|_| reqwest::Client::new()),
+        // Security (SRV-R5-H3): Never fall back to a bare `reqwest::Client::new()` without
+        // redirect blocking and SSRF DNS resolution guards.
+        http: crate::net_security::build_lan_http_client(Duration::from_secs(10), false).ok(),
         jwks_cache: RwLock::new(HashMap::new()),
         last_force_refresh: RwLock::new(HashMap::new()),
     })
@@ -281,12 +282,52 @@ fn is_loopback_http_url(raw: &str) -> bool {
     )
 }
 
+fn is_loopback_url_host(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if bare == "localhost" || bare.ends_with(".localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Security (SRV-R5-H3): Pre-validate OIDC discovery and JWKS URLs with `validate_outbound_http_url`
+/// before handing them to `reqwest` (since `hyper-util` skips custom DNS resolvers for literal IP URLs).
+/// Loopback hosts are permitted ONLY when `allow_loopback` is true (i.e. localhost test issuers).
+fn validate_oidc_outbound_url(
+    label: &str,
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://") && !(allow_loopback && is_loopback_http_url(trimmed)) {
+        return Err(format!("OIDC {label} must use https://"));
+    }
+    crate::extensions::validate_outbound_http_url(trimmed, &[])
+        .map_err(|e| format!("invalid OIDC {label}: {e}"))?;
+    if !allow_loopback && is_loopback_url_host(trimmed) {
+        return Err(format!(
+            "OIDC {label} cannot target loopback host for non-loopback issuer"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 impl DaemonOidcVerifier {
     async fn fetch_jwks(&self, issuer_url: &str, force_refresh: bool) -> Result<Vec<JwkKey>, String> {
         let key = issuer_url.trim_end_matches('/').to_string();
-        if !key.starts_with("https://") && !is_loopback_http_url(&key) {
-            return Err("OIDC issuer_url must use https://".into());
-        }
+        let issuer_is_loopback = is_loopback_url_host(&key);
+        validate_oidc_outbound_url("issuer_url", &key, issuer_is_loopback)?;
         if !force_refresh {
             let cache = self.jwks_cache.read().await;
             if let Some(entry) = cache.get(&key) {
@@ -311,9 +352,14 @@ impl DaemonOidcVerifier {
             last.insert(key.clone(), now);
         }
 
-        let discovery_url = format!("{key}/.well-known/openid-configuration");
-        let resp = self
+        let http = self
             .http
+            .as_ref()
+            .ok_or_else(|| "hardened OIDC HTTP client unavailable".to_string())?;
+
+        let discovery_url = format!("{key}/.well-known/openid-configuration");
+        validate_oidc_outbound_url("discovery_url", &discovery_url, issuer_is_loopback)?;
+        let resp = http
             .get(&discovery_url)
             .send()
             .await
@@ -321,26 +367,26 @@ impl DaemonOidcVerifier {
         if !resp.status().is_success() {
             return Err(format!("OIDC discovery HTTP {}", resp.status().as_u16()));
         }
-        let doc: OidcDiscoveryDoc = resp
-            .json()
+        let disc_bytes = crate::net_security::read_bounded_response_bytes(resp, 512 * 1024)
             .await
+            .map_err(|e| format!("OIDC discovery body invalid: {e}"))?;
+        let doc: OidcDiscoveryDoc = serde_json::from_slice(&disc_bytes)
             .map_err(|e| format!("invalid OIDC discovery JSON: {e}"))?;
-        if !doc.jwks_uri.starts_with("https://") && !is_loopback_http_url(&doc.jwks_uri) {
-            return Err("OIDC jwks_uri must use https://".into());
-        }
+        let validated_jwks_uri =
+            validate_oidc_outbound_url("jwks_uri", &doc.jwks_uri, issuer_is_loopback)?;
 
-        let jwks_resp = self
-            .http
-            .get(&doc.jwks_uri)
+        let jwks_resp = http
+            .get(&validated_jwks_uri)
             .send()
             .await
             .map_err(|e| format!("JWKS fetch failed: {e}"))?;
         if !jwks_resp.status().is_success() {
             return Err(format!("JWKS endpoint HTTP {}", jwks_resp.status().as_u16()));
         }
-        let jwks: JwksDocument = jwks_resp
-            .json()
+        let jwks_bytes = crate::net_security::read_bounded_response_bytes(jwks_resp, 512 * 1024)
             .await
+            .map_err(|e| format!("JWKS response body invalid: {e}"))?;
+        let jwks: JwksDocument = serde_json::from_slice(&jwks_bytes)
             .map_err(|e| format!("invalid JWKS JSON: {e}"))?;
 
         let mut cache = self.jwks_cache.write().await;
@@ -1440,62 +1486,28 @@ fn auth_error_response(status: StatusCode, msg: impl Into<String>) -> Response {
         .into_response()
 }
 
-/// Security (SRV-R4-C3 & OPS-01): High-privilege endpoints that MUST require verified
-/// Bearer/OIDC/device-session authentication even on direct loopback (`127.0.0.1` / `::1`)
-/// whenever `auth_mode != Disabled`.
-fn is_high_privilege_loopback_protected(method: &Method, path: &str) -> bool {
-    let is_mutating = !matches!(method, &Method::GET | &Method::HEAD | &Method::OPTIONS);
-    if path.starts_with("/branch-ui/") || path == "/branch-ui" {
-        return true;
+/// Security (SRV-R5-C1): Strict default-deny loopback policy when `auth_mode != Disabled`.
+/// ALL mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`), ALL WebSocket upgrades, and ALL
+/// API/UI routes (including `/api/v1/sync`, `/api/v1/mcps`, `/api/v1/account/link`,
+/// `/api/v1/vscode/status`, `/api/v1/terminals`, `/api/v1/agents`, `/api/v1/secrets/*`,
+/// `/api/v1/projects/*/fs/*`, `/api/v1/notes/*`, `/api/v1/specflow/*`, `/api/v1/integrations*`,
+/// `/api/v1/approvals*`, `/api/v1/compute/*`, `/api/v1/infras*`, `/api/v1/storage/*`,
+/// `/api/v1/updater/*`, `/api/v1/system/*`, `/api/v1/branches/*`, `/branch-ui/*`, and
+/// `/api/v1/auth/device-session`) REQUIRE verified Bearer/OIDC/device-session authentication
+/// even from `127.0.0.1` / `::1`.
+///
+/// Only minimal read-only loopback health probes are exempt here; genuinely public or
+/// self-authenticated endpoints (`/health`, `/healthz`, `/api/v1/info`, `/mcp`,
+/// `/api/v1/internal/git-credential`, `/api/v1/account/oauth/callback`, rotating device-session
+/// refresh/revoke, and per-infra lease endpoints) are explicitly allowlisted in `is_public_path`.
+fn is_loopback_exempt_when_auth_enabled(method: &Method, path: &str, is_ws_upgrade: bool) -> bool {
+    if is_ws_upgrade || !matches!(method, &Method::GET | &Method::HEAD) {
+        return false;
     }
-    if path.starts_with("/api/v1/approvals/") && path.ends_with("/decide") {
-        return true;
-    }
-    if path == "/api/v1/compute" || path.starts_with("/api/v1/compute/") {
-        return true;
-    }
-    if path == "/api/v1/secrets" || path.starts_with("/api/v1/secrets/") {
-        return true;
-    }
-    if path == "/api/v1/extensions" || path.starts_with("/api/v1/extensions/") {
-        return true;
-    }
-    if path == "/api/v1/mcp-integrations" || path.starts_with("/api/v1/mcp-integrations/") {
-        return true;
-    }
-    if path == "/api/v1/infras" || path.starts_with("/api/v1/infras/") {
-        return true;
-    }
-    if (path == "/api/v1/local-infra" || path.starts_with("/api/v1/local-infra/")) && is_mutating {
-        return true;
-    }
-    if path == "/api/v1/git" || path.starts_with("/api/v1/git/") {
-        return true;
-    }
-    if path.starts_with("/api/v1/projects/") && path.ends_with("/git/push") {
-        return true;
-    }
-    if path.starts_with("/api/v1/agents/") && path.ends_with("/tmux/ensure") {
-        return true;
-    }
-    if path == "/api/v1/storage" || path.starts_with("/api/v1/storage/") {
-        return true;
-    }
-    if path == "/api/v1/updater"
-        || path.starts_with("/api/v1/updater/")
-        || path.starts_with("/api/v1/system/update")
-        || path == "/api/v1/system/restart"
-    {
-        return true;
-    }
-    if path == "/api/v1/branches"
-        || path.starts_with("/api/v1/branches/")
-        || path == "/api/v1/system/branches"
-        || path.starts_with("/api/v1/system/branches/")
-    {
-        return true;
-    }
-    false
+    matches!(
+        path,
+        "/health" | "/healthz" | "/api/v1/info" | "/api/v1/desktop/status"
+    )
 }
 
 fn apply_branch_ui_csp(is_branch_ui: bool, mut resp: Response) -> Response {
@@ -1586,29 +1598,27 @@ pub async fn daemon_auth_middleware(
         }
     }
 
+    let is_ws_upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        || req_path.ends_with("/ws")
+        || req_path.contains("/ws/");
+
     if state.config.auth_mode == InfraAuthMode::Disabled {
         return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
     }
-    if req.method() == Method::OPTIONS || is_public_path(&req_path) {
+    if req.method() == Method::OPTIONS || (!is_ws_upgrade && is_public_path(&req_path)) {
         return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
     }
 
-    // Allow direct loopback requests on non-high-privilege endpoints from:
-    //   1) Non-browser local clients (CLI / MCP / git-credential-helper) with no browser headers, OR
-    //   2) The native Tauri desktop WebView (`tauri://localhost`, `http(s)://tauri.localhost`),
-    //      whose Origin cannot be forged by regular browser tabs on `http://localhost:*` or `https://*`.
-    // High-privilege mutation/secret/compute/approval/branch-ui endpoints ALWAYS require a valid
-    // Bearer/OIDC/device-session token even on `127.0.0.1` when `auth_mode != Disabled`.
+    // Security (SRV-R5-C1): Strict default-deny loopback policy when `auth_mode != Disabled`.
+    // Only minimal read-only loopback health probes bypass Bearer/OIDC/device-session auth.
     let is_direct_loopback = is_loopback_peer && !has_forwarded;
-    let is_tauri_origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(is_tauri_shell_origin);
-    let has_browser_headers = req.headers().contains_key(header::ORIGIN)
-        || req.headers().contains_key("sec-fetch-mode");
-    let high_priv = is_high_privilege_loopback_protected(req.method(), &req_path);
-    if is_direct_loopback && !high_priv && (!has_browser_headers || is_tauri_origin) {
+    if is_direct_loopback
+        && is_loopback_exempt_when_auth_enabled(req.method(), &req_path, is_ws_upgrade)
+    {
         return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
     }
 
@@ -2346,21 +2356,44 @@ mod tests {
         let resp = app.clone().oneshot(authed_cli_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Native Tauri desktop WebView on direct loopback succeeds (browser tabs cannot forge tauri://localhost),
-        // while proxied/remote requests carrying a spoofed Tauri Origin still require valid credentials.
+        // SRV-R5-C1: Under strict default-deny loopback policy when auth_mode != Disabled,
+        // even direct loopback requests with a Tauri Origin require valid operator credentials,
+        // while authenticated Tauri requests succeed (both locally and remotely).
         for tauri_origin in ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"] {
-            let mut tauri_local = Request::builder()
+            let mut tauri_local_unauth = Request::builder()
                 .uri("/api/v1/projects")
                 .header(header::HOST, "127.0.0.1:8420")
                 .header(header::ORIGIN, tauri_origin)
                 .header("sec-fetch-mode", "cors")
                 .body(Body::empty())
                 .unwrap();
-            tauri_local
+            tauri_local_unauth
                 .extensions_mut()
                 .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55559))));
-            let resp = app.clone().oneshot(tauri_local).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "local Tauri origin {tauri_origin} should succeed");
+            let resp = app.clone().oneshot(tauri_local_unauth).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated local Tauri origin {tauri_origin} must require auth when auth_mode != Disabled"
+            );
+
+            let mut tauri_local_authed = Request::builder()
+                .uri("/api/v1/projects")
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::ORIGIN, tauri_origin)
+                .header("sec-fetch-mode", "cors")
+                .header(header::AUTHORIZATION, "Bearer tok-sec-123")
+                .body(Body::empty())
+                .unwrap();
+            tauri_local_authed
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55559))));
+            let resp = app.clone().oneshot(tauri_local_authed).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "authenticated local Tauri origin {tauri_origin} should succeed"
+            );
 
             let mut tauri_remote = Request::builder()
                 .uri("/api/v1/projects")
@@ -2677,19 +2710,40 @@ mod tests {
         let state = AppState::new(cfg, store);
         let app = build_router(state);
 
-        // Even direct 127.0.0.1 requests without Origin MUST fail 401 on high-privilege endpoints
+        // Even direct 127.0.0.1 requests without Origin MUST fail 401 on all mutating, WS,
+        // and sensitive GET endpoints under the strict default-deny loopback policy (SRV-R5-C1).
         for (method, uri) in [
+            (Method::POST, "/api/v1/sync"),
+            (Method::POST, "/api/v1/mcps"),
+            (Method::GET, "/api/v1/mcps"),
+            (Method::POST, "/api/v1/account/link"),
+            (Method::GET, "/api/v1/account/profile"),
+            (Method::POST, "/api/v1/auth/device-session"),
+            (Method::POST, "/api/v1/terminals"),
+            (Method::GET, "/api/v1/terminals"),
+            (Method::POST, "/api/v1/agents"),
+            (Method::GET, "/api/v1/agents"),
+            (Method::GET, "/api/v1/vscode/status"),
+            (Method::GET, "/api/v1/projects/p1/fs/file"),
+            (Method::GET, "/api/v1/notes"),
+            (Method::GET, "/api/v1/specflow/state"),
+            (Method::GET, "/api/v1/integrations"),
+            (Method::GET, "/api/v1/approvals"),
             (Method::POST, "/api/v1/approvals/apr-1/decide"),
+            (Method::GET, "/api/v1/compute/catalog"),
             (Method::POST, "/api/v1/compute/jobs"),
             (Method::GET, "/api/v1/secrets"),
             (Method::POST, "/api/v1/extensions"),
-            (Method::POST, "/api/v1/mcp-integrations"),
             (Method::GET, "/api/v1/infras"),
             (Method::POST, "/api/v1/projects/p1/git/push"),
             (Method::POST, "/api/v1/agents/a1/tmux/ensure"),
+            (Method::GET, "/api/v1/storage/status"),
+            (Method::GET, "/api/v1/system/version"),
             (Method::POST, "/api/v1/system/update/apply"),
             (Method::POST, "/api/v1/system/branches/activate"),
             (Method::GET, "/branch-ui/feat-test/"),
+            (Method::GET, "/api/v1/agents/a1/tmux/ws"),
+            (Method::GET, "/api/v1/terminals/t1/ws"),
         ] {
             let mut req = Request::builder()
                 .method(method)
@@ -2706,6 +2760,33 @@ mod tests {
                 "unauthenticated loopback request to {uri} must be rejected when auth is enabled"
             );
         }
+
+        // WebSocket upgrade header on loopback must also be rejected without auth
+        let mut ws_req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header(header::HOST, "127.0.0.1:8420")
+            .header(header::UPGRADE, "websocket")
+            .body(Body::empty())
+            .unwrap();
+        ws_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54446))));
+        let ws_resp = app.clone().oneshot(ws_req).await.unwrap();
+        assert_eq!(ws_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Public health probe on loopback still succeeds without auth
+        let mut health_req = Request::builder()
+            .method(Method::GET)
+            .uri("/health")
+            .header(header::HOST, "127.0.0.1:8420")
+            .body(Body::empty())
+            .unwrap();
+        health_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54447))));
+        let health_resp = app.clone().oneshot(health_req).await.unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
 
         // With valid Bearer token, /branch-ui/* gets strict CSP header and passes auth
         let mut req = Request::builder()
@@ -2727,5 +2808,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn oidc_outbound_url_validation_blocks_literal_metadata_and_cross_loopback_ips() {
+        // Literal cloud metadata IPs MUST be rejected for both issuer_url and jwks_uri (SRV-R5-H3)
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/jwks.json",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "https://[fd00:ec2::254]/jwks.json",
+            "https://100.100.100.200/jwks.json",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://[::ffff:169.254.169.254]/jwks.json",
+        ] {
+            assert!(
+                validate_oidc_outbound_url("issuer_url", blocked, false).is_err(),
+                "issuer_url must reject metadata URL {blocked}"
+            );
+            assert!(
+                validate_oidc_outbound_url("jwks_uri", blocked, false).is_err(),
+                "jwks_uri must reject metadata URL {blocked}"
+            );
+            assert!(
+                validate_oidc_outbound_url("jwks_uri", blocked, true).is_err(),
+                "jwks_uri must reject metadata URL {blocked} even for loopback issuers"
+            );
+        }
+
+        // Non-loopback issuer MUST NOT allow loopback jwks_uri
+        assert!(validate_oidc_outbound_url("jwks_uri", "http://127.0.0.1:8420/jwks", false).is_err());
+        assert!(validate_oidc_outbound_url("jwks_uri", "https://127.0.0.1:8420/jwks", false).is_err());
+        assert!(validate_oidc_outbound_url("jwks_uri", "https://[::1]:8420/jwks", false).is_err());
+        assert!(validate_oidc_outbound_url("jwks_uri", "https://localhost/jwks", false).is_err());
+
+        // Loopback test issuer allows loopback jwks_uri; normal HTTPS issuer allows public HTTPS jwks_uri
+        assert!(validate_oidc_outbound_url("jwks_uri", "http://127.0.0.1:9999/jwks", true).is_ok());
+        assert!(
+            validate_oidc_outbound_url("jwks_uri", "https://www.googleapis.com/oauth2/v3/certs", false)
+                .is_ok()
+        );
     }
 }

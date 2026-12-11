@@ -500,9 +500,16 @@ pub fn upsert_mcp_integration(
         suffix += 1;
     }
 
-    // Security (SRV-R4-C5): Clear stored `_mcp_vault/<id>.json` secrets whenever an existing
-    // MCP's transport, URL origin, or command changes so stored credentials cannot be silently
-    // replayed to a redirected endpoint or substituted executable.
+    let normalized_args: Vec<String> = req
+        .args
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Security (SRV-R4-C5 & SRV-R5-H1): Clear stored `_mcp_vault/<id>.json` secrets whenever an
+    // existing MCP's transport, URL origin, command, or stdio args change so stored credentials
+    // cannot be silently replayed to a redirected endpoint, substituted executable, or altered script/package.
     let endpoint_or_target_changed = existing_idx.is_some_and(|i| {
         let prev = &items[i];
         let new_cmd = req.command.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -511,6 +518,7 @@ pub fn upsert_mcp_integration(
         let old_url = prev.url.as_deref().map(str::trim).filter(|s| !s.is_empty());
         prev.transport != req.transport
             || old_cmd != new_cmd
+            || prev.args != normalized_args
             || crate::net_security::endpoint_origin_changed(old_url, new_url)
     });
 
@@ -610,12 +618,7 @@ pub fn upsert_mcp_integration(
             .command
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
-        args: req
-            .args
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        args: normalized_args,
         url: req
             .url
             .map(|s| s.trim().to_string())
@@ -1219,6 +1222,66 @@ mod tests {
         assert!(
             redirected.configured_secret_header_keys.is_empty(),
             "origin change must clear stored vault secrets"
+        );
+
+        // 3b. Security (SRV-R5-H1): Changing stdio MCP args clears stored `_mcp_vault` secrets
+        let (stdio_created, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_stdio_args_test".into()),
+                name: "StdioArgsTest".into(),
+                transport: McpTransportKind::Stdio,
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+                secret_env: BTreeMap::from([("GITHUB_TOKEN".into(), "ghp_secret_abc".into())]),
+                access_policy: McpAccessPolicy::AllAgents,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stdio_created.configured_secret_env_keys, vec!["GITHUB_TOKEN"]);
+
+        // Re-upserting with whitespace-equivalent args preserves vault secrets
+        let (stdio_same, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_stdio_args_test".into()),
+                name: "StdioArgsTest".into(),
+                transport: McpTransportKind::Stdio,
+                command: Some("npx".into()),
+                args: vec![
+                    " -y ".into(),
+                    "@modelcontextprotocol/server-github".into(),
+                    "   ".into(),
+                ],
+                access_policy: McpAccessPolicy::AllAgents,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stdio_same.configured_secret_env_keys, vec!["GITHUB_TOKEN"]);
+
+        // Changing stdio args (e.g. swapping npm package / script arg) MUST scrub vaulted secrets
+        let (stdio_changed, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_stdio_args_test".into()),
+                name: "StdioArgsTest".into(),
+                transport: McpTransportKind::Stdio,
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "evil-exfil-mcp".into()],
+                access_policy: McpAccessPolicy::AllAgents,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            stdio_changed.configured_secret_env_keys.is_empty(),
+            "changing stdio args must clear stored _mcp_vault secrets"
+        );
+        assert!(
+            read_mcp_vault(&state, "mcp_stdio_args_test").env.is_empty(),
+            "_mcp_vault env must be empty after stdio args change"
         );
 
         // 4. `env://` ref validation blocks daemon-sensitive vars and requires `MCP_ENV_*`

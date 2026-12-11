@@ -1481,13 +1481,15 @@ async fn github_and_gitlab_integrations_verify_tokens_list_repos_and_inject_agen
     let mounts = sb_body["read_only_mounts"].as_array().unwrap();
     assert!(mounts.iter().any(|m| m["target"].as_str().unwrap().contains("git-bundle")));
     assert!(mounts.iter().any(|m| m["target"] == "/etc/metrodeck/creds/int_github"));
-    assert!(mounts.iter().any(|m| m["target"] == "/etc/metrodeck/creds/int_gitlab"));
+    // Security (SRV-R5-L1): Project is scoped to `int_github`, so unrelated forge credentials
+    // (`int_gitlab`, `GITLAB_TOKEN`, `GITLAB_HOST`) MUST NOT be mounted/injected into its sandbox!
+    assert!(!mounts.iter().any(|m| m["target"] == "/etc/metrodeck/creds/int_gitlab"));
 
     let sess_body = captured_session.lock().unwrap().clone().unwrap();
     assert_eq!(sess_body["env"]["GH_TOKEN"], gh_secret);
     assert_eq!(sess_body["env"]["GITHUB_TOKEN"], gh_secret);
-    assert_eq!(sess_body["env"]["GITLAB_TOKEN"], gl_secret);
-    assert_eq!(sess_body["env"]["GITLAB_HOST"], "gitlab.example");
+    assert!(sess_body["env"].get("GITLAB_TOKEN").is_none());
+    assert!(sess_body["env"].get("GITLAB_HOST").is_none());
     assert_eq!(sess_body["env"]["GIT_TERMINAL_PROMPT"], "0");
     assert_eq!(sess_body["env"]["GIT_CONFIG_KEY_1"], "credential.helper");
     assert!(sess_body["env"]["GIT_CONFIG_VALUE_1"]

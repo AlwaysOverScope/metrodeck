@@ -41,7 +41,7 @@ use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{Error as TlsError, NamedGroup, PeerMisbehaved, ProtocolVersion};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{archive_aad_v3, VaultCryptoProvider, TOMBSTONE_PLAINTEXT_V3};
 use crate::envelope::{entry_id_for_rel_path, EncryptedVaultArchive, EncryptedVaultEntry};
@@ -750,12 +750,12 @@ pub struct HybridPqKeypair {
 impl HybridPqKeypair {
     /// Generate a fresh `X25519 + ML-KEM-768` vault recipient keypair.
     pub fn generate() -> VaultResult<Self> {
-        let mut sk_bytes = [0u8; 32];
+        let mut sk_bytes = Zeroizing::new([0u8; 32]);
         SystemRandom::new()
-            .fill(&mut sk_bytes)
+            .fill(&mut *sk_bytes)
             .map_err(|_| VaultError::Crypto("RNG failure generating X25519 vault key".into()))?;
-        let x25519_sk = X25519StaticSecret::from(sk_bytes);
-        sk_bytes.zeroize();
+        let x25519_sk = X25519StaticSecret::from(*sk_bytes);
+        drop(sk_bytes);
         let x25519_pk = X25519PublicKey::from(&x25519_sk);
         let (ek, dk) = ml_kem_768::KG::try_keygen()
             .map_err(|e| VaultError::Crypto(format!("ML-KEM-768 keygen failure: {e}")))?;
@@ -822,30 +822,30 @@ impl HybridPqEnvelopeProvider {
         x25519_ss: &[u8; 32],
         encap_blob: &[u8],
         aad: &[u8],
-    ) -> VaultResult<[u8; 32]> {
-        let mut ikm = [0u8; 64];
+    ) -> VaultResult<Zeroizing<[u8; 32]>> {
+        let mut ikm = Zeroizing::new([0u8; 64]);
         ikm[..32].copy_from_slice(mlkem_ss);
         ikm[32..].copy_from_slice(x25519_ss);
         let salt = hkdf::Salt::new(HKDF_SHA256, encap_blob);
-        let prk = salt.extract(&ikm);
-        ikm.zeroize();
+        let prk = salt.extract(&*ikm);
+        drop(ikm);
         let info = [HYBRID_VAULT_HKDF_INFO, aad];
         let okm = prk
             .expand(&info, HkdfKeyLen32)
             .map_err(|_| VaultError::Crypto("HKDF-SHA256 expand failed".into()))?;
-        let mut cek = [0u8; 32];
-        okm.fill(&mut cek)
+        let mut cek = Zeroizing::new([0u8; 32]);
+        okm.fill(&mut *cek)
             .map_err(|_| VaultError::Crypto("HKDF-SHA256 fill failed".into()))?;
         Ok(cek)
     }
 
     fn encapsulate_and_seal(&self, aad: &[u8], plaintext: &[u8]) -> VaultResult<(Vec<u8>, [u8; 12], Vec<u8>)> {
-        let mut eph_bytes = [0u8; 32];
+        let mut eph_bytes = Zeroizing::new([0u8; 32]);
         SystemRandom::new()
-            .fill(&mut eph_bytes)
+            .fill(&mut *eph_bytes)
             .map_err(|_| VaultError::Crypto("RNG failure generating ephemeral X25519 key".into()))?;
-        let eph_sk = X25519StaticSecret::from(eph_bytes);
-        eph_bytes.zeroize();
+        let eph_sk = X25519StaticSecret::from(*eph_bytes);
+        drop(eph_bytes);
         let eph_pk = X25519PublicKey::from(&eph_sk);
         let peer_x25519 = X25519PublicKey::from(self.recipient_pub.x25519_pk);
         let x25519_shared = eph_sk.diffie_hellman(&peer_x25519);
@@ -854,7 +854,7 @@ impl HybridPqEnvelopeProvider {
                 "non-contributory X25519 shared secret".into(),
             ));
         }
-        let mut x25519_ss = x25519_shared.to_bytes();
+        let x25519_ss = Zeroizing::new(x25519_shared.to_bytes());
 
         let ek_arr: [u8; ml_kem_768::EK_LEN] = self
             .recipient_pub
@@ -867,23 +867,23 @@ impl HybridPqEnvelopeProvider {
         let (ssk, ct) = ek
             .try_encaps()
             .map_err(|e| VaultError::Crypto(format!("ML-KEM-768 encaps failed: {e}")))?;
-        let mut mlkem_ss = ssk.into_bytes();
+        let mlkem_ss = Zeroizing::new(ssk.into_bytes());
 
         let mut encap_blob = Vec::with_capacity(HYBRID_ENCAP_LEN);
         encap_blob.extend_from_slice(eph_pk.as_bytes());
         encap_blob.extend_from_slice(&ct.into_bytes());
 
-        let mut cek = Self::derive_hybrid_cek(&mlkem_ss, &x25519_ss, &encap_blob, aad)?;
-        mlkem_ss.zeroize();
-        x25519_ss.zeroize();
+        let cek = Self::derive_hybrid_cek(&mlkem_ss, &x25519_ss, &encap_blob, aad)?;
+        drop(mlkem_ss);
+        drop(x25519_ss);
 
         let mut nonce_bytes = [0u8; 12];
         SystemRandom::new()
             .fill(&mut nonce_bytes)
             .map_err(|_| VaultError::Crypto("RNG failure generating AEAD nonce".into()))?;
-        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &cek)
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &*cek)
             .map_err(|_| VaultError::Crypto("failed to init ChaCha20-Poly1305 key".into()))?;
-        cek.zeroize();
+        drop(cek);
         let key = LessSafeKey::new(unbound);
         let mut buf = plaintext.to_vec();
         key.seal_in_place_append_tag(
@@ -922,28 +922,29 @@ impl HybridPqEnvelopeProvider {
         if !x25519_shared.was_contributory() {
             return Err(VaultError::AuthenticationFailed);
         }
-        let mut x25519_ss = x25519_shared.to_bytes();
+        let x25519_ss = Zeroizing::new(x25519_shared.to_bytes());
 
         let ct_arr: [u8; ml_kem_768::CT_LEN] = encap_blob[32..]
             .try_into()
             .map_err(|_| VaultError::InvalidEnvelope("invalid ML-KEM-768 ciphertext length".into()))?;
         let ct = ml_kem_768::CipherText::try_from_bytes(ct_arr)
             .map_err(|e| VaultError::InvalidEnvelope(format!("invalid ML-KEM-768 ciphertext: {e}")))?;
-        let mut mlkem_ss = kp
-            .ml_kem_768_dk
-            .try_decaps(&ct)
-            .map_err(|_| VaultError::AuthenticationFailed)?
-            .into_bytes();
+        let mlkem_ss = Zeroizing::new(
+            kp.ml_kem_768_dk
+                .try_decaps(&ct)
+                .map_err(|_| VaultError::AuthenticationFailed)?
+                .into_bytes(),
+        );
 
-        let mut cek = Self::derive_hybrid_cek(&mlkem_ss, &x25519_ss, encap_blob, aad)?;
-        mlkem_ss.zeroize();
-        x25519_ss.zeroize();
+        let cek = Self::derive_hybrid_cek(&mlkem_ss, &x25519_ss, encap_blob, aad)?;
+        drop(mlkem_ss);
+        drop(x25519_ss);
 
         let mut nonce_arr = [0u8; 12];
         nonce_arr.copy_from_slice(nonce_vec);
-        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &cek)
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, &*cek)
             .map_err(|_| VaultError::Crypto("failed to init ChaCha20-Poly1305 decrypt key".into()))?;
-        cek.zeroize();
+        drop(cek);
         let key = LessSafeKey::new(unbound);
         let mut buf = ciphertext.to_vec();
         let res = match key.open_in_place(

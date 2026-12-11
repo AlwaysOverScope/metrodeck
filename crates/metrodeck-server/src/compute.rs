@@ -1432,6 +1432,7 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> 
     String::from_utf8_lossy(&buf).to_string()
 }
 
+#[derive(Debug)]
 struct ExecOutcome {
     status: ComputeJobStatus,
     exit_code: Option<i32>,
@@ -1764,17 +1765,21 @@ pub async fn start_compute_job(
                 ));
             }
             ComputeIsolationMode::Auto => {
-                if is_local {
-                    let caps = state.compute.probe_local_capabilities();
-                    if caps.docker_available
-                        && (req.container_image.is_some()
-                            || policy.default_container_image.is_some())
-                    {
-                        ComputeIsolationMode::Container
-                    } else {
-                        ComputeIsolationMode::SandboxDir
-                    }
-                } else if req.container_image.is_some() || policy.default_container_image.is_some()
+                // Security (SRV-R5-M2): When docker/podman is available on the target host,
+                // default Auto to Container isolation (falling back to DEFAULT_BUILD_CONTAINER_IMAGE)
+                // even when `policy.default_container_image` is None.
+                let docker_available = if is_local {
+                    state.compute.probe_local_capabilities().docker_available
+                } else {
+                    remote_spec.as_ref().is_some_and(|s| {
+                        s.drivers.iter().any(|d| {
+                            d.eq_ignore_ascii_case("docker") || d.eq_ignore_ascii_case("podman")
+                        })
+                    })
+                };
+                if docker_available
+                    || req.container_image.is_some()
+                    || policy.default_container_image.is_some()
                 {
                     ComputeIsolationMode::Container
                 } else {
@@ -1791,8 +1796,9 @@ pub async fn start_compute_job(
                         })
                     })
                 };
-                let container_enforced = docker_available
-                    && (policy.default_container_image.is_some() || req.container_image.is_some());
+                // Security (SRV-R5-M2): Treat container isolation as enforced whenever docker/podman
+                // is available, even if `policy.default_container_image` is None.
+                let container_enforced = docker_available;
                 if !operator_bypass && container_enforced {
                     return Err((
                         StatusCode::FORBIDDEN,
@@ -2330,6 +2336,18 @@ async fn run_local_compute_job(
     (outcome, fetched)
 }
 
+/// Security (SRV-R5-H2): Path A -> Path B (Host-Brokered SSH) fallback is permitted ONLY when
+/// the remote HTTP station explicitly indicates `/infra/v1/compute/exec` is unimplemented
+/// (`404 Not Found`, `405 Method Not Allowed`, or `501 Not Implemented`). All other error
+/// statuses (`400`, `401`, `403`, `429`, `500`, `502`, `503`) MUST fail closed so remote auth,
+/// policy denials, rate limits, and kill switches can never be bypassed via SSH fallback.
+fn should_fallback_to_ssh_for_http_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_remote_compute_job(
     state: &AppState,
@@ -2347,9 +2365,23 @@ async fn run_remote_compute_job(
     // so the remote station enforces its own local Kill Switch & isolation natively!
     if req.access_tier == ComputeAccessTier::IsolatedBuild {
         let base = spec.endpoint.trim().trim_end_matches('/');
-        if !base.is_empty()
-            && crate::extensions::validate_outbound_http_url(base, &[]).is_ok()
-        {
+        if !base.is_empty() {
+            if let Err(e) = crate::extensions::validate_outbound_http_url(base, &[]) {
+                return (
+                    ExecOutcome {
+                        status: ComputeJobStatus::Failed,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        kill_reason: None,
+                        error: Some(format!(
+                            "remote compute endpoint '{}' blocked by SSRF guard: {e}",
+                            spec.name
+                        )),
+                    },
+                    Vec::new(),
+                );
+            }
             let mut forwarded = req.clone();
             forwarded.infra_id = "local-pc".into();
             forwarded.env = safe_env.clone();
@@ -2363,79 +2395,161 @@ async fn run_remote_compute_job(
                 }
             }
 
-            if let Ok(client) = crate::net_security::build_lan_http_client(
+            let client = match crate::net_security::build_lan_http_client(
                 timeout + Duration::from_secs(15),
                 false,
             ) {
-                let mut http_req = client
-                    .post(format!("{base}/infra/v1/compute/exec"))
-                    .json(&forwarded);
-                if let Some(tok) = resolve_infra_auth_token_fresh(state, spec, false).await {
-                    http_req = http_req.bearer_auth(tok);
+                Ok(c) => c,
+                Err(e) => {
+                    return (
+                        ExecOutcome {
+                            status: ComputeJobStatus::Failed,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            kill_reason: None,
+                            error: Some(format!("failed to initialize hardened HTTP client: {e}")),
+                        },
+                        Vec::new(),
+                    );
                 }
+            };
 
-                let send_fut = http_req.send();
-                tokio::pin!(send_fut);
-                let http_outcome = tokio::select! {
-                    resp = &mut send_fut => Some(resp),
-                    _ = cancel_rx.changed() => None,
-                };
+            let mut http_req = client
+                .post(format!("{base}/infra/v1/compute/exec"))
+                .json(&forwarded);
+            if let Some(tok) = resolve_infra_auth_token_fresh(state, spec, false).await {
+                http_req = http_req.bearer_auth(tok);
+            }
 
-                match http_outcome {
-                    None => {
-                        let cancel_val = cancel_rx.borrow().clone();
-                        let (st, reason) = cancel_val
-                            .unwrap_or((ComputeJobStatus::KilledBySwitch, "killed".into()));
+            let send_fut = http_req.send();
+            tokio::pin!(send_fut);
+            let http_outcome = tokio::select! {
+                resp = &mut send_fut => Some(resp),
+                _ = cancel_rx.changed() => None,
+            };
+
+            match http_outcome {
+                None => {
+                    let cancel_val = cancel_rx.borrow().clone();
+                    let (st, reason) = cancel_val
+                        .unwrap_or((ComputeJobStatus::KilledBySwitch, "killed".into()));
+                    return (
+                        ExecOutcome {
+                            status: st,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            kill_reason: Some(reason),
+                            error: None,
+                        },
+                        Vec::new(),
+                    );
+                }
+                Some(Ok(resp)) if resp.status().is_success() => {
+                    let status_code = resp.status();
+                    let parsed_job = crate::net_security::read_bounded_response_bytes(
+                        resp,
+                        4 * 1024 * 1024,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .and_then(|val| val.get("job").cloned())
+                    .and_then(|job_val| serde_json::from_value::<ComputeJobRecord>(job_val).ok());
+                    if let Some(remote_job) = parsed_job {
                         return (
                             ExecOutcome {
-                                status: st,
-                                exit_code: None,
-                                stdout: String::new(),
-                                stderr: String::new(),
-                                kill_reason: Some(reason),
-                                error: None,
+                                status: remote_job.status,
+                                exit_code: remote_job.exit_code,
+                                stdout: remote_job.stdout_tail,
+                                stderr: remote_job.stderr_tail,
+                                kill_reason: remote_job.kill_reason,
+                                error: remote_job.error,
                             },
-                            Vec::new(),
+                            remote_job.artifacts_fetched,
                         );
                     }
-                    Some(Ok(resp)) if resp.status().is_success() => {
-                        if let Ok(val) = resp.json::<Value>().await {
-                            if let Some(job_val) = val.get("job") {
-                                if let Ok(remote_job) =
-                                    serde_json::from_value::<ComputeJobRecord>(job_val.clone())
-                                {
-                                    return (
-                                        ExecOutcome {
-                                            status: remote_job.status,
-                                            exit_code: remote_job.exit_code,
-                                            stdout: remote_job.stdout_tail,
-                                            stderr: remote_job.stderr_tail,
-                                            kill_reason: remote_job.kill_reason,
-                                            error: remote_job.error,
-                                        },
-                                        remote_job.artifacts_fetched,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Some(Ok(resp)) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
-                        let txt = resp.text().await.unwrap_or_default();
-                        return (
-                            ExecOutcome {
-                                status: ComputeJobStatus::KilledBySwitch,
-                                exit_code: None,
-                                stdout: String::new(),
-                                stderr: txt.clone(),
-                                kill_reason: Some("remote host paused or cut off".into()),
-                                error: Some(txt),
-                            },
-                            Vec::new(),
-                        );
-                    }
-                    _ => {
-                        // Fall through to Host-Brokered SSH if remote doesn't support `/infra/v1/compute/exec` yet
-                    }
+                    return (
+                        ExecOutcome {
+                            status: ComputeJobStatus::Failed,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            kill_reason: None,
+                            error: Some(format!(
+                                "remote /infra/v1/compute/exec returned HTTP {status_code} with invalid job payload"
+                            )),
+                        },
+                        Vec::new(),
+                    );
+                }
+                Some(Ok(resp)) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+                    let body = crate::net_security::read_bounded_response_bytes(resp, 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let txt = String::from_utf8_lossy(&body).into_owned();
+                    return (
+                        ExecOutcome {
+                            status: ComputeJobStatus::KilledBySwitch,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: txt.clone(),
+                            kill_reason: Some("remote host paused or cut off".into()),
+                            error: Some(txt),
+                        },
+                        Vec::new(),
+                    );
+                }
+                Some(Ok(resp)) if should_fallback_to_ssh_for_http_status(resp.status()) => {
+                    // Remote station explicitly does not implement `/infra/v1/compute/exec` (404/405/501):
+                    // fall through to Path B (Host-Brokered Vault SSH).
+                }
+                Some(Ok(resp)) => {
+                    // Security (SRV-R5-H2): Fail closed on 400/401/403/429/500/502/etc.
+                    let status_code = resp.status();
+                    let body = crate::net_security::read_bounded_response_bytes(resp, 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let txt = String::from_utf8_lossy(&body).trim().to_string();
+                    let detail = if txt.is_empty() {
+                        format!(
+                            "remote /infra/v1/compute/exec rejected job with HTTP {}",
+                            status_code.as_u16()
+                        )
+                    } else {
+                        let snippet: String = txt.chars().take(512).collect();
+                        format!(
+                            "remote /infra/v1/compute/exec rejected job with HTTP {}: {snippet}",
+                            status_code.as_u16()
+                        )
+                    };
+                    return (
+                        ExecOutcome {
+                            status: ComputeJobStatus::Failed,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: txt,
+                            kill_reason: None,
+                            error: Some(detail),
+                        },
+                        Vec::new(),
+                    );
+                }
+                Some(Err(e)) => {
+                    return (
+                        ExecOutcome {
+                            status: ComputeJobStatus::Failed,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            kill_reason: None,
+                            error: Some(format!(
+                                "remote /infra/v1/compute/exec transport error: {e}"
+                            )),
+                        },
+                        Vec::new(),
+                    );
                 }
             }
         }
@@ -3220,5 +3334,315 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(revoke_compute_grants_for_infra(&state, "local-pc"), 4);
+    }
+
+    #[tokio::test]
+    async fn remote_compute_exec_fails_closed_on_auth_policy_and_server_errors() {
+        use axum::routing::post;
+        use metrodeck_protocol::{
+            HealthState, InfraAuthMode, InfraConnectivityMode, ManagedInfraMode,
+            SessionAllocationMode,
+        };
+
+        assert!(should_fallback_to_ssh_for_http_status(StatusCode::NOT_FOUND));
+        assert!(should_fallback_to_ssh_for_http_status(
+            StatusCode::METHOD_NOT_ALLOWED
+        ));
+        assert!(should_fallback_to_ssh_for_http_status(
+            StatusCode::NOT_IMPLEMENTED
+        ));
+        for fail_closed in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(
+                !should_fallback_to_ssh_for_http_status(fail_closed),
+                "status {fail_closed} must fail closed and never fall back to SSH"
+            );
+        }
+
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(crate::state::AppConfig::default(), store);
+
+        for (code, expected_status) in [
+            (StatusCode::BAD_REQUEST, ComputeJobStatus::Failed),
+            (StatusCode::UNAUTHORIZED, ComputeJobStatus::Failed),
+            (StatusCode::FORBIDDEN, ComputeJobStatus::Failed),
+            (StatusCode::TOO_MANY_REQUESTS, ComputeJobStatus::Failed),
+            (StatusCode::INTERNAL_SERVER_ERROR, ComputeJobStatus::Failed),
+            (StatusCode::BAD_GATEWAY, ComputeJobStatus::Failed),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ComputeJobStatus::KilledBySwitch,
+            ),
+        ] {
+            let mock_router = axum::Router::new().route(
+                "/infra/v1/compute/exec",
+                post(move || async move { (code, format!("rejected-{code}")) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, mock_router).await;
+            });
+
+            let now = Utc::now();
+            let spec = ManagedInfraSpec {
+                id: "remote-fail-closed".into(),
+                name: "Remote Fail Closed".into(),
+                mode: ManagedInfraMode::HostNode,
+                endpoint: format!("http://{addr}"),
+                endpoints: vec![],
+                connectivity: InfraConnectivityMode::Tailscale,
+                auth_mode: InfraAuthMode::Disabled,
+                oidc: None,
+                allocation_mode: SessionAllocationMode::SharedHost,
+                drivers: vec!["docker".into()],
+                has_credentials: false,
+                health: HealthState::Healthy,
+                version: None,
+                last_seen_at: Some(now),
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: false,
+                ssh_target: Some("-oProxyCommand=evil".into()),
+                ssh_port: Some(22),
+                ssh_secret_id: None,
+                compute_policy: ComputeHostPolicy::default(),
+                tags: vec![],
+                metadata: BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            };
+            let req = ComputeExecRequest {
+                infra_id: "remote-fail-closed".into(),
+                command: "echo hi".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::Container,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(15),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: Some("agt-1".into()),
+                workspace_patch: None,
+                wait: true,
+            };
+            let (_tx, rx) = watch::channel(None);
+            let (outcome, _) = run_remote_compute_job(
+                &state,
+                "cjob_fail_closed",
+                &spec,
+                &req,
+                &spec.compute_policy,
+                ComputeIsolationMode::Container,
+                &BTreeMap::new(),
+                &[],
+                Duration::from_secs(10),
+                rx,
+            )
+            .await;
+
+            srv.abort();
+            assert_eq!(
+                outcome.status, expected_status,
+                "HTTP {code} must return {expected_status:?}, got: {outcome:?}"
+            );
+            let err_text = outcome.error.unwrap_or_default();
+            assert!(
+                err_text.contains(&format!("rejected-{code}"))
+                    || err_text.contains(&code.as_u16().to_string()),
+                "HTTP {code} must fail closed with HTTP rejection (not SSH fallback), got: {err_text}"
+            );
+        }
+
+        // Verify 404 DOES fall through to Path B (where missing ssh_target returns Path B error)
+        let mock_404 = axum::Router::new().route(
+            "/infra/v1/compute/exec",
+            post(|| async { (StatusCode::NOT_FOUND, "not found") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_404).await;
+        });
+        let now = Utc::now();
+        let spec_404 = ManagedInfraSpec {
+            id: "remote-404".into(),
+            name: "Remote 404".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: format!("http://{addr}"),
+            endpoints: vec![],
+            connectivity: InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec!["docker".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: ComputeHostPolicy::default(),
+            tags: vec![],
+            metadata: BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        let req = ComputeExecRequest {
+            infra_id: "remote-404".into(),
+            command: "echo hi".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::Container,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(15),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: Some("agt-1".into()),
+            workspace_patch: None,
+            wait: true,
+        };
+        let (_tx, rx) = watch::channel(None);
+        let (outcome_404, _) = run_remote_compute_job(
+            &state,
+            "cjob_404",
+            &spec_404,
+            &req,
+            &spec_404.compute_policy,
+            ComputeIsolationMode::Container,
+            &BTreeMap::new(),
+            &[],
+            Duration::from_secs(10),
+            rx,
+        )
+        .await;
+        srv.abort();
+        assert_eq!(outcome_404.status, ComputeJobStatus::Failed);
+        assert!(
+            outcome_404
+                .error
+                .unwrap_or_default()
+                .contains("no ssh_target configured"),
+            "404 should fall through to Path B"
+        );
+    }
+
+    #[tokio::test]
+    async fn container_isolation_enforced_when_docker_available_even_without_default_image() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(crate::state::AppConfig::default(), store);
+
+        let now = Utc::now();
+        let spec = ManagedInfraSpec {
+            id: "docker-station".into(),
+            name: "Docker Station".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "http://127.0.0.1:1".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["docker".into()],
+            has_credentials: false,
+            health: metrodeck_protocol::HealthState::Healthy,
+            version: None,
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: ComputeHostPolicy::default(), // default_container_image: None
+            tags: vec![],
+            metadata: BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(spec).unwrap();
+        state
+            .store
+            .upsert_permission_rule(metrodeck_protocol::PermissionRule {
+                id: "rule_iso_docker".into(),
+                subject: "entity:agt-downgrade".into(),
+                capability: "compute.exec.isolated.docker-station".into(),
+                effect: PolicyEffect::Allow,
+                expires_at: None,
+                reason: "test".into(),
+            })
+            .unwrap();
+
+        // Agent attempting to downgrade to SandboxDir MUST be rejected 403 even with default_container_image=None
+        let err = start_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: "docker-station".into(),
+                command: "echo hi".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::SandboxDir,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(15),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: Some("agt-downgrade".into()),
+                workspace_patch: None,
+                wait: false,
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert!(err.1.contains("sandbox_dir"));
+
+        // Auto on docker-station resolves to Container (even with default_container_image=None)
+        let job = start_compute_job(
+            &state,
+            ComputeExecRequest {
+                infra_id: "docker-station".into(),
+                command: "echo hi".into(),
+                access_tier: ComputeAccessTier::IsolatedBuild,
+                isolation: ComputeIsolationMode::Auto,
+                sync_workspace: ComputeWorkspaceSyncMode::None,
+                workdir: None,
+                container_image: None,
+                timeout_secs: Some(5),
+                env: BTreeMap::new(),
+                fetch_artifacts: vec![],
+                project_id: None,
+                requester_entity_id: Some("agt-downgrade".into()),
+                workspace_patch: None,
+                wait: false,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(job.isolation_used, ComputeIsolationMode::Container);
     }
 }

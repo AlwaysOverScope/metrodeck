@@ -6,6 +6,11 @@
  * is dynamically imported only on the first actual diagram render (0 KB overhead otherwise).
  */
 
+import { safeHttpUrl } from './urlSafety.ts';
+
+export const MAX_MERMAID_SOURCE_CHARS = 24_000;
+export const MERMAID_RENDER_TIMEOUT_MS = 8_000;
+
 export const DEFAULT_MERMAID_TEMPLATE = `flowchart LR
   A[Start] --> B{Decision}
   B -->|Yes| C[Done]
@@ -150,16 +155,246 @@ export function splitMarkdownWithMermaidSegments(source: string): MarkdownMermai
   return segments;
 }
 
+const ALLOWED_SVG_TAGS = new Set<string>([
+  'svg',
+  'g',
+  'defs',
+  'symbol',
+  'marker',
+  'clippath',
+  'mask',
+  'pattern',
+  'switch',
+  'title',
+  'desc',
+  'style',
+  'path',
+  'rect',
+  'circle',
+  'ellipse',
+  'line',
+  'polyline',
+  'polygon',
+  'text',
+  'tspan',
+  'textpath',
+  'lineargradient',
+  'radialgradient',
+  'stop',
+  'filter',
+  'fegaussianblur',
+  'feoffset',
+  'feblend',
+  'fecolormatrix',
+  'feflood',
+  'fecomposite',
+  'femerge',
+  'femergenode',
+  'fedropshadow',
+  'a',
+  'use',
+]);
+
+const LOCAL_FRAGMENT_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
+const DANGEROUS_TAG_NAMES =
+  'script|foreignObject|iframe|object|embed|animate|animateTransform|animateMotion|set|mpath|image|feImage|handler|listener|audio|video|form|input|meta|link|base';
+
+export function sanitizeSvgCss(css: string): string {
+  if (!css) return '';
+  // Strip CSS comments first so obfuscated `@im/**/port` or `u/**/rl(...)` cannot slip through.
+  let out = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  out = out.replace(/@import\b[^;]*(?:;|$)/gi, '');
+  out = out.replace(/expression\s*\([^)]*\)/gi, 'none');
+  out = out.replace(/(?:-moz-binding|behavior)\s*:[^;]*(?:;|$)/gi, '');
+  out = out.replace(/url\s*\(([^)]*)\)/gi, (_m, innerRaw: string) => {
+    const inner = innerRaw.trim().replace(/^["']|["']$/g, '').trim();
+    if (LOCAL_FRAGMENT_REF_RE.test(inner)) {
+      return `url(${inner})`;
+    }
+    return 'none';
+  });
+  return out;
+}
+
+function hasUnsafeAttrUrl(val: string): boolean {
+  let unsafe = false;
+  val.replace(/url\s*\(([^)]*)\)/gi, (_m, innerRaw: string) => {
+    const inner = innerRaw.trim().replace(/^["']|["']$/g, '').trim();
+    if (!LOCAL_FRAGMENT_REF_RE.test(inner)) {
+      unsafe = true;
+    }
+    return '';
+  });
+  return unsafe;
+}
+
+function sanitizeSvgHref(tagName: string, rawVal: string): string | null {
+  const trimmed = (rawVal || '').trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (tagName === 'a') {
+    if (LOCAL_FRAGMENT_REF_RE.test(trimmed)) return trimmed;
+    return safeHttpUrl(trimmed);
+  }
+  return LOCAL_FRAGMENT_REF_RE.test(trimmed) ? trimmed : null;
+}
+
+function sanitizeSvgElementAttributes(el: Element, tagName: string): boolean {
+  const attrs = Array.from(el.attributes);
+  let hasExternalAnchorHref = false;
+  for (const attr of attrs) {
+    const nameLower = attr.name.toLowerCase();
+    if (
+      nameLower.startsWith('on') ||
+      nameLower === 'srcdoc' ||
+      nameLower === 'formaction' ||
+      nameLower === 'action' ||
+      nameLower === 'xlink:actuate' ||
+      nameLower === 'xlink:show'
+    ) {
+      el.removeAttribute(attr.name);
+      continue;
+    }
+    if (nameLower === 'href' || nameLower === 'xlink:href') {
+      const safeHref = sanitizeSvgHref(tagName, attr.value);
+      if (!safeHref) {
+        if (tagName === 'use') {
+          return false;
+        }
+        el.removeAttribute(attr.name);
+      } else {
+        el.setAttribute(attr.name, safeHref);
+        if (tagName === 'a' && /^https?:\/\//i.test(safeHref)) {
+          hasExternalAnchorHref = true;
+        }
+      }
+      continue;
+    }
+    if (nameLower === 'style') {
+      el.setAttribute(attr.name, sanitizeSvgCss(attr.value));
+      continue;
+    }
+    if (/url\s*\(/i.test(attr.value) && hasUnsafeAttrUrl(attr.value)) {
+      el.removeAttribute(attr.name);
+    }
+  }
+  if (tagName === 'a' && hasExternalAnchorHref) {
+    el.setAttribute('target', '_blank');
+    el.setAttribute('rel', 'noopener noreferrer');
+  }
+  return true;
+}
+
+function sanitizeSvgDomTree(root: Element): void {
+  sanitizeSvgElementAttributes(root, root.localName.toLowerCase());
+  const stack: Element[] = Array.from(root.children);
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    const tag = el.localName.toLowerCase();
+    if (!ALLOWED_SVG_TAGS.has(tag)) {
+      el.remove();
+      continue;
+    }
+    if (!sanitizeSvgElementAttributes(el, tag)) {
+      el.remove();
+      continue;
+    }
+    if (tag === 'style') {
+      el.textContent = sanitizeSvgCss(el.textContent || '');
+      continue;
+    }
+    for (const child of Array.from(el.children)) {
+      stack.push(child);
+    }
+  }
+}
+
+function sanitizeMermaidSvgFallback(rawSvg: string): string {
+  const pairedRe = new RegExp(
+    `<(${DANGEROUS_TAG_NAMES})\\b[\\s\\S]*?<\\/\\1\\s*>`,
+    'gi'
+  );
+  const selfClosingOrOpenRe = new RegExp(
+    `<\\/?(?:${DANGEROUS_TAG_NAMES})\\b[^>]*>`,
+    'gi'
+  );
+
+  let out = rawSvg.replace(pairedRe, '').replace(selfClosingOrOpenRe, '');
+
+  // Sanitize <style> blocks
+  out = out.replace(
+    /(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)/gi,
+    (_m, open: string, body: string, close: string) => `${open}${sanitizeSvgCss(body)}${close}`
+  );
+
+  // Strip <use> elements whose href/xlink:href is not a local #fragment
+  out = out.replace(/<use\b[^>]*?(?:\/>|>[\s\S]*?<\/use\s*>)/gi, (tag) => {
+    const hrefMatch = tag.match(/\b(?:xlink:)?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
+    if (!hrefMatch) return tag;
+    const val = (hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '').trim();
+    return LOCAL_FRAGMENT_REF_RE.test(val) ? tag : '';
+  });
+
+  // Strip all inline event handlers (`on*=...`)
+  out = out.replace(/\s+on[a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+
+  // Sanitize inline style attributes
+  out = out.replace(
+    /\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
+    (_m, dq: string | undefined, sq: string | undefined) => {
+      const val = sanitizeSvgCss(dq ?? sq ?? '');
+      const quote = dq !== undefined ? '"' : "'";
+      return ` style=${quote}${val}${quote}`;
+    }
+  );
+
+  // Sanitize href / xlink:href attributes globally (block javascript:, vbscript:, data:, file:, etc.)
+  out = out.replace(
+    /\s((?:xlink:)?href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (_m, attrName: string, dq: string | undefined, sq: string | undefined, uq: string | undefined) => {
+      const rawVal = (dq ?? sq ?? uq ?? '').trim();
+      const safe = sanitizeSvgHref('a', rawVal);
+      if (!safe) return '';
+      return ` ${attrName}="${safe.replace(/"/g, '&quot;')}"`;
+    }
+  );
+
+  // Strip presentation attributes carrying external/data/javascript url(...)
+  out = out.replace(
+    /\s(fill|stroke|filter|clip-path|mask|marker-start|marker-mid|marker-end)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
+    (full, _attr: string, dq: string | undefined, sq: string | undefined) => {
+      const val = dq ?? sq ?? '';
+      return /url\s*\(/i.test(val) && hasUnsafeAttrUrl(val) ? '' : full;
+    }
+  );
+
+  return out;
+}
+
 /**
- * Defense-in-depth sanitizer for rendered Mermaid SVG markup (layered on top of Mermaid's
- * built-in `securityLevel: 'strict'` DOMPurify sanitization).
+ * Strict allowlist SVG sanitizer for rendered Mermaid markup (layered on top of Mermaid's
+ * built-in `securityLevel: 'strict'` + `htmlLabels: false`). Uses `DOMParser` DOM-tree
+ * allowlist sanitization in browser/WebView runtimes and a hardened fallback in Node.
  */
 export function sanitizeMermaidSvg(rawSvg: string): string {
   if (!rawSvg) return '';
-  return rawSvg
-    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(href|xlink:href)\s*=\s*(["'])\s*javascript:[\s\S]*?\2/gi, '$1=$2#$2');
+  if (typeof DOMParser !== 'undefined' && typeof XMLSerializer !== 'undefined') {
+    try {
+      const doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
+      const root = doc.documentElement;
+      if (
+        !root ||
+        root.localName.toLowerCase() !== 'svg' ||
+        doc.getElementsByTagName('parsererror').length > 0
+      ) {
+        return '';
+      }
+      sanitizeSvgDomTree(root);
+      return new XMLSerializer().serializeToString(root);
+    } catch {
+      return '';
+    }
+  }
+  return sanitizeMermaidSvgFallback(rawSvg);
 }
 
 export interface MermaidSvgDimensions {
@@ -269,6 +504,9 @@ function initMermaidForTheme(
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
+    htmlLabels: false,
+    maxTextSize: MAX_MERMAID_SOURCE_CHARS,
+    maxEdges: 500,
     suppressErrorRendering: true,
     theme: 'base',
     fontFamily: 'var(--ae-font-sans, Inter, system-ui, sans-serif)',
@@ -344,6 +582,12 @@ export async function renderMermaidToSvg(
   if (!code) {
     return { ok: false, error: 'Empty Mermaid diagram' };
   }
+  if (code.length > MAX_MERMAID_SOURCE_CHARS) {
+    return {
+      ok: false,
+      error: `Mermaid diagram exceeds maximum supported length (${MAX_MERMAID_SOURCE_CHARS.toLocaleString()} characters)`,
+    };
+  }
 
   const cacheKey = `${themeMode}\u0000${code}`;
   const cached = svgCache.get(cacheKey);
@@ -364,11 +608,23 @@ export async function renderMermaidToSvg(
         return;
       }
       const id = `ae-mmd-${++renderSeq}-${Math.random().toString(36).slice(2, 7)}`;
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
         const mermaid = await loadMermaid();
         initMermaidForTheme(mermaid, themeMode);
-        const { svg } = await mermaid.render(id, code);
-        const cleanSvg = normalizeMermaidSvgForScaling(sanitizeMermaidSvg(svg));
+        const renderPromise = mermaid.render(id, code);
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+          timeoutHandle = setTimeout(() => {
+            reject(new Error('Mermaid diagram render timed out'));
+          }, MERMAID_RENDER_TIMEOUT_MS);
+        });
+        const { svg } = await Promise.race([renderPromise, timeoutPromise]);
+        const sanitizedSvg = sanitizeMermaidSvg(svg);
+        if (!sanitizedSvg) {
+          resolveResult({ ok: false, error: 'Mermaid diagram produced empty or invalid SVG output' });
+          return;
+        }
+        const cleanSvg = normalizeMermaidSvgForScaling(sanitizedSvg);
         if (svgCache.size >= SVG_CACHE_MAX) {
           const oldestKey = svgCache.keys().next().value;
           if (oldestKey !== undefined) svgCache.delete(oldestKey);
@@ -379,6 +635,8 @@ export async function renderMermaidToSvg(
         cleanupOrphanMermaidNode(id);
         const message = err instanceof Error ? err.message : String(err);
         resolveResult({ ok: false, error: message || 'Invalid Mermaid syntax' });
+      } finally {
+        if (timeoutHandle !== null) clearTimeout(timeoutHandle);
       }
     })
     .catch(() => {

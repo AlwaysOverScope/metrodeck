@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import {
+  MAX_MERMAID_SOURCE_CHARS,
+  MERMAID_RENDER_TIMEOUT_MS,
+  renderMermaidToSvg,
+  sanitizeMermaidSvg,
+  sanitizeSvgCss,
+} from '../src/utils/mermaidRenderer.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const uiRoot = path.resolve(__dirname, '..');
+
+test('sanitizeMermaidSvg strips dangerous SVG/HTML tags, event handlers, and unsafe href/CSS URLs', () => {
+  const malicious = [
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)" viewBox="0 0 200 100">',
+    '<style>@import url("https://evil.example.com/steal.css"); .node { fill: url("https://evil.example.com/x"); marker-end: url(#flowchart-v2-pointEnd); background: url(data:image/svg+xml,abc); }</style>',
+    '<script>alert("xss")</script>',
+    '<foreignObject width="100" height="100"><body xmlns="http://www.w3.org/1999/xhtml"><img src="x" onerror="alert(2)"/></body></foreignObject>',
+    '<iframe src="https://evil.example.com"></iframe>',
+    '<object data="https://evil.example.com"></object>',
+    '<embed src="https://evil.example.com"/>',
+    '<animate attributeName="href" to="javascript:alert(3)"/>',
+    '<set attributeName="onmouseover" to="alert(4)"/>',
+    '<use href="https://evil.example.com/sprite.svg#icon"/>',
+    '<use xlink:href="data:image/svg+xml,<svg/>"/>',
+    '<use href="#safe-symbol-1"/>',
+    '<a href="javascript:alert(5)"><text onclick="alert(6)">BadJS</text></a>',
+    '<a xlink:href="vbscript:msgbox(1)"><text>BadVB</text></a>',
+    '<a href="data:text/html,<script>alert(7)</script>"><text>BadData</text></a>',
+    '<a href="file:///etc/passwd"><text>BadFile</text></a>',
+    '<a href="https://metrodeck.app/docs"><text>GoodLink</text></a>',
+    '<g style="background:url(http://evil.example.com/track);marker-end:url(#arrow-1)"><path d="M0 0 L10 10" marker-end="url(#arrow-1)" filter="url(https://evil.example.com/f.svg#x)"/></g>',
+    '</svg>',
+  ].join('');
+
+  const cleaned = sanitizeMermaidSvg(malicious);
+
+  for (const forbidden of [
+    '<script',
+    '<foreignObject',
+    '<iframe',
+    '<object',
+    '<embed',
+    '<animate',
+    '<set',
+    'onload=',
+    'onclick=',
+    'onerror=',
+    'javascript:',
+    'vbscript:',
+    'data:text/html',
+    'data:image/svg',
+    'file:///etc/passwd',
+    '@import',
+    'evil.example.com',
+  ]) {
+    assert.ok(
+      !cleaned.toLowerCase().includes(forbidden.toLowerCase()),
+      `sanitized SVG leaked forbidden payload ${forbidden}: ${cleaned}`
+    );
+  }
+
+  // Legitimate Mermaid SVG primitives & local fragment refs must survive intact
+  assert.ok(cleaned.includes('<use href="#safe-symbol-1"/>'));
+  assert.ok(cleaned.includes('marker-end: url(#flowchart-v2-pointEnd)'));
+  assert.ok(cleaned.includes('marker-end="url(#arrow-1)"'));
+  assert.ok(cleaned.includes('href="https://metrodeck.app/docs"'));
+  assert.ok(cleaned.includes('<path d="M0 0 L10 10"'));
+  assert.ok(cleaned.includes('GoodLink'));
+});
+
+test('sanitizeSvgCss blocks obfuscated @import, expression(), and external url() while keeping local #id refs', () => {
+  const css = [
+    '@im/*obf*/port "https://evil.example.com/a.css";',
+    '.a { width: expression(alert(1)); marker-end: url("#arrow_1"); background: url(javascript:alert(1)); }',
+    '.b { fill: url(https://evil.example.com/p.png); clip-path: url(#clip-box); }',
+  ].join('\n');
+  const out = sanitizeSvgCss(css);
+  assert.ok(!out.toLowerCase().includes('@import'));
+  assert.ok(!out.toLowerCase().includes('expression('));
+  assert.ok(!out.toLowerCase().includes('evil.example.com'));
+  assert.ok(!out.toLowerCase().includes('javascript:'));
+  assert.ok(out.includes('url(#arrow_1)'));
+  assert.ok(out.includes('url(#clip-box)'));
+});
+
+test('renderMermaidToSvg enforces MAX_MERMAID_SOURCE_CHARS cap before rendering', async () => {
+  assert.equal(MAX_MERMAID_SOURCE_CHARS, 24_000);
+  assert.ok(MERMAID_RENDER_TIMEOUT_MS >= 1_000 && MERMAID_RENDER_TIMEOUT_MS <= 15_000);
+
+  const oversized = `flowchart LR\n${'A --> B\n'.repeat(4000)}`;
+  assert.ok(oversized.length > MAX_MERMAID_SOURCE_CHARS);
+  const res = await renderMermaidToSvg(oversized, 'dark');
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.match(res.error, /maximum supported length/i);
+  }
+});
+
+test('Round-5 UI security hardening invariants across Vue components, stores, and Tauri backend', () => {
+  // UI-R5-H2: AeMermaidBlock intercepts all <a> clicks in both inline and fullscreen modal views
+  const mmdBlock = fs.readFileSync(path.join(uiRoot, 'src/components/AeMermaidBlock.vue'), 'utf8');
+  assert.ok(mmdBlock.includes('function handleSvgLinkClick('));
+  assert.ok(mmdBlock.includes('ev.preventDefault()'));
+  assert.ok(mmdBlock.includes('safeHttpUrl('));
+  const clickBindings = mmdBlock.match(/@click="handleSvgLinkClick"/g) ?? [];
+  assert.equal(
+    clickBindings.length,
+    2,
+    'AeMermaidBlock must intercept <a> clicks in both inline stage and fullscreen modal'
+  );
+
+  // UI-R5-H2: AeCanvasMermaidBody debounces re-renders
+  const canvasMmd = fs.readFileSync(
+    path.join(uiRoot, 'src/components/AeCanvasMermaidBody.vue'),
+    'utf8'
+  );
+  assert.ok(canvasMmd.includes('RENDER_DEBOUNCE_MS'));
+  assert.ok(canvasMmd.includes('setTimeout'));
+  assert.ok(canvasMmd.includes('onUnmounted'));
+
+  // UI-R5-L1: AeCanvasBoard validColor uses own-property check instead of prototype-chain `in`
+  const canvasBoard = fs.readFileSync(
+    path.join(uiRoot, 'src/components/AeCanvasBoard.vue'),
+    'utf8'
+  );
+  assert.ok(
+    canvasBoard.includes('Object.prototype.hasOwnProperty.call(COLOR_MAP, c)'),
+    'AeCanvasBoard validColor must use Object.prototype.hasOwnProperty.call'
+  );
+  assert.ok(
+    !canvasBoard.includes('c in COLOR_MAP'),
+    'AeCanvasBoard validColor must not use prototype-inheriting `in` operator'
+  );
+
+  // UI-R5-C1: app.ts never forwards remote daemon config.release_repo to Desktop App self-updater
+  const appStore = fs.readFileSync(path.join(uiRoot, 'src/stores/app.ts'), 'utf8');
+  assert.ok(
+    !appStore.includes('systemUpdateStatus.value?.config?.release_repo'),
+    'app.ts must not forward untrusted daemon config.release_repo into desktop updater IPC'
+  );
+
+  // UI-R5-H2: Tauri main WebView registers an on_navigation guard restricting origins
+  const libRs = fs.readFileSync(path.join(uiRoot, 'src-tauri/src/lib.rs'), 'utf8');
+  assert.ok(libRs.includes('.on_navigation('));
+  assert.ok(libRs.includes('is_allowed_webview_navigation'));
+});

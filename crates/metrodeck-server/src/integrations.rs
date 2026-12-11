@@ -2197,14 +2197,11 @@ exit 0
                     ));
                 }
                 let item_id = item.id.clone();
-                if for_sandbox {
-                    // Preserve multi-forge sandbox mount compatibility while scoping AE_GIT_BROKER_TOKEN strictly below.
-                    connected.retain(|i| i.id != item.id);
-                    connected.insert(0, item);
-                } else {
-                    // Security (SRV-R4-H4): Scope host-side bundles strictly to the project's preferred integration.
-                    connected = vec![item];
-                }
+                // Security (SRV-R4-H4 & SRV-R5-L1): Scope BOTH host-side and sandbox bundles
+                // strictly to the project's preferred integration so other forges' credentials
+                // (`git/token`, `GH_TOKEN`, `GITLAB_TOKEN`, profile dirs) are never mounted into
+                // the sandbox or exposed to unrelated projects.
+                connected = vec![item];
                 Some(item_id)
             } else {
                 None
