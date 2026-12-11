@@ -4,8 +4,13 @@ import { useAppStore } from '@/stores/app';
 import { useSpecFlowStore } from '@/stores/specflow';
 import AeBrandLogo from '@/components/AeBrandLogo.vue';
 import SfStatusIcon from './SfStatusIcon.vue';
-import type { NoteTreeEntry } from '@/types/protocol';
-import { openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
+import type { NoteTreeEntry, AgentSessionSpec } from '@/types/protocol';
+import type { SpecFlowStatus } from '@/types/specflow';
+import {
+  copyTextWithToast,
+  openContextMenu,
+  type ContextMenuItem,
+} from '@/composables/useContextMenu';
 import {
   buildNestedFolderTree,
   flattenVisibleFolderTree,
@@ -31,6 +36,9 @@ const emit = defineEmits<{
   (e: 'open-new-folder', parentFolder: string | null): void;
   (e: 'move-entry', entry: NoteTreeEntry): void;
   (e: 'delete-entry', entry: NoteTreeEntry): void;
+  (e: 'duplicate-entry', entry: NoteTreeEntry): void;
+  (e: 'explore-entry', relPath: string): void;
+  (e: 'history-entry', relPath: string): void;
   (e: 'open-new-agent'): void;
   (e: 'toggle-drawer', drawer: 'inbox' | 'contracts' | 'memory' | 'routing'): void;
 }>();
@@ -295,6 +303,12 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
         action: () => emit('move-entry', entry),
       },
       {
+        id: 'sf-copy-folder-path',
+        label: 'Copy Path',
+        icon: 'copy',
+        action: () => copyTextWithToast(entry.rel_path, 'folder path', app.addToast),
+      },
+      {
         id: 'sf-delete-folder',
         label: 'Delete Folder',
         icon: 'trash',
@@ -304,23 +318,68 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
       }
     );
   } else {
+    const isBoard = sf.isBoardPath(entry.rel_path);
+    const currentStatus = sf.getSpecStatus(entry.rel_path);
+    const statusChoices: Array<{ id: SpecFlowStatus; label: string }> = [
+      { id: 'draft', label: 'Draft' },
+      { id: 'ready_review', label: 'Ready for Review' },
+      { id: 'completed', label: 'Completed' },
+    ];
     items.push(
       {
         id: 'sf-open-entry',
-        label: sf.isBoardPath(entry.rel_path) ? 'Open Canvas Board' : 'Open Spec',
+        label: isBoard ? 'Open Canvas Board' : 'Open Spec',
         icon: 'open',
         action: () => emit('select-spec', entry.rel_path),
+      },
+      {
+        id: 'sf-open-context',
+        label: 'Open Twin .context',
+        icon: 'code',
+        action: () => emit('select-spec-context', entry.rel_path),
+      },
+      {
+        id: 'sf-explore-entry',
+        label: 'Explore with Agents',
+        icon: 'play',
+        action: () => emit('explore-entry', entry.rel_path),
+      },
+      {
+        id: 'sf-history-entry',
+        label: 'Version History',
+        icon: 'info',
+        action: () => emit('history-entry', entry.rel_path),
+      },
+      {
+        id: 'sf-duplicate-entry',
+        label: isBoard ? 'Duplicate Board' : 'Duplicate Spec',
+        icon: 'copy',
+        separatorBefore: true,
+        action: () => emit('duplicate-entry', entry),
       },
       {
         id: 'sf-move-entry',
         label: 'Move to Folder…',
         icon: 'folder',
-        separatorBefore: true,
         action: () => emit('move-entry', entry),
       },
       {
+        id: 'sf-copy-entry-path',
+        label: 'Copy Path',
+        icon: 'copy',
+        action: () => copyTextWithToast(entry.rel_path, 'path', app.addToast),
+      },
+      ...statusChoices.map((st, idx) => ({
+        id: `sf-status-${st.id}`,
+        label: `Status: ${st.label}`,
+        icon: (currentStatus === st.id ? 'check' : 'edit') as 'check' | 'edit',
+        hint: currentStatus === st.id ? 'Current' : undefined,
+        separatorBefore: idx === 0,
+        action: () => sf.setSpecStatus(entry.rel_path, st.id),
+      })),
+      {
         id: 'sf-delete-entry',
-        label: sf.isBoardPath(entry.rel_path) ? 'Delete Board' : 'Delete Spec',
+        label: isBoard ? 'Delete Board' : 'Delete Spec',
         icon: 'trash',
         danger: true,
         separatorBefore: true,
@@ -333,6 +392,93 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
     title: isFolder ? entry.name : sf.displayNameForPath(entry.rel_path),
     subtitle: entry.rel_path,
     items,
+  });
+}
+
+function openTreeBackgroundMenu(ev: MouseEvent) {
+  const hasFolders = sf.notesTree.some((e) => e.kind === 'folder');
+  const items: ContextMenuItem[] = [
+    {
+      id: 'sf-bg-new-note',
+      label: 'New Spec Note',
+      icon: 'plus',
+      action: () => emit('open-new-note', null),
+    },
+    {
+      id: 'sf-bg-new-board',
+      label: 'New Spatial Canvas Board',
+      icon: 'plus',
+      action: () => emit('open-new-board', null),
+    },
+    {
+      id: 'sf-bg-new-folder',
+      label: 'New Folder',
+      icon: 'folder',
+      action: () => emit('open-new-folder', null),
+    },
+  ];
+  if (hasFolders) {
+    items.push(
+      {
+        id: 'sf-bg-expand-all',
+        label: 'Expand All Folders',
+        icon: 'folder',
+        separatorBefore: true,
+        action: () => sf.expandAllFolders(),
+      },
+      {
+        id: 'sf-bg-collapse-all',
+        label: 'Collapse All Folders',
+        icon: 'folder',
+        action: () => sf.collapseAllFolders(),
+      }
+    );
+  }
+  items.push({
+    id: 'sf-bg-refresh',
+    label: 'Refresh Tree',
+    icon: 'refresh',
+    separatorBefore: true,
+    action: () => sf.refreshNotesTree(),
+  });
+  openContextMenu(ev, {
+    title: 'Specs & Boards',
+    items,
+  });
+}
+
+function openTreeEntryByPath(ev: MouseEvent, relPath: string) {
+  const entry = sf.notesTree.find((e) => e.rel_path === relPath);
+  if (entry) {
+    openTreeEntryMenu(ev, entry);
+  }
+}
+
+function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
+  openContextMenu(ev, {
+    title: sf.agentDisplayName(agent),
+    subtitle: `${sf.getAgentMeta(agent.entity_id).domain} · ${agent.model || agent.runtime}`,
+    items: [
+      {
+        id: 'sf-agent-open-chat',
+        label: 'Open Agent Chat',
+        icon: 'chat',
+        action: () => emit('select-agent', agent.entity_id),
+      },
+      {
+        id: 'sf-agent-routing',
+        label: 'Configure Routing',
+        icon: 'settings',
+        action: () => emit('toggle-drawer', 'routing'),
+      },
+      {
+        id: 'sf-agent-copy-id',
+        label: 'Copy Agent ID',
+        icon: 'copy',
+        separatorBefore: true,
+        action: () => copyTextWithToast(agent.entity_id, 'agent ID', app.addToast),
+      },
+    ],
   });
 }
 </script>
@@ -675,6 +821,7 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
         <div
           class="sf-tree-scroll"
           :class="{ 'is-drop-root': draggingSpecPath !== null && dragOverFolder === '' }"
+          @contextmenu="openTreeBackgroundMenu"
           @dragover="onDragOverFolder('', $event)"
           @drop="onDropOnFolder('', $event)"
         >
@@ -838,6 +985,7 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
               type="button"
               class="sf-team-agent-row"
               @click="emit('select-agent', entry.agent.entity_id)"
+              @contextmenu.prevent.stop="openAgentContextMenu($event, entry.agent)"
             >
               <SfStatusIcon :status="entry.status" :size="13" />
               <span class="sf-team-agent-name">{{ sf.agentDisplayName(entry.agent) }}</span>
@@ -857,6 +1005,7 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
                 class="sf-team-spec-link"
                 :class="{ 'is-active': sf.activeSpecPath === sp }"
                 @click="emit('select-spec', sp)"
+                @contextmenu.prevent.stop="openTreeEntryByPath($event, sp)"
               >
                 <span class="sf-team-branch" />
                 <span class="sf-tree-label">{{ sf.displayNameForPath(sp) }}</span>
@@ -892,6 +1041,7 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
           class="sf-agent-card"
           :class="{ 'is-active': props.selectedAgentId === ag.entity_id }"
           @click="emit('select-agent', ag.entity_id)"
+          @contextmenu.prevent.stop="openAgentContextMenu($event, ag)"
         >
           <div class="sf-agent-card__top">
             <SfStatusIcon :status="sf.getAgentStatus(ag)" :size="13" />

@@ -589,13 +589,75 @@ function insertMermaidDiagram(targetIdx?: number) {
   });
 }
 
-function insertMarkdownHelper(kind: 'h2' | 'bold' | 'italic' | 'code' | 'task' | 'canvas' | 'mermaid') {
+function insertMarkdownTable() {
+  const snippet =
+    '| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n| Value | Value | Value |';
+  if (props.rawSourceMode || !cmView) {
+    const val = props.modelValue || '';
+    const el = rawTextareaRef.value;
+    const pos = el ? (el.selectionEnd ?? val.length) : val.length;
+    const prefix = pos > 0 && !val.slice(0, pos).endsWith('\n') ? '\n\n' : pos > 0 ? '\n' : '';
+    const suffix = val.slice(pos).startsWith('\n') ? '\n' : '\n\n';
+    const next = `${val.slice(0, pos)}${prefix}${snippet}${suffix}${val.slice(pos)}`;
+    lastEmittedDoc = next;
+    emit('update:modelValue', next);
+    return;
+  }
+
+  const view = cmView;
+  view.focus();
+  const doc = view.state.doc;
+  const cursorLine = doc.lineAt(view.state.selection.main.to);
+  const from = cursorLine.to;
+  const isEmptyLine = cursorLine.text.trim().length === 0;
+  const hasBlankAfter = cursorLine.number < doc.lines && doc.line(cursorLine.number + 1).text.trim() === '';
+  let insert: string;
+  if (isEmptyLine && cursorLine.number === 1 && doc.lines === 1) {
+    insert = `${snippet}\n`;
+  } else if (isEmptyLine) {
+    insert = hasBlankAfter ? snippet : `${snippet}\n`;
+  } else {
+    insert = hasBlankAfter ? `\n\n${snippet}` : `\n\n${snippet}\n`;
+  }
+  view.dispatch({
+    changes: { from, to: from, insert },
+    selection: EditorSelection.cursor(from + insert.length),
+    scrollIntoView: true,
+  });
+}
+
+function getSelectedText(): string {
+  if (props.rawSourceMode && rawTextareaRef.value) {
+    const el = rawTextareaRef.value;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    return end > start ? el.value.slice(start, end).trim() : '';
+  }
+  if (cmView) {
+    const { from, to } = cmView.state.selection.main;
+    if (to > from) {
+      return cmView.state.sliceDoc(from, to).trim();
+    }
+  }
+  if (typeof window !== 'undefined') {
+    return window.getSelection()?.toString().trim() ?? '';
+  }
+  return '';
+}
+
+function insertMarkdownHelper(
+  kind: 'h2' | 'bold' | 'italic' | 'code' | 'task' | 'canvas' | 'mermaid' | 'table'
+) {
   if (kind === 'canvas') {
     insertInlineCanvas();
     return;
   }
   if (kind === 'mermaid') {
     insertMermaidDiagram();
+    return;
+  }
+  if (kind === 'table') {
+    insertMarkdownTable();
     return;
   }
 
@@ -723,6 +785,8 @@ defineExpose({
   insertMarkdownHelper,
   insertInlineCanvas,
   insertMermaidDiagram,
+  insertMarkdownTable,
+  getSelectedText,
   getActiveBlockIdx,
   getActiveTextarea: () => (props.rawSourceMode ? rawTextareaRef.value : null),
   getDocEl: () => docElRef.value,
