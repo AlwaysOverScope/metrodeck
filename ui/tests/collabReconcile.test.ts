@@ -1,0 +1,232 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  buildCollabWsUrl,
+  formatCollaboratorLabel,
+  makeDraftRoomId,
+  makeNoteRoomId,
+  makeProjectRoomId,
+  reconcileIncomingDraft,
+  reconcileIncomingDraftClear,
+  reconcileIncomingNote,
+  type CollabActorLike,
+  type CollabDraftLike,
+  type CollabNoteLiveLike,
+} from '../src/utils/collabReconcile.ts';
+
+const selfDesktop: CollabActorLike = {
+  user_id: 'google:alex-sub',
+  client_id: 'pc-a',
+  display_name: 'Alex',
+  email: 'alex@example.com',
+  device_name: 'Workstation',
+  platform: 'desktop',
+  role: 'owner',
+};
+
+const selfLaptop: CollabActorLike = {
+  user_id: 'google:alex-sub',
+  client_id: 'pc-b',
+  display_name: 'Alex',
+  email: 'alex@example.com',
+  device_name: 'MacBook Pro',
+  platform: 'desktop',
+  role: 'owner',
+};
+
+const teammateBob: CollabActorLike = {
+  user_id: 'google:bob-sub',
+  client_id: 'bob-linux',
+  display_name: 'Bob',
+  email: 'bob@example.com',
+  device_name: 'ThinkPad',
+  platform: 'desktop',
+  role: 'editor',
+};
+
+test('room ID builders produce canonical draft, note, and project identifiers', () => {
+  assert.equal(makeDraftRoomId('proj_1', 'agent_abc'), 'draft:proj_1:agent_abc');
+  assert.equal(makeDraftRoomId(null, 'agent_abc'), 'draft:global:agent_abc');
+  assert.equal(makeNoteRoomId('proj_1', '/specs\\Plan.md'), 'note:proj_1:specs/Plan.md');
+  assert.equal(makeProjectRoomId('proj_1'), 'project:proj_1');
+});
+
+test('buildCollabWsUrl handles active daemon and standalone peer/relay URLs safely', () => {
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'daemon',
+      serverUrl: 'http://127.0.0.1:8420',
+      authToken: 'mdk_ds_abc',
+      attachToken: true,
+    }),
+    'ws://127.0.0.1:8420/api/v1/collab/ws?token=mdk_ds_abc'
+  );
+
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'daemon',
+      serverUrl: 'https://homelab.tailnet.ts.net:8420/',
+      authToken: '',
+      attachToken: true,
+    }),
+    'wss://homelab.tailnet.ts.net:8420/api/v1/collab/ws'
+  );
+
+  // Standalone multi-PC relay mode appends /api/v1/collab/ws if needed and never leaks daemon token
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'relay',
+      serverUrl: 'http://127.0.0.1:8420',
+      customRelayUrl: 'https://peer-pc.tailnet.ts.net:8420',
+      authToken: 'secret-local-token',
+      attachToken: true,
+    }),
+    'wss://peer-pc.tailnet.ts.net:8420/api/v1/collab/ws'
+  );
+
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'relay',
+      serverUrl: 'http://127.0.0.1:8420',
+      customRelayUrl: 'wss://collab.metrodeck.app/api/v1/collab/ws',
+    }),
+    'wss://collab.metrodeck.app/api/v1/collab/ws'
+  );
+
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'relay',
+      serverUrl: 'http://127.0.0.1:8420',
+      customRelayUrl: 'ftp://invalid.example.com',
+    }),
+    null
+  );
+});
+
+test('reconcileIncomingDraft mirrors same-user devices live and isolates org teammates as previews', () => {
+  const fromLaptop: CollabDraftLike = {
+    room_id: 'draft:proj_1:sess_1',
+    project_id: 'proj_1',
+    session_key: 'sess_1',
+    text: 'Half typed prompt on my laptop...',
+    version: 3,
+    updated_by: selfLaptop,
+    updated_at: '2026-12-11T20:00:00Z',
+  };
+
+  // Same user on second computer -> live mirror directly into composer
+  const mirrored = reconcileIncomingDraft({
+    localText: '',
+    localVersion: 2,
+    incoming: fromLaptop,
+    selfUserId: selfDesktop.user_id,
+    selfClientId: selfDesktop.client_id,
+  });
+  assert.equal(mirrored.action, 'mirror_local');
+  if (mirrored.action === 'mirror_local') {
+    assert.equal(mirrored.text, 'Half typed prompt on my laptop...');
+    assert.equal(mirrored.version, 3);
+  }
+
+  // Older Lamport version is ignored so stale packets never revert newer typing
+  assert.equal(
+    reconcileIncomingDraft({
+      localText: 'Newer text',
+      localVersion: 5,
+      incoming: fromLaptop,
+      selfUserId: selfDesktop.user_id,
+      selfClientId: selfDesktop.client_id,
+    }).action,
+    'ignore'
+  );
+
+  // Own echo is ignored
+  assert.equal(
+    reconcileIncomingDraft({
+      localText: 'Hi',
+      localVersion: 1,
+      incoming: { ...fromLaptop, updated_by: selfDesktop },
+      selfUserId: selfDesktop.user_id,
+      selfClientId: selfDesktop.client_id,
+    }).action,
+    'ignore'
+  );
+
+  // Different user (Teams / Org teammate) -> non-destructive preview, never overwrites local composer
+  const teammateRes = reconcileIncomingDraft({
+    localText: 'My own draft',
+    localVersion: 4,
+    incoming: { ...fromLaptop, text: 'Bob is drafting a question', updated_by: teammateBob },
+    selfUserId: selfDesktop.user_id,
+    selfClientId: selfDesktop.client_id,
+  });
+  assert.equal(teammateRes.action, 'teammate_preview');
+});
+
+test('reconcileIncomingDraftClear clears same-user composer or clears teammate preview separately', () => {
+  assert.deepEqual(
+    reconcileIncomingDraftClear({
+      localVersion: 3,
+      incomingVersion: 4,
+      clearedByUserId: selfLaptop.user_id,
+      clearedByClientId: selfLaptop.client_id,
+      selfUserId: selfDesktop.user_id,
+      selfClientId: selfDesktop.client_id,
+    }),
+    { action: 'clear_local', version: 4 }
+  );
+
+  assert.deepEqual(
+    reconcileIncomingDraftClear({
+      localVersion: 3,
+      incomingVersion: 1,
+      clearedByUserId: teammateBob.user_id,
+      clearedByClientId: teammateBob.client_id,
+      selfUserId: selfDesktop.user_id,
+      selfClientId: selfDesktop.client_id,
+    }),
+    { action: 'clear_teammate_preview', userId: teammateBob.user_id }
+  );
+});
+
+test('reconcileIncomingNote applies live edits when idle and avoids interrupting active typing', () => {
+  const incomingNote: CollabNoteLiveLike = {
+    room_id: 'note:proj_1:Spec.md',
+    project_id: 'proj_1',
+    rel_path: 'Spec.md',
+    base_version: 2,
+    content: '# Spec\nUpdated from MacBook',
+    revision: 5,
+    dirty: true,
+    updated_by: selfLaptop,
+    updated_at: '2026-12-11T20:00:00Z',
+  };
+
+  // Idle & clean -> apply live immediately
+  const applied = reconcileIncomingNote({
+    localContent: '# Spec\nOld',
+    localDirty: false,
+    lastLocalEditMs: 1000,
+    nowMs: 5000,
+    incoming: incomingNote,
+    selfClientId: selfDesktop.client_id,
+  });
+  assert.equal(applied.action, 'apply_live');
+
+  // Actively typing locally -> surface notice without janking caret
+  const guarded = reconcileIncomingNote({
+    localContent: '# Spec\nTyping here',
+    localDirty: true,
+    lastLocalEditMs: 4800,
+    nowMs: 5000,
+    incoming: incomingNote,
+    selfClientId: selfDesktop.client_id,
+  });
+  assert.equal(guarded.action, 'remote_editing_notice');
+});
+
+test('formatCollaboratorLabel shows device name for self and name+device for teammates', () => {
+  assert.equal(formatCollaboratorLabel(selfLaptop, selfDesktop.user_id), 'MacBook Pro');
+  assert.equal(formatCollaboratorLabel(teammateBob, selfDesktop.user_id), 'Bob (ThinkPad)');
+});

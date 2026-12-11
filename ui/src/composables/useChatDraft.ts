@@ -1,7 +1,14 @@
 import { ref, unref, watch, onDeactivated, onUnmounted, type MaybeRefOrGetter, type Ref } from 'vue';
 
 import { durableStorage } from '@/services/storage';
+import { useCollabStore } from '@/stores/collab';
+import { useSettingsStore } from '@/stores/settings';
 import { shouldFlushDraftValue, shouldPersistDraft } from '@/utils/chatDraftGate';
+import {
+  makeDraftRoomId,
+  reconcileIncomingDraft,
+  reconcileIncomingDraftClear,
+} from '@/utils/collabReconcile';
 
 /**
  * A per-conversation prompt draft that survives switching away and reloading.
@@ -32,6 +39,11 @@ export interface UseChatDraftOptions {
    * `flush()` and `clear()` still work, so a caller can correct the stored value on the way out.
    */
   paused?: MaybeRefOrGetter<boolean>;
+  /**
+   * Optional project scope enabling live cross-device draft mirroring over the optional
+   * WebSocket collaboration layer when enabled in Settings.
+   */
+  collabProjectId?: MaybeRefOrGetter<string | null | undefined>;
 }
 
 export interface UseChatDraft {
@@ -51,6 +63,21 @@ export function useChatDraft(
   const text = ref('');
   const isPaused = () =>
     typeof opts.paused === 'function' ? opts.paused() : Boolean(unref(opts.paused));
+  const resolveCollabProjectId = () =>
+    opts.collabProjectId === undefined
+      ? null
+      : typeof opts.collabProjectId === 'function'
+        ? opts.collabProjectId()
+        : unref(opts.collabProjectId);
+  const collabEnabledForDraft = opts.collabProjectId !== undefined;
+  const settings = collabEnabledForDraft ? useSettingsStore() : null;
+  const collab = collabEnabledForDraft ? useCollabStore() : null;
+  let collabTimer: ReturnType<typeof setTimeout> | null = null;
+  let leaveCollabRoom: (() => void) | null = null;
+  let unsubDraftUpdate: (() => void) | null = null;
+  let unsubDraftClear: (() => void) | null = null;
+  let activeCollabRoomId: string | null = null;
+  const draftVersions: Record<string, number> = {};
 
   // Authoritative, synchronous, and never waits on storage.
   const cache: Record<string, string> = {};
@@ -93,6 +120,66 @@ export function useChatDraft(
     flushKey(conversationKey.value, text.value);
   }
 
+  function detachCollabRoom() {
+    if (collabTimer) {
+      clearTimeout(collabTimer);
+      collabTimer = null;
+    }
+    unsubDraftUpdate?.();
+    unsubDraftUpdate = null;
+    unsubDraftClear?.();
+    unsubDraftClear = null;
+    leaveCollabRoom?.();
+    leaveCollabRoom = null;
+    activeCollabRoomId = null;
+  }
+
+  function attachCollabRoom(key: string | null | undefined) {
+    detachCollabRoom();
+    if (!collab || !settings || !key) return;
+    const pid = resolveCollabProjectId() || 'global';
+    const roomId = makeDraftRoomId(pid, `${opts.storagePrefix}:${key}`);
+    activeCollabRoomId = roomId;
+    leaveCollabRoom = collab.joinRoom(roomId);
+    unsubDraftUpdate = collab.onDraftUpdate(roomId, (incoming) => {
+      if (conversationKey.value !== key || isPaused()) return;
+      const res = reconcileIncomingDraft({
+        localText: text.value,
+        localVersion: draftVersions[key] ?? 0,
+        incoming,
+        selfUserId: collab.selfActor?.user_id,
+        selfClientId: settings.clientId,
+      });
+      if (res.action === 'mirror_local') {
+        draftVersions[key] = res.version;
+        cache[key] = res.text;
+        loading = true;
+        text.value = res.text;
+        loading = false;
+        persist(key, res.text);
+      }
+    });
+    unsubDraftClear = collab.onDraftClear(roomId, (payload) => {
+      if (conversationKey.value !== key || isPaused()) return;
+      const res = reconcileIncomingDraftClear({
+        localVersion: draftVersions[key] ?? 0,
+        incomingVersion: payload.version,
+        clearedByUserId: payload.clearedBy.user_id,
+        clearedByClientId: payload.clearedBy.client_id,
+        selfUserId: collab.selfActor?.user_id,
+        selfClientId: settings.clientId,
+      });
+      if (res.action === 'clear_local') {
+        draftVersions[key] = res.version;
+        cache[key] = '';
+        loading = true;
+        text.value = '';
+        loading = false;
+        persist(key, '');
+      }
+    });
+  }
+
   function clear() {
     const key = conversationKey.value;
     if (!key) {
@@ -103,6 +190,16 @@ export function useChatDraft(
     text.value = '';
     loading = false;
     flushKey(key, '', true);
+    if (collab && activeCollabRoomId) {
+      const nextVer = (draftVersions[key] ?? 0) + 1;
+      draftVersions[key] = nextVer;
+      collab.publishDraftClear({
+        roomId: activeCollabRoomId,
+        projectId: resolveCollabProjectId() || 'global',
+        sessionKey: `${opts.storagePrefix}:${key}`,
+        version: nextVer,
+      });
+    }
   }
 
   function readSync(key: string): string | undefined {
@@ -131,6 +228,7 @@ export function useChatDraft(
       text.value = nextKey ? syncVal ?? '' : '';
       hydratedKey = nextKey ?? null;
       loading = false;
+      attachCollabRoom(nextKey);
       if (!nextKey) return;
 
       // Only consult IndexedDB when neither memory nor localStorage knew about this key,
@@ -157,10 +255,33 @@ export function useChatDraft(
       timer = null;
       persist(key, value);
     }, debounceMs);
+    if (collab && activeCollabRoomId) {
+      if (collabTimer) clearTimeout(collabTimer);
+      const roomId = activeCollabRoomId;
+      const pid = resolveCollabProjectId() || 'global';
+      collabTimer = setTimeout(() => {
+        collabTimer = null;
+        const nextVer = (draftVersions[key] ?? 0) + 1;
+        draftVersions[key] = nextVer;
+        collab.publishDraftUpdate({
+          roomId,
+          projectId: pid,
+          sessionKey: `${opts.storagePrefix}:${key}`,
+          text: value,
+          version: nextVer,
+        });
+      }, 80);
+    }
   });
 
-  onDeactivated(flush);
-  onUnmounted(flush);
+  onDeactivated(() => {
+    flush();
+    detachCollabRoom();
+  });
+  onUnmounted(() => {
+    flush();
+    detachCollabRoom();
+  });
 
   return { text, flush, clear };
 }
