@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-app"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
