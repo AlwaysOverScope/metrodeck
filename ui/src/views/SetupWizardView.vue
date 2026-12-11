@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useCollabStore } from '@/stores/collab';
+import { buildCollabWsUrl } from '@/utils/collabReconcile';
 import { useSettingsStore } from '@/stores/settings';
 import {
   checkDaemonUpdate,
@@ -958,26 +959,53 @@ const collabScopeLabel = computed(() => {
   return 'Personal';
 });
 
+const suggestedDaemonRelayUrl = ref<string | null>(null);
+
 async function loadCollabStatus() {
   const st = await collab.refreshDaemonCollabStatus();
   if (st) {
     collabOrgInput.value = st.config.org_id ?? '';
-    if (!settings.collabRelayUrl && st.config.relay_url) {
-      settings.collabRelayUrl = st.config.relay_url;
+    const candidate = (st.config.relay_url ?? '').trim();
+    const valid = candidate
+      ? buildCollabWsUrl({ mode: 'relay', serverUrl: '', customRelayUrl: candidate })
+      : null;
+    if (valid && candidate !== settings.collabRelayUrl.trim()) {
+      suggestedDaemonRelayUrl.value = candidate;
+    } else {
+      suggestedDaemonRelayUrl.value = null;
     }
   }
+}
+
+function acceptSuggestedDaemonRelayUrl() {
+  const candidate = (suggestedDaemonRelayUrl.value ?? '').trim();
+  if (!candidate) return;
+  const valid = buildCollabWsUrl({ mode: 'relay', serverUrl: '', customRelayUrl: candidate });
+  if (!valid) {
+    collabFeedback.value = 'Rejected invalid or insecure relay URL (wss:// required for remote relays).';
+    suggestedDaemonRelayUrl.value = null;
+    return;
+  }
+  settings.collabRelayUrl = candidate;
+  suggestedDaemonRelayUrl.value = null;
 }
 
 async function saveDaemonCollabSettings() {
   collabSaving.value = true;
   collabFeedback.value = null;
   try {
+    const relayUrl = settings.collabEndpointMode === 'relay' ? settings.collabRelayUrl.trim() : '';
+    if (relayUrl && !buildCollabWsUrl({ mode: 'relay', serverUrl: '', customRelayUrl: relayUrl })) {
+      collabFeedback.value =
+        'Invalid relay URL: use wss:// (or loopback/Tailscale) with no embedded credentials or metadata hosts.';
+      return;
+    }
     await collab.saveDaemonCollabConfig({
       enabled: settings.collabEnabled,
       allow_draft_sync: settings.collabDraftSync,
       allow_note_live_sync: settings.collabNoteLiveSync,
       org_id: collabOrgInput.value.trim(),
-      relay_url: settings.collabEndpointMode === 'relay' ? settings.collabRelayUrl.trim() : '',
+      relay_url: relayUrl,
     });
     collabFeedback.value = 'Realtime WebSocket settings saved.';
   } catch (err) {
@@ -1830,8 +1858,28 @@ onMounted(() => {
                   />
                   <p class="section-lead" style="margin-top: 4px">
                     Connect two standalone computers running local daemons through a shared peer
-                    daemon (Tailscale/LAN) or dedicated WebSocket relay.
+                    daemon (Tailscale/LAN) or dedicated WebSocket relay (wss:// required for remote
+                    hosts).
                   </p>
+                  <div v-if="suggestedDaemonRelayUrl" class="action-bar" style="margin-top: 6px">
+                    <span class="section-lead mono">
+                      Daemon advertised relay: <code>{{ suggestedDaemonRelayUrl }}</code>
+                    </span>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--sm"
+                      @click="acceptSuggestedDaemonRelayUrl"
+                    >
+                      Use suggested relay
+                    </button>
+                    <button
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--sm"
+                      @click="suggestedDaemonRelayUrl = null"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </div>
 
                 <div class="ae-grid-2">

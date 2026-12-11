@@ -325,6 +325,12 @@ test('safeVsCodeUri, isExpectedOAuthCallbackOrigin, and sanitizeShellHostName en
     'file:///etc/passwd',
     'https://evil.example.com',
     'vscode://file/a\n/b',
+    'vscode://evil.extension/run?cmd=id',
+    'vscode://file//evil-smb-host/share/file.txt',
+    'vscode://file/home/user/../../etc/passwd',
+    'vscode://file/home/user/repo?windowId=_blank',
+    'vscode://file/home/user/repo#frag',
+    'cursor://file/home/user/repo',
     '',
   ]) {
     assert.equal(safeVsCodeUri(bad), null, `expected rejection for VS Code URI: ${bad}`);

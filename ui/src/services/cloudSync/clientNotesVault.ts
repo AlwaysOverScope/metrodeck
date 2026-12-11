@@ -21,6 +21,7 @@ import {
   computeSimpleLineDiff,
   contextPathForSpec,
   createDefaultSpecFlowState,
+  isForbiddenObjectKey,
   mergeNotesSnapshots,
   normalizeNoteRelPath,
   type NotesMergeResult,
@@ -29,6 +30,7 @@ import {
 export interface ClientVaultKVBackend {
   getMetaValue<T = unknown>(key: string): Promise<T | null>;
   setMetaValue(key: string, value: unknown): Promise<void>;
+  deleteMetaValue?(key: string): Promise<void>;
 }
 
 let registeredKvBackend: ClientVaultKVBackend | null = null;
@@ -94,8 +96,37 @@ export interface ClientVaultChangeEvent {
 
 type VaultListener = (event: ClientVaultChangeEvent) => void;
 
+function createSafeMap<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+function sanitizeFlatMap<T>(src: Record<string, T> | null | undefined): Record<string, T> {
+  const out = createSafeMap<T>();
+  if (!src || typeof src !== 'object') return out;
+  for (const [k, v] of Object.entries(src)) {
+    if (isForbiddenObjectKey(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function sanitizeNestedMap<T>(
+  src: Record<string, Record<string, T>> | null | undefined
+): Record<string, Record<string, T>> {
+  const out = createSafeMap<Record<string, T>>();
+  if (!src || typeof src !== 'object') return out;
+  for (const [pid, inner] of Object.entries(src)) {
+    if (isForbiddenObjectKey(pid)) continue;
+    out[pid] = sanitizeFlatMap(inner);
+  }
+  return out;
+}
+
 function projectKey(projectId?: string | null): string {
   const trimmed = (projectId ?? '').trim();
+  if (trimmed && isForbiddenObjectKey(trimmed)) {
+    throw new Error(`invalid project identifier '${trimmed}'`);
+  }
   return trimmed || GLOBAL_PROJECT_KEY;
 }
 
@@ -111,11 +142,11 @@ function emptyVault(scopeKey: string): PersistedClientVault {
   return {
     schemaVersion: 1,
     scopeKey,
-    notes: {},
-    noteMeta: {},
-    noteTombstones: {},
-    folders: {},
-    versions: {},
+    notes: createSafeMap(),
+    noteMeta: createSafeMap(),
+    noteTombstones: createSafeMap(),
+    folders: createSafeMap(),
+    versions: createSafeMap(),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -207,11 +238,11 @@ export class ClientNotesVault {
       this.data = {
         schemaVersion: 1,
         scopeKey: cleanScope,
-        notes: loaded.notes ?? {},
-        noteMeta: loaded.noteMeta ?? {},
-        noteTombstones: loaded.noteTombstones ?? {},
-        folders: loaded.folders ?? {},
-        versions: loaded.versions ?? {},
+        notes: sanitizeNestedMap(loaded.notes),
+        noteMeta: sanitizeNestedMap(loaded.noteMeta),
+        noteTombstones: sanitizeNestedMap(loaded.noteTombstones),
+        folders: sanitizeFlatMap(loaded.folders),
+        versions: sanitizeNestedMap(loaded.versions),
         updatedAt: loaded.updatedAt ?? new Date().toISOString(),
       };
     } else {
@@ -225,6 +256,49 @@ export class ClientNotesVault {
     this.scopeKey = scopeKey;
     this.hydratedScope = null;
     this.data = emptyVault(scopeKey);
+  }
+
+  /**
+   * Explicitly wipes locally persisted plaintext notes/SpecFlow state from localStorage &
+   * IndexedDB on sign-out so notes do not linger on shared devices. Cloud copies are untouched.
+   */
+  async purgePersistedAccount(scopeKey?: string | null): Promise<void> {
+    const scopesToClear = new Set<string>();
+    const requested = (scopeKey ?? '').trim().toLowerCase();
+    if (requested) scopesToClear.add(requested);
+    if (this.scopeKey) scopesToClear.add(this.scopeKey);
+    if (this.hydratedScope) scopesToClear.add(this.hydratedScope);
+    scopesToClear.add('default');
+
+    if (typeof localStorage !== 'undefined') {
+      try {
+        for (const s of scopesToClear) {
+          localStorage.removeItem(this.storageKey(s));
+        }
+        if (!requested) {
+          for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith(VAULT_STORAGE_PREFIX)) {
+              localStorage.removeItem(k);
+            }
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+
+    if (registeredKvBackend?.deleteMetaValue) {
+      for (const s of scopesToClear) {
+        await registeredKvBackend.deleteMetaValue(this.storageKey(s)).catch(() => {});
+      }
+    } else if (registeredKvBackend) {
+      for (const s of scopesToClear) {
+        await registeredKvBackend.setMetaValue(this.storageKey(s), null).catch(() => {});
+      }
+    }
+
+    this.resetMemory('default');
   }
 
   private persist(): void {
@@ -251,18 +325,21 @@ export class ClientNotesVault {
     note_meta: Record<string, Record<string, string>>;
     note_tombstones: Record<string, Record<string, string>>;
   } {
-    const notes: Record<string, Record<string, string>> = {};
-    const note_meta: Record<string, Record<string, string>> = {};
-    const note_tombstones: Record<string, Record<string, string>> = {};
+    const notes: Record<string, Record<string, string>> = createSafeMap();
+    const note_meta: Record<string, Record<string, string>> = createSafeMap();
+    const note_tombstones: Record<string, Record<string, string>> = createSafeMap();
 
     for (const [pid, files] of Object.entries(this.data.notes)) {
-      if (Object.keys(files).length > 0) notes[pid] = { ...files };
+      if (isForbiddenObjectKey(pid)) continue;
+      if (Object.keys(files).length > 0) notes[pid] = sanitizeFlatMap(files);
     }
     for (const [pid, meta] of Object.entries(this.data.noteMeta)) {
-      if (Object.keys(meta).length > 0) note_meta[pid] = { ...meta };
+      if (isForbiddenObjectKey(pid)) continue;
+      if (Object.keys(meta).length > 0) note_meta[pid] = sanitizeFlatMap(meta);
     }
     for (const [pid, tombs] of Object.entries(this.data.noteTombstones)) {
-      if (Object.keys(tombs).length > 0) note_tombstones[pid] = { ...tombs };
+      if (isForbiddenObjectKey(pid)) continue;
+      if (Object.keys(tombs).length > 0) note_tombstones[pid] = sanitizeFlatMap(tombs);
     }
     return { notes, note_meta, note_tombstones };
   }
@@ -377,17 +454,24 @@ export class ClientNotesVault {
     const files = this.data.notes[pid] ?? {};
 
     let content: string;
-    if (rel in files) {
+    const hasFile = Object.hasOwn(files, rel);
+    const scratchTombstoned = Boolean(
+      this.data.noteTombstones[pid] && Object.hasOwn(this.data.noteTombstones[pid], 'Scratchpad.md')
+    );
+    if (hasFile) {
       content = files[rel];
-    } else if (rel === 'Scratchpad.md' && !this.data.noteTombstones[pid]?.['Scratchpad.md']) {
+    } else if (rel === 'Scratchpad.md' && !scratchTombstoned) {
       content = '';
     } else {
       throw new Error(`note '${rel}' not found in vault`);
     }
 
-    const versions = this.data.versions[pid]?.[rel] ?? [];
+    const versions =
+      this.data.versions[pid] && Object.hasOwn(this.data.versions[pid], rel)
+        ? this.data.versions[pid][rel]
+        : [];
     const latest = versions.length > 0 ? versions[versions.length - 1] : null;
-    const versionCount = latest ? latest.version : rel in files ? 1 : 0;
+    const versionCount = latest ? latest.version : hasFile ? 1 : 0;
 
     return {
       rel_path: rel,
@@ -420,13 +504,15 @@ export class ClientNotesVault {
     const rootDir = this.rootLabel(projectId);
     const now = new Date().toISOString();
 
-    if (!this.data.notes[pid]) this.data.notes[pid] = {};
-    if (!this.data.noteMeta[pid]) this.data.noteMeta[pid] = {};
-    if (!this.data.versions[pid]) this.data.versions[pid] = {};
+    if (!Object.hasOwn(this.data.notes, pid)) this.data.notes[pid] = createSafeMap();
+    if (!Object.hasOwn(this.data.noteMeta, pid)) this.data.noteMeta[pid] = createSafeMap();
+    if (!Object.hasOwn(this.data.versions, pid)) this.data.versions[pid] = createSafeMap();
 
-    const existed = rel in this.data.notes[pid];
+    const existed = Object.hasOwn(this.data.notes[pid], rel);
     const prevContent = existed ? this.data.notes[pid][rel] : '';
-    const existingVers = this.data.versions[pid][rel] ?? [];
+    const existingVers = Object.hasOwn(this.data.versions[pid], rel)
+      ? this.data.versions[pid][rel]
+      : [];
     const currentVersion =
       existingVers.length > 0 ? existingVers[existingVers.length - 1].version : existed ? 1 : 0;
 
@@ -522,9 +608,9 @@ export class ClientNotesVault {
     const now = new Date().toISOString();
     const prefix = `${rel.replace(/\/+$/, '')}/`;
 
-    const files = this.data.notes[pid] ?? {};
+    const files = Object.hasOwn(this.data.notes, pid) ? this.data.notes[pid] : createSafeMap<string>();
     const removedPaths: string[] = [];
-    if (rel in files) {
+    if (Object.hasOwn(files, rel)) {
       delete files[rel];
       removedPaths.push(rel);
     }
@@ -542,7 +628,9 @@ export class ClientNotesVault {
       removedPaths.some((p) => p.startsWith(prefix));
     this.data.folders[pid] = afterFolders;
 
-    if (!this.data.noteTombstones[pid]) this.data.noteTombstones[pid] = {};
+    if (!Object.hasOwn(this.data.noteTombstones, pid)) {
+      this.data.noteTombstones[pid] = createSafeMap();
+    }
     if (removedPaths.length === 0 && !isDir) {
       this.data.noteTombstones[pid][rel] = now;
     } else {
@@ -566,7 +654,7 @@ export class ClientNotesVault {
               sfChanged = true;
             }
           }
-        } else if (sf.specs && rel in sf.specs) {
+        } else if (sf.specs && Object.hasOwn(sf.specs, rel)) {
           delete sf.specs[rel];
           sfChanged = true;
         }
@@ -574,7 +662,9 @@ export class ClientNotesVault {
           sf.revision = (sf.revision ?? 0) + 1;
           sf.updated_at = now;
           files[SPECFLOW_STATE_REL_PATH] = JSON.stringify(sf, null, 2);
-          if (!this.data.noteMeta[pid]) this.data.noteMeta[pid] = {};
+          if (!Object.hasOwn(this.data.noteMeta, pid)) {
+            this.data.noteMeta[pid] = createSafeMap();
+          }
           this.data.noteMeta[pid][SPECFLOW_STATE_REL_PATH] = now;
         }
       } catch {
@@ -604,21 +694,27 @@ export class ClientNotesVault {
     const pid = projectKey(projectId);
     const rootDir = this.rootLabel(projectId);
     const now = new Date().toISOString();
-    const files = this.data.notes[pid] ?? (this.data.notes[pid] = {});
-    const meta = this.data.noteMeta[pid] ?? (this.data.noteMeta[pid] = {});
-    const tombs = this.data.noteTombstones[pid] ?? (this.data.noteTombstones[pid] = {});
+    const files = Object.hasOwn(this.data.notes, pid)
+      ? this.data.notes[pid]
+      : (this.data.notes[pid] = createSafeMap());
+    const meta = Object.hasOwn(this.data.noteMeta, pid)
+      ? this.data.noteMeta[pid]
+      : (this.data.noteMeta[pid] = createSafeMap());
+    const tombs = Object.hasOwn(this.data.noteTombstones, pid)
+      ? this.data.noteTombstones[pid]
+      : (this.data.noteTombstones[pid] = createSafeMap());
     const oldPrefix = `${fromRel.replace(/\/+$/, '')}/`;
     const newPrefix = `${destRel.replace(/\/+$/, '')}/`;
 
     let isDir = false;
-    if (fromRel in files) {
+    if (Object.hasOwn(files, fromRel)) {
       files[destRel] = files[fromRel];
       delete files[fromRel];
       meta[destRel] = now;
       delete meta[fromRel];
       tombs[fromRel] = now;
       delete tombs[destRel];
-      if (this.data.versions[pid]?.[fromRel]) {
+      if (Object.hasOwn(this.data.versions, pid) && Object.hasOwn(this.data.versions[pid], fromRel)) {
         this.data.versions[pid][destRel] = this.data.versions[pid][fromRel].map((v) => ({
           ...v,
           rel_path: destRel,
@@ -665,7 +761,7 @@ export class ClientNotesVault {
               sfChanged = true;
             }
           }
-        } else if (sf.specs && fromRel in sf.specs) {
+        } else if (sf.specs && Object.hasOwn(sf.specs, fromRel)) {
           sf.specs[destRel] = sf.specs[fromRel];
           delete sf.specs[fromRel];
           sfChanged = true;
@@ -789,9 +885,9 @@ export class ClientNotesVault {
         ...def,
         ...parsed,
         routing_prefs: { ...def.routing_prefs, ...(parsed.routing_prefs ?? {}) },
-        agent_meta: parsed.agent_meta ?? {},
+        agent_meta: sanitizeFlatMap(parsed.agent_meta),
         domain_memory: Array.isArray(parsed.domain_memory) ? parsed.domain_memory : [],
-        specs: parsed.specs ?? {},
+        specs: sanitizeFlatMap(parsed.specs),
       };
     } catch {
       return createDefaultSpecFlowState();
@@ -809,8 +905,8 @@ export class ClientNotesVault {
       revision: Math.max(curRev, state.revision ?? 0) + 1,
       updated_at: now,
     };
-    if (!this.data.notes[pid]) this.data.notes[pid] = {};
-    if (!this.data.noteMeta[pid]) this.data.noteMeta[pid] = {};
+    if (!Object.hasOwn(this.data.notes, pid)) this.data.notes[pid] = createSafeMap();
+    if (!Object.hasOwn(this.data.noteMeta, pid)) this.data.noteMeta[pid] = createSafeMap();
     this.data.notes[pid][SPECFLOW_STATE_REL_PATH] = JSON.stringify(saved, null, 2);
     this.data.noteMeta[pid][SPECFLOW_STATE_REL_PATH] = now;
     this.persist();
@@ -872,7 +968,7 @@ export class ClientNotesVault {
     const pid = projectKey(req.project_id);
     const sf = this.readSpecFlowStateSync(pid);
     const specPath = normalizeNoteRelPath(req.spec_path, true);
-    if (!sf.specs[specPath]) {
+    if (!Object.hasOwn(sf.specs, specPath)) {
       sf.specs[specPath] = {
         status: 'draft',
         archived: false,

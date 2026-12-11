@@ -428,6 +428,9 @@ pub(crate) fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<Pa
 }
 
 pub(crate) fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, String> {
+    if raw.contains('\\') || raw.contains('\0') {
+        return Err("path contains invalid characters".into());
+    }
     let trimmed = raw.trim().trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("note path must not be empty".into());
@@ -437,7 +440,12 @@ pub(crate) fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, 
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                if s == ".git" || s == HISTORY_DIR_NAME || s == SPECFLOW_DIR_NAME || s.contains('\0') {
+                if s.starts_with('.')
+                    || s == ".git"
+                    || s == HISTORY_DIR_NAME
+                    || s == SPECFLOW_DIR_NAME
+                    || s.contains('\0')
+                {
                     return Err("invalid path segment".into());
                 }
                 rel.push(seg);
@@ -1962,7 +1970,13 @@ pub async fn api_export_notes_keep(
         .map(|p| p.name)
         .unwrap_or_else(|| "Global".to_string());
 
-    let tree = list_notes(&state, pid).map_err(|e| {
+    let is_cloud = state.cloud_vault.is_cloud_notes_mode(&state);
+    let tree = if is_cloud {
+        state.cloud_vault.list_notes(&state, pid).await
+    } else {
+        list_notes(&state, pid)
+    }
+    .map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
@@ -1990,7 +2004,12 @@ pub async fn api_export_notes_keep(
                 continue;
             }
         }
-        let Ok(file) = read_note(&state, pid, &entry.rel_path) else {
+        let file_res = if is_cloud {
+            state.cloud_vault.read_note(&state, pid, &entry.rel_path).await
+        } else {
+            read_note(&state, pid, &entry.rel_path)
+        };
+        let Ok(file) = file_res else {
             continue;
         };
         let (title, body, checklist) = parse_markdown_for_keep(&file.rel_path, &file.content);
@@ -2352,7 +2371,13 @@ pub async fn api_sync_notes_google_drive(
         }
     }
 
-    let local_tree = list_notes(&state, pid).map_err(|e| {
+    let is_cloud = state.cloud_vault.is_cloud_notes_mode(&state);
+    let local_tree = if is_cloud {
+        state.cloud_vault.list_notes(&state, pid).await
+    } else {
+        list_notes(&state, pid)
+    }
+    .map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
@@ -2361,7 +2386,12 @@ pub async fn api_sync_notes_google_drive(
     let mut local_map: BTreeMap<String, NoteFileResponse> = BTreeMap::new();
     for entry in local_tree.entries {
         if entry.kind == "file" && entry.rel_path.to_ascii_lowercase().ends_with(".md") {
-            if let Ok(note) = read_note(&state, pid, &entry.rel_path) {
+            let note_res = if is_cloud {
+                state.cloud_vault.read_note(&state, pid, &entry.rel_path).await
+            } else {
+                read_note(&state, pid, &entry.rel_path)
+            };
+            if let Ok(note) = note_res {
                 let drive_name = drive_encode_rel_path(&note.rel_path);
                 local_map.insert(drive_name, note);
             }
@@ -2390,6 +2420,10 @@ pub async fn api_sync_notes_google_drive(
                 Some((_, None, _)) => true,
             };
             if !should_push {
+                continue;
+            }
+            if let Err(secret_err) = crate::storage_sync::scan_for_secrets(&note.content) {
+                errors.push(format!("push '{}' blocked: {secret_err}", note.rel_path));
                 continue;
             }
             if let Some((fid, _, _)) = remote {
@@ -2493,20 +2527,27 @@ pub async fn api_sync_notes_google_drive(
                     {
                         let content = String::from_utf8_lossy(&bytes).into_owned();
                         let rel = drive_decode_rel_path(drive_name);
-                        match write_note_with_meta(
-                            &state,
-                            &WriteNoteRequest {
-                                project_id: pid.map(String::from),
-                                path: rel.clone(),
-                                content,
-                                author_kind: Some("external".into()),
-                                author_label: Some("Google Drive".into()),
-                                session_id: None,
-                                runtime: None,
-                                summary: Some("Synced from Google Drive".into()),
-                        base_version: None,
-                            },
-                        ) {
+                        let write_req = WriteNoteRequest {
+                            project_id: pid.map(String::from),
+                            path: rel.clone(),
+                            content,
+                            author_kind: Some("external".into()),
+                            author_label: Some("Google Drive".into()),
+                            session_id: None,
+                            runtime: None,
+                            summary: Some("Synced from Google Drive".into()),
+                            base_version: None,
+                        };
+                        let write_res = if is_cloud {
+                            state
+                                .cloud_vault
+                                .write_note_checked(&state, &write_req)
+                                .await
+                                .map_err(NoteWriteError::into_string)
+                        } else {
+                            write_note_with_meta(&state, &write_req)
+                        };
+                        match write_res {
                             Ok(saved) => pulled.push(saved.rel_path),
                             Err(e) => errors.push(format!("write pulled '{rel}': {e}")),
                         }
@@ -2902,6 +2943,105 @@ mod tests {
         let (_, sf_after_del) = crate::specflow::load_specflow_state(&state, None).unwrap();
         assert!(!sf_after_del.specs.contains_key("archive/Spec.md"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_rel_path_blocks_backslash_and_dotfile_bypass() {
+        for bad in [
+            r".specflow\state.json",
+            r"..\..\escape.md",
+            r"folder\sub.md",
+            r"dir\.history\foo.jsonl",
+            ".env",
+            ".hidden/secret.md",
+            "ok/.hidden.md",
+        ] {
+            assert!(
+                sanitize_rel_path(bad, true).is_err(),
+                "sanitize_rel_path(require_md=true) must reject '{bad}'"
+            );
+            assert!(
+                sanitize_rel_path(bad, false).is_err(),
+                "sanitize_rel_path(require_md=false) must reject '{bad}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_export_notes_keep_uses_cloud_vault_without_touching_disk() {
+        use std::sync::Arc;
+        use async_trait::async_trait;
+        use metrodeck_protocol::{SetupSyncBundle, StorageBackendConfig, StorageBackendKind};
+
+        struct EmptyMockProvider;
+        #[async_trait]
+        impl crate::cloud_vault::CloudVaultProvider for EmptyMockProvider {
+            fn provider_id(&self) -> &'static str { "mock_keep" }
+            fn display_name(&self) -> &'static str { "Mock Keep" }
+            async fn is_configured(&self, _state: &AppState) -> bool { true }
+            async fn stat_remote_revision(&self, _state: &AppState) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            async fn pull_bundle(&self, _state: &AppState) -> Result<Option<(SetupSyncBundle, String)>, String> {
+                Ok(None)
+            }
+            async fn push_bundle(&self, _state: &AppState, _bundle: &SetupSyncBundle) -> Result<String, String> {
+                Ok("rev-1".into())
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("ae_notes_keep_cloud_{}", Uuid::now_v7()));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let mut scfg = StorageBackendConfig::default();
+        scfg.backend = StorageBackendKind::CloudVault;
+        scfg.cloud_provider = Some("mock_keep".into());
+        state
+            .store
+            .set_system_setting("storage_backend_config", &scfg)
+            .unwrap();
+        state
+            .cloud_vault
+            .set_override_provider(Some(Arc::new(EmptyMockProvider)));
+
+        state
+            .cloud_vault
+            .write_note_checked(
+                &state,
+                &WriteNoteRequest {
+                    project_id: None,
+                    path: "CloudOnly.md".into(),
+                    content: "# Cloud Keep\n- [ ] Zero disk".into(),
+                    author_kind: Some("user".into()),
+                    author_label: Some("You".into()),
+                    session_id: None,
+                    runtime: None,
+                    summary: None,
+                    base_version: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let Json(resp) = api_export_notes_keep(
+            State(state.clone()),
+            Query(KeepExportQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["note_count"], 1);
+        assert_eq!(resp["notes"][0]["title"], "Cloud Keep");
+        assert!(
+            !crate::cloud_vault::dir_has_any_files(&tmp.join("notes")),
+            "Keep export in cloud mode must not create files in daemon disk notes dir"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

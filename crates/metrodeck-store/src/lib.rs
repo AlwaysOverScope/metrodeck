@@ -600,16 +600,19 @@ impl Store {
                         let parent_id = match req.parent_id {
                             Some(ref pid) if !pid.trim().is_empty() => {
                                 let trimmed = pid.trim();
-                                let points_to_project: bool = conn.query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)
-                                         OR EXISTS(SELECT 1 FROM entities WHERE id = ?1 AND kind = 'project')",
+                                // Only permit binding `parent_id` when it references an ALREADY-EXISTING
+                                // non-Project entity (and never a project ID or non-existent ID that could
+                                // later be claimed by `create_project` in a pre-creation race).
+                                let valid_existing_non_project_parent: bool = conn.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM entities WHERE id = ?1 AND kind != 'project')
+                                         AND NOT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
                                     params![trimmed],
                                     |r| r.get(0),
                                 )?;
-                                if points_to_project {
-                                    None
+                                if valid_existing_non_project_parent {
+                                    Some(trimmed.to_string())
                                 } else {
-                                    Some(pid.clone())
+                                    None
                                 }
                             }
                             _ => None,
@@ -3891,6 +3894,34 @@ mod tests {
             })
             .unwrap();
         assert_eq!(clear_parent_attempt.parent_id.as_deref(), Some("proj-locked"));
+
+        // 4. UI-R6-L2: Pre-creation parent_id race: unprivileged creation with a non-existent parent_id
+        //    clears parent_id to None, while an existing non-Project entity parent is permitted.
+        let (future_race, _) = store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-precreate-race".into()),
+                kind: EntityKind::Agent,
+                name: "Precreate Race".into(),
+                status: EntityStatus::Active,
+                parent_id: Some("proj-not-created-yet".into()),
+                labels: Default::default(),
+                attributes: serde_json::json!({}),
+            })
+            .unwrap();
+        assert_eq!(future_race.parent_id, None);
+
+        let (valid_child, _) = store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-valid-child".into()),
+                kind: EntityKind::Agent,
+                name: "Valid Child".into(),
+                status: EntityStatus::Active,
+                parent_id: Some("agent-bound".into()),
+                labels: Default::default(),
+                attributes: serde_json::json!({}),
+            })
+            .unwrap();
+        assert_eq!(valid_child.parent_id.as_deref(), Some("agent-bound"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ import {
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
 import { stripAnsiControlSequences } from '@/utils/urlSafety';
-import { detectIsMac, isPasteShortcut } from '@/utils/terminalPaste';
+import { detectIsMac, isPasteShortcut, sanitizeTerminalPaste } from '@/utils/terminalPaste';
 import {
   listenNativeSshData,
   listenNativeSshExit,
@@ -163,7 +163,8 @@ function pasteClipboard() {
   void navigator.clipboard
     .readText()
     .then((txt) => {
-      if (txt && term) term.paste(txt);
+      const cleaned = sanitizeTerminalPaste(txt ?? '');
+      if (cleaned && term) term.paste(cleaned);
     })
     .catch(() => {});
   term?.focus();
@@ -481,6 +482,7 @@ function copySelection() {
 
 let lastVmTouchScrollEndedAt = 0;
 let cleanupVmTouchScroll: (() => void) | null = null;
+let cleanupVmPasteCapture: (() => void) | null = null;
 
 function focusTerminal() {
   if (Date.now() - lastVmTouchScrollEndedAt < 350) return;
@@ -666,6 +668,24 @@ onMounted(() => {
   term.open(hostEl.value);
   cleanupVmTouchScroll = attachVmTouchScroll(hostEl.value);
 
+  if (term.textarea) {
+    const ta = term.textarea;
+    const onPasteCapture = (ev: ClipboardEvent) => {
+      const raw = ev.clipboardData?.getData('text/plain');
+      if (typeof raw !== 'string') return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      const cleaned = sanitizeTerminalPaste(raw);
+      if (cleaned && term) {
+        term.paste(cleaned);
+      }
+    };
+    ta.addEventListener('paste', onPasteCapture, true);
+    cleanupVmPasteCapture = () => {
+      ta.removeEventListener('paste', onPasteCapture, true);
+    };
+  }
+
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== 'keydown') return true;
     const mod = ev.ctrlKey || ev.metaKey;
@@ -674,16 +694,21 @@ onMounted(() => {
       return false;
     }
     if (mod && ev.shiftKey && ev.code === 'KeyV') {
-      void navigator.clipboard.readText().then((txt) => {
-        if (txt && term) {
-          term.paste(txt);
-        }
-      });
+      ev.preventDefault();
+      void navigator.clipboard
+        .readText()
+        .then((txt) => {
+          const cleaned = sanitizeTerminalPaste(txt ?? '');
+          if (cleaned && term) {
+            term.paste(cleaned);
+          }
+        })
+        .catch(() => {});
       return false;
     }
     // The plain shortcut had the same `^V` problem as the tmux terminal: xterm turned it into
     // `0x16` and cancelled the event, so the browser never pasted. Returning `false` without
-    // reading the clipboard ourselves lets the native paste through.
+    // reading the clipboard ourselves lets the native paste through to our capture-phase sanitizer.
     if (isPasteShortcut(ev, isMacPlatform)) return false;
     return true;
   });
@@ -755,6 +780,10 @@ onUnmounted(() => {
   if (cleanupVmTouchScroll) {
     cleanupVmTouchScroll();
     cleanupVmTouchScroll = null;
+  }
+  if (cleanupVmPasteCapture) {
+    cleanupVmPasteCapture();
+    cleanupVmPasteCapture = null;
   }
   if (resizeRaf != null) cancelAnimationFrame(resizeRaf);
   resizeObs?.disconnect();

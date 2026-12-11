@@ -65,6 +65,8 @@ pub struct VerifiedOidcIdentity {
     pub sub: String,
     pub email: Option<String>,
     pub from_device_session: bool,
+    pub expires_at: Option<i64>,
+    pub device_session_id: Option<String>,
 }
 
 /// Verified operator authentication context attached by `daemon_auth_middleware` whenever
@@ -251,8 +253,103 @@ struct CachedJwks {
     keys: Vec<JwkKey>,
 }
 
+/// Security (SRV-R6-M2): DNS resolver for non-loopback OIDC issuers that blocks all cloud
+/// metadata/special IPs AND blocks DNS-to-loopback steering (`127.0.0.0/8`, `::1`,
+/// `::ffff:127.0.0.0/104`, `localhost`, `*.localhost`), while still permitting self-hosted
+/// LAN/Tailscale OIDC IdPs.
+#[derive(Debug, Clone)]
+struct NonLoopbackOidcResolver;
+
+fn is_loopback_ip_any(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+impl NonLoopbackOidcResolver {
+    fn check_ip(ip: std::net::IpAddr) -> Result<(), String> {
+        if crate::net_security::is_metadata_or_special_ip(ip) {
+            return Err(format!(
+                "OIDC SSRF guard blocked metadata/special IP '{ip}'"
+            ));
+        }
+        if is_loopback_ip_any(ip) {
+            return Err(format!(
+                "OIDC SSRF guard blocked resolved loopback IP '{ip}' for non-loopback issuer"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl reqwest::dns::Resolve for NonLoopbackOidcResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let bare = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if crate::net_security::is_blocked_metadata_hostname(&bare)
+                || bare == "localhost"
+                || bare.ends_with(".localhost")
+            {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("OIDC SSRF guard blocked hostname '{bare}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+                Self::check_ip(ip).map_err(|msg| {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        msg,
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?;
+                let addrs: reqwest::dns::Addrs =
+                    Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if resolved.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &resolved {
+                Self::check_ip(addr.ip()).map_err(|msg| {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        msg,
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?;
+            }
+            let addrs: reqwest::dns::Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+fn build_non_loopback_oidc_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(std::sync::Arc::new(NonLoopbackOidcResolver))
+        .build()
+        .map_err(|e| format!("non-loopback OIDC http client build failed: {e}"))
+}
+
 struct DaemonOidcVerifier {
-    http: Option<reqwest::Client>,
+    http_loopback: Option<reqwest::Client>,
+    http_non_loopback: Option<reqwest::Client>,
     jwks_cache: RwLock<HashMap<String, CachedJwks>>,
     last_force_refresh: RwLock<HashMap<String, Instant>>,
 }
@@ -261,9 +358,12 @@ static OIDC_VERIFIER: OnceLock<DaemonOidcVerifier> = OnceLock::new();
 
 fn oidc_verifier() -> &'static DaemonOidcVerifier {
     OIDC_VERIFIER.get_or_init(|| DaemonOidcVerifier {
-        // Security (SRV-R5-H3): Never fall back to a bare `reqwest::Client::new()` without
-        // redirect blocking and SSRF DNS resolution guards.
-        http: crate::net_security::build_lan_http_client(Duration::from_secs(10), false).ok(),
+        // Security (SRV-R5-H3 & SRV-R6-M2): Never fall back to a bare `reqwest::Client::new()`
+        // without redirect blocking and SSRF DNS guards, and enforce a non-loopback resolver
+        // whenever `!issuer_is_loopback` to block DNS-to-loopback steering.
+        http_loopback: crate::net_security::build_lan_http_client(Duration::from_secs(10), false)
+            .ok(),
+        http_non_loopback: build_non_loopback_oidc_http_client(Duration::from_secs(10)).ok(),
         jwks_cache: RwLock::new(HashMap::new()),
         last_force_refresh: RwLock::new(HashMap::new()),
     })
@@ -298,7 +398,7 @@ fn is_loopback_url_host(raw: &str) -> bool {
         return true;
     }
     bare.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+        .is_ok_and(is_loopback_ip_any)
 }
 
 /// Security (SRV-R5-H3): Pre-validate OIDC discovery and JWKS URLs with `validate_outbound_http_url`
@@ -352,10 +452,12 @@ impl DaemonOidcVerifier {
             last.insert(key.clone(), now);
         }
 
-        let http = self
-            .http
-            .as_ref()
-            .ok_or_else(|| "hardened OIDC HTTP client unavailable".to_string())?;
+        let http = if issuer_is_loopback {
+            self.http_loopback.as_ref()
+        } else {
+            self.http_non_loopback.as_ref()
+        }
+        .ok_or_else(|| "hardened OIDC HTTP client unavailable".to_string())?;
 
         let discovery_url = format!("{key}/.well-known/openid-configuration");
         validate_oidc_outbound_url("discovery_url", &discovery_url, issuer_is_loopback)?;
@@ -471,6 +573,8 @@ impl DaemonOidcVerifier {
             sub: claims.sub,
             email: claims.email,
             from_device_session: false,
+            expires_at: claims.exp,
+            device_session_id: None,
         })
     }
 }
@@ -819,9 +923,25 @@ pub fn is_allowed_origin(origin: &str, host_header: Option<&str>) -> bool {
         .trim_end_matches(']')
         .to_ascii_lowercase();
 
-    // 3. Loopback development & Tauri local origins
+    // 3. Loopback origins (COL-R6-L2): allow only the daemon's own Host port or standard
+    //    MetroDeck/Vite local dev ports (1420, 5173, 4173, 8420, 8429), blocking arbitrary
+    //    unrelated local services (e.g. `http://localhost:3000` or `:9999`) from reaching the daemon.
     if is_loopback_hostname(&origin_host_clean) {
-        return true;
+        let origin_port = parsed.port_or_known_default();
+        if matches!(origin_port, Some(1420 | 5173 | 4173 | 8420 | 8429)) {
+            return true;
+        }
+        if let Some(req_host) = host_header {
+            if let Some((req_host_clean, req_port)) = extract_host_and_port(req_host) {
+                if is_loopback_hostname(&req_host_clean) {
+                    let expected_port = req_port.or(Some(80));
+                    if origin_port == expected_port {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     // 4. Same-host + exact-port origin (e.g. Web UI served from homelab LAN IP, Tailscale `*.ts.net`,
@@ -907,6 +1027,18 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn extract_query_param(req: &Request, name: &str) -> Option<String> {
+    let query = req.uri().query()?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name && !v.is_empty() {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
 fn extract_bearer_or_query_token(req: &Request) -> Option<String> {
     if let Some(auth_val) = req.headers().get(header::AUTHORIZATION) {
         if let Ok(s) = auth_val.to_str() {
@@ -925,14 +1057,8 @@ fn extract_bearer_or_query_token(req: &Request) -> Option<String> {
     // Support `?token=...` strictly for browser WebSocket & EventSource SSE endpoints
     // so credentials never leak in normal REST query strings or logs.
     if allows_query_token(req.uri().path()) {
-        if let Some(query) = req.uri().query() {
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if k == "token" && !v.is_empty() {
-                        return Some(percent_decode(v));
-                    }
-                }
-            }
+        if let Some(tok) = extract_query_param(req, "token") {
+            return Some(tok);
         }
     }
     None
@@ -1131,6 +1257,10 @@ fn verify_device_access_token(
     }
     let sub = sess.subject.clone();
     let email = sess.email.clone();
+    let session_id = sess.session_id.clone();
+    let effective_expires_at = sess
+        .access_expires_at
+        .min(sess.created_at + DEVICE_SESSION_MAX_AGE_SECS);
     sess.last_used_at = now;
     drop(guard);
 
@@ -1145,7 +1275,76 @@ fn verify_device_access_token(
         sub,
         email,
         from_device_session: true,
+        expires_at: Some(effective_expires_at),
+        device_session_id: Some(session_id),
     })
+}
+
+/// SHA-256 base64url hash of the daemon's currently configured pairing token (if any),
+/// used to detect pairing-token rotation for long-lived WebSocket connections.
+pub(crate) fn current_pairing_token_hash(state: &AppState) -> Option<String> {
+    let expected = state
+        .config
+        .pairing_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            if state.config.auth_mode == InfraAuthMode::PairingToken {
+                crate::infra_registry::load_infra_token(state, "local-pc")
+            } else {
+                None
+            }
+        })?;
+    Some(sha256_b64(&expected))
+}
+
+/// Re-validate that a long-lived WebSocket connection's authenticated identity or pairing
+/// credential is still unexpired, unrevoked, and authorized (COL-R6-H4).
+pub(crate) fn is_ws_identity_active(
+    state: &AppState,
+    identity: Option<&VerifiedOidcIdentity>,
+    pairing_hash: Option<&str>,
+) -> bool {
+    let now = chrono::Utc::now().timestamp();
+    if let Some(id) = identity {
+        if let Some(exp) = id.expires_at {
+            if now >= exp {
+                return false;
+            }
+        }
+        if let Some(ref dsid) = id.device_session_id {
+            let path = device_sessions_file_path(state);
+            let mut guard = device_sessions_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let list = load_device_sessions_locked(&mut guard, &path);
+            let active = list.iter().any(|s| {
+                s.session_id == *dsid
+                    && !s.revoked
+                    && now <= s.access_expires_at
+                    && now <= s.created_at + DEVICE_SESSION_MAX_AGE_SECS
+            });
+            if !active {
+                return false;
+            }
+        }
+        if state.config.auth_mode == InfraAuthMode::Oidc
+            && !identity_is_still_allowed(state, &id.sub, id.email.as_deref())
+        {
+            return false;
+        }
+    }
+    if let Some(h) = pairing_hash {
+        let Some(current) = current_pairing_token_hash(state) else {
+            return false;
+        };
+        if !constant_time_eq(current.as_bytes(), h.as_bytes()) {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -1324,12 +1523,18 @@ pub async fn api_refresh_device_session(
         })
         .map(|s| s.family_id.clone())
     {
+        let mut kicked_sessions = Vec::new();
         for s in list.iter_mut() {
             if s.family_id == reused_family {
                 s.revoked = true;
+                kicked_sessions.push(s.session_id.clone());
             }
         }
         persist_device_sessions(&path, list);
+        drop(guard);
+        for sid in kicked_sessions {
+            state.collab.kick_device_session(&sid);
+        }
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "refresh token reuse detected — device session revoked" })),
@@ -1461,14 +1666,23 @@ pub async fn api_revoke_device_session(
     }
 
     let mut revoked = 0usize;
+    let mut kicked_session_ids: Vec<String> = Vec::new();
     for s in list.iter_mut() {
-        if target_families.contains(&s.family_id) && !s.revoked {
-            s.revoked = true;
-            revoked += 1;
+        if target_families.contains(&s.family_id) {
+            kicked_session_ids.push(s.session_id.clone());
+            if !s.revoked {
+                s.revoked = true;
+                revoked += 1;
+            }
         }
     }
     if revoked > 0 {
         persist_device_sessions(&path, list);
+    }
+    drop(guard);
+
+    for session_id in kicked_session_ids {
+        state.collab.kick_device_session(&session_id);
     }
 
     Json(json!({ "ok": true, "revoked": revoked }))
@@ -1620,6 +1834,49 @@ pub async fn daemon_auth_middleware(
         && is_loopback_exempt_when_auth_enabled(req.method(), &req_path, is_ws_upgrade)
     {
         return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
+    }
+
+    // Security (COL-R6-M1): Accept short-lived single-use `?ticket=` on `/api/v1/collab/ws`
+    // so long-lived bearer/OIDC/device tokens are never exposed in WebSocket query strings.
+    // Falls back to existing `Authorization` / `?token=` when `?ticket=` is absent.
+    if req_path == "/api/v1/collab/ws" {
+        if let Some(ticket) = extract_query_param(&req, "ticket") {
+            let Some((maybe_identity, maybe_pairing_hash)) =
+                state.collab.consume_ws_ticket(&ticket)
+            else {
+                return auth_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid or expired collab WebSocket ticket",
+                );
+            };
+            if !is_ws_identity_active(
+                &state,
+                maybe_identity.as_ref(),
+                maybe_pairing_hash.as_deref(),
+            ) {
+                return auth_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "collab WebSocket ticket identity is expired or revoked",
+                );
+            }
+            let auth_method = if let Some(ref id) = maybe_identity {
+                if id.from_device_session {
+                    "device_session"
+                } else {
+                    "oidc_jwt"
+                }
+            } else if maybe_pairing_hash.is_some() {
+                "pairing_token"
+            } else {
+                "ws_ticket"
+            };
+            if let Some(identity) = maybe_identity {
+                req.extensions_mut().insert(identity);
+            }
+            req.extensions_mut()
+                .insert(VerifiedOperatorAuth { method: auth_method });
+            return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
+        }
     }
 
     let Some(token) = extract_bearer_or_query_token(&req) else {
@@ -2596,6 +2853,8 @@ mod tests {
             sub: "google-sub-42".into(),
             email: Some("alice@example.com".into()),
             from_device_session: false,
+            expires_at: None,
+            device_session_id: None,
         });
         let created = api_create_device_session(State(state.clone()), req)
             .await
@@ -2836,11 +3095,19 @@ mod tests {
             );
         }
 
-        // Non-loopback issuer MUST NOT allow loopback jwks_uri
+        // Non-loopback issuer MUST NOT allow loopback jwks_uri (including IPv4-mapped IPv6 loopback, SRV-R6-M2)
         assert!(validate_oidc_outbound_url("jwks_uri", "http://127.0.0.1:8420/jwks", false).is_err());
         assert!(validate_oidc_outbound_url("jwks_uri", "https://127.0.0.1:8420/jwks", false).is_err());
         assert!(validate_oidc_outbound_url("jwks_uri", "https://[::1]:8420/jwks", false).is_err());
+        assert!(validate_oidc_outbound_url("jwks_uri", "https://[::ffff:127.0.0.1]:8420/jwks", false).is_err());
+        assert!(validate_oidc_outbound_url("jwks_uri", "https://[::ffff:7f00:1]:8420/jwks", false).is_err());
         assert!(validate_oidc_outbound_url("jwks_uri", "https://localhost/jwks", false).is_err());
+        assert!(is_loopback_url_host("https://[::ffff:127.0.0.1]:8420/jwks"));
+        assert!(NonLoopbackOidcResolver::check_ip("127.0.0.1".parse().unwrap()).is_err());
+        assert!(NonLoopbackOidcResolver::check_ip("::1".parse().unwrap()).is_err());
+        assert!(NonLoopbackOidcResolver::check_ip("::ffff:127.0.0.1".parse().unwrap()).is_err());
+        assert!(NonLoopbackOidcResolver::check_ip("169.254.169.254".parse().unwrap()).is_err());
+        assert!(NonLoopbackOidcResolver::check_ip("93.184.216.34".parse().unwrap()).is_ok());
 
         // Loopback test issuer allows loopback jwks_uri; normal HTTPS issuer allows public HTTPS jwks_uri
         assert!(validate_oidc_outbound_url("jwks_uri", "http://127.0.0.1:9999/jwks", true).is_ok());
@@ -2848,5 +3115,140 @@ mod tests {
             validate_oidc_outbound_url("jwks_uri", "https://www.googleapis.com/oauth2/v3/certs", false)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn loopback_origin_policy_blocks_unrelated_localhost_ports_and_allows_dev_and_daemon_ports() {
+        // Allowed: Tauri shell, Vite dev ports, default daemon port, matching Host port
+        assert!(is_allowed_origin("http://127.0.0.1:5173", Some("127.0.0.1:8420")));
+        assert!(is_allowed_origin("http://localhost:1420", Some("127.0.0.1:8420")));
+        assert!(is_allowed_origin("http://localhost:4173", Some("127.0.0.1:8420")));
+        assert!(is_allowed_origin("http://127.0.0.1:8420", Some("127.0.0.1:8420")));
+        assert!(is_allowed_origin("http://127.0.0.1:9111", Some("127.0.0.1:9111")));
+        assert!(is_allowed_origin("tauri://localhost", Some("127.0.0.1:8420")));
+
+        // Blocked: arbitrary unrelated localhost ports (COL-R6-L2)
+        assert!(!is_allowed_origin("http://localhost:3000", Some("127.0.0.1:8420")));
+        assert!(!is_allowed_origin("http://127.0.0.1:9999", Some("127.0.0.1:8420")));
+        assert!(!is_allowed_origin("http://[::1]:8888", Some("127.0.0.1:8420")));
+    }
+
+    #[tokio::test]
+    async fn ws_identity_active_enforces_expiry_device_revocation_allowlist_and_pairing_hash() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-ws-active-r6-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc_allowed_subs: vec!["sub-ok".into()],
+            pairing_token: Some("pair-tok-1".into()),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        // Expired identity -> false
+        let expired = VerifiedOidcIdentity {
+            sub: "sub-ok".into(),
+            email: None,
+            from_device_session: false,
+            expires_at: Some(chrono::Utc::now().timestamp() - 5),
+            device_session_id: None,
+        };
+        assert!(!is_ws_identity_active(&state, Some(&expired), None));
+
+        // Valid unexpired allowed identity -> true
+        let valid = VerifiedOidcIdentity {
+            sub: "sub-ok".into(),
+            email: None,
+            from_device_session: false,
+            expires_at: Some(chrono::Utc::now().timestamp() + 300),
+            device_session_id: None,
+        };
+        assert!(is_ws_identity_active(&state, Some(&valid), None));
+
+        // Disallowed subject -> false
+        let disallowed = VerifiedOidcIdentity {
+            sub: "sub-revoked".into(),
+            email: None,
+            from_device_session: false,
+            expires_at: Some(chrono::Utc::now().timestamp() + 300),
+            device_session_id: None,
+        };
+        assert!(!is_ws_identity_active(&state, Some(&disallowed), None));
+
+        // Pairing hash match vs mismatch
+        let cur_hash = current_pairing_token_hash(&state).unwrap();
+        assert!(is_ws_identity_active(&state, None, Some(&cur_hash)));
+        assert!(!is_ws_identity_active(&state, None, Some("stale-hash")));
+
+        // Device session active -> revoked -> false
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/device-session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "client_id": "c1" }).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(valid.clone());
+        let created = api_create_device_session(State(state.clone()), req)
+            .await
+            .unwrap()
+            .0;
+        let acc = created["access_token"].as_str().unwrap().to_string();
+        let dev_id = verify_device_access_token(&state, &acc).unwrap();
+        assert!(dev_id.device_session_id.is_some());
+        assert!(dev_id.expires_at.is_some());
+        assert!(is_ws_identity_active(&state, Some(&dev_id), None));
+
+        let _ = api_revoke_device_session(
+            State(state.clone()),
+            Json(RevokeDeviceSessionBody {
+                refresh_token: None,
+                access_token: Some(acc),
+            }),
+        )
+        .await;
+        assert!(
+            !is_ws_identity_active(&state, Some(&dev_id), None),
+            "revoked device session must immediately fail is_ws_identity_active"
+        );
+
+        // Single-use collab WS ticket authenticates `/api/v1/collab/ws` once and fails on replay
+        let app = build_router(state.clone());
+        let ticket = state.collab.mint_ws_ticket(Some(valid.clone()), None);
+        let resp_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/collab/ws?ticket={ticket}"))
+                    .header(header::HOST, "127.0.0.1:8420")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Passes auth middleware (non-WS test request reaches handler instead of 401)
+        assert_ne!(
+            resp_ok.status(),
+            StatusCode::UNAUTHORIZED,
+            "valid single-use WS ticket must pass daemon_auth_middleware"
+        );
+        // Replaying the same single-use ticket must be rejected with 401
+        let resp_replay = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/collab/ws?ticket={ticket}"))
+                    .header(header::HOST, "127.0.0.1:8420")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_replay.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

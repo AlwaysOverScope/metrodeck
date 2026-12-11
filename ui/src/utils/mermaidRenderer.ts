@@ -199,13 +199,61 @@ const LOCAL_FRAGMENT_REF_RE = /^#[A-Za-z_][A-Za-z0-9_.:-]*$/;
 const DANGEROUS_TAG_NAMES =
   'script|foreignObject|iframe|object|embed|animate|animateTransform|animateMotion|set|mpath|image|feImage|handler|listener|audio|video|form|input|meta|link|base';
 
+const GLOBAL_HOST_SELECTOR_RE =
+  /(?:^|[\s>+~,(])(?:html|body|:root|:host)(?=$|[\s>+~.#[:),])|^\s*\*(?=$|[\s>+~.#[:),])/i;
+
+function stripGlobalDocumentSelectors(css: string): string {
+  if (!css.includes('{')) return css;
+  return css.replace(/([^{}@][^{}]*)\{([^{}]*)\}/g, (full, selectorList: string, body: string) => {
+    const trimmedSel = selectorList.trim();
+    if (!trimmedSel) return full;
+    const kept = selectorList
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !GLOBAL_HOST_SELECTOR_RE.test(s));
+    if (kept.length === 0) return '';
+    return `${kept.join(', ')}{${body}}`;
+  });
+}
+
+function decodeCssBackslashEscapes(css: string): string {
+  // Decode CSS Syntax Level 3 hex escapes (`\72 `, `\000072`) and single-char escapes (`\r`, `\u`)
+  // so obfuscated keywords like `u\72 l(...)`, `@\69mport`, `b\6f dy`, or `u\rl(...)` normalize
+  // into their canonical forms before keyword/URL/selector sanitization runs.
+  return css
+    .replace(/\\([0-9a-fA-F]{1,6})[\t\r\n\f ]?/g, (_m, hex: string) => {
+      const cp = Number.parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp <= 0x1f || cp === 0x7f || cp > 0x10ffff) {
+        return '';
+      }
+      try {
+        return String.fromCodePoint(cp);
+      } catch {
+        return '';
+      }
+    })
+    .replace(/\\([\s\S])/g, (_m, ch: string) => (ch === '\r' || ch === '\n' ? '' : ch))
+    .replace(/\\/g, '');
+}
+
 export function sanitizeSvgCss(css: string): string {
   if (!css) return '';
-  // Strip CSS comments first so obfuscated `@im/**/port` or `u/**/rl(...)` cannot slip through.
+  // 1. Strip CSS comments first so obfuscated `@im/**/port` or `u/**/rl(...)` cannot slip through.
   let out = css.replace(/\/\*[\s\S]*?\*\//g, '');
-  out = out.replace(/@import\b[^;]*(?:;|$)/gi, '');
-  out = out.replace(/expression\s*\([^)]*\)/gi, 'none');
-  out = out.replace(/(?:-moz-binding|behavior)\s*:[^;]*(?:;|$)/gi, '');
+  // 2. Decode CSS backslash escapes (`\75rl`, `u\72 l`, `@\69mport`) and strip any remaining `\`.
+  out = decodeCssBackslashEscapes(out);
+  // 3. Re-strip comments in case a comment delimiter was formed via backslash escapes.
+  out = out.replace(/\/\*[\s\S]*?\*\//g, '');
+  // 4. Strip @import and @font-face rules completely.
+  out = out.replace(/@font-face\s*\{[^}]*\}/gi, '');
+  out = out.replace(/@(?:import|font-face)\b[^;{}]*(?:;|$)/gi, '');
+  // 5. Neutralize image-set() / -webkit-image-set(), expression(), -moz-binding, and behavior.
+  out = out.replace(/(?:-webkit-)?image-set\s*\((?:[^()]|\([^()]*\))*\)/gi, 'none');
+  out = out.replace(/(?:-webkit-)?image-set\s*\([^);{}]*/gi, 'none');
+  out = out.replace(/expression\s*\((?:[^()]|\([^()]*\))*\)/gi, 'none');
+  out = out.replace(/expression\s*\([^);{}]*/gi, 'none');
+  out = out.replace(/(?:-moz-binding|behavior)\s*:[^;{}]*(?:;|$)/gi, '');
+  // 6. Neutralize url(...) unless it is strictly a local `#fragment` ref.
   out = out.replace(/url\s*\(([^)]*)\)/gi, (_m, innerRaw: string) => {
     const inner = innerRaw.trim().replace(/^["']|["']$/g, '').trim();
     if (LOCAL_FRAGMENT_REF_RE.test(inner)) {
@@ -213,6 +261,11 @@ export function sanitizeSvgCss(css: string): string {
     }
     return 'none';
   });
+  // Catch unclosed `url(` without a closing `)` before `;`, `{`, `}`, or EOF
+  out = out.replace(/url\s*\([^);{}]*(?=[;{}]|$)/gi, 'none');
+  // 7. Reject bare global document selectors (`html`, `body`, `:root`, `:host`, bare `*`)
+  //    that could deface or poison CSS variables on the host MetroDeck document.
+  out = stripGlobalDocumentSelectors(out);
   return out;
 }
 
@@ -284,13 +337,15 @@ function sanitizeSvgElementAttributes(el: Element, tagName: string): boolean {
   return true;
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
 function sanitizeSvgDomTree(root: Element): void {
   sanitizeSvgElementAttributes(root, root.localName.toLowerCase());
   const stack: Element[] = Array.from(root.children);
   while (stack.length > 0) {
     const el = stack.pop()!;
     const tag = el.localName.toLowerCase();
-    if (!ALLOWED_SVG_TAGS.has(tag)) {
+    if (el.namespaceURI !== SVG_NS || !ALLOWED_SVG_TAGS.has(tag)) {
       el.remove();
       continue;
     }
@@ -383,6 +438,7 @@ export function sanitizeMermaidSvg(rawSvg: string): string {
       const root = doc.documentElement;
       if (
         !root ||
+        root.namespaceURI !== SVG_NS ||
         root.localName.toLowerCase() !== 'svg' ||
         doc.getElementsByTagName('parsererror').length > 0
       ) {
@@ -504,6 +560,15 @@ function initMermaidForTheme(
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
+    secure: [
+      'secure',
+      'securityLevel',
+      'startOnLoad',
+      'maxTextSize',
+      'maxEdges',
+      'themeCSS',
+      'htmlLabels',
+    ],
     htmlLabels: false,
     maxTextSize: MAX_MERMAID_SOURCE_CHARS,
     maxEdges: 500,

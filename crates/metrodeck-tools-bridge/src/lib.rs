@@ -740,10 +740,49 @@ impl ToolsBridge {
             &tool.name,
             now,
         )?;
-        // Enforce canonical project binding on bound requesters while evaluating policy strictly
-        // with `effective_project_id` so unbound/anonymous callers can never spoof `project:<id>` Allow rules.
+        let arg_project_id = req
+            .args
+            .get("project_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let req_project_id_trimmed = req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
         if let Some(ref canonical) = effective_project_id {
+            // Bound entity: enforce canonical project binding unconditionally across both
+            // `req.project_id` and `req.args["project_id"]`.
             req.project_id = Some(canonical.clone());
+            if let Some(ref arg_pid) = arg_project_id {
+                if arg_pid != canonical {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "tool '{}' argument project_id '{}' does not match verified effective project binding '{}'",
+                        tool.name, arg_pid, canonical
+                    )));
+                }
+            }
+        } else {
+            // Unbound entity or direct operator call (no project-scoped Deny rules exist,
+            // and `EvalContext.project_id` remains `None` so no `project:*` Allow rules match).
+            // Reject conflicting `req.project_id` vs `req.args["project_id"]`, and strip
+            // unverified `req.project_id` claims on unbound entities so downstream delegates
+            // and HTTP tools never mistake them for a verified entity-project binding.
+            if let (Some(rpid), Some(apid)) = (&req_project_id_trimmed, &arg_project_id) {
+                if rpid != apid {
+                    return Err(ToolBridgeError::PolicyDenied(format!(
+                        "tool '{}' argument project_id '{}' conflicts with request project_id '{}'",
+                        tool.name, apid, rpid
+                    )));
+                }
+            }
+            if requester_entity.is_some() {
+                req.project_id = None;
+            }
         }
 
         let eval_ctx = EvalContext {
@@ -2369,5 +2408,140 @@ mod tests {
                 Err(ToolBridgeError::PolicyDenied(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn ui_r6_h1_invoke_clears_spoofed_project_id_and_rejects_mismatched_args_project_id() {
+        use metrodeck_protocol::{EntityStatus, Project, ProjectStatus, UpsertEntityRequest};
+
+        struct CaptureDelegate;
+        #[async_trait]
+        impl BuiltinToolDelegate for CaptureDelegate {
+            async fn execute(
+                &self,
+                _tool: &ToolDefinition,
+                req: &ToolInvokeRequest,
+            ) -> Option<Result<Value, ToolBridgeError>> {
+                Some(Ok(json!({ "captured_project_id": req.project_id })))
+            }
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        let bridge = ToolsBridge::new(store.clone(), None)
+            .with_builtin_delegate(Arc::new(CaptureDelegate));
+        let now = Utc::now();
+
+        let mut tool = make_external_http_tool("git.status", "");
+        tool.transport = ToolTransport::Builtin;
+        tool.default_effect = PolicyEffect::Allow;
+        tool.enabled = true;
+        store.upsert_tool(tool).unwrap();
+
+        for pid in ["proj-a", "proj-b"] {
+            store
+                .create_project(Project {
+                    id: pid.into(),
+                    name: pid.into(),
+                    description: String::new(),
+                    category: "app".into(),
+                    status: ProjectStatus::Active,
+                    workspace_seed: None,
+                    default_host_id: None,
+                    default_infra_id: None,
+                    infra_bindings: Vec::new(),
+                    allowed_capabilities: Vec::new(),
+                    resources: Vec::new(),
+                    metadata: Default::default(),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .unwrap();
+        }
+
+        store
+            .upsert_entity_privileged(UpsertEntityRequest {
+                id: Some("agent-a".into()),
+                kind: EntityKind::Agent,
+                name: "Agent A".into(),
+                status: EntityStatus::Active,
+                parent_id: Some("proj-a".into()),
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+        store
+            .upsert_entity(UpsertEntityRequest {
+                id: Some("agent-unbound".into()),
+                kind: EntityKind::Agent,
+                name: "Unbound".into(),
+                status: EntityStatus::Active,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        // 1. Bound agent passing mismatched args.project_id -> PolicyDenied
+        let cross_proj = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "git.status".into(),
+                requester_entity_id: Some("agent-a".into()),
+                project_id: Some("proj-a".into()),
+                args: json!({ "project_id": "proj-b" }),
+                metadata: Default::default(),
+            })
+            .await;
+        assert!(matches!(cross_proj, Err(ToolBridgeError::PolicyDenied(_))));
+
+        // 2. Unbound agent passing conflicting req.project_id and args.project_id -> PolicyDenied
+        let unbound_conflict = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "git.status".into(),
+                requester_entity_id: Some("agent-unbound".into()),
+                project_id: Some("proj-a".into()),
+                args: json!({ "project_id": "proj-b" }),
+                metadata: Default::default(),
+            })
+            .await;
+        assert!(matches!(unbound_conflict, Err(ToolBridgeError::PolicyDenied(_))));
+
+        // 3. Unbound agent passing spoofed req.project_id (no args.project_id) -> req.project_id cleared to None
+        let unbound_req = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "git.status".into(),
+                requester_entity_id: Some("agent-unbound".into()),
+                project_id: Some("proj-b".into()),
+                args: json!({}),
+                metadata: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert!(unbound_req.result.unwrap()["captured_project_id"].is_null());
+
+        // 4. Direct operator call (no requester_entity_id) with global Allow and no project Deny -> preserves project_id
+        let operator_call = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "git.status".into(),
+                requester_entity_id: None,
+                project_id: Some("proj-b".into()),
+                args: json!({}),
+                metadata: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(operator_call.result.unwrap()["captured_project_id"], "proj-b");
+
+        // 5. Bound agent with matching args.project_id -> succeeds with canonical project_id
+        let matching = bridge
+            .invoke(ToolInvokeRequest {
+                tool_name: "git.status".into(),
+                requester_entity_id: Some("agent-a".into()),
+                project_id: None,
+                args: json!({ "project_id": "proj-a" }),
+                metadata: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(matching.result.unwrap()["captured_project_id"], "proj-a");
     }
 }

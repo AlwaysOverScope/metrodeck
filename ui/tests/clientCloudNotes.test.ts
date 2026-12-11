@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const uiRoot = path.resolve(__dirname, '..');
 
 import type { SetupSyncBundle } from '../src/types/protocol.ts';
 import {
@@ -15,7 +21,10 @@ import {
   mergeNotesSnapshots,
   mergeSpecFlowStateJson,
 } from '../src/services/cloudSync/mergeBundle.ts';
-import { ClientNotesVault } from '../src/services/cloudSync/clientNotesVault.ts';
+import {
+  ClientNotesVault,
+  setClientVaultKVBackend,
+} from '../src/services/cloudSync/clientNotesVault.ts';
 
 function makeBaseBundle(overrides: Partial<SetupSyncBundle> = {}): SetupSyncBundle {
   const now = new Date().toISOString();
@@ -266,6 +275,115 @@ test('ClientNotesVault keeps MacBook identical to Windows Desktop across edits, 
   const macCtx = await macVault.getSpecFlowContext('Spec.md', 'proj_1');
   assert.equal(macCtx.exists, true);
   assert.equal(macCtx.content, 'Brain dump context');
+});
+
+test('CLD-R6-H2: mergeNotesSnapshots, mergeSpecFlowStateJson, and ClientNotesVault block prototype pollution', async () => {
+  const evilRemoteNotes = JSON.parse(
+    '{"__proto__":{"polluted.md":"bad"},"constructor":{"bad.md":"x"},"p1":{"Normal.md":"ok","__proto__/x.md":"no"}}'
+  ) as Record<string, Record<string, string>>;
+  const evilRemoteMeta = JSON.parse(
+    '{"__proto__":{"polluted.md":"2026-12-01T10:00:00Z"},"p1":{"Normal.md":"2026-12-01T10:00:00Z"}}'
+  ) as Record<string, Record<string, string>>;
+  const evilRemoteTombs = JSON.parse(
+    '{"__proto__":{"x.md":"2026-12-01T10:00:00Z"},"prototype":{"y.md":"2026-12-01T10:00:00Z"}}'
+  ) as Record<string, Record<string, string>>;
+
+  const merged = mergeNotesSnapshots(
+    { notes: {}, noteMeta: {}, noteTombstones: {} },
+    { notes: evilRemoteNotes, noteMeta: evilRemoteMeta, noteTombstones: evilRemoteTombs },
+    '2026-12-01T10:00:00Z'
+  );
+
+  assert.equal(({} as Record<string, unknown>)['polluted.md'], undefined);
+  assert.equal(Object.hasOwn(merged.notes, '__proto__'), false);
+  assert.equal(Object.hasOwn(merged.notes, 'constructor'), false);
+  assert.equal(Object.hasOwn(merged.noteTombstones, 'prototype'), false);
+  assert.equal(merged.notes.p1['Normal.md'], 'ok');
+  assert.equal(Object.hasOwn(merged.notes.p1, '__proto__/x.md'), false);
+
+  // SpecFlow state merge rejects reserved prototype keys in specs & agent_meta
+  const evilSpecFlow = JSON.stringify({
+    version: 1,
+    revision: 2,
+    updated_at: '2026-12-01T10:00:00Z',
+    routing_prefs: {
+      router_model: 'auto',
+      policy: 'auto_warm',
+      explore_model: 'auto',
+      build_model: 'auto',
+    },
+    agent_meta: JSON.parse('{"__proto__":{"pwn":true},"ok":{"k":"v"}}'),
+    domain_memory: [],
+    specs: JSON.parse('{"__proto__":{"status":"draft"},"constructor":{"status":"draft"},"Good.md":{"status":"draft","comments":[],"auto_updates":[]}}'),
+  });
+  const mergedSfRaw = mergeSpecFlowStateJson(null, evilSpecFlow);
+  assert.ok(mergedSfRaw);
+  const parsedSf = JSON.parse(mergedSfRaw) as {
+    specs: Record<string, unknown>;
+    agent_meta: Record<string, unknown>;
+  };
+  assert.equal(Object.hasOwn(parsedSf.specs, '__proto__'), false);
+  assert.equal(Object.hasOwn(parsedSf.specs, 'constructor'), false);
+  assert.equal(Object.hasOwn(parsedSf.specs, 'Good.md'), true);
+  assert.equal(Object.hasOwn(parsedSf.agent_meta, '__proto__'), false);
+  assert.equal(Object.hasOwn(parsedSf.agent_meta, 'ok'), true);
+  assert.equal(({} as Record<string, unknown>).pwn, undefined);
+
+  // ClientNotesVault rejects reserved projectId / path segments
+  const vault = new ClientNotesVault();
+  await vault.ensureHydrated('proto-test');
+  await assert.rejects(() => vault.writeNote('Note.md', 'x', '__proto__'));
+  await assert.rejects(() => vault.writeNote('__proto__/Note.md', 'x', 'proj_1'));
+});
+
+test('CLD-R6-M2: ClientNotesVault.purgePersistedAccount wipes persisted KV entries on sign-out', async () => {
+  const backing = new Map<string, unknown>();
+  setClientVaultKVBackend({
+    async getMetaValue<T>(k: string) {
+      return (backing.get(k) as T) ?? null;
+    },
+    async setMetaValue(k: string, v: unknown) {
+      backing.set(k, v);
+    },
+    async deleteMetaValue(k: string) {
+      backing.delete(k);
+    },
+  });
+
+  try {
+    const vault = new ClientNotesVault();
+    await vault.ensureHydrated('alice@example.com');
+    await vault.writeNote('Private.md', 'Confidential note body', 'proj_1');
+    assert.ok(backing.has('ae_client_notes_vault_v1:alice@example.com'));
+
+    await vault.purgePersistedAccount('alice@example.com');
+    assert.equal(backing.has('ae_client_notes_vault_v1:alice@example.com'), false);
+    const treeAfter = await vault.listNotes('proj_1');
+    assert.equal(treeAfter.entries.some((e) => e.rel_path === 'Private.md'), false);
+  } finally {
+    setClientVaultKVBackend(null);
+  }
+});
+
+test('CLD-R6-H6/M2 & UI-R6-M1: driveSync and app store enforce secret scanning, fail-closed pull, v2 secrets/integrations, sign-out vault purge, and safeEditorUri', () => {
+  const driveSyncSrc = fs.readFileSync(path.join(uiRoot, 'src/services/driveSync.ts'), 'utf8');
+  assert.ok(driveSyncSrc.includes('orderBy=modifiedTime%20desc'));
+  assert.ok(driveSyncSrc.includes('export function scanPayloadForSecrets('));
+  assert.ok(driveSyncSrc.includes('scanPayloadForSecrets(serializedBundle)'));
+  const findFnStart = driveSyncSrc.indexOf('async function findExistingDriveFileId');
+  const findFnEnd = driveSyncSrc.indexOf('export async function pushDriveBundleDirect', findFnStart);
+  assert.ok(findFnStart > 0 && findFnEnd > findFnStart);
+  const findFnSrc = driveSyncSrc.slice(findFnStart, findFnEnd);
+  assert.ok(findFnSrc.includes('throw new Error(`Google Drive list failed (HTTP ${resp.status})`)'));
+  assert.ok(!findFnSrc.includes('if (!resp.ok) return null;'));
+
+  const appStoreSrc = fs.readFileSync(path.join(uiRoot, 'src/stores/app.ts'), 'utf8');
+  assert.ok(appStoreSrc.includes('safeEditorUri(res.vscode_uri)'));
+  assert.ok(appStoreSrc.includes('await openEditorUri(safeUri)'));
+  assert.ok(appStoreSrc.includes('clientNotesVault.purgePersistedAccount('));
+  assert.ok(appStoreSrc.includes('integrations: preservedIntegrations'));
+  assert.ok(appStoreSrc.includes('secrets: canonicalSecrets'));
+  assert.ok(appStoreSrc.includes('Aborted push because pulling latest cloud snapshot failed'));
 });
 
 test('mergeDaemonAndCloudProjects preserves cloud projects when fresh Mac local daemon is empty or unsynced', () => {

@@ -35,7 +35,32 @@ pub struct PeerDaemon {
     pub configured_auth_mode: InfraAuthMode,
 }
 
-/// Transport check for URLs only (no DNS): HTTPS, loopback, or a literal Tailscale IP.
+/// Synchronous transport check for URLs (no DNS): HTTPS, loopback, or a literal Tailscale IP
+/// when a local Tailscale tunnel is active. Used by synchronous callers (`resolve_infra_auth_token`);
+/// async callers should prefer [`is_secure_oidc_peer_transport`] which also validates `*.ts.net` DNS.
+pub(crate) fn is_secure_oidc_peer_url_sync(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => {
+            let host = parsed.host_str().unwrap_or_default();
+            match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(ip)) => {
+                    ip.is_loopback() || (is_tailscale_ip(ip) && is_tailscale_tunnel_active())
+                }
+                Ok(std::net::IpAddr::V6(ip)) => {
+                    ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                }
+                Err(_) => host.eq_ignore_ascii_case("localhost"),
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Transport check for URLs only (no DNS, no host tunnel state): HTTPS, loopback, or a literal Tailscale IP.
 /// `*.ts.net` names need [`is_secure_oidc_peer_transport`], which also checks DNS.
 #[cfg(test)]
 fn is_secure_oidc_peer_url(raw: &str) -> bool {
@@ -81,12 +106,15 @@ fn is_tailscale_tunnel_active() -> bool {
     }
 
     let mut active = false;
+    let mut linux_tailscale_explicitly_down = false;
     #[cfg(target_os = "linux")]
     {
         if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+            let mut saw_ts_iface = false;
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
                 if name.starts_with("tailscale") {
+                    saw_ts_iface = true;
                     let oper = std::fs::read_to_string(ent.path().join("operstate"))
                         .unwrap_or_default();
                     if oper.trim() != "down" {
@@ -95,15 +123,20 @@ fn is_tailscale_tunnel_active() -> bool {
                     }
                 }
             }
+            // Security (SRV-R6-M1): Do NOT let `getifaddrs` override an explicit
+            // `/sys/class/net/tailscale*/operstate == "down"` reading on Linux.
+            if saw_ts_iface && !active {
+                linux_tailscale_explicitly_down = true;
+            }
         }
     }
-    // macOS (and Linux without a `tailscale*` netdev name): a WireGuard tunnel interface
-    // holding a Tailscale address. Works without the `tailscale` CLI on PATH, which the Mac
-    // app doesn't install.
-    if !active {
+    // macOS (and Linux without an explicitly-down `tailscale*` netdev): a running WireGuard
+    // tunnel interface holding a Tailscale address. Works without the `tailscale` CLI on PATH,
+    // which the Mac app doesn't install.
+    if !active && !linux_tailscale_explicitly_down {
         active = tailscale_tunnel_interface_present();
     }
-    if !active {
+    if !active && !linux_tailscale_explicitly_down {
         active = crate::infra_registry::detect_tailscale_summary().active;
     }
 
@@ -122,7 +155,47 @@ fn is_tailscale_interface(name: &str, ip: std::net::Ipv4Addr) -> bool {
 }
 
 #[cfg(unix)]
+fn interface_flags_up_and_running(flags: u32) -> bool {
+    (flags & (libc::IFF_UP as u32)) != 0 && (flags & (libc::IFF_RUNNING as u32)) != 0
+}
+
+/// Security (SRV-R6-M1): On macOS, require corroboration that Tailscale itself is actually
+/// installed/running (socket, app bundle, or IPN group container) in addition to an UP+RUNNING
+/// `utun*` interface holding `100.64.0.0/10`, so an unrelated VPN using CGNAT on `utun*` cannot
+/// spoof Tailscale — while still working without the `tailscale` CLI on PATH (#110).
+#[cfg(target_os = "macos")]
+fn macos_tailscale_corroborated() -> bool {
+    use std::path::{Path, PathBuf};
+    if Path::new("/var/run/tailscaled.socket").exists()
+        || Path::new("/Applications/Tailscale.app").exists()
+        || Path::new("/Library/Tailscale").exists()
+    {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let gc = PathBuf::from(home).join("Library").join("Group Containers");
+        if gc.join("io.tailscale.ipn.macos").exists() {
+            return true;
+        }
+        if let Ok(rd) = std::fs::read_dir(&gc) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains("io.tailscale.ipn") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
 fn tailscale_tunnel_interface_present() -> bool {
+    #[cfg(target_os = "macos")]
+    if !macos_tailscale_corroborated() {
+        return false;
+    }
+
     let mut found = false;
     // SAFETY: getifaddrs allocates a linked list we only read and then free exactly once.
     unsafe {
@@ -133,7 +206,8 @@ fn tailscale_tunnel_interface_present() -> bool {
         let mut cur = head;
         while !cur.is_null() {
             let ifa = &*cur;
-            if !ifa.ifa_addr.is_null()
+            if interface_flags_up_and_running(ifa.ifa_flags)
+                && !ifa.ifa_addr.is_null()
                 && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET
                 && !ifa.ifa_name.is_null()
             {
@@ -141,6 +215,16 @@ fn tailscale_tunnel_interface_present() -> bool {
                 let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                 let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
                 if is_tailscale_interface(&name, ip) {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let oper_path = format!("/sys/class/net/{name}/operstate");
+                        if let Ok(oper) = std::fs::read_to_string(&oper_path) {
+                            if oper.trim() == "down" {
+                                cur = ifa.ifa_next;
+                                continue;
+                            }
+                        }
+                    }
                     found = true;
                     break;
                 }
@@ -300,7 +384,7 @@ fn build_pinned_oidc_client(
 ///
 /// A `*.ts.net` MagicDNS name or `100.64.0.0/10` literal IP only counts when a local Tailscale
 /// tunnel is active AND (for `*.ts.net`) DNS resolves **exclusively** to Tailscale IPs.
-async fn is_secure_oidc_peer_transport(raw: &str) -> bool {
+pub(crate) async fn is_secure_oidc_peer_transport(raw: &str) -> bool {
     resolve_secure_oidc_peer_transport(raw).await.is_some()
 }
 
@@ -535,6 +619,11 @@ async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
         let client = client.clone();
         let my_id = my_id.clone();
         async move {
+            // Security (SRV-R6-H1): Pre-validate candidate URL before sending any HTTP request
+            // so literal metadata IPs (169.254.169.254, [fd00:ec2::254], 100.100.100.200) are blocked.
+            if crate::extensions::validate_outbound_http_url(&url, &[]).is_err() {
+                return None;
+            }
             let health_url = format!("{url}/health");
             let resp = client.get(&health_url).send().await.ok()?;
             if !resp.status().is_success() {
@@ -587,12 +676,11 @@ async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
     })
 }
 
-/// Resolve the bearer credential required to call a peer `ae-daemon` (supports OIDC with automatic
-/// Google ID token refresh, and PairingToken fallback).
-pub async fn resolve_peer_auth_token(
+async fn resolve_peer_auth_token_with_verified_transport(
     state: &AppState,
     peer: &PeerDaemon,
     force_refresh: bool,
+    transport_verified: bool,
 ) -> Option<String> {
     match peer.auth_mode {
         InfraAuthMode::Disabled => None,
@@ -600,13 +688,11 @@ pub async fn resolve_peer_auth_token(
             crate::infra_registry::load_infra_token(state, &peer.infra_id)
         }
         InfraAuthMode::Oidc => {
-            if peer.configured_auth_mode != InfraAuthMode::Oidc
-                || !is_secure_oidc_peer_transport(&peer.base_url).await
-            {
+            if peer.configured_auth_mode != InfraAuthMode::Oidc || !transport_verified {
                 tracing::warn!(
                     infra_id = %peer.infra_id,
                     base_url = %peer.base_url,
-                    "Refusing to send OIDC ID token to peer without explicit OIDC config over HTTPS/loopback"
+                    "Refusing to send OIDC ID token to peer without explicit OIDC config over HTTPS/loopback/Tailscale"
                 );
                 return None;
             }
@@ -628,12 +714,29 @@ pub async fn resolve_peer_auth_token(
     }
 }
 
+/// Resolve the bearer credential required to call a peer `ae-daemon` (supports OIDC with automatic
+/// Google ID token refresh, and PairingToken fallback).
+pub async fn resolve_peer_auth_token(
+    state: &AppState,
+    peer: &PeerDaemon,
+    force_refresh: bool,
+) -> Option<String> {
+    let transport_verified = if peer.auth_mode == InfraAuthMode::Oidc {
+        peer.configured_auth_mode == InfraAuthMode::Oidc
+            && is_secure_oidc_peer_transport(&peer.base_url).await
+    } else {
+        true
+    };
+    resolve_peer_auth_token_with_verified_transport(state, peer, force_refresh, transport_verified)
+        .await
+}
+
 /// Send an authenticated request to a peer `ae-daemon`, automatically refreshing the OIDC ID token
 /// once if the peer rejects an expired token with `401 Unauthorized`.
 ///
-/// For OIDC peers over Tailscale (`http://*.ts.net` or `http://100.64.0.0/10`), pins the validated
-/// Tailscale `SocketAddr`s directly onto a per-request `reqwest::Client` so DNS rebinding between
-/// validation and TCP connect cannot redirect an OIDC bearer token off the WireGuard tunnel.
+/// Security (SRV-R6-M1): Resolves `ValidatedOidcTransport` ONCE for OIDC peers. If transport
+/// validation or pinned Tailscale client construction fails, FAILS CLOSED (returns an error;
+/// never falls back to the unpinned client and never performs a second DNS lookup).
 async fn send_peer_request(
     state: &AppState,
     peer: &PeerDaemon,
@@ -641,18 +744,44 @@ async fn send_peer_request(
     method: reqwest::Method,
     url: &str,
     payload: Option<&Value>,
-) -> Result<reqwest::Response, reqwest::Error> {
-    let pinned_client = if peer.auth_mode == InfraAuthMode::Oidc {
-        if let Some(tr) = resolve_secure_oidc_peer_transport(url).await {
-            build_pinned_oidc_client(&tr, Duration::from_secs(20))
-        } else {
-            None
+) -> Result<reqwest::Response, String> {
+    crate::extensions::validate_outbound_http_url(url, &[])
+        .map_err(|e| format!("blocked peer request URL: {e}"))?;
+
+    let (pinned_client, transport_verified) = if peer.auth_mode == InfraAuthMode::Oidc {
+        if peer.configured_auth_mode != InfraAuthMode::Oidc {
+            return Err(format!(
+                "refusing OIDC peer request to '{}' without explicit OIDC configuration",
+                peer.infra_name
+            ));
         }
+        let Some(tr) = resolve_secure_oidc_peer_transport(url).await else {
+            return Err(format!(
+                "refusing OIDC peer request to '{}' over insecure/unverified transport",
+                peer.infra_name
+            ));
+        };
+        let pinned = match &tr {
+            ValidatedOidcTransport::HttpsOrLoopback => None,
+            ValidatedOidcTransport::PinnedTailscale { .. } => {
+                let Some(built) = build_pinned_oidc_client(&tr, Duration::from_secs(20)) else {
+                    return Err(format!(
+                        "failed to build pinned Tailscale HTTP client for peer '{}'",
+                        peer.infra_name
+                    ));
+                };
+                Some(built)
+            }
+        };
+        (pinned, true)
     } else {
-        None
+        (None, true)
     };
+
     let effective_client = pinned_client.as_ref().unwrap_or(client);
-    let mut token = resolve_peer_auth_token(state, peer, false).await;
+    let mut token =
+        resolve_peer_auth_token_with_verified_transport(state, peer, false, transport_verified)
+            .await;
     for attempt in 0..2 {
         let mut req = effective_client.request(method.clone(), url);
         if let Some(ref tok) = token {
@@ -661,12 +790,19 @@ async fn send_peer_request(
         if let Some(body) = payload {
             req = req.json(body);
         }
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(|e| e.to_string())?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED
             && attempt == 0
             && peer.auth_mode == InfraAuthMode::Oidc
         {
-            if let Some(fresh) = resolve_peer_auth_token(state, peer, true).await {
+            if let Some(fresh) = resolve_peer_auth_token_with_verified_transport(
+                state,
+                peer,
+                true,
+                transport_verified,
+            )
+            .await
+            {
                 if token.as_deref() != Some(fresh.as_str()) {
                     token = Some(fresh);
                     continue;
@@ -1045,11 +1181,37 @@ pub async fn spawn_agent_on_peer(
     Ok((spec, ev.seq))
 }
 
+/// Security (SRV-R6-M3): Validate peer proxy paths to prevent path traversal (`..` segments,
+/// backslashes `\`, protocol-relative `//`, encoded `%2e`/`%2f`/`%5c`, or control chars).
+fn validate_peer_proxy_path(path_and_query: &str) -> Result<(), String> {
+    if !path_and_query.starts_with('/') || path_and_query.starts_with("//") {
+        return Err("peer proxy path must start with a single '/'".into());
+    }
+    if path_and_query.contains('\\')
+        || path_and_query.contains('#')
+        || path_and_query.chars().any(|c| c.is_control())
+    {
+        return Err("peer proxy path contains forbidden characters".into());
+    }
+    let path_only = path_and_query.split('?').next().unwrap_or(path_and_query);
+    let lower_path = path_only.to_ascii_lowercase();
+    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
+        return Err("peer proxy path cannot contain percent-encoded traversal sequences".into());
+    }
+    for seg in path_only.split('/') {
+        if seg == ".." || seg == "." || seg.contains("..") {
+            return Err("peer proxy path cannot contain '..' or '.' segments".into());
+        }
+    }
+    Ok(())
+}
+
 pub async fn proxy_peer_get(
     state: &AppState,
     peer: &PeerDaemon,
     path_and_query: &str,
 ) -> Result<Value, String> {
+    validate_peer_proxy_path(path_and_query)?;
     let client = crate::net_security::build_lan_http_client(Duration::from_secs(12), false)?;
     let url = format!("{}{}", peer.base_url, path_and_query);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::GET, &url, None)
@@ -1074,6 +1236,7 @@ pub async fn proxy_peer_post(
     path: &str,
     payload: Option<&Value>,
 ) -> Result<Value, String> {
+    validate_peer_proxy_path(path)?;
     let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::POST, &url, payload)
@@ -1098,6 +1261,7 @@ pub async fn proxy_peer_patch(
     path: &str,
     payload: Option<&Value>,
 ) -> Result<Value, String> {
+    validate_peer_proxy_path(path)?;
     let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::PATCH, &url, payload)
@@ -1121,6 +1285,7 @@ pub async fn proxy_peer_delete(
     peer: &PeerDaemon,
     path: &str,
 ) -> Result<Value, String> {
+    validate_peer_proxy_path(path)?;
     let client = crate::net_security::build_lan_http_client(Duration::from_secs(12), false)?;
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::DELETE, &url, None)
@@ -1261,6 +1426,87 @@ mod tests {
         assert!(!is_tailscale_interface("eth0", ts));
         // A tunnel without a Tailscale address (other VPNs) doesn't count either.
         assert!(!is_tailscale_interface("utun2", std::net::Ipv4Addr::new(10, 8, 0, 2)));
+
+        #[cfg(unix)]
+        {
+            let up_running = (libc::IFF_UP as u32) | (libc::IFF_RUNNING as u32);
+            assert!(interface_flags_up_and_running(up_running));
+            assert!(!interface_flags_up_and_running(libc::IFF_UP as u32));
+            assert!(!interface_flags_up_and_running(libc::IFF_RUNNING as u32));
+            assert!(!interface_flags_up_and_running(0));
+        }
+    }
+
+    #[test]
+    fn peer_proxy_path_rejects_traversal_and_backslashes() {
+        assert!(validate_peer_proxy_path("/api/v1/agents/agt-1/queue/q_123").is_ok());
+        assert!(validate_peer_proxy_path("/api/v1/agents?local_only=true").is_ok());
+        assert!(validate_peer_proxy_path("/api/v1/agents/agt-1/queue/..").is_err());
+        assert!(validate_peer_proxy_path("/api/v1/agents/agt-1/queue/../../secrets").is_err());
+        assert!(validate_peer_proxy_path("/api/v1/agents/agt-1/queue/q\\..\\x").is_err());
+        assert!(validate_peer_proxy_path("//evil.example/api").is_err());
+        assert!(validate_peer_proxy_path("/api/v1/agents/%2e%2e/secrets").is_err());
+        assert!(validate_peer_proxy_path("relative/path").is_err());
+    }
+
+    #[tokio::test]
+    async fn send_peer_request_fails_closed_for_insecure_oidc_peer_and_metadata_urls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-r6-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let client = crate::net_security::build_lan_http_client(Duration::from_secs(2), false).unwrap();
+
+        let insecure_oidc_peer = PeerDaemon {
+            infra_id: "homelab-plain".into(),
+            infra_name: "HomelabPlain".into(),
+            base_url: "http://192.168.1.50:8420".into(),
+            hosts: vec!["192.168.1.50".into()],
+            auth_mode: InfraAuthMode::Oidc,
+            configured_auth_mode: InfraAuthMode::Oidc,
+        };
+        let err = send_peer_request(
+            &state,
+            &insecure_oidc_peer,
+            &client,
+            reqwest::Method::GET,
+            "http://192.168.1.50:8420/api/v1/agents",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("insecure") || err.contains("refusing"),
+            "expected fail-closed error, got: {err}"
+        );
+
+        let meta_err = send_peer_request(
+            &state,
+            &PeerDaemon {
+                infra_id: "meta".into(),
+                infra_name: "Meta".into(),
+                base_url: "http://169.254.169.254".into(),
+                hosts: vec![],
+                auth_mode: InfraAuthMode::Disabled,
+                configured_auth_mode: InfraAuthMode::Disabled,
+            },
+            &client,
+            reqwest::Method::GET,
+            "http://169.254.169.254/latest/meta-data",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(meta_err.contains("blocked peer request URL"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Opt-in check on a machine that is on a tailnet: `MD_EXPECT_TAILSCALE=1 cargo test ... -- --ignored`.
