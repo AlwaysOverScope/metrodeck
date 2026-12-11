@@ -1191,99 +1191,129 @@ fn normalize_gemini_plan_label(raw: &str) -> String {
     }
 }
 
+async fn probe_agy_cli_usage_isolated(
+    profile_root: &Path,
+) -> Option<(Option<ProbedWindow>, Option<ProbedWindow>, Vec<ProbedWindow>)> {
+    let home = profile_root.join("home");
+    let config = profile_root.join("config");
+    let cache = profile_root.join("cache");
+    let mut cmd = tokio::process::Command::new("agy");
+    cmd.args(["usage", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_CACHE_HOME", &cache)
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS");
+    let output = tokio::time::timeout(StdDuration::from_secs(8), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let (gem_5h, gem_7d, extras) = parse_gemini_quota_summary(&v);
+    if gem_5h.is_none() && gem_7d.is_none() && extras.is_empty() {
+        return None;
+    }
+    Some((gem_5h, gem_7d, extras))
+}
+
 async fn probe_gemini_live_quota(
     http: &reqwest::Client,
     profile_root: &Path,
 ) -> Option<LiveQuotaProbe> {
-    let (mut access_token, expiry) = read_gemini_oauth_token(profile_root)?;
-    let mut refreshed = false;
-    if let Some(exp) = expiry {
-        if exp <= Utc::now() + Duration::seconds(45) {
-            refreshed = true;
-            if refresh_gemini_oauth_token_isolated(profile_root).await {
-                if let Some((fresh, _)) = read_gemini_oauth_token(profile_root) {
-                    access_token = fresh;
-                }
-            }
-        }
-    }
-
-    let base = "https://daily-cloudcode-pa.googleapis.com";
-    let mut lca_resp = http
-        .post(format!("{base}/v1internal:loadCodeAssist"))
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("User-Agent", ANTIGRAVITY_QUOTA_UA)
-        .json(&json!({ "metadata": { "ideType": "ANTIGRAVITY" } }))
-        .send()
-        .await
-        .ok()?;
-
-    if lca_resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
-        if refresh_gemini_oauth_token_isolated(profile_root).await {
-            if let Some((fresh, _)) = read_gemini_oauth_token(profile_root) {
-                access_token = fresh;
-                lca_resp = http
-                    .post(format!("{base}/v1internal:loadCodeAssist"))
-                    .header("Authorization", format!("Bearer {access_token}"))
-                    .header("User-Agent", ANTIGRAVITY_QUOTA_UA)
-                    .json(&json!({ "metadata": { "ideType": "ANTIGRAVITY" } }))
-                    .send()
-                    .await
-                    .ok()?;
-            }
-        }
-    }
-
-    let (project, plan_label) = if lca_resp.status().is_success() {
-        let lca: Value = lca_resp.json().await.unwrap_or(Value::Null);
-        let project = lca
-            .get("cloudaicompanionProject")
-            .and_then(|s| s.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| "aicode-consumers".to_string());
-        let plan = lca
-            .get("paidTier")
-            .and_then(|t| t.get("name"))
-            .and_then(|s| s.as_str())
-            .or_else(|| {
-                lca.get("currentTier")
-                    .and_then(|t| t.get("name"))
-                    .and_then(|s| s.as_str())
-            })
-            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("Antigravity"))
-            .map(normalize_gemini_plan_label);
-        (project, plan)
-    } else {
-        ("aicode-consumers".to_string(), None)
-    };
-
     let now = Utc::now();
     let mut gem_5h: Option<ProbedWindow> = None;
     let mut gem_7d: Option<ProbedWindow> = None;
     let mut extra_windows: Vec<ProbedWindow> = Vec::new();
 
-    if let Ok(resp) = http
-        .post(format!("{base}/v1internal:retrieveUserQuotaSummary"))
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("User-Agent", ANTIGRAVITY_QUOTA_UA)
-        .json(&json!({ "project": project }))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                let (s5h, s7d, extras) = parse_gemini_quota_summary(&v);
-                gem_5h = s5h;
-                gem_7d = s7d;
-                extra_windows = extras;
-            }
-        }
+    // Primary source: isolated `agy usage --json` (returns authoritative Gemini 5h + 7d AND 3p
+    // buckets using the CLI's own protocol/headers, and refreshes OAuth tokens automatically).
+    if let Some((cli_5h, cli_7d, cli_extras)) = probe_agy_cli_usage_isolated(profile_root).await {
+        gem_5h = cli_5h;
+        gem_7d = cli_7d;
+        extra_windows = cli_extras;
     }
 
-    // Fallback to per-model `retrieveUserQuota` if summary did not return the Gemini 5h bucket.
-    if gem_5h.is_none() {
+    let base = "https://daily-cloudcode-pa.googleapis.com";
+    let mut plan_label: Option<String> = None;
+    let mut project = "aicode-consumers".to_string();
+    let mut access_token_opt: Option<String> = None;
+
+    if let Some((mut access_token, expiry)) = read_gemini_oauth_token(profile_root) {
+        let mut refreshed = false;
+        if let Some(exp) = expiry {
+            if exp <= Utc::now() + Duration::seconds(45) {
+                refreshed = true;
+                if refresh_gemini_oauth_token_isolated(profile_root).await {
+                    if let Some((fresh, _)) = read_gemini_oauth_token(profile_root) {
+                        access_token = fresh;
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut lca_resp) = http
+            .post(format!("{base}/v1internal:loadCodeAssist"))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("User-Agent", ANTIGRAVITY_QUOTA_UA)
+            .json(&json!({ "metadata": { "ideType": "ANTIGRAVITY" } }))
+            .send()
+            .await
+        {
+            if lca_resp.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
+                if refresh_gemini_oauth_token_isolated(profile_root).await {
+                    if let Some((fresh, _)) = read_gemini_oauth_token(profile_root) {
+                        access_token = fresh;
+                        if let Ok(retry_resp) = http
+                            .post(format!("{base}/v1internal:loadCodeAssist"))
+                            .header("Authorization", format!("Bearer {access_token}"))
+                            .header("User-Agent", ANTIGRAVITY_QUOTA_UA)
+                            .json(&json!({ "metadata": { "ideType": "ANTIGRAVITY" } }))
+                            .send()
+                            .await
+                        {
+                            lca_resp = retry_resp;
+                        }
+                    }
+                }
+            }
+
+            if lca_resp.status().is_success() {
+                let lca: Value = lca_resp.json().await.unwrap_or(Value::Null);
+                if let Some(p) = lca
+                    .get("cloudaicompanionProject")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    project = p.to_string();
+                }
+                plan_label = lca
+                    .get("paidTier")
+                    .and_then(|t| t.get("name"))
+                    .and_then(|s| s.as_str())
+                    .or_else(|| {
+                        lca.get("currentTier")
+                            .and_then(|t| t.get("name"))
+                            .and_then(|s| s.as_str())
+                    })
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("Antigravity"))
+                    .map(normalize_gemini_plan_label);
+            }
+        }
+        access_token_opt = Some(access_token);
+    }
+
+    // Direct HTTP fallback when `agy usage --json` wasn't available or missed Gemini 5h/7d buckets.
+    if (gem_5h.is_none() || gem_7d.is_none()) && access_token_opt.is_some() {
+        let access_token = access_token_opt.as_deref().unwrap_or("");
         if let Ok(resp) = http
-            .post(format!("{base}/v1internal:retrieveUserQuota"))
+            .post(format!("{base}/v1internal:retrieveUserQuotaSummary"))
             .header("Authorization", format!("Bearer {access_token}"))
             .header("User-Agent", ANTIGRAVITY_QUOTA_UA)
             .json(&json!({ "project": project }))
@@ -1292,37 +1322,66 @@ async fn probe_gemini_live_quota(
         {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(buckets) = v.get("buckets").and_then(|b| b.as_array()) {
-                        let mut worst: Option<(f64, Option<DateTime<Utc>>)> = None;
-                        for b in buckets {
-                            let model_id = b
-                                .get("modelId")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            if !model_id.contains("gemini") {
-                                continue;
+                    let (s5h, s7d, extras) = parse_gemini_quota_summary(&v);
+                    if gem_5h.is_none() {
+                        gem_5h = s5h;
+                    }
+                    if gem_7d.is_none() {
+                        gem_7d = s7d;
+                    }
+                    if extra_windows.is_empty() {
+                        extra_windows = extras;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to per-model `retrieveUserQuota` if summary did not return the Gemini 5h bucket.
+    if gem_5h.is_none() {
+        if let Some(access_token) = access_token_opt.as_deref() {
+            if let Ok(resp) = http
+                .post(format!("{base}/v1internal:retrieveUserQuota"))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .header("User-Agent", ANTIGRAVITY_QUOTA_UA)
+                .json(&json!({ "project": project }))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(buckets) = v.get("buckets").and_then(|b| b.as_array()) {
+                            let mut worst: Option<(f64, Option<DateTime<Utc>>)> = None;
+                            for b in buckets {
+                                let model_id = b
+                                    .get("modelId")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                if !model_id.contains("gemini") {
+                                    continue;
+                                }
+                                let Some(rem) = b.get("remainingFraction").and_then(|n| n.as_f64())
+                                else {
+                                    continue;
+                                };
+                                let used = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+                                let reset = parse_rfc3339_opt(b.get("resetTime"));
+                                if worst.map(|(u, _)| used > u).unwrap_or(true) {
+                                    worst = Some((used, reset));
+                                }
                             }
-                            let Some(rem) = b.get("remainingFraction").and_then(|n| n.as_f64())
-                            else {
-                                continue;
-                            };
-                            let used = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
-                            let reset = parse_rfc3339_opt(b.get("resetTime"));
-                            if worst.map(|(u, _)| used > u).unwrap_or(true) {
-                                worst = Some((used, reset));
+                            if let Some((used_pct, resets_at)) = worst {
+                                gem_5h = Some(ProbedWindow {
+                                    label: "5h".into(),
+                                    window_minutes: 300,
+                                    used_pct,
+                                    resets_at,
+                                    source: "gemini_quota_api".into(),
+                                    is_primary_session: true,
+                                    is_primary_weekly: false,
+                                });
                             }
-                        }
-                        if let Some((used_pct, resets_at)) = worst {
-                            gem_5h = Some(ProbedWindow {
-                                label: "5h".into(),
-                                window_minutes: 300,
-                                used_pct,
-                                resets_at,
-                                source: "gemini_quota_api".into(),
-                                is_primary_session: true,
-                                is_primary_weekly: false,
-                            });
                         }
                     }
                 }
@@ -1347,12 +1406,23 @@ async fn probe_gemini_live_quota(
 fn parse_gemini_quota_summary(
     v: &Value,
 ) -> (Option<ProbedWindow>, Option<ProbedWindow>, Vec<ProbedWindow>) {
+    // Support both `agy usage --json` (`{ command: { data: { groups: [...] } } }`)
+    // and direct HTTP `retrieveUserQuotaSummary` (`{ groups: [...] }`).
+    let root = v
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .unwrap_or(v);
+
     let mut gem_5h: Option<ProbedWindow> = None;
     let mut gem_7d: Option<ProbedWindow> = None;
     let mut extra_windows: Vec<ProbedWindow> = Vec::new();
 
     let mut process_bucket = |b: &Value, is_gemini_group: bool| {
-        let Some(rem_frac) = b.get("remainingFraction").and_then(|n| n.as_f64()) else {
+        let Some(rem_frac) = b
+            .get("remainingFraction")
+            .or_else(|| b.get("remaining_fraction"))
+            .and_then(|n| n.as_f64())
+        else {
             return;
         };
         let used_pct = ((1.0 - rem_frac) * 100.0).clamp(0.0, 100.0);
@@ -1363,10 +1433,11 @@ fn parse_gemini_quota_summary(
             .to_ascii_lowercase();
         let bucket_id = b
             .get("bucketId")
+            .or_else(|| b.get("id"))
             .and_then(|s| s.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let resets_at = parse_rfc3339_opt(b.get("resetTime"));
+        let resets_at = parse_rfc3339_opt(b.get("resetTime").or_else(|| b.get("reset_time")));
         let is_gemini = is_gemini_group || bucket_id.contains("gemini");
         let is_5h = window == "5h" || bucket_id.ends_with("-5h");
         let is_weekly = window == "weekly"
@@ -1439,10 +1510,11 @@ fn parse_gemini_quota_summary(
         }
     };
 
-    if let Some(groups) = v.get("groups").and_then(|g| g.as_array()) {
+    if let Some(groups) = root.get("groups").and_then(|g| g.as_array()) {
         for group in groups {
             let is_gemini = group
                 .get("displayName")
+                .or_else(|| group.get("name"))
                 .and_then(|s| s.as_str())
                 .map(|s| s.to_ascii_lowercase().contains("gemini"))
                 .unwrap_or(false)
@@ -1452,6 +1524,7 @@ fn parse_gemini_quota_summary(
                     .map(|arr| {
                         arr.iter().any(|bk| {
                             bk.get("bucketId")
+                                .or_else(|| bk.get("id"))
                                 .and_then(|s| s.as_str())
                                 .map(|id| id.to_ascii_lowercase().contains("gemini"))
                                 .unwrap_or(false)
@@ -1466,7 +1539,7 @@ fn parse_gemini_quota_summary(
             }
         }
     }
-    if let Some(top_buckets) = v.get("buckets").and_then(|b| b.as_array()) {
+    if let Some(top_buckets) = root.get("buckets").and_then(|b| b.as_array()) {
         for b in top_buckets {
             process_bucket(b, false);
         }
@@ -2325,6 +2398,64 @@ mod tests {
         assert!(windows[0].is_primary_session);
         assert_eq!(windows[1].label, "7d");
         assert!(windows[1].is_primary_weekly);
+        assert_eq!(windows[2].label, "3p 7d");
+        assert!(!windows[2].is_primary_weekly);
+    }
+
+    #[test]
+    fn agy_cli_usage_json_parses_gemini_7d_and_5h_windows() {
+        let payload = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.6928,
+                                    "reset_time": "2026-12-12T21:51:20Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.8434,
+                                    "reset_time": "2026-12-11T22:05:09Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1.0
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+
+        let (gem_5h, gem_7d, extras) = parse_gemini_quota_summary(&payload);
+        let windows = finalize_gemini_windows(gem_5h, gem_7d, extras);
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].label, "5h");
+        assert!(windows[0].is_primary_session);
+        assert!((windows[0].used_pct - 15.66).abs() < 0.05);
+        assert!(windows[0].resets_at.is_some());
+        assert_eq!(windows[1].label, "7d");
+        assert!(windows[1].is_primary_weekly);
+        assert!((windows[1].used_pct - 30.72).abs() < 0.05);
+        assert!(windows[1].resets_at.is_some());
         assert_eq!(windows[2].label, "3p 7d");
         assert!(!windows[2].is_primary_weekly);
     }
