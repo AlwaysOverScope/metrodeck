@@ -24,6 +24,10 @@ import {
   isCanvasFenceHeader,
   parseCanvasFenceHeight,
 } from './obsidianEditor.ts';
+import {
+  DEFAULT_MERMAID_TEMPLATE,
+  isMermaidFenceHeader,
+} from './mermaidRenderer.ts';
 import { safeHttpUrl } from './urlSafety.ts';
 
 export interface ParsedCanvasFence {
@@ -103,10 +107,78 @@ export function findCanvasFences(docText: string): ParsedCanvasFence[] {
   return results;
 }
 
+export interface ParsedMermaidFence {
+  ordinal: number;
+  from: number;
+  to: number;
+  startLine: number;
+  endLine: number;
+  code: string;
+}
+
+/**
+ * Scan a Markdown document for all closed fenced Mermaid blocks (` ```mermaid ... ``` `).
+ * Skips other fenced blocks cleanly.
+ */
+export function findMermaidFences(docText: string): ParsedMermaidFence[] {
+  const results: ParsedMermaidFence[] = [];
+  const lines = (docText || '').split('\n');
+  let offset = 0;
+  let openStartLine = -1;
+  let openFrom = 0;
+  let inOtherFence = false;
+  let bodyLines: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineStart = offset;
+    const lineEnd = offset + line.length;
+    offset = lineEnd + 1;
+
+    if (openStartLine >= 0) {
+      if (/^\s*```\s*$/.test(line)) {
+        results.push({
+          ordinal: results.length,
+          from: openFrom,
+          to: lineEnd,
+          startLine: openStartLine + 1,
+          endLine: i + 1,
+          code: bodyLines.join('\n').trim(),
+        });
+        openStartLine = -1;
+        bodyLines = [];
+      } else {
+        bodyLines.push(line);
+      }
+      continue;
+    }
+
+    if (inOtherFence) {
+      if (/^\s*```\s*$/.test(line)) {
+        inOtherFence = false;
+      }
+      continue;
+    }
+
+    if (/^\s*```/.test(line)) {
+      if (isMermaidFenceHeader(line)) {
+        openStartLine = i;
+        openFrom = lineStart;
+        bodyLines = [];
+      } else {
+        inOtherFence = true;
+      }
+    }
+  }
+
+  return results;
+}
+
 export const externalSyncAnnotation = Annotation.define<boolean>();
 
 export const toggleCanvasJsonEffect = StateEffect.define<number>();
 export const setExpandedCanvasOrdinalEffect = StateEffect.define<number | null>();
+export const toggleMermaidCodeEffect = StateEffect.define<number>();
 
 export interface LineClassEntry {
   /** 1-based CodeMirror line number */
@@ -137,10 +209,24 @@ export interface ObsidianCanvasHostBridge {
   onExpandCanvas: (ordinal: number) => void;
 }
 
+export interface ObsidianMermaidHostBridge {
+  mountMermaidCard: (
+    container: HTMLElement,
+    params: {
+      ordinal: number;
+      code: string;
+      onEditCode: () => void;
+      onDelete: () => void;
+    }
+  ) => void;
+  unmountMermaidCard: (container: HTMLElement) => void;
+}
+
 export interface ObsidianEditorCallbacks {
   onOpenWikilink?: (target: string) => void;
   onOpenExternalLink?: (href: string) => void;
   canvasBridge?: ObsidianCanvasHostBridge;
+  mermaidBridge?: ObsidianMermaidHostBridge;
 }
 
 export const obsidianCallbacksFacet = Facet.define<
@@ -382,6 +468,185 @@ export const obsidianCanvasField = StateField.define<CanvasFieldState>({
       rawJsonOrdinals,
       expandedOrdinal,
       decorations: buildCanvasDecorations(tr.state, rawJsonOrdinals, expandedOrdinal),
+    };
+  },
+  provide: (field) => EditorView.decorations.from(field, (v) => v.decorations),
+});
+
+class InlineMermaidBlockWidget extends WidgetType {
+  readonly ordinal: number;
+  readonly code: string;
+  readonly bridge: ObsidianMermaidHostBridge;
+
+  constructor(ordinal: number, code: string, bridge: ObsidianMermaidHostBridge) {
+    super();
+    this.ordinal = ordinal;
+    this.code = code;
+    this.bridge = bridge;
+  }
+
+  eq(other: InlineMermaidBlockWidget): boolean {
+    return (
+      other instanceof InlineMermaidBlockWidget &&
+      other.ordinal === this.ordinal &&
+      other.code === this.code
+    );
+  }
+
+  private renderInto(container: HTMLElement, view: EditorView) {
+    const ordinal = this.ordinal;
+    const findLive = () => findMermaidFences(view.state.doc.toString())[ordinal] ?? null;
+
+    this.bridge.mountMermaidCard(container, {
+      ordinal,
+      code: this.code,
+      onEditCode: () => {
+        view.dispatch({ effects: toggleMermaidCodeEffect.of(ordinal) });
+        const live = findLive();
+        if (live) {
+          const codeLine = Math.min(view.state.doc.lines, live.startLine + 1);
+          view.focus();
+          view.dispatch({ selection: EditorSelection.cursor(view.state.doc.line(codeLine).from) });
+        }
+      },
+      onDelete: () => {
+        const live = findLive();
+        if (!live) return;
+        const docLen = view.state.doc.length;
+        const removeTo =
+          live.to < docLen && view.state.sliceDoc(live.to, live.to + 1) === '\n'
+            ? live.to + 1
+            : live.to;
+        const removeFrom =
+          removeTo === live.to && live.from > 0 && view.state.sliceDoc(live.from - 1, live.from) === '\n'
+            ? live.from - 1
+            : live.from;
+        view.dispatch({
+          changes: { from: removeFrom, to: removeTo, insert: '' },
+          selection: EditorSelection.cursor(
+            Math.min(removeFrom, view.state.doc.length - (removeTo - removeFrom))
+          ),
+        });
+        view.focus();
+      },
+    });
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-obs-canvas-host';
+    wrap.contentEditable = 'false';
+    this.renderInto(wrap, view);
+    return wrap;
+  }
+
+  updateDOM(dom: HTMLElement, view: EditorView): boolean {
+    this.renderInto(dom, view);
+    return true;
+  }
+
+  destroy(dom: HTMLElement): void {
+    this.bridge.unmountMermaidCard(dom);
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class MermaidCodeBannerWidget extends WidgetType {
+  readonly ordinal: number;
+
+  constructor(ordinal: number) {
+    super();
+    this.ordinal = ordinal;
+  }
+
+  eq(other: MermaidCodeBannerWidget): boolean {
+    return other instanceof MermaidCodeBannerWidget && other.ordinal === this.ordinal;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cm-obs-canvas-json-done';
+    btn.textContent = 'Render Diagram';
+    btn.onmousedown = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      view.dispatch({ effects: toggleMermaidCodeEffect.of(this.ordinal) });
+    };
+    return btn;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+interface MermaidFieldState {
+  rawCodeOrdinals: Set<number>;
+  decorations: DecorationSet;
+}
+
+function buildMermaidDecorations(
+  state: EditorState,
+  rawCodeOrdinals: Set<number>
+): DecorationSet {
+  const bridge = state.facet(obsidianCallbacksFacet).mermaidBridge;
+  if (!bridge) return Decoration.none;
+  const fences = findMermaidFences(state.doc.toString());
+  if (fences.length === 0) return Decoration.none;
+
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const fence of fences) {
+    if (rawCodeOrdinals.has(fence.ordinal)) {
+      const openLine = state.doc.line(fence.startLine);
+      builder.add(
+        openLine.to,
+        openLine.to,
+        Decoration.widget({
+          widget: new MermaidCodeBannerWidget(fence.ordinal),
+          side: 1,
+        })
+      );
+      continue;
+    }
+    builder.add(
+      fence.from,
+      fence.to,
+      Decoration.replace({
+        block: true,
+        widget: new InlineMermaidBlockWidget(fence.ordinal, fence.code, bridge),
+      })
+    );
+  }
+  return builder.finish();
+}
+
+export const obsidianMermaidField = StateField.define<MermaidFieldState>({
+  create(state) {
+    const rawCodeOrdinals = new Set<number>();
+    return {
+      rawCodeOrdinals,
+      decorations: buildMermaidDecorations(state, rawCodeOrdinals),
+    };
+  },
+  update(value, tr) {
+    let rawCodeOrdinals = value.rawCodeOrdinals;
+    let changed = tr.docChanged;
+    for (const eff of tr.effects) {
+      if (eff.is(toggleMermaidCodeEffect)) {
+        rawCodeOrdinals = new Set(rawCodeOrdinals);
+        if (rawCodeOrdinals.has(eff.value)) rawCodeOrdinals.delete(eff.value);
+        else rawCodeOrdinals.add(eff.value);
+        changed = true;
+      }
+    }
+    if (!changed) return value;
+    return {
+      rawCodeOrdinals,
+      decorations: buildMermaidDecorations(tr.state, rawCodeOrdinals),
     };
   },
   provide: (field) => EditorView.decorations.from(field, (v) => v.decorations),
@@ -718,9 +983,19 @@ function buildLivePreviewDecorations(view: EditorView): DecorationSet {
   const fenceFlags = computeFenceStates(doc);
   const canvasState = state.field(obsidianCanvasField, false);
   const rawCanvasOrdinals = canvasState?.rawJsonOrdinals ?? new Set<number>();
+  const mermaidState = state.field(obsidianMermaidField, false);
+  const rawMermaidOrdinals = mermaidState?.rawCodeOrdinals ?? new Set<number>();
+  const docStr = doc.toString();
   const hiddenCanvasLineSet = new Set<number>();
-  for (const f of findCanvasFences(doc.toString())) {
+  for (const f of findCanvasFences(docStr)) {
     if (!rawCanvasOrdinals.has(f.ordinal)) {
+      for (let ln = f.startLine; ln <= f.endLine; ln++) {
+        hiddenCanvasLineSet.add(ln);
+      }
+    }
+  }
+  for (const f of findMermaidFences(docStr)) {
+    if (!rawMermaidOrdinals.has(f.ordinal)) {
       for (let ln = f.startLine; ln <= f.endLine; ln++) {
         hiddenCanvasLineSet.add(ln);
       }
@@ -950,7 +1225,7 @@ export const obsidianLivePreviewPlugin = ViewPlugin.fromClass(
         update.selectionSet ||
         update.viewportChanged ||
         update.transactions.some((tr) =>
-          tr.effects.some((e) => e.is(toggleCanvasJsonEffect))
+          tr.effects.some((e) => e.is(toggleCanvasJsonEffect) || e.is(toggleMermaidCodeEffect))
         )
       ) {
         this.decorations = buildLivePreviewDecorations(update.view);
@@ -997,6 +1272,19 @@ export const obsidianSmartInputHandler = EditorView.inputHandler.of((view, from,
     return true;
   }
 
+  // `/mermaid ` inserts a starter Mermaid flowchart block immediately
+  if (/^\s*\/mermaid$/i.test(cur)) {
+    const fence = `\`\`\`mermaid\n${DEFAULT_MERMAID_TEMPLATE}\n\`\`\``;
+    const hasFollowingBlank =
+      line.number < view.state.doc.lines && view.state.doc.line(line.number + 1).text.trim() === '';
+    const insert = hasFollowingBlank ? fence : `${fence}\n`;
+    view.dispatch({
+      changes: { from: line.from, to: line.to, insert },
+      selection: EditorSelection.cursor(line.from + insert.length),
+    });
+    return true;
+  }
+
   return false;
 });
 
@@ -1014,6 +1302,19 @@ export function handleObsidianEnter(view: EditorView): boolean {
       { kind: 'canvas', indent: '', height: DEFAULT_INLINE_CANVAS_HEIGHT, inner: EMPTY_INLINE_CANVAS_JSON },
       EMPTY_INLINE_CANVAS_JSON
     );
+    const hasFollowingBlank =
+      line.number < view.state.doc.lines && view.state.doc.line(line.number + 1).text.trim() === '';
+    const insert = hasFollowingBlank ? fence : `${fence}\n`;
+    view.dispatch({
+      changes: { from: line.from, to: line.to, insert },
+      selection: EditorSelection.cursor(line.from + insert.length),
+    });
+    return true;
+  }
+
+  // `/mermaid` + Enter -> insert starter Mermaid diagram block
+  if (sel.head === line.to && /^\s*\/mermaid$/i.test(text)) {
+    const fence = `\`\`\`mermaid\n${DEFAULT_MERMAID_TEMPLATE}\n\`\`\``;
     const hasFollowingBlank =
       line.number < view.state.doc.lines && view.state.doc.line(line.number + 1).text.trim() === '';
     const insert = hasFollowingBlank ? fence : `${fence}\n`;

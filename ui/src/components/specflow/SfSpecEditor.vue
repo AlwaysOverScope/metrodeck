@@ -141,9 +141,14 @@ function insertInlineCanvas() {
   editorRef.value?.insertInlineCanvas();
 }
 
+function insertMermaidDiagram() {
+  editorRef.value?.insertMermaidDiagram();
+}
+
 defineExpose({
   openGeneralComment: () => openDraftComment(null),
   insertInlineCanvas,
+  insertMermaidDiagram,
 });
 </script>
 
