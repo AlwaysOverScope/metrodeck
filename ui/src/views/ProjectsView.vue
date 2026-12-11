@@ -1113,7 +1113,7 @@ let pointerDownInfo: { x: number; y: number; target: HTMLElement | null } | null
 
 function handlePageMouseDown(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
-  if (target?.closest('.ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal')) {
+  if (target?.closest('.ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal, .cm-obs-table-card')) {
     pointerDownInfo = null;
     return;
   }
@@ -1466,7 +1466,7 @@ function syncSelectionFromDom(e?: MouseEvent) {
 
 function handlePageMouseUp(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
-  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal')) {
+  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal, .cm-obs-table-card')) {
     return;
   }
   syncSelectionFromDom(e);
@@ -1485,7 +1485,7 @@ function handleDocumentSelectionChange() {
 function handleWindowMouseUp(e: MouseEvent) {
   if (isActiveBoard.value || showDispatchModal.value || quickNoteOpen.value) return;
   const target = e.target as HTMLElement | null;
-  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal')) return;
+  if (target?.closest('.selection-bar, .ae-ed-canvas-card, .ae-ed-canvas-modal, .ae-mmd-card, .ae-mmd-modal, .cm-obs-table-card')) return;
   if (pointerDownInfo) {
     // Handles drag-selections that started in the page and released outside `.obsidian-page-scroll`
     syncSelectionFromDom(e);

@@ -28,6 +28,12 @@ import {
   DEFAULT_MERMAID_TEMPLATE,
   isMermaidFenceHeader,
 } from './mermaidRenderer.ts';
+import {
+  DEFAULT_MARKDOWN_TABLE_TEMPLATE,
+  findMarkdownTables,
+  renderMarkdownTableHtml,
+  type ParsedMarkdownTable,
+} from './markdownTables.ts';
 import { safeHttpUrl } from './urlSafety.ts';
 
 export interface ParsedCanvasFence {
@@ -179,6 +185,8 @@ export const externalSyncAnnotation = Annotation.define<boolean>();
 export const toggleCanvasJsonEffect = StateEffect.define<number>();
 export const setExpandedCanvasOrdinalEffect = StateEffect.define<number | null>();
 export const toggleMermaidCodeEffect = StateEffect.define<number>();
+export const setEditorFocusedEffect = StateEffect.define<boolean>();
+export const toggleTableRawEffect = StateEffect.define<number>();
 
 export interface LineClassEntry {
   /** 1-based CodeMirror line number */
@@ -652,6 +660,239 @@ export const obsidianMermaidField = StateField.define<MermaidFieldState>({
   provide: (field) => EditorView.decorations.from(field, (v) => v.decorations),
 });
 
+class InlineMarkdownTableWidget extends WidgetType {
+  readonly ordinal: number;
+  readonly startLine: number;
+  readonly html: string;
+  readonly raw: string;
+
+  constructor(ordinal: number, startLine: number, html: string, raw: string) {
+    super();
+    this.ordinal = ordinal;
+    this.startLine = startLine;
+    this.html = html;
+    this.raw = raw;
+  }
+
+  eq(other: InlineMarkdownTableWidget): boolean {
+    return (
+      other instanceof InlineMarkdownTableWidget &&
+      other.ordinal === this.ordinal &&
+      other.startLine === this.startLine &&
+      other.raw === this.raw
+    );
+  }
+
+  private renderInto(wrap: HTMLElement, view: EditorView) {
+    wrap.innerHTML = '';
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'cm-obs-table-edit-btn';
+    editBtn.title = 'Edit Markdown table';
+    editBtn.textContent = 'Edit';
+    editBtn.onmousedown = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const targetLineNum = Math.min(view.state.doc.lines, Math.max(1, this.startLine));
+      const line = view.state.doc.line(targetLineNum);
+      view.focus();
+      view.dispatch({
+        selection: EditorSelection.cursor(line.from),
+        effects: setEditorFocusedEffect.of(true),
+      });
+    };
+    wrap.appendChild(editBtn);
+
+    const body = document.createElement('div');
+    body.className = 'cm-obs-table-body';
+    body.innerHTML = this.html;
+    body.onmousedown = (ev) => {
+      const target = ev.target as HTMLElement | null;
+      // Let link / wikilink clicks pass through without forcing edit mode
+      const wiki = target?.closest('[data-wikilink]') as HTMLElement | null;
+      if (wiki?.dataset.wikilink) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        view.state.facet(obsidianCallbacksFacet).onOpenWikilink?.(wiki.dataset.wikilink);
+        return;
+      }
+      const link = target?.closest('a[data-href]') as HTMLElement | null;
+      if (link?.dataset.href) {
+        ev.stopPropagation();
+        const cb = view.state.facet(obsidianCallbacksFacet).onOpenExternalLink;
+        if (cb) {
+          ev.preventDefault();
+          cb(link.dataset.href);
+        }
+        return;
+      }
+
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rowEl = target?.closest('tr[data-table-line]') as HTMLElement | null;
+      const requestedLine = Number(rowEl?.dataset.tableLine || this.startLine);
+      const targetLineNum = Math.min(
+        view.state.doc.lines,
+        Math.max(1, Number.isFinite(requestedLine) ? requestedLine : this.startLine)
+      );
+      const line = view.state.doc.line(targetLineNum);
+      view.focus();
+      view.dispatch({
+        selection: EditorSelection.cursor(line.from),
+        effects: setEditorFocusedEffect.of(true),
+      });
+    };
+    wrap.appendChild(body);
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-obs-table-card';
+    wrap.contentEditable = 'false';
+    this.renderInto(wrap, view);
+    return wrap;
+  }
+
+  updateDOM(dom: HTMLElement, view: EditorView): boolean {
+    this.renderInto(dom, view);
+    return true;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+class TableRawBannerWidget extends WidgetType {
+  readonly ordinal: number;
+
+  constructor(ordinal: number) {
+    super();
+    this.ordinal = ordinal;
+  }
+
+  eq(other: TableRawBannerWidget): boolean {
+    return other instanceof TableRawBannerWidget && other.ordinal === this.ordinal;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cm-obs-canvas-json-done';
+    btn.textContent = 'Render Table';
+    btn.onmousedown = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const live = findMarkdownTables(view.state.doc.toString())[this.ordinal];
+      if (!live) return;
+      if (live.to >= view.state.doc.length) {
+        view.dispatch({
+          changes: { from: view.state.doc.length, to: view.state.doc.length, insert: '\n' },
+          selection: EditorSelection.cursor(view.state.doc.length + 1),
+          effects: toggleTableRawEffect.of(this.ordinal),
+        });
+      } else {
+        const afterPos = Math.min(view.state.doc.length, live.to + 1);
+        view.dispatch({
+          selection: EditorSelection.cursor(afterPos),
+          effects: toggleTableRawEffect.of(this.ordinal),
+        });
+      }
+    };
+    return btn;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+interface TableFieldState {
+  focused: boolean;
+  renderedLineSet: Set<number>;
+  decorations: DecorationSet;
+}
+
+function buildTableDecorations(
+  state: EditorState,
+  focused: boolean
+): { renderedLineSet: Set<number>; decorations: DecorationSet } {
+  const renderedLineSet = new Set<number>();
+  const tables = findMarkdownTables(state.doc.toString());
+  if (tables.length === 0) {
+    return { renderedLineSet, decorations: Decoration.none };
+  }
+
+  const selRanges = state.selection.ranges;
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const table of tables) {
+    const active = focused && selectionTouchesRange(selRanges, table.from, table.to);
+    if (active) {
+      const openLine = state.doc.line(table.startLine);
+      builder.add(
+        openLine.to,
+        openLine.to,
+        Decoration.widget({
+          widget: new TableRawBannerWidget(table.ordinal),
+          side: 1,
+        })
+      );
+      continue;
+    }
+    for (let ln = table.startLine; ln <= table.endLine; ln++) {
+      renderedLineSet.add(ln);
+    }
+    const html = renderMarkdownTableHtml(table, { interactiveRows: true });
+    builder.add(
+      table.from,
+      table.to,
+      Decoration.replace({
+        block: true,
+        widget: new InlineMarkdownTableWidget(table.ordinal, table.startLine, html, table.raw),
+      })
+    );
+  }
+  return { renderedLineSet, decorations: builder.finish() };
+}
+
+export const obsidianTableField = StateField.define<TableFieldState>({
+  create(state) {
+    const built = buildTableDecorations(state, false);
+    return {
+      focused: false,
+      renderedLineSet: built.renderedLineSet,
+      decorations: built.decorations,
+    };
+  },
+  update(value, tr) {
+    let focused = value.focused;
+    let changed = tr.docChanged || tr.selection !== null;
+    for (const eff of tr.effects) {
+      if (eff.is(setEditorFocusedEffect)) {
+        if (focused !== eff.value) {
+          focused = eff.value;
+          changed = true;
+        }
+      } else if (eff.is(toggleTableRawEffect)) {
+        changed = true;
+      }
+    }
+    if (!changed) return value;
+    const built = buildTableDecorations(tr.state, focused);
+    return {
+      focused,
+      renderedLineSet: built.renderedLineSet,
+      decorations: built.decorations,
+    };
+  },
+  provide: (field) => EditorView.decorations.from(field, (v) => v.decorations),
+});
+
+export const obsidianFocusTracker: Extension = EditorView.focusChangeEffect.of(
+  (_state, focusing) => setEditorFocusedEffect.of(focusing)
+);
+
 /** External line class & `[data-block-row-idx]` decoration field (for SpecFlow comments & ProjectsView bubbles). */
 export const obsidianLineClassesField = StateField.define<DecorationSet>({
   create() {
@@ -985,8 +1226,10 @@ function buildLivePreviewDecorations(view: EditorView): DecorationSet {
   const rawCanvasOrdinals = canvasState?.rawJsonOrdinals ?? new Set<number>();
   const mermaidState = state.field(obsidianMermaidField, false);
   const rawMermaidOrdinals = mermaidState?.rawCodeOrdinals ?? new Set<number>();
+  const tableState = state.field(obsidianTableField, false);
+  const renderedTableLines = tableState?.renderedLineSet ?? new Set<number>();
   const docStr = doc.toString();
-  const hiddenCanvasLineSet = new Set<number>();
+  const hiddenCanvasLineSet = new Set<number>(renderedTableLines);
   for (const f of findCanvasFences(docStr)) {
     if (!rawCanvasOrdinals.has(f.ordinal)) {
       for (let ln = f.startLine; ln <= f.endLine; ln++) {
@@ -1225,7 +1468,13 @@ export const obsidianLivePreviewPlugin = ViewPlugin.fromClass(
         update.selectionSet ||
         update.viewportChanged ||
         update.transactions.some((tr) =>
-          tr.effects.some((e) => e.is(toggleCanvasJsonEffect) || e.is(toggleMermaidCodeEffect))
+          tr.effects.some(
+            (e) =>
+              e.is(toggleCanvasJsonEffect) ||
+              e.is(toggleMermaidCodeEffect) ||
+              e.is(setEditorFocusedEffect) ||
+              e.is(toggleTableRawEffect)
+          )
         )
       ) {
         this.decorations = buildLivePreviewDecorations(update.view);
@@ -1285,6 +1534,20 @@ export const obsidianSmartInputHandler = EditorView.inputHandler.of((view, from,
     return true;
   }
 
+  // `/table ` inserts a starter GFM table immediately
+  if (/^\s*\/table$/i.test(cur)) {
+    const hasFollowingBlank =
+      line.number < view.state.doc.lines && view.state.doc.line(line.number + 1).text.trim() === '';
+    const insert = hasFollowingBlank
+      ? DEFAULT_MARKDOWN_TABLE_TEMPLATE
+      : `${DEFAULT_MARKDOWN_TABLE_TEMPLATE}\n`;
+    view.dispatch({
+      changes: { from: line.from, to: line.to, insert },
+      selection: EditorSelection.cursor(line.from + insert.length),
+    });
+    return true;
+  }
+
   return false;
 });
 
@@ -1318,6 +1581,20 @@ export function handleObsidianEnter(view: EditorView): boolean {
     const hasFollowingBlank =
       line.number < view.state.doc.lines && view.state.doc.line(line.number + 1).text.trim() === '';
     const insert = hasFollowingBlank ? fence : `${fence}\n`;
+    view.dispatch({
+      changes: { from: line.from, to: line.to, insert },
+      selection: EditorSelection.cursor(line.from + insert.length),
+    });
+    return true;
+  }
+
+  // `/table` + Enter -> insert starter GFM table
+  if (sel.head === line.to && /^\s*\/table$/i.test(text)) {
+    const hasFollowingBlank =
+      line.number < view.state.doc.lines && view.state.doc.line(line.number + 1).text.trim() === '';
+    const insert = hasFollowingBlank
+      ? DEFAULT_MARKDOWN_TABLE_TEMPLATE
+      : `${DEFAULT_MARKDOWN_TABLE_TEMPLATE}\n`;
     view.dispatch({
       changes: { from: line.from, to: line.to, insert },
       selection: EditorSelection.cursor(line.from + insert.length),
@@ -1688,6 +1965,101 @@ export const obsidianTheme: Extension = EditorView.theme({
     fontSize: '11px',
     fontFamily: 'var(--ae-font-sans)',
     fontWeight: '600',
+    cursor: 'pointer',
+  },
+  '.cm-obs-table-card': {
+    position: 'relative',
+    margin: '10px 0',
+    borderRadius: '10px',
+    border: '1px solid var(--ae-border-default)',
+    backgroundColor: 'var(--ae-bg-surface)',
+    overflow: 'hidden',
+  },
+  '.cm-obs-table-edit-btn': {
+    position: 'absolute',
+    top: '6px',
+    right: '6px',
+    zIndex: '2',
+    height: '22px',
+    padding: '0 8px',
+    borderRadius: '6px',
+    border: '1px solid var(--ae-border-default)',
+    backgroundColor: 'var(--ae-bg-elevated)',
+    color: 'var(--ae-text-secondary)',
+    fontSize: '11px',
+    fontFamily: 'var(--ae-font-sans)',
+    fontWeight: '600',
+    cursor: 'pointer',
+    opacity: '0',
+    transition: 'opacity 120ms ease, color 120ms ease, background-color 120ms ease',
+  },
+  '.cm-obs-table-card:hover .cm-obs-table-edit-btn': {
+    opacity: '1',
+  },
+  '.cm-obs-table-edit-btn:hover': {
+    color: 'var(--ae-text-primary)',
+    backgroundColor: 'var(--ae-bg-hover)',
+  },
+  '.cm-obs-table-body .md-table-scroll': {
+    width: '100%',
+    overflowX: 'auto',
+  },
+  '.cm-obs-table-body .md-table': {
+    width: '100%',
+    borderCollapse: 'collapse',
+    fontSize: '13.5px',
+    lineHeight: '1.5',
+    color: 'var(--ae-text-primary)',
+  },
+  '.cm-obs-table-body .md-table thead': {
+    backgroundColor: 'var(--ae-bg-elevated)',
+  },
+  '.cm-obs-table-body .md-table th': {
+    textAlign: 'left',
+    fontWeight: '650',
+    fontSize: '12.5px',
+    color: 'var(--ae-text-primary)',
+    padding: '9px 12px',
+    borderBottom: '1px solid var(--ae-border-default)',
+    borderRight: '1px solid var(--ae-border-subtle)',
+    verticalAlign: 'bottom',
+  },
+  '.cm-obs-table-body .md-table td': {
+    padding: '8px 12px',
+    borderBottom: '1px solid var(--ae-border-subtle)',
+    borderRight: '1px solid var(--ae-border-subtle)',
+    verticalAlign: 'top',
+    color: 'var(--ae-text-secondary)',
+  },
+  '.cm-obs-table-body .md-table th:last-child, .cm-obs-table-body .md-table td:last-child': {
+    borderRight: 'none',
+  },
+  '.cm-obs-table-body .md-table tbody tr:last-child td': {
+    borderBottom: 'none',
+  },
+  '.cm-obs-table-body .md-table tbody tr:hover': {
+    backgroundColor: 'var(--ae-bg-hover)',
+  },
+  '.cm-obs-table-body .md-table tbody tr': {
+    cursor: 'text',
+    transition: 'background-color 100ms ease',
+  },
+  '.cm-obs-table-body .md-table strong': {
+    color: 'var(--ae-text-primary)',
+    fontWeight: '650',
+  },
+  '.cm-obs-table-body .md-table .md-inline-code': {
+    fontFamily: 'var(--ae-font-mono)',
+    fontSize: '12px',
+    padding: '1px 5px',
+    borderRadius: '4px',
+    backgroundColor: 'var(--ae-bg-elevated)',
+    border: '1px solid var(--ae-border-subtle)',
+    color: 'var(--ae-text-primary)',
+  },
+  '.cm-obs-table-body .md-table .md-link': {
+    color: 'var(--ae-accent-primary)',
+    textDecoration: 'underline',
     cursor: 'pointer',
   },
 });
