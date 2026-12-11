@@ -49,6 +49,7 @@ use crate::storage_sync::{
 const CLOUD_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_IN_MEMORY_VERSIONS_PER_NOTE: usize = 50;
 const GLOBAL_PROJECT_KEY: &str = "__global__";
+pub const LEGACY_DISK_MIGRATION_SETTING_KEY: &str = "legacy_disk_notes_migrated_at";
 
 /// Provider-agnostic contract for external cloud sync vaults (Google Drive, Apple iCloud/CloudKit,
 /// OneDrive, S3, or future client-relayed providers).
@@ -587,10 +588,40 @@ impl CloudVaultManager {
         )
     }
 
-    /// One-time read-only migration: if this daemon still has legacy disk notes (e.g. from before
-    /// switching to client-owned cloud notes), import any non-tombstoned files missing from memory
-    /// so they are preserved in the next cloud push — WITHOUT ever writing new files to disk.
+    /// Returns true once legacy daemon disk notes have been successfully merged and pushed to
+    /// the configured cloud vault provider (persisted in SQLite across daemon restarts).
+    pub fn is_legacy_disk_migration_completed(&self, state: &AppState) -> bool {
+        state
+            .store
+            .get_system_setting::<String>(LEGACY_DISK_MIGRATION_SETTING_KEY)
+            .ok()
+            .flatten()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Persist completion of the one-time legacy disk notes migration AFTER a cloud push succeeds
+    /// so future daemon restarts never re-import old disk backups, while failed first pushes still retry.
+    pub async fn mark_legacy_disk_migration_completed(&self, state: &AppState) {
+        if !self.is_legacy_disk_migration_completed(state) {
+            let _ = state
+                .store
+                .set_system_setting(LEGACY_DISK_MIGRATION_SETTING_KEY, &Utc::now().to_rfc3339());
+        }
+        let mut guard = self.snapshot.write().await;
+        guard.legacy_disk_seeded = true;
+    }
+
+    /// One-time read-only migration: if this daemon has not yet completed cloud migration and still
+    /// has legacy disk notes (e.g. edits made while the cloud token was expired), LWW-merge them
+    /// into memory using per-file timestamps + SpecFlow semantic merge — WITHOUT ever writing new
+    /// files back to disk. Only marked completed once a cloud push succeeds.
     pub async fn seed_legacy_disk_notes_once(&self, state: &AppState) {
+        if self.is_legacy_disk_migration_completed(state) {
+            let mut guard = self.snapshot.write().await;
+            guard.legacy_disk_seeded = true;
+            return;
+        }
         {
             let guard = self.snapshot.read().await;
             if guard.legacy_disk_seeded {
@@ -609,27 +640,25 @@ impl CloudVaultManager {
             return;
         }
         let snap = &mut *guard;
-        // Only fill in entries that are absent in memory and not tombstoned (never overwrite newer cloud data).
-        for (pid, files) in disk_notes {
-            let meta_map = disk_meta.get(&pid);
-            let tomb_map = snap.note_tombstones.get(&pid).cloned().unwrap_or_default();
-            let target_files = snap.notes.entry(pid.clone()).or_default();
-            let target_meta = snap.note_meta.entry(pid).or_default();
-            for (rel_path, content) in files {
-                if target_files.contains_key(&rel_path) {
-                    continue;
-                }
-                let file_ts = meta_map
-                    .and_then(|m| m.get(&rel_path).copied())
-                    .unwrap_or_else(Utc::now);
-                if let Some(del_at) = tomb_map.get(&rel_path) {
-                    if *del_at >= file_ts {
-                        continue;
-                    }
-                }
-                target_files.insert(rel_path.clone(), content);
-                target_meta.insert(rel_path, file_ts);
-            }
+        let empty_tombstones = BTreeMap::new();
+        // LWW-merge legacy disk files into memory:
+        // - Newer local disk edits (e.g. made while Drive token was expired) WIN over stale cloud copies.
+        // - `.specflow/state.json` merges semantically by revision + union of specs/comments/memory.
+        // - Newer cloud copies and newer cloud tombstones are never overwritten by stale disk files.
+        let merged = merge_notes_maps(
+            &mut snap.notes,
+            &mut snap.note_meta,
+            &mut snap.note_tombstones,
+            &disk_notes,
+            &disk_meta,
+            &empty_tombstones,
+            Utc::now(),
+        );
+        if merged > 0 {
+            tracing::info!(
+                merged_notes = merged,
+                "seeded legacy daemon disk notes into in-memory cloud vault for one-time migration"
+            );
         }
     }
 
@@ -721,9 +750,12 @@ impl CloudVaultManager {
 
         // 3. Push back to the active cloud provider.
         let new_rev = provider.push_bundle(state, &base_bundle).await?;
-        let mut guard = self.snapshot.write().await;
-        guard.remote_revision = Some(new_rev);
-        guard.last_checked_at = Some(Instant::now());
+        {
+            let mut guard = self.snapshot.write().await;
+            guard.remote_revision = Some(new_rev);
+            guard.last_checked_at = Some(Instant::now());
+        }
+        self.mark_legacy_disk_migration_completed(state).await;
         Ok(())
     }
 
@@ -2279,6 +2311,93 @@ mod tests {
             !dir_has_any_files(&tmp.join("notes")),
             "fallback daemon notes dir must stay empty in cloud vault mode"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn legacy_disk_migration_merges_newer_disk_edits_over_stale_cloud_and_persists_once_marker() {
+        let (tmp, state, proj) = make_test_state();
+
+        // Simulate a stale Google Drive bundle from yesterday containing an older version of `isolated-pops.md`
+        let yesterday = Utc::now() - ChronoDuration::hours(24);
+        let mut stale_bundle = crate::account_sync::build_sync_bundle_pub(&state);
+        stale_bundle.notes.insert(
+            proj.id.clone(),
+            BTreeMap::from([("data-center/isolated-pops.md".into(), "# Old Drive Copy".into())]),
+        );
+        stale_bundle.note_meta.insert(
+            proj.id.clone(),
+            BTreeMap::from([("data-center/isolated-pops.md".into(), yesterday)]),
+        );
+        stale_bundle.exported_at = yesterday;
+
+        // Meanwhile on homelab disk, the user edited `isolated-pops.md` TODAY while Drive token was expired!
+        let ws_notes = tmp.join("workspace/.metrodeck/notes/data-center");
+        std::fs::create_dir_all(&ws_notes).unwrap();
+        std::fs::write(
+            ws_notes.join("isolated-pops.md"),
+            "# Fresh Homelab Edit Made While Token Expired",
+        )
+        .unwrap();
+
+        let mock = Arc::new(MockCloudVaultProvider::new(Some(stale_bundle)));
+        state.cloud_vault.set_override_provider(Some(mock.clone()));
+
+        // Pull stale cloud bundle + LWW-merge legacy disk notes
+        state.cloud_vault.ensure_fresh(&state, true).await.unwrap();
+        let read_back = state
+            .cloud_vault
+            .read_note(&state, Some(&proj.id), "data-center/isolated-pops.md")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_back.content,
+            "# Fresh Homelab Edit Made While Token Expired",
+            "newer legacy homelab disk edits MUST beat stale cloud copy during one-time migration"
+        );
+
+        // Before a push succeeds, persistent migration marker is NOT yet written
+        assert!(!state.cloud_vault.is_legacy_disk_migration_completed(&state));
+
+        // Run a real cloud vault sync push -> marker persists in SQLite
+        let mut scfg = get_storage_config(&state);
+        crate::storage_sync::execute_storage_sync(&state, &mut scfg)
+            .await
+            .unwrap();
+        assert!(state.cloud_vault.is_legacy_disk_migration_completed(&state));
+
+        // Verify pushed cloud bundle contains today's fresh homelab edit
+        let pushed = mock.current_bundle().await.unwrap();
+        assert_eq!(
+            pushed
+                .notes
+                .get(&proj.id)
+                .and_then(|m| m.get("data-center/isolated-pops.md"))
+                .map(String::as_str),
+            Some("# Fresh Homelab Edit Made While Token Expired")
+        );
+
+        // Simulate daemon restart (fresh CloudVaultManager sharing the same SQLite store) while
+        // the old legacy disk file still sits on disk with modified text: because the persistent
+        // migration marker is set, old disk files are NEVER re-imported again!
+        std::fs::write(
+            ws_notes.join("isolated-pops.md"),
+            "# Stale Uncleaned Disk Backup That Must Be Ignored",
+        )
+        .unwrap();
+        let restarted_mgr = CloudVaultManager::new();
+        restarted_mgr.set_override_provider(Some(mock.clone()));
+        restarted_mgr.ensure_fresh(&state, true).await.unwrap();
+        let after_restart = restarted_mgr
+            .read_note(&state, Some(&proj.id), "data-center/isolated-pops.md")
+            .await
+            .unwrap();
+        assert_eq!(
+            after_restart.content,
+            "# Fresh Homelab Edit Made While Token Expired",
+            "after migration marker is persisted, old disk folder must never overwrite cloud vault on restart"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

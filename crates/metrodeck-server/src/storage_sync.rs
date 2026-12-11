@@ -1497,6 +1497,7 @@ async fn run_generic_cloud_vault_sync(
     state.cloud_vault.seed_legacy_disk_notes_once(state).await;
     let bundle = crate::account_sync::build_sync_bundle_pub(state);
     let rev = provider.push_bundle(state, &bundle).await?;
+    state.cloud_vault.mark_legacy_disk_migration_completed(state).await;
     Ok((
         bundle.projects.len() + bundle.tasks.len() + bundle.managed_infras.len(),
         format!("Synced portable bundle via {} ({rev})", provider.display_name()),
@@ -1756,6 +1757,7 @@ async fn run_google_drive_sync(
     };
 
     cfg.google_drive_file_id = Some(saved_id.clone());
+    state.cloud_vault.mark_legacy_disk_migration_completed(state).await;
     Ok((
         files + 1,
         format!(

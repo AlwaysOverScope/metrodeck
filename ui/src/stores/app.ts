@@ -5283,6 +5283,11 @@ export const useAppStore = defineStore('app', () => {
     if (req.provider === 'google' && req.access_token) {
       cloudSyncAuthExpired.value = false;
       resetCloudRefreshOutcome();
+      // The daemon just ran auto-sync (and one-time legacy disk notes migration if needed);
+      // pull the freshly merged cloud bundle immediately into this client's vault.
+      if (isClientCloudNotesActive.value) {
+        await syncFromGoogleDrive(true).catch(() => null);
+      }
     }
     await refreshAccountProfile();
     await refreshStorageStatus().catch(() => null);
@@ -5299,6 +5304,9 @@ export const useAppStore = defineStore('app', () => {
     if (req.access_token) {
       cloudSyncAuthExpired.value = false;
       resetCloudRefreshOutcome();
+      if (isClientCloudNotesActive.value) {
+        await syncFromGoogleDrive(true).catch(() => null);
+      }
     }
   }
 
