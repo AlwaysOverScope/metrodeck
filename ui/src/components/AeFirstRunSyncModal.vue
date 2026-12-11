@@ -301,16 +301,28 @@ let oauthStartFingerprint = '';
 let oauthStartedWithAccount = false;
 
 function currentAccountFingerprint(
-  prof: { updated_at?: string; linked_accounts?: Array<{ id: string; linked_at?: string }> } | null | undefined
+  prof:
+    | {
+        updated_at?: string;
+        linked_accounts?: Array<{ id: string; linked_at?: string; has_vault_token?: boolean }>;
+      }
+    | null
+    | undefined
 ): string {
   if (!prof) return '';
-  const accts = (prof.linked_accounts ?? []).map((a) => `${a.id}@${a.linked_at ?? ''}`).join(',');
+  const accts = (prof.linked_accounts ?? [])
+    .map((a) => `${a.id}@${a.linked_at ?? ''}#${a.has_vault_token ? 1 : 0}`)
+    .join(',');
   return `${prof.updated_at ?? ''}|${accts}`;
 }
 
 function hasFreshOAuthCompletion(
   prof:
-    | { onboarding_completed?: boolean; updated_at?: string; linked_accounts?: Array<{ id: string; linked_at?: string }> }
+    | {
+        onboarding_completed?: boolean;
+        updated_at?: string;
+        linked_accounts?: Array<{ id: string; linked_at?: string; has_vault_token?: boolean }>;
+      }
     | null
     | undefined
 ): boolean {

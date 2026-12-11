@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  isCloudSessionRefreshExpired,
   isPrimaryAccountSessionExpired,
   isSessionExpiredSyncError,
+  isStorageSyncAuthExpired,
   isTransientAuthRefreshMiss,
   shouldForceSessionReauth,
 } from '../src/utils/sessionExpiry.ts';
@@ -28,6 +30,50 @@ test('isPrimaryAccountSessionExpired detects missing vault token on primary clou
     false
   );
   assert.equal(isPrimaryAccountSessionExpired(null), false);
+});
+
+test('isPrimaryAccountSessionExpired also flags Google Drive storage sync auth failures', () => {
+  const healthyProfile = {
+    linked_accounts: [{ provider: 'google', is_primary: true, has_vault_token: true }],
+  };
+  assert.equal(
+    isPrimaryAccountSessionExpired(healthyProfile, {
+      backend: 'google_drive',
+      last_sync_status:
+        'Google Drive session expired (HTTP 401 Unauthorized) — sign in again to resume sync.',
+    }),
+    true
+  );
+  // Non-auth Drive warnings or healthy sync status must NOT trigger re-auth
+  assert.equal(
+    isPrimaryAccountSessionExpired(healthyProfile, {
+      backend: 'google_drive',
+      last_sync_status: 'Synced 12 secret-free files to Google Drive appDataFolder',
+    }),
+    false
+  );
+  assert.equal(
+    isPrimaryAccountSessionExpired(healthyProfile, {
+      backend: 'google_drive',
+      last_sync_status: 'Google Drive list failed: network timeout',
+    }),
+    false
+  );
+  // Local backend never triggers Drive session expiry
+  assert.equal(
+    isStorageSyncAuthExpired({
+      backend: 'local',
+      last_sync_status: 'HTTP 401',
+    }),
+    false
+  );
+});
+
+test('isCloudSessionRefreshExpired distinguishes permanent revocation from transient errors', () => {
+  assert.equal(isCloudSessionRefreshExpired('revoked'), true);
+  assert.equal(isCloudSessionRefreshExpired('no_refresh_token'), true);
+  assert.equal(isCloudSessionRefreshExpired('transient_error'), false);
+  assert.equal(isCloudSessionRefreshExpired('ok'), false);
 });
 
 test('isTransientAuthRefreshMiss never suppresses revoked or exhausted sessions', () => {
@@ -114,6 +160,17 @@ test('shouldForceSessionReauth boots user on either daemon 401 or expired primar
     }),
     false
   );
+  // Direct client-side Google Drive OAuth expiry boots user even when local daemon or 30d device session stays healthy
+  assert.equal(
+    shouldForceSessionReauth({
+      showCoreSetup: false,
+      initialSyncDone: true,
+      syncAuthExpired: false,
+      primaryAccountExpired: false,
+      cloudSyncAuthExpired: true,
+    }),
+    true
+  );
   // Healthy session stays in the workspace
   assert.equal(
     shouldForceSessionReauth({
@@ -121,6 +178,7 @@ test('shouldForceSessionReauth boots user on either daemon 401 or expired primar
       initialSyncDone: true,
       syncAuthExpired: false,
       primaryAccountExpired: false,
+      cloudSyncAuthExpired: false,
     }),
     false
   );
