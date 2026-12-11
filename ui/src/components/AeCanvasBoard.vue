@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
+import AeCanvasMermaidBody from '@/components/AeCanvasMermaidBody.vue';
 import { useSettingsStore } from '@/stores/settings';
 import { canvasGridStyle } from '@/utils/canvasGrid';
+import {
+  DEFAULT_MERMAID_TEMPLATE,
+  detectMermaidDiagramKind,
+} from '@/utils/mermaidRenderer';
 import {
   createHistoryStack,
   recordHistoryEdit,
@@ -13,11 +18,20 @@ import {
 
 export type BoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type ShapeVariant = 'rect' | 'pill' | 'diamond' | 'circle';
-export type ToolMode = 'select' | 'hand' | 'sticky' | 'shape' | 'text' | 'connector' | 'pen' | 'section';
+export type ToolMode =
+  | 'select'
+  | 'hand'
+  | 'sticky'
+  | 'shape'
+  | 'text'
+  | 'connector'
+  | 'pen'
+  | 'section'
+  | 'mermaid';
 
 export interface BoardNode {
   id: string;
-  type: 'sticky' | 'shape' | 'text' | 'section';
+  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid';
   x: number;
   y: number;
   w: number;
@@ -242,7 +256,11 @@ function parseBoardJson(raw: string): BoardState {
           .map((n) => ({
             id: n.id,
             type:
-              n.type === 'sticky' || n.type === 'shape' || n.type === 'text' || n.type === 'section'
+              n.type === 'sticky' ||
+              n.type === 'shape' ||
+              n.type === 'text' ||
+              n.type === 'section' ||
+              n.type === 'mermaid'
                 ? n.type
                 : 'sticky',
             x: typeof n.x === 'number' ? n.x : 0,
@@ -538,7 +556,8 @@ const showColorSubbar = computed(
     activeTool.value === 'sticky' ||
     activeTool.value === 'shape' ||
     activeTool.value === 'pen' ||
-    activeTool.value === 'section'
+    activeTool.value === 'section' ||
+    activeTool.value === 'mermaid'
 );
 
 const zoomPercent = computed(() => Math.round(board.viewport.zoom * 100));
@@ -699,6 +718,7 @@ function createNodeAt(
     },
     text: { w: 240, h: 48, text: 'Heading', color: 'slate' },
     section: { w: 420, h: 280, text: 'Section', color: activeColor.value },
+    mermaid: { w: 380, h: 240, text: DEFAULT_MERMAID_TEMPLATE, color: activeColor.value },
   };
   const cfg = defaults[type];
   const node: BoardNode = {
@@ -756,6 +776,12 @@ function onStagePointerDown(e: PointerEvent) {
 
   if (activeTool.value === 'text') {
     createNodeAt('text', world.x, world.y, true);
+    activeTool.value = 'select';
+    return;
+  }
+
+  if (activeTool.value === 'mermaid') {
+    createNodeAt('mermaid', world.x, world.y, false);
     activeTool.value = 'select';
     return;
   }
@@ -878,13 +904,16 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     return;
   }
 
-  // If clicking a node while in placement tool (e.g., sticky/text/shape on top of a section), place on canvas instead!
+  // If clicking a node while in placement tool (e.g., sticky/text/shape/mermaid on top of a section), place on canvas instead!
   if (
     node.type === 'section' &&
-    (activeTool.value === 'sticky' || activeTool.value === 'text' || activeTool.value === 'shape')
+    (activeTool.value === 'sticky' ||
+      activeTool.value === 'text' ||
+      activeTool.value === 'shape' ||
+      activeTool.value === 'mermaid')
   ) {
     const world = clientToWorld(e.clientX, e.clientY);
-    createNodeAt(activeTool.value, world.x, world.y, true);
+    createNodeAt(activeTool.value, world.x, world.y, activeTool.value !== 'mermaid');
     activeTool.value = 'select';
     return;
   }
@@ -1032,8 +1061,8 @@ function onStagePointerMove(e: PointerEvent) {
     const dx = world.x - interaction.startWorldX;
     const dy = world.y - interaction.startWorldY;
     const orig = interaction.resizeOrig;
-    const minW = n.type === 'section' ? 180 : n.type === 'text' ? 80 : 90;
-    const minH = n.type === 'section' ? 120 : n.type === 'text' ? 32 : 56;
+    const minW = n.type === 'mermaid' ? 220 : n.type === 'section' ? 180 : n.type === 'text' ? 80 : 90;
+    const minH = n.type === 'mermaid' ? 140 : n.type === 'section' ? 120 : n.type === 'text' ? 32 : 56;
     let nextX = orig.x;
     let nextY = orig.y;
     let nextW = orig.w;
@@ -1597,7 +1626,7 @@ function onCtxAddNode(type: BoardNode['type'], shapeOverride?: ShapeVariant) {
   if (shapeOverride) {
     activeShapeVariant.value = shapeOverride;
   }
-  createNodeAt(type, wx, wy, true, shapeOverride);
+  createNodeAt(type, wx, wy, type !== 'mermaid', shapeOverride);
   activeTool.value = 'select';
 }
 
@@ -1838,6 +1867,10 @@ function strokePathD(points: Array<[number, number]>): string {
 
 // ---- Selection-to-Session SDD Spec Formatter ----
 function labelForNode(n: BoardNode): string {
+  if (n.type === 'mermaid') {
+    const kind = detectMermaidDiagramKind(n.text);
+    return `Mermaid (${kind})`;
+  }
   const clean = n.text.replace(/\s+/g, ' ').trim();
   if (clean) return clean;
   if (n.type === 'sticky') return `Sticky (${n.color})`;
@@ -1851,6 +1884,9 @@ function formatNodeLine(n: BoardNode): string {
   const indented = body.replace(/\n/g, '\n  ');
   if (n.type === 'sticky') return `- [Sticky · ${n.color}] ${indented}`;
   if (n.type === 'shape') return `- [Shape · ${n.shape ?? 'rect'}] ${indented}`;
+  if (n.type === 'mermaid') {
+    return `- [Mermaid · ${detectMermaidDiagramKind(n.text)}]\n  \`\`\`mermaid\n  ${indented}\n  \`\`\``;
+  }
   if (n.type === 'text') return `- ${indented}`;
   return `- [Section] ${indented}`;
 }
@@ -2081,6 +2117,7 @@ function onKeyDown(e: KeyboardEvent) {
     pendingConnectorFromId.value = null;
   } else if (k === 'p') activeTool.value = 'pen';
   else if (k === 'f') activeTool.value = 'section';
+  else if (k === 'm') activeTool.value = 'mermaid';
   else if (k === '0') fitToView();
   else if (k === 'g') settings.toggleCanvasGrid();
   else if (k === ']' && selectedNodeIds.value.size > 0) bringSelectedToFront();
@@ -2157,7 +2194,7 @@ const stageCursorClass = computed(() => {
     return 'cursor-crosshair';
   }
   if (activeTool.value === 'text') return 'cursor-text';
-  if (activeTool.value === 'sticky') return 'cursor-copy';
+  if (activeTool.value === 'sticky' || activeTool.value === 'mermaid') return 'cursor-copy';
   return 'cursor-default';
 });
 
@@ -2518,6 +2555,53 @@ const uid = Math.random().toString(36).slice(2, 7);
           </div>
         </div>
 
+        <!-- Mermaid Diagram Card Node -->
+        <div
+          v-else-if="node.type === 'mermaid'"
+          class="mermaid-node-card"
+          :style="{ '--mmd-accent': COLOR_MAP[node.color].dot }"
+        >
+          <div class="mermaid-node-header">
+            <span class="mermaid-node-title">
+              <span class="mermaid-node-dot" :style="{ background: COLOR_MAP[node.color].dot }" />
+              <span class="mono">Mermaid · {{ detectMermaidDiagramKind(node.text) }}</span>
+            </span>
+            <button
+              type="button"
+              class="mermaid-node-toggle"
+              :title="editingNodeId === node.id ? 'Render diagram' : 'Edit Mermaid source'"
+              @pointerdown.stop
+              @click.stop="
+                if (editingNodeId === node.id) {
+                  editingNodeId = null;
+                  emitBoardState();
+                } else {
+                  focusNodeEditor(node.id);
+                }
+              "
+            >
+              {{ editingNodeId === node.id ? 'Done' : 'Code' }}
+            </button>
+          </div>
+          <div class="mermaid-node-body">
+            <textarea
+              v-if="editingNodeId === node.id"
+              :data-edit-node="node.id"
+              v-model="node.text"
+              class="node-textarea mermaid-node-textarea mono"
+              placeholder="flowchart LR&#10;  A[Start] --> B[End]"
+              spellcheck="false"
+              @pointerdown.stop
+              @keydown.stop
+              @blur="
+                editingNodeId = null;
+                emitBoardState();
+              "
+            />
+            <AeCanvasMermaidBody v-else :code="node.text" />
+          </div>
+        </div>
+
         <!-- Selection Resize Handles -->
         <template v-if="selectedNodeIds.size === 1 && selectedNodeIds.has(node.id) && activeTool === 'select'">
           <span
@@ -2557,7 +2641,7 @@ const uid = Math.random().toString(36).slice(2, 7);
           Double-click anywhere to drop a sticky note, or pick a tool below ·
           <span class="mono">S</span> Sticky · <span class="mono">R</span> Shape ·
           <span class="mono">C</span> Connect · <span class="mono">P</span> Marker ·
-          <span class="mono">F</span> Section
+          <span class="mono">F</span> Section · <span class="mono">M</span> Mermaid
         </template>
       </div>
     </div>
@@ -3019,6 +3103,22 @@ const uid = Math.random().toString(36).slice(2, 7);
         </svg>
         <span class="dock-kbd mono">F</span>
       </button>
+
+      <button
+        type="button"
+        class="dock-tool"
+        :class="{ 'dock-tool--active': activeTool === 'mermaid' }"
+        title="Mermaid Diagram (M)"
+        @click="activeTool = 'mermaid'"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <rect x="2.5" y="3" width="4.8" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.35" />
+          <rect x="10.7" y="3" width="4.8" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.35" />
+          <rect x="6.6" y="11" width="4.8" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.35" />
+          <path d="M4.9 7.2v1.9h8.2V7.2M9 9.1V11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span class="dock-kbd mono">M</span>
+      </button>
     </div>
 
     <!-- FigJam-Style Context-Sensitive Right-Click Menu -->
@@ -3442,6 +3542,22 @@ const uid = Math.random().toString(36).slice(2, 7);
             <span class="ctx-kbd mono">F</span>
           </button>
 
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="onCtxAddNode('mermaid')"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="2.5" width="4.5" height="3.8" rx="1" stroke="currentColor" stroke-width="1.3" />
+              <rect x="9.5" y="2.5" width="4.5" height="3.8" rx="1" stroke="currentColor" stroke-width="1.3" />
+              <rect x="5.75" y="9.8" width="4.5" height="3.8" rx="1" stroke="currentColor" stroke-width="1.3" />
+              <path d="M4.25 6.3v1.75h7.5V6.3M8 8.05V9.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="ctx-label">Add Mermaid diagram here</span>
+            <span class="ctx-kbd mono">M</span>
+          </button>
+
           <div class="ctx-sep" role="separator" />
 
           <button
@@ -3821,6 +3937,94 @@ const uid = Math.random().toString(36).slice(2, 7);
 
 .node-placeholder {
   opacity: 0.45;
+}
+
+/* Mermaid Diagram Card Node */
+.mermaid-node-card {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--ae-border-default);
+  background: var(--ae-bg-elevated);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  overflow: hidden;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.board-node--selected .mermaid-node-card {
+  border-color: var(--ae-accent-primary);
+  box-shadow: 0 0 0 1px var(--ae-accent-primary), 0 10px 28px rgba(0, 0, 0, 0.3);
+}
+
+.mermaid-node-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-surface);
+  flex-shrink: 0;
+}
+
+.mermaid-node-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ae-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mermaid-node-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.mermaid-node-toggle {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-border-subtle);
+  background: transparent;
+  color: var(--ae-text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.mermaid-node-toggle:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+  border-color: var(--ae-border-default);
+}
+
+.mermaid-node-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+}
+
+.mermaid-node-textarea {
+  width: 100%;
+  height: 100%;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-inset, rgba(0, 0, 0, 0.2));
+  overflow: auto;
 }
 
 /* Connector Midpoint Label Pill */

@@ -184,6 +184,23 @@ function handleInsertInlineCanvas() {
   specEditorRef.value?.insertInlineCanvas();
 }
 
+function handleInsertMermaidDiagram() {
+  overflowOpen.value = false;
+  if (activeSubView.value === 'context') {
+    contextEditorRef.value?.insertMermaidDiagram();
+    return;
+  }
+  if (activeIsBoard.value) return;
+  if (activeSubView.value !== 'doc') {
+    activeSubView.value = 'doc';
+    void nextTick(() => {
+      specEditorRef.value?.insertMermaidDiagram();
+    });
+    return;
+  }
+  specEditorRef.value?.insertMermaidDiagram();
+}
+
 // Modals (no window.prompt)
 const quickAskOpen = ref(false);
 const quickAskQuery = ref('');
@@ -1367,6 +1384,14 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                     @click="handleInsertInlineCanvas"
                   >
                     + Insert Inline Canvas
+                  </button>
+                  <button
+                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    type="button"
+                    class="sf-pop-item"
+                    @click="handleInsertMermaidDiagram"
+                  >
+                    + Insert Mermaid Diagram
                   </button>
                   <button
                     v-if="!activeIsBoard || activeSubView === 'context'"

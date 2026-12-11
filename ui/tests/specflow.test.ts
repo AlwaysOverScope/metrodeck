@@ -30,7 +30,14 @@ import {
   replaceRenderedSelection,
   summarizeInlineCanvasJson,
 } from '../src/utils/obsidianEditor.ts';
-import { findCanvasFences } from '../src/utils/cmObsidianLivePreview.ts';
+import { findCanvasFences, findMermaidFences } from '../src/utils/cmObsidianLivePreview.ts';
+import {
+  DEFAULT_MERMAID_TEMPLATE,
+  detectMermaidDiagramKind,
+  isMermaidFenceHeader,
+  sanitizeMermaidSvg,
+  splitMarkdownWithMermaidSegments,
+} from '../src/utils/mermaidRenderer.ts';
 import type { SpecFlowCommentCard } from '../src/types/specflow.ts';
 
 function makeComment(
@@ -378,4 +385,87 @@ test('findCanvasFences locates inline canvases while skipping regular code block
   assert.equal(fences[1].startLine, 9);
   assert.equal(fences[1].endLine, 11);
   assert.equal(fences[1].height, DEFAULT_INLINE_CANVAS_HEIGHT);
+});
+
+test('mermaid helpers detect fence headers, diagram kinds, and sanitize SVG safely', () => {
+  assert.equal(isMermaidFenceHeader('```mermaid'), true);
+  assert.equal(isMermaidFenceHeader('  ```MERMAID  '), true);
+  assert.equal(isMermaidFenceHeader('````mermaid'), true);
+  assert.equal(isMermaidFenceHeader('```ts'), false);
+  assert.equal(isMermaidFenceHeader('```canvas'), false);
+
+  assert.equal(detectMermaidDiagramKind(DEFAULT_MERMAID_TEMPLATE), 'Flowchart');
+  assert.equal(
+    detectMermaidDiagramKind('%% comment\n---\ntitle: Auth\n---\nsequenceDiagram\n  A->>B: Hi'),
+    'Sequence'
+  );
+  assert.equal(detectMermaidDiagramKind('stateDiagram-v2\n  [*] --> Ready'), 'State');
+  assert.equal(detectMermaidDiagramKind('erDiagram\n  USER ||--o{ NOTE : owns'), 'ER Diagram');
+  assert.equal(detectMermaidDiagramKind('gantt\n  title Plan'), 'Gantt');
+
+  const dirty =
+    '<svg viewBox="0 0 10 10"><script>alert(1)</script><a href="javascript:alert(2)" onclick="evil()"><rect width="5" height="5"/></a></svg>';
+  const clean = sanitizeMermaidSvg(dirty);
+  assert.equal(clean.includes('<script'), false);
+  assert.equal(clean.includes('onclick'), false);
+  assert.equal(clean.includes('javascript:'), false);
+  assert.equal(clean.includes('<rect width="5" height="5"/>'), true);
+});
+
+test('splitMarkdownWithMermaidSegments isolates closed mermaid fences while preserving normal code blocks and streaming fences', () => {
+  const md = [
+    '# System Flow',
+    '```ts',
+    'const mermaidLike = "```mermaid";',
+    '```',
+    '```mermaid',
+    'flowchart LR',
+    '  Client --> Gateway',
+    '```',
+    'Trailing text',
+    '```mermaid',
+    'flowchart TD',
+    '  Streaming --> Incomplete',
+  ].join('\n');
+
+  const segs = splitMarkdownWithMermaidSegments(md);
+  assert.equal(segs.length, 3);
+  assert.equal(segs[0].kind, 'markdown');
+  assert.equal(segs[0].text.includes('const mermaidLike'), true);
+  assert.equal(segs[1].kind, 'mermaid');
+  assert.equal(segs[1].code, 'flowchart LR\n  Client --> Gateway');
+  assert.equal(segs[2].kind, 'markdown');
+  assert.equal(segs[2].text.includes('Streaming --> Incomplete'), true);
+});
+
+test('findMermaidFences locates mermaid blocks in documents while skipping canvas and code fences', () => {
+  const doc = [
+    '# Architecture',
+    '```canvas',
+    '{"version":1,"viewport":{"x":0,"y":0,"zoom":1},"nodes":[],"connectors":[],"strokes":[]}',
+    '```',
+    '```mermaid',
+    'flowchart LR',
+    '  A --> B',
+    '```',
+    '```ts',
+    'export const x = 1;',
+    '```',
+    '```mermaid',
+    'sequenceDiagram',
+    '  User->>API: Request',
+    '```',
+  ].join('\n');
+
+  const fences = findMermaidFences(doc);
+  assert.equal(fences.length, 2);
+  assert.equal(fences[0].ordinal, 0);
+  assert.equal(fences[0].startLine, 5);
+  assert.equal(fences[0].endLine, 8);
+  assert.equal(fences[0].code, 'flowchart LR\n  A --> B');
+
+  assert.equal(fences[1].ordinal, 1);
+  assert.equal(fences[1].startLine, 12);
+  assert.equal(fences[1].endLine, 15);
+  assert.equal(fences[1].code, 'sequenceDiagram\n  User->>API: Request');
 });
