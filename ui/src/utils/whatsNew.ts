@@ -17,6 +17,15 @@ export interface WhatsNewInput {
   optOut?: boolean;
   /** Release notes / changelog excerpt for the running version. */
   notes?: string | null;
+  /**
+   * This session has started an update or a restart and is about to be replaced.
+   *
+   * The restart sequence refreshes the update status AFTER the new daemon comes up but BEFORE
+   * the app relaunches, so for a moment the still-running page sees the new version and opened
+   * the changelog right then — before the restart, and then threw it away. It also recorded the
+   * version as seen, so the screen never appeared at the moment it was meant to.
+   */
+  restartPending?: boolean;
 }
 
 export interface WhatsNewDecision {
@@ -38,9 +47,13 @@ export function decideWhatsNew({
   lastSeenVersion,
   optOut = false,
   notes,
+  restartPending = false,
 }: WhatsNewInput): WhatsNewDecision {
   const current = (currentVersion ?? '').trim();
   if (!current) return NOTHING;
+
+  // Nothing is recorded either: recording here is what lost the screen after the restart.
+  if (restartPending) return NOTHING;
 
   const lastSeen = (lastSeenVersion ?? '').trim();
   if (lastSeen === current) return NOTHING;
