@@ -81,7 +81,15 @@ function handleBlockClick(payload: { block: MarkdownBlock; idx: number }) {
 
 function handleSurfaceClick(ev: MouseEvent) {
   const target = ev.target as HTMLElement | null;
-  if (!target || target.closest('.ae-ed-doc, button, input, select, textarea, a')) return;
+  // Ignore detached targets (e.g. Live Preview decorations swapped on mousedown inside the editor)
+  // and any click that originated inside the editor or interactive controls.
+  if (
+    !target ||
+    !target.isConnected ||
+    target.closest('.ae-ed-doc, .cm-editor, button, input, select, textarea, a')
+  ) {
+    return;
+  }
   editorRef.value?.blurBlock();
 }
 
