@@ -4051,7 +4051,6 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             prompt.clone()
         };
 
-        let started = std::time::Instant::now();
         let send_res = match crate::tmux::send_prompt_to_tmux(&state, &agent_id, &effective_prompt).await {
             Ok(res) => Ok(res),
             Err(first_err) => {
@@ -4102,6 +4101,10 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                 return;
             }
         };
+
+        // Measure turn watch timeouts from *after* the prompt was delivered so waiting for a
+        // freshly launched tmux session's TUI to finish booting never eats into the response window.
+        let started = std::time::Instant::now();
 
         // Watch the tmux pane + Claude JSONL turn state until the turn truly finishes, up to a
         // generous 30-minute safety cap. While busy chrome or Claude `tool_use` / `awaiting_tool_result`
