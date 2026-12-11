@@ -12,6 +12,7 @@ import {
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
 import { stripAnsiControlSequences } from '@/utils/urlSafety';
+import { detectIsMac, isPasteShortcut } from '@/utils/terminalPaste';
 import {
   listenNativeSshData,
   listenNativeSshExit,
@@ -40,6 +41,9 @@ const emit = defineEmits<{
 }>();
 
 const settings = useSettingsStore();
+
+/** Fixed for the lifetime of the page, so it is read once rather than per keystroke. */
+const isMacPlatform = detectIsMac(typeof navigator === 'undefined' ? undefined : navigator);
 
 const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1280);
 const isMobile = computed(() => isAndroidNativeApp() || viewportWidth.value <= 959);
@@ -677,6 +681,10 @@ onMounted(() => {
       });
       return false;
     }
+    // The plain shortcut had the same `^V` problem as the tmux terminal: xterm turned it into
+    // `0x16` and cancelled the event, so the browser never pasted. Returning `false` without
+    // reading the clipboard ourselves lets the native paste through.
+    if (isPasteShortcut(ev, isMacPlatform)) return false;
     return true;
   });
 

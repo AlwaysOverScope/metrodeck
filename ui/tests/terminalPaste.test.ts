@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  detectIsMac,
+  isPasteShortcut,
+  type PasteShortcutEvent,
+} from '../src/utils/terminalPaste.ts';
+
+/**
+ * Which key events get handed to the browser's native paste instead of becoming control codes.
+ *
+ * Ctrl+V printed `^V` in the terminal: xterm maps ctrl + A–Z to `keyCode - 64`, sends that to the
+ * pty, then cancels the event — so the control code arrived and the browser never pasted. The
+ * predicate decides when to step out of that path, and the risk on the other side is stepping out
+ * for a chord that is NOT paste, which leaves the key doing nothing at all.
+ */
+
+const CTRL_V: PasteShortcutEvent = {
+  type: 'keydown',
+  code: 'KeyV',
+  ctrlKey: true,
+  shiftKey: false,
+  altKey: false,
+  metaKey: false,
+};
+
+const CMD_V: PasteShortcutEvent = { ...CTRL_V, ctrlKey: false, metaKey: true };
+
+test('Ctrl+V is paste off macOS', () => {
+  assert.equal(isPasteShortcut(CTRL_V, false), true);
+});
+
+test('Ctrl+Shift+V is paste too', () => {
+  // It already worked, by accident: xterm produces no key for it so it never cancelled the event.
+  // Deferring explicitly keeps it working if that ever changes.
+  assert.equal(isPasteShortcut({ ...CTRL_V, shiftKey: true }, false), true);
+});
+
+test('on macOS it is Cmd+V, and Ctrl+V is left alone', () => {
+  // The case that makes the platform split necessary: macOS fires no paste for Ctrl+V, so
+  // deferring it there would send nothing to the pty and leave the key dead.
+  assert.equal(isPasteShortcut(CMD_V, true), true);
+  assert.equal(isPasteShortcut(CTRL_V, true), false);
+});
+
+test('off macOS the Cmd/Super key is not a paste modifier', () => {
+  // Super+V is the Windows clipboard-history shortcut, not a terminal paste.
+  assert.equal(isPasteShortcut(CMD_V, false), false);
+});
+
+test('both modifiers together is neither shortcut', () => {
+  assert.equal(isPasteShortcut({ ...CTRL_V, metaKey: true }, false), false);
+  assert.equal(isPasteShortcut({ ...CTRL_V, metaKey: true }, true), false);
+});
+
+test('Alt is a different chord and stays with the shell', () => {
+  assert.equal(isPasteShortcut({ ...CTRL_V, altKey: true }, false), false);
+  assert.equal(isPasteShortcut({ ...CMD_V, altKey: true }, true), false);
+});
+
+test('only keydown decides', () => {
+  // xterm hands keyup and keypress to the same handler; re-deferring on those would be harmless
+  // today but it is not what the name says.
+  for (const type of ['keyup', 'keypress']) {
+    assert.equal(isPasteShortcut({ ...CTRL_V, type }, false), false, type);
+  }
+});
+
+test('a bare V, and other keys with the modifier, are untouched', () => {
+  // Everything else must still reach the pty — Ctrl+C above all.
+  assert.equal(isPasteShortcut({ ...CTRL_V, ctrlKey: false }, false), false);
+  assert.equal(isPasteShortcut({ ...CTRL_V, code: 'KeyC' }, false), false);
+  assert.equal(isPasteShortcut({ ...CTRL_V, code: 'KeyB' }, false), false);
+});
+
+test('the decision is on the physical key, not the produced character', () => {
+  // On a Dvorak or AZERTY layout the character at that position is not "v". `code` is positional,
+  // so the shortcut stays where the keycap for paste actually is.
+  assert.equal(isPasteShortcut({ ...CTRL_V, code: 'KeyV' }, false), true);
+});
+
+test('macOS is detected from either platform or user agent', () => {
+  assert.equal(detectIsMac({ platform: 'MacIntel', userAgent: '' }), true);
+  assert.equal(detectIsMac({ platform: '', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X)' }), true);
+  // iPadOS reports MacIntel, which is the right answer here anyway: Cmd is its modifier.
+  assert.equal(detectIsMac({ platform: 'iPhone', userAgent: '' }), true);
+});
+
+test('Linux and Windows are not macOS', () => {
+  assert.equal(detectIsMac({ platform: 'Linux x86_64', userAgent: 'X11; Linux x86_64' }), false);
+  assert.equal(detectIsMac({ platform: 'Win32', userAgent: 'Windows NT 10.0' }), false);
+  // The WebView in the Android app, which is the other place these terminals render.
+  assert.equal(detectIsMac({ platform: 'Linux armv8l', userAgent: 'Android 14; wv' }), false);
+});
+
+test('a missing navigator is not macOS rather than a crash', () => {
+  // SSR and the test runner both have no `navigator`, and the component reads this at module load.
+  assert.equal(detectIsMac(undefined), false);
+  assert.equal(detectIsMac({}), false);
+});
