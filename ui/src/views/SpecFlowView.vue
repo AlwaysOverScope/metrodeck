@@ -653,9 +653,13 @@ function handleKeydown(ev: KeyboardEvent) {
     quickAskOpen.value = !quickAskOpen.value;
     return;
   }
+  const canvasOwnsHistory =
+    activeIsBoard.value ||
+    Boolean(document.querySelector('.ae-ed-canvas-modal, .board-stage--active'));
   if (
     isMod &&
     !ev.altKey &&
+    !canvasOwnsHistory &&
     sidebarMode.value === 'specs' &&
     activeSpecPath.value &&
     activeSubView.value !== 'activity' &&
