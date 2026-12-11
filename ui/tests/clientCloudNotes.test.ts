@@ -16,6 +16,8 @@ import {
   type CloudSyncProvider,
 } from '../src/services/cloudSync/types.ts';
 import {
+  mergeDaemonAndCloudProjects,
+  mergeDaemonAndCloudTasks,
   mergeNotesSnapshots,
   mergeSpecFlowStateJson,
 } from '../src/services/cloudSync/mergeBundle.ts';
@@ -382,4 +384,60 @@ test('CLD-R6-H6/M2 & UI-R6-M1: driveSync and app store enforce secret scanning, 
   assert.ok(appStoreSrc.includes('integrations: preservedIntegrations'));
   assert.ok(appStoreSrc.includes('secrets: canonicalSecrets'));
   assert.ok(appStoreSrc.includes('Aborted push because pulling latest cloud snapshot failed'));
+});
+
+test('mergeDaemonAndCloudProjects preserves cloud projects when fresh Mac local daemon is empty or unsynced', () => {
+  const cloudProj = {
+    id: 'panascais-data-center-b8e3dafb',
+    name: 'Panascais - Data Center',
+    description: '',
+    category: 'app',
+    status: 'active' as const,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-11T22:00:00Z',
+  };
+  const deletedProj = {
+    id: 'deleted-proj',
+    name: 'Deleted',
+    description: '',
+    category: 'app',
+    status: 'active' as const,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-05T00:00:00Z',
+  };
+  const tombstones = { 'deleted-proj': '2026-12-10T00:00:00Z' };
+
+  // Fresh empty local daemon must NOT wipe cloud projects
+  const onEmptyMac = mergeDaemonAndCloudProjects([], [cloudProj, deletedProj], tombstones, false);
+  assert.deepEqual(
+    onEmptyMac.map((p) => p.id),
+    ['panascais-data-center-b8e3dafb']
+  );
+
+  // Unsynced local daemon with 1 local project merges with cloud projects
+  const localOnly = { ...cloudProj, id: 'mac-local', name: 'Mac Local' };
+  const mergedUnsynced = mergeDaemonAndCloudProjects(
+    [localOnly],
+    [cloudProj, deletedProj],
+    tombstones,
+    false
+  );
+  assert.deepEqual(
+    mergedUnsynced.map((p) => p.id).sort(),
+    ['mac-local', 'panascais-data-center-b8e3dafb']
+  );
+
+  // Cloud-synced tasks also preserved when local daemon has none yet
+  const cloudTask = {
+    id: 't1',
+    project_id: cloudProj.id,
+    title: 'Ship Mac sync',
+    status: 'todo' as const,
+    priority: 'normal' as const,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-11T22:00:00Z',
+  };
+  const onEmptyTasks = mergeDaemonAndCloudTasks([], [cloudTask], {}, false);
+  assert.equal(onEmptyTasks.length, 1);
+  assert.equal(onEmptyTasks[0].id, 't1');
 });

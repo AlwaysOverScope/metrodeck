@@ -1,4 +1,4 @@
-import type { NoteDiffLine } from '../../types/protocol.ts';
+import type { NoteDiffLine, Project, TaskItem } from '../../types/protocol.ts';
 import type { SpecFlowState } from '../../types/specflow.ts';
 
 export const SPECFLOW_STATE_REL_PATH = '.specflow/state.json';
@@ -414,4 +414,83 @@ export function computeSimpleLineDiff(oldText: string, newText: string): {
     }
   }
   return { addedLines, removedLines, diffLines };
+}
+
+/**
+ * Merges projects returned by the currently connected daemon with projects hydrated from the
+ * user's cloud sync bundle so a fresh/unsynced local daemon (e.g. MacBook localhost on first
+ * launch) never wipes cloud-synced projects from the UI.
+ */
+export function mergeDaemonAndCloudProjects(
+  daemonProjects: Project[],
+  cloudProjects: Project[],
+  tombstones: Record<string, string> | null | undefined,
+  daemonIsCloudSynced: boolean
+): Project[] {
+  if (daemonProjects.length === 0 && cloudProjects.length > 0) {
+    return cloudProjects.filter((p) => {
+      const delMs = parseIsoMs(tombstones?.[p.id]);
+      const updMs = parseIsoMs(p.updated_at);
+      return delMs === null || (updMs !== null && updMs > delMs);
+    });
+  }
+  if (daemonIsCloudSynced || cloudProjects.length === 0) {
+    return daemonProjects;
+  }
+  const byId = new Map<string, Project>();
+  for (const p of daemonProjects) byId.set(p.id, p);
+  for (const p of cloudProjects) {
+    const delMs = parseIsoMs(tombstones?.[p.id]);
+    const updMs = parseIsoMs(p.updated_at);
+    if (delMs !== null && (updMs === null || delMs >= updMs)) continue;
+    const cur = byId.get(p.id);
+    if (!cur) {
+      byId.set(p.id, p);
+    } else {
+      const curMs = parseIsoMs(cur.updated_at);
+      if (updMs !== null && (curMs === null || updMs > curMs)) {
+        byId.set(p.id, p);
+      }
+    }
+  }
+  return Array.from(byId.values());
+}
+
+/**
+ * Merges tasks returned by the connected daemon with cloud-hydrated tasks when the local daemon
+ * has not yet synced with the user's cloud bundle.
+ */
+export function mergeDaemonAndCloudTasks(
+  daemonTasks: TaskItem[],
+  cloudTasks: TaskItem[],
+  tombstones: Record<string, string> | null | undefined,
+  daemonIsCloudSynced: boolean
+): TaskItem[] {
+  if (daemonTasks.length === 0 && cloudTasks.length > 0) {
+    return cloudTasks.filter((t) => {
+      const delMs = parseIsoMs(tombstones?.[t.id]);
+      const updMs = parseIsoMs(t.updated_at);
+      return delMs === null || (updMs !== null && updMs > delMs);
+    });
+  }
+  if (daemonIsCloudSynced || cloudTasks.length === 0) {
+    return daemonTasks;
+  }
+  const byId = new Map<string, TaskItem>();
+  for (const t of daemonTasks) byId.set(t.id, t);
+  for (const t of cloudTasks) {
+    const delMs = parseIsoMs(tombstones?.[t.id]);
+    const updMs = parseIsoMs(t.updated_at);
+    if (delMs !== null && (updMs === null || delMs >= updMs)) continue;
+    const cur = byId.get(t.id);
+    if (!cur) {
+      byId.set(t.id, t);
+    } else {
+      const curMs = parseIsoMs(cur.updated_at);
+      if (updMs !== null && (curMs === null || updMs > curMs)) {
+        byId.set(t.id, t);
+      }
+    }
+  }
+  return Array.from(byId.values());
 }
