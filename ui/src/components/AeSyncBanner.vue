@@ -156,7 +156,7 @@ const outboxTotal = computed(() => app.outbox.length);
         </svg>
       </button>
 
-      <div v-if="themePopoverOpen" class="theme-popover" role="dialog" aria-label="Appearance">
+      <div v-if="themePopoverOpen" v-edge-guard class="theme-popover" role="dialog" aria-label="Appearance">
         <AeThemePicker compact />
       </div>
     </div>
