@@ -3742,6 +3742,7 @@ const selectedWordCount = computed(() =>
 
             <div
               v-if="showDefaultPicker"
+              v-edge-guard
               class="default-picker-menu"
               @click.stop
             >
@@ -3933,6 +3934,7 @@ const selectedWordCount = computed(() =>
 
             <div
               v-if="showSyncExportMenu"
+              v-edge-guard
               class="default-picker-menu sync-export-menu"
               @click.stop
             >
