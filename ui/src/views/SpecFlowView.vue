@@ -14,7 +14,8 @@ import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
-import type { AgentRuntime, DecideApprovalRequest } from '@/types/protocol';
+import type { AgentRuntime, DecideApprovalRequest, NoteTreeEntry } from '@/types/protocol';
+import { formatFolderSelectLabel, isInvalidFolderDropTarget, parentFolderOf } from '@/utils/folderTree';
 import type { SpecFlowRoutingPolicy, SpecFlowStatus } from '@/types/specflow';
 import { isAndroidNativeApp } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
@@ -847,10 +848,30 @@ function handleOpenWikilink(targetName: string) {
   }
 }
 
+const moveEntryTarget = ref<NoteTreeEntry | null>(null);
+
+const moveFolderOptions = computed(() => {
+  const entry = moveEntryTarget.value;
+  if (!entry || entry.kind !== 'folder') return folderOptions.value;
+  return folderOptions.value.filter(
+    (f) => f === '' || (f !== entry.rel_path && !f.startsWith(`${entry.rel_path}/`))
+  );
+});
+
+function openMoveEntryModal(entry: NoteTreeEntry) {
+  moveEntryTarget.value = entry;
+  moveTargetFolder.value = parentFolderOf(entry.rel_path);
+  moveModalOpen.value = true;
+}
+
 async function handleMoveConfirm() {
-  if (!activeSpecPath.value) return;
+  const sourcePath = moveEntryTarget.value?.rel_path || activeSpecPath.value;
+  const sourceKind = moveEntryTarget.value?.kind === 'folder' ? 'folder' : 'file';
   moveModalOpen.value = false;
-  await sf.moveSpecToFolder(activeSpecPath.value, moveTargetFolder.value);
+  moveEntryTarget.value = null;
+  if (!sourcePath) return;
+  if (isInvalidFolderDropTarget(sourcePath, sourceKind, moveTargetFolder.value)) return;
+  await sf.moveSpecToFolder(sourcePath, moveTargetFolder.value);
 }
 
 function openShipModal() {
@@ -889,6 +910,15 @@ function handleDeleteActiveSpec() {
     rel_path: activeSpecPath.value,
     name,
     kind: match?.kind === 'folder' ? 'folder' : 'file',
+  };
+}
+
+function handleRequestDeleteEntry(entry: NoteTreeEntry) {
+  deleteSpecError.value = '';
+  pendingDeleteSpec.value = {
+    rel_path: entry.rel_path,
+    name: entry.name,
+    kind: entry.kind === 'folder' ? 'folder' : 'file',
   };
 }
 
@@ -1050,9 +1080,11 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
         @select-spec-activity="handleSelectSpecActivity"
         @select-agent="handleSelectAgent"
         @open-quick-ask="quickAskOpen = true"
-        @open-new-note="(folder) => (createModal = { kind: 'note', folder, value: '' })"
-        @open-new-board="(folder) => (createModal = { kind: 'board', folder, value: '' })"
-        @open-new-folder="(folder) => (createModal = { kind: 'folder', folder, value: '' })"
+        @open-new-note="(folder) => (createModal = { kind: 'note', folder: folder ?? '', value: '' })"
+        @open-new-board="(folder) => (createModal = { kind: 'board', folder: folder ?? '', value: '' })"
+        @open-new-folder="(folder) => (createModal = { kind: 'folder', folder: folder ?? '', value: '' })"
+        @move-entry="openMoveEntryModal"
+        @delete-entry="handleRequestDeleteEntry"
         @open-new-agent="openNewAgentModal"
         @toggle-drawer="toggleDrawer"
       />
@@ -1455,6 +1487,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                     class="sf-pop-item"
                     @click="
                       overflowOpen = false;
+                      moveEntryTarget = null;
                       moveTargetFolder = activeBreadcrumb.folder;
                       moveModalOpen = true;
                     "
@@ -2342,6 +2375,18 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
           </strong>
           <button type="button" class="sf-icon-square" @click="createModal = null">×</button>
         </div>
+        <label v-if="createModal.kind !== 'comment'" class="sf-field">
+          <span>Parent Folder</span>
+          <select
+            :value="createModal.folder ?? ''"
+            class="sf-select"
+            @change="createModal.folder = ($event.target as HTMLSelectElement).value || null"
+          >
+            <option v-for="f in folderOptions" :key="f" :value="f">
+              {{ formatFolderSelectLabel(f) }}
+            </option>
+          </select>
+        </label>
         <input
           v-model="createModal.value"
           type="text"
@@ -2351,7 +2396,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
             createModal.kind === 'comment'
               ? 'Ask the team a question about this spec…'
               : createModal.kind === 'folder'
-                ? 'Folder name (e.g. Mobile)'
+                ? 'Folder name or nested path (e.g. Mobile/Auth)'
                 : 'Title (e.g. Auth-Session-Refresh)'
           "
         />
@@ -2368,12 +2413,14 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
     <div v-if="moveModalOpen" class="sf-modal-overlay" @click.self="moveModalOpen = false">
       <form class="sf-modal" @submit.prevent="handleMoveConfirm">
         <div class="sf-modal__head">
-          <strong>Move Spec to Folder</strong>
+          <strong>
+            {{ moveEntryTarget?.kind === 'folder' ? 'Move Folder' : 'Move to Folder' }}
+          </strong>
           <button type="button" class="sf-icon-square" @click="moveModalOpen = false">×</button>
         </div>
         <select v-model="moveTargetFolder" class="sf-select">
-          <option v-for="f in folderOptions" :key="f" :value="f">
-            {{ f || '(Root)' }}
+          <option v-for="f in moveFolderOptions" :key="f" :value="f">
+            {{ formatFolderSelectLabel(f) }}
           </option>
         </select>
         <div class="sf-modal__foot">
