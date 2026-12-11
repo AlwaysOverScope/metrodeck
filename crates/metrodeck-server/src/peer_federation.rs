@@ -97,6 +97,12 @@ fn is_tailscale_tunnel_active() -> bool {
             }
         }
     }
+    // macOS (and Linux without a `tailscale*` netdev name): a WireGuard tunnel interface
+    // holding a Tailscale address. Works without the `tailscale` CLI on PATH, which the Mac
+    // app doesn't install.
+    if !active {
+        active = tailscale_tunnel_interface_present();
+    }
     if !active {
         active = crate::infra_registry::detect_tailscale_summary().active;
     }
@@ -105,6 +111,50 @@ fn is_tailscale_tunnel_active() -> bool {
         *guard = Some((Instant::now(), active));
     }
     active
+}
+
+/// A Tailscale tunnel interface: `utun*` (macOS) or `tailscale*` (Linux) holding an address in
+/// 100.64.0.0/10. ISP/corporate CGNAT puts 100.64.x on physical interfaces (en0, eth0), never
+/// on a tunnel, so those never count.
+fn is_tailscale_interface(name: &str, ip: std::net::Ipv4Addr) -> bool {
+    let name = name.to_ascii_lowercase();
+    (name.starts_with("utun") || name.starts_with("tailscale")) && is_tailscale_ip(ip)
+}
+
+#[cfg(unix)]
+fn tailscale_tunnel_interface_present() -> bool {
+    let mut found = false;
+    // SAFETY: getifaddrs allocates a linked list we only read and then free exactly once.
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return false;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null()
+                && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET
+                && !ifa.ifa_name.is_null()
+            {
+                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                if is_tailscale_interface(&name, ip) {
+                    found = true;
+                    break;
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    found
+}
+
+#[cfg(not(unix))]
+fn tailscale_tunnel_interface_present() -> bool {
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -1199,5 +1249,32 @@ mod tests {
             Some("http://192.168.50.95:8430"),
             "still reported (token then refused) rather than hiding the peer"
         );
+    }
+
+    #[test]
+    fn only_tunnel_interfaces_with_tailscale_addresses_count() {
+        let ts = std::net::Ipv4Addr::new(100, 101, 132, 27);
+        assert!(is_tailscale_interface("utun4", ts), "macOS Tailscale tunnel");
+        assert!(is_tailscale_interface("tailscale0", ts), "Linux Tailscale netdev");
+        // ISP/corporate CGNAT on a physical interface is NOT a WireGuard tunnel.
+        assert!(!is_tailscale_interface("en0", ts));
+        assert!(!is_tailscale_interface("eth0", ts));
+        // A tunnel without a Tailscale address (other VPNs) doesn't count either.
+        assert!(!is_tailscale_interface("utun2", std::net::Ipv4Addr::new(10, 8, 0, 2)));
+    }
+
+    /// Opt-in check on a machine that is on a tailnet: `MD_EXPECT_TAILSCALE=1 cargo test ... -- --ignored`.
+    #[test]
+    #[ignore]
+    fn detects_the_live_tailscale_tunnel() {
+        if std::env::var_os("MD_EXPECT_TAILSCALE").is_none() {
+            return;
+        }
+        assert!(tailscale_tunnel_interface_present(), "no utun/tailscale interface with a 100.64/10 address");
+        assert!(is_tailscale_tunnel_active(), "tunnel must count as active even without the tailscale CLI");
+        if let Ok(url) = std::env::var("MD_TAILSCALE_PEER_URL") {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            assert!(rt.block_on(is_secure_oidc_peer_transport(&url)), "{url} must be accepted as a secure OIDC transport");
+        }
     }
 }
