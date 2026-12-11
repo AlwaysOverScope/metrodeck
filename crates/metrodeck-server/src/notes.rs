@@ -427,7 +427,7 @@ pub(crate) fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<Pa
     Ok(cur)
 }
 
-fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, String> {
+pub(crate) fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, String> {
     let trimmed = raw.trim().trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("note path must not be empty".into());

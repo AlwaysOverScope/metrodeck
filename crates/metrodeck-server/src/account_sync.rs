@@ -865,6 +865,7 @@ pub fn get_or_init_profile(state: &AppState) -> SetupSyncProfile {
         storage_mode: SyncStorageMode::LocalOnly,
         display_name: "Personal Setup".into(),
         primary_email: None,
+        cloud_provider: None,
         cloud_sync_endpoint: None,
         auto_sync_android: true,
         linked_accounts: Vec::new(),
@@ -1126,7 +1127,7 @@ fn urlencoding_minimal(s: &str) -> String {
     out
 }
 
-fn collect_project_notes_for_bundle(
+pub(crate) fn collect_disk_notes_readonly(
     state: &AppState,
     projects: &[metrodeck_protocol::Project],
 ) -> (
@@ -1250,7 +1251,29 @@ fn collect_project_notes_for_bundle(
 pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> SetupSyncBundle {
     let projects = state.store.list_projects().unwrap_or_default();
     let tasks = state.store.list_tasks(None).unwrap_or_default();
-    let (notes, note_meta) = collect_project_notes_for_bundle(state, &projects);
+    let (notes, note_meta, note_tombstones) = if state.cloud_vault.is_cloud_notes_mode(state) {
+        let (mut mem_notes, mut mem_meta, mem_tombs) = state.cloud_vault.export_snapshot_try();
+        if mem_notes.is_empty() && mem_tombs.is_empty() {
+            // One-time safe fallback: include legacy disk notes read-only if memory has not been
+            // seeded yet so no pre-migration notes are dropped during upgrade.
+            let (disk_notes, disk_meta) = collect_disk_notes_readonly(state, &projects);
+            mem_notes = disk_notes;
+            mem_meta = disk_meta;
+        }
+        (mem_notes, mem_meta, mem_tombs)
+    } else {
+        let (disk_notes, disk_meta) = collect_disk_notes_readonly(state, &projects);
+        let local_note_tombs = state
+            .store
+            .get_system_setting::<std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+            >>("sync_note_tombstones")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        (disk_notes, disk_meta, local_note_tombs)
+    };
     let managed_infras = state
         .store
         .list_managed_infras()
@@ -1313,6 +1336,7 @@ pub(crate) fn build_sync_bundle(state: &AppState, profile: SetupSyncProfile) -> 
         tasks,
         notes,
         note_meta,
+        note_tombstones,
         secrets,
         integrations,
         tombstones,
