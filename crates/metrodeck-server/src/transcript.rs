@@ -2555,8 +2555,42 @@ pub(crate) fn merge_acp_disk_and_live_messages(
         Some(idx) => disk[..idx].to_vec(),
         None => disk,
     };
+
+    // Remove any overlap at the seam before joining.
+    //
+    // The cut above is "the first disk entry at or after the live session's first message", which
+    // steps STRAIGHT OVER the disk copy of that very message whenever the two sides stamp it
+    // differently — Claude writes its own record for the prompt, and the ACP layer stamps its
+    // in-memory copy separately. One second of disagreement is enough: the cut lands on the
+    // assistant reply instead, the disk copy of the prompt is kept, the live copy is appended
+    // after it, and the operator sees their prompt twice with no reply under the second one.
+    //
+    // Deliberately a seam operation rather than a global dedup: it only ever drops a run of disk
+    // entries that the live side is about to restate, so a genuinely repeated prompt earlier in
+    // the conversation cannot be swallowed. It also fixes the `cut == None` case, where every
+    // live turn was appended on top of a full disk history.
+    let overlap = seam_overlap_len(&merged, &live);
+    merged.truncate(merged.len() - overlap);
+
     merged.extend(live);
     merged
+}
+
+/// Length of the longest suffix of `head` that is also a prefix of `tail`, comparing role and
+/// trimmed text — the same turn recorded on both sides.
+fn seam_overlap_len(head: &[TranscriptMessage], tail: &[TranscriptMessage]) -> usize {
+    let same = |a: &TranscriptMessage, b: &TranscriptMessage| {
+        a.role == b.role && a.text.trim() == b.text.trim()
+    };
+    let max = head.len().min(tail.len());
+    // Longest first: a two-turn overlap must not be reported as a one-turn overlap.
+    (1..=max)
+        .rev()
+        .find(|&n| {
+            let h = &head[head.len() - n..];
+            h.iter().zip(tail.iter()).all(|(a, b)| same(a, b))
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -2575,6 +2609,154 @@ mod tests {
             queued: false,
             images: Vec::new(),
         }
+    }
+
+
+
+    /// The operator saw their own prompt twice, with no reply under the second copy.
+    ///
+    /// Claude writes its own JSONL record for a prompt and the ACP layer stamps its in-memory
+    /// copy separately. When the ACP stamp is the later of the two, the cut — "first disk entry
+    /// at or after the live session's first message" — steps over the disk copy of that prompt
+    /// and lands on the assistant reply, so the disk copy is kept AND the live copy appended.
+    #[test]
+    fn acp_merge_does_not_double_a_prompt_when_the_live_stamp_is_later_than_disk() {
+        let disk = vec![
+            msg("user", "old question", "2026-12-11T09:00:00Z"),
+            msg("assistant", "old answer", "2026-12-11T09:00:05Z"),
+            msg("user", "live question", "2026-12-11T10:00:00Z"),
+            msg("assistant", "live answer", "2026-12-11T10:00:09Z"),
+        ];
+        let live = vec![
+            msg("user", "live question", "2026-12-11T10:00:01Z"),
+            msg("assistant", "live answer", "2026-12-11T10:00:09Z"),
+        ];
+        let merged = merge_acp_disk_and_live_messages(disk, live);
+        assert_eq!(
+            merged.iter().filter(|m| m.text.trim() == "live question").count(),
+            1,
+            "the prompt must appear once, got: {merged:#?}"
+        );
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].text, "old question", "history before the live session is kept");
+    }
+
+    #[test]
+    fn acp_merge_does_not_double_turns_when_no_cut_can_be_found() {
+        // With neither a timestamp nor a text match for the anchor, the cut is `None` and the
+        // whole disk history used to be kept with every live turn appended on top of it.
+        let disk = vec![
+            msg("user", "old question", "2026-12-11T09:00:00Z"),
+            msg("assistant", "old answer", "2026-12-11T09:00:05Z"),
+            msg("user", "live question", "2026-12-11T10:00:00Z"),
+            msg("assistant", "live answer", "2026-12-11T10:00:09Z"),
+        ];
+        let live = vec![
+            TranscriptMessage {
+                created_at: None,
+                ..msg("user", "live question", "ignored")
+            },
+            TranscriptMessage {
+                created_at: None,
+                ..msg("assistant", "live answer", "ignored")
+            },
+        ];
+        let merged = merge_acp_disk_and_live_messages(disk, live);
+        assert_eq!(merged.len(), 4, "no turn should be doubled: {merged:#?}");
+        assert_eq!(
+            merged.iter().filter(|m| m.text.trim() == "live question").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn acp_merge_removes_a_multi_turn_overlap_not_just_the_last_message() {
+        // Two whole turns restated by the live side. Removing only the final message would leave
+        // the earlier one doubled, which is why the overlap search runs longest-first.
+        let disk = vec![
+            msg("user", "q1", "2026-12-11T10:00:00Z"),
+            msg("assistant", "a1", "2026-12-11T10:00:05Z"),
+            msg("user", "q2", "2026-12-11T10:01:00Z"),
+            msg("assistant", "a2", "2026-12-11T10:01:05Z"),
+        ];
+        let live = vec![
+            msg("user", "q1", "2026-12-11T10:00:01Z"),
+            msg("assistant", "a1", "2026-12-11T10:00:05Z"),
+            msg("user", "q2", "2026-12-11T10:01:01Z"),
+            msg("assistant", "a2", "2026-12-11T10:01:05Z"),
+        ];
+        let merged = merge_acp_disk_and_live_messages(disk, live);
+        assert_eq!(merged.len(), 4, "each turn once: {merged:#?}");
+        assert_eq!(merged.iter().filter(|m| m.text.trim() == "q1").count(), 1);
+        assert_eq!(merged.iter().filter(|m| m.text.trim() == "q2").count(), 1);
+    }
+
+    #[test]
+    fn acp_merge_takes_the_longest_overlap_when_several_lengths_match() {
+        // Back-to-back identical prompts make a 1-long and a 2-long overlap both valid. Taking
+        // the shorter one leaves the earlier copy doubled, so the search runs longest-first.
+        let disk = vec![
+            msg("assistant", "ready", "2026-12-11T09:59:00Z"),
+            msg("user", "go", "2026-12-11T10:00:00Z"),
+            msg("user", "go", "2026-12-11T10:00:02Z"),
+        ];
+        let live = vec![
+            msg("user", "go", "2026-12-11T10:00:01Z"),
+            msg("user", "go", "2026-12-11T10:00:03Z"),
+        ];
+        let merged = merge_acp_disk_and_live_messages(disk, live);
+        assert_eq!(
+            merged.iter().filter(|m| m.text.trim() == "go").count(),
+            2,
+            "two prompts were sent, so two must survive — not three: {merged:#?}"
+        );
+    }
+
+    #[test]
+    fn acp_merge_seam_matching_requires_the_same_role() {
+        // Same text from different speakers is not the same turn. The disk tail ends with the
+        // assistant saying "ok" and the live side opens with the operator saying "ok" — matching
+        // on text alone would treat that as a restated turn and delete the agent's reply.
+        //
+        // Shaped so the seam is what decides: the anchor matches no disk timestamp and no disk
+        // USER text, so the cut keeps all of disk and the overlap check is the only thing left.
+        let disk = vec![
+            msg("user", "what now", "2026-12-11T10:00:00Z"),
+            msg("assistant", "ok", "2026-12-11T10:00:05Z"),
+        ];
+        let live = vec![
+            msg("user", "ok", "2026-12-11T10:00:06Z"),
+            msg("assistant", "done", "2026-12-11T10:00:10Z"),
+        ];
+        let merged = merge_acp_disk_and_live_messages(disk, live);
+        assert!(
+            merged.iter().any(|m| m.role == "assistant" && m.text.trim() == "ok"),
+            "the agent's reply is not an overlap with a user message: {merged:#?}"
+        );
+        assert_eq!(merged.len(), 4, "nothing should be dropped: {merged:#?}");
+    }
+
+    #[test]
+    fn acp_merge_keeps_a_genuinely_repeated_prompt_from_earlier_in_the_conversation() {
+        // The counterweight. Asking the same thing twice is normal, and the seam removal must only
+        // ever drop entries the live side is about to restate — never an earlier identical turn.
+        let disk = vec![
+            msg("user", "run the tests", "2026-12-11T09:00:00Z"),
+            msg("assistant", "all green", "2026-12-11T09:00:05Z"),
+            msg("user", "run the tests", "2026-12-11T10:00:00Z"),
+            msg("assistant", "all green", "2026-12-11T10:00:05Z"),
+        ];
+        let live = vec![
+            msg("user", "run the tests", "2026-12-11T10:00:01Z"),
+            msg("assistant", "all green", "2026-12-11T10:00:05Z"),
+        ];
+        let merged = merge_acp_disk_and_live_messages(disk, live);
+        assert_eq!(
+            merged.iter().filter(|m| m.text.trim() == "run the tests").count(),
+            2,
+            "the earlier identical turn is history and must survive: {merged:#?}"
+        );
+        assert_eq!(merged.len(), 4);
     }
 
     #[test]
