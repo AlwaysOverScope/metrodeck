@@ -149,12 +149,14 @@ import {
 import { APP_VERSION } from '@/services/version';
 import { safeVsCodeUri } from '@/utils/urlSafety';
 import {
+  isCloudSessionRefreshExpired,
   isPrimaryAccountSessionExpired,
   isSessionExpiredSyncError,
   isTransientAuthRefreshMiss,
 } from '@/utils/sessionExpiry';
 import { shouldRefreshDaemonBeforeDesktopUpdate } from '@/utils/updateAction';
 import {
+  CloudSyncAuthExpiredError,
   clearAllDeviceSessions,
   clearCloudSyncSession,
   createInitialCloudBundle,
@@ -172,6 +174,7 @@ import {
   pullDriveBundleDirect,
   pushDriveBundleDirect,
   refreshDeviceSession,
+  resetCloudRefreshOutcome,
   revokeDeviceSession,
   saveCachedDriveBundle,
   saveCloudSyncSession,
@@ -326,6 +329,21 @@ export const useAppStore = defineStore('app', () => {
     return false;
   }
 
+  async function checkCloudSessionHealth(force = false): Promise<CloudSyncSession | null> {
+    if (!cloudSession.value || settings.simulatedOffline) return null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+    const updated = await getFreshCloudSession(force).catch(() => null);
+    if (updated?.accessToken) {
+      cloudSession.value = updated;
+      cloudSyncAuthExpired.value = false;
+      return updated;
+    }
+    if (isCloudSessionRefreshExpired(getLastCloudRefreshOutcome())) {
+      cloudSyncAuthExpired.value = true;
+    }
+    return null;
+  }
+
   async function ensureFreshSessionTokens(force = false): Promise<string | null> {
     // 1. Prefer rotating daemon device session (`mdk_ds_` / `mdk_dr_`) when available — works
     //    for 30 days even across Android Doze, local LAN/Tailscale without public broker, etc.
@@ -340,16 +358,28 @@ export const useAppStore = defineStore('app', () => {
         if (settings.authToken !== refreshedDev.accessToken) {
           settings.authToken = refreshedDev.accessToken;
         }
-        // Keep Google Drive OAuth session warm opportunistically without blocking daemon auth
-        if (cloudSession.value?.refreshToken) {
-          void getFreshCloudSession(false).catch(() => null);
+        // Keep Google Drive OAuth session warm opportunistically — and surface expiry if
+        // Google revoked/expired the cloud session even while the 30d device session is still valid.
+        if (cloudSession.value) {
+          void checkCloudSessionHealth(false).catch(() => null);
         }
         return refreshedDev.accessToken;
       }
     }
 
     // 2. Fall back to Google OAuth broker refresh (`id_token`)
-    if (!cloudSession.value?.refreshToken) return null;
+    if (!cloudSession.value) return null;
+    if (!cloudSession.value.refreshToken) {
+      const idExp = getJwtExpMs(cloudSession.value.idToken);
+      const effectiveExp =
+        idExp !== null && cloudSession.value.expiresAt > 0
+          ? Math.min(cloudSession.value.expiresAt, idExp)
+          : idExp ?? cloudSession.value.expiresAt;
+      if (!cloudSession.value.accessToken || effectiveExp <= Date.now()) {
+        cloudSyncAuthExpired.value = true;
+      }
+      return null;
+    }
     const TIMED_OUT = Symbol('refresh_timeout');
     const updated = await withTimeout<CloudSyncSession | null | typeof TIMED_OUT>(
       getFreshCloudSession(force).catch(() => null),
@@ -363,8 +393,12 @@ export const useAppStore = defineStore('app', () => {
     if (updated?.idToken) {
       syncOidcAuthTokenFromSession(updated, cloudSession.value?.idToken);
       cloudSession.value = updated;
+      cloudSyncAuthExpired.value = false;
       void maybeEnrollDeviceSession(settings.serverUrl, updated.idToken).catch(() => null);
       return updated.idToken;
+    }
+    if (!updated && isCloudSessionRefreshExpired(getLastCloudRefreshOutcome())) {
+      cloudSyncAuthExpired.value = true;
     }
     return null;
   }
@@ -390,6 +424,7 @@ export const useAppStore = defineStore('app', () => {
       // immediately boots the user to Sign-In without disturbing the daemon connection.
       if (path.startsWith('/api/v1/storage/') && payload?.session_expired === true) {
         void refreshAccountProfile().catch(() => null);
+        void refreshStorageStatus().catch(() => null);
         return;
       }
       const devSess = loadDeviceSession(settings.serverUrl);
@@ -530,7 +565,7 @@ export const useAppStore = defineStore('app', () => {
   const accountProfileRes = ref<AccountProfileResponse | null>(null);
   const accountProfile = computed(() => accountProfileRes.value?.profile ?? null);
   const primaryAccountSessionExpired = computed(() =>
-    isPrimaryAccountSessionExpired(accountProfile.value)
+    isPrimaryAccountSessionExpired(accountProfile.value, storageStatus.value?.config)
   );
   const lastAppliedProfileRevision = ref<number>(0);
   let applyingRemotePrefs = false;
@@ -557,6 +592,7 @@ export const useAppStore = defineStore('app', () => {
   const reconnectInSec = ref<number | undefined>(undefined);
   const syncError = ref<string | null>(null);
   const syncAuthExpired = ref<boolean>(false);
+  const cloudSyncAuthExpired = ref<boolean>(false);
   const autoStartingLocalDaemon = ref<boolean>(false);
   const loginModalRequested = ref<boolean>(false);
 
@@ -1335,6 +1371,9 @@ export const useAppStore = defineStore('app', () => {
         }
         if (ev.event_type === 'account.oauth_completed') {
           lastOAuthError.value = null;
+          syncAuthExpired.value = false;
+          cloudSyncAuthExpired.value = false;
+          resetCloudRefreshOutcome();
           void refreshAccountProfile();
           void refreshStorageStatus();
           const p = (ev.payload ?? {}) as {
@@ -1520,8 +1559,13 @@ export const useAppStore = defineStore('app', () => {
     }
   );
 
+  let lastResumeProfileCheckAt = 0;
+
   function handleForegroundResume() {
     if (settings.simulatedOffline) return;
+    if (cloudSession.value) {
+      void checkCloudSessionHealth(false).catch(() => null);
+    }
     if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
       if (managedInfras.value.length > 0 && !attachingInfra.value) {
         const bearer = preferredBearerForUrl(settings.serverUrl);
@@ -1530,6 +1574,18 @@ export const useAppStore = defineStore('app', () => {
       return;
     }
     syncEngine.handleResume(false);
+    // Refresh account/storage status on wake (throttled to 30s) so a daemon-side Google token
+    // that expired while the window was minimized/asleep triggers re-auth promptly.
+    const now = Date.now();
+    if (
+      now - lastResumeProfileCheckAt > 30_000 &&
+      (accountProfile.value?.linked_accounts?.some((a) => a.provider !== 'local') ||
+        storageStatus.value?.config.backend === 'google_drive')
+    ) {
+      lastResumeProfileCheckAt = now;
+      void refreshAccountProfile().catch(() => null);
+      void refreshStorageStatus().catch(() => null);
+    }
   }
 
   function skipBootScreen() {
@@ -2370,6 +2426,8 @@ export const useAppStore = defineStore('app', () => {
       settings.setupComplete = true;
       settings.setSimulatedOffline(false);
       syncAuthExpired.value = false;
+      cloudSyncAuthExpired.value = false;
+      resetCloudRefreshOutcome();
 
       if (showOverlay) {
         advanceOAuthFlow(
@@ -3816,7 +3874,19 @@ export const useAppStore = defineStore('app', () => {
       access_token?: string | null;
     } = {}
   ) {
-    return api.syncNotesGoogleDrive(req);
+    const res = await api.syncNotesGoogleDrive(req);
+    if (
+      res &&
+      typeof res === 'object' &&
+      (res as { ok?: boolean; needs_reauth?: boolean; session_expired?: boolean; error?: string }).ok === false &&
+      ((res as { session_expired?: boolean }).session_expired === true ||
+        ((res as { needs_reauth?: boolean }).needs_reauth === true &&
+          isSessionExpiredSyncError((res as { error?: string }).error)))
+    ) {
+      await refreshAccountProfile().catch(() => null);
+      await refreshStorageStatus().catch(() => null);
+    }
+    return res;
   }
 
   async function projectGitStatus(projectId: string): Promise<GitStatusResponse> {
@@ -4760,15 +4830,23 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function restoreStorage() {
-    const res = await api.restoreStorage();
-    await refreshStorageStatus();
-    addToast(
-      'success',
-      'Restored portable state',
-      `${res.restored_projects} projects • ${res.restored_tasks} tasks • ${res.restored_infras} machines`
-    );
-    await refreshAll(true);
-    return res;
+    try {
+      const res = await api.restoreStorage();
+      await refreshStorageStatus();
+      addToast(
+        'success',
+        'Restored portable state',
+        `${res.restored_projects} projects • ${res.restored_tasks} tasks • ${res.restored_infras} machines`
+      );
+      await refreshAll(true);
+      return res;
+    } catch (err) {
+      if (isSessionExpiredSyncError(err)) {
+        await refreshAccountProfile().catch(() => null);
+        await refreshStorageStatus().catch(() => null);
+      }
+      throw err;
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -5044,13 +5122,26 @@ export const useAppStore = defineStore('app', () => {
 
   async function linkAccount(req: LinkAccountRequest) {
     const res = await api.linkAccount(req);
+    if (req.provider === 'google' && req.access_token) {
+      cloudSyncAuthExpired.value = false;
+      resetCloudRefreshOutcome();
+    }
     await refreshAccountProfile();
+    await refreshStorageStatus().catch(() => null);
     addToast(
       'success',
       `Linked ${req.provider} account`,
       res.account.email ?? res.account.display_name
     );
     return res;
+  }
+
+  async function syncLinkedGoogleTokensQuietly(req: LinkAccountRequest): Promise<void> {
+    await api.linkAccount(req).catch(() => null);
+    if (req.access_token) {
+      cloudSyncAuthExpired.value = false;
+      resetCloudRefreshOutcome();
+    }
   }
 
   async function unlinkAccount(id: string) {
@@ -5074,6 +5165,8 @@ export const useAppStore = defineStore('app', () => {
     cloudSession.value = null;
     desktopSetupMissing.value = false;
     syncAuthExpired.value = false;
+    cloudSyncAuthExpired.value = false;
+    resetCloudRefreshOutcome();
     bitwardenStatus.value = null;
     bitwardenSmSecrets.value = [];
     onePasswordStatus.value = null;
@@ -5154,6 +5247,8 @@ export const useAppStore = defineStore('app', () => {
   async function switchToLocalWorkspace(): Promise<boolean> {
     settings.clearAuthToken();
     syncAuthExpired.value = false;
+    cloudSyncAuthExpired.value = false;
+    resetCloudRefreshOutcome();
     settings.setServerUrl('http://127.0.0.1:8420');
     settings.setupComplete = true;
     settings.setSimulatedOffline(false);
@@ -6105,6 +6200,7 @@ export const useAppStore = defineStore('app', () => {
 
   function setCloudSession(next: CloudSyncSession | null) {
     cloudSession.value = next;
+    cloudSyncAuthExpired.value = false;
     if (next) {
       saveCloudSyncSession(next);
     } else {
@@ -6453,6 +6549,7 @@ export const useAppStore = defineStore('app', () => {
       const { bundle, session } = await pullDriveBundleDirect();
       syncOidcAuthTokenFromSession(session);
       cloudSession.value = session;
+      cloudSyncAuthExpired.value = false;
       desktopSetupMissing.value = false;
       hydrateFromCloudBundle(bundle);
       lastSyncedAt.value = session.lastCloudSyncAt ?? new Date().toISOString();
@@ -6476,8 +6573,21 @@ export const useAppStore = defineStore('app', () => {
           theme: settings.theme,
         });
         hydrateFromCloudBundle(initial);
-        void pushDriveBundleDirect(initial).catch(() => {});
+        void pushDriveBundleDirect(initial).catch((pushErr) => {
+          if (
+            pushErr instanceof CloudSyncAuthExpiredError ||
+            (isSessionExpiredSyncError(pushErr) && getLastCloudRefreshOutcome() !== 'transient_error')
+          ) {
+            cloudSyncAuthExpired.value = true;
+          }
+        });
         return initial;
+      }
+      if (
+        err instanceof CloudSyncAuthExpiredError ||
+        (isSessionExpiredSyncError(err) && getLastCloudRefreshOutcome() !== 'transient_error')
+      ) {
+        cloudSyncAuthExpired.value = true;
       }
       void silent;
       return loadCachedDriveBundle();
@@ -6543,10 +6653,17 @@ export const useAppStore = defineStore('app', () => {
         exported_at: now,
       };
       const res = await pushDriveBundleDirect(bundle);
+      cloudSyncAuthExpired.value = false;
       lastSyncedAt.value = res.syncedAt;
       void silent;
       return true;
-    } catch {
+    } catch (err) {
+      if (
+        err instanceof CloudSyncAuthExpiredError ||
+        (isSessionExpiredSyncError(err) && getLastCloudRefreshOutcome() !== 'transient_error')
+      ) {
+        cloudSyncAuthExpired.value = true;
+      }
       return false;
     } finally {
       cloudSyncing.value = false;
@@ -6598,6 +6715,7 @@ export const useAppStore = defineStore('app', () => {
     reconnectInSec,
     syncError,
     syncAuthExpired,
+    cloudSyncAuthExpired,
     primaryAccountSessionExpired,
     autoStartingLocalDaemon,
     loginModalRequested,
@@ -6834,6 +6952,7 @@ export const useAppStore = defineStore('app', () => {
     refreshAccountProfile,
     completeOnboarding,
     linkAccount,
+    syncLinkedGoogleTokensQuietly,
     unlinkAccount,
     setPrimaryAccount,
     signOutAccount,

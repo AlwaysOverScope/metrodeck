@@ -350,6 +350,7 @@ const sessionExpiredGate = computed(() =>
     initialSyncDone: app.initialSyncDone,
     syncAuthExpired: app.syncAuthExpired,
     primaryAccountExpired: primarySessionExpired.value,
+    cloudSyncAuthExpired: app.cloudSyncAuthExpired,
   })
 );
 
@@ -711,16 +712,17 @@ onMounted(async () => {
                   app.clearOAuthFlow();
                   return;
                 }
+                let googleUserInfo: { email?: string; name?: string } | null = null;
                 if (tokens.provider === 'google' && tokens.accessToken) {
-                  const userInfo = await fetchGoogleUserInfo(tokens.accessToken).catch(() => null);
+                  googleUserInfo = await fetchGoogleUserInfo(tokens.accessToken).catch(() => null);
                   app.setCloudSession({
                     provider: 'google',
                     accessToken: tokens.accessToken,
                     refreshToken: tokens.refreshToken,
                     idToken: tokens.idToken,
                     expiresAt: Date.now() + (tokens.expiresIn ?? 3500) * 1000,
-                    email: userInfo?.email,
-                    displayName: userInfo?.name,
+                    email: googleUserInfo?.email,
+                    displayName: googleUserInfo?.name,
                   });
                 }
                 app.advanceOAuthFlow(
@@ -741,10 +743,23 @@ onMounted(async () => {
                   lastConnectedAt: new Date().toISOString(),
                 });
                 void app.maybeEnrollDeviceSession(safeTarget, authBearer).catch(() => null);
+                if (tokens.provider === 'google' && tokens.accessToken) {
+                  await app.syncLinkedGoogleTokensQuietly({
+                    provider: 'google',
+                    email: googleUserInfo?.email ?? null,
+                    display_name: googleUserInfo?.name ?? googleUserInfo?.email ?? null,
+                    access_token: tokens.accessToken,
+                    refresh_token: tokens.refreshToken ?? null,
+                    id_token: tokens.idToken ?? null,
+                    expires_in: tokens.expiresIn ?? null,
+                    make_primary: true,
+                  });
+                }
                 triggerHaptic('success');
                 app.addToast('success', `Signed in with ${tokens.provider}`, safeTarget);
                 await app.refreshAll();
                 await app.refreshAccountProfile();
+                await app.refreshStorageStatus().catch(() => null);
                 await app.syncSetupBundleNow(true).catch(() => {});
                 await router.replace('/');
                 app.clearOAuthFlow();

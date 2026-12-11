@@ -31,8 +31,22 @@ export interface DeviceSessionRecord {
 export type CloudRefreshOutcome = 'ok' | 'transient_error' | 'revoked' | 'no_refresh_token';
 let lastCloudRefreshOutcome: CloudRefreshOutcome = 'ok';
 
+export class CloudSyncAuthExpiredError extends Error {
+  readonly code = 'CLOUD_SYNC_AUTH_EXPIRED';
+  constructor(
+    message = 'Google Drive session expired (HTTP 401 Unauthorized) — sign in again to resume sync.'
+  ) {
+    super(message);
+    this.name = 'CloudSyncAuthExpiredError';
+  }
+}
+
 export function getLastCloudRefreshOutcome(): CloudRefreshOutcome {
   return lastCloudRefreshOutcome;
+}
+
+export function resetCloudRefreshOutcome(): void {
+  lastCloudRefreshOutcome = 'ok';
 }
 
 export function markCloudRefreshTransientError(): void {
@@ -403,6 +417,9 @@ export function loadCloudSyncSession(): CloudSyncSession | null {
 
 export function saveCloudSyncSession(session: CloudSyncSession): void {
   const payload = { ...session, schemaVersion: CLOUD_SESSION_SCHEMA_VERSION };
+  if (payload.accessToken && payload.expiresAt > Date.now()) {
+    lastCloudRefreshOutcome = 'ok';
+  }
   try {
     localStorage.setItem(CLOUD_SESSION_KEY, JSON.stringify(payload));
   } catch {
@@ -413,6 +430,7 @@ export function saveCloudSyncSession(session: CloudSyncSession): void {
 }
 
 export function clearCloudSyncSession(): void {
+  lastCloudRefreshOutcome = 'ok';
   try {
     localStorage.removeItem(CLOUD_SESSION_KEY);
     localStorage.removeItem(CACHED_BUNDLE_KEY);
@@ -537,7 +555,11 @@ export async function getFreshCloudSession(
           const errText = await resp.text().catch(() => '');
           const isRevoked =
             (resp.status === 400 || resp.status === 401) &&
-            /invalid_grant|unauthorized_client|revoked|expired/i.test(errText);
+            (/invalid_grant|unauthorized_client|invalid_token|token_expired|revoked|expired|unauthorized|refresh_failed|deleted_client|re-?auth/i.test(
+              errText
+            ) ||
+              (resp.status === 401 &&
+                (!errText.trim() || /"ok"\s*:\s*false|"error"\s*:/i.test(errText))));
           if (isRevoked) {
             lastCloudRefreshOutcome = 'revoked';
             return !isExpired && !forceRefresh && session.accessToken ? session : null;
@@ -607,6 +629,9 @@ export async function pullDriveBundleDirect(): Promise<{
 }> {
   let session = await getFreshCloudSession(false);
   if (!session?.accessToken) {
+    if (lastCloudRefreshOutcome === 'revoked' || lastCloudRefreshOutcome === 'no_refresh_token') {
+      throw new CloudSyncAuthExpiredError();
+    }
     throw new Error('Not signed in to Google Drive sync.');
   }
 
@@ -623,18 +648,36 @@ export async function pullDriveBundleDirect(): Promise<{
   } catch (err) {
     if (err instanceof DesktopNotSetUpError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('401') && session.refreshToken) {
-      session = await getFreshCloudSession(true);
-      if (session?.accessToken) {
-        const { bundle, fileId } = await fetchGoogleDriveSyncBundle(session.accessToken);
-        const updated: CloudSyncSession = {
-          ...session,
-          fileId,
-          lastCloudSyncAt: new Date().toISOString(),
-        };
-        saveCloudSyncSession(updated);
-        saveCachedDriveBundle(bundle);
-        return { bundle, fileId, session: updated };
+    if (msg.includes('401')) {
+      if (session.refreshToken) {
+        session = await getFreshCloudSession(true);
+        if (session?.accessToken) {
+          try {
+            const { bundle, fileId } = await fetchGoogleDriveSyncBundle(session.accessToken);
+            const updated: CloudSyncSession = {
+              ...session,
+              fileId,
+              lastCloudSyncAt: new Date().toISOString(),
+            };
+            saveCloudSyncSession(updated);
+            saveCachedDriveBundle(bundle);
+            return { bundle, fileId, session: updated };
+          } catch (retryErr) {
+            if (retryErr instanceof DesktopNotSetUpError) throw retryErr;
+            const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            if (retryMsg.includes('401')) {
+              lastCloudRefreshOutcome = 'revoked';
+              throw new CloudSyncAuthExpiredError();
+            }
+            throw retryErr;
+          }
+        }
+        if (lastCloudRefreshOutcome === 'revoked' || lastCloudRefreshOutcome === 'no_refresh_token') {
+          throw new CloudSyncAuthExpiredError();
+        }
+      } else {
+        lastCloudRefreshOutcome = 'no_refresh_token';
+        throw new CloudSyncAuthExpiredError();
       }
     }
     throw err;
@@ -646,6 +689,9 @@ async function findExistingDriveFileId(accessToken: string): Promise<string | nu
   const resp = await fetch(listUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
+  if (resp.status === 401) {
+    throw new Error('Google Drive list failed (HTTP 401)');
+  }
   if (!resp.ok) return null;
   const json = (await resp.json()) as { files?: Array<{ id: string }> };
   return json.files?.[0]?.id ?? null;
@@ -662,6 +708,9 @@ export async function pushDriveBundleDirect(
 
   let session = await getFreshCloudSession(false);
   if (!session?.accessToken) {
+    if (lastCloudRefreshOutcome === 'revoked' || lastCloudRefreshOutcome === 'no_refresh_token') {
+      throw new CloudSyncAuthExpiredError();
+    }
     throw new Error('Not signed in to Google Drive sync.');
   }
 
@@ -725,18 +774,31 @@ export async function pushDriveBundleDirect(
     finalId = await doUpload(session.accessToken, session.fileId);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('401') && session.refreshToken) {
-      session = await getFreshCloudSession(true);
-      if (!session?.accessToken) throw err;
-      try {
-        finalId = await doUpload(session.accessToken, session.fileId);
-      } catch (retryErr) {
-        const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-        if (retryMsg.includes('404')) {
-          finalId = await doUpload(session.accessToken, undefined);
-        } else {
-          throw retryErr;
+    if (msg.includes('401')) {
+      if (session.refreshToken) {
+        session = await getFreshCloudSession(true);
+        if (!session?.accessToken) {
+          if (lastCloudRefreshOutcome === 'revoked' || lastCloudRefreshOutcome === 'no_refresh_token') {
+            throw new CloudSyncAuthExpiredError();
+          }
+          throw err;
         }
+        try {
+          finalId = await doUpload(session.accessToken, session.fileId);
+        } catch (retryErr) {
+          const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          if (retryMsg.includes('404')) {
+            finalId = await doUpload(session.accessToken, undefined);
+          } else if (retryMsg.includes('401')) {
+            lastCloudRefreshOutcome = 'revoked';
+            throw new CloudSyncAuthExpiredError();
+          } else {
+            throw retryErr;
+          }
+        }
+      } else {
+        lastCloudRefreshOutcome = 'no_refresh_token';
+        throw new CloudSyncAuthExpiredError();
       }
     } else if (msg.includes('404')) {
       // Stale cached fileId -> re-create

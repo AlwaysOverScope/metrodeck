@@ -1405,6 +1405,17 @@ pub fn is_google_drive_session_expired_error(err: &str) -> bool {
         || (lc.contains("google drive") && (lc.contains("401") || lc.contains("unauthorized")))
 }
 
+/// Record the Google Drive session-expired message on `StorageBackendConfig` when Google Drive
+/// sync is active so `/api/v1/storage/status` and UI clients immediately see sync has paused.
+pub fn record_google_drive_session_expired_status(state: &AppState, _reason: &str) {
+    let mut cfg = get_storage_config(state);
+    if cfg.backend == StorageBackendKind::GoogleDrive {
+        cfg.last_sync_status = Some(GOOGLE_DRIVE_SESSION_EXPIRED_ERR.to_string());
+        cfg.updated_at = Utc::now();
+        let _ = state.store.set_system_setting(STORAGE_SETTING_KEY, &cfg);
+    }
+}
+
 async fn run_google_drive_sync(
     state: &AppState,
     cfg: &mut StorageBackendConfig,
@@ -1671,6 +1682,9 @@ async fn restore_from_google_drive(
     let Some(mut access_token) =
         crate::account_sync::load_fresh_google_drive_token(state, false).await
     else {
+        if crate::account_sync::has_linked_google_account(state) {
+            return Err(GOOGLE_DRIVE_SESSION_EXPIRED_ERR.to_string());
+        }
         return Err("No Google Drive OAuth token in local Vault".into());
     };
     let client =
@@ -1699,6 +1713,16 @@ async fn restore_from_google_drive(
                     .await
                     .map_err(|e| format!("Google Drive list retry failed: {e}"))?;
             }
+        }
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            crate::account_sync::invalidate_google_drive_vault_token(
+                state,
+                "Google Drive restore list returned HTTP 401 Unauthorized after token refresh",
+            );
+            return Err(GOOGLE_DRIVE_SESSION_EXPIRED_ERR.to_string());
+        }
+        if !resp.status().is_success() {
+            return Err(format!("Google Drive list returned HTTP {}", resp.status()));
         }
         let val_bytes = crate::net_security::read_bounded_response_bytes(
             resp,
@@ -1733,6 +1757,13 @@ async fn restore_from_google_drive(
                 .await
                 .map_err(|e| format!("Google Drive download retry failed: {e}"))?;
         }
+    }
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        crate::account_sync::invalidate_google_drive_vault_token(
+            state,
+            "Google Drive restore download returned HTTP 401 Unauthorized after token refresh",
+        );
+        return Err(GOOGLE_DRIVE_SESSION_EXPIRED_ERR.to_string());
     }
     if !resp.status().is_success() {
         return Err(format!("Google Drive download returned HTTP {}", resp.status()));
@@ -1887,6 +1918,14 @@ pub async fn auto_enable_google_drive_sync(
 
     cfg.backend = StorageBackendKind::GoogleDrive;
     cfg.auto_sync_enabled = true;
+    // Clear any prior session-expired status now that fresh Google credentials were linked.
+    if cfg
+        .last_sync_status
+        .as_deref()
+        .is_some_and(is_google_drive_session_expired_error)
+    {
+        cfg.last_sync_status = None;
+    }
     if let Some(em) = clean_email {
         cfg.google_drive_email = Some(em);
     }
@@ -2031,19 +2070,50 @@ async fn fetch_google_drive_modified_time(
     state: &AppState,
     cfg: &StorageBackendConfig,
 ) -> Option<String> {
-    let fid = cfg.google_drive_file_id.as_deref()?;
-    let valid_fid = crate::net_security::validate_url_path_segment("drive_file_id", fid).ok()?;
+    // Always check/refresh the vaulted Google token first — even before `google_drive_file_id`
+    // is known — so an expired or revoked token is detected on boot and every idle tick.
     let mut token = crate::account_sync::load_fresh_google_drive_token(state, false).await?;
     let client =
         crate::net_security::build_remote_http_client(std::time::Duration::from_secs(8)).ok()?;
-    let url = format!("https://www.googleapis.com/drive/v3/files/{valid_fid}?fields=modifiedTime");
-    let resp = drive_get_with_refresh(state, &client, &url, &mut token)
+    if let Some(fid) = cfg.google_drive_file_id.as_deref() {
+        let valid_fid = crate::net_security::validate_url_path_segment("drive_file_id", fid).ok()?;
+        let url = format!("https://www.googleapis.com/drive/v3/files/{valid_fid}?fields=modifiedTime");
+        let resp = drive_get_with_refresh(state, &client, &url, &mut token)
+            .await
+            .ok()?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            crate::account_sync::invalidate_google_drive_vault_token(
+                state,
+                "Google Drive idle check returned HTTP 401 Unauthorized after token refresh",
+            );
+            return None;
+        }
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes =
+            crate::net_security::read_bounded_response_bytes(resp, MAX_DRIVE_LIST_JSON_BYTES)
+                .await
+                .ok()?;
+        let val = serde_json::from_slice::<Value>(&bytes).ok()?;
+        return val
+            .get("modifiedTime")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+    }
+
+    // No cached file_id yet: probe appDataFolder listing so we both discover any existing remote
+    // bundle's modifiedTime AND detect HTTP 401 token expiration during idle checks.
+    let list_url = format!(
+        "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27{GOOGLE_DRIVE_BUNDLE_NAME}%27&orderBy=modifiedTime%20desc&fields=files(id,modifiedTime)&pageSize=1"
+    );
+    let resp = drive_get_with_refresh(state, &client, &list_url, &mut token)
         .await
         .ok()?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         crate::account_sync::invalidate_google_drive_vault_token(
             state,
-            "Google Drive idle check returned HTTP 401 Unauthorized after token refresh",
+            "Google Drive idle list check returned HTTP 401 Unauthorized after token refresh",
         );
         return None;
     }
@@ -2055,7 +2125,7 @@ async fn fetch_google_drive_modified_time(
             .await
             .ok()?;
     let val = serde_json::from_slice::<Value>(&bytes).ok()?;
-    val.get("modifiedTime")
+    val.pointer("/files/0/modifiedTime")
         .and_then(|v| v.as_str())
         .map(String::from)
 }
@@ -2333,11 +2403,18 @@ pub async fn api_storage_migrate(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
 
     let sync_message = if req.sync_now {
-        Some(
-            execute_storage_sync(&state, &mut cfg)
-                .await
-                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?,
-        )
+        Some(execute_storage_sync(&state, &mut cfg).await.map_err(|e| {
+            let expired = is_google_drive_session_expired_error(&e);
+            let status = if expired {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(json!({ "ok": false, "session_expired": expired, "error": e })),
+            )
+        })?)
     } else {
         None
     };
@@ -2379,7 +2456,18 @@ pub async fn api_storage_restore(
     let (projects, tasks, infras) = if cfg.backend == StorageBackendKind::GoogleDrive {
         restore_from_google_drive(&state, &cfg)
             .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?
+            .map_err(|e| {
+                let expired = is_google_drive_session_expired_error(&e);
+                let status = if expired {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                (
+                    status,
+                    Json(json!({ "ok": false, "session_expired": expired, "error": e })),
+                )
+            })?
     } else if cfg.backend == StorageBackendKind::HomelabPeer {
         let _ = run_homelab_peer_sync(&state, &cfg)
             .await
@@ -3137,6 +3225,46 @@ mod tests {
                 .unwrap()
                 .content,
             "# Newer Remote"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn record_google_drive_session_expired_status_only_marks_drive_backend() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-drive-exp-status-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Local backend stays untouched
+        record_google_drive_session_expired_status(&state, "expired");
+        assert!(get_storage_config(&state).last_sync_status.is_none());
+
+        // Google Drive backend records the session-expired status
+        let mut drive_cfg = get_storage_config(&state);
+        drive_cfg.backend = StorageBackendKind::GoogleDrive;
+        drive_cfg.auto_sync_enabled = true;
+        state
+            .store
+            .set_system_setting(STORAGE_SETTING_KEY, &drive_cfg)
+            .unwrap();
+
+        record_google_drive_session_expired_status(&state, "Google Drive returned 401");
+        let updated = get_storage_config(&state);
+        assert!(
+            updated
+                .last_sync_status
+                .as_deref()
+                .is_some_and(is_google_drive_session_expired_error)
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
