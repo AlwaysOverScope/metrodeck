@@ -172,7 +172,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(
-            tauri::plugin::Builder::new("metrodeck-nav-guard")
+            tauri::plugin::Builder::<_, ()>::new("metrodeck-nav-guard")
                 .on_navigation(|_webview, url| is_allowed_webview_navigation(url))
                 .build(),
         )
