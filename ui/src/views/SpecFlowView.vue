@@ -14,7 +14,8 @@ import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import AeTmuxTerminal from '@/components/AeTmuxTerminal.vue';
-import type { AgentRuntime, DecideApprovalRequest } from '@/types/protocol';
+import type { AgentRuntime, DecideApprovalRequest, NoteTreeEntry } from '@/types/protocol';
+import { formatFolderSelectLabel, isInvalidFolderDropTarget, parentFolderOf } from '@/utils/folderTree';
 import type { SpecFlowRoutingPolicy, SpecFlowStatus } from '@/types/specflow';
 import { isAndroidNativeApp } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
@@ -26,7 +27,11 @@ import {
   trailingInterruptDivider,
 } from '@/utils/chatMessage';
 import type { SpecialChatMessage } from '@/utils/specialChatMessages';
-import { copyTextWithToast, openContextMenu } from '@/composables/useContextMenu';
+import {
+  copyTextWithToast,
+  openContextMenu,
+  type ContextMenuItem,
+} from '@/composables/useContextMenu';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import {
@@ -847,10 +852,30 @@ function handleOpenWikilink(targetName: string) {
   }
 }
 
+const moveEntryTarget = ref<NoteTreeEntry | null>(null);
+
+const moveFolderOptions = computed(() => {
+  const entry = moveEntryTarget.value;
+  if (!entry || entry.kind !== 'folder') return folderOptions.value;
+  return folderOptions.value.filter(
+    (f) => f === '' || (f !== entry.rel_path && !f.startsWith(`${entry.rel_path}/`))
+  );
+});
+
+function openMoveEntryModal(entry: NoteTreeEntry) {
+  moveEntryTarget.value = entry;
+  moveTargetFolder.value = parentFolderOf(entry.rel_path);
+  moveModalOpen.value = true;
+}
+
 async function handleMoveConfirm() {
-  if (!activeSpecPath.value) return;
+  const sourcePath = moveEntryTarget.value?.rel_path || activeSpecPath.value;
+  const sourceKind = moveEntryTarget.value?.kind === 'folder' ? 'folder' : 'file';
   moveModalOpen.value = false;
-  await sf.moveSpecToFolder(activeSpecPath.value, moveTargetFolder.value);
+  moveEntryTarget.value = null;
+  if (!sourcePath) return;
+  if (isInvalidFolderDropTarget(sourcePath, sourceKind, moveTargetFolder.value)) return;
+  await sf.moveSpecToFolder(sourcePath, moveTargetFolder.value);
 }
 
 function openShipModal() {
@@ -889,6 +914,15 @@ function handleDeleteActiveSpec() {
     rel_path: activeSpecPath.value,
     name,
     kind: match?.kind === 'folder' ? 'folder' : 'file',
+  };
+}
+
+function handleRequestDeleteEntry(entry: NoteTreeEntry) {
+  deleteSpecError.value = '';
+  pendingDeleteSpec.value = {
+    rel_path: entry.rel_path,
+    name: entry.name,
+    kind: entry.kind === 'folder' ? 'folder' : 'file',
   };
 }
 
@@ -1028,6 +1062,141 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
   sf.state.routing_prefs.policy = policy;
   sf.scheduleSaveState();
 }
+
+async function handleDuplicateEntry(entry: NoteTreeEntry) {
+  await sf.duplicateSpecEntry(entry.rel_path);
+}
+
+async function handleExploreEntry(relPath: string) {
+  await handleSelectSpec(relPath);
+  await sf.runExplore(relPath);
+}
+
+async function handleHistoryEntry(relPath: string) {
+  await handleSelectSpec(relPath);
+  activeDrawer.value = 'history';
+  void sf.fetchHistoryForPath(relPath);
+}
+
+function openTopbarContextMenu(ev: MouseEvent) {
+  if (!activeSpecPath.value) {
+    openEmptyStageContextMenu(ev);
+    return;
+  }
+  const path = activeSpecPath.value;
+  const isBoard = activeIsBoard.value;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'sf-hdr-explore',
+      label: 'Explore Spec with Agents',
+      icon: 'play',
+      action: () => sf.runExplore(path),
+    },
+    {
+      id: 'sf-hdr-history',
+      label: 'Version History',
+      icon: 'info',
+      action: () => toggleDrawer('history'),
+    },
+    {
+      id: 'sf-hdr-context',
+      label: activeSubView.value === 'context' ? (isBoard ? 'Back to Canvas' : 'Back to Note') : 'Open Twin .context',
+      icon: 'split',
+      action: () => {
+        activeSubView.value = activeSubView.value === 'context' ? 'doc' : 'context';
+      },
+    },
+    {
+      id: 'sf-hdr-duplicate',
+      label: isBoard ? 'Duplicate Board' : 'Duplicate Spec',
+      icon: 'copy',
+      separatorBefore: true,
+      action: async () => {
+        await sf.duplicateSpecEntry(path);
+      },
+    },
+    {
+      id: 'sf-hdr-move',
+      label: 'Move to Folder…',
+      icon: 'folder',
+      action: () => {
+        moveEntryTarget.value = null;
+        moveTargetFolder.value = activeBreadcrumb.value.folder;
+        moveModalOpen.value = true;
+      },
+    },
+    {
+      id: 'sf-hdr-copy-path',
+      label: 'Copy Path',
+      icon: 'copy',
+      action: () => copyTextWithToast(path, 'path', app.addToast),
+    },
+  ];
+  if (!isBoard || activeSubView.value === 'context') {
+    items.push({
+      id: 'sf-hdr-raw',
+      label: rawSourceMode.value ? 'Switch to Live Editor' : 'View Raw Markdown',
+      icon: 'code',
+      action: () => {
+        rawSourceMode.value = !rawSourceMode.value;
+      },
+    });
+  }
+  items.push(
+    {
+      id: 'sf-hdr-ship',
+      label: 'Ship & Archive as Contract',
+      icon: 'check',
+      separatorBefore: true,
+      action: () => openShipModal(),
+    },
+    {
+      id: 'sf-hdr-delete',
+      label: isBoard ? 'Delete Board' : 'Delete Spec',
+      icon: 'trash',
+      danger: true,
+      separatorBefore: true,
+      action: () => handleDeleteActiveSpec(),
+    }
+  );
+  openContextMenu(ev, {
+    title: activeBreadcrumb.value.title,
+    subtitle: path,
+    items,
+  });
+}
+
+function openEmptyStageContextMenu(ev: MouseEvent) {
+  openContextMenu(ev, {
+    title: 'SpecFlow',
+    items: [
+      {
+        id: 'sf-empty-new-note',
+        label: 'New Spec Note',
+        icon: 'plus',
+        action: () => {
+          createModal.value = { kind: 'note', folder: '', value: '' };
+        },
+      },
+      {
+        id: 'sf-empty-new-board',
+        label: 'New Spatial Canvas Board',
+        icon: 'plus',
+        action: () => {
+          createModal.value = { kind: 'board', folder: '', value: '' };
+        },
+      },
+      {
+        id: 'sf-empty-new-folder',
+        label: 'New Folder',
+        icon: 'folder',
+        action: () => {
+          createModal.value = { kind: 'folder', folder: '', value: '' };
+        },
+      },
+    ],
+  });
+}
 </script>
 
 <template>
@@ -1050,9 +1219,14 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
         @select-spec-activity="handleSelectSpecActivity"
         @select-agent="handleSelectAgent"
         @open-quick-ask="quickAskOpen = true"
-        @open-new-note="(folder) => (createModal = { kind: 'note', folder, value: '' })"
-        @open-new-board="(folder) => (createModal = { kind: 'board', folder, value: '' })"
-        @open-new-folder="(folder) => (createModal = { kind: 'folder', folder, value: '' })"
+        @open-new-note="(folder) => (createModal = { kind: 'note', folder: folder ?? '', value: '' })"
+        @open-new-board="(folder) => (createModal = { kind: 'board', folder: folder ?? '', value: '' })"
+        @open-new-folder="(folder) => (createModal = { kind: 'folder', folder: folder ?? '', value: '' })"
+        @move-entry="openMoveEntryModal"
+        @delete-entry="handleRequestDeleteEntry"
+        @duplicate-entry="handleDuplicateEntry"
+        @explore-entry="handleExploreEntry"
+        @history-entry="handleHistoryEntry"
         @open-new-agent="openNewAgentModal"
         @toggle-drawer="toggleDrawer"
       />
@@ -1184,7 +1358,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
         <!-- STANDARD SPEC / CANVAS / ACTIVITY STAGE -->
         <template v-else>
           <!-- Opinionated Minimal Top Bar -->
-          <header class="sf-topbar">
+          <header class="sf-topbar" @contextmenu="openTopbarContextMenu">
             <div class="sf-topbar__left">
               <button
                 type="button"
@@ -1455,6 +1629,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                     class="sf-pop-item"
                     @click="
                       overflowOpen = false;
+                      moveEntryTarget = null;
                       moveTargetFolder = activeBreadcrumb.folder;
                       moveModalOpen = true;
                     "
@@ -1558,7 +1733,11 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
 
           <!-- MAIN DOCUMENT / CANVAS / ACTIVITY CONTENT -->
           <div class="sf-stage-body">
-            <div v-if="!activeSpecPath" class="sf-empty-stage">
+            <div
+              v-if="!activeSpecPath"
+              class="sf-empty-stage"
+              @contextmenu="openEmptyStageContextMenu"
+            >
               <h2>SpecFlow</h2>
               <p>
                 Write living specs and spatial boards. Click <strong>Explore</strong> to verify your diff with deterministic tests across your connected team.
@@ -1627,10 +1806,15 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                 :comments="[]"
                 :active-comment-id="null"
                 :comments-enabled="false"
+                :is-context-view="true"
                 @update:model-value="sf.updateActiveContext"
                 @send-bottom-prompt="handleBottomNotePrompt"
                 @open-wikilink="handleOpenWikilink"
                 @dispatch-selection="handleCanvasDispatch"
+                @toggle-raw-mode="rawSourceMode = !rawSourceMode"
+                @open-history="toggleDrawer('history')"
+                @toggle-context="activeSubView = 'doc'"
+                @run-explore="handleExplore"
               />
             </div>
 
@@ -1666,6 +1850,10 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
               @send-bottom-prompt="handleBottomNotePrompt"
               @open-wikilink="handleOpenWikilink"
               @dispatch-selection="handleCanvasDispatch"
+              @toggle-raw-mode="rawSourceMode = !rawSourceMode"
+              @open-history="toggleDrawer('history')"
+              @toggle-context="activeSubView = 'context'"
+              @run-explore="handleExplore"
             />
           </div>
         </template>
@@ -2342,6 +2530,18 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
           </strong>
           <button type="button" class="sf-icon-square" @click="createModal = null">×</button>
         </div>
+        <label v-if="createModal.kind !== 'comment'" class="sf-field">
+          <span>Parent Folder</span>
+          <select
+            :value="createModal.folder ?? ''"
+            class="sf-select"
+            @change="createModal.folder = ($event.target as HTMLSelectElement).value || null"
+          >
+            <option v-for="f in folderOptions" :key="f" :value="f">
+              {{ formatFolderSelectLabel(f) }}
+            </option>
+          </select>
+        </label>
         <input
           v-model="createModal.value"
           type="text"
@@ -2351,7 +2551,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
             createModal.kind === 'comment'
               ? 'Ask the team a question about this spec…'
               : createModal.kind === 'folder'
-                ? 'Folder name (e.g. Mobile)'
+                ? 'Folder name or nested path (e.g. Mobile/Auth)'
                 : 'Title (e.g. Auth-Session-Refresh)'
           "
         />
@@ -2368,12 +2568,14 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
     <div v-if="moveModalOpen" class="sf-modal-overlay" @click.self="moveModalOpen = false">
       <form class="sf-modal" @submit.prevent="handleMoveConfirm">
         <div class="sf-modal__head">
-          <strong>Move Spec to Folder</strong>
+          <strong>
+            {{ moveEntryTarget?.kind === 'folder' ? 'Move Folder' : 'Move to Folder' }}
+          </strong>
           <button type="button" class="sf-icon-square" @click="moveModalOpen = false">×</button>
         </div>
         <select v-model="moveTargetFolder" class="sf-select">
-          <option v-for="f in folderOptions" :key="f" :value="f">
-            {{ f || '(Root)' }}
+          <option v-for="f in moveFolderOptions" :key="f" :value="f">
+            {{ formatFolderSelectLabel(f) }}
           </option>
         </select>
         <div class="sf-modal__foot">
