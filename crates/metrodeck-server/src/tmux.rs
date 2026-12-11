@@ -156,8 +156,29 @@ fn configured_tmux_sessions_cache() -> &'static std::sync::Mutex<HashSet<String>
     CONFIGURED.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
 }
 
+fn tmux_session_created_at_cache() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
+    static CREATED_AT: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CREATED_AT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn record_tmux_session_created(session_name: &str) {
+    if let Ok(mut guard) = tmux_session_created_at_cache().lock() {
+        guard.insert(session_name.to_string(), Instant::now());
+    }
+}
+
+fn tmux_session_age(session_name: &str) -> Option<std::time::Duration> {
+    tmux_session_created_at_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(session_name).map(|ts| ts.elapsed()))
+}
+
 fn mark_tmux_session_unconfigured(session_name: &str) {
     if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
+        guard.remove(session_name);
+    }
+    if let Ok(mut guard) = tmux_session_created_at_cache().lock() {
         guard.remove(session_name);
     }
 }
@@ -286,7 +307,7 @@ fn tmux_send_lock(agent_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-fn pane_looks_ready_for_input(pane: &str) -> bool {
+fn pane_looks_ready_for_input_for_runtime(pane: &str, runtime: &AgentRuntime) -> bool {
     let non_empty: Vec<&str> = pane
         .lines()
         .map(str::trim)
@@ -295,6 +316,10 @@ fn pane_looks_ready_for_input(pane: &str) -> bool {
     if non_empty.is_empty() {
         return false;
     }
+    let pane_lower = pane.to_ascii_lowercase();
+    let allow_shell_prompt = matches!(runtime, AgentRuntime::Custom(_))
+        || pane_lower.contains("not signed in")
+        || pane_lower.contains("not found on your windows path");
     let tail_start = non_empty.len().saturating_sub(14);
     for line in &non_empty[tail_start..] {
         let lower = line.to_ascii_lowercase();
@@ -304,20 +329,76 @@ fn pane_looks_ready_for_input(pane: &str) -> bool {
             || line.starts_with("❯ ")
             || line.starts_with("› ")
             || line.starts_with("> ")
-            || line.ends_with("$ ")
-            || line.ends_with("$")
-            || line.ends_with("% ")
-            || (line.starts_with("PS ") && line.ends_with('>'))
             || lower.contains("? for shortcuts")
             || lower.contains("shift+tab to cycle")
             || lower.contains("type your message")
             || lower.contains("ask anything")
+            || lower.contains("ask codex")
+            || lower.contains("send a message")
+            || lower.contains("use /skills")
+            || lower.contains("context left")
             || lower.contains("try \"")
+            || lower.contains("bypass permissions on")
+            || lower.contains("accept edits on")
+            || lower.contains("auto mode on")
+        {
+            return true;
+        }
+        if allow_shell_prompt
+            && (line.ends_with("$ ")
+                || line.ends_with('$')
+                || line.ends_with("% ")
+                || (line.starts_with("PS ") && line.ends_with('>')))
         {
             return true;
         }
     }
     false
+}
+
+fn pane_looks_ready_for_input(pane: &str) -> bool {
+    pane_looks_ready_for_input_for_runtime(pane, &AgentRuntime::Custom("shell".into()))
+}
+
+/// Decide whether `send_prompt_to_tmux` must wait for the interactive TUI prompt to mount before
+/// pasting keystrokes. Waiting is required not only when *this* call created the tmux session,
+/// but also when a background pre-warmer (`/tmux/ensure` or `/tmux/ws`) created it seconds
+/// earlier and the CLI TUI (Claude/AGY/Codex + MCP startup) is still booting up.
+fn should_wait_for_tui_ready(
+    created: bool,
+    initial_pane: &str,
+    runtime: &AgentRuntime,
+) -> bool {
+    if created {
+        return true;
+    }
+    if pane_shows_claude_yolo_accept_dialog(initial_pane) {
+        return true;
+    }
+    if pane_looks_ready_for_input_for_runtime(initial_pane, runtime) {
+        return false;
+    }
+    if crate::engine::pane_looks_busy(initial_pane) {
+        return false;
+    }
+    if detect_interactive_prompt_in_pane(initial_pane).is_some() {
+        return false;
+    }
+    true
+}
+
+fn recent_creation_settle_ms(
+    waited_for_ready: bool,
+    ready: bool,
+    session_age: Option<std::time::Duration>,
+) -> u64 {
+    if waited_for_ready {
+        if ready { 450 } else { 800 }
+    } else if session_age.is_some_and(|age| age < std::time::Duration::from_secs(4)) {
+        350
+    } else {
+        0
+    }
 }
 
 /// Isolate lines belonging to the active bottom TUI input box (ignoring historical scrollback
@@ -716,12 +797,36 @@ pub async fn send_prompt_to_tmux(
 
     let (session_name, created) = ensure_tmux_session(state, agent_id).await?;
     let exact_target = exact_tmux_pane_target(&session_name);
+    let session_age = tmux_session_age(&session_name);
 
-    if created {
+    let initial_pane = if created {
+        String::new()
+    } else {
+        capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
+            .await
+            .unwrap_or_default()
+    };
+
+    let waited_for_ready = should_wait_for_tui_ready(created, &initial_pane, &runtime);
+    let mut ready = !waited_for_ready;
+    if waited_for_ready {
         // Wait for freshly launched Claude Code / AGY / Codex TUI (including MCP startup)
-        // to print its interactive prompt before pasting anything.
-        let mut ready = false;
-        for _ in 0..48 {
+        // to print its interactive prompt before pasting anything — even when a background
+        // `/tmux/ensure` pre-warm created the tmux session moments before this prompt arrived.
+        if !initial_pane.is_empty()
+            && yolo_enabled
+            && matches!(runtime, AgentRuntime::Claude)
+        {
+            let _ = maybe_accept_claude_yolo_dialog(
+                &session_name,
+                &exact_target,
+                exec_target,
+                exec_distro.as_deref(),
+                &initial_pane,
+            )
+            .await;
+        }
+        for _ in 0..80 {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             if let Ok(pane) =
                 capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
@@ -739,14 +844,23 @@ pub async fn send_prompt_to_tmux(
                 {
                     continue;
                 }
-                if pane_looks_ready_for_input(&pane) {
+                if pane_looks_ready_for_input_for_runtime(&pane, &runtime) {
+                    ready = true;
+                    break;
+                }
+                if !created && crate::engine::pane_looks_busy(&pane) {
                     ready = true;
                     break;
                 }
             }
         }
-        // Extra settle beat after prompt first renders so Ink's input listener is attached.
-        tokio::time::sleep(std::time::Duration::from_millis(if ready { 400 } else { 800 })).await;
+    }
+
+    // Extra settle beat after a freshly mounted TUI prompt first renders so Ink's stdin
+    // listener is guaranteed attached before any text or Enter keystroke is pasted.
+    let settle_ms = recent_creation_settle_ms(waited_for_ready, ready, session_age);
+    if settle_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
     }
 
     let before = capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
@@ -1020,6 +1134,58 @@ mod tests {
         assert_eq!(exact_tmux_pane_target("ae-orch-1"), "=ae-orch-1:");
         assert_eq!(exact_tmux_pane_target("=ae-orch-1"), "=ae-orch-1:");
         assert_eq!(exact_tmux_pane_target("=ae-orch-1:"), "=ae-orch-1:");
+
+        // Regression: when `/tmux/ensure` pre-warmed a tmux session 1s before `send_prompt_to_tmux`,
+        // `created` is `false` even though the pane is still blank or booting up.
+        assert!(should_wait_for_tui_ready(false, "", &AgentRuntime::Claude));
+        assert!(should_wait_for_tui_ready(
+            false,
+            "Loading MCP servers...",
+            &AgentRuntime::Claude
+        ));
+        assert!(should_wait_for_tui_ready(
+            false,
+            "Cost: $0.00",
+            &AgentRuntime::Claude
+        ));
+        assert!(should_wait_for_tui_ready(
+            false,
+            "WARNING: Claude Code running in Bypass Permissions mode\n  1. No, exit\n  2. Yes, I accept",
+            &AgentRuntime::Claude
+        ));
+        // Already-mounted idle prompt skips waiting (unless newly created with tiny settle beat)
+        assert!(!should_wait_for_tui_ready(
+            false,
+            "Claude Code v2\n────────\n❯ \n? for shortcuts",
+            &AgentRuntime::Claude
+        ));
+        assert!(!should_wait_for_tui_ready(
+            false,
+            "OpenAI Codex\n› \ncontext left",
+            &AgentRuntime::Codex
+        ));
+        // Actively busy session does NOT stall waiting for an idle prompt
+        assert!(!should_wait_for_tui_ready(
+            false,
+            "✻ Thinking… (esc to interrupt)",
+            &AgentRuntime::Claude
+        ));
+        // Custom shell runtime still recognizes `$` prompts immediately
+        assert!(!should_wait_for_tui_ready(
+            false,
+            "user@host:~/repo$",
+            &AgentRuntime::Custom("bash".into())
+        ));
+        // Freshly created session (< 4s old) still gets a short Ink mount settle beat even if `❯` just painted
+        assert_eq!(
+            recent_creation_settle_ms(false, true, Some(std::time::Duration::from_millis(800))),
+            350
+        );
+        assert_eq!(
+            recent_creation_settle_ms(false, true, Some(std::time::Duration::from_secs(12))),
+            0
+        );
+        assert_eq!(recent_creation_settle_ms(true, true, None), 450);
     }
 
     #[test]
@@ -3158,6 +3324,10 @@ pub async fn ensure_tmux_session_detailed(
         }
         return Err(format!("tmux new-session failed: {stderr}"));
     }
+
+    // Record creation timestamp so prompts arriving seconds after a background `/tmux/ensure`
+    // pre-warm still wait for the TUI's input listener to mount cleanly.
+    record_tmux_session_created(&sess_name);
 
     // Configure sleek Clawtree-style embedded tmux options in a single batched invocation
     configure_tmux_session_options(&sess_name, exec_target, exec_distro, true).await;
