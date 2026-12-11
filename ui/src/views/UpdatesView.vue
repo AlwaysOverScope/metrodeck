@@ -7,7 +7,12 @@ import { isTauriRuntime, restartDesktopApp, restartLocalDaemon } from '@/service
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import { safeHttpUrl } from '@/utils/urlSafety';
-import { isUpdateJobInProgress, planUpdateExecution, updateAction } from '@/utils/updateAction';
+import {
+  isUpdateJobInProgress,
+  planUpdateExecution,
+  shouldRefreshDaemonBeforeDesktopUpdate,
+  updateAction,
+} from '@/utils/updateAction';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 import type { UpdateChannel } from '@/types/protocol';
 
@@ -469,15 +474,37 @@ async function handleApplyUpdate() {
   // Covers the whole apply → restart chain, not just the restart: an update that completes and
   // auto-restarts should be silent throughout, and the screen belongs to the session AFTER it.
   app.beginUpdateRestart();
+
+  // If Desktop discovered a newer release before the connected daemon's cached `last_check`
+  // refreshed, force the daemon to check GitHub first so pressing Update upgrades the daemon
+  // BEFORE replacing/relaunching the Desktop UI.
+  if (
+    shouldRefreshDaemonBeforeDesktopUpdate({
+      daemonVersion: info.value?.version,
+      daemonUpdateAvailable: app.daemonUpdateAvailable,
+      desktopAvailableVersion: desktopCheck.value?.available_version,
+      isBranchChannel: isBranchChannel.value,
+    })
+  ) {
+    applyingUpdate.value = true;
+    await app.syncDaemonUpdateCheck();
+    if (app.daemonRestartRequired) {
+      applyingUpdate.value = false;
+      await handleRestartDaemon();
+      return;
+    }
+  }
+
   const plan = planUpdateExecution({
     daemonUpdateAvailable: app.daemonUpdateAvailable,
     desktopUpdateAvailable: app.desktopUpdateAvailable,
     isBranchChannel: isBranchChannel.value,
   });
 
-  // If the connected daemon (e.g. homelab) is already on the latest version and only the
-  // Desktop App lags behind, download, SHA-256 verify, and install the Desktop App directly.
+  // If the connected daemon (e.g. homelab) is genuinely already on the latest version and only
+  // the Desktop App lags behind, download, SHA-256 verify, and install the Desktop App directly.
   if (!plan.updateDaemon && plan.updateDesktop) {
+    applyingUpdate.value = false;
     await handleInstallDesktopAppUpdate();
     return;
   }

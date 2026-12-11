@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   isUpdateJobInProgress,
   planUpdateExecution,
+  shouldRefreshDaemonBeforeDesktopUpdate,
   updateAction,
   UPDATE_JOB_IN_PROGRESS_STATES,
 } from '../src/utils/updateAction.ts';
@@ -151,5 +152,48 @@ test('planUpdateExecution coordinates daemon + desktop updates and excludes desk
       isBranchChannel: true,
     }),
     { updateDaemon: true, updateDesktop: false }
+  );
+});
+
+test('shouldRefreshDaemonBeforeDesktopUpdate catches stale daemon cache before Desktop-only update', () => {
+  // Desktop saw app-v0.2.21 live from GitHub while homelab daemon (0.2.20) still had a stale cache.
+  assert.equal(
+    shouldRefreshDaemonBeforeDesktopUpdate({
+      daemonVersion: '0.2.20',
+      daemonUpdateAvailable: false,
+      desktopAvailableVersion: '0.2.21',
+      isBranchChannel: false,
+    }),
+    true
+  );
+  // Daemon already knows about the update: no extra refresh needed.
+  assert.equal(
+    shouldRefreshDaemonBeforeDesktopUpdate({
+      daemonVersion: '0.2.20',
+      daemonUpdateAvailable: true,
+      desktopAvailableVersion: '0.2.21',
+      isBranchChannel: false,
+    }),
+    false
+  );
+  // Daemon is genuinely already on 0.2.21 while Desktop lags on 0.2.20: Desktop-only update is right.
+  assert.equal(
+    shouldRefreshDaemonBeforeDesktopUpdate({
+      daemonVersion: '0.2.21',
+      daemonUpdateAvailable: false,
+      desktopAvailableVersion: '0.2.21',
+      isBranchChannel: false,
+    }),
+    false
+  );
+  // Branch channel never runs Alpha Desktop release updates.
+  assert.equal(
+    shouldRefreshDaemonBeforeDesktopUpdate({
+      daemonVersion: '0.2.20',
+      daemonUpdateAvailable: false,
+      desktopAvailableVersion: '0.2.21',
+      isBranchChannel: true,
+    }),
+    false
   );
 });
