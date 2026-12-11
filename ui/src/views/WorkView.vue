@@ -50,6 +50,7 @@ import {
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import { compareSessionStatus } from '@/utils/sessionOrder';
 import { nextNearBottomState } from '@/utils/chatScroll';
+import { backgroundWorkBadge } from '@/utils/backgroundWorkBadge';
 import {
   canStartRecall,
   clampRecallCursor,
@@ -6976,6 +6977,48 @@ const awaitingBackgroundCount = computed(() => {
   return id ? (bgActivityByAgent[id]?.active_count ?? 0) : 0;
 });
 
+/**
+ * Background work to mention while the agent's own turn is still running.
+ *
+ * `null` when there is nothing to say, or when the session is already in the deep
+ * `waiting_on_subagents` state whose label says it in full.
+ */
+const activeSessionBackgroundBadge = computed(() =>
+  backgroundWorkBadge({
+    activeCount: awaitingBackgroundCount.value,
+    awaitingBackground: isSessionAwaitingBackgroundWork.value,
+  })
+);
+
+/**
+ * Keep the background count fresh while a turn runs.
+ *
+ * The status-change watcher below fetches once, at the moment the session becomes `working` —
+ * which is BEFORE the agent has spawned anything. So a shell or subagent launched mid-turn was
+ * invisible for the rest of the turn, which is exactly the stretch that reads as dead air.
+ *
+ * Only the session being looked at, and only while it is working: the server side of this walks
+ * tmux panes, `/proc` and the subagent transcripts, so it is not something to ask about every
+ * session on a timer.
+ */
+let bgDuringTurnTimer: ReturnType<typeof setInterval> | null = null;
+if (typeof window !== 'undefined') {
+  bgDuringTurnTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!isWorkViewActive.value || workMode.value !== 'chat') return;
+    if (!isSessionActivelyWorking.value) return;
+    const id = activeSession.value?.entityId;
+    if (id) void fetchBackgroundActivity(id);
+  }, 5000);
+}
+
+onUnmounted(() => {
+  if (bgDuringTurnTimer !== null) {
+    clearInterval(bgDuringTurnTimer);
+    bgDuringTurnTimer = null;
+  }
+});
+
 function statusDotClass(st: ClawtreeStatus, completed = false) {
   if (st === 'needs_input') return 'sdot--amber sdot--pulse';
   if (st === 'working') return 'sdot--blue sdot--working';
@@ -11043,6 +11086,16 @@ async function quickApproveSessionReview(approvalId: string) {
                 </code>
                 <span class="t3-working-dots" aria-hidden="true"><i /><i /><i /></span>
               </span>
+              <button
+                v-if="activeSessionBackgroundBadge && activeSession.entityId"
+                type="button"
+                class="t3-bg-badge"
+                :title="`Show background shells & subagents (${activeSessionBackgroundBadge})`"
+                @click="showBgPanel = true; void fetchBackgroundActivity(activeSession.entityId, false)"
+              >
+                <span class="sdot sdot--violet sdot--pulse" />
+                <span>{{ activeSessionBackgroundBadge }}</span>
+              </button>
               <button
                 v-if="activeSession.entityId && !isSessionAwaitingBackgroundWork"
                 type="button"
@@ -15705,6 +15758,29 @@ async function quickApproveSessionReview(approvalId: string) {
  * (`translateY` and `opacity`, no layout) and are hidden from assistive tech, which still
  * reads "<runtime> is working".
  */
+/*
+ * Subordinate to the working label on purpose: the agent IS working, and this is extra context
+ * about work it launched and moved past — not a competing status.
+ */
+.t3-bg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 2px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-violet-border, rgba(139, 125, 255, 0.3));
+  background: var(--ae-violet-bg, rgba(139, 125, 255, 0.1));
+  color: var(--ae-violet-fg, #a78bfa);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.t3-bg-badge:hover {
+  border-color: var(--ae-violet-fg, #a78bfa);
+}
+
 .t3-working-dots {
   display: inline-flex;
   align-items: flex-end;
