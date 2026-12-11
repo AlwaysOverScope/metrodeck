@@ -397,6 +397,85 @@ export function sanitizeMermaidSvg(rawSvg: string): string {
   return sanitizeMermaidSvgFallback(rawSvg);
 }
 
+export interface MermaidSvgDimensions {
+  width: number;
+  height: number;
+}
+
+/**
+ * Extract intrinsic pixel dimensions of a Mermaid-rendered SVG from its `viewBox`
+ * (or numeric `width`/`height` attributes when `viewBox` is absent).
+ */
+export function extractMermaidSvgDimensions(svg: string): MermaidSvgDimensions | null {
+  if (!svg) return null;
+  const openTagMatch = svg.match(/<svg\b[^>]*>/i);
+  if (!openTagMatch) return null;
+  const tag = openTagMatch[0];
+
+  const vbMatch = tag.match(/\bviewBox\s*=\s*["']([^"']+)["']/i);
+  if (vbMatch) {
+    const parts = vbMatch[1]
+      .trim()
+      .split(/[\s,]+/)
+      .map((p) => Number(p));
+    if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3]) && parts[2] > 0 && parts[3] > 0) {
+      return {
+        width: Math.round(parts[2] * 100) / 100,
+        height: Math.round(parts[3] * 100) / 100,
+      };
+    }
+  }
+
+  const wMatch = tag.match(/\bwidth\s*=\s*["']\s*([0-9.]+)(?:px)?\s*["']/i);
+  const hMatch = tag.match(/\bheight\s*=\s*["']\s*([0-9.]+)(?:px)?\s*["']/i);
+  if (wMatch && hMatch) {
+    const w = Number(wMatch[1]);
+    const h = Number(hMatch[1]);
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return { width: Math.round(w * 100) / 100, height: Math.round(h * 100) / 100 };
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalize Mermaid's root `<svg>` tag so zooming & resizing work smoothly everywhere:
+ * - Removes Mermaid's inline `max-width: Npx` cap (which otherwise blocks scaling up in modals/canvas).
+ * - Replaces `width="100%"` with concrete pixel `width`/`height` from `viewBox` so flex/pan containers
+ *   never collapse and zooming changes real rendered dimensions predictably.
+ */
+export function normalizeMermaidSvgForScaling(svg: string): string {
+  if (!svg) return '';
+  const dims = extractMermaidSvgDimensions(svg);
+  return svg.replace(/<svg\b[^>]*>/i, (openTag) => {
+    let next = openTag.replace(/\bstyle\s*=\s*(["'])([\s\S]*?)\1/i, (_m, quote: string, body: string) => {
+      const cleaned = body
+        .replace(/(?:^|;)\s*max-width\s*:[^;]*(?=;|$)/gi, '')
+        .replace(/^\s*;\s*|\s*;\s*$/g, '')
+        .trim();
+      return cleaned ? `style=${quote}${cleaned}${quote}` : '';
+    });
+
+    if (dims) {
+      if (/\bwidth\s*=\s*["'][^"']*["']/i.test(next)) {
+        next = next.replace(/\bwidth\s*=\s*["'][^"']*["']/i, `width="${dims.width}"`);
+      } else {
+        next = next.replace(/<svg\b/i, `<svg width="${dims.width}"`);
+      }
+      if (/\bheight\s*=\s*["'][^"']*["']/i.test(next)) {
+        next = next.replace(/\bheight\s*=\s*["'][^"']*["']/i, `height="${dims.height}"`);
+      } else {
+        next = next.replace(/<svg\b/i, `<svg height="${dims.height}"`);
+      }
+    }
+
+    if (!/\bpreserveAspectRatio\s*=/i.test(next)) {
+      next = next.replace(/>$/, ' preserveAspectRatio="xMidYMid meet">');
+    }
+    return next;
+  });
+}
+
 export type MermaidRenderResult =
   | { ok: true; svg: string }
   | { ok: false; error: string };
@@ -540,11 +619,12 @@ export async function renderMermaidToSvg(
           }, MERMAID_RENDER_TIMEOUT_MS);
         });
         const { svg } = await Promise.race([renderPromise, timeoutPromise]);
-        const cleanSvg = sanitizeMermaidSvg(svg);
-        if (!cleanSvg) {
+        const sanitizedSvg = sanitizeMermaidSvg(svg);
+        if (!sanitizedSvg) {
           resolveResult({ ok: false, error: 'Mermaid diagram produced empty or invalid SVG output' });
           return;
         }
+        const cleanSvg = normalizeMermaidSvgForScaling(sanitizedSvg);
         if (svgCache.size >= SVG_CACHE_MAX) {
           const oldestKey = svgCache.keys().next().value;
           if (oldestKey !== undefined) svgCache.delete(oldestKey);
