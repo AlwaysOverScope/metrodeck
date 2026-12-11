@@ -345,3 +345,41 @@ export function nextNearBottomState(input: NearBottomInput): NearBottomState {
     viewportResized: false,
   };
 }
+
+/** How close to the top counts as "reading into the history". */
+export const AUTO_LOAD_OLDER_PX = 110;
+
+export interface AutoLoadOlderInput {
+  /** Current `scrollTop` of the stream. */
+  scrollTop: number;
+  /** From [`nextNearBottomState`] — a resize carries no reading intent. */
+  viewportResized: boolean;
+  /** Pinned to the latest turn, so the reader is not looking at history at all. */
+  nearBottom: boolean;
+  /** There is an older page to fetch. */
+  hasMore: boolean;
+  /** A page request is already out. */
+  alreadyLoading: boolean;
+  /** The whole transcript is (re)loading, so pagination indices are in flux. */
+  transcriptLoading: boolean;
+  /**
+   * A finger is down on the stream. Prepending a page mid-drag cannot be anchored — the loader
+   * skips its anchor while touching — so the content would slide under the reader.
+   */
+  isTouching: boolean;
+}
+
+/**
+ * Whether a scroll event should pull in the previous page of transcript history.
+ *
+ * This lived inline in the scroll handler, below an early return taken whenever the reader scrolls
+ * up — which is the only way to reach the top of the stream. So it effectively never ran, and
+ * history only ever loaded from the explicit button. The predicate is out here so the condition
+ * that was silently dead can be stated once and tested.
+ */
+export function shouldAutoLoadOlderHistory(input: AutoLoadOlderInput): boolean {
+  if (input.viewportResized || input.isTouching) return false;
+  if (!input.hasMore || input.alreadyLoading || input.transcriptLoading) return false;
+  if (input.nearBottom) return false;
+  return input.scrollTop < AUTO_LOAD_OLDER_PX;
+}
