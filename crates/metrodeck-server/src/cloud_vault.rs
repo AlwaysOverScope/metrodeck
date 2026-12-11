@@ -48,6 +48,10 @@ use crate::storage_sync::{
 
 const CLOUD_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_IN_MEMORY_VERSIONS_PER_NOTE: usize = 50;
+pub(crate) const MAX_NOTE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_NOTES_TOTAL: usize = 5_000;
+pub(crate) const MAX_FOLDERS_TOTAL: usize = 2_000;
+pub(crate) const MAX_VERSION_HISTORY_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const GLOBAL_PROJECT_KEY: &str = "__global__";
 pub const LEGACY_DISK_MIGRATION_SETTING_KEY: &str = "legacy_disk_notes_migrated_at";
 
@@ -253,6 +257,12 @@ impl CloudVaultProvider for GoogleDriveVaultProvider {
             return Err("No Google Drive OAuth token configured".to_string());
         };
         let bundle_json = serde_json::to_string_pretty(bundle).map_err(|e| e.to_string())?;
+        if bundle_json.len() > MAX_DRIVE_BUNDLE_JSON_BYTES {
+            return Err(format!(
+                "sync bundle size ({} bytes) exceeds maximum allowed size ({MAX_DRIVE_BUNDLE_JSON_BYTES} bytes)",
+                bundle_json.len()
+            ));
+        }
         scan_for_secrets(&bundle_json)?;
 
         let client =
@@ -333,8 +343,15 @@ impl CloudVaultProvider for GoogleDriveVaultProvider {
             }
             if resp.status() != reqwest::StatusCode::NOT_FOUND {
                 let st = resp.status();
-                let err_txt = resp.text().await.unwrap_or_default();
-                return Err(format!("Google Drive patch failed (HTTP {st}): {err_txt}"));
+                let err_bytes =
+                    crate::net_security::read_bounded_response_bytes(resp, 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                let err_txt = String::from_utf8_lossy(&err_bytes);
+                return Err(format!(
+                    "Google Drive patch failed (HTTP {st}): {}",
+                    err_txt.trim()
+                ));
             }
         }
 
@@ -387,8 +404,14 @@ impl CloudVaultProvider for GoogleDriveVaultProvider {
         }
         if !resp.status().is_success() {
             let st = resp.status();
-            let err_txt = resp.text().await.unwrap_or_default();
-            return Err(format!("Google Drive create failed (HTTP {st}): {err_txt}"));
+            let err_bytes = crate::net_security::read_bounded_response_bytes(resp, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            let err_txt = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "Google Drive create failed (HTTP {st}): {}",
+                err_txt.trim()
+            ));
         }
         let bytes =
             crate::net_security::read_bounded_response_bytes(resp, MAX_DRIVE_LIST_JSON_BYTES)
@@ -508,16 +531,29 @@ impl CloudVaultManager {
         self.active_provider(state).is_some()
     }
 
-    /// Export current in-memory notes, metadata, and tombstones for inclusion in `SetupSyncBundle`.
-    /// Safe to call from synchronous contexts (uses `try_read` / blocking-free snapshot).
-    pub fn export_snapshot_sync(
+    /// Acquire the exclusive cloud vault write/sync lock (used to serialize note/SpecFlow writes
+    /// with full Google Drive / CloudVault sync cycles).
+    pub(crate) async fn lock_write(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().await
+    }
+
+    /// Record the latest pulled/pushed remote revision in the in-memory snapshot.
+    pub(crate) async fn set_remote_revision(&self, rev: String) {
+        let mut guard = self.snapshot.write().await;
+        guard.remote_revision = Some(rev);
+        guard.last_checked_at = Some(Instant::now());
+    }
+
+    /// Async export of current in-memory notes, metadata, and tombstones for inclusion in
+    /// `SetupSyncBundle` (never returns silently empty maps on lock contention).
+    pub async fn export_snapshot(
         &self,
     ) -> (
         BTreeMap<String, BTreeMap<String, String>>,
         BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
         BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
     ) {
-        let guard = self.snapshot.blocking_read();
+        let guard = self.snapshot.read().await;
         (
             guard.notes.clone(),
             guard.note_meta.clone(),
@@ -525,46 +561,50 @@ impl CloudVaultManager {
         )
     }
 
-    /// Non-blocking export for async contexts or when a tokio runtime is active on the current thread.
-    pub fn export_snapshot_try(
+    /// Fallible non-blocking export for synchronous contexts; returns `Err` on lock contention
+    /// instead of silently returning empty maps that could wipe cloud state.
+    pub fn try_export_snapshot(
         &self,
-    ) -> (
-        BTreeMap<String, BTreeMap<String, String>>,
-        BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
-        BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
-    ) {
-        if let Ok(guard) = self.snapshot.try_read() {
-            return (
-                guard.notes.clone(),
-                guard.note_meta.clone(),
-                guard.note_tombstones.clone(),
-            );
-        }
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+    ) -> Result<
+        (
+            BTreeMap<String, BTreeMap<String, String>>,
+            BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
+            BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
+        ),
+        String,
+    > {
+        let guard = self
+            .snapshot
+            .try_read()
+            .map_err(|_| "cloud vault snapshot lock contended; refusing empty export".to_string())?;
+        Ok((
+            guard.notes.clone(),
+            guard.note_meta.clone(),
+            guard.note_tombstones.clone(),
+        ))
     }
 
-    /// Merge remote bundle notes, timestamps, and tombstones strictly into memory (ZERO disk writes).
-    /// Returns the number of note entries merged or deleted.
-    pub fn merge_remote_notes_in_memory_try(
+    /// Fallible non-blocking merge for synchronous contexts; returns `Err` on lock contention
+    /// instead of silently dropping remote updates.
+    pub fn try_merge_remote_notes_in_memory(
         &self,
         remote_notes: &BTreeMap<String, BTreeMap<String, String>>,
         remote_meta: &BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
         remote_tombstones: &BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
         fallback_exported_at: DateTime<Utc>,
-    ) -> usize {
-        if let Ok(mut guard) = self.snapshot.try_write() {
-            let snap = &mut *guard;
-            return merge_notes_maps(
-                &mut snap.notes,
-                &mut snap.note_meta,
-                &mut snap.note_tombstones,
-                remote_notes,
-                remote_meta,
-                remote_tombstones,
-                fallback_exported_at,
-            );
-        }
-        0
+    ) -> Result<usize, String> {
+        let mut guard = self
+            .snapshot
+            .try_write()
+            .map_err(|_| "cloud vault snapshot lock contended; refusing to drop remote notes".to_string())?;
+        let snap = &mut *guard;
+        Ok(merge_notes_maps_with_versions(
+            snap,
+            remote_notes,
+            remote_meta,
+            remote_tombstones,
+            fallback_exported_at,
+        ))
     }
 
     /// Async merge of remote bundle notes into memory (ZERO disk writes).
@@ -577,10 +617,8 @@ impl CloudVaultManager {
     ) -> usize {
         let mut guard = self.snapshot.write().await;
         let snap = &mut *guard;
-        merge_notes_maps(
-            &mut snap.notes,
-            &mut snap.note_meta,
-            &mut snap.note_tombstones,
+        merge_notes_maps_with_versions(
+            snap,
             remote_notes,
             remote_meta,
             remote_tombstones,
@@ -652,7 +690,7 @@ impl CloudVaultManager {
             &disk_notes,
             &disk_meta,
             &empty_tombstones,
-            Utc::now(),
+            DateTime::UNIX_EPOCH,
         );
         if merged > 0 {
             tracing::info!(
@@ -689,10 +727,8 @@ impl CloudVaultManager {
             if let Some((bundle, pulled_rev)) = provider.pull_bundle(state).await? {
                 let mut guard = self.snapshot.write().await;
                 let snap = &mut *guard;
-                merge_notes_maps(
-                    &mut snap.notes,
-                    &mut snap.note_meta,
-                    &mut snap.note_tombstones,
+                merge_notes_maps_with_versions(
+                    snap,
                     &bundle.notes,
                     &bundle.note_meta,
                     &bundle.note_tombstones,
@@ -724,10 +760,8 @@ impl CloudVaultManager {
             Some((remote, _)) => {
                 let mut guard = self.snapshot.write().await;
                 let snap = &mut *guard;
-                merge_notes_maps(
-                    &mut snap.notes,
-                    &mut snap.note_meta,
-                    &mut snap.note_tombstones,
+                merge_notes_maps_with_versions(
+                    snap,
                     &remote.notes,
                     &remote.note_meta,
                     &remote.note_tombstones,
@@ -735,7 +769,7 @@ impl CloudVaultManager {
                 );
                 remote
             }
-            None => crate::account_sync::build_sync_bundle_pub(state),
+            None => crate::account_sync::build_sync_bundle_pub_async(state).await,
         };
 
         // 2. Attach merged notes, metadata, and tombstones onto the bundle (preserving remote
@@ -748,7 +782,17 @@ impl CloudVaultManager {
             base_bundle.exported_at = Utc::now();
         }
 
-        // 3. Push back to the active cloud provider.
+        // 3. Enforce max bundle size BEFORE uploading so a push can never permanently brick pulls.
+        let serialized_len = serde_json::to_string_pretty(&base_bundle)
+            .map_err(|e| e.to_string())?
+            .len();
+        if serialized_len > MAX_DRIVE_BUNDLE_JSON_BYTES {
+            return Err(format!(
+                "sync bundle size ({serialized_len} bytes) exceeds maximum allowed size ({MAX_DRIVE_BUNDLE_JSON_BYTES} bytes)"
+            ));
+        }
+
+        // 4. Push back to the active cloud provider.
         let new_rev = provider.push_bundle(state, &base_bundle).await?;
         {
             let mut guard = self.snapshot.write().await;
@@ -775,8 +819,8 @@ impl CloudVaultManager {
         state: &AppState,
         project_id: Option<&str>,
     ) -> Result<NotesTreeResponse, String> {
+        let pid_key = validated_project_key(state, project_id)?;
         self.ensure_fresh(state, false).await?;
-        let pid_key = project_key(project_id);
         let root_dir = self.root_label(state, project_id);
 
         let guard = self.snapshot.read().await;
@@ -861,10 +905,13 @@ impl CloudVaultManager {
         project_id: Option<&str>,
         raw_path: &str,
     ) -> Result<NoteFileResponse, String> {
+        let pid_key = validated_project_key(state, project_id)?;
         self.ensure_fresh(state, false).await?;
         let rel = sanitize_rel_path(raw_path, true)?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let pid_key = project_key(project_id);
+        if !is_syncable_notes_rel_path(&rel_str) || rel_str == SPECFLOW_STATE_REL_PATH {
+            return Err("invalid note path".into());
+        }
         let root_dir = self.root_label(state, project_id);
 
         let guard = self.snapshot.read().await;
@@ -922,26 +969,40 @@ impl CloudVaultManager {
         state: &AppState,
         req: &WriteNoteRequest,
     ) -> Result<NoteFileResponse, NoteWriteError> {
+        let pid_key = validated_project_key(state, req.project_id.as_deref())
+            .map_err(NoteWriteError::Other)?;
+        let rel = sanitize_rel_path(&req.path, true).map_err(NoteWriteError::Other)?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !is_syncable_notes_rel_path(&rel_str) || rel_str == SPECFLOW_STATE_REL_PATH {
+            return Err(NoteWriteError::Other("invalid note path".into()));
+        }
+        if req.content.len() > MAX_NOTE_CONTENT_BYTES {
+            return Err(NoteWriteError::Other(format!(
+                "note content exceeds maximum allowed size of {MAX_NOTE_CONTENT_BYTES} bytes"
+            )));
+        }
+        scan_for_secrets(&req.content).map_err(NoteWriteError::Other)?;
+
         let _write_guard = self.write_lock.lock().await;
-        self.ensure_fresh(state, false)
+        self.ensure_fresh(state, true)
             .await
             .map_err(NoteWriteError::Other)?;
 
-        let rel = sanitize_rel_path(&req.path, true).map_err(NoteWriteError::Other)?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        scan_for_secrets(&req.content).map_err(NoteWriteError::Other)?;
-
-        let pid_key = project_key(req.project_id.as_deref());
         let root_dir = self.root_label(state, req.project_id.as_deref());
         let now = Utc::now();
 
-        let (version_count, author_kind, author_label) = {
+        let (prior_snapshot, version_count, author_kind, author_label) = {
             let mut guard = self.snapshot.write().await;
             let prev_content = guard
                 .notes
                 .get(&pid_key)
                 .and_then(|m| m.get(&rel_str))
                 .cloned();
+            if prev_content.is_none() && total_note_count(&guard.notes) >= MAX_NOTES_TOTAL {
+                return Err(NoteWriteError::Other(format!(
+                    "cloud vault note limit ({MAX_NOTES_TOTAL}) reached"
+                )));
+            }
             let current_version = guard
                 .versions
                 .get(&pid_key)
@@ -968,6 +1029,8 @@ impl CloudVaultManager {
                     });
                 }
             }
+
+            let prior_snapshot = guard.clone();
 
             guard
                 .notes
@@ -1028,12 +1091,15 @@ impl CloudVaultManager {
                 let excess = versions_vec.len() - MAX_IN_MEMORY_VERSIONS_PER_NOTE;
                 versions_vec.drain(0..excess);
             }
-            (next_ver, author_kind, author_label)
+            evict_version_history_to_budget(&mut guard.versions, MAX_VERSION_HISTORY_TOTAL_BYTES);
+            (prior_snapshot, next_ver, author_kind, author_label)
         };
 
-        self.flush_to_provider_unlocked(state)
-            .await
-            .map_err(NoteWriteError::Other)?;
+        if let Err(e) = self.flush_to_provider_unlocked(state).await {
+            let mut guard = self.snapshot.write().await;
+            *guard = prior_snapshot;
+            return Err(NoteWriteError::Other(e));
+        }
 
         emit_notes_file_updated(
             state,
@@ -1131,12 +1197,23 @@ impl CloudVaultManager {
         project_id: Option<&str>,
         raw_path: &str,
     ) -> Result<NoteTreeEntry, String> {
+        let pid_key = validated_project_key(state, project_id)?;
         let rel = sanitize_rel_path(raw_path, false)?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let pid_key = project_key(project_id);
+        if rel_str == SPECFLOW_STATE_REL_PATH || rel_str.starts_with('.') {
+            return Err("invalid folder path".into());
+        }
         let root_dir = self.root_label(state, project_id);
         {
             let mut guard = self.snapshot.write().await;
+            let already_exists = guard
+                .folders
+                .get(&pid_key)
+                .map(|fs| fs.contains(&rel_str))
+                .unwrap_or(false);
+            if !already_exists && total_folder_count(&guard.folders) >= MAX_FOLDERS_TOTAL {
+                return Err(format!("cloud vault folder limit ({MAX_FOLDERS_TOTAL}) reached"));
+            }
             guard
                 .folders
                 .entry(pid_key)
@@ -1159,17 +1236,41 @@ impl CloudVaultManager {
         project_id: Option<&str>,
         raw_path: &str,
     ) -> Result<(), String> {
-        let _write_guard = self.write_lock.lock().await;
-        self.ensure_fresh(state, false).await?;
+        let pid_key = validated_project_key(state, project_id)?;
         let rel = sanitize_rel_path(raw_path, false)?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let pid_key = project_key(project_id);
+        if rel_str == SPECFLOW_STATE_REL_PATH || rel_str.starts_with('.') {
+            return Err("invalid delete path".into());
+        }
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_fresh(state, true).await?;
         let now = Utc::now();
 
-        let is_dir;
-        {
+        let prior_snapshot = {
             let mut guard = self.snapshot.write().await;
             let prefix = format!("{}/", rel_str.trim_end_matches('/'));
+            let exact_exists = guard
+                .notes
+                .get(&pid_key)
+                .map(|m| m.contains_key(&rel_str))
+                .unwrap_or(false);
+            let has_nested = guard
+                .notes
+                .get(&pid_key)
+                .map(|m| m.keys().any(|k| k.starts_with(&prefix)))
+                .unwrap_or(false);
+            let folder_existed = guard
+                .folders
+                .get(&pid_key)
+                .map(|fs| fs.iter().any(|f| f == &rel_str || f.starts_with(&prefix)))
+                .unwrap_or(false);
+            let is_dir = folder_existed || has_nested;
+            if !is_dir && !exact_exists && !is_syncable_notes_rel_path(&rel_str) {
+                return Err("invalid note path for deletion".into());
+            }
+
+            let prior_snapshot = guard.clone();
+
             let mut removed_paths: Vec<String> = Vec::new();
             if let Some(files) = guard.notes.get_mut(&pid_key) {
                 if files.remove(&rel_str).is_some() {
@@ -1185,17 +1286,9 @@ impl CloudVaultManager {
                     removed_paths.push(k);
                 }
             }
-            let folder_existed = guard
-                .folders
-                .get_mut(&pid_key)
-                .map(|fs| {
-                    let before = fs.len();
-                    fs.retain(|f| f != &rel_str && !f.starts_with(&prefix));
-                    fs.len() != before
-                })
-                .unwrap_or(false);
-            is_dir = folder_existed
-                || removed_paths.iter().any(|p| p.starts_with(&prefix));
+            if let Some(fs) = guard.folders.get_mut(&pid_key) {
+                fs.retain(|f| f != &rel_str && !f.starts_with(&prefix));
+            }
 
             if let Some(meta) = guard.note_meta.get_mut(&pid_key) {
                 for p in &removed_paths {
@@ -1209,10 +1302,14 @@ impl CloudVaultManager {
             }
             let tombs = guard.note_tombstones.entry(pid_key.clone()).or_default();
             if removed_paths.is_empty() && !is_dir {
-                tombs.insert(rel_str.clone(), now);
+                if is_syncable_notes_rel_path(&rel_str) && rel_str != SPECFLOW_STATE_REL_PATH {
+                    tombs.insert(rel_str.clone(), now);
+                }
             } else {
                 for p in removed_paths {
-                    tombs.insert(p, now);
+                    if is_syncable_notes_rel_path(&p) && p != SPECFLOW_STATE_REL_PATH {
+                        tombs.insert(p, now);
+                    }
                 }
             }
 
@@ -1242,9 +1339,14 @@ impl CloudVaultManager {
                     }
                 }
             }
-        }
+            prior_snapshot
+        };
 
-        self.flush_to_provider_unlocked(state).await?;
+        if let Err(e) = self.flush_to_provider_unlocked(state).await {
+            let mut guard = self.snapshot.write().await;
+            *guard = prior_snapshot;
+            return Err(e);
+        }
         emit_notes_tree_changed(state, project_id, "delete", &rel_str, None);
         Ok(())
     }
@@ -1254,10 +1356,12 @@ impl CloudVaultManager {
         state: &AppState,
         req: &MoveNoteEntryRequest,
     ) -> Result<NoteTreeEntry, String> {
-        let _write_guard = self.write_lock.lock().await;
-        self.ensure_fresh(state, false).await?;
+        let pid_key = validated_project_key(state, req.project_id.as_deref())?;
         let from_rel = sanitize_rel_path(&req.from_path, false)?;
         let from_str = from_rel.to_string_lossy().replace('\\', "/");
+        if from_str == SPECFLOW_STATE_REL_PATH || from_str.starts_with('.') {
+            return Err("invalid source path".into());
+        }
         let leaf = from_str
             .rsplit('/')
             .next()
@@ -1269,16 +1373,20 @@ impl CloudVaultManager {
             let dest_folder = sanitize_rel_path(trimmed_dest, false)?;
             format!("{}/{}", dest_folder.to_string_lossy().replace('\\', "/"), leaf)
         };
+        if dest_str == SPECFLOW_STATE_REL_PATH || dest_str.starts_with('.') {
+            return Err("invalid destination path".into());
+        }
         if dest_str == from_str {
             return Err("source and destination are identical".into());
         }
 
-        let pid_key = project_key(req.project_id.as_deref());
+        let _write_guard = self.write_lock.lock().await;
+        self.ensure_fresh(state, true).await?;
+
         let root_dir = self.root_label(state, req.project_id.as_deref());
         let now = Utc::now();
-        let is_dir;
 
-        {
+        let (prior_snapshot, is_dir) = {
             let mut guard = self.snapshot.write().await;
             let old_prefix = format!("{}/", from_str.trim_end_matches('/'));
             let new_prefix = format!("{}/", dest_str.trim_end_matches('/'));
@@ -1299,7 +1407,36 @@ impl CloudVaultManager {
                 })
                 .unwrap_or_default();
 
+            let dest_exists_as_file = guard
+                .notes
+                .get(&pid_key)
+                .map(|m| m.contains_key(&dest_str))
+                .unwrap_or(false);
+            let dest_exists_as_folder = guard
+                .folders
+                .get(&pid_key)
+                .map(|fs| fs.contains(&dest_str))
+                .unwrap_or(false)
+                || guard
+                    .notes
+                    .get(&pid_key)
+                    .map(|m| m.keys().any(|k| k.starts_with(&new_prefix)))
+                    .unwrap_or(false);
+
+            let is_dir;
+            let prior_snapshot;
+
             if let Some(content) = exact_file {
+                if !is_syncable_notes_rel_path(&from_str) || !is_syncable_notes_rel_path(&dest_str) {
+                    return Err("invalid note path for move".into());
+                }
+                if dest_exists_as_file || dest_exists_as_folder {
+                    return Err(format!(
+                        "an item named '{}' already exists in destination folder",
+                        leaf
+                    ));
+                }
+                prior_snapshot = guard.clone();
                 is_dir = false;
                 let files = guard.notes.entry(pid_key.clone()).or_default();
                 files.remove(&from_str);
@@ -1310,6 +1447,14 @@ impl CloudVaultManager {
                 let tombs = guard.note_tombstones.entry(pid_key.clone()).or_default();
                 tombs.insert(from_str.clone(), now);
                 tombs.remove(&dest_str);
+                if let Some(vers_map) = guard.versions.get_mut(&pid_key) {
+                    if let Some(mut v) = vers_map.remove(&from_str) {
+                        for item in &mut v {
+                            item.rel_path = dest_str.clone();
+                        }
+                        vers_map.insert(dest_str.clone(), v);
+                    }
+                }
             } else if !nested_files.is_empty()
                 || guard
                     .folders
@@ -1317,6 +1462,35 @@ impl CloudVaultManager {
                     .map(|fs| fs.contains(&from_str))
                     .unwrap_or(false)
             {
+                if dest_str == from_str || dest_str.starts_with(&old_prefix) {
+                    return Err("cannot move a folder into itself".into());
+                }
+                if dest_exists_as_file || dest_exists_as_folder {
+                    return Err(format!(
+                        "an item named '{}' already exists in destination folder",
+                        leaf
+                    ));
+                }
+                // Ensure every moved file path is syncable and does not collide.
+                for (old_k, _) in &nested_files {
+                    let suffix = &old_k[old_prefix.len()..];
+                    let new_k = format!("{new_prefix}{suffix}");
+                    if !is_syncable_notes_rel_path(&new_k) || new_k == SPECFLOW_STATE_REL_PATH {
+                        return Err("invalid destination note path".into());
+                    }
+                    if guard
+                        .notes
+                        .get(&pid_key)
+                        .map(|m| m.contains_key(&new_k))
+                        .unwrap_or(false)
+                    {
+                        return Err(format!(
+                            "an item named '{}' already exists in destination folder",
+                            leaf
+                        ));
+                    }
+                }
+                prior_snapshot = guard.clone();
                 is_dir = true;
                 let files = guard.notes.entry(pid_key.clone()).or_default();
                 let mut moves = Vec::new();
@@ -1330,11 +1504,18 @@ impl CloudVaultManager {
                 let snap = &mut *guard;
                 let meta = snap.note_meta.entry(pid_key.clone()).or_default();
                 let tombs = snap.note_tombstones.entry(pid_key.clone()).or_default();
+                let vers_map = snap.versions.entry(pid_key.clone()).or_default();
                 for (old_k, new_k) in moves {
                     meta.remove(&old_k);
                     meta.insert(new_k.clone(), now);
-                    tombs.insert(old_k, now);
+                    tombs.insert(old_k.clone(), now);
                     tombs.remove(&new_k);
+                    if let Some(mut v) = vers_map.remove(&old_k) {
+                        for item in &mut v {
+                            item.rel_path = new_k.clone();
+                        }
+                        vers_map.insert(new_k, v);
+                    }
                 }
                 if let Some(fs) = guard.folders.get_mut(&pid_key) {
                     let matching: Vec<String> = fs
@@ -1382,9 +1563,14 @@ impl CloudVaultManager {
                     }
                 }
             }
-        }
+            (prior_snapshot, is_dir)
+        };
 
-        self.flush_to_provider_unlocked(state).await?;
+        if let Err(e) = self.flush_to_provider_unlocked(state).await {
+            let mut guard = self.snapshot.write().await;
+            *guard = prior_snapshot;
+            return Err(e);
+        }
         emit_notes_tree_changed(
             state,
             req.project_id.as_deref(),
@@ -1407,10 +1593,10 @@ impl CloudVaultManager {
         project_id: Option<&str>,
         raw_path: &str,
     ) -> Result<NoteHistoryResponse, String> {
+        let pid_key = validated_project_key(state, project_id)?;
         self.ensure_fresh(state, false).await?;
         let rel = sanitize_rel_path(raw_path, true)?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let pid_key = project_key(project_id);
 
         let guard = self.snapshot.read().await;
         let stored = guard
@@ -1477,9 +1663,9 @@ impl CloudVaultManager {
         state: &AppState,
         req: &RestoreNoteRequest,
     ) -> Result<NoteFileResponse, String> {
+        let pid_key = validated_project_key(state, req.project_id.as_deref())?;
         let rel = sanitize_rel_path(&req.path, true)?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let pid_key = project_key(req.project_id.as_deref());
 
         let target_content = {
             let guard = self.snapshot.read().await;
@@ -1514,9 +1700,9 @@ impl CloudVaultManager {
         state: &AppState,
         req: &UndoNoteRequest,
     ) -> Result<NoteFileResponse, String> {
+        let pid_key = validated_project_key(state, req.project_id.as_deref())?;
         let rel = sanitize_rel_path(&req.path, true)?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let pid_key = project_key(req.project_id.as_deref());
 
         let prev_version_id = {
             let guard = self.snapshot.read().await;
@@ -1565,8 +1751,8 @@ impl CloudVaultManager {
         state: &AppState,
         project_id: Option<&str>,
     ) -> Result<(String, SpecFlowState), String> {
+        let pid_key = validated_project_key(state, project_id)?;
         self.ensure_fresh(state, false).await?;
-        let pid_key = project_key(project_id);
         let root_dir = self.root_label(state, project_id);
         let guard = self.snapshot.read().await;
         let sf = Self::read_specflow_from_snapshot(&guard, &pid_key)?;
@@ -1580,15 +1766,16 @@ impl CloudVaultManager {
         incoming: SpecFlowState,
         base_revision: Option<u64>,
     ) -> Result<(String, SpecFlowState), SpecFlowSaveError> {
+        let pid_key = validated_project_key(state, project_id)
+            .map_err(SpecFlowSaveError::Other)?;
         let _write_guard = self.write_lock.lock().await;
-        self.ensure_fresh(state, false)
+        self.ensure_fresh(state, true)
             .await
             .map_err(SpecFlowSaveError::Other)?;
-        let pid_key = project_key(project_id);
         let root_dir = self.root_label(state, project_id);
         let now = Utc::now();
 
-        let saved = {
+        let (prior_snapshot, saved) = {
             let mut guard = self.snapshot.write().await;
             let current = Self::read_specflow_from_snapshot(&guard, &pid_key)
                 .map_err(SpecFlowSaveError::Other)?;
@@ -1604,6 +1791,12 @@ impl CloudVaultManager {
             let saved = finalize_specflow_state_for_save(current.revision, incoming);
             let serialized = serde_json::to_string_pretty(&saved)
                 .map_err(|e| SpecFlowSaveError::Other(e.to_string()))?;
+            if serialized.len() > MAX_NOTE_CONTENT_BYTES {
+                return Err(SpecFlowSaveError::Other(format!(
+                    "SpecFlow state exceeds maximum allowed size of {MAX_NOTE_CONTENT_BYTES} bytes"
+                )));
+            }
+            let prior_snapshot = guard.clone();
             guard
                 .notes
                 .entry(pid_key.clone())
@@ -1614,12 +1807,14 @@ impl CloudVaultManager {
                 .entry(pid_key.clone())
                 .or_default()
                 .insert(SPECFLOW_STATE_REL_PATH.to_string(), now);
-            saved
+            (prior_snapshot, saved)
         };
 
-        self.flush_to_provider_unlocked(state)
-            .await
-            .map_err(SpecFlowSaveError::Other)?;
+        if let Err(e) = self.flush_to_provider_unlocked(state).await {
+            let mut guard = self.snapshot.write().await;
+            *guard = prior_snapshot;
+            return Err(SpecFlowSaveError::Other(e));
+        }
         emit_specflow_state_updated(state, project_id, saved.revision, "state_put", None);
         Ok((root_dir, saved))
     }
@@ -1629,18 +1824,24 @@ impl CloudVaultManager {
         state: &AppState,
         req: &SpecFlowCommentMutationRequest,
     ) -> Result<SpecFlowCommentCard, String> {
+        let pid_key = validated_project_key(state, req.project_id.as_deref())?;
         let _write_guard = self.write_lock.lock().await;
-        self.ensure_fresh(state, false).await?;
-        let pid_key = project_key(req.project_id.as_deref());
+        self.ensure_fresh(state, true).await?;
         let now = Utc::now();
 
-        let (card, saved_rev) = {
+        let (prior_snapshot, card, saved_rev) = {
             let mut guard = self.snapshot.write().await;
             let mut sf = Self::read_specflow_from_snapshot(&guard, &pid_key)?;
             let cur_rev = sf.revision;
             let (_, card) = apply_comment_mutation_in_memory(&mut sf, req)?;
             let saved = finalize_specflow_state_for_save(cur_rev, sf);
             let serialized = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
+            if serialized.len() > MAX_NOTE_CONTENT_BYTES {
+                return Err(format!(
+                    "SpecFlow state exceeds maximum allowed size of {MAX_NOTE_CONTENT_BYTES} bytes"
+                ));
+            }
+            let prior_snapshot = guard.clone();
             guard
                 .notes
                 .entry(pid_key.clone())
@@ -1651,10 +1852,14 @@ impl CloudVaultManager {
                 .entry(pid_key.clone())
                 .or_default()
                 .insert(SPECFLOW_STATE_REL_PATH.to_string(), now);
-            (card, saved.revision)
+            (prior_snapshot, card, saved.revision)
         };
 
-        self.flush_to_provider_unlocked(state).await?;
+        if let Err(e) = self.flush_to_provider_unlocked(state).await {
+            let mut guard = self.snapshot.write().await;
+            *guard = prior_snapshot;
+            return Err(e);
+        }
         emit_specflow_state_updated(
             state,
             req.project_id.as_deref(),
@@ -1670,18 +1875,24 @@ impl CloudVaultManager {
         state: &AppState,
         req: &SpecFlowMemorySaveRequest,
     ) -> Result<SpecFlowDomainMemory, String> {
+        let pid_key = validated_project_key(state, req.project_id.as_deref())?;
         let _write_guard = self.write_lock.lock().await;
-        self.ensure_fresh(state, false).await?;
-        let pid_key = project_key(req.project_id.as_deref());
+        self.ensure_fresh(state, true).await?;
         let now = Utc::now();
 
-        let (entry, saved_rev) = {
+        let (prior_snapshot, entry, saved_rev) = {
             let mut guard = self.snapshot.write().await;
             let mut sf = Self::read_specflow_from_snapshot(&guard, &pid_key)?;
             let cur_rev = sf.revision;
             let entry = apply_memory_save_in_memory(&mut sf, req)?;
             let saved = finalize_specflow_state_for_save(cur_rev, sf);
             let serialized = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
+            if serialized.len() > MAX_NOTE_CONTENT_BYTES {
+                return Err(format!(
+                    "SpecFlow state exceeds maximum allowed size of {MAX_NOTE_CONTENT_BYTES} bytes"
+                ));
+            }
+            let prior_snapshot = guard.clone();
             guard
                 .notes
                 .entry(pid_key.clone())
@@ -1692,10 +1903,14 @@ impl CloudVaultManager {
                 .entry(pid_key.clone())
                 .or_default()
                 .insert(SPECFLOW_STATE_REL_PATH.to_string(), now);
-            (entry, saved.revision)
+            (prior_snapshot, entry, saved.revision)
         };
 
-        self.flush_to_provider_unlocked(state).await?;
+        if let Err(e) = self.flush_to_provider_unlocked(state).await {
+            let mut guard = self.snapshot.write().await;
+            *guard = prior_snapshot;
+            return Err(e);
+        }
         emit_specflow_state_updated(
             state,
             req.project_id.as_deref(),
@@ -1809,6 +2024,91 @@ impl CloudVaultManager {
     }
 }
 
+/// Merge remote notes into a [`CloudNotesSnapshot`] AND bump in-memory version history for any
+/// existing note whose content changed remotely so `base_version` optimistic concurrency checks
+/// detect concurrent edits from other devices.
+fn merge_notes_maps_with_versions(
+    snap: &mut CloudNotesSnapshot,
+    remote_notes: &BTreeMap<String, BTreeMap<String, String>>,
+    remote_meta: &BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
+    remote_tombstones: &BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
+    fallback_exported_at: DateTime<Utc>,
+) -> usize {
+    let mut prev_contents: Vec<(String, String, String)> = Vec::new();
+    for (proj_id, proj_files) in remote_notes {
+        if let Some(local_proj) = snap.notes.get(proj_id) {
+            for rel_path in proj_files.keys() {
+                let trimmed = rel_path.trim().trim_start_matches('/');
+                if trimmed == SPECFLOW_STATE_REL_PATH {
+                    continue;
+                }
+                if let Some(old) = local_proj.get(trimmed) {
+                    prev_contents.push((proj_id.clone(), trimmed.to_string(), old.clone()));
+                }
+            }
+        }
+    }
+
+    let changes = merge_notes_maps(
+        &mut snap.notes,
+        &mut snap.note_meta,
+        &mut snap.note_tombstones,
+        remote_notes,
+        remote_meta,
+        remote_tombstones,
+        fallback_exported_at,
+    );
+
+    if changes > 0 {
+        let now = Utc::now();
+        let mut bumped = false;
+        for (proj_id, rel_path, old_content) in prev_contents {
+            if let Some(new_content) = snap.notes.get(&proj_id).and_then(|m| m.get(&rel_path)) {
+                if new_content != &old_content {
+                    let (added_lines, removed_lines) = count_line_delta(&old_content, new_content);
+                    let versions_vec = snap
+                        .versions
+                        .entry(proj_id.clone())
+                        .or_default()
+                        .entry(rel_path.clone())
+                        .or_default();
+                    let prev_ver = versions_vec.last().map(|v| v.version).unwrap_or(1);
+                    let next_ver = prev_ver + 1;
+                    let ts = snap
+                        .note_meta
+                        .get(&proj_id)
+                        .and_then(|m| m.get(&rel_path).copied())
+                        .unwrap_or(now);
+                    versions_vec.push(InMemoryNoteVersion {
+                        version: next_ver,
+                        version_id: format!("v-{}", Uuid::new_v4().simple()),
+                        rel_path,
+                        created_at: ts,
+                        author_kind: "external".to_string(),
+                        author_label: "Cloud Sync".to_string(),
+                        session_id: None,
+                        runtime: None,
+                        summary: "Updated from remote sync".to_string(),
+                        added_lines,
+                        removed_lines,
+                        content: new_content.clone(),
+                    });
+                    if versions_vec.len() > MAX_IN_MEMORY_VERSIONS_PER_NOTE {
+                        let excess = versions_vec.len() - MAX_IN_MEMORY_VERSIONS_PER_NOTE;
+                        versions_vec.drain(0..excess);
+                    }
+                    bumped = true;
+                }
+            }
+        }
+        if bumped {
+            evict_version_history_to_budget(&mut snap.versions, MAX_VERSION_HISTORY_TOTAL_BYTES);
+        }
+    }
+
+    changes
+}
+
 /// Pure bidirectional Last-Write-Wins merge of notes, timestamps, and per-note deletion tombstones.
 ///
 /// Guarantees:
@@ -1816,7 +2116,7 @@ impl CloudVaultManager {
 /// - Deleting or renaming a note on Device A propagates cleanly to Device B (no zombie files).
 /// - A newer re-create (`file_ts > tombstone_ts`) wins over an older deletion.
 /// - `.specflow/state.json` uses revision-guarded semantic merge via [`merge_specflow_state_json`].
-/// - Secrets and unsafe paths are rejected before entering the vault.
+/// - Secrets, oversized notes, and unsafe paths are rejected before entering the vault.
 pub fn merge_notes_maps(
     local_notes: &mut BTreeMap<String, BTreeMap<String, String>>,
     local_meta: &mut BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
@@ -1869,6 +2169,7 @@ pub fn merge_notes_maps(
     }
 
     // 2. Merge remote notes & per-file timestamps (respecting tombstones and SpecFlow revision guard).
+    let mut current_note_count = total_note_count(local_notes);
     for (proj_id, proj_files) in remote_notes {
         let proj_remote_meta = remote_meta.get(proj_id);
         let proj_tombs = local_tombstones.get(proj_id).cloned().unwrap_or_default();
@@ -1878,6 +2179,9 @@ pub fn merge_notes_maps(
         for (rel_path, content) in proj_files {
             let trimmed = rel_path.trim().trim_start_matches('/');
             if !is_syncable_notes_rel_path(trimmed) {
+                continue;
+            }
+            if content.len() > MAX_NOTE_CONTENT_BYTES {
                 continue;
             }
             if scan_for_secrets(content).is_err() {
@@ -1895,11 +2199,20 @@ pub fn merge_notes_maps(
             }
 
             if trimmed == SPECFLOW_STATE_REL_PATH {
+                let is_new = !target_files.contains_key(trimmed);
+                if is_new && current_note_count >= MAX_NOTES_TOTAL {
+                    continue;
+                }
                 let local_raw = target_files.get(trimmed).map(String::as_str);
                 if let Ok(Some(merged_json)) = merge_specflow_state_json(local_raw, content) {
-                    if local_raw != Some(merged_json.as_str()) {
+                    if merged_json.len() <= MAX_NOTE_CONTENT_BYTES
+                        && local_raw != Some(merged_json.as_str())
+                    {
                         target_files.insert(trimmed.to_string(), merged_json);
                         target_meta.insert(trimmed.to_string(), remote_ts);
+                        if is_new {
+                            current_note_count += 1;
+                        }
                         changes += 1;
                     }
                 }
@@ -1918,13 +2231,24 @@ pub fn merge_notes_maps(
                 continue;
             }
 
+            let is_new = !target_files.contains_key(trimmed);
+            if is_new && current_note_count >= MAX_NOTES_TOTAL {
+                continue;
+            }
+
             let should_write = match target_meta.get(trimmed).copied() {
                 Some(local_ts) => remote_ts > local_ts,
-                None => !target_files.contains_key(trimmed) || remote_ts >= fallback_exported_at,
+                None => {
+                    is_new
+                        || (remote_ts > DateTime::UNIX_EPOCH && remote_ts >= fallback_exported_at)
+                }
             };
             if should_write {
                 target_files.insert(trimmed.to_string(), content.clone());
                 target_meta.insert(trimmed.to_string(), remote_ts);
+                if is_new {
+                    current_note_count += 1;
+                }
                 changes += 1;
             }
         }
@@ -1933,12 +2257,108 @@ pub fn merge_notes_maps(
     changes
 }
 
+fn total_note_count(notes: &BTreeMap<String, BTreeMap<String, String>>) -> usize {
+    notes.values().map(BTreeMap::len).sum()
+}
+
+fn total_folder_count(folders: &BTreeMap<String, BTreeSet<String>>) -> usize {
+    folders.values().map(BTreeSet::len).sum()
+}
+
+fn version_entry_bytes(v: &InMemoryNoteVersion) -> usize {
+    v.content.len() + v.summary.len() + v.rel_path.len() + 128
+}
+
+fn total_version_history_bytes(
+    versions: &BTreeMap<String, BTreeMap<String, Vec<InMemoryNoteVersion>>>,
+) -> usize {
+    versions
+        .values()
+        .flat_map(|m| m.values())
+        .flat_map(|vec| vec.iter())
+        .map(version_entry_bytes)
+        .sum()
+}
+
+/// Enforce a strict global byte budget on in-memory version history by evicting the oldest
+/// versions first (preferring notes with > 1 version so each active note keeps its latest
+/// revision as long as possible, falling back to oldest single entry if needed).
+fn evict_version_history_to_budget(
+    versions: &mut BTreeMap<String, BTreeMap<String, Vec<InMemoryNoteVersion>>>,
+    max_bytes: usize,
+) {
+    let mut total = total_version_history_bytes(versions);
+    while total > max_bytes {
+        let mut oldest_multi: Option<(DateTime<Utc>, String, String)> = None;
+        let mut oldest_any: Option<(DateTime<Utc>, String, String)> = None;
+        for (pid, notes_map) in versions.iter() {
+            for (rel, vec) in notes_map.iter() {
+                let Some(first) = vec.first() else {
+                    continue;
+                };
+                if vec.len() > 1 {
+                    if oldest_multi
+                        .as_ref()
+                        .map(|(dt, _, _)| first.created_at < *dt)
+                        .unwrap_or(true)
+                    {
+                        oldest_multi = Some((first.created_at, pid.clone(), rel.clone()));
+                    }
+                }
+                if oldest_any
+                    .as_ref()
+                    .map(|(dt, _, _)| first.created_at < *dt)
+                    .unwrap_or(true)
+                {
+                    oldest_any = Some((first.created_at, pid.clone(), rel.clone()));
+                }
+            }
+        }
+        let Some((_, pid, rel)) = oldest_multi.or(oldest_any) else {
+            break;
+        };
+        let mut remove_note = false;
+        let mut remove_proj = false;
+        if let Some(notes_map) = versions.get_mut(&pid) {
+            if let Some(vec) = notes_map.get_mut(&rel) {
+                if !vec.is_empty() {
+                    let evicted = vec.remove(0);
+                    total = total.saturating_sub(version_entry_bytes(&evicted));
+                }
+                if vec.is_empty() {
+                    remove_note = true;
+                }
+            }
+            if remove_note {
+                notes_map.remove(&rel);
+            }
+            if notes_map.is_empty() {
+                remove_proj = true;
+            }
+        }
+        if remove_proj {
+            versions.remove(&pid);
+        }
+    }
+}
+
 fn project_key(project_id: Option<&str>) -> String {
     project_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| GLOBAL_PROJECT_KEY.to_string())
+}
+
+fn validated_project_key(state: &AppState, project_id: Option<&str>) -> Result<String, String> {
+    let key = project_key(project_id);
+    if key == GLOBAL_PROJECT_KEY {
+        return Ok(key);
+    }
+    if state.store.get_project(&key).is_ok() {
+        return Ok(key);
+    }
+    Err(format!("unknown project_id '{key}'"))
 }
 
 fn add_parent_folders(path: &str, out: &mut BTreeSet<String>, include_self: bool) {
@@ -2399,5 +2819,288 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cloud_vault_enforces_project_validation_size_caps_and_version_budget() {
+        let (tmp, state, proj) = make_test_state();
+        let mock = Arc::new(MockCloudVaultProvider::new(None));
+        state.cloud_vault.set_override_provider(Some(mock.clone()));
+
+        // Unknown project_id must be rejected (CLD-R6-H7)
+        let bad_proj_err = state
+            .cloud_vault
+            .write_note_checked(
+                &state,
+                &WriteNoteRequest {
+                    project_id: Some("nonexistent-project-id".into()),
+                    path: "Spec.md".into(),
+                    content: "# nope".into(),
+                    author_kind: None,
+                    author_label: None,
+                    session_id: None,
+                    runtime: None,
+                    summary: None,
+                    base_version: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(bad_proj_err.into_string().contains("unknown project_id"));
+
+        // Oversized note content (> MAX_NOTE_CONTENT_BYTES) must be rejected
+        let oversized = "a".repeat(MAX_NOTE_CONTENT_BYTES + 1);
+        let size_err = state
+            .cloud_vault
+            .write_note_checked(
+                &state,
+                &WriteNoteRequest {
+                    project_id: Some(proj.id.clone()),
+                    path: "Huge.md".into(),
+                    content: oversized,
+                    author_kind: None,
+                    author_label: None,
+                    session_id: None,
+                    runtime: None,
+                    summary: None,
+                    base_version: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(size_err.into_string().contains("exceeds maximum allowed size"));
+
+        // Version history byte budget evicts oldest entries first
+        let mut versions: BTreeMap<String, BTreeMap<String, Vec<InMemoryNoteVersion>>> =
+            BTreeMap::new();
+        let base_ts = Utc::now() - ChronoDuration::minutes(10);
+        let entry = versions
+            .entry(proj.id.clone())
+            .or_default()
+            .entry("Spec.md".into())
+            .or_default();
+        for i in 1..=5 {
+            entry.push(InMemoryNoteVersion {
+                version: i,
+                version_id: format!("v-{i}"),
+                rel_path: "Spec.md".into(),
+                created_at: base_ts + ChronoDuration::minutes(i as i64),
+                author_kind: "user".into(),
+                author_label: "You".into(),
+                session_id: None,
+                runtime: None,
+                summary: format!("rev {i}"),
+                added_lines: 1,
+                removed_lines: 0,
+                content: "x".repeat(500),
+            });
+        }
+        evict_version_history_to_budget(&mut versions, 1400);
+        let remaining = &versions[&proj.id]["Spec.md"];
+        assert!(total_version_history_bytes(&versions) <= 1400);
+        assert!(remaining.len() <= 2);
+        assert_eq!(remaining.last().unwrap().version, 5, "newest version must be retained");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cloud_vault_blocks_self_move_overwrite_and_rolls_back_on_push_failure() {
+        struct ToggleFailProvider {
+            inner: MockCloudVaultProvider,
+            fail_push: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl CloudVaultProvider for ToggleFailProvider {
+            fn provider_id(&self) -> &'static str { "toggle_mock" }
+            fn display_name(&self) -> &'static str { "Toggle Mock" }
+            async fn is_configured(&self, state: &AppState) -> bool { self.inner.is_configured(state).await }
+            async fn stat_remote_revision(&self, state: &AppState) -> Result<Option<String>, String> {
+                self.inner.stat_remote_revision(state).await
+            }
+            async fn pull_bundle(&self, state: &AppState) -> Result<Option<(SetupSyncBundle, String)>, String> {
+                self.inner.pull_bundle(state).await
+            }
+            async fn push_bundle(&self, state: &AppState, bundle: &SetupSyncBundle) -> Result<String, String> {
+                if self.fail_push.load(Ordering::SeqCst) {
+                    return Err("simulated network failure".into());
+                }
+                self.inner.push_bundle(state, bundle).await
+            }
+        }
+
+        let (tmp, state, proj) = make_test_state();
+        let provider = Arc::new(ToggleFailProvider {
+            inner: MockCloudVaultProvider::new(None),
+            fail_push: std::sync::atomic::AtomicBool::new(false),
+        });
+        state.cloud_vault.set_override_provider(Some(provider.clone()));
+
+        // Seed two notes and a nested folder
+        state
+            .cloud_vault
+            .write_note_checked(
+                &state,
+                &WriteNoteRequest {
+                    project_id: Some(proj.id.clone()),
+                    path: "specs/A.md".into(),
+                    content: "# A v1".into(),
+                    author_kind: None,
+                    author_label: None,
+                    session_id: None,
+                    runtime: None,
+                    summary: None,
+                    base_version: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .cloud_vault
+            .write_note_checked(
+                &state,
+                &WriteNoteRequest {
+                    project_id: Some(proj.id.clone()),
+                    path: "archive/A.md".into(),
+                    content: "# Existing archive A".into(),
+                    author_kind: None,
+                    author_label: None,
+                    session_id: None,
+                    runtime: None,
+                    summary: None,
+                    base_version: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Moving folder into itself or descendant must be blocked (CLD-R6-H4)
+        assert!(state
+            .cloud_vault
+            .move_entry(
+                &state,
+                &MoveNoteEntryRequest {
+                    project_id: Some(proj.id.clone()),
+                    from_path: "specs".into(),
+                    to_folder: "specs".into(),
+                },
+            )
+            .await
+            .is_err());
+        assert!(state
+            .cloud_vault
+            .move_entry(
+                &state,
+                &MoveNoteEntryRequest {
+                    project_id: Some(proj.id.clone()),
+                    from_path: "specs".into(),
+                    to_folder: "specs/nested".into(),
+                },
+            )
+            .await
+            .is_err());
+
+        // Moving a note onto an existing destination must not overwrite it (CLD-R6-H4)
+        assert!(state
+            .cloud_vault
+            .move_entry(
+                &state,
+                &MoveNoteEntryRequest {
+                    project_id: Some(proj.id.clone()),
+                    from_path: "specs/A.md".into(),
+                    to_folder: "archive".into(),
+                },
+            )
+            .await
+            .is_err());
+
+        // Remote edit made on another device must be caught by forced ensure_fresh before base_version check (CLD-R6-M3)
+        {
+            let mut remote_guard = provider.inner.bundle.write().await;
+            let b = remote_guard.as_mut().unwrap();
+            b.notes
+                .entry(proj.id.clone())
+                .or_default()
+                .insert("specs/A.md".into(), "# Edited on Mac".into());
+            b.note_meta
+                .entry(proj.id.clone())
+                .or_default()
+                .insert("specs/A.md".into(), Utc::now() + ChronoDuration::seconds(5));
+            provider.inner.rev.fetch_add(1, Ordering::SeqCst);
+        }
+        let conflict = state
+            .cloud_vault
+            .write_note_checked(
+                &state,
+                &WriteNoteRequest {
+                    project_id: Some(proj.id.clone()),
+                    path: "specs/A.md".into(),
+                    content: "# Stale write".into(),
+                    author_kind: None,
+                    author_label: None,
+                    session_id: None,
+                    runtime: None,
+                    summary: None,
+                    base_version: Some(1),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflict, NoteWriteError::Conflict { .. }),
+            "expected Conflict after remote update, got {conflict:?}"
+        );
+
+        // Failed push must roll back self.snapshot with zero dirty unpushed state (CLD-R6-M3)
+        provider.fail_push.store(true, Ordering::SeqCst);
+        let fail_res = state
+            .cloud_vault
+            .write_note_checked(
+                &state,
+                &WriteNoteRequest {
+                    project_id: Some(proj.id.clone()),
+                    path: "specs/A.md".into(),
+                    content: "# Unpushed dirty write".into(),
+                    author_kind: None,
+                    author_label: None,
+                    session_id: None,
+                    runtime: None,
+                    summary: None,
+                    base_version: None,
+                },
+            )
+            .await;
+        assert!(fail_res.is_err());
+        let (exported_notes, _, _) = state.cloud_vault.export_snapshot().await;
+        assert_eq!(
+            exported_notes
+                .get(&proj.id)
+                .and_then(|m| m.get("specs/A.md"))
+                .map(String::as_str),
+            Some("# Edited on Mac"),
+            "snapshot must roll back to prior state when push fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn try_export_and_try_merge_return_err_on_lock_contention() {
+        let mgr = CloudVaultManager::new();
+        let _write_hold = mgr.snapshot.write().await;
+        assert!(
+            mgr.try_export_snapshot().is_err(),
+            "try_export_snapshot must return Err instead of empty maps when contended"
+        );
+        assert!(
+            mgr.try_merge_remote_notes_in_memory(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                Utc::now(),
+            )
+            .is_err(),
+            "try_merge_remote_notes_in_memory must return Err instead of 0 when contended"
+        );
     }
 }

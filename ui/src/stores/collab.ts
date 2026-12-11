@@ -10,13 +10,15 @@ import type {
   CollabStatusResponse,
   UpdateCollabConfigRequest,
 } from '@/types/protocol';
-import { AeApiClient } from '@/services/api';
+import { AeApiClient, ApiHttpError } from '@/services/api';
 import { isAndroidNativeApp } from '@/services/androidBridge';
 import {
   RealtimeCollabClient,
   type CollabConnectionState,
+  type CollabWsTicketResult,
 } from '@/services/collabClient';
 import { isTauriRuntime } from '@/services/tauriBridge';
+import { isVerifiedRelaySelfActor } from '@/utils/collabReconcile';
 import { useAppStore } from './app';
 import { useSettingsStore } from './settings';
 
@@ -143,6 +145,39 @@ export const useCollabStore = defineStore('collab', () => {
     }
   }
 
+  function clearRoomCaches() {
+    roomPeers.value = {};
+    roomDrafts.value = {};
+    roomNotes.value = {};
+  }
+
+  function getLocallyVerifiedIdentifiers(): string[] {
+    const ids: string[] = [];
+    const profile = app.accountProfile;
+    if (profile?.primary_email) ids.push(profile.primary_email);
+    for (const acct of profile?.linked_accounts ?? []) {
+      if (acct.email) ids.push(acct.email);
+      if (acct.subject) ids.push(acct.subject);
+    }
+    return ids;
+  }
+
+  function resolveTrustedSelfActor(incomingActor: CollabActor | null): CollabActor | null {
+    if (!incomingActor) return null;
+    if (settings.collabEndpointMode !== 'relay') {
+      return incomingActor;
+    }
+    // In relay mode, never trust an unverified relay `welcome.actor.user_id` to auto-overwrite
+    // local prompt drafts (`mirror_local`) unless the user explicitly opted in to draft sync AND
+    // the actor identity matches a locally verified account email/sub.
+    if (!settings.collabDraftSync) {
+      return null;
+    }
+    return isVerifiedRelaySelfActor(incomingActor, getLocallyVerifiedIdentifiers())
+      ? incomingActor
+      : null;
+  }
+
   const client = new RealtimeCollabClient({
     isEnabled: () => settings.collabEnabled,
     isOffline: isDeviceOffline,
@@ -150,6 +185,32 @@ export const useCollabStore = defineStore('collab', () => {
     getServerUrl: () => settings.serverUrl,
     getCustomRelayUrl: () => settings.collabRelayUrl,
     getAuthToken: () => settings.authToken,
+    mintWsTicket: async (): Promise<CollabWsTicketResult> => {
+      try {
+        const res = await api.mintCollabWsTicket();
+        if (res && typeof res.ticket === 'string' && res.ticket.trim()) {
+          return { status: 'ok', ticket: res.ticket.trim() };
+        }
+        return { status: 'error', error: 'Invalid collab WS ticket response' };
+      } catch (err) {
+        if (err instanceof ApiHttpError) {
+          if (err.status === 404 || err.status === 405) {
+            return { status: 'unsupported' };
+          }
+          if (err.status === 401 || err.status === 403) {
+            return { status: 'unauthorized', error: err.message };
+          }
+        }
+        return {
+          status: 'error',
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    onAuthError: () => {
+      // Trigger a lightweight daemon status check / auth refresh without spinning a 30s WS loop
+      void refreshDaemonCollabStatus().catch(() => null);
+    },
     getIdentity: () => ({
       clientId: settings.clientId,
       displayName:
@@ -167,14 +228,16 @@ export const useCollabStore = defineStore('collab', () => {
     onStateChange: (next, info) => {
       connectionState.value = next;
       if (info?.scope !== undefined) scope.value = info.scope;
-      if (info?.actor !== undefined) selfActor.value = info.actor;
+      if (info?.actor !== undefined) {
+        selfActor.value = resolveTrustedSelfActor(info.actor);
+      }
       if (info?.config !== undefined) daemonConfig.value = info.config;
       if (typeof info?.connectedPeers === 'number') {
         connectedPeers.value = info.connectedPeers;
       }
       lastError.value = info?.error ?? null;
-      if (next === 'disabled' || next === 'offline') {
-        roomPeers.value = {};
+      if (next === 'disabled' || next === 'offline' || next === 'unavailable') {
+        clearRoomCaches();
       }
     },
     onRoomSnapshot: ({ roomId, peers, drafts, note }) => {
@@ -277,8 +340,25 @@ export const useCollabStore = defineStore('collab', () => {
       () => settings.authToken,
       () => settings.simulatedOffline,
     ],
-    () => {
+    (nextVals, prevVals) => {
+      const endpointChanged =
+        !prevVals ||
+        nextVals[1] !== prevVals[1] ||
+        nextVals[2] !== prevVals[2] ||
+        nextVals[3] !== prevVals[3] ||
+        nextVals[0] !== prevVals[0];
+      if (endpointChanged) {
+        clearRoomCaches();
+        selfActor.value = null;
+      }
       client.reconcileConnection(true);
+    }
+  );
+
+  watch(
+    [() => settings.collabDraftSync, () => app.accountProfile],
+    () => {
+      selfActor.value = resolveTrustedSelfActor(client.getSelfActor());
     }
   );
 

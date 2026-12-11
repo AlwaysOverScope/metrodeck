@@ -54,3 +54,27 @@ export function detectIsMac(nav: { platform?: string; userAgent?: string } | und
   // — which is correct for this purpose anyway, since it means Cmd is the modifier.
   return /mac|iphone|ipad|ipod/i.test(platform) || /mac os x|iphone|ipad/i.test(agent);
 }
+
+/**
+ * Sanitizes untrusted clipboard text before pasting into an xterm.js terminal.
+ *
+ * Strips bracketed-paste breakout markers (`\x1b[200~`, `\x1b[201~`, 8-bit `\x9b200~`/`\x9b201~`),
+ * ANSI/VT100/C1 escape sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC), lone ESC (`\x1b`), and
+ * dangerous C0/DEL/C1 control characters while preserving printable Unicode text, `\t`, `\r`, and `\n`.
+ */
+export function sanitizeTerminalPaste(text: string): string {
+  if (!text) return '';
+  return String(text)
+    // Bracketed-paste start/end markers (7-bit ESC[200~/201~ and 8-bit C1 CSI 200~/201~)
+    .replace(/(?:\u001b\[|\u009b)20[01]~/g, '')
+    // OSC sequences (7-bit ESC ] ... BEL/ST and 8-bit 0x9d ... BEL/ST/0x9c)
+    .replace(/(?:\u001b\]|\u009d)[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c)/g, '')
+    // DCS / SOS / PM / APC sequences (7-bit & 8-bit)
+    .replace(/(?:\u001b[PX^_]|[\u0090\u0098\u009e\u009f])[\s\S]*?(?:\u001b\\|\u009c|$)/g, '')
+    // 7-bit & 8-bit CSI sequences
+    .replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/g, '')
+    // 2-byte ESC sequences
+    .replace(/\u001b[@-Z\\-_]/g, '')
+    // Remaining C0 (except \t=0x09, \n=0x0a, \r=0x0d), lone ESC (0x1b), DEL (0x7f), and C1 (0x80-0x9f)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '');
+}

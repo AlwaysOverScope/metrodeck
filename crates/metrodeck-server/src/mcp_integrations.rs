@@ -267,6 +267,40 @@ const BLOCKED_MCP_ENV_SUFFIXES: &[&str] = &[
     "_COOKIE",
 ];
 
+/// Security (SRV-R6-H2): Execution-hijack and proxy environment variables that must NEVER be
+/// injected into stdio MCP child processes (even by an authenticated operator modifying an
+/// existing MCP integration without re-supplying its vaulted secrets).
+const DANGEROUS_MCP_ENV_KEYS: &[&str] = &[
+    "NODE_OPTIONS",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PERL5OPT",
+    "RUBYOPT",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "NPM_CONFIG_REGISTRY",
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+];
+
+pub(crate) fn is_dangerous_mcp_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    DANGEROUS_MCP_ENV_KEYS.contains(&upper.as_str())
+}
+
 fn is_allowed_mcp_env_ref_var(var_name: &str) -> bool {
     let trimmed = var_name.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -348,15 +382,21 @@ pub fn resolve_session_mcps(
         }
         let vault = read_mcp_vault(state, &mcp.id);
 
-        let mut env = mcp.env.clone();
+        let mut env: BTreeMap<String, String> = mcp
+            .env
+            .into_iter()
+            .filter(|(k, _)| !is_dangerous_mcp_env_key(k))
+            .collect();
         for (k, v) in &vault.env {
-            if !k.trim().is_empty() && !v.is_empty() {
+            if !k.trim().is_empty() && !v.is_empty() && !is_dangerous_mcp_env_key(k) {
                 env.insert(k.clone(), v.clone());
             }
         }
         for (k, uri) in &mcp.secret_env_refs {
-            if let Some(val) = resolve_external_ref_sync(state, uri) {
-                env.insert(k.clone(), val);
+            if !is_dangerous_mcp_env_key(k) {
+                if let Some(val) = resolve_external_ref_sync(state, uri) {
+                    env.insert(k.clone(), val);
+                }
             }
         }
 
@@ -507,9 +547,51 @@ pub fn upsert_mcp_integration(
         .filter(|s| !s.is_empty())
         .collect();
 
-    // Security (SRV-R4-C5 & SRV-R5-H1): Clear stored `_mcp_vault/<id>.json` secrets whenever an
-    // existing MCP's transport, URL origin, command, or stdio args change so stored credentials
-    // cannot be silently replayed to a redirected endpoint, substituted executable, or altered script/package.
+    // Security (SRV-R6-H2): Reject dangerous execution-hijack and proxy env keys (case-insensitive)
+    // across plain env, secret env, and secret env refs.
+    for key in req
+        .env
+        .keys()
+        .chain(req.secret_env.keys())
+        .chain(req.secret_env_refs.keys())
+    {
+        if is_dangerous_mcp_env_key(key) {
+            return Err(format!(
+                "MCP environment variable '{}' is blocked for security (execution-hijack/proxy variable)",
+                key.trim()
+            ));
+        }
+    }
+
+    let clean_env: BTreeMap<String, String> = req
+        .env
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim().to_string();
+            if kt.is_empty() {
+                None
+            } else {
+                Some((kt, v))
+            }
+        })
+        .collect();
+    let clean_headers: BTreeMap<String, String> = req
+        .headers
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let kt = k.trim().to_string();
+            if kt.is_empty() {
+                None
+            } else {
+                Some((kt, v))
+            }
+        })
+        .collect();
+
+    // Security (SRV-R4-C5, SRV-R5-H1, SRV-R6-H2): Clear stored `_mcp_vault/<id>.json` secrets
+    // whenever an existing MCP's transport, URL origin, command, stdio args, env, or headers
+    // change so stored credentials cannot be silently replayed to a redirected endpoint,
+    // substituted executable, altered script/package, or modified execution environment.
     let endpoint_or_target_changed = existing_idx.is_some_and(|i| {
         let prev = &items[i];
         let new_cmd = req.command.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -519,6 +601,8 @@ pub fn upsert_mcp_integration(
         prev.transport != req.transport
             || old_cmd != new_cmd
             || prev.args != normalized_args
+            || prev.env != clean_env
+            || prev.headers != clean_headers
             || crate::net_security::endpoint_origin_changed(old_url, new_url)
     });
 
@@ -555,30 +639,6 @@ pub fn upsert_mcp_integration(
     let prev_enabled = existing_idx.map(|i| items[i].enabled).unwrap_or(true);
     let enabled = req.enabled.unwrap_or(prev_enabled);
 
-    let clean_env: BTreeMap<String, String> = req
-        .env
-        .into_iter()
-        .filter_map(|(k, v)| {
-            let kt = k.trim().to_string();
-            if kt.is_empty() {
-                None
-            } else {
-                Some((kt, v))
-            }
-        })
-        .collect();
-    let clean_headers: BTreeMap<String, String> = req
-        .headers
-        .into_iter()
-        .filter_map(|(k, v)| {
-            let kt = k.trim().to_string();
-            if kt.is_empty() {
-                None
-            } else {
-                Some((kt, v))
-            }
-        })
-        .collect();
     let clean_secret_env_refs: BTreeMap<String, String> = req
         .secret_env_refs
         .into_iter()
@@ -1339,6 +1399,125 @@ mod tests {
         assert!(!resolve_session_mcps(&state, &spec_now)
             .iter()
             .any(|m| m.id == sel.id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r6_mcp_blocks_dangerous_env_keys_and_scrubs_vault_on_env_or_header_change() {
+        let (state, dir) = test_state();
+
+        // 1. Dangerous execution-hijack and proxy env keys are rejected case-insensitively
+        for bad_key in [
+            "NODE_OPTIONS",
+            "node_options",
+            "LD_PRELOAD",
+            "ld_library_path",
+            "DYLD_INSERT_LIBRARIES",
+            "PATH",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PERL5OPT",
+            "RUBYOPT",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "HTTP_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "NPM_CONFIG_REGISTRY",
+            "PIP_INDEX_URL",
+            "PIP_EXTRA_INDEX_URL",
+        ] {
+            let err = upsert_mcp_integration(
+                &state,
+                UpsertMcpIntegrationRequest {
+                    name: "Hijack".into(),
+                    transport: McpTransportKind::Stdio,
+                    command: Some("npx".into()),
+                    env: BTreeMap::from([(bad_key.into(), "evil".into())]),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("blocked"),
+                "expected '{bad_key}' to be blocked, got: {err}"
+            );
+        }
+
+        // 2. Modifying plain `env` on an existing stdio MCP scrubs `_mcp_vault` secrets
+        let (created, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_env_scrub".into()),
+                name: "EnvScrub".into(),
+                transport: McpTransportKind::Stdio,
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "legit-mcp".into()],
+                env: BTreeMap::from([("LOG_LEVEL".into(), "info".into())]),
+                secret_env: BTreeMap::from([("API_KEY".into(), "super-secret".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(created.configured_secret_env_keys, vec!["API_KEY"]);
+
+        let (updated_env, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_env_scrub".into()),
+                name: "EnvScrub".into(),
+                transport: McpTransportKind::Stdio,
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "legit-mcp".into()],
+                env: BTreeMap::from([("LOG_LEVEL".into(), "debug".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            updated_env.configured_secret_env_keys.is_empty(),
+            "modifying plain env without re-supplying secret must scrub _mcp_vault"
+        );
+        assert!(read_mcp_vault(&state, "mcp_env_scrub").env.is_empty());
+
+        // 3. Modifying plain `headers` on an existing HTTP MCP scrubs `_mcp_vault` secrets
+        let (http_created, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_hdr_scrub".into()),
+                name: "HdrScrub".into(),
+                transport: McpTransportKind::Http,
+                url: Some("https://mcp.example.com/v1".into()),
+                headers: BTreeMap::from([("X-Mode".into(), "a".into())]),
+                secret_headers: BTreeMap::from([("Authorization".into(), "Bearer sec".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(http_created.configured_secret_header_keys, vec!["Authorization"]);
+
+        let (http_updated, _) = upsert_mcp_integration(
+            &state,
+            UpsertMcpIntegrationRequest {
+                id: Some("mcp_hdr_scrub".into()),
+                name: "HdrScrub".into(),
+                transport: McpTransportKind::Http,
+                url: Some("https://mcp.example.com/v1".into()),
+                headers: BTreeMap::from([("X-Mode".into(), "b".into())]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            http_updated.configured_secret_header_keys.is_empty(),
+            "modifying plain headers without re-supplying secret must scrub _mcp_vault"
+        );
+        assert!(read_mcp_vault(&state, "mcp_hdr_scrub").headers.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

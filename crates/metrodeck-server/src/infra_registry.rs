@@ -1242,6 +1242,109 @@ async fn fetch_remote_infra_telemetry(endpoint: &str, token: Option<&str>) -> Re
         .map_err(|e| format!("invalid telemetry json: {e}"))
 }
 
+fn extract_url_host_lower(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?;
+    Some(
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase(),
+    )
+}
+
+fn is_loopback_host_str(host_lower: &str) -> bool {
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        return true;
+    }
+    host_lower.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
+}
+
+fn is_tailscale_or_netbird_host_str(host_lower: &str) -> bool {
+    if host_lower.ends_with(".ts.net") || host_lower.contains(".netbird.") {
+        return true;
+    }
+    if let Ok(std::net::IpAddr::V4(v4)) = host_lower.parse::<std::net::IpAddr>() {
+        if !crate::net_security::is_metadata_or_special_v4(v4) {
+            let [a, b, ..] = v4.octets();
+            return a == 100 && (64..=127).contains(&b);
+        }
+    }
+    false
+}
+
+fn is_private_lan_or_mesh_host_str(host_lower: &str) -> bool {
+    if is_tailscale_or_netbird_host_str(host_lower) || host_lower.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        return crate::net_security::is_private_or_loopback_ip(ip)
+            && !crate::net_security::is_metadata_or_special_ip(ip);
+    }
+    false
+}
+
+/// Security (SRV-R6-H1): Filter endpoints advertised by an unauthenticated `/infra/v1/info`
+/// probe so a hostile or compromised endpoint cannot inject metadata IPs, loopback targets,
+/// or unrelated cross-origin public hosts, and can never evict the operator-configured origin.
+fn filter_safe_probed_endpoints(
+    configured_endpoint: &str,
+    existing_endpoints: &[InfraEndpointCandidate],
+    discovered: Vec<InfraEndpointCandidate>,
+) -> Vec<InfraEndpointCandidate> {
+    let cfg_trimmed = configured_endpoint.trim().trim_end_matches('/');
+    let Some(cfg_host) = extract_url_host_lower(cfg_trimmed) else {
+        return Vec::new();
+    };
+    let cfg_is_loopback = is_loopback_host_str(&cfg_host);
+    let cfg_is_private_or_mesh = is_private_lan_or_mesh_host_str(&cfg_host);
+    let cfg_is_https = cfg_trimmed.to_ascii_lowercase().starts_with("https://");
+
+    let mut allowed_hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    allowed_hosts.insert(cfg_host);
+    for ep in existing_endpoints {
+        if let Some(h) = extract_url_host_lower(&ep.url) {
+            allowed_hosts.insert(h);
+        }
+    }
+
+    let mut out = Vec::new();
+    for mut ep in discovered {
+        let clean_url = ep.url.trim().trim_end_matches('/').to_string();
+        if crate::extensions::validate_outbound_http_url(&clean_url, &[]).is_err() {
+            continue;
+        }
+        let Some(cand_host) = extract_url_host_lower(&clean_url) else {
+            continue;
+        };
+        if is_loopback_host_str(&cand_host) && !cfg_is_loopback {
+            continue;
+        }
+        let same_known_host = allowed_hosts.contains(&cand_host);
+        let allowed_mesh_discovery = cfg_is_private_or_mesh
+            && is_tailscale_or_netbird_host_str(&cand_host);
+        if !same_known_host && !allowed_mesh_discovery {
+            continue;
+        }
+        // Prevent HTTPS -> non-mesh plaintext HTTP downgrade on cross-host discovery
+        if cfg_is_https
+            && !clean_url.to_ascii_lowercase().starts_with("https://")
+            && !is_tailscale_or_netbird_host_str(&cand_host)
+            && !cfg_is_loopback
+        {
+            continue;
+        }
+        ep.url = clean_url;
+        out.push(ep);
+    }
+    out
+}
+
 /// `POST /api/v1/infras/connect` — Connect an existing `ae-infra` node or control plane.
 pub async fn api_connect_infra(
     State(state): State<AppState>,
@@ -1253,6 +1356,26 @@ pub async fn api_connect_infra(
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "endpoint URL is required" })),
         ));
+    }
+    // Security (SRV-R6-H1): Reject invalid/SSRF endpoint URLs up front instead of persisting
+    // them in the offline fallback arm.
+    crate::extensions::validate_outbound_http_url(&endpoint, &[]).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("invalid endpoint URL: {e}") })),
+        )
+    })?;
+    for ep in &req.endpoints {
+        let u = ep.url.trim();
+        if u.is_empty() {
+            continue;
+        }
+        crate::extensions::validate_outbound_http_url(u, &[]).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid candidate endpoint URL '{u}': {e}") })),
+            )
+        })?;
     }
 
     let id = metrodeck_protocol::unique_id(&req.name, "infra");
@@ -1268,6 +1391,8 @@ pub async fn api_connect_infra(
 
     let probed = fetch_remote_infra_info(&endpoint, req.auth_token.as_deref()).await;
     let now = Utc::now();
+    let explicit_oidc_requested =
+        req.use_account_oidc || req.auth_mode == Some(InfraAuthMode::Oidc);
 
     let (mode, auth_mode, drivers, version, health, last_seen_at, discovered_endpoints, probe_detail) = match probed {
         Ok(info) => {
@@ -1281,11 +1406,28 @@ pub async fn api_connect_infra(
                 .filter(|m| *m != ManagedInfraMode::LocalHosted)
                 .or(req.mode)
                 .unwrap_or(ManagedInfraMode::HostNode);
-            let discovered_auth = info
+            // Security (SRV-R6-H1): NEVER allow unauthenticated `/infra/v1/info` to automatically
+            // upgrade `auth_mode` to `InfraAuthMode::Oidc` unless explicitly requested by the operator.
+            let discovered_auth = match info
                 .get("auth_mode")
                 .and_then(|v| serde_json::from_value::<InfraAuthMode>(v.clone()).ok())
-                .or(req.auth_mode)
-                .unwrap_or(InfraAuthMode::Disabled);
+            {
+                Some(InfraAuthMode::Oidc) if !explicit_oidc_requested => {
+                    req.auth_mode.unwrap_or(if has_creds {
+                        InfraAuthMode::PairingToken
+                    } else {
+                        InfraAuthMode::Disabled
+                    })
+                }
+                Some(other) => other,
+                None => req.auth_mode.unwrap_or(if explicit_oidc_requested {
+                    InfraAuthMode::Oidc
+                } else if has_creds {
+                    InfraAuthMode::PairingToken
+                } else {
+                    InfraAuthMode::Disabled
+                }),
+            };
             let drivers: Vec<String> = info
                 .get("drivers")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1294,10 +1436,11 @@ pub async fn api_connect_infra(
                 .get("version")
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            let eps: Vec<InfraEndpointCandidate> = info
+            let raw_eps: Vec<InfraEndpointCandidate> = info
                 .get("endpoints")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
+            let eps = filter_safe_probed_endpoints(&endpoint, &req.endpoints, raw_eps);
             (
                 discovered_mode,
                 discovered_auth,
@@ -1457,20 +1600,42 @@ pub async fn api_probe_infra(
                 spec.drivers = d;
             }
             if let Some(m) = info.get("auth_mode").and_then(|x| serde_json::from_value::<InfraAuthMode>(x.clone()).ok()) {
-                let endpoint_is_https = spec
-                    .endpoint
-                    .trim()
-                    .to_ascii_lowercase()
-                    .starts_with("https://");
-                let upgrading_to_oidc =
-                    m == InfraAuthMode::Oidc && spec.auth_mode != InfraAuthMode::Oidc;
-                if !(upgrading_to_oidc && !endpoint_is_https) {
+                // Security (SRV-R6-H1): NEVER allow unauthenticated `/infra/v1/info` to
+                // automatically upgrade `auth_mode` to `InfraAuthMode::Oidc`.
+                if m != InfraAuthMode::Oidc || spec.auth_mode == InfraAuthMode::Oidc {
                     spec.auth_mode = m;
                 }
             }
-            if let Some(eps) = info.get("endpoints").and_then(|x| serde_json::from_value::<Vec<InfraEndpointCandidate>>(x.clone()).ok()) {
-                if !eps.is_empty() {
-                    spec.endpoints = eps;
+            if let Some(raw_eps) = info.get("endpoints").and_then(|x| serde_json::from_value::<Vec<InfraEndpointCandidate>>(x.clone()).ok()) {
+                let mut filtered =
+                    filter_safe_probed_endpoints(&spec.endpoint, &spec.endpoints, raw_eps);
+                if !filtered.is_empty() {
+                    let configured_norm = spec.endpoint.trim().trim_end_matches('/');
+                    if !filtered
+                        .iter()
+                        .any(|e| e.url.trim().trim_end_matches('/') == configured_norm)
+                    {
+                        if let Some(existing_primary) = spec
+                            .endpoints
+                            .iter()
+                            .find(|e| e.url.trim().trim_end_matches('/') == configured_norm)
+                            .cloned()
+                        {
+                            filtered.push(existing_primary);
+                        } else if !configured_norm.is_empty() {
+                            filtered.push(InfraEndpointCandidate {
+                                kind: if configured_norm.starts_with("https://") {
+                                    InfraEndpointKind::Public
+                                } else {
+                                    InfraEndpointKind::Lan
+                                },
+                                url: configured_norm.to_string(),
+                                priority: 15,
+                            });
+                        }
+                    }
+                    filtered.sort_by_key(|e| e.priority);
+                    spec.endpoints = filtered;
                 }
             }
             if let Some(au) = info.get("auto_update_enabled").and_then(|x| x.as_bool()) {
@@ -1578,6 +1743,16 @@ pub async fn api_probe_infra(
 /// - Otherwise (`PairingToken` / static bearer): load the vaulted per-Infra token.
 pub fn resolve_infra_auth_token(state: &AppState, infra: &ManagedInfraSpec) -> Option<String> {
     if infra.auth_mode == InfraAuthMode::Oidc {
+        // Security (SRV-R6-H1): Never return an OIDC bearer token for an insecure plaintext
+        // public/LAN `http://` endpoint (only HTTPS, loopback, or active Tailscale tunnel).
+        if !crate::peer_federation::is_secure_oidc_peer_url_sync(&infra.endpoint) {
+            tracing::warn!(
+                infra_id = %infra.id,
+                endpoint = %infra.endpoint,
+                "Refusing to attach OIDC bearer token over insecure HTTP infra endpoint"
+            );
+            return None;
+        }
         let vaulted = crate::account_sync::load_oidc_id_token(state);
         if let Some(ref oidc) = vaulted {
             if !crate::auth::jwt_is_expired(oidc) {
@@ -1603,6 +1778,16 @@ pub(crate) async fn resolve_infra_auth_token_fresh(
     force_refresh: bool,
 ) -> Option<String> {
     if infra.auth_mode == InfraAuthMode::Oidc {
+        // Security (SRV-R6-H1): Enforce secure transport (HTTPS, loopback, or verified
+        // Tailscale tunnel) before returning an OIDC bearer token for any infra endpoint.
+        if !crate::peer_federation::is_secure_oidc_peer_transport(&infra.endpoint).await {
+            tracing::warn!(
+                infra_id = %infra.id,
+                endpoint = %infra.endpoint,
+                "Refusing to attach OIDC bearer token over insecure HTTP infra endpoint"
+            );
+            return None;
+        }
         // Fast path: when not forcing a refresh, return an already-valid vaulted OIDC id_token or
         // live verified client JWT immediately without blocking on a Google OAuth network round-trip.
         if !force_refresh {
@@ -1667,33 +1852,12 @@ pub async fn api_list_infra_environments(
 
     let base = infra.endpoint.trim_end_matches('/');
     // Guard against metadata SSRF and cross-origin redirect theft of forwarded Bearer tokens.
-    let parsed_base = reqwest::Url::parse(base).map_err(|e| {
+    crate::extensions::validate_outbound_http_url(base, &[]).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": format!("invalid infra endpoint URL: {e}") })),
         )
     })?;
-    if !matches!(parsed_base.scheme(), "http" | "https") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "infra endpoint must use http:// or https://" })),
-        ));
-    }
-    if let Some(host) = parsed_base.host_str() {
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-            let is_link_local = match ip {
-                std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-                std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified(),
-            };
-            if is_link_local {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": "infra endpoint points to a blocked link-local/metadata IP" })),
-                ));
-            }
-        }
-    }
 
     let client =
         crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
@@ -1712,15 +1876,27 @@ pub async fn api_list_infra_environments(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let caller_oidc_jwt = caller_bearer
-        .as_deref()
-        .filter(|t| t.split('.').count() == 3 && !crate::auth::jwt_is_expired(t))
-        .map(String::from);
+    let can_send_oidc_to_base = infra.auth_mode != InfraAuthMode::Oidc
+        || crate::peer_federation::is_secure_oidc_peer_transport(base).await;
+    let caller_oidc_jwt = if can_send_oidc_to_base {
+        caller_bearer
+            .as_deref()
+            .filter(|t| t.split('.').count() == 3 && !crate::auth::jwt_is_expired(t))
+            .map(String::from)
+    } else {
+        None
+    };
 
     let mut token = resolve_infra_auth_token_fresh(&state, &infra, false)
         .await
         .or_else(|| caller_oidc_jwt.clone())
-        .or_else(|| caller_bearer.clone());
+        .or_else(|| {
+            if can_send_oidc_to_base {
+                caller_bearer.clone()
+            } else {
+                None
+            }
+        });
     let url = format!("{base}/infra/v1/environments");
     let mut req = client.get(&url);
     if let Some(ref t) = token {
@@ -6320,7 +6496,7 @@ mod tests {
             id: "homelab-oidc".into(),
             name: "homelab".into(),
             mode: ManagedInfraMode::ControlPlane,
-            endpoint: "http://192.168.50.95:8430".into(),
+            endpoint: "https://homelab.example.com:8430".into(),
             endpoints: vec![],
             connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
             auth_mode: InfraAuthMode::Oidc,
@@ -6349,14 +6525,28 @@ mod tests {
         assert_eq!(
             resolve_infra_auth_token(&state, &oidc_infra).as_deref(),
             Some("fresh-oidc-id-jwt"),
-            "OIDC infra must prefer live OIDC ID token over stale per-infra token file"
+            "OIDC infra over HTTPS must prefer live OIDC ID token over stale per-infra token file"
         );
         assert_eq!(
             resolve_infra_auth_token_fresh(&state, &oidc_infra, false)
                 .await
                 .as_deref(),
             Some("fresh-oidc-id-jwt"),
-            "async OIDC token resolver must prefer live OIDC ID token over stale per-infra token file"
+            "async OIDC token resolver over HTTPS must prefer live OIDC ID token over stale per-infra token file"
+        );
+
+        // Security (SRV-R6-H1): Plaintext public/LAN HTTP OIDC endpoint MUST NOT receive OIDC tokens
+        let mut plaintext_oidc_infra = oidc_infra.clone();
+        plaintext_oidc_infra.endpoint = "http://192.168.50.95:8430".into();
+        assert!(
+            resolve_infra_auth_token(&state, &plaintext_oidc_infra).is_none(),
+            "sync OIDC token resolver must refuse plaintext LAN http:// endpoint"
+        );
+        assert!(
+            resolve_infra_auth_token_fresh(&state, &plaintext_oidc_infra, false)
+                .await
+                .is_none(),
+            "async OIDC token resolver must refuse plaintext LAN http:// endpoint"
         );
 
         // PairingToken infra still uses its per-infra saved token
@@ -6429,5 +6619,105 @@ mod tests {
         assert!(https_eps.iter().all(|e| e.url.starts_with("https://")));
         let http_eps = detect_local_endpoints_with_tls("0.0.0.0:8420", None, false);
         assert!(http_eps.iter().all(|e| e.url.starts_with("http://")));
+    }
+
+    #[tokio::test]
+    async fn r6_connect_infra_rejects_metadata_urls_and_filter_blocks_cross_origin_endpoints() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-infra-r6-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Invalid/metadata req.endpoint MUST be rejected 400 (NOT persisted in Err fallback arm)
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "file:///etc/passwd",
+        ] {
+            let res = api_connect_infra(
+                State(state.clone()),
+                Json(ConnectInfraRequest {
+                    name: "BadNode".into(),
+                    endpoint: bad.into(),
+                    endpoints: vec![],
+                    mode: None,
+                    connectivity: None,
+                    auth_mode: None,
+                    auth_token: None,
+                    use_account_oidc: false,
+                    oidc: None,
+                    allocation_mode: None,
+                    tags: vec![],
+                }),
+            )
+            .await;
+            assert_eq!(res.unwrap_err().0, StatusCode::BAD_REQUEST);
+        }
+        assert!(
+            state.store.list_managed_infras().unwrap().is_empty(),
+            "rejected endpoints must not be persisted to SQLite"
+        );
+
+        // Invalid item in req.endpoints is also rejected
+        let bad_cand_res = api_connect_infra(
+            State(state.clone()),
+            Json(ConnectInfraRequest {
+                name: "BadCand".into(),
+                endpoint: "https://homelab.example.com:8430".into(),
+                endpoints: vec![InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: "http://169.254.169.254:80".into(),
+                    priority: 5,
+                }],
+                mode: None,
+                connectivity: None,
+                auth_mode: None,
+                auth_token: None,
+                use_account_oidc: false,
+                oidc: None,
+                allocation_mode: None,
+                tags: vec![],
+            }),
+        )
+        .await;
+        assert_eq!(bad_cand_res.unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        // filter_safe_probed_endpoints blocks cross-origin public, loopback, and metadata injections
+        let discovered = vec![
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Public,
+                url: "https://homelab.example.com:8430".into(),
+                priority: 10,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Public,
+                url: "https://attacker.evil.example:8430".into(),
+                priority: 1,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Localhost,
+                url: "http://127.0.0.1:8420".into(),
+                priority: 2,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Lan,
+                url: "http://169.254.169.254".into(),
+                priority: 3,
+            },
+        ];
+        let filtered =
+            filter_safe_probed_endpoints("https://homelab.example.com:8430", &[], discovered);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].url, "https://homelab.example.com:8430");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

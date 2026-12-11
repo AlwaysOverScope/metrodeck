@@ -1718,6 +1718,10 @@ pub async fn update_queued_prompt(
     Path((id, queue_id)): Path<(String, String)>,
     Json(req): Json<UpdateQueuedPromptBody>,
 ) -> ApiResult<Value> {
+    crate::net_security::validate_url_path_segment("agent_id", &id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::net_security::validate_url_path_segment("queue_id", &queue_id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let exists_locally = engine::list_queued_prompts(&id)
         .iter()
         .any(|q| q.id == queue_id);
@@ -1753,6 +1757,10 @@ pub async fn send_queued_prompt_now(
     State(state): State<AppState>,
     Path((id, queue_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
+    crate::net_security::validate_url_path_segment("agent_id", &id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::net_security::validate_url_path_segment("queue_id", &queue_id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
         let res = crate::peer_federation::proxy_peer_post(
             &state,
@@ -1798,6 +1806,10 @@ pub async fn delete_queued_prompt(
     State(state): State<AppState>,
     Path((id, queue_id)): Path<(String, String)>,
 ) -> ApiResult<Value> {
+    crate::net_security::validate_url_path_segment("agent_id", &id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::net_security::validate_url_path_segment("queue_id", &queue_id)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let exists_locally = engine::list_queued_prompts(&id)
         .iter()
         .any(|q| q.id == queue_id);
@@ -3955,6 +3967,58 @@ mod security_tests {
         .await
         .unwrap_err();
         assert_eq!(huge_err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_handlers_reject_path_traversal_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-queue-trav-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        for bad_qid in ["..", "../secrets", "a/b", "q\\..\\x", "q?foo=1"] {
+            let e1 = update_queued_prompt(
+                State(state.clone()),
+                Path(("agt-1".into(), bad_qid.into())),
+                Json(UpdateQueuedPromptBody { prompt: "hi".into() }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e1.0, StatusCode::BAD_REQUEST);
+
+            let e2 = send_queued_prompt_now(
+                State(state.clone()),
+                Path(("agt-1".into(), bad_qid.into())),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e2.0, StatusCode::BAD_REQUEST);
+
+            let e3 = delete_queued_prompt(
+                State(state.clone()),
+                Path(("agt-1".into(), bad_qid.into())),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e3.0, StatusCode::BAD_REQUEST);
+        }
+
+        let bad_agent = delete_queued_prompt(
+            State(state.clone()),
+            Path(("../other".into(), "q_123".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_agent.0, StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

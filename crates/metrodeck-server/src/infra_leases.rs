@@ -826,56 +826,15 @@ impl HubLeaseClient {
     }
 
     fn save_stored_file_atomic(&self, file: &StoredHubLeaseFile) -> Result<(), String> {
-        if let Some(parent) = self.storage_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create hub-lease dir: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
         let serialized = serde_json::to_vec_pretty(file)
             .map_err(|e| format!("serialize hub-lease.json: {e}"))?;
-        let tmp_path = self
-            .storage_path
-            .with_extension(format!("json.tmp.{}", uuid::Uuid::now_v7().simple()));
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| format!("open temp hub-lease file: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
-            f.write_all(&serialized)
-                .map_err(|e| format!("write temp hub-lease file: {e}"))?;
-            f.sync_all()
-                .map_err(|e| format!("fsync temp hub-lease file: {e}"))?;
-        }
-        std::fs::rename(&tmp_path, &self.storage_path)
-            .map_err(|e| format!("atomic rename hub-lease.json: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &self.storage_path,
-                std::fs::Permissions::from_mode(0o600),
-            );
-        }
+        // Security (SRV-R6-L2): Delegate both primary and fallback writes to
+        // `write_secret_file_atomic` (0600 before payload write, symlink rejection, fsync+rename).
+        crate::net_security::write_secret_file_atomic(&self.storage_path, &serialized)?;
         // Keep ~/.config/metrodeck/hub-lease.json in sync if it already existed (avoid stale pre-rotation token!)
         if let Some(ref home_p) = self.fallback_home_path {
             if home_p != &self.storage_path && home_p.exists() {
-                let _ = std::fs::write(home_p, &serialized);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(home_p, std::fs::Permissions::from_mode(0o600));
-                }
+                let _ = crate::net_security::write_secret_file_atomic(home_p, &serialized);
             }
         }
         Ok(())
@@ -1243,5 +1202,51 @@ pub async fn api_hub_lease_enroll(
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_stored_file_atomic_writes_0600_and_rejects_symlink() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-hub-lease-r6-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let client = HubLeaseClient::new(&db_path, None, None);
+
+        let lease = StoredHubLeaseFile {
+            hub_url: "https://hub.example.com".into(),
+            infra_id: Some("station-1".into()),
+            family_id: Some("fam-1".into()),
+            refresh_token: "mdk_irt_secret_token_value".into(),
+            updated_at: Some(Utc::now()),
+        };
+        client.save_stored_file_atomic(&lease).unwrap();
+        assert!(client.storage_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&client.storage_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "hub-lease.json must have 0600 permissions");
+
+            // Symlink at storage_path must be rejected
+            let target = tmp.join("clobber-target.txt");
+            std::fs::write(&target, b"original").unwrap();
+            std::fs::remove_file(&client.storage_path).unwrap();
+            std::os::unix::fs::symlink(&target, &client.storage_path).unwrap();
+            assert!(client.save_stored_file_atomic(&lease).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

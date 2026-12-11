@@ -133,6 +133,7 @@ import {
   ensureLocalDaemon,
   getPlatformInfo,
   isTauriRuntime,
+  openEditorUri,
   type DesktopAppApplyResult,
   type DesktopAppUpdateStatus,
   type PlatformInfo,
@@ -147,7 +148,7 @@ import {
   type BrokerProvider,
 } from '@/services/authBroker';
 import { APP_VERSION } from '@/services/version';
-import { safeVsCodeUri } from '@/utils/urlSafety';
+import { safeEditorUri } from '@/utils/editorLinks';
 import {
   isCloudSessionRefreshExpired,
   isPrimaryAccountSessionExpired,
@@ -4275,12 +4276,21 @@ export const useAppStore = defineStore('app', () => {
     if (res.launched) {
       addToast('success', 'Opened in VS Code', res.file ? `${res.file}` : res.target_path);
     } else if (res.vscode_uri) {
-      const safeUri = safeVsCodeUri(res.vscode_uri);
-      if (safeUri) {
-        window.open(safeUri, '_blank', 'noopener,noreferrer');
+      const safeUri = safeEditorUri(res.vscode_uri);
+      const isVsCodeScheme = Boolean(safeUri && /^vscode(?:-insiders)?:\/\//i.test(safeUri));
+      if (safeUri && isVsCodeScheme) {
+        if (isTauriRuntime() && !isAndroidNativeApp()) {
+          await openEditorUri(safeUri);
+        } else {
+          window.open(safeUri, '_blank', 'noopener,noreferrer');
+        }
         addToast('info', 'Opening VS Code URI', safeUri);
       } else {
-        addToast('warning', 'Blocked invalid VS Code URI', 'Only vscode:// and vscode-insiders:// URIs are allowed.');
+        addToast(
+          'warning',
+          'Blocked invalid VS Code URI',
+          'Only canonical vscode:// and vscode-insiders:// file or ssh-remote URIs are allowed.'
+        );
       }
     } else if (res.error) {
       addToast('warning', 'Could not launch VS Code', res.error);
@@ -5328,8 +5338,11 @@ export const useAppStore = defineStore('app', () => {
     if (isTauriRuntime()) {
       await bwsNativeDisconnect().catch(() => null);
     }
+    const signedOutScope =
+      cloudSession.value?.email ?? accountProfile.value?.primary_email ?? null;
     cloudSession.value = null;
-    clientNotesVault.resetMemory();
+    await clientNotesVault.purgePersistedAccount(signedOutScope).catch(() => {});
+    await clientNotesVault.purgePersistedAccount(null).catch(() => {});
     lastKnownCloudRevision = null;
     desktopSetupMissing.value = false;
     syncAuthExpired.value = false;
@@ -6818,6 +6831,8 @@ export const useAppStore = defineStore('app', () => {
       await ensureClientVaultReady();
       // Pull & LWW-merge latest remote snapshot BEFORE pushing so edits from another device
       // (Mac, Desktop, Android) or a homelab agent MCP call are never overwritten.
+      // Fail closed on ANY non-DesktopNotSetUpError pull failure so transient errors can never
+      // overwrite Google Drive with stale or partial local state.
       let remoteBundle: SetupSyncBundle | null = null;
       try {
         const pulled = await provider.pullBundle();
@@ -6830,8 +6845,16 @@ export const useAppStore = defineStore('app', () => {
             (isSessionExpiredSyncError(pullErr) && getLastCloudRefreshOutcome() !== 'transient_error')
           ) {
             cloudSyncAuthExpired.value = true;
-            return false;
           }
+          if (!silent) {
+            const msg = pullErr instanceof Error ? pullErr.message : String(pullErr);
+            addToast(
+              'warning',
+              'Cloud sync paused',
+              `Aborted push because pulling latest cloud snapshot failed: ${msg}`
+            );
+          }
+          return false;
         }
       }
 
@@ -6852,8 +6875,23 @@ export const useAppStore = defineStore('app', () => {
         (d) => d.client_id !== settings.clientId
       );
       const existingCached = remoteBundle ?? loadCachedDriveBundle();
+      type SetupSyncBundleV2 = SetupSyncBundle & { integrations?: ProviderIntegration[] };
+      const remoteIntegrations = (remoteBundle as SetupSyncBundleV2 | null)?.integrations;
+      const cachedIntegrations = (existingCached as SetupSyncBundleV2 | null)?.integrations;
+      const preservedIntegrations =
+        integrations.value.length > 0
+          ? integrations.value
+          : Array.isArray(remoteIntegrations)
+            ? remoteIntegrations
+            : Array.isArray(cachedIntegrations)
+              ? cachedIntegrations
+              : [];
+      const canonicalSecrets =
+        projectSecrets.value.length > 0
+          ? projectSecrets.value
+          : (remoteBundle?.secrets ?? remoteBundle?.project_secrets ?? []);
       const vaultExport = clientNotesVault.exportForBundle();
-      const bundle: SetupSyncBundle = {
+      const bundle: SetupSyncBundleV2 = {
         schema_version: 2,
         profile: {
           ...baseProfile,
@@ -6890,10 +6928,8 @@ export const useAppStore = defineStore('app', () => {
         notes: vaultExport.notes,
         note_meta: vaultExport.note_meta,
         note_tombstones: vaultExport.note_tombstones,
-        project_secrets:
-          projectSecrets.value.length > 0
-            ? projectSecrets.value
-            : (remoteBundle?.project_secrets ?? remoteBundle?.secrets ?? []),
+        secrets: canonicalSecrets,
+        integrations: preservedIntegrations,
         tombstones: existingCached?.tombstones ?? {},
         exported_at: now,
       };
@@ -6903,7 +6939,6 @@ export const useAppStore = defineStore('app', () => {
       }
       cloudSyncAuthExpired.value = false;
       lastSyncedAt.value = res.syncedAt;
-      void silent;
       return true;
     } catch (err) {
       if (
@@ -6911,6 +6946,9 @@ export const useAppStore = defineStore('app', () => {
         (isSessionExpiredSyncError(err) && getLastCloudRefreshOutcome() !== 'transient_error')
       ) {
         cloudSyncAuthExpired.value = true;
+      } else if (!silent) {
+        const msg = err instanceof Error ? err.message : String(err);
+        addToast('warning', 'Cloud sync blocked', msg);
       }
       return false;
     } finally {

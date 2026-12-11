@@ -795,7 +795,8 @@ function attachCollabNoteRoom(pid: string | null | undefined, path: string | nul
       incoming,
       selfClientId: settings.clientId,
     });
-    if (res.action === 'apply_live') {
+    const relayUnverified = settings.collabEndpointMode === 'relay' && !collab.selfActor;
+    if (res.action === 'apply_live' && !relayUnverified) {
       collabNoteRev = Math.max(collabNoteRev, res.revision);
       activeContent.value = res.content;
     }

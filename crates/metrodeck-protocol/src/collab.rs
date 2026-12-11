@@ -39,16 +39,21 @@ pub enum CollabScope {
 }
 
 impl CollabScope {
-    /// Canonical partition key used by the hub so rooms can never cross tenant boundaries.
+    /// Canonical, collision-free partition key used by the hub so rooms can never cross
+    /// tenant boundaries even if `org_id` or `workspace_id` contain `:`.
     pub fn partition_key(&self) -> String {
         match self {
-            Self::Personal { profile_id } => format!("personal:{profile_id}"),
+            Self::Personal { profile_id } => format!("p:{}:{}", profile_id.len(), profile_id),
             Self::Org {
                 org_id,
                 workspace_id,
-            } => match workspace_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                Some(ws) => format!("org:{org_id}:ws:{ws}"),
-                None => format!("org:{org_id}"),
+            } => match workspace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ws) => format!("ow:{}:{}:{}:{}", org_id.len(), org_id, ws.len(), ws),
+                None => format!("o:{}:{}", org_id.len(), org_id),
             },
         }
     }
@@ -351,4 +356,47 @@ pub enum CollabServerFrame {
         code: String,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_key_is_collision_free_with_colons() {
+        let a = CollabScope::Org {
+            org_id: "acme:ws:prod".into(),
+            workspace_id: None,
+        };
+        let b = CollabScope::Org {
+            org_id: "acme".into(),
+            workspace_id: Some("prod".into()),
+        };
+        assert_ne!(a.partition_key(), b.partition_key());
+
+        let c = CollabScope::Org {
+            org_id: "a:1:b".into(),
+            workspace_id: Some("c".into()),
+        };
+        let d = CollabScope::Org {
+            org_id: "a".into(),
+            workspace_id: Some("b:1:c".into()),
+        };
+        assert_ne!(c.partition_key(), d.partition_key());
+
+        let personal = CollabScope::Personal {
+            profile_id: "o:4:acme".into(),
+        };
+        let org = CollabScope::Org {
+            org_id: "acme".into(),
+            workspace_id: None,
+        };
+        assert_ne!(personal.partition_key(), org.partition_key());
+
+        let blank_ws = CollabScope::Org {
+            org_id: "acme".into(),
+            workspace_id: Some("   ".into()),
+        };
+        assert_eq!(blank_ws.partition_key(), org.partition_key());
+    }
 }
