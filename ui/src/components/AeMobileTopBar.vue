@@ -28,8 +28,15 @@ const router = useRouter();
 const showStatusPill = computed(() => app.outbox.length > 0 || app.syncState !== 'live_sse');
 
 const syncTone = computed(() => {
+  if (
+    settings.simulatedOffline ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+    app.syncState === 'offline'
+  ) {
+    return { color: 'var(--ae-text-muted)', label: 'Offline', cls: 'sync-chip--offline' };
+  }
   if (app.isCloudSyncMode) {
-    return { color: 'var(--ae-accent-primary)', label: 'Syncing…', cls: 'sync-chip--cloud' };
+    return { color: 'var(--ae-accent-primary)', label: 'Cloud', cls: 'sync-chip--cloud' };
   }
   switch (app.syncState) {
     case 'live_sse':
@@ -429,7 +436,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="mobile-brand"
-        title="Switch between Dashboard and Work"
+        title="Cycle Work / SpecFlow / Dashboard"
         @click="flipMode"
       >
         <span class="mobile-brand__icon" aria-hidden="true">

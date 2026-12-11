@@ -88,7 +88,12 @@ import {
   trailingInterruptDivider,
 } from '@/utils/chatMessage';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
-import { isLocalhostUrl } from '@/services/endpointRace';
+import {
+  isLocalhostUrl,
+  isSafeBearerEndpoint,
+  transportAwareFetch,
+} from '@/services/endpointRace';
+import { mergeTranscriptSnapshotForPersistence } from '@/utils/notesReconcile';
 import { safeHttpUrl } from '@/utils/urlSafety';
 import {
   resolveConnectedRemoteInfra,
@@ -1227,15 +1232,15 @@ async function onWindowPaste(e: ClipboardEvent) {
       paths.push(res.path);
     }
     if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
-    const base = settings.serverUrl.replace(/\/+$/, '');
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
     for (const p of paths) {
-      await fetch(`${base}/api/v1/agents/${encodeURIComponent(entityId)}/tmux/send`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ keys: p, enter: false, bracketed_paste: true }),
-      });
+      await workAuthorizedFetch(
+        `/api/v1/agents/${encodeURIComponent(entityId)}/tmux/send`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ keys: p, enter: false, bracketed_paste: true }),
+        },
+        true
+      );
     }
     app.addToast('success', 'Pasted image into tmux', paths[0]);
   } catch (err) {
@@ -1504,7 +1509,9 @@ watch(
 
     const nextSelected = resolveInitialSelectedSessionKey({
       currentKey: selectedKey.value,
-      savedKey: readSavedSessionKey(activeProject.value?.id),
+      savedKey:
+        readSavedSessionKey(activeProject.value?.id) ??
+        settings.getSelectedSessionForProject(activeProject.value?.id ?? null),
       sessionKeys: list.map((s) => s.key),
     });
     if (selectedKey.value !== nextSelected) {
@@ -1857,12 +1864,14 @@ async function recoverDegradedSession() {
   if (!aid || recoveringSession.value) return;
   recoveringSession.value = true;
   try {
-    const { base, headers } = apiBaseAndHeaders(true);
-    const resp = await fetch(`${base}/api/v1/agents/${encodeURIComponent(aid)}/tmux/recover`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ force: true }),
-    });
+    const resp = await workAuthorizedFetch(
+      `/api/v1/agents/${encodeURIComponent(aid)}/tmux/recover`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ force: true }),
+      },
+      true
+    );
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       throw new Error(data?.error || `Recovery failed (${resp.status})`);
@@ -2584,20 +2593,43 @@ async function fetchLiveTranscript(
     const nextSource = data.source ?? null;
     const prev = transcriptCache[agentId];
     // For prefetchOnly (limit=10), never shrink a richer already-loaded session cache
+    const pageMerged = mergeTailTranscriptPage(prev, {
+      messages: tailMsgs,
+      totalCount: data.total_count,
+      startIndex: data.start_index,
+      hasMore: data.has_more,
+    });
     const mergedWindow =
-      prefetchOnly && prev && prev.messages.length > tailMsgs.length
-        ? mergeTailTranscriptPage(prev, {
-            messages: tailMsgs,
-            totalCount: data.total_count,
-            startIndex: data.start_index,
-            hasMore: data.has_more,
-          })
-        : mergeTailTranscriptPage(prev, {
-            messages: tailMsgs,
-            totalCount: data.total_count,
-            startIndex: data.start_index,
-            hasMore: data.has_more,
-          });
+      prefetchOnly && prev && prev.messages.length > pageMerged.messages.length
+        ? (() => {
+            const safeSnap = mergeTranscriptSnapshotForPersistence(
+              {
+                source: prev.source,
+                messages: prev.messages,
+                fingerprint: prev.fingerprint,
+                savedAt: Date.now(),
+                totalCount: prev.totalCount,
+                startIndex: prev.startIndex,
+                hasMore: prev.hasMore,
+              },
+              {
+                source: nextSource,
+                messages: tailMsgs,
+                fingerprint: fingerprintTranscript(nextSource, tailMsgs),
+                savedAt: Date.now(),
+                totalCount: pageMerged.totalCount,
+                startIndex: pageMerged.startIndex,
+                hasMore: pageMerged.hasMore,
+              }
+            );
+            return {
+              messages: safeSnap.messages as TranscriptMessage[],
+              totalCount: safeSnap.totalCount ?? safeSnap.messages.length,
+              startIndex: safeSnap.startIndex ?? 0,
+              hasMore: Boolean(safeSnap.hasMore),
+            };
+          })()
+        : pageMerged;
     const nextMsgs = mergedWindow.messages;
     const nextFp = fingerprintTranscript(nextSource, nextMsgs);
     // A refresh can widen the loaded window upward (the rail only prefetches a 10-message tail,
@@ -2739,17 +2771,27 @@ async function fetchLiveTranscript(
 
 const activeTranscriptPagination = computed(() => {
   const entityId = activeSession.value?.entityId;
+  const offline =
+    isClientOffline() ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting';
   if (!entityId) {
-    return { hasMore: false, remainingCount: 0, loading: false };
+    return { hasMore: false, remainingCount: 0, loading: false, offline };
   }
   const cached = transcriptCache[entityId];
   if (!cached || !cached.hasMore || cached.startIndex <= 0) {
-    return { hasMore: false, remainingCount: 0, loading: Boolean(loadingOlderByAgent[entityId]) };
+    return {
+      hasMore: false,
+      remainingCount: 0,
+      loading: Boolean(loadingOlderByAgent[entityId]),
+      offline,
+    };
   }
   return {
     hasMore: true,
     remainingCount: cached.startIndex,
     loading: Boolean(loadingOlderByAgent[entityId]),
+    offline,
   };
 });
 
@@ -3663,13 +3705,11 @@ const isSessionTranscriptLoading = computed(() => {
   const s = activeSession.value;
   if (!s?.entityId) return false;
   if (feedItems.value.length > 0 || pendingPrompts.value.length > 0) return false;
-  if (isClientOffline()) return false;
+  if (isClientOffline() || app.syncState === 'offline' || app.syncState === 'reconnecting') {
+    return false;
+  }
   if (transcriptLoadingIds.value.has(s.entityId)) return true;
-  if (
-    !transcriptFetchedIds.value.has(s.entityId) &&
-    !transcriptCache[s.entityId] &&
-    app.syncState !== 'offline'
-  ) {
+  if (!transcriptFetchedIds.value.has(s.entityId) && !transcriptCache[s.entityId]) {
     return true;
   }
   return false;
@@ -3928,16 +3968,13 @@ async function commitVoiceTranscript(text: string) {
 
   if (workMode.value === 'tmux' && activeSession.value?.entityId) {
     try {
-      const base = settings.serverUrl.replace(/\/+$/, '');
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
-      await fetch(
-        `${base}/api/v1/agents/${encodeURIComponent(activeSession.value.entityId)}/tmux/send`,
+      await workAuthorizedFetch(
+        `/api/v1/agents/${encodeURIComponent(activeSession.value.entityId)}/tmux/send`,
         {
           method: 'POST',
-          headers,
           body: JSON.stringify({ keys: cleaned, enter: settings.voiceAutoSend }),
-        }
+        },
+        true
       );
     } catch {
       app.addToast('warning', 'Voice → Tmux', 'Could not deliver voice input to tmux.');
@@ -4570,8 +4607,34 @@ function apiBaseAndHeaders(json = false): { base: string; headers: Record<string
   const base = settings.serverUrl.replace(/\/+$/, '');
   const headers: Record<string, string> = {};
   if (json) headers['Content-Type'] = 'application/json';
-  if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
+  if (settings.authToken && isSafeBearerEndpoint(base)) {
+    headers.Authorization = `Bearer ${settings.authToken}`;
+  }
   return { base, headers };
+}
+
+async function workAuthorizedFetch(
+  path: string,
+  init: RequestInit = {},
+  json = false
+): Promise<Response> {
+  const { base, headers: baseHeaders } = apiBaseAndHeaders(json);
+  const url = `${base}${path}`;
+  const headers: Record<string, string> = {
+    ...baseHeaders,
+    ...((init.headers as Record<string, string> | undefined) ?? {}),
+  };
+  let resp = await transportAwareFetch(url, { ...init, headers });
+  if (resp.status === 401 && isSafeBearerEndpoint(url)) {
+    const fresh = await app.refreshOidcAuthToken().catch(() => null);
+    if (fresh) {
+      resp = await transportAwareFetch(url, {
+        ...init,
+        headers: { ...headers, Authorization: `Bearer ${fresh}` },
+      });
+    }
+  }
+  return resp;
 }
 
 async function controlActiveGoal(action: 'pause' | 'resume' | 'stop') {
@@ -4579,15 +4642,16 @@ async function controlActiveGoal(action: 'pause' | 'resume' | 'stop') {
   if (!entityId || goalActionBusy.value) return;
   goalActionBusy.value = action;
   try {
-    const { base, headers } = apiBaseAndHeaders(action !== 'stop');
-    const url = `${base}/api/v1/agents/${encodeURIComponent(entityId)}/goal`;
     let resp: Response | null = null;
     if (!isClientOffline() && !(isAndroidMobile.value && isLocalhostUrl(settings.serverUrl))) {
-      resp = await fetch(url, {
-        method: action === 'stop' ? 'DELETE' : 'POST',
-        headers,
-        body: action === 'stop' ? undefined : JSON.stringify({ action }),
-      }).catch(() => null);
+      resp = await workAuthorizedFetch(
+        `/api/v1/agents/${encodeURIComponent(entityId)}/goal`,
+        {
+          method: action === 'stop' ? 'DELETE' : 'POST',
+          body: action === 'stop' ? undefined : JSON.stringify({ action }),
+        },
+        action !== 'stop'
+      ).catch(() => null);
     }
     if (resp && resp.ok) {
       const payload = await resp.json().catch(() => null);
@@ -4760,6 +4824,25 @@ function onWindowBeforeUnload() {
   flushCurrentDraft();
 }
 
+function onSignOutClearCaches() {
+  for (const k of Object.keys(transcriptCache)) delete transcriptCache[k];
+  for (const k of Object.keys(localPendingPrompts)) delete localPendingPrompts[k];
+  for (const k of Object.keys(sessionPreviews)) delete sessionPreviews[k];
+  for (const k of Object.keys(activeGoalByAgent)) delete activeGoalByAgent[k];
+  for (const k of Object.keys(liveInteractivePrompts)) delete liveInteractivePrompts[k];
+  for (const k of Object.keys(bgActivityByAgent)) delete bgActivityByAgent[k];
+  for (const k of Object.keys(loadingOlderByAgent)) delete loadingOlderByAgent[k];
+  for (const k of Object.keys(locallySettledIdleFp)) delete locallySettledIdleFp[k];
+  for (const k of Object.keys(draftCache)) delete draftCache[k];
+  transcriptFetchedIds.value = new Set();
+  transcriptLoadingIds.value = new Set();
+  transcriptStablePolls.clear();
+  selectedKey.value = null;
+  promptText.value = '';
+  notepadContent.value = '';
+  notepadSavedContent.value = '';
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onKeyUp, true);
@@ -4767,6 +4850,7 @@ onMounted(() => {
   window.addEventListener('paste', onWindowPaste);
   window.addEventListener('online', onWindowOnline);
   window.addEventListener('beforeunload', onWindowBeforeUnload);
+  window.addEventListener('ae-sign-out-clear-caches', onSignOutClearCaches);
   document.addEventListener('visibilitychange', onWorkVisibilityChange);
   hydrateDraftPreviewsFromStorage();
   // `watch(sessions, ..., { immediate: true })` may already have populated `selectedKey`
@@ -4829,6 +4913,7 @@ onUnmounted(() => {
   window.removeEventListener('paste', onWindowPaste);
   window.removeEventListener('online', onWindowOnline);
   window.removeEventListener('beforeunload', onWindowBeforeUnload);
+  window.removeEventListener('ae-sign-out-clear-caches', onSignOutClearCaches);
   document.removeEventListener('visibilitychange', onWorkVisibilityChange);
   clearTranscriptPoll();
   clearSwipeTimers();
@@ -4993,6 +5078,9 @@ async function loadDraftIntoComposer(nextKey: string | null) {
     promptText.value = '';
     suppressDraftWatch = false;
     return;
+  }
+  if (!nextKey.startsWith('pending:')) {
+    settings.setSelectedSessionForProject(activeProject.value?.id ?? null, nextKey);
   }
 
   saveLastSessionKey(activeProject.value?.id, nextKey);
@@ -5466,19 +5554,18 @@ async function respondLiveInteractivePrompt(choice: 'allow_once' | 'allow_always
   if (!aid || !promptInfo || submittingInteractive.value) return;
   submittingInteractive.value = true;
   try {
-    const { base, headers } = apiBaseAndHeaders(true);
-    const resp = await fetch(
-      `${base}/api/v1/agents/${encodeURIComponent(aid)}/approval-response`,
+    const resp = await workAuthorizedFetch(
+      `/api/v1/agents/${encodeURIComponent(aid)}/approval-response`,
       {
         method: 'POST',
-        headers,
         body: JSON.stringify({
           choice,
           always_allow: choice === 'allow_always',
           tool_pattern: promptInfo.tool_name || undefined,
           expected_prompt_text: promptInfo.prompt_text || undefined,
         }),
-      }
+      },
+      true
     );
     if (!resp.ok) {
       throw new Error(`Approval response failed (${resp.status})`);
@@ -5515,10 +5602,7 @@ async function fetchBackgroundActivity(agentId?: string, manual = false) {
     bgLoading.value = true;
   }
   try {
-    const { base, headers } = apiBaseAndHeaders(false);
-    const resp = await fetch(`${base}/api/v1/agents/${encodeURIComponent(aid)}/background`, {
-      headers,
-    });
+    const resp = await workAuthorizedFetch(`/api/v1/agents/${encodeURIComponent(aid)}/background`);
     if (!resp.ok) return;
     const data = (await resp.json()) as Partial<AgentBackgroundActivity>;
     bgActivityByAgent[aid] = {
@@ -5611,12 +5695,14 @@ async function sendBgShellInput() {
   if (!aid || !keys.trim() || bgSendingInput.value) return;
   bgSendingInput.value = true;
   try {
-    const { base, headers } = apiBaseAndHeaders(true);
-    await fetch(`${base}/api/v1/agents/${encodeURIComponent(aid)}/tmux/send`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ keys, enter: true }),
-    });
+    await workAuthorizedFetch(
+      `/api/v1/agents/${encodeURIComponent(aid)}/tmux/send`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ keys, enter: true }),
+      },
+      true
+    );
     bgInputText.value = '';
     bgInputTargetId.value = null;
     app.addToast('success', 'Sent input to session');
@@ -5671,15 +5757,28 @@ async function loadNotepadFile(relPath: string) {
   notepadSelectedPath.value = relPath;
   notepadLoading.value = true;
   notepadError.value = null;
+  const pid = activeProject.value?.id ?? null;
   try {
-    const pid = activeProject.value?.id ?? null;
     const res = await app.notesReadFile(relPath, pid);
     notepadContent.value = res.content ?? '';
     notepadSavedContent.value = res.content ?? '';
+    void durableStorage.saveCachedNoteEntry({
+      projectId: pid || 'global',
+      relPath,
+      kind: 'note',
+      content: res.content ?? '',
+      versionCount: res.version_count ?? 0,
+    });
   } catch {
-    // File may not exist yet (e.g. fresh Scratchpad.md)
-    notepadContent.value = '';
-    notepadSavedContent.value = '';
+    const cached = await durableStorage.loadCachedNoteEntry(pid, relPath);
+    if (cached) {
+      notepadContent.value = cached.content;
+      notepadSavedContent.value = cached.content;
+    } else {
+      // File may not exist yet (e.g. fresh Scratchpad.md)
+      notepadContent.value = '';
+      notepadSavedContent.value = '';
+    }
   } finally {
     notepadLoading.value = false;
   }
@@ -6323,14 +6422,13 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
       cancelEditQueuedPrompt();
       return;
     }
-    const { base, headers } = apiBaseAndHeaders(true);
-    const resp = await fetch(
-      `${base}/api/v1/agents/${encodeURIComponent(entityId)}/queue/${encodeURIComponent(item.id)}`,
+    const resp = await workAuthorizedFetch(
+      `/api/v1/agents/${encodeURIComponent(entityId)}/queue/${encodeURIComponent(item.id)}`,
       {
         method: 'PATCH',
-        headers,
         body: JSON.stringify({ prompt: nextPrompt }),
-      }
+      },
+      true
     );
     if (resp.ok) {
       app.setAgentQueue(
@@ -10862,6 +10960,12 @@ async function quickApproveSessionReview(approvalId: string) {
                   <span>Delete</span>
                 </button>
               </div>
+              <div
+                v-else-if="activeTranscriptPagination.offline"
+                class="welcome-offline-note"
+              >
+                History not cached on this device yet. Reconnect to load past turns.
+              </div>
             </div>
 
           <div v-else ref="streamFeedEl" class="stream-feed">
@@ -10869,7 +10973,7 @@ async function quickApproveSessionReview(approvalId: string) {
               <button
                 type="button"
                 class="t3-load-older-btn"
-                :disabled="activeTranscriptPagination.loading"
+                :disabled="activeTranscriptPagination.loading || activeTranscriptPagination.offline"
                 @click="loadOlderTranscriptMessages()"
               >
                 <span
@@ -10881,7 +10985,9 @@ async function quickApproveSessionReview(approvalId: string) {
                   {{
                     activeTranscriptPagination.loading
                       ? 'Loading older messages…'
-                      : `Load older messages (${activeTranscriptPagination.remainingCount} earlier)`
+                      : activeTranscriptPagination.offline
+                        ? `Reconnect to load ${activeTranscriptPagination.remainingCount} earlier messages`
+                        : `Load older messages (${activeTranscriptPagination.remainingCount} earlier)`
                   }}
                 </span>
               </button>
@@ -15318,6 +15424,15 @@ async function quickApproveSessionReview(approvalId: string) {
 .welcome-starting__cancel:hover {
   background: color-mix(in srgb, var(--ae-danger, #ef4444) 18%, transparent);
   border-color: color-mix(in srgb, var(--ae-danger, #ef4444) 55%, transparent);
+}
+
+.welcome-offline-note {
+  margin-top: 10px;
+  max-width: 320px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ae-text-muted);
+  text-align: center;
 }
 
 .stream-loading {

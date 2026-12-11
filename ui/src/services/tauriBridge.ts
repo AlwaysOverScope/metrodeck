@@ -460,3 +460,34 @@ export async function listenNativeSshExit(
     handler(ev.payload);
   });
 }
+
+export interface MobilePrivateHttpFetchResult {
+  status: number;
+  ok: boolean;
+  body: string;
+  content_type?: string | null;
+}
+
+/**
+ * Invokes MetroDeck's CIDR-validated native Rust HTTP bridge (`mobile_private_http_fetch`).
+ * Used on Android when talking to raw private LAN / Tailscale IP literals (`192.168.x.x`,
+ * `10.x.x.x`, `172.16-31.x.x`, `100.64-127.x.x`, `fd7a:...`) while keeping global WebView
+ * cleartext HTTP disabled in `network_security_config.xml`.
+ */
+export async function mobilePrivateHttpFetch(req: {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | null;
+  timeout_ms?: number;
+}): Promise<MobilePrivateHttpFetchResult> {
+  return await invoke<MobilePrivateHttpFetchResult>('mobile_private_http_fetch', {
+    req: {
+      url: req.url,
+      method: req.method ?? 'GET',
+      headers: req.headers ?? {},
+      body: req.body ?? null,
+      timeout_ms: req.timeout_ms,
+    },
+  });
+}

@@ -105,9 +105,9 @@ function onEditorChange(ev: Event) {
   settings.setFileOpenEditor(val as FileOpenEditorId);
 }
 
-function handleSignOut() {
+async function handleSignOut() {
   triggerHaptic('warning');
-  app.signOutCloudSession();
+  await app.signOutCloudSession();
 }
 </script>
 

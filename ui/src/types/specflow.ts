@@ -148,6 +148,7 @@ export interface SpecFlowContextResponse {
   content: string;
   abs_path?: string | null;
   updated_at?: string | null;
+  version_count?: number;
 }
 
 export interface SpecFlowContextWriteRequest {
@@ -158,6 +159,7 @@ export interface SpecFlowContextWriteRequest {
   author_kind?: string | null;
   author_label?: string | null;
   summary?: string | null;
+  base_version?: number | null;
 }
 
 export interface SpecDiffEntry {

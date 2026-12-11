@@ -3,6 +3,9 @@ import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted,
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
+import { ApiHttpError } from '@/services/api';
+import { durableStorage } from '@/services/storage';
+import { mergeCanvasBoardJson, threeWayMergeText } from '@/utils/notesReconcile';
 import { isAndroidNativeApp } from '@/services/androidBridge';
 import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { formatKind, type AgentRuntime, type NoteTreeEntry, type NoteVersionItem } from '@/types/protocol';
@@ -101,6 +104,47 @@ const copiedVaultPath = ref(false);
 
 // Version History & Session Diff State
 const versionCount = ref(0);
+const activeNoteBaseContent = ref('');
+let pendingSavePayload: { path: string; pid: string | null; content: string } | null = null;
+const PROJECTS_TREE_CACHE_PATH = '__notes_tree__.json';
+
+function isProjectsOfflineNow(): boolean {
+  return (
+    settings.simulatedOffline ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting'
+  );
+}
+
+function isProjectsNetworkError(err: unknown): boolean {
+  if (err instanceof ApiHttpError) return false;
+  if (isProjectsOfflineNow()) return true;
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return (
+    err.name === 'TypeError' ||
+    err.name === 'AbortError' ||
+    msg.includes('failed to fetch') ||
+    msg.includes('network') ||
+    msg.includes('timed out') ||
+    msg.includes('load failed')
+  );
+}
+
+function mergeProjectsConflict(
+  path: string,
+  base: string,
+  ours: string,
+  theirs: string
+): { content: string; hadConflicts: boolean } {
+  if (isBoardPath(path)) {
+    const m = mergeCanvasBoardJson(base, ours, theirs);
+    return { content: m.merged, hadConflicts: false };
+  }
+  const m = threeWayMergeText(base, ours, theirs);
+  return { content: m.merged, hadConflicts: m.hasConflict };
+}
 const latestAuthorKind = ref<string | null>(null);
 const latestAuthorLabel = ref<string | null>(null);
 const historyItems = ref<NoteVersionItem[]>([]);
@@ -142,12 +186,21 @@ function toggleRightRail(tab: 'runs' | 'history') {
 
 async function handleUndoNote() {
   if (undoing.value || !activeNotePath.value) return;
+  await flushPendingSave();
   undoing.value = true;
   try {
     const prevLabel = latestAuthorLabel.value;
     const restored = await app.notesUndo(activeNotePath.value, activeProjectId.value);
     activeContent.value = restored.content;
+    activeNoteBaseContent.value = restored.content;
     versionCount.value = restored.version_count ?? versionCount.value;
+    void durableStorage.saveCachedNoteEntry({
+      projectId: activeProjectId.value || 'global',
+      relPath: activeNotePath.value,
+      kind: isBoardPath(activeNotePath.value) ? 'board' : 'note',
+      content: restored.content,
+      versionCount: versionCount.value,
+    });
     latestAuthorKind.value = restored.latest_author_kind ?? null;
     latestAuthorLabel.value = restored.latest_author_label ?? null;
     activeBlockIdx.value = null;
@@ -161,6 +214,7 @@ async function handleUndoNote() {
 }
 
 async function handleRestoreVersion(v: NoteVersionItem) {
+  await flushPendingSave();
   undoing.value = true;
   try {
     const restored = await app.notesRestore(
@@ -169,7 +223,15 @@ async function handleRestoreVersion(v: NoteVersionItem) {
       activeProjectId.value
     );
     activeContent.value = restored.content;
+    activeNoteBaseContent.value = restored.content;
     versionCount.value = restored.version_count ?? versionCount.value;
+    void durableStorage.saveCachedNoteEntry({
+      projectId: activeProjectId.value || 'global',
+      relPath: activeNotePath.value,
+      kind: isBoardPath(activeNotePath.value) ? 'board' : 'note',
+      content: restored.content,
+      versionCount: versionCount.value,
+    });
     latestAuthorKind.value = restored.latest_author_kind ?? null;
     latestAuthorLabel.value = restored.latest_author_label ?? null;
     activeBlockIdx.value = null;
@@ -335,11 +397,100 @@ function writeOfflineVault(map: Record<string, string>) {
   }
 }
 
-async function refreshVault(preferredPath?: string) {
+async function drainProjectsNoteOutbox() {
+  if (isProjectsOfflineNow()) return;
   try {
-    const tree = await app.notesList(activeProjectId.value);
+    const list = await durableStorage.listNotesOutbox();
+    for (const entry of list) {
+      if (entry.kind !== 'note' && entry.kind !== 'board') continue;
+      if (isProjectsOfflineNow()) break;
+      try {
+        try {
+          const saved = await app.notesWriteFile(
+            entry.relPath,
+            entry.content,
+            entry.projectId,
+            entry.baseVersion ?? undefined
+          );
+          const ver = saved.version_count ?? (entry.baseVersion ?? 0) + 1;
+          void durableStorage.saveCachedNoteEntry({
+            projectId: entry.projectId || 'global',
+            relPath: entry.relPath,
+            kind: entry.kind,
+            content: entry.content,
+            versionCount: ver,
+          });
+          if (entry.projectId === activeProjectId.value && entry.relPath === activeNotePath.value) {
+            versionCount.value = ver;
+            activeNoteBaseContent.value = entry.content;
+            saveState.value = 'saved';
+          }
+        } catch (err) {
+          if (err instanceof ApiHttpError && err.status === 409) {
+            const latestContent = String(err.payload?.current_content ?? '');
+            const latestVersion = Number(err.payload?.current_version ?? 0);
+            const merged = mergeProjectsConflict(
+              entry.relPath,
+              entry.baseContent ?? '',
+              entry.content,
+              latestContent
+            );
+            const retry = await app.notesWriteFile(
+              entry.relPath,
+              merged.content,
+              entry.projectId,
+              latestVersion
+            );
+            const ver = retry.version_count ?? latestVersion + 1;
+            void durableStorage.saveCachedNoteEntry({
+              projectId: entry.projectId || 'global',
+              relPath: entry.relPath,
+              kind: entry.kind,
+              content: merged.content,
+              versionCount: ver,
+            });
+            if (entry.projectId === activeProjectId.value && entry.relPath === activeNotePath.value) {
+              activeContent.value = merged.content;
+              activeNoteBaseContent.value = merged.content;
+              versionCount.value = ver;
+              saveState.value = 'saved';
+            }
+            app.addToast(
+              merged.hadConflicts ? 'warning' : 'info',
+              merged.hadConflicts ? 'Merged offline edit with conflict markers' : 'Merged concurrent offline edit',
+              entry.relPath
+            );
+          } else {
+            throw err;
+          }
+        }
+        await durableStorage.removeNotesOutboxEntry(entry.id);
+      } catch (err) {
+        if (isProjectsNetworkError(err)) break;
+        await durableStorage.removeNotesOutboxEntry(entry.id);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function refreshVault(preferredPath?: string) {
+  const pid = activeProjectId.value;
+  try {
+    if (!isProjectsOfflineNow()) {
+      await drainProjectsNoteOutbox();
+    }
+    const tree = await app.notesList(pid);
     vaultRootDir.value = tree.root_dir;
     entries.value = tree.entries;
+    void durableStorage.saveCachedNoteEntry({
+      projectId: pid || 'global',
+      relPath: PROJECTS_TREE_CACHE_PATH,
+      kind: 'tree',
+      content: JSON.stringify(tree.entries),
+      versionCount: 0,
+    });
 
     const files = tree.entries.filter((e) => e.kind === 'file');
     const target =
@@ -352,7 +503,28 @@ async function refreshVault(preferredPath?: string) {
     await openNote(target, true);
     saveState.value = 'saved';
   } catch {
-    // Offline fallback
+    // Offline fallback: prefer server+project-scoped IndexedDB cache before legacy localStorage
+    const cachedTree = await durableStorage.loadCachedNoteEntry(pid, PROJECTS_TREE_CACHE_PATH);
+    if (cachedTree?.content) {
+      try {
+        const parsed = JSON.parse(cachedTree.content) as NoteTreeEntry[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          entries.value = parsed;
+          const files = parsed.filter((e) => e.kind === 'file');
+          const target =
+            preferredPath && files.some((f) => f.rel_path === preferredPath)
+              ? preferredPath
+              : files.some((f) => f.rel_path === activeNotePath.value)
+                ? activeNotePath.value
+                : files[0]?.rel_path ?? 'Scratchpad.md';
+          await openNote(target, true);
+          saveState.value = 'offline';
+          return;
+        }
+      } catch {
+        // fall through
+      }
+    }
     const offlineMap = readOfflineVault();
     vaultRootDir.value = '';
     entries.value = Object.keys(offlineMap).map((k) => ({
@@ -368,11 +540,15 @@ async function refreshVault(preferredPath?: string) {
     activeNotePath.value = target;
     activeAbsPath.value = '';
     activeContent.value = offlineMap[target] ?? '';
+    activeNoteBaseContent.value = activeContent.value;
     saveState.value = 'offline';
   }
 }
 
 async function openNote(relPath: string, silent = false) {
+  if (activeNotePath.value && activeNotePath.value !== relPath && pendingSavePayload) {
+    await flushPendingSave();
+  }
   if (typeof window !== 'undefined' && window.innerWidth <= 959) {
     showTreeSidebar.value = false;
   }
@@ -382,10 +558,13 @@ async function openNote(relPath: string, silent = false) {
   activeBlockIdx.value = null;
   selectedText.value = '';
   clearFloating();
+  const pid = activeProjectId.value;
 
   try {
-    const file = await app.notesReadFile(relPath, activeProjectId.value);
+    const file = await app.notesReadFile(relPath, pid);
+    if (activeNotePath.value !== relPath || activeProjectId.value !== pid) return;
     activeContent.value = file.content;
+    activeNoteBaseContent.value = file.content;
     activeAbsPath.value = file.abs_path;
     vaultRootDir.value = file.root_dir;
     activeUpdatedAt.value = file.updated_at ?? null;
@@ -394,16 +573,131 @@ async function openNote(relPath: string, silent = false) {
     latestAuthorLabel.value = file.latest_author_label ?? null;
     expandedVersionId.value = null;
     saveState.value = 'saved';
+    void durableStorage.saveCachedNoteEntry({
+      projectId: pid || 'global',
+      relPath,
+      kind: isBoardPath(relPath) ? 'board' : 'note',
+      content: file.content,
+      versionCount: file.version_count ?? 0,
+    });
     if (rightRailTab.value === 'history') {
       void fetchNoteHistory();
     }
   } catch (err) {
+    const cached = await durableStorage.loadCachedNoteEntry(pid, relPath);
+    if (cached && activeNotePath.value === relPath) {
+      activeContent.value = cached.content;
+      activeNoteBaseContent.value = cached.content;
+      versionCount.value = cached.versionCount ?? 0;
+      saveState.value = 'offline';
+      return;
+    }
     const offlineMap = readOfflineVault();
     if (offlineMap[relPath] !== undefined) {
       activeContent.value = offlineMap[relPath];
+      activeNoteBaseContent.value = activeContent.value;
       saveState.value = 'offline';
     } else if (!silent) {
       app.addToast('danger', 'Could not open note', String(err));
+    }
+  }
+}
+
+async function flushPendingSave() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  const payload = pendingSavePayload;
+  if (!payload) return;
+  pendingSavePayload = null;
+  const { path, pid, content } = payload;
+  const baseVersion = activeNotePath.value === path ? versionCount.value : undefined;
+  const baseContent = activeNotePath.value === path ? activeNoteBaseContent.value : '';
+  const noteKind = isBoardPath(path) ? 'board' : 'note';
+  void durableStorage.saveCachedNoteEntry({
+    projectId: pid || 'global',
+    relPath: path,
+    kind: noteKind,
+    content,
+    versionCount: baseVersion ?? 0,
+  });
+
+  try {
+    const saved = await app.notesWriteFile(path, content, pid, baseVersion);
+    const nextVer = saved.version_count ?? versionCount.value;
+    void durableStorage.saveCachedNoteEntry({
+      projectId: pid || 'global',
+      relPath: path,
+      kind: noteKind,
+      content,
+      versionCount: nextVer,
+    });
+    if (activeNotePath.value === path && activeProjectId.value === pid) {
+      activeAbsPath.value = saved.abs_path;
+      vaultRootDir.value = saved.root_dir;
+      activeUpdatedAt.value = saved.updated_at ?? null;
+      versionCount.value = nextVer;
+      activeNoteBaseContent.value = content;
+      latestAuthorKind.value = saved.latest_author_kind ?? latestAuthorKind.value;
+      latestAuthorLabel.value = saved.latest_author_label ?? latestAuthorLabel.value;
+      if (!pendingSavePayload) {
+        saveState.value = 'saved';
+      }
+      if (rightRailTab.value === 'history') {
+        void fetchNoteHistory();
+      }
+    }
+  } catch (err) {
+    if (err instanceof ApiHttpError && err.status === 409) {
+      const latestContent = String(err.payload?.current_content ?? '');
+      const latestVersion = Number(err.payload?.current_version ?? 0);
+      const merged = mergeProjectsConflict(path, baseContent, content, latestContent);
+      try {
+        const retry = await app.notesWriteFile(path, merged.content, pid, latestVersion);
+        const nextVer = retry.version_count ?? latestVersion + 1;
+        void durableStorage.saveCachedNoteEntry({
+          projectId: pid || 'global',
+          relPath: path,
+          kind: noteKind,
+          content: merged.content,
+          versionCount: nextVer,
+        });
+        if (activeNotePath.value === path && activeProjectId.value === pid) {
+          if (activeContent.value === content) {
+            activeContent.value = merged.content;
+          }
+          activeNoteBaseContent.value = merged.content;
+          versionCount.value = nextVer;
+          saveState.value = 'saved';
+        }
+        app.addToast(
+          merged.hadConflicts ? 'warning' : 'info',
+          merged.hadConflicts ? 'Merged edit with conflict markers' : 'Merged concurrent edit',
+          path
+        );
+        return;
+      } catch {
+        // fall through to offline queue
+      }
+    }
+    if (isProjectsNetworkError(err)) {
+      await durableStorage.upsertNotesOutboxEntry({
+        kind: noteKind,
+        projectId: pid,
+        relPath: path,
+        content,
+        baseContent,
+        baseVersion,
+        queuedAt: new Date().toISOString(),
+        attempts: 0,
+      });
+    }
+    const offlineMap = readOfflineVault();
+    offlineMap[path] = content;
+    writeOfflineVault(offlineMap);
+    if (activeNotePath.value === path && activeProjectId.value === pid) {
+      saveState.value = 'offline';
     }
   }
 }
@@ -413,42 +707,44 @@ function scheduleSave(content: string) {
   saveState.value = 'saving';
   const path = activeNotePath.value;
   const pid = activeProjectId.value;
+  pendingSavePayload = { path, pid, content };
 
   if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    try {
-      const saved = await app.notesWriteFile(path, content, pid);
-      activeAbsPath.value = saved.abs_path;
-      vaultRootDir.value = saved.root_dir;
-      activeUpdatedAt.value = saved.updated_at ?? null;
-      versionCount.value = saved.version_count ?? versionCount.value;
-      latestAuthorKind.value = saved.latest_author_kind ?? latestAuthorKind.value;
-      latestAuthorLabel.value = saved.latest_author_label ?? latestAuthorLabel.value;
-      saveState.value = 'saved';
-      if (rightRailTab.value === 'history') {
-        void fetchNoteHistory();
-      }
-    } catch {
-      const offlineMap = readOfflineVault();
-      offlineMap[path] = content;
-      writeOfflineVault(offlineMap);
-      saveState.value = 'offline';
-    }
+  saveTimer = setTimeout(() => {
+    void flushPendingSave();
   }, 260);
 }
 
 // Poll disk gently so agent edits (e.g. `- [ ]` -> `- [x]`) tick live in the UI!
 async function pollExternalDiskEdits() {
+  if (typeof document !== 'undefined' && document.hidden) return;
+  if (isProjectsOfflineNow()) return;
   if (Date.now() - lastLocalEditMs < 1800) return;
-  if (!activeNotePath.value || saveState.value === 'saving') return;
+  if (!activeNotePath.value || saveState.value === 'saving' || saveState.value === 'offline' || pendingSavePayload) return;
+  const path = activeNotePath.value;
+  const pid = activeProjectId.value;
   try {
-    const file = await app.notesReadFile(activeNotePath.value, activeProjectId.value);
-    if (file.content !== activeContent.value && Date.now() - lastLocalEditMs >= 1800) {
+    const file = await app.notesReadFile(path, pid);
+    if (
+      activeNotePath.value === path &&
+      activeProjectId.value === pid &&
+      file.content !== activeContent.value &&
+      Date.now() - lastLocalEditMs >= 1800 &&
+      !pendingSavePayload
+    ) {
       activeContent.value = file.content;
+      activeNoteBaseContent.value = file.content;
       activeUpdatedAt.value = file.updated_at ?? null;
       versionCount.value = file.version_count ?? versionCount.value;
       latestAuthorKind.value = file.latest_author_kind ?? null;
       latestAuthorLabel.value = file.latest_author_label ?? null;
+      void durableStorage.saveCachedNoteEntry({
+        projectId: pid || 'global',
+        relPath: path,
+        kind: isBoardPath(path) ? 'board' : 'note',
+        content: file.content,
+        versionCount: file.version_count ?? 0,
+      });
       if (file.latest_author_kind === 'session' && file.latest_author_label) {
         app.addToast(
           'info',
@@ -2903,10 +3199,54 @@ function stopNotesTimers() {
   }
 }
 
+function onProjectsSseNotesUpdated(ev: Event) {
+  if (isProjectsOfflineNow()) return;
+  const detail = (ev as CustomEvent<{
+    kind?: string;
+    project_id?: string | null;
+    rel_path?: string;
+    from_path?: string;
+    to_path?: string;
+  }>).detail;
+  if (!detail) return;
+  if (detail.project_id && activeProjectId.value && detail.project_id !== activeProjectId.value) return;
+  if (detail.kind === 'tree_changed') {
+    if (detail.from_path && detail.to_path && activeNotePath.value === detail.from_path) {
+      activeNotePath.value = detail.to_path;
+    }
+    void refreshVault(activeNotePath.value);
+    return;
+  }
+  if (detail.rel_path && detail.rel_path === activeNotePath.value && !pendingSavePayload) {
+    void pollExternalDiskEdits();
+  }
+}
+
+function onProjectsSyncOnline() {
+  void drainProjectsNoteOutbox().then(() => refreshVault(activeNotePath.value));
+}
+
+function onProjectsSignOutClearCaches() {
+  pendingSavePayload = null;
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  entries.value = [];
+  activeNotePath.value = 'Scratchpad.md';
+  activeContent.value = '';
+  activeNoteBaseContent.value = '';
+  historyItems.value = [];
+  versionCount.value = 0;
+}
+
 onMounted(() => {
   window.addEventListener('keydown', handleGlobalKeydown);
   window.addEventListener('mouseup', handleWindowMouseUp);
   window.addEventListener('resize', recomputeBubbleLayout);
+  window.addEventListener('ae-notes-updated', onProjectsSseNotesUpdated);
+  window.addEventListener('ae-sync-online', onProjectsSyncOnline);
+  window.addEventListener('ae-sign-out-clear-caches', onProjectsSignOutClearCaches);
   document.addEventListener('selectionchange', handleDocumentSelectionChange);
   startNotesTimers();
   if (typeof ResizeObserver !== 'undefined') {
@@ -2922,13 +3262,18 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
+  void flushPendingSave();
   stopNotesTimers();
 });
 
 onUnmounted(() => {
+  void flushPendingSave();
   window.removeEventListener('keydown', handleGlobalKeydown);
   window.removeEventListener('mouseup', handleWindowMouseUp);
   window.removeEventListener('resize', recomputeBubbleLayout);
+  window.removeEventListener('ae-notes-updated', onProjectsSseNotesUpdated);
+  window.removeEventListener('ae-sync-online', onProjectsSyncOnline);
+  window.removeEventListener('ae-sign-out-clear-caches', onProjectsSignOutClearCaches);
   document.removeEventListener('selectionchange', handleDocumentSelectionChange);
   if (stageResizeObserver) stageResizeObserver.disconnect();
   if (selectionChangeRaf !== null) cancelAnimationFrame(selectionChangeRaf);

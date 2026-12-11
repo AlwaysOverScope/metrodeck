@@ -182,6 +182,11 @@ pub struct SetupSyncBundle {
     /// Secret-free markdown notes keyed by `project_id -> relative_note_path -> content`.
     #[serde(default)]
     pub notes: BTreeMap<String, BTreeMap<String, String>>,
+    /// Per-file modification timestamps keyed by `project_id -> relative_note_path -> updated_at`,
+    /// used by bidirectional sync so an unchanged file in a newly exported bundle never clobbers
+    /// a newer edit on another device.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub note_meta: BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
     /// Secret-free secret metadata & external secret manager refs (`bw://`, `op://`, `vault://`).
     /// Raw secret values are NEVER included (`is_set` is always false here).
     #[serde(default, alias = "project_secrets")]

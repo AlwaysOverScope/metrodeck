@@ -775,7 +775,7 @@ def test_14_cursor_rewind_on_lower_daemon_seq(page: Page, h: FlowHarness) -> Non
     page.evaluate(
         """async () => {
             await new Promise((resolve) => {
-                const req = indexedDB.open('metrodeck_durable_v1', 1);
+                const req = indexedDB.open('metrodeck_durable_v1');
                 req.onsuccess = () => {
                     const db = req.result;
                     const tx = db.transaction('meta', 'readwrite');
@@ -934,7 +934,7 @@ def test_15_nyc_subway_tunnel_and_bedside_mobile_ux(page: Page, h: FlowHarness) 
         outbox_underground = page.evaluate(
             """async () => {
                 return await new Promise((resolve) => {
-                    const req = indexedDB.open('metrodeck_durable_v1', 1);
+                    const req = indexedDB.open('metrodeck_durable_v1');
                     req.onsuccess = () => {
                         const db = req.result;
                         const tx = db.transaction('outbox', 'readonly');
@@ -974,7 +974,7 @@ def test_15_nyc_subway_tunnel_and_bedside_mobile_ux(page: Page, h: FlowHarness) 
         outbox_after_reload = page.evaluate(
             """async () => {
                 return await new Promise((resolve) => {
-                    const req = indexedDB.open('metrodeck_durable_v1', 1);
+                    const req = indexedDB.open('metrodeck_durable_v1');
                     req.onsuccess = () => {
                         const db = req.result;
                         const tx = db.transaction('outbox', 'readonly');
@@ -1029,7 +1029,7 @@ def test_15_nyc_subway_tunnel_and_bedside_mobile_ux(page: Page, h: FlowHarness) 
             remaining = page.evaluate(
                 """async () => {
                     return await new Promise((resolve) => {
-                        const req = indexedDB.open('metrodeck_durable_v1', 1);
+                        const req = indexedDB.open('metrodeck_durable_v1');
                         req.onsuccess = () => {
                             const db = req.result;
                             const tx = db.transaction('outbox', 'readonly');
