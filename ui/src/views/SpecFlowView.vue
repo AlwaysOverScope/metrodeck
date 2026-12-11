@@ -91,7 +91,11 @@ const selectedAgentKey = computed(() => selectedAgent.value?.entity_id ?? null);
 const { text: agentComposer, flush: flushAgentDraft, clear: clearAgentDraft } = useChatDraft(
   selectedAgentKey,
   // Paused during recall because the composer then holds a queued prompt, not a draft.
-  { storagePrefix: 'ae_specflow_agent_draft', paused: () => isRecalling.value }
+  {
+    storagePrefix: 'ae_specflow_agent_draft',
+    paused: () => isRecalling.value,
+    collabProjectId: () => app.activeProject?.id ?? 'global',
+  }
 );
 
 /** Work queues a follow-up rather than interrupting; match that so the button never lies. */

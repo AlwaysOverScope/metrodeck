@@ -94,6 +94,13 @@ pub fn router(state: AppState) -> Router {
         // Durable Offline-First Sync & Resumable SSE Event Stream (NYC Subway Proof)
         .route("/api/v1/sync", post(sync::batch_sync))
         .route("/api/v1/events/stream", get(sync::event_stream))
+        // Optional Realtime Collaboration WebSocket Overlay (Presence, Live Drafts, Live Notes, Org Foundation)
+        .route("/api/v1/collab/ws", get(crate::collab::api_collab_ws))
+        .route("/api/v1/collab/status", get(crate::collab::api_collab_status))
+        .route(
+            "/api/v1/collab/config",
+            put(crate::collab::api_update_collab_config),
+        )
         .route("/api/v1/notifications", get(api::list_notifications))
         // Generic Entities
         .route("/api/v1/entities", get(api::list_entities).post(api::upsert_entity))
