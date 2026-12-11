@@ -2115,7 +2115,7 @@ fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn sanitize_path_segment(raw: &str) -> String {
+pub(crate) fn sanitize_path_segment(raw: &str) -> String {
     raw.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -2628,15 +2628,65 @@ pub async fn get_agent_media(
         return Err(err(StatusCode::FORBIDDEN, "media path outside allowed attachment directories"));
     }
 
+    // Security (SRV-R5-L1): Enforce allowed raster image extension, 15 MiB size cap, and
+    // magic-byte signature verification (matching `acp::validate_and_read_attached_image`).
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime: &'static str = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => {
+            return Err(err(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "only png, jpg, jpeg, gif, and webp media files are permitted",
+            ));
+        }
+    };
+
+    let meta = tokio::fs::metadata(&canonical)
+        .await
+        .map_err(|_| err(StatusCode::NOT_FOUND, "failed to stat media file"))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(err(StatusCode::BAD_REQUEST, "media file is empty"));
+    }
+    if meta.len() > crate::acp::MAX_ATTACHED_IMAGE_BYTES {
+        return Err(err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "media file exceeds 15 MiB limit",
+        ));
+    }
+
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::File::open(&canonical)
+        .await
+        .map_err(|_| err(StatusCode::NOT_FOUND, "failed to read media file"))?;
+    let mut bytes = Vec::with_capacity(meta.len().min(crate::acp::MAX_ATTACHED_IMAGE_BYTES) as usize);
+    file.take(crate::acp::MAX_ATTACHED_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| err(StatusCode::NOT_FOUND, "failed to read media file"))?;
+    if bytes.is_empty() || (bytes.len() as u64) > crate::acp::MAX_ATTACHED_IMAGE_BYTES {
+        return Err(err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "media file exceeds 15 MiB limit",
+        ));
+    }
+    if !crate::acp::image_magic_matches_ext(&ext, &bytes) {
+        return Err(err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "media file content does not match allowed image signature",
+        ));
+    }
+
     let fname = canonical
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("image.png");
-    let mime = mime_for_ext(fname);
-    let bytes = tokio::fs::read(&canonical)
-        .await
-        .map_err(|_| err(StatusCode::NOT_FOUND, "failed to read media file"))?;
-
     Ok(build_attachment_response(mime, fname, bytes))
 }
 
@@ -3763,6 +3813,88 @@ mod security_tests {
             .unwrap()
             .into_iter()
             .all(|s| s.id != sec_id));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn get_agent_media_enforces_extension_magic_bytes_and_size_cap() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-media-sec-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let ws = tmp.join("workspaces");
+        let creds = tmp.join("credentials");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&creds).unwrap();
+        let cfg = crate::state::AppConfig {
+            workspaces_dir: ws,
+            credentials_dir: creds,
+            db_path: tmp.join("test.db"),
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let agent_dir = uploads_root_dir(&state).join("agt-media");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+
+        let png_hdr = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let valid_png = agent_dir.join("ok.png");
+        std::fs::write(&valid_png, png_hdr).unwrap();
+
+        let ok_resp = get_agent_media(
+            State(state.clone()),
+            Path("agt-media".into()),
+            Query(MediaFileQuery {
+                path: valid_png.to_string_lossy().into_owned(),
+            }),
+        )
+        .await;
+        assert!(ok_resp.is_ok(), "valid PNG must succeed");
+
+        // Disallowed extension (.txt / .svg) rejected
+        let txt_file = agent_dir.join("notes.txt");
+        std::fs::write(&txt_file, b"hello secret").unwrap();
+        let txt_err = get_agent_media(
+            State(state.clone()),
+            Path("agt-media".into()),
+            Query(MediaFileQuery {
+                path: txt_file.to_string_lossy().into_owned(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(txt_err.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Bad magic bytes in .png rejected
+        let fake_png = agent_dir.join("fake.png");
+        std::fs::write(&fake_png, b"NOT_A_PNG").unwrap();
+        let fake_err = get_agent_media(
+            State(state.clone()),
+            Path("agt-media".into()),
+            Query(MediaFileQuery {
+                path: fake_png.to_string_lossy().into_owned(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(fake_err.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Oversized (> 15 MiB) .png rejected
+        let huge_png = agent_dir.join("huge.png");
+        let mut huge = Vec::with_capacity((crate::acp::MAX_ATTACHED_IMAGE_BYTES as usize) + 16);
+        huge.extend_from_slice(png_hdr);
+        huge.resize((crate::acp::MAX_ATTACHED_IMAGE_BYTES as usize) + 1, 0u8);
+        std::fs::write(&huge_png, &huge).unwrap();
+        let huge_err = get_agent_media(
+            State(state.clone()),
+            Path("agt-media".into()),
+            Query(MediaFileQuery {
+                path: huge_png.to_string_lossy().into_owned(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(huge_err.0, StatusCode::PAYLOAD_TOO_LARGE);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

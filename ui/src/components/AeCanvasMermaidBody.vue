@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onUnmounted, ref, watch } from 'vue';
 import { useSettingsStore } from '@/stores/settings';
 import { renderMermaidToSvg } from '@/utils/mermaidRenderer';
 
@@ -7,10 +7,14 @@ const props = defineProps<{
   code: string;
 }>();
 
+const RENDER_DEBOUNCE_MS = 150;
+
 const settings = useSettingsStore();
 const svgHtml = ref('');
 const errorMsg = ref<string | null>(null);
 let ticket = 0;
+let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+let hasRenderedOnce = false;
 
 const themeMode = computed<'dark' | 'light'>(() =>
   settings.theme === 'light' ? 'light' : 'dark'
@@ -34,9 +38,32 @@ async function refresh() {
   }
 }
 
-watch([() => props.code, themeMode], () => {
-  void refresh();
-}, { immediate: true });
+watch(
+  [() => props.code, themeMode],
+  () => {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (!hasRenderedOnce) {
+      hasRenderedOnce = true;
+      void refresh();
+      return;
+    }
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void refresh();
+    }, RENDER_DEBOUNCE_MS);
+  },
+  { immediate: true }
+);
+
+onUnmounted(() => {
+  if (debounceTimer) {
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+  }
+});
 </script>
 
 <template>

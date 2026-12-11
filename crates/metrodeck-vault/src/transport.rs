@@ -406,11 +406,23 @@ impl FilesystemEnvelopeTransport {
             )));
         }
         for env in incoming {
+            if env.version < 3 {
+                return Err(VaultError::InvalidEnvelope(format!(
+                    "rejecting legacy v{} envelope '{}' in verified sync (version >= 3 required)",
+                    env.version, env.entry_id
+                )));
+            }
             if !is_canonical_entry_id(&env.entry_id)
                 || env.entry_id != entry_id_for_rel_path(&env.rel_path)
             {
                 return Err(VaultError::InvalidEnvelope(format!(
                     "rejecting non-canonical or mismatched entry_id '{}'",
+                    env.entry_id
+                )));
+            }
+            if !is_structurally_valid_envelope(env) {
+                return Err(VaultError::InvalidEnvelope(format!(
+                    "rejecting structurally invalid envelope '{}'",
                     env.entry_id
                 )));
             }
@@ -424,8 +436,8 @@ impl FilesystemEnvelopeTransport {
     ///
     /// Callers that have a [`VaultCryptoProvider`] SHOULD prefer [`Self::write_merged_verified_sync`]
     /// so untrusted ciphertext/timestamps can never clobber valid local secrets. Even without a
-    /// decryption key, this method refuses to let structurally malformed or empty-ciphertext
-    /// incoming envelopes supersede structurally valid local `.enc` envelopes.
+    /// decryption key, this method enforces structural validity on all incoming envelopes and refuses
+    /// to let malformed, empty-ciphertext, or legacy v2 envelopes supersede v3 local `.enc` envelopes.
     pub fn write_merged_sync(&self, incoming: &[EncryptedVaultEntry]) -> VaultResult<MergeReport> {
         self.write_merged_inner(incoming)
     }
@@ -445,19 +457,21 @@ impl FilesystemEnvelopeTransport {
                     env.entry_id
                 )));
             }
-        }
-        let existing = self.read_all_sync()?;
-        for env in incoming {
-            if let Some(local) = existing.iter().find(|e| e.entry_id == env.entry_id) {
-                if is_structurally_valid_envelope(local) && !is_structurally_valid_envelope(env) {
-                    return Err(VaultError::InvalidEnvelope(format!(
-                        "rejecting malformed or empty-ciphertext envelope '{}' from superseding valid local entry",
-                        env.entry_id
-                    )));
-                }
+            if !is_structurally_valid_envelope(env) {
+                return Err(VaultError::InvalidEnvelope(format!(
+                    "rejecting structurally invalid envelope '{}'",
+                    env.entry_id
+                )));
             }
         }
+        let existing = self.read_all_sync()?;
         let (merged, report) = merge_envelopes(&existing, incoming);
+        if merged.len() > MAX_ENVELOPE_FILES {
+            return Err(VaultError::Transport(format!(
+                "merged envelope count ({}) exceeds maximum file cap ({MAX_ENVELOPE_FILES})",
+                merged.len()
+            )));
+        }
         ensure_private_dir(&self.dir)?;
         for env in &merged {
             if !is_canonical_entry_id(&env.entry_id)
@@ -795,6 +809,164 @@ mod tests {
             .unwrap();
         let stored_after = fs.read_all_sync().unwrap();
         assert_eq!(prov.open_entry(&stored_after[0]).unwrap(), b"rotated-secret");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crt_r5_h2_forged_future_v2_envelope_cannot_overwrite_v3_envelope() {
+        use crate::envelope::merge_envelopes_verified;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+        use ring::pbkdf2;
+        use std::num::NonZeroU32;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mdt-vault-r5-h2-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let fs = FilesystemEnvelopeTransport::new(&dir, SyncTier::Tier2Hosted);
+        let prov = PassphraseArgon2Provider::with_params("vault-pass", 8192, 1, 1).unwrap();
+        let t0 = Utc::now();
+        let t_future = t0 + chrono::Duration::days(365);
+
+        let rel_path = "project-secrets/rotated.secret";
+        let v3_secret = prov
+            .seal_entry(rel_path, b"fresh-v3-secret", None, t0)
+            .unwrap();
+        assert_eq!(v3_secret.version, 3);
+        fs.write_merged_verified_sync(&[v3_secret.clone()], &prov)
+            .unwrap();
+
+        // Construct a genuinely decryptable legacy v2 envelope (with PBKDF2) whose unauthenticated
+        // `updated_at` timestamp is forged 1 year into the future!
+        let salt = [42u8; 16];
+        let nonce = [7u8; 12];
+        let mut key_bytes = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            NonZeroU32::new(100_000).unwrap(),
+            &salt,
+            b"vault-pass",
+            &mut key_bytes,
+        );
+        let entry_id = entry_id_for_rel_path(rel_path);
+        let aad = format!("metrodeck-vault-entry-v2:{entry_id}");
+        let key = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).unwrap());
+        let mut ct = b"stale-compromised-v2-secret".to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad.as_bytes()),
+            &mut ct,
+        )
+        .unwrap();
+
+        let forged_v2 = EncryptedVaultEntry {
+            version: 2,
+            entry_id,
+            rel_path: rel_path.into(),
+            org_id: None,
+            updated_at: t_future,
+            deleted: false,
+            kdf: "pbkdf2-hmac-sha256".into(),
+            kdf_params: Some(crate::envelope::KdfParams {
+                m_cost_kib: None,
+                t_cost: None,
+                p_cost: None,
+                iterations: Some(100_000),
+            }),
+            cipher: "chacha20-poly1305".into(),
+            salt_b64: B64.encode(salt),
+            nonce_b64: B64.encode(nonce),
+            ciphertext_b64: B64.encode(ct),
+        };
+        // Sanity check: legacy v2 still decrypts via open_entry for backward compatibility
+        assert_eq!(prov.open_entry(&forged_v2).unwrap(), b"stale-compromised-v2-secret");
+
+        // 1. merge_envelopes MUST NOT let v2 supersede v3
+        let (merged, report) = merge_envelopes(&[v3_secret.clone()], &[forged_v2.clone()]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].version, 3);
+        assert_eq!(report.updated_from_remote, 0);
+        assert_eq!(prov.open_entry(&merged[0]).unwrap(), b"fresh-v3-secret");
+
+        // 2. merge_envelopes_verified rejects v2 completely (even against empty local)
+        let (verified_empty, _) = merge_envelopes_verified(&[], &[forged_v2.clone()], &prov);
+        assert!(verified_empty.is_empty());
+        let (verified_merged, _) =
+            merge_envelopes_verified(&[v3_secret.clone()], &[forged_v2.clone()], &prov);
+        assert_eq!(verified_merged.len(), 1);
+        assert_eq!(verified_merged[0].version, 3);
+
+        // 3. write_merged_verified_sync rejects legacy v2 with Err
+        assert!(fs
+            .write_merged_verified_sync(&[forged_v2.clone()], &prov)
+            .is_err());
+
+        // 4. write_merged_sync keeps v3 intact on disk
+        let _ = fs.write_merged_sync(&[forged_v2]).unwrap();
+        let on_disk = fs.read_all_sync().unwrap();
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk[0].version, 3);
+        assert_eq!(prov.open_entry(&on_disk[0]).unwrap(), b"fresh-v3-secret");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crt_r5_m3_rejects_malformed_new_entries_and_prevents_two_batch_cap_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdt-vault-r5-m3-test-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let fs = FilesystemEnvelopeTransport::new(&dir, SyncTier::Tier2Hosted);
+        let prov = PassphraseArgon2Provider::with_params("vault-pass", 8192, 1, 1).unwrap();
+        let now = Utc::now();
+
+        // 1. Malformed brand-new envelope (empty ciphertext) is rejected on write and skipped in merge
+        let new_rel = "project-secrets/brand-new-bad.secret";
+        let malformed_new = EncryptedVaultEntry {
+            version: 3,
+            entry_id: entry_id_for_rel_path(new_rel),
+            rel_path: new_rel.into(),
+            org_id: None,
+            updated_at: now,
+            deleted: false,
+            kdf: "argon2id".into(),
+            kdf_params: None,
+            cipher: "chacha20-poly1305".into(),
+            salt_b64: "AAAAAAAAAAAAAAAA".into(),
+            nonce_b64: "AAAAAAAAAAAAAAAA".into(),
+            ciphertext_b64: String::new(),
+        };
+        assert!(fs.write_merged_sync(&[malformed_new.clone()]).is_err());
+        let (merged_bad, _) = merge_envelopes(&[], &[malformed_new]);
+        assert!(merged_bad.is_empty());
+
+        // 2. Two-batch > MAX_ENVELOPE_FILES overflow must fail BEFORE writing any files from batch 2
+        let batch1_len = 2500;
+        let batch2_len = 2000; // 4500 > 4096
+        let mut batch1 = Vec::with_capacity(batch1_len);
+        for i in 0..batch1_len {
+            batch1.push(
+                prov.seal_entry(&format!("project-secrets/b1-{i}.secret"), b"v", None, now)
+                    .unwrap(),
+            );
+        }
+        fs.write_merged_sync(&batch1).unwrap();
+        assert_eq!(fs.read_all_sync().unwrap().len(), batch1_len);
+
+        let mut batch2 = Vec::with_capacity(batch2_len);
+        for i in 0..batch2_len {
+            batch2.push(
+                prov.seal_entry(&format!("project-secrets/b2-{i}.secret"), b"v", None, now)
+                    .unwrap(),
+            );
+        }
+        assert!(fs.write_merged_sync(&batch2).is_err());
+        // Directory must NOT be locked out and still contains only batch1 files
+        assert_eq!(fs.read_all_sync().unwrap().len(), batch1_len);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
