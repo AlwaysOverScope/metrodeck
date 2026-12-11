@@ -6,6 +6,11 @@
  */
 
 import { safeHttpUrl } from './urlSafety.ts';
+import {
+  parseTableSeparatorRow,
+  renderMarkdownTableHtml,
+  splitTableRowCells,
+} from './markdownTables.ts';
 
 function escapeHtml(raw: string): string {
   return raw
@@ -197,6 +202,49 @@ export function renderMarkdown(source: string): string {
       closeQuote();
       out.push('<hr class="md-hr" />');
       continue;
+    }
+
+    // GFM Pipe Table (header row + separator row + 0..N body rows)
+    if (i + 1 < lines.length && line.includes('|')) {
+      const alignments = parseTableSeparatorRow(lines[i + 1]);
+      if (alignments) {
+        const headers = splitTableRowCells(line);
+        if (headers.length > 0 && headers.length === alignments.length) {
+          flushParagraph();
+          closeList();
+          closeQuote();
+          const rows: string[][] = [];
+          let j = i + 2;
+          while (j < lines.length) {
+            const rowLine = lines[j];
+            if (!rowLine.trim() || !rowLine.includes('|') || /^\s*```/.test(rowLine)) {
+              break;
+            }
+            const parsedCells = splitTableRowCells(rowLine);
+            rows.push(
+              parsedCells.length < headers.length
+                ? [...parsedCells, ...new Array<string>(headers.length - parsedCells.length).fill('')]
+                : parsedCells.slice(0, headers.length)
+            );
+            j += 1;
+          }
+          out.push(
+            renderMarkdownTableHtml({
+              ordinal: 0,
+              from: 0,
+              to: 0,
+              startLine: i + 1,
+              endLine: j,
+              headers,
+              alignments,
+              rows,
+              raw: '',
+            })
+          );
+          i = j - 1;
+          continue;
+        }
+      }
     }
 
     // Headings
