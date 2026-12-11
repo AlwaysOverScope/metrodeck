@@ -122,6 +122,9 @@ pub struct SetupSyncProfile {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_email: Option<String>,
+    /// Optional active cloud sync provider ID (`"google_drive"`, `"apple_icloud"`, `"onedrive"`, `"s3"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_sync_endpoint: Option<String>,
     #[serde(default = "default_true_pref")]
@@ -187,6 +190,10 @@ pub struct SetupSyncBundle {
     /// a newer edit on another device.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub note_meta: BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
+    /// Per-note deletion/rename tombstones keyed by `project_id -> relative_note_path -> deleted_at`,
+    /// so note deletes and renames propagate cleanly across devices without resurrecting stale files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub note_tombstones: BTreeMap<String, BTreeMap<String, DateTime<Utc>>>,
     /// Secret-free secret metadata & external secret manager refs (`bw://`, `op://`, `vault://`).
     /// Raw secret values are NEVER included (`is_set` is always false here).
     #[serde(default, alias = "project_secrets")]

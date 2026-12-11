@@ -156,6 +156,11 @@ import {
 } from '@/utils/sessionExpiry';
 import { shouldRefreshDaemonBeforeDesktopUpdate } from '@/utils/updateAction';
 import {
+  clientNotesVault,
+  getActiveCloudSyncProvider,
+  type CloudSyncProvider,
+} from '@/services/cloudSync';
+import {
   CloudSyncAuthExpiredError,
   clearAllDeviceSessions,
   clearCloudSyncSession,
@@ -171,8 +176,6 @@ import {
   loadDeviceSession,
   markCloudRefreshTransientError,
   onCloudSessionRefreshed,
-  pullDriveBundleDirect,
-  pushDriveBundleDirect,
   refreshDeviceSession,
   resetCloudRefreshOutcome,
   revokeDeviceSession,
@@ -1231,7 +1234,24 @@ export const useAppStore = defineStore('app', () => {
           ev.event_type === 'notes.file_updated' ||
           ev.event_type === 'notes.tree_changed'
         ) {
-          if (typeof window !== 'undefined') {
+          if (isClientCloudNotesActive.value) {
+            // An agent on a connected daemon updated a note via MCP in the cloud vault;
+            // pull the fresh cloud snapshot into our client vault before refreshing views.
+            void syncFromGoogleDrive(true).then(() => {
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('ae-notes-updated', {
+                    detail: {
+                      eventType: ev.event_type,
+                      projectId: ev.project_id ?? null,
+                      payload: ev.payload ?? {},
+                      seq: ev.seq,
+                    },
+                  })
+                );
+              }
+            });
+          } else if (typeof window !== 'undefined') {
             window.dispatchEvent(
               new CustomEvent('ae-notes-updated', {
                 detail: {
@@ -1246,7 +1266,21 @@ export const useAppStore = defineStore('app', () => {
           continue;
         }
         if (ev.event_type === 'specflow.state_updated') {
-          if (typeof window !== 'undefined') {
+          if (isClientCloudNotesActive.value) {
+            void syncFromGoogleDrive(true).then(() => {
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('ae-specflow-updated', {
+                    detail: {
+                      projectId: ev.project_id ?? null,
+                      payload: ev.payload ?? {},
+                      seq: ev.seq,
+                    },
+                  })
+                );
+              }
+            });
+          } else if (typeof window !== 'undefined') {
             window.dispatchEvent(
               new CustomEvent('ae-specflow-updated', {
                 detail: {
@@ -2907,8 +2941,71 @@ export const useAppStore = defineStore('app', () => {
     return resp.agent;
   }
 
+  function resolveActiveCloudProvider(): CloudSyncProvider | null {
+    if (!cloudSession.value) return null;
+    return getActiveCloudSyncProvider();
+  }
+
+  const activeCloudProviderId = computed(() => resolveActiveCloudProvider()?.id ?? null);
+  const isClientCloudNotesActive = computed(() => Boolean(resolveActiveCloudProvider()));
+
+  function clientNotesScopeKey(): string {
+    return (
+      cloudSession.value?.email?.trim().toLowerCase() ||
+      accountProfile.value?.primary_email?.trim().toLowerCase() ||
+      'default'
+    );
+  }
+
+  let clientVaultPushTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastCloudStatCheckAt = 0;
+  let lastKnownCloudRevision: string | null = null;
+
+  function scheduleClientCloudVaultPush(): void {
+    if (!isClientCloudNotesActive.value || settings.simulatedOffline) return;
+    if (clientVaultPushTimer) clearTimeout(clientVaultPushTimer);
+    clientVaultPushTimer = setTimeout(() => {
+      clientVaultPushTimer = null;
+      void pushCloudBundleToDrive(true);
+    }, 1500);
+  }
+
+  clientNotesVault.onLocalMutation(() => {
+    scheduleClientCloudVaultPush();
+  });
+
+  clientNotesVault.onChange((ev) => {
+    if (ev.source !== 'remote' || typeof window === 'undefined') return;
+    window.dispatchEvent(
+      new CustomEvent('ae-notes-updated', {
+        detail: {
+          eventType: 'notes.cloud_synced',
+          projectId: ev.projectId,
+          payload: { rel_path: ev.relPath ?? null },
+        },
+      })
+    );
+    window.dispatchEvent(
+      new CustomEvent('ae-specflow-updated', {
+        detail: {
+          projectId: ev.projectId,
+          payload: { action: 'cloud_synced' },
+        },
+      })
+    );
+  });
+
+  async function ensureClientVaultReady(): Promise<void> {
+    await clientNotesVault.ensureHydrated(clientNotesScopeKey());
+  }
+
   async function getSpecFlowState(projectId?: string | null) {
-    return api.getSpecFlowState(projectId ?? activeProject.value?.id ?? null);
+    const pid = projectId ?? activeProject.value?.id ?? null;
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.getSpecFlowState(pid);
+    }
+    return api.getSpecFlowState(pid);
   }
 
   async function putSpecFlowState(
@@ -2916,42 +3013,63 @@ export const useAppStore = defineStore('app', () => {
     projectId?: string | null,
     baseRevision?: number | null
   ) {
-    return api.putSpecFlowState(
-      sfState,
-      projectId ?? activeProject.value?.id ?? null,
-      baseRevision
-    );
+    const pid = projectId ?? activeProject.value?.id ?? null;
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.putSpecFlowState(sfState, pid, baseRevision);
+    }
+    return api.putSpecFlowState(sfState, pid, baseRevision);
   }
 
   async function mutateSpecFlowComment(
     req: import('@/types/specflow').SpecFlowCommentMutationRequest
   ) {
-    return api.mutateSpecFlowComment({
+    const fullReq = {
       ...req,
       project_id: req.project_id ?? activeProject.value?.id ?? null,
-    });
+    };
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.mutateSpecFlowComment(fullReq);
+    }
+    return api.mutateSpecFlowComment(fullReq);
   }
 
   async function saveSpecFlowMemory(
     req: import('@/types/specflow').SpecFlowMemorySaveRequest
   ) {
-    return api.saveSpecFlowMemory({
+    const fullReq = {
       ...req,
       project_id: req.project_id ?? activeProject.value?.id ?? null,
-    });
+    };
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.saveSpecFlowMemory(fullReq);
+    }
+    return api.saveSpecFlowMemory(fullReq);
   }
 
   async function getSpecFlowContext(specPath: string, projectId?: string | null) {
-    return api.getSpecFlowContext(specPath, projectId ?? activeProject.value?.id ?? null);
+    const pid = projectId ?? activeProject.value?.id ?? null;
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.getSpecFlowContext(specPath, pid);
+    }
+    return api.getSpecFlowContext(specPath, pid);
   }
 
   async function putSpecFlowContext(
     req: import('@/types/specflow').SpecFlowContextWriteRequest
   ) {
-    return api.putSpecFlowContext({
+    const fullReq = {
       ...req,
       project_id: req.project_id ?? activeProject.value?.id ?? null,
-    });
+    };
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.putSpecFlowContext(fullReq);
+    }
+    return api.putSpecFlowContext(fullReq);
   }
 
   async function promptAgent(agentId: string, request: PromptAgentRequest) {
@@ -3812,10 +3930,18 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function notesList(projectId?: string | null) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.listNotes(projectId);
+    }
     return api.notesList(projectId);
   }
 
   async function notesReadFile(path: string, projectId?: string | null) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.readNote(path, projectId);
+    }
     return api.notesReadFile(path, projectId);
   }
 
@@ -3825,18 +3951,34 @@ export const useAppStore = defineStore('app', () => {
     projectId?: string | null,
     baseVersion?: number | null
   ) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.writeNote(path, content, projectId, { baseVersion });
+    }
     return api.notesWriteFile(path, content, projectId, baseVersion);
   }
 
   async function notesCreateFolder(path: string, projectId?: string | null) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.createFolder(path, projectId);
+    }
     return api.notesCreateFolder(path, projectId);
   }
 
   async function notesDeleteEntry(path: string, projectId?: string | null) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.deleteEntry(path, projectId);
+    }
     return api.notesDeleteEntry(path, projectId);
   }
 
   async function notesHistory(path: string, projectId?: string | null) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.getHistory(path, projectId);
+    }
     return api.notesHistory(path, projectId);
   }
 
@@ -3847,18 +3989,34 @@ export const useAppStore = defineStore('app', () => {
     session_id?: string | null;
     runtime?: string | null;
   }) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.checkpoint(payload);
+    }
     return api.notesCheckpoint(payload);
   }
 
   async function notesUndo(path: string, projectId?: string | null) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.undo(path, projectId);
+    }
     return api.notesUndo(path, projectId);
   }
 
   async function notesRestore(path: string, versionId: string, projectId?: string | null) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.restore(path, versionId, projectId);
+    }
     return api.notesRestore(path, versionId, projectId);
   }
 
   async function notesMoveEntry(fromPath: string, toFolder: string, projectId?: string | null) {
+    if (isClientCloudNotesActive.value) {
+      await ensureClientVaultReady();
+      return clientNotesVault.moveEntry(fromPath, toFolder, projectId);
+    }
     return api.notesMoveEntry(fromPath, toFolder, projectId);
   }
 
@@ -5163,6 +5321,8 @@ export const useAppStore = defineStore('app', () => {
       await bwsNativeDisconnect().catch(() => null);
     }
     cloudSession.value = null;
+    clientNotesVault.resetMemory();
+    lastKnownCloudRevision = null;
     desktopSetupMissing.value = false;
     syncAuthExpired.value = false;
     cloudSyncAuthExpired.value = false;
@@ -6203,8 +6363,11 @@ export const useAppStore = defineStore('app', () => {
     cloudSyncAuthExpired.value = false;
     if (next) {
       saveCloudSyncSession(next);
+      void clientNotesVault.ensureHydrated(next.email?.trim().toLowerCase() || 'default');
     } else {
       clearCloudSyncSession();
+      clientNotesVault.resetMemory();
+      lastKnownCloudRevision = null;
     }
   }
 
@@ -6325,6 +6488,14 @@ export const useAppStore = defineStore('app', () => {
     if (!settings.activeProjectId && projects.value.length > 0) {
       settings.activeProjectId = projects.value[0].id;
     }
+    // Hydrate & LWW-merge client-owned notes, boards, SpecFlow state, and per-note tombstones.
+    void clientNotesVault
+      .ensureHydrated(
+        bundle.profile?.primary_email?.trim().toLowerCase() || clientNotesScopeKey()
+      )
+      .then(() => {
+        clientNotesVault.mergeFromBundle(bundle);
+      });
     saveCachedDriveBundle(bundle);
   }
 
@@ -6542,22 +6713,52 @@ export const useAppStore = defineStore('app', () => {
     return { ok: true };
   }
 
+  async function checkCloudProviderForUpdates(force = false): Promise<boolean> {
+    const provider = resolveActiveCloudProvider();
+    if (!provider || settings.simulatedOffline || cloudSyncing.value) return false;
+    const now = Date.now();
+    if (!force && now - lastCloudStatCheckAt < 4000) return false;
+    lastCloudStatCheckAt = now;
+
+    if (typeof provider.statRemote === 'function') {
+      try {
+        const stat = await provider.statRemote();
+        if (stat?.revision && lastKnownCloudRevision && stat.revision === lastKnownCloudRevision && !force) {
+          return false;
+        }
+      } catch {
+        // Fall through to full pull on stat error so expired tokens are surfaced cleanly
+      }
+    }
+    const pulled = await syncFromGoogleDrive(true);
+    return Boolean(pulled);
+  }
+
   async function syncFromGoogleDrive(silent = false): Promise<SetupSyncBundle | null> {
-    if (!cloudSession.value || settings.simulatedOffline) return null;
+    const provider = resolveActiveCloudProvider();
+    if (!provider || settings.simulatedOffline) return null;
     cloudSyncing.value = true;
     try {
-      const { bundle, session } = await pullDriveBundleDirect();
-      syncOidcAuthTokenFromSession(session);
-      cloudSession.value = session;
+      await ensureClientVaultReady();
+      const pulled = await provider.pullBundle();
+      const bundle = pulled.bundle;
+      if (pulled.revision) {
+        lastKnownCloudRevision = pulled.revision;
+      }
+      const freshSession = loadCloudSyncSession();
+      if (freshSession) {
+        syncOidcAuthTokenFromSession(freshSession);
+        cloudSession.value = freshSession;
+      }
       cloudSyncAuthExpired.value = false;
       desktopSetupMissing.value = false;
       hydrateFromCloudBundle(bundle);
-      lastSyncedAt.value = session.lastCloudSyncAt ?? new Date().toISOString();
+      lastSyncedAt.value = pulled.syncedAt ?? new Date().toISOString();
       // Best-effort attach live compute Infra in background if any PC/homelab is reachable
       if (syncState.value !== 'live_sse' && !attachingInfra.value) {
         void tryAttachReachableInfraFromBundle(
           bundle.managed_infras ?? [],
-          session.idToken || settings.authToken || undefined
+          freshSession?.idToken || settings.authToken || undefined
         );
       }
       return bundle;
@@ -6566,14 +6767,19 @@ export const useAppStore = defineStore('app', () => {
         desktopSetupMissing.value = true;
         const dev = currentDeviceDescriptor();
         const initial = createInitialCloudBundle({
-          email: cloudSession.value.email,
-          displayName: cloudSession.value.displayName,
+          email: cloudSession.value?.email,
+          displayName: cloudSession.value?.displayName,
           clientId: settings.clientId,
           deviceName: dev.device_name,
           theme: settings.theme,
         });
+        const exportedNotes = clientNotesVault.exportForBundle();
+        initial.notes = exportedNotes.notes;
+        initial.note_meta = exportedNotes.note_meta;
+        initial.note_tombstones = exportedNotes.note_tombstones;
+        initial.profile.cloud_provider = provider.id;
         hydrateFromCloudBundle(initial);
-        void pushDriveBundleDirect(initial).catch((pushErr) => {
+        void provider.pushBundle(initial).catch((pushErr) => {
           if (
             pushErr instanceof CloudSyncAuthExpiredError ||
             (isSessionExpiredSyncError(pushErr) && getLastCloudRefreshOutcome() !== 'transient_error')
@@ -6597,16 +6803,38 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function pushCloudBundleToDrive(silent = true): Promise<boolean> {
-    if (!cloudSession.value || settings.simulatedOffline) return false;
+    const provider = resolveActiveCloudProvider();
+    if (!provider || settings.simulatedOffline) return false;
     cloudSyncing.value = true;
     try {
+      await ensureClientVaultReady();
+      // Pull & LWW-merge latest remote snapshot BEFORE pushing so edits from another device
+      // (Mac, Desktop, Android) or a homelab agent MCP call are never overwritten.
+      let remoteBundle: SetupSyncBundle | null = null;
+      try {
+        const pulled = await provider.pullBundle();
+        remoteBundle = pulled.bundle;
+        clientNotesVault.mergeFromBundle(pulled.bundle);
+      } catch (pullErr) {
+        if (!(pullErr instanceof DesktopNotSetUpError)) {
+          if (
+            pullErr instanceof CloudSyncAuthExpiredError ||
+            (isSessionExpiredSyncError(pullErr) && getLastCloudRefreshOutcome() !== 'transient_error')
+          ) {
+            cloudSyncAuthExpired.value = true;
+            return false;
+          }
+        }
+      }
+
       const dev = currentDeviceDescriptor();
       const now = new Date().toISOString();
       const baseProfile =
         accountProfile.value ??
+        remoteBundle?.profile ??
         createInitialCloudBundle({
-          email: cloudSession.value.email,
-          displayName: cloudSession.value.displayName,
+          email: cloudSession.value?.email,
+          displayName: cloudSession.value?.displayName,
           clientId: settings.clientId,
           deviceName: dev.device_name,
           theme: settings.theme,
@@ -6615,11 +6843,14 @@ export const useAppStore = defineStore('app', () => {
       const otherDevices = (baseProfile.devices ?? []).filter(
         (d) => d.client_id !== settings.clientId
       );
-      const existingCached = loadCachedDriveBundle();
+      const existingCached = remoteBundle ?? loadCachedDriveBundle();
+      const vaultExport = clientNotesVault.exportForBundle();
       const bundle: SetupSyncBundle = {
+        schema_version: 2,
         profile: {
           ...baseProfile,
-          sync_revision: (baseProfile.sync_revision ?? 0) + 1,
+          cloud_provider: provider.id,
+          sync_revision: Math.max(baseProfile.sync_revision ?? 0, remoteBundle?.profile?.sync_revision ?? 0) + 1,
           last_synced_at: now,
           updated_at: now,
           devices: [
@@ -6643,16 +6874,25 @@ export const useAppStore = defineStore('app', () => {
             },
           },
         },
-        projects: projects.value,
-        managed_infras: managedInfras.value,
-        extensions: extensions.value,
-        tasks: tasks.value,
-        notes: existingCached?.notes ?? {},
-        project_secrets: projectSecrets.value,
+        projects: projects.value.length > 0 ? projects.value : (remoteBundle?.projects ?? []),
+        managed_infras:
+          managedInfras.value.length > 0 ? managedInfras.value : (remoteBundle?.managed_infras ?? []),
+        extensions: extensions.value.length > 0 ? extensions.value : (remoteBundle?.extensions ?? []),
+        tasks: tasks.value.length > 0 ? tasks.value : (remoteBundle?.tasks ?? []),
+        notes: vaultExport.notes,
+        note_meta: vaultExport.note_meta,
+        note_tombstones: vaultExport.note_tombstones,
+        project_secrets:
+          projectSecrets.value.length > 0
+            ? projectSecrets.value
+            : (remoteBundle?.project_secrets ?? remoteBundle?.secrets ?? []),
         tombstones: existingCached?.tombstones ?? {},
         exported_at: now,
       };
-      const res = await pushDriveBundleDirect(bundle);
+      const res = await provider.pushBundle(bundle);
+      if (res.revision) {
+        lastKnownCloudRevision = res.revision;
+      }
       cloudSyncAuthExpired.value = false;
       lastSyncedAt.value = res.syncedAt;
       void silent;
@@ -7046,6 +7286,9 @@ export const useAppStore = defineStore('app', () => {
     setCloudSession,
     signOutCloudSession,
     hydrateFromCloudBundle,
+    activeCloudProviderId,
+    isClientCloudNotesActive,
+    checkCloudProviderForUpdates,
     syncFromGoogleDrive,
     pushCloudBundleToDrive,
     switchToLocalDesktopDaemon,

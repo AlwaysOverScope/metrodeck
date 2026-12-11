@@ -6038,6 +6038,7 @@ mod tests {
             tasks: vec![],
             notes: Default::default(),
             note_meta: Default::default(),
+            note_tombstones: Default::default(),
             secrets: vec![],
             integrations: vec![],
             tombstones: Default::default(),

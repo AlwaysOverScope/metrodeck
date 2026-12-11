@@ -1493,16 +1493,31 @@ async fn execute_mcp_tool_direct(
             }
             Err(e) => mcp_tool_err(e),
         },
-        "notes_list" => match list_notes(state, project_id.as_deref()) {
-            Ok(v) => mcp_tool_ok(serde_json::to_value(v).unwrap_or(Value::Null)),
-            Err(e) => mcp_tool_err(e),
-        },
+        "notes_list" => {
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state.cloud_vault.list_notes(state, project_id.as_deref()).await
+            } else {
+                list_notes(state, project_id.as_deref())
+            };
+            match res {
+                Ok(v) => mcp_tool_ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
         "notes_read" => {
             let path = args
                 .get("path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Scratchpad.md");
-            match read_note(state, project_id.as_deref(), path) {
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .read_note(state, project_id.as_deref(), path)
+                    .await
+            } else {
+                read_note(state, project_id.as_deref(), path)
+            };
+            match res {
                 Ok(v) => mcp_tool_ok(serde_json::to_value(v).unwrap_or(Value::Null)),
                 Err(e) => mcp_tool_err(e),
             }
@@ -1518,26 +1533,33 @@ async fn execute_mcp_tool_direct(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            match write_note_with_meta(
-                state,
-                &WriteNoteRequest {
-                    project_id,
-                    path,
-                    content,
-                    author_kind: Some("session".into()),
-                    author_label: Some(sender_label),
-                    session_id: ctx.agent_id.clone(),
-                    runtime: None,
-                    summary: args
-                        .get("summary")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                    base_version: args
-                        .get("base_version")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v as usize),
-                },
-            ) {
+            let wreq = WriteNoteRequest {
+                project_id,
+                path,
+                content,
+                author_kind: Some("session".into()),
+                author_label: Some(sender_label),
+                session_id: ctx.agent_id.clone(),
+                runtime: None,
+                summary: args
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                base_version: args
+                    .get("base_version")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+            };
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .write_note_checked(state, &wreq)
+                    .await
+                    .map_err(crate::notes::NoteWriteError::into_string)
+            } else {
+                write_note_with_meta(state, &wreq)
+            };
+            match res {
                 Ok(v) => mcp_tool_ok(serde_json::to_value(v).unwrap_or(Value::Null)),
                 Err(e) => mcp_tool_err(e),
             }
@@ -1554,18 +1576,21 @@ async fn execute_mcp_tool_direct(
                 .unwrap_or("")
                 .to_string();
             let checked = args.get("checked").and_then(|v| v.as_bool()).unwrap_or(true);
-            match check_note_item(
-                state,
-                &CheckNoteItemRequest {
-                    project_id,
-                    path,
-                    needle,
-                    checked,
-                    author_label: Some(sender_label),
-                    session_id: ctx.agent_id.clone(),
-                    runtime: None,
-                },
-            ) {
+            let creq = CheckNoteItemRequest {
+                project_id,
+                path,
+                needle,
+                checked,
+                author_label: Some(sender_label),
+                session_id: ctx.agent_id.clone(),
+                runtime: None,
+            };
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state.cloud_vault.check_note_item(state, &creq).await
+            } else {
+                check_note_item(state, &creq)
+            };
+            match res {
                 Ok(v) => mcp_tool_ok(serde_json::to_value(v).unwrap_or(Value::Null)),
                 Err(e) => mcp_tool_err(e),
             }
@@ -1600,7 +1625,12 @@ async fn execute_mcp_tool_direct(
                     .map(|n| n as usize),
                 needs_user: args.get("needs_user").and_then(|v| v.as_bool()),
             };
-            match crate::specflow::mutate_specflow_comment(state, &req) {
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state.cloud_vault.specflow_mutate_comment(state, &req).await
+            } else {
+                crate::specflow::mutate_specflow_comment(state, &req)
+            };
+            match res {
                 Ok(card) => mcp_tool_ok(serde_json::to_value(card).unwrap_or(Value::Null)),
                 Err(e) => mcp_tool_err(e),
             }
@@ -1621,7 +1651,12 @@ async fn execute_mcp_tool_direct(
                 files: args.get("files").and_then(|v| v.as_str()).map(String::from),
                 spec_path: args.get("spec_path").and_then(|v| v.as_str()).map(String::from),
             };
-            match crate::specflow::save_specflow_memory_item(state, &req) {
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state.cloud_vault.specflow_save_memory(state, &req).await
+            } else {
+                crate::specflow::save_specflow_memory_item(state, &req)
+            };
+            match res {
                 Ok(entry) => mcp_tool_ok(serde_json::to_value(entry).unwrap_or(Value::Null)),
                 Err(e) => mcp_tool_err(e),
             }
@@ -1631,7 +1666,15 @@ async fn execute_mcp_tool_direct(
                 .get("spec_path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            match crate::specflow::read_specflow_context(state, project_id.as_deref(), spec_path) {
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .specflow_read_context(state, project_id.as_deref(), spec_path)
+                    .await
+            } else {
+                crate::specflow::read_specflow_context(state, project_id.as_deref(), spec_path)
+            };
+            match res {
                 Ok(resp) => mcp_tool_ok(serde_json::to_value(resp).unwrap_or(Value::Null)),
                 Err(e) => mcp_tool_err(e),
             }
@@ -1659,7 +1702,16 @@ async fn execute_mcp_tool_direct(
                     .and_then(|v| v.as_u64())
                     .map(|v| v as usize),
             };
-            match crate::specflow::write_specflow_context(state, &req) {
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .specflow_write_context_checked(state, &req)
+                    .await
+                    .map_err(crate::notes::NoteWriteError::into_string)
+            } else {
+                crate::specflow::write_specflow_context(state, &req)
+            };
+            match res {
                 Ok(resp) => mcp_tool_ok(serde_json::to_value(resp).unwrap_or(Value::Null)),
                 Err(e) => mcp_tool_err(e),
             }

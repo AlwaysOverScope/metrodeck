@@ -626,8 +626,15 @@ pub async fn notes_list(
     State(state): State<AppState>,
     Query(q): Query<NotesQuery>,
 ) -> ApiResult<Value> {
-    let tree = crate::notes::list_notes(&state, q.project_id.as_deref())
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let tree = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state
+            .cloud_vault
+            .list_notes(&state, q.project_id.as_deref())
+            .await
+    } else {
+        crate::notes::list_notes(&state, q.project_id.as_deref())
+    }
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::to_value(tree).unwrap_or(Value::Null)))
 }
 
@@ -636,8 +643,15 @@ pub async fn notes_read_file(
     Query(q): Query<NotesQuery>,
 ) -> ApiResult<Value> {
     let path = q.path.as_deref().unwrap_or("Scratchpad.md");
-    let file = crate::notes::read_note(&state, q.project_id.as_deref(), path)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let file = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state
+            .cloud_vault
+            .read_note(&state, q.project_id.as_deref(), path)
+            .await
+    } else {
+        crate::notes::read_note(&state, q.project_id.as_deref(), path)
+    }
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
 }
 
@@ -645,7 +659,12 @@ pub async fn notes_write_file(
     State(state): State<AppState>,
     Json(req): Json<crate::notes::WriteNoteRequest>,
 ) -> ApiResult<Value> {
-    let file = crate::notes::write_note_with_meta_checked(&state, &req).map_err(|e| match e {
+    let write_res = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state.cloud_vault.write_note_checked(&state, &req).await
+    } else {
+        crate::notes::write_note_with_meta_checked(&state, &req)
+    };
+    let file = write_res.map_err(|e| match e {
         crate::notes::NoteWriteError::Conflict {
             rel_path,
             current_version,
@@ -677,8 +696,15 @@ pub async fn notes_history(
     Query(q): Query<NotesQuery>,
 ) -> ApiResult<Value> {
     let path = q.path.as_deref().unwrap_or("Scratchpad.md");
-    let history = crate::notes::get_note_history(&state, q.project_id.as_deref(), path)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let history = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state
+            .cloud_vault
+            .get_history(&state, q.project_id.as_deref(), path)
+            .await
+    } else {
+        crate::notes::get_note_history(&state, q.project_id.as_deref(), path)
+    }
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::to_value(history).unwrap_or(Value::Null)))
 }
 
@@ -686,8 +712,12 @@ pub async fn notes_checkpoint(
     State(state): State<AppState>,
     Json(req): Json<crate::notes::NoteCheckpointRequest>,
 ) -> ApiResult<Value> {
-    let file = crate::notes::checkpoint_for_session(&state, &req)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let file = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state.cloud_vault.checkpoint(&state, &req).await
+    } else {
+        crate::notes::checkpoint_for_session(&state, &req)
+    }
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
 }
 
@@ -695,8 +725,12 @@ pub async fn notes_restore(
     State(state): State<AppState>,
     Json(req): Json<crate::notes::RestoreNoteRequest>,
 ) -> ApiResult<Value> {
-    let file = crate::notes::restore_note_version(&state, &req)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let file = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state.cloud_vault.restore_version(&state, &req).await
+    } else {
+        crate::notes::restore_note_version(&state, &req)
+    }
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     crate::storage_sync::mark_storage_dirty("notes_restore");
     Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
 }
@@ -705,8 +739,12 @@ pub async fn notes_undo(
     State(state): State<AppState>,
     Json(req): Json<crate::notes::UndoNoteRequest>,
 ) -> ApiResult<Value> {
-    let file = crate::notes::undo_note(&state, &req)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let file = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state.cloud_vault.undo(&state, &req).await
+    } else {
+        crate::notes::undo_note(&state, &req)
+    }
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     crate::storage_sync::mark_storage_dirty("notes_undo");
     Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
 }
@@ -715,8 +753,15 @@ pub async fn notes_create_folder(
     State(state): State<AppState>,
     Json(req): Json<crate::notes::CreateFolderRequest>,
 ) -> ApiResult<Value> {
-    let folder = crate::notes::create_folder(&state, req.project_id.as_deref(), &req.path)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let folder = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state
+            .cloud_vault
+            .create_folder(&state, req.project_id.as_deref(), &req.path)
+            .await
+    } else {
+        crate::notes::create_folder(&state, req.project_id.as_deref(), &req.path)
+    }
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     crate::storage_sync::mark_storage_dirty("notes_create_folder");
     Ok(Json(serde_json::to_value(folder).unwrap_or(Value::Null)))
 }
@@ -725,8 +770,12 @@ pub async fn notes_check_item(
     State(state): State<AppState>,
     Json(req): Json<crate::notes::CheckNoteItemRequest>,
 ) -> ApiResult<Value> {
-    let file = crate::notes::check_note_item(&state, &req)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let file = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state.cloud_vault.check_note_item(&state, &req).await
+    } else {
+        crate::notes::check_note_item(&state, &req)
+    }
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     crate::storage_sync::mark_storage_dirty("notes_check");
     Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
 }
@@ -736,8 +785,15 @@ pub async fn notes_delete_entry(
     Query(q): Query<NotesQuery>,
 ) -> ApiResult<Value> {
     let path = q.path.as_deref().unwrap_or("");
-    crate::notes::delete_entry(&state, q.project_id.as_deref(), path)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let res = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state
+            .cloud_vault
+            .delete_entry(&state, q.project_id.as_deref(), path)
+            .await
+    } else {
+        crate::notes::delete_entry(&state, q.project_id.as_deref(), path)
+    };
+    res.map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     crate::storage_sync::mark_storage_dirty("notes_delete");
     Ok(Json(json!({ "deleted": true, "path": path })))
 }
@@ -746,8 +802,12 @@ pub async fn notes_move_entry(
     State(state): State<AppState>,
     Json(req): Json<crate::notes::MoveNoteEntryRequest>,
 ) -> ApiResult<Value> {
-    let entry = crate::notes::move_entry(&state, &req)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let entry = if state.cloud_vault.is_cloud_notes_mode(&state) {
+        state.cloud_vault.move_entry(&state, &req).await
+    } else {
+        crate::notes::move_entry(&state, &req)
+    }
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     crate::storage_sync::mark_storage_dirty("notes_move");
     Ok(Json(serde_json::to_value(entry).unwrap_or(Value::Null)))
 }

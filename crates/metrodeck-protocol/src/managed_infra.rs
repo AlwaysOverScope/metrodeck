@@ -327,6 +327,8 @@ pub enum StorageBackendKind {
     PrivateGit,
     /// Tier 2: Google Drive hidden `appDataFolder` for zero-server Desktop <-> Mobile sync.
     GoogleDrive,
+    /// Tier 2: Generic pluggable cloud sync vault (Apple iCloud / CloudKit, OneDrive, S3, etc.).
+    CloudVault,
     /// Tier 2: Self-hosted Homelab / Peer MetroDeck daemon over LAN / Tailscale / NetBird.
     HomelabPeer,
     /// Tier 3: Enterprise external HA database / plugin-backed storage.
@@ -338,11 +340,19 @@ impl StorageBackendKind {
     pub fn tier(self) -> SyncTier {
         match self {
             Self::Local => SyncTier::Tier1Local,
-            Self::ReplicatedDir | Self::PrivateGit | Self::GoogleDrive | Self::HomelabPeer => {
-                SyncTier::Tier2Hosted
-            }
+            Self::ReplicatedDir
+            | Self::PrivateGit
+            | Self::GoogleDrive
+            | Self::CloudVault
+            | Self::HomelabPeer => SyncTier::Tier2Hosted,
             Self::ExternalDb => SyncTier::Tier3Enterprise,
         }
+    }
+
+    /// Returns true when portable user notes/SpecFlow state live in an external cloud vault
+    /// (client-owned + cloud-synced) rather than persisted on worker daemon disks.
+    pub fn is_cloud_vault(self) -> bool {
+        matches!(self, Self::GoogleDrive | Self::CloudVault)
     }
 }
 
@@ -373,6 +383,9 @@ pub struct StorageBackendConfig {
     pub peer_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_db_label: Option<String>,
+    /// Active pluggable cloud provider identifier (`"google_drive"`, `"apple_icloud"`, `"onedrive"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_provider: Option<String>,
     /// Google Drive `appDataFolder` file ID (non-secret pointer for Desktop <-> Android discovery).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google_drive_file_id: Option<String>,
@@ -411,6 +424,7 @@ impl Default for StorageBackendConfig {
             git_integration_id: None,
             peer_endpoint: None,
             external_db_label: None,
+            cloud_provider: None,
             google_drive_file_id: None,
             google_drive_email: None,
             include_e2ee_vault: false,
