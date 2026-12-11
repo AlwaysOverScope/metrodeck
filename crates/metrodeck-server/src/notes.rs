@@ -2255,9 +2255,16 @@ pub async fn api_sync_notes_google_drive(
             })));
         }
         Err((status, body)) => {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                crate::account_sync::invalidate_google_drive_vault_token(
+                    &state,
+                    "Google Drive Notes sync returned HTTP 401 Unauthorized after token refresh",
+                );
+            }
             return Ok(Json(json!({
                 "ok": false,
                 "needs_reauth": status == reqwest::StatusCode::UNAUTHORIZED,
+                "session_expired": status == reqwest::StatusCode::UNAUTHORIZED,
                 "error": format!("Google Drive folder lookup failed (HTTP {}): {}", status.as_u16(), body.trim()),
             })));
         }
