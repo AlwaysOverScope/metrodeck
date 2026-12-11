@@ -362,6 +362,37 @@ pub fn activity_from_tool_call(
     }
 }
 
+/// `Waiting for 3 background agents to finish` and its variants.
+///
+/// The label is fixed and the count goes in `detail`, so the text does not rewrite itself as
+/// agents drop off — the same reason the count is not baked into the label.
+fn parse_awaiting_agents_line(text: &str) -> Option<AgentActivityInfo> {
+    let lower = text.to_ascii_lowercase();
+    if !(lower.starts_with("waiting for") && lower.contains("agent")) {
+        return None;
+    }
+    let count = lower.split_whitespace().find_map(|w| w.parse::<u32>().ok());
+    Some(AgentActivityInfo {
+        kind: "awaiting".into(),
+        label: "Waiting on background agents".into(),
+        // The UI renders this as `label: detail`, so the count carries the only word it needs.
+        detail: count.map(|n| format!("{n} running")),
+    })
+}
+
+/// A single bare word ending in `ing`, which is the shape of Claude's spinner gerunds.
+///
+/// Every clause is doing work. All-alphabetic is what makes this single-word (a space is not a
+/// letter) and also rejects the paths that build tools print, and a real progress line names its
+/// object — `Installing dependencies` must keep its text rather than flatten to `Thinking`. The
+/// length floor keeps words that merely end in those three letters, like `ping`, out.
+///
+/// Expects the already-trimmed, ellipsis-stripped line its one caller passes.
+fn is_bare_gerund(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.len() >= 5 && lower.ends_with("ing") && lower.chars().all(|c| c.is_ascii_alphabetic())
+}
+
 fn is_spinner_or_bullet_char(c: char) -> bool {
     ('\u{2801}'..='\u{28FF}').contains(&c)
         || matches!(
@@ -588,6 +619,23 @@ fn classify_tmux_busy_line(raw_line: &str) -> Option<AgentActivityInfo> {
         return Some(activity_responding());
     }
 
+    // `✳ Waiting for 3 background agents to finish` — a real Claude Code line, and the one that
+    // was alternating with the spinner gerund beside it. Given its own kind so the scan below can
+    // rank it deterministically instead of taking whichever sat lower in the pane, and a stable
+    // label with the count in `detail`, which is the slot meant for the part that changes.
+    if let Some(awaiting) = parse_awaiting_agents_line(no_ellipsis) {
+        return Some(awaiting);
+    }
+
+    // A bare gerund is Claude's whimsical spinner word: `Saturating…`, `Pondering…`,
+    // `Percolating…`. The allowlist above can only ever be incomplete — the CLI invents these —
+    // so an unknown one fell through to the verbatim capture below and both LEAKED as raw text
+    // and churned every few seconds as the word changed. Matched by shape instead, and flattened
+    // to the stable label: the particular word is flavour, and costs nothing to drop.
+    if has_spinner_prefix && is_bare_gerund(no_ellipsis) {
+        return Some(activity_thinking());
+    }
+
     // 4. Other explicit spinner lines (e.g. `⠋ Installing dependencies…`, `✳ Checking git status…`)
     if has_spinner_prefix {
         if let Some(label) = clip_single_line(no_ellipsis, 48) {
@@ -629,13 +677,29 @@ pub fn extract_activity_from_tmux_pane(pane: &str) -> Option<AgentActivityInfo> 
             if is_concrete_tool_activity(&act) {
                 return Some(act);
             }
-            if best_non_concrete.is_none() {
+            // Ranked rather than first-found. The pane routinely shows a spinner gerund AND
+            // `Waiting for N background agents` at once, and taking whichever happened to sit
+            // lower meant the two swapped places as the TUI redrew — the chat flickered between
+            // them while tmux, showing both, looked perfectly steady.
+            if non_concrete_rank(&act) > best_non_concrete.as_ref().map_or(0, non_concrete_rank) {
                 best_non_concrete = Some(act);
             }
         }
     }
 
     best_non_concrete
+}
+
+/// Higher wins, by how much the line actually tells you.
+fn non_concrete_rank(act: &AgentActivityInfo) -> u8 {
+    match act.kind.as_str() {
+        // Says what it is blocked on, which is the most useful thing a non-concrete line can say.
+        "awaiting" => 3,
+        // Names its own action (`Installing dependencies`).
+        "working" => 2,
+        // `Thinking` / `Writing response` only say that something is happening.
+        _ => 1,
+    }
 }
 
 /// Fallback activity derived from tmux's `#{pane_current_command}` for raw/custom shells.
@@ -689,6 +753,220 @@ mod tests {
     /// Lines taken from live panes on this box, because the leaks were all things no synthetic
     /// fixture suggested: the CLI interleaves keyboard hints, slash-command tips and todo rows
     /// into the same region the live status line lives in.
+    /// The chat flickered between `Saturating…` and `Waiting for 3 background agents…` while the
+    /// tmux pane, showing both lines at once, looked perfectly steady. Two separate causes.
+    #[test]
+    fn the_same_pane_yields_the_same_activity_whichever_order_the_tui_draws_it() {
+        // Taking whichever candidate sat lower in the pane meant the two swapped as it redrew.
+        let gerund_above = "\
+● Analysing the request
+✻ Saturating… (esc to interrupt)
+✳ Waiting for 3 background agents to finish
+────────────────────────
+>";
+        let awaiting_above = "\
+● Analysing the request
+✳ Waiting for 3 background agents to finish
+✻ Saturating… (esc to interrupt)
+────────────────────────
+>";
+        let a = extract_activity_from_tmux_pane(gerund_above).expect("activity");
+        let b = extract_activity_from_tmux_pane(awaiting_above).expect("activity");
+        assert_eq!(
+            (&a.kind, &a.label, &a.detail),
+            (&b.kind, &b.label, &b.detail)
+        );
+        assert_eq!(
+            a.kind, "awaiting",
+            "the line that says what is happening wins"
+        );
+        assert_eq!(a.detail.as_deref(), Some("3 running"));
+    }
+
+    #[test]
+    fn an_unknown_spinner_gerund_reads_as_thinking_rather_than_as_itself() {
+        // The allowlist of whimsical words can only ever be incomplete — the CLI invents them —
+        // so an unknown one leaked as raw text AND rewrote itself every few seconds.
+        for line in [
+            "✻ Saturating…",
+            "✻ Percolating…",
+            "✻ Marinating…",
+            "⠋ Ruminating",
+        ] {
+            let act = classify_tmux_busy_line(line).unwrap_or_else(|| panic!("ignored: {line}"));
+            assert_eq!(act.kind, "thinking", "{line}");
+            assert_eq!(act.label, "Thinking", "{line}");
+            assert_eq!(act.detail, None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_progress_line_that_names_its_object_keeps_it() {
+        // The counterweight: flattening gerunds must not swallow real progress. A genuine line
+        // names what it is doing, which is why the match is single-word only.
+        let act = classify_tmux_busy_line("⠋ Installing dependencies…").expect("activity");
+        assert_eq!(act.label, "Installing dependencies");
+        assert_ne!(act.kind, "thinking");
+    }
+
+    #[test]
+    fn the_awaiting_label_is_stable_while_the_count_drops() {
+        // The count belongs in `detail` precisely so the label does not rewrite itself as agents
+        // finish — that would be the same flicker in a slower form.
+        let three = classify_tmux_busy_line("✳ Waiting for 3 background agents to finish").unwrap();
+        let one = classify_tmux_busy_line("✳ Waiting for 1 background agent to finish").unwrap();
+        assert_eq!(three.label, one.label);
+        assert_eq!(three.detail.as_deref(), Some("3 running"));
+        assert_eq!(one.detail.as_deref(), Some("1 running"));
+    }
+
+    #[test]
+    fn the_count_is_the_agent_count_and_not_some_later_number_on_the_line() {
+        // These lines carry a trailing `· N tokens` / `(120s …)` suffix, so "find a number" has to
+        // mean the first one. Taking the last turns three agents into a hundred and twenty.
+        for line in [
+            "✳ Waiting for 3 background agents to finish · 120 tokens",
+            "✳ Waiting for 3 background agents to finish (120s · esc to interrupt)",
+        ] {
+            let act = classify_tmux_busy_line(line).expect("activity");
+            assert_eq!(act.detail.as_deref(), Some("3 running"), "{line}");
+        }
+    }
+
+
+    #[test]
+    fn only_a_line_about_agents_becomes_the_awaiting_status() {
+        // `Waiting for …` alone is far too broad: the CLIs print it about permission prompts and
+        // user input too, and calling those "waiting for background agents" is simply wrong.
+        for line in [
+            "✳ Waiting for user input",
+            "✳ Waiting for permission to run Bash",
+            "⠋ Waiting for the daemon to come up",
+        ] {
+            let act = classify_tmux_busy_line(line);
+            assert_ne!(
+                act.as_ref().map(|a| a.kind.as_str()),
+                Some("awaiting"),
+                "{line}"
+            );
+        }
+    }
+
+    /// The gerund match is shape-based, so its bounds are the whole of what keeps it from eating
+    /// lines that are not spinner words. Each case below is one of those bounds.
+    #[test]
+    fn the_gerund_shape_does_not_swallow_lines_that_merely_end_in_ing() {
+        for (line, expect) in [
+            // Multi-word: a real progress line names its object, and the object is not always last.
+            ("⠋ Still processing", "Still processing"),
+            // Not a gerund at all.
+            ("✻ Interrupted", "Interrupted"),
+            // Only coincidentally ends in `ing`; too short to be one.
+            ("⠋ ping", "ping"),
+            // A path, which npm and friends do print as progress — flattening it loses the path.
+            ("⠋ node_modules/.staging", "node_modules/.staging"),
+        ] {
+            let act = classify_tmux_busy_line(line).unwrap_or_else(|| panic!("ignored: {line}"));
+            assert_eq!(act.label, expect, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_gerund_without_a_spinner_beside_it_is_not_a_live_activity() {
+        // Scrollback is full of ordinary prose. Without the spinner requirement a bare word like
+        // `Refactoring` on its own line — a heading, a list item — would become the live status.
+        for line in ["Saturating", "Refactoring", "Debugging"] {
+            assert!(classify_tmux_busy_line(line).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_awaiting_phrase_has_to_start_the_line_not_just_appear_in_it() {
+        // The pane holds the transcript as well as the status line, and the agent's own prose
+        // mentions this in passing. Matched as a prefix so recounting it is not a live state.
+        for line in [
+            "● I was waiting for the background agents to finish, and they did",
+            "⎿ Finished waiting for 2 agents",
+        ] {
+            let act = classify_tmux_busy_line(line);
+            assert_ne!(
+                act.as_ref().map(|a| a.kind.as_str()),
+                Some("awaiting"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_that_names_its_action_outranks_a_bare_gerund() {
+        // Both are non-concrete, so this is a ranking decision rather than an early return, and
+        // it has to hold whichever way round the TUI draws the two.
+        let gerund_above = "\
+✻ Saturating… (esc to interrupt)
+⠋ Installing dependencies
+────────────────────────
+>";
+        let named_above = "\
+⠋ Installing dependencies
+✻ Saturating… (esc to interrupt)
+────────────────────────
+>";
+        for pane in [gerund_above, named_above] {
+            let act = extract_activity_from_tmux_pane(pane).expect("activity");
+            assert_eq!(act.label, "Installing dependencies");
+        }
+    }
+
+    #[test]
+    fn among_equally_ranked_lines_the_most_recent_one_wins() {
+        // The pane is walked bottom-up, so the lower line is the newer output. Two generic
+        // progress lines tie on rank and the tie-break has to be "newer", not "whatever was
+        // nearest the top of the scanned region".
+        let pane = "\
+⠋ Installing dependencies
+⠋ Linking binaries
+────────────────────────
+>";
+        let act = extract_activity_from_tmux_pane(pane).expect("activity");
+        assert_eq!(act.label, "Linking binaries");
+    }
+
+    #[test]
+    fn being_blocked_outranks_a_leftover_progress_line() {
+        // A named line from the previous step lingers in the pane after it is done. What the
+        // session is blocked ON is the answer to "why is nothing happening", so it wins — and,
+        // again, regardless of which order the two sit in.
+        let named_below = "\
+✳ Waiting for 3 background agents to finish
+⠋ Installing dependencies
+────────────────────────
+>";
+        let named_above = "\
+⠋ Installing dependencies
+✳ Waiting for 3 background agents to finish
+────────────────────────
+>";
+        for pane in [named_below, named_above] {
+            let act = extract_activity_from_tmux_pane(pane).expect("activity");
+            assert_eq!(act.kind, "awaiting");
+            assert_eq!(act.detail.as_deref(), Some("3 running"));
+        }
+    }
+
+    #[test]
+    fn a_concrete_tool_line_still_outranks_both() {
+        // What the agent is doing right now beats both of the above.
+        let pane = "\
+✻ Saturating…
+✳ Waiting for 3 background agents to finish
+● Bash(cargo test --workspace)
+────────────────────────
+>";
+        let act = extract_activity_from_tmux_pane(pane).expect("activity");
+        assert_eq!(act.kind, "shell");
+        assert_eq!(act.detail.as_deref(), Some("cargo test --workspace"));
+    }
+
     #[test]
     fn keyboard_and_slash_command_hints_never_become_the_activity() {
         // Reported symptom: the working text read `Thinking… (use /memory to edit CLAUDE.md)`.
