@@ -1642,27 +1642,46 @@ def test_21_obsidian_editor_editing_and_inline_canvas(page: Page, h: FlowHarness
     page.keyboard.press("Backspace")
     page.keyboard.type("# Heading One")
     page.keyboard.press("Enter")
-    page.keyboard.type("Alpha Beta Gamma")
+    page.keyboard.type("Alpha **Beta** Gamma")
     page.keyboard.press("Enter")
     page.keyboard.type("- [ ] Check item")
     page.wait_for_timeout(200)
 
-    # Blur editor so lines render in Live Preview
+    # Blur editor so lines render in Live Preview (hiding # and ** delimiters)
     page.locator(".sf-doc-title").first.click()
     page.wait_for_timeout(200)
 
-    # 1. Click right in the middle of "Alpha Beta Gamma" and type "MID"
+    # 1. Click directly on the rendered bold word "Beta" (triggers Live Preview decoration swap on
+    #    mousedown -> verifies SfSpecEditor.handleSurfaceClick does NOT blur on detached nodes!)
     line2 = doc.locator("[data-block-row-idx='1']").first
     expect(line2).to_be_visible(timeout=5_000)
-    l2_box = line2.bounding_box()
-    assert l2_box is not None and l2_box["width"] > 40
-    page.mouse.click(l2_box["x"] + 54, l2_box["y"] + l2_box["height"] / 2)
+    beta_pt = page.evaluate(
+        """() => {
+          const el = document.querySelector(".ae-ed-doc [data-block-row-idx='1']");
+          if (!el) return null;
+          const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          let n;
+          while ((n = w.nextNode())) {
+            const i = n.data.indexOf("Beta");
+            if (i >= 0) {
+              const r = document.createRange();
+              r.setStart(n, i);
+              r.setEnd(n, i + 4);
+              const rect = r.getBoundingClientRect();
+              return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            }
+          }
+          return null;
+        }"""
+    )
+    assert beta_pt is not None, "Could not locate rendered bold word 'Beta' in line 2"
+    page.mouse.click(beta_pt["x"], beta_pt["y"])
     page.wait_for_timeout(120)
     page.keyboard.type("MID")
     page.wait_for_timeout(120)
     l2_text = line2.inner_text()
     assert "MID" in l2_text and not l2_text.strip().endswith("MID"), (
-        f"Mid-line click after blur must insert 'MID' inside line 2, got: {l2_text!r}"
+        f"Mid-line click on rendered bold text after blur must insert 'MID' inside line 2, got: {l2_text!r}"
     )
 
     # 2. Blur again, then double-click "Gamma" and immediately type "Delta"
