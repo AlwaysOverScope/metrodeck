@@ -513,7 +513,7 @@ const stageActive = ref(false);
 
 function onStageActivate(e?: PointerEvent) {
   stageActive.value = true;
-  if (e && !isTypingElement(e.target)) {
+  if (e && !isTypingElement(e.target) && !isInteractiveControl(e.target)) {
     stageRef.value?.focus({ preventScroll: true });
   }
 }
@@ -2319,11 +2319,10 @@ function isTypingElement(target: EventTarget | null): boolean {
 }
 
 function isInteractiveControl(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  if (tag === 'BUTTON' || tag === 'A') return true;
-  const role = target.getAttribute('role');
-  return role === 'menuitem' || role === 'switch' || role === 'button';
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest('button, a, select, [role="button"], [role="menuitem"], [role="switch"]')
+  );
 }
 
 function hasExternalDialogOpen(): boolean {
