@@ -23,8 +23,22 @@ use crate::state::AppState;
 /// 2. Returns all server events strictly newer than `req.after_seq` plus `latest_seq` & `has_more`.
 pub async fn batch_sync(
     State(state): State<AppState>,
+    verified_op: Option<axum::Extension<crate::auth::VerifiedOperatorAuth>>,
     Json(req): Json<SyncRequest>,
 ) -> Result<Json<SyncResponse>, (StatusCode, String)> {
+    // Security (SRV-R5-C1): Defense-in-depth enforcement — when daemon auth is enabled,
+    // require verified operator authentication before dispatching any SyncRequest command
+    // (`DecideApproval`, `SpawnAgent`, `PromptAgent`, `InvokeTool`, `CreateProject`, etc.).
+    if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+        && verified_op.is_none()
+    {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "verified operator authentication is required on /api/v1/sync when daemon auth is enabled"
+                .into(),
+        ));
+    }
+
     let mut acks = Vec::with_capacity(req.commands.len());
     for mut cmd in req.commands {
         if cmd.client_id.is_empty() {

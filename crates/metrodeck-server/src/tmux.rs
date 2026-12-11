@@ -4085,6 +4085,121 @@ pub async fn send_approval_response_to_tmux(
     Ok(true)
 }
 
+fn is_sensitive_cli_flag_name(flag: &str) -> bool {
+    let lower = flag.to_ascii_lowercase();
+    let Some(name) = lower.strip_prefix("--") else {
+        return false;
+    };
+    name == "pass"
+        || name == "auth"
+        || name == "bearer"
+        || name == "cookie"
+        || name.contains("token")
+        || name.contains("password")
+        || name.contains("passwd")
+        || name.contains("secret")
+        || name.contains("api-key")
+        || name.contains("apikey")
+        || name.contains("api_key")
+        || name.contains("private-key")
+        || name.contains("private_key")
+        || name.contains("access-key")
+        || name.contains("access_key")
+        || name.contains("credential")
+        || name.contains("authorization")
+}
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    upper.contains("TOKEN")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("PASSWD")
+        || upper.contains("API_KEY")
+        || upper.contains("APIKEY")
+        || upper.contains("PRIVATE_KEY")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("AUTHORIZATION")
+}
+
+fn redact_url_userinfo(tok: &str) -> String {
+    let Some(scheme_pos) = tok.find("://") else {
+        return tok.to_string();
+    };
+    let after_scheme = &tok[scheme_pos + 3..];
+    let authority_end = after_scheme
+        .find(|c| matches!(c, '/' | '?' | '#' | '\'' | '"'))
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return tok.to_string();
+    };
+    let userinfo = &authority[..at_pos];
+    let redacted_userinfo = if let Some((user, _pass)) = userinfo.split_once(':') {
+        format!("{user}:***")
+    } else {
+        "***".to_string()
+    };
+    format!(
+        "{}{}{}",
+        &tok[..scheme_pos + 3],
+        redacted_userinfo,
+        &after_scheme[at_pos..]
+    )
+}
+
+/// Security (SRV-R5-L1): Redact sensitive CLI flag values (`--token`, `--password`, `--secret`,
+/// `--api-key`, inline `KEY=VALUE` secrets, `Bearer <tok>`, and `://user:pass@` URLs) before
+/// returning process commands in `AgentBackgroundShell.command`.
+fn redact_proc_command(raw: &str) -> String {
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for tok in raw.split_whitespace() {
+        if redact_next {
+            if tok.starts_with("--") {
+                redact_next = false;
+            } else {
+                out.push("***".to_string());
+                redact_next = false;
+                continue;
+            }
+        }
+        if tok.eq_ignore_ascii_case("bearer") {
+            out.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((flag, _val)) = tok.split_once('=') {
+            if is_sensitive_cli_flag_name(flag) {
+                out.push(format!("{flag}=***"));
+                continue;
+            }
+            if is_sensitive_env_key(flag) {
+                out.push(format!("{flag}=***"));
+                continue;
+            }
+        }
+        if is_sensitive_cli_flag_name(tok) {
+            out.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        if tok.contains("://") && tok.contains('@') {
+            out.push(redact_url_userinfo(tok));
+            continue;
+        }
+        out.push(tok.to_string());
+    }
+    out.join(" ")
+}
+
 fn read_proc_command(pid: u32) -> Option<(String, String)> {
     let stat_raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // Process state char sits right after the last ')' in `/proc/<pid>/stat`
@@ -4113,7 +4228,10 @@ fn read_proc_command(pid: u32) -> Option<(String, String)> {
         })
         .unwrap_or_default();
     let cmd = if !cmdline.trim().is_empty() {
-        cmdline.trim().chars().take(200).collect()
+        redact_proc_command(cmdline.trim())
+            .chars()
+            .take(200)
+            .collect()
     } else {
         std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .ok()
@@ -4433,12 +4551,15 @@ pub fn parse_tui_background_dock(
         return (Vec::new(), Vec::new(), 0);
     }
 
+    // Security (SRV-R5-M1): Strictly cap parsed TUI dock counts so malicious terminal output
+    // like `999999999999 tasks` can never OOM-crash `metrodeck-daemon`.
+    const MAX_PARSED_TUI_DOCK_COUNT: usize = 64;
     let parse_count_before = |lower: &str, needle: &str| -> usize {
         if let Some(pos) = lower.find(needle) {
             let prefix = lower[..pos].trim_end();
             if let Some(num_tok) = prefix.split_whitespace().last() {
                 if let Ok(n) = num_tok.parse::<usize>() {
-                    return n;
+                    return n.min(MAX_PARSED_TUI_DOCK_COUNT);
                 }
             }
         }
@@ -4550,9 +4671,11 @@ pub fn parse_tui_background_dock(
         }
     }
 
-    let total_subs = subagents.len().max(footer_subagents);
+    let total_subs = subagents
+        .len()
+        .max(footer_subagents.min(MAX_PARSED_TUI_DOCK_COUNT));
     if total_subs > subagents.len() {
-        let hidden = total_subs - subagents.len();
+        let hidden = (total_subs - subagents.len()).min(MAX_PARSED_TUI_DOCK_COUNT);
         for i in 0..hidden {
             let idx = subagents.len() + 1;
             subagents.push(AgentSubagentInfo {
@@ -4567,9 +4690,11 @@ pub fn parse_tui_background_dock(
         }
     }
 
-    let total_tasks = shells.len().max(footer_tasks);
+    let total_tasks = shells
+        .len()
+        .max(footer_tasks.min(MAX_PARSED_TUI_DOCK_COUNT));
     if total_tasks > shells.len() {
-        let hidden = total_tasks - shells.len();
+        let hidden = (total_tasks - shells.len()).min(MAX_PARSED_TUI_DOCK_COUNT);
         for i in 0..hidden {
             let idx = shells.len() + 1;
             shells.push(AgentBackgroundShell {
@@ -5743,5 +5868,50 @@ mod running_subagent_tests {
         // Must parse back as valid TOML string
         let doc: toml::Value = format!("k = {encoded}").parse().expect("valid TOML");
         assert_eq!(doc["k"].as_str().unwrap(), malicious);
+    }
+
+    #[test]
+    fn parse_tui_background_dock_clamps_huge_counts_against_oom() {
+        let hostile = "\
+❯
+999999999999 subagent(s) · 999999999999 background task(s) · 18446744073709551615 task(s)";
+        let (shells, subagents, total_active) = super::parse_tui_background_dock(hostile);
+        assert_eq!(shells.len(), 64);
+        assert_eq!(subagents.len(), 64);
+        assert_eq!(total_active, 128);
+    }
+
+    #[test]
+    fn redact_proc_command_masks_cli_secrets_and_url_credentials() {
+        let raw = "curl --token ghp_secret123 --api-key=sk-live-999 --password s3cr3t --secret=topsecret https://alice:hunter2@git.example.com/org/repo.git OPENAI_API_KEY=sk-proj-xyz -H Authorization: Bearer tok_bearer_42 --verbose";
+        let redacted = super::redact_proc_command(raw);
+        for leaked in [
+            "ghp_secret123",
+            "sk-live-999",
+            "s3cr3t",
+            "topsecret",
+            "hunter2",
+            "sk-proj-xyz",
+            "tok_bearer_42",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret '{leaked}' leaked in redacted command: {redacted}"
+            );
+        }
+        assert!(redacted.contains("--token ***"));
+        assert!(redacted.contains("--api-key=***"));
+        assert!(redacted.contains("--password ***"));
+        assert!(redacted.contains("--secret=***"));
+        assert!(redacted.contains("https://alice:***@git.example.com/org/repo.git"));
+        assert!(redacted.contains("OPENAI_API_KEY=***"));
+        assert!(redacted.contains("Bearer ***"));
+        assert!(redacted.contains("--verbose"));
+
+        // Benign commands remain intact
+        assert_eq!(
+            super::redact_proc_command("cargo test --workspace -- --nocapture"),
+            "cargo test --workspace -- --nocapture"
+        );
     }
 }

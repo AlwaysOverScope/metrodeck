@@ -202,13 +202,20 @@ function renderInline(line: string): string {
   });
 
   // Markdown file:// links [label](file:///path/to/file#L10-L20) -> clean compact file chip
-  // Exclude NUL sentinels from paths so inline-code placeholders can never enter attributes.
+  // Exclude NUL sentinels and reject UNC (`file:////...`) or path traversal (`..` / `.`) targets.
   out = out.replace(
     /\[([^\]]+)\]\((file:\/\/\/[^)\s\u0000]+)\)/g,
     (_m, rawLabel: string, rawHref: string) => {
       const pathPart = rawHref.replace(/^file:\/\//i, '');
       const hashIdx = pathPart.indexOf('#');
       const cleanPath = hashIdx >= 0 ? pathPart.slice(0, hashIdx) : pathPart;
+      if (
+        cleanPath.startsWith('//') ||
+        cleanPath.includes('\\') ||
+        cleanPath.split('/').some((seg) => seg === '.' || seg === '..' || /^%2e(?:%2e)?$/i.test(seg))
+      ) {
+        return applyEmphasis(rawLabel);
+      }
       const hash = hashIdx >= 0 ? pathPart.slice(hashIdx + 1) : '';
       const lineMatch = hash.match(/^L(\d+)(?:-L?(\d+))?$/i);
       const lineSuffix = lineMatch

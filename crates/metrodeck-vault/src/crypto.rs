@@ -10,7 +10,7 @@ use metrodeck_protocol::SyncTier;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::envelope::{
     entry_id_for_rel_path, EncryptedVaultArchive, EncryptedVaultEntry, KdfParams,
@@ -54,8 +54,8 @@ impl BoundedKeyCache {
         }
     }
 
-    fn get(&self, key: &KeyCacheKey) -> Option<[u8; 32]> {
-        self.entries.get(key).copied()
+    fn get(&self, key: &KeyCacheKey) -> Option<Zeroizing<[u8; 32]>> {
+        self.entries.get(key).copied().map(Zeroizing::new)
     }
 
     fn insert(&mut self, key: KeyCacheKey, val: [u8; 32]) {
@@ -294,7 +294,7 @@ impl PassphraseArgon2Provider {
         salt: &[u8],
         params: Option<&KdfParams>,
         legacy_iterations: u32,
-    ) -> VaultResult<[u8; 32]> {
+    ) -> VaultResult<Zeroizing<[u8; 32]>> {
         if salt.len() < 8 || salt.len() > 64 {
             return Err(VaultError::InvalidEnvelope(format!(
                 "invalid KDF salt length {}",
@@ -309,7 +309,7 @@ impl PassphraseArgon2Provider {
             }
         }
 
-        let mut key_bytes = [0u8; 32];
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
         match kdf {
             "argon2id" => {
                 let m = params.and_then(|p| p.m_cost_kib).unwrap_or(self.m_cost_kib);
@@ -335,7 +335,7 @@ impl PassphraseArgon2Provider {
                 let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, a2_params);
                 let _permit = acquire_argon2_permit();
                 argon2
-                    .hash_password_into(self.passphrase.as_bytes(), salt, &mut key_bytes)
+                    .hash_password_into(self.passphrase.as_bytes(), salt, &mut *key_bytes)
                     .map_err(|e| VaultError::Crypto(format!("Argon2id derivation failed: {e}")))?;
             }
             "pbkdf2-hmac-sha256" => {
@@ -350,7 +350,7 @@ impl PassphraseArgon2Provider {
                     NonZeroU32::new(iters).unwrap(),
                     salt,
                     self.passphrase.as_bytes(),
-                    &mut key_bytes,
+                    &mut *key_bytes,
                 );
             }
             other => {
@@ -361,7 +361,7 @@ impl PassphraseArgon2Provider {
         }
 
         if let Ok(mut guard) = self.key_cache.lock() {
-            guard.insert(cache_key, key_bytes);
+            guard.insert(cache_key, *key_bytes);
         }
         Ok(key_bytes)
     }
@@ -431,11 +431,9 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
         let normalized = rel_path.replace('\\', "/");
         let entry_id = entry_id_for_rel_path(&normalized);
         let params = self.default_kdf_params();
-        let mut key_bytes = self.derive_key("argon2id", &self.default_salt, Some(&params), 0)?;
+        let key_bytes = self.derive_key("argon2id", &self.default_salt, Some(&params), 0)?;
         let aad = entry_aad_v3(3, &entry_id, &normalized, org_id.as_deref(), updated_at, false);
-        let sealed = Self::seal_bytes(&key_bytes, &aad, plaintext);
-        key_bytes.zeroize();
-        let (nonce_bytes, ciphertext) = sealed?;
+        let (nonce_bytes, ciphertext) = Self::seal_bytes(&key_bytes, &aad, plaintext)?;
 
         Ok(EncryptedVaultEntry {
             version: 3,
@@ -462,11 +460,9 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
         let normalized = rel_path.replace('\\', "/");
         let entry_id = entry_id_for_rel_path(&normalized);
         let params = self.default_kdf_params();
-        let mut key_bytes = self.derive_key("argon2id", &self.default_salt, Some(&params), 0)?;
+        let key_bytes = self.derive_key("argon2id", &self.default_salt, Some(&params), 0)?;
         let aad = entry_aad_v3(3, &entry_id, &normalized, org_id.as_deref(), updated_at, true);
-        let sealed = Self::seal_bytes(&key_bytes, &aad, TOMBSTONE_PLAINTEXT_V3);
-        key_bytes.zeroize();
-        let (nonce_bytes, ciphertext) = sealed?;
+        let (nonce_bytes, ciphertext) = Self::seal_bytes(&key_bytes, &aad, TOMBSTONE_PLAINTEXT_V3)?;
 
         Ok(EncryptedVaultEntry {
             version: 3,
@@ -521,14 +517,14 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
             .decode(&entry.ciphertext_b64)
             .map_err(|_| VaultError::InvalidEnvelope("invalid entry ciphertext base64".into()))?;
 
-        let mut key_bytes = self.derive_key(
+        let key_bytes = self.derive_key(
             &entry.kdf,
             &salt,
             entry.kdf_params.as_ref(),
             LEGACY_PBKDF2_ITERATIONS,
         )?;
 
-        let result = if entry.version >= 3 {
+        if entry.version >= 3 {
             let aad = entry_aad_v3(
                 entry.version,
                 &entry.entry_id,
@@ -550,9 +546,7 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
             // Backward-compatible decryption of existing v2 non-tombstone envelopes.
             let aad = format!("metrodeck-vault-entry-v2:{}", entry.entry_id);
             Self::open_bytes(&key_bytes, aad.as_bytes(), &nonce, &ct)
-        };
-        key_bytes.zeroize();
-        result
+        }
     }
 
     fn seal_archive(
@@ -570,10 +564,8 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
             &created_at,
             entry_count,
         );
-        let mut key_bytes = self.derive_key("argon2id", &self.default_salt, Some(&params), 0)?;
-        let sealed = Self::seal_bytes(&key_bytes, &aad, entries_json);
-        key_bytes.zeroize();
-        let (nonce_bytes, ciphertext) = sealed?;
+        let key_bytes = self.derive_key("argon2id", &self.default_salt, Some(&params), 0)?;
+        let (nonce_bytes, ciphertext) = Self::seal_bytes(&key_bytes, &aad, entries_json)?;
 
         Ok(EncryptedVaultArchive {
             version: 3,
@@ -607,7 +599,7 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
             .decode(&archive.ciphertext_b64)
             .map_err(|_| VaultError::InvalidEnvelope("invalid ciphertext base64".into()))?;
 
-        let mut key_bytes = self.derive_key(
+        let key_bytes = self.derive_key(
             &archive.kdf,
             &salt,
             archive.kdf_params.as_ref(),
@@ -627,9 +619,7 @@ impl VaultCryptoProvider for PassphraseArgon2Provider {
         } else {
             b"metrodeck-vault-v1".to_vec()
         };
-        let res = Self::open_bytes(&key_bytes, &aad_buf, &nonce, &ct);
-        key_bytes.zeroize();
-        res
+        Self::open_bytes(&key_bytes, &aad_buf, &nonce, &ct)
     }
 }
 

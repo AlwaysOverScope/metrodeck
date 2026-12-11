@@ -146,39 +146,190 @@ export function parseFileLinkTarget(raw: string): ParsedFileLinkTarget {
   };
 }
 
-function encodeEditorPathSegments(path: string): string {
+const SAFE_SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
+
+const VSCODE_FAMILY_SCHEMES = new Set<string>([
+  'vscode',
+  'vscode-insiders',
+  'cursor',
+  'windsurf',
+  'antigravity',
+  'vscodium',
+]);
+
+export function isSafeRemoteSshHost(raw: string | undefined | null): boolean {
+  const trimmed = (raw ?? '').trim();
+  return SAFE_SSH_HOST_RE.test(trimmed);
+}
+
+function decodeSegmentStrict(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function stripTrailingLineCol(seg: string): string {
+  return seg.replace(/:\d+(?::\d+)?$/, '');
+}
+
+function isSafeCanonicalEditorPath(rawPath: string): boolean {
+  if (!rawPath.startsWith('/') || rawPath.startsWith('//')) return false;
+  if (rawPath.includes('\\') || rawPath.includes('?') || rawPath.includes('#')) return false;
+  const segments = rawPath.slice(1).split('/');
+  if (segments.length === 0) return false;
+  const firstIsDrive = /^[A-Za-z]:$/.test(segments[0]);
+  if (firstIsDrive && segments.length < 2) return false;
+
+  for (let i = 0; i < segments.length; i++) {
+    const rawSeg = segments[i];
+    if (!rawSeg) return false;
+    const decoded = decodeSegmentStrict(rawSeg);
+    if (decoded === null || !decoded) return false;
+    if (decoded.includes('/') || decoded.includes('\\') || /[\u0000-\u001f\u007f]/.test(decoded)) {
+      return false;
+    }
+    if (decoded === '.' || decoded === '..') return false;
+    if (i === segments.length - 1) {
+      const base = stripTrailingLineCol(decoded);
+      if (base === '.' || base === '..') return false;
+    }
+  }
+  return true;
+}
+
+function encodeEditorPathSegments(path: string): string | null {
+  if (!path || /[\u0000-\u001f\u007f]/.test(path)) return null;
+  // Reject UNC/SMB paths (`//host/share`, `\\host\share`, `\/...`, `/\...`)
+  if (/^(?:\/\/|\\\\|\/\\|\\\/)/.test(path)) return null;
   const forward = path.replace(/\\/g, '/');
+  if (forward.startsWith('//') || forward.includes('//')) return null;
+
+  const isWindowsDrive = /^[A-Za-z]:\//.test(forward);
+  if (!forward.startsWith('/') && !isWindowsDrive) return null;
+
   const withLeadingSlash = forward.startsWith('/') ? forward : `/${forward}`;
-  return withLeadingSlash
-    .split('/')
-    .map((seg, idx) => {
-      // Preserve Windows drive segment like `C:` at index 1 after leading `/`
-      if (idx === 1 && /^[A-Za-z]:$/.test(seg)) {
-        return seg;
-      }
-      return encodeURIComponent(seg);
-    })
-    .join('/');
+  const rawSegments = withLeadingSlash.slice(1).split('/');
+  if (rawSegments.length === 0) return null;
+  if (isWindowsDrive && rawSegments.length < 2) return null;
+
+  const encodedSegments: string[] = [];
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i];
+    if (!seg || seg === '.' || seg === '..') return null;
+    const decoded = decodeSegmentStrict(seg);
+    if (decoded === '.' || decoded === '..') return null;
+    if (decoded && (decoded.includes('/') || decoded.includes('\\'))) return null;
+    if (i === 0 && /^[A-Za-z]:$/.test(seg)) {
+      encodedSegments.push(seg);
+    } else {
+      encodedSegments.push(encodeURIComponent(seg));
+    }
+  }
+  return `/${encodedSegments.join('/')}`;
 }
 
 /**
  * Validates that a URI uses one of the allowlisted desktop text editor protocol schemes
- * and contains no control characters, whitespace, or shell quote characters.
+ * with strictly allowlisted authority/path shapes, no UNC/SMB paths, no path traversal,
+ * and no control characters, whitespace, or shell quote characters.
  */
 export function safeEditorUri(raw: string | undefined | null): string | null {
   const trimmed = (raw ?? '').trim();
-  if (!trimmed) return null;
-  if (/[\u0000-\u001f\u007f\s"'`]/.test(trimmed)) return null;
-  const match = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\//i);
-  if (!match) return null;
-  const scheme = match[1].toLowerCase();
+  if (!trimmed || trimmed.length > 4096) return null;
+  if (/[\u0000-\u001f\u007f\s"'`\\]/.test(trimmed)) return null;
+
+  const sepIdx = trimmed.indexOf('://');
+  if (sepIdx <= 0) return null;
+  const scheme = trimmed.slice(0, sepIdx).toLowerCase();
   if (!ALLOWED_EDITOR_URI_SCHEMES.has(scheme)) return null;
-  return trimmed;
+  const rest = trimmed.slice(sepIdx + 3);
+  if (!rest || rest.includes('#')) return null;
+
+  if (VSCODE_FAMILY_SCHEMES.has(scheme)) {
+    if (rest.includes('?')) return null;
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx <= 0) return null;
+    const authority = rest.slice(0, slashIdx).toLowerCase();
+    if (authority.includes('@') || authority.includes(':')) return null;
+    const rawPath = rest.slice(slashIdx);
+
+    if (authority === 'file') {
+      return isSafeCanonicalEditorPath(rawPath) ? trimmed : null;
+    }
+    if (authority === 'vscode-remote') {
+      if (!rawPath.startsWith('/ssh-remote+')) return null;
+      const afterPrefix = rawPath.slice('/ssh-remote+'.length);
+      const pathIdx = afterPrefix.indexOf('/');
+      if (pathIdx <= 0) return null;
+      const decodedHost = decodeSegmentStrict(afterPrefix.slice(0, pathIdx));
+      if (!decodedHost || !isSafeRemoteSshHost(decodedHost)) return null;
+      const remotePath = afterPrefix.slice(pathIdx);
+      return isSafeCanonicalEditorPath(remotePath) ? trimmed : null;
+    }
+    return null;
+  }
+
+  if (scheme === 'zed') {
+    if (rest.includes('?')) return null;
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx <= 0) return null;
+    const authority = rest.slice(0, slashIdx).toLowerCase();
+    if (authority.includes('@') || authority.includes(':')) return null;
+    const tail = rest.slice(slashIdx);
+
+    if (authority === 'file') {
+      return isSafeCanonicalEditorPath(tail) ? trimmed : null;
+    }
+    if (authority === 'ssh') {
+      const afterLeading = tail.slice(1);
+      const pathIdx = afterLeading.indexOf('/');
+      if (pathIdx <= 0) return null;
+      const decodedHost = decodeSegmentStrict(afterLeading.slice(0, pathIdx));
+      if (!decodedHost || !isSafeRemoteSshHost(decodedHost)) return null;
+      const remotePath = afterLeading.slice(pathIdx);
+      return isSafeCanonicalEditorPath(remotePath) ? trimmed : null;
+    }
+    return null;
+  }
+
+  if (scheme === 'subl') {
+    const qIdx = rest.indexOf('?');
+    if (qIdx <= 0) return null;
+    const authority = rest.slice(0, qIdx).toLowerCase();
+    const query = rest.slice(qIdx + 1);
+    if (authority !== 'open' || !query) return null;
+
+    let seenUrl = false;
+    let seenLine = false;
+    for (const pair of query.split('&')) {
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx <= 0) return null;
+      const key = pair.slice(0, eqIdx);
+      const val = pair.slice(eqIdx + 1);
+      if (key === 'url') {
+        if (seenUrl) return null;
+        if (!/^file:\/\/\/(?!\/)/i.test(val)) return null;
+        const filePath = val.slice('file://'.length);
+        if (!isSafeCanonicalEditorPath(filePath)) return null;
+        seenUrl = true;
+      } else if (key === 'line') {
+        if (seenLine || !/^[1-9]\d{0,8}$/.test(val)) return null;
+        seenLine = true;
+      } else {
+        return null;
+      }
+    }
+    return seenUrl ? trimmed : null;
+  }
+
+  return null;
 }
 
 /**
  * Build a protocol URI for opening a local or remote SSH file in the chosen text editor.
- * Returns `null` for `copy-path` or invalid/empty paths.
+ * Returns `null` for `copy-path` or invalid/empty/unsafe paths.
  */
 export function buildEditorFileUri(
   editorId: FileOpenEditorId,
@@ -189,7 +340,14 @@ export function buildEditorFileUri(
   const meta = getFileOpenEditorMeta(editorId);
   if (!meta.scheme) return null;
 
-  const parsed = parseFileLinkTarget(filePath);
+  const rawTrimmed = (filePath ?? '').trim();
+  if (!rawTrimmed) return null;
+  // Reject file:// URLs that specify a remote host (`file://host/...`) or UNC (`file:////...`)
+  if (/^file:\/\//i.test(rawTrimmed) && !/^file:\/\/\/(?!\/)/i.test(rawTrimmed)) {
+    return null;
+  }
+
+  const parsed = parseFileLinkTarget(rawTrimmed);
   if (!parsed.path) return null;
 
   const line =
@@ -198,6 +356,8 @@ export function buildEditorFileUri(
       : parsed.line;
 
   const encodedPath = encodeEditorPathSegments(parsed.path);
+  if (!encodedPath) return null;
+
   const sshHost = (opts?.remoteSshHost ?? '').trim();
   const isWindowsPath = /^[A-Za-z]:[\\/]/.test(parsed.path);
 
@@ -209,6 +369,7 @@ export function buildEditorFileUri(
   const lineSuffix = line ? `:${line}` : '';
 
   if (sshHost && !isWindowsPath) {
+    if (!isSafeRemoteSshHost(sshHost)) return null;
     if (meta.scheme === 'zed') {
       return safeEditorUri(`zed://ssh/${encodeURIComponent(sshHost)}${encodedPath}${lineSuffix}`);
     }
@@ -256,7 +417,7 @@ export function resolveRemoteSshTargetForServer(
 
   for (const inf of infras) {
     const sshTarget = (inf.ssh_target || inf.metadata?.ssh_target || '').trim();
-    if (!sshTarget) continue;
+    if (!sshTarget || !isSafeRemoteSshHost(sshTarget)) continue;
 
     const candidateUrls: string[] = [];
     if (inf.endpoint) candidateUrls.push(inf.endpoint);

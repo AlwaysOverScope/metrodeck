@@ -59,37 +59,271 @@ fn is_oauth_callback_path(path_and_query: &str) -> bool {
 }
 
 #[cfg_attr(mobile, allow(dead_code))]
+fn percent_decode_strict(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Truncated percent-encoding in editor URI".to_string());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid percent-encoding hex digit in editor URI".to_string())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "Invalid percent-encoding hex digit in editor URI".to_string())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Invalid UTF-8 in percent-decoded editor URI".to_string())
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn is_safe_ssh_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 128 {
+        return false;
+    }
+    let bytes = host.as_bytes();
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b':' | b'-'))
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn strip_trailing_line_col(seg: &str) -> &str {
+    // Strip optional `:line` or `:line:col` suffix on the final filename segment before checking `.` / `..`.
+    if let Some((base, col)) = seg.rsplit_once(':') {
+        if !col.is_empty() && col.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some((base2, line)) = base.rsplit_once(':') {
+                if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) {
+                    return base2;
+                }
+            }
+            return base;
+        }
+    }
+    seg
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn is_safe_canonical_editor_path(raw_path: &str) -> bool {
+    if !raw_path.starts_with('/') || raw_path.starts_with("//") {
+        return false;
+    }
+    if raw_path.contains('\\') || raw_path.contains('?') || raw_path.contains('#') {
+        return false;
+    }
+    let segments: Vec<&str> = raw_path[1..].split('/').collect();
+    if segments.is_empty() {
+        return false;
+    }
+    let first_is_drive = segments[0].len() == 2
+        && segments[0].as_bytes()[0].is_ascii_alphabetic()
+        && segments[0].as_bytes()[1] == b':';
+    if first_is_drive && segments.len() < 2 {
+        return false;
+    }
+    let last_idx = segments.len() - 1;
+    for (idx, raw_seg) in segments.iter().enumerate() {
+        if raw_seg.is_empty() {
+            return false;
+        }
+        let Ok(decoded) = percent_decode_strict(raw_seg) else {
+            return false;
+        };
+        if decoded.is_empty()
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.chars().any(|c| c.is_control() || c == '\0')
+        {
+            return false;
+        }
+        if decoded == "." || decoded == ".." {
+            return false;
+        }
+        if idx == last_idx {
+            let base = strip_trailing_line_col(&decoded);
+            if base == "." || base == ".." {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
 fn validate_editor_uri(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Refusing to open empty editor URI".to_string());
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("Refusing to open empty or oversized editor URI".to_string());
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '\0'))
-    {
+    if trimmed.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '\0' | '\\')
+    }) {
         return Err(
-            "Refusing to open editor URI containing whitespace, quotes, or control characters"
+            "Refusing to open editor URI containing whitespace, quotes, backslashes, or control characters"
                 .to_string(),
         );
     }
     let parsed =
         reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid editor URI: {e}"))?;
-    if !matches!(
-        parsed.scheme(),
-        "vscode"
-            | "vscode-insiders"
-            | "cursor"
-            | "windsurf"
-            | "antigravity"
-            | "zed"
-            | "vscodium"
-            | "subl"
-    ) {
-        return Err(format!(
-            "Refusing unsupported editor URI scheme '{}'",
-            parsed.scheme()
-        ));
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("Refusing editor URI with credentials, port, or fragment".to_string());
+    }
+    let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
+        return Err("Editor URI missing scheme separator".to_string());
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "vscode" | "vscode-insiders" | "cursor" | "windsurf" | "antigravity" | "vscodium" => {
+            if rest.contains('?') || rest.contains('#') {
+                return Err("Refusing VS Code-family editor URI with query or fragment".to_string());
+            }
+            let Some((authority, tail)) = rest.split_once('/') else {
+                return Err("Editor URI missing file path".to_string());
+            };
+            if authority.contains('@') || authority.contains(':') {
+                return Err("Refusing editor URI with unexpected authority syntax".to_string());
+            }
+            let raw_path = format!("/{tail}");
+            match authority.to_ascii_lowercase().as_str() {
+                "file" => {
+                    if !is_safe_canonical_editor_path(&raw_path) {
+                        return Err("Refusing unsafe or non-canonical file path in editor URI".to_string());
+                    }
+                }
+                "vscode-remote" => {
+                    let Some(after_prefix) = raw_path.strip_prefix("/ssh-remote+") else {
+                        return Err(
+                            "Refusing vscode-remote authority outside ssh-remote+ target".to_string(),
+                        );
+                    };
+                    let Some((raw_host, file_tail)) = after_prefix.split_once('/') else {
+                        return Err("Missing remote path in ssh-remote+ editor URI".to_string());
+                    };
+                    let decoded_host = percent_decode_strict(raw_host)?;
+                    if !is_safe_ssh_host(&decoded_host) {
+                        return Err(format!(
+                            "Refusing unsafe SSH host '{decoded_host}' in editor URI"
+                        ));
+                    }
+                    if !is_safe_canonical_editor_path(&format!("/{file_tail}")) {
+                        return Err("Refusing unsafe remote file path in editor URI".to_string());
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "Refusing unsupported authority '{other}' for '{scheme}' editor URI"
+                    ));
+                }
+            }
+        }
+        "zed" => {
+            if rest.contains('?') || rest.contains('#') {
+                return Err("Refusing Zed editor URI with query or fragment".to_string());
+            }
+            let Some((authority, tail)) = rest.split_once('/') else {
+                return Err("Zed editor URI missing path".to_string());
+            };
+            if authority.contains('@') || authority.contains(':') {
+                return Err("Refusing Zed editor URI with unexpected authority syntax".to_string());
+            }
+            match authority.to_ascii_lowercase().as_str() {
+                "file" => {
+                    if !is_safe_canonical_editor_path(&format!("/{tail}")) {
+                        return Err("Refusing unsafe file path in Zed editor URI".to_string());
+                    }
+                }
+                "ssh" => {
+                    let Some((raw_host, file_tail)) = tail.split_once('/') else {
+                        return Err("Missing remote path in zed://ssh URI".to_string());
+                    };
+                    let decoded_host = percent_decode_strict(raw_host)?;
+                    if !is_safe_ssh_host(&decoded_host) {
+                        return Err(format!(
+                            "Refusing unsafe SSH host '{decoded_host}' in zed://ssh URI"
+                        ));
+                    }
+                    if !is_safe_canonical_editor_path(&format!("/{file_tail}")) {
+                        return Err("Refusing unsafe remote path in zed://ssh URI".to_string());
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "Refusing unsupported authority '{other}' for 'zed' editor URI"
+                    ));
+                }
+            }
+        }
+        "subl" => {
+            if rest.contains('#') {
+                return Err("Refusing Sublime editor URI with fragment".to_string());
+            }
+            let Some((authority, query)) = rest.split_once('?') else {
+                return Err("Sublime editor URI must use subl://open?url=file:///...".to_string());
+            };
+            if !authority.eq_ignore_ascii_case("open") || query.is_empty() {
+                return Err("Refusing unsupported Sublime editor URI authority".to_string());
+            }
+            let mut seen_url = false;
+            let mut seen_line = false;
+            for pair in query.split('&') {
+                let Some((k, v)) = pair.split_once('=') else {
+                    return Err("Malformed query parameter in subl:// URI".to_string());
+                };
+                match k {
+                    "url" => {
+                        if seen_url {
+                            return Err("Duplicate url parameter in subl:// URI".to_string());
+                        }
+                        if v.len() < 8
+                            || !v[..7].eq_ignore_ascii_case("file://")
+                            || v.as_bytes()[7] != b'/'
+                            || v[7..].starts_with("//")
+                        {
+                            return Err("subl:// url parameter must be a single local file:/// path".to_string());
+                        }
+                        if !is_safe_canonical_editor_path(&v[7..]) {
+                            return Err("Refusing unsafe file path in subl:// URI".to_string());
+                        }
+                        seen_url = true;
+                    }
+                    "line" => {
+                        if seen_line
+                            || v.is_empty()
+                            || v.len() > 9
+                            || !v.bytes().all(|b| b.is_ascii_digit())
+                            || v.parse::<u32>().unwrap_or(0) == 0
+                        {
+                            return Err("Invalid line parameter in subl:// URI".to_string());
+                        }
+                        seen_line = true;
+                    }
+                    other => {
+                        return Err(format!(
+                            "Refusing unsupported query parameter '{other}' in subl:// URI"
+                        ));
+                    }
+                }
+            }
+            if !seen_url {
+                return Err("Missing url parameter in subl:// URI".to_string());
+            }
+        }
+        other => {
+            return Err(format!("Refusing unsupported editor URI scheme '{other}'"));
+        }
     }
     // Preserve exact percent-encoding/path formatting from the validated URI string.
     Ok(trimmed.to_string())
@@ -827,6 +1061,32 @@ mod tests {
             "vscode://file/`whoami`",
             "vscode://file/line\nbreak",
             "vscode://file/null\0byte",
+            // Extension handler / arbitrary authority smuggling
+            "vscode://vscode.git/clone?url=https://evil.example.com/repo.git",
+            "cursor://vscode.git/clone?url=https://evil.example.com/repo.git",
+            "vscode://ms-vscode.remote-repositories/open?repo=evil",
+            "vscode://vscode-remote/wsl+Ubuntu/etc/passwd",
+            "zed://extension/install/evil",
+            "subl://evil?url=file:///etc/passwd",
+            // UNC / SMB paths
+            "vscode://file//attacker.com/share/payload.ts",
+            "cursor://file//10.0.0.1/share/a.ts",
+            "zed://file//attacker.com/share/a.rs",
+            "subl://open?url=file:////attacker.com/share/a.txt",
+            "subl://open?url=file://///attacker.com/share/a.txt",
+            "subl://open?url=https://evil.example.com/a.txt",
+            "subl://open?url=file:///home/dev/a.txt&command=exec",
+            // Path traversal (raw and percent-encoded)
+            "vscode://file/home/dev/../../etc/passwd",
+            "vscode://file/home/dev/%2e%2e/etc/passwd",
+            "vscode://file/home/dev/./secret.txt",
+            "vscode://vscode-remote/ssh-remote+user%40homelab/srv/../etc/passwd",
+            "zed://ssh/user%40homelab/srv/%2e%2e/etc/passwd",
+            "subl://open?url=file:///home/dev/../../etc/passwd",
+            // SSH option injection / unsafe remote host
+            "vscode://vscode-remote/ssh-remote+-oProxyCommand=id/srv/app/a.rs",
+            "zed://ssh/-oProxyCommand=id/srv/app/a.rs",
+            "vscode://vscode-remote/ssh-remote+user%2Fevil/srv/app/a.rs",
         ] {
             assert!(
                 validate_editor_uri(bad).is_err(),
