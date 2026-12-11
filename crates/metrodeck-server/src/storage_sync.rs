@@ -1193,10 +1193,19 @@ pub fn merge_remote_sync_bundle(
         let Ok(proj) = state.store.get_project(&proj_id) else {
             continue;
         };
-        let canon_notes_root = if let Some(ws) = proj.workspace_seed.as_deref() {
+        // A project created on another machine carries that machine's path (e.g. a homelab
+        // `/storage3/...` or WSL `/mnt/m/...`). When it doesn't exist here, merge into the local
+        // notes vault the editor uses for such projects instead of dropping the notes.
+        let seed_here = proj
+            .workspace_seed
+            .as_deref()
+            .filter(|ws| Path::new(ws).exists());
+        if let Some(ws) = proj.workspace_seed.as_deref() {
             if crate::routes::api::validate_workspace_seed(state, ws).is_err() {
                 continue;
             }
+        }
+        let canon_notes_root = if let Some(ws) = seed_here {
             let Ok(canon_proj) = std::fs::canonicalize(Path::new(ws)) else {
                 continue;
             };
@@ -2879,6 +2888,74 @@ mod tests {
             "vaulted infra token must be wiped when endpoint origin changes"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn notes_of_projects_from_other_machines_survive_merge_and_export() {
+        // Projects synced from another machine carry that machine's workspace path. Their notes
+        // used to be silently dropped on merge (and left out of this device's upload).
+        let tmp = std::env::temp_dir().join(format!("mdt-sync-foreign-{}", uuid::Uuid::now_v7().simple()));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+        let proj = metrodeck_protocol::Project {
+            id: "proj-from-homelab".into(),
+            name: "From Homelab".into(),
+            description: String::new(),
+            category: "personal".into(),
+            status: metrodeck_protocol::ProjectStatus::Active,
+            workspace_seed: Some("/storage3/not-on-this-machine/workspaces/proj/main".into()),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.create_project(proj.clone()).unwrap();
+
+        let mut proj_notes = std::collections::BTreeMap::new();
+        proj_notes.insert("Plan.md".to_string(), "# Plan from homelab".to_string());
+        let mut all_notes = std::collections::BTreeMap::new();
+        all_notes.insert(proj.id.clone(), proj_notes);
+        let bundle = metrodeck_protocol::SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
+            profile: crate::account_sync::get_or_init_profile(&state),
+            projects: vec![proj.clone()],
+            managed_infras: vec![],
+            extensions: vec![],
+            tasks: vec![],
+            notes: all_notes,
+            note_meta: Default::default(),
+            secrets: vec![],
+            integrations: vec![],
+            tombstones: Default::default(),
+            exported_at: now,
+        };
+
+        let (_, _, _, merged_notes) = merge_remote_sync_bundle(&state, bundle);
+        assert_eq!(merged_notes, 1, "the note must be merged, not dropped");
+        assert_eq!(
+            crate::notes::read_note(&state, Some(&proj.id), "Plan.md").unwrap().content,
+            "# Plan from homelab",
+            "readable through the same notes root the editor uses"
+        );
+        let exported = crate::account_sync::build_sync_bundle_pub(&state);
+        assert_eq!(
+            exported.notes.get(&proj.id).and_then(|n| n.get("Plan.md")).map(String::as_str),
+            Some("# Plan from homelab"),
+            "this device must upload the note too, or the next sync elsewhere loses it"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
