@@ -4094,6 +4094,7 @@ fn is_sensitive_cli_flag_name(flag: &str) -> bool {
         || name == "auth"
         || name == "bearer"
         || name == "cookie"
+        || name == "user"
         || name.contains("token")
         || name.contains("password")
         || name.contains("passwd")
@@ -4107,6 +4108,46 @@ fn is_sensitive_cli_flag_name(flag: &str) -> bool {
         || name.contains("access_key")
         || name.contains("credential")
         || name.contains("authorization")
+}
+
+/// Match single-dash credential flags (`-u`, `-p`, `-a`) in either separate (`-p secret`)
+/// or attached (`-psecret`, `-p=secret`, `-uuser:pass`) form.
+fn match_sensitive_short_flag(tok: &str) -> Option<(String, bool)> {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'-' || bytes[1] == b'-' {
+        return None;
+    }
+    let flag_ch = bytes[1] as char;
+    if !matches!(flag_ch, 'u' | 'p' | 'a') {
+        return None;
+    }
+    if bytes.len() == 2 {
+        return Some((tok.to_string(), true));
+    }
+    if bytes[2] == b'=' {
+        return Some((format!("-{flag_ch}=***"), false));
+    }
+    Some((format!("-{flag_ch}***"), false))
+}
+
+fn is_sensitive_header_name(header_lower: &str) -> bool {
+    matches!(
+        header_lower,
+        "authorization"
+            | "proxy-authorization"
+            | "x-api-key"
+            | "private-token"
+            | "x-auth-token"
+            | "x-access-token"
+            | "cookie"
+    )
+}
+
+fn is_auth_scheme_token(lower: &str) -> bool {
+    matches!(
+        lower,
+        "bearer" | "basic" | "token" | "digest" | "apikey" | "api-key" | "aws4-hmac-sha256"
+    )
 }
 
 fn is_sensitive_env_key(key: &str) -> bool {
@@ -4155,27 +4196,84 @@ fn redact_url_userinfo(tok: &str) -> String {
     )
 }
 
-/// Security (SRV-R5-L1): Redact sensitive CLI flag values (`--token`, `--password`, `--secret`,
-/// `--api-key`, inline `KEY=VALUE` secrets, `Bearer <tok>`, and `://user:pass@` URLs) before
-/// returning process commands in `AgentBackgroundShell.command`.
+/// Security (SRV-R5-L1 & SRV-R6-L1): Redact sensitive CLI flag values (`--token`, `--password`,
+/// `--secret`, `--api-key`, `--user`, single-dash `-u`/`-p`/`-a`, inline `KEY=VALUE` secrets,
+/// `Authorization: Bearer|Basic|Token`, `X-Api-Key:`, `Private-Token:`, `Cookie:`, and
+/// `://user:pass@` URLs) before returning process commands in `AgentBackgroundShell.command`.
 fn redact_proc_command(raw: &str) -> String {
     let mut out = Vec::new();
     let mut redact_next = false;
+    let mut expect_auth_scheme = false;
+    let mut redact_cookie_continuation = false;
     for tok in raw.split_whitespace() {
-        if redact_next {
-            if tok.starts_with("--") {
-                redact_next = false;
-            } else {
+        let stripped_quotes = tok.trim_matches(|c| c == '\'' || c == '"');
+        let lower_unquoted = stripped_quotes.to_ascii_lowercase();
+
+        if expect_auth_scheme {
+            expect_auth_scheme = false;
+            if is_auth_scheme_token(&lower_unquoted) {
+                out.push(tok.to_string());
+                redact_next = true;
+                continue;
+            }
+            if !tok.starts_with('-') {
                 out.push("***".to_string());
-                redact_next = false;
                 continue;
             }
         }
-        if tok.eq_ignore_ascii_case("bearer") {
+
+        if redact_next {
+            if tok.starts_with("--") || (tok.starts_with('-') && tok.len() == 2) {
+                redact_next = false;
+                redact_cookie_continuation = false;
+            } else {
+                out.push("***".to_string());
+                if redact_cookie_continuation && stripped_quotes.ends_with(';') {
+                    // Continue redacting semicolon-delimited cookie pairs (e.g. `Cookie: a=1; b=2`)
+                    redact_next = true;
+                } else {
+                    redact_next = false;
+                    redact_cookie_continuation = false;
+                }
+                continue;
+            }
+        }
+
+        if lower_unquoted == "bearer" {
             out.push(tok.to_string());
             redact_next = true;
             continue;
         }
+
+        // Sensitive HTTP headers (`Authorization:`, `X-Api-Key:`, `Private-Token:`, `Cookie:`, etc.)
+        if let Some((hdr_name, hdr_rest)) = stripped_quotes.split_once(':') {
+            let hdr_lower = hdr_name.trim().to_ascii_lowercase();
+            if is_sensitive_header_name(&hdr_lower) {
+                let rest_trimmed = hdr_rest.trim();
+                let is_auth_hdr =
+                    hdr_lower == "authorization" || hdr_lower == "proxy-authorization";
+                if rest_trimmed.is_empty() {
+                    out.push(tok.to_string());
+                    if is_auth_hdr {
+                        expect_auth_scheme = true;
+                    } else {
+                        redact_next = true;
+                        redact_cookie_continuation = hdr_lower == "cookie";
+                    }
+                } else if is_auth_hdr && is_auth_scheme_token(&rest_trimmed.to_ascii_lowercase()) {
+                    out.push(tok.to_string());
+                    redact_next = true;
+                } else {
+                    out.push(format!("{hdr_name}:***"));
+                    if hdr_lower == "cookie" && rest_trimmed.ends_with(';') {
+                        redact_next = true;
+                        redact_cookie_continuation = true;
+                    }
+                }
+                continue;
+            }
+        }
+
         if let Some((flag, _val)) = tok.split_once('=') {
             if is_sensitive_cli_flag_name(flag) {
                 out.push(format!("{flag}=***"));
@@ -4189,6 +4287,11 @@ fn redact_proc_command(raw: &str) -> String {
         if is_sensitive_cli_flag_name(tok) {
             out.push(tok.to_string());
             redact_next = true;
+            continue;
+        }
+        if let Some((replacement, mask_next)) = match_sensitive_short_flag(tok) {
+            out.push(replacement);
+            redact_next = mask_next;
             continue;
         }
         if tok.contains("://") && tok.contains('@') {
@@ -5913,5 +6016,46 @@ mod running_subagent_tests {
             super::redact_proc_command("cargo test --workspace -- --nocapture"),
             "cargo test --workspace -- --nocapture"
         );
+    }
+
+    #[test]
+    fn redact_proc_command_masks_short_flags_and_non_bearer_headers() {
+        let raw = "curl -u alice:pw123 --user bob:pw456 --user=carol:pw789 -H Authorization: Basic dXNlcjpwYXNz -H Authorization: Token tok_abc -H X-Api-Key: sk-header-99 -H Private-Token: glpat-priv-77 -H Cookie: sid=secret1; csrf=secret2 mysql -pMyDbPass redis-cli -a RedisSecret";
+        let redacted = super::redact_proc_command(raw);
+        for leaked in [
+            "pw123",
+            "pw456",
+            "pw789",
+            "dXNlcjpwYXNz",
+            "tok_abc",
+            "sk-header-99",
+            "glpat-priv-77",
+            "secret1",
+            "secret2",
+            "MyDbPass",
+            "RedisSecret",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret '{leaked}' leaked in redacted command: {redacted}"
+            );
+        }
+        assert!(redacted.contains("-u ***"));
+        assert!(redacted.contains("--user ***"));
+        assert!(redacted.contains("--user=***"));
+        assert!(redacted.contains("Authorization: Basic ***"));
+        assert!(redacted.contains("Authorization: Token ***"));
+        assert!(redacted.contains("X-Api-Key: ***"));
+        assert!(redacted.contains("Private-Token: ***"));
+        assert!(redacted.contains("Cookie: *** ***"));
+        assert!(redacted.contains("-p***"));
+        assert!(redacted.contains("-a ***"));
+
+        // Inline header without space (`X-Api-Key:sk-inline`) is also masked
+        let inline = super::redact_proc_command("curl -H X-Api-Key:sk-inline -H Private-Token:glpat-inline");
+        assert!(!inline.contains("sk-inline"));
+        assert!(!inline.contains("glpat-inline"));
+        assert!(inline.contains("X-Api-Key:***"));
+        assert!(inline.contains("Private-Token:***"));
     }
 }

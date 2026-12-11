@@ -2615,9 +2615,25 @@ export class AeApiClient {
     return this.request(`/api/v1/infra-leases/audit${suffix}`);
   }
 
-  // Optional WebSocket Realtime Collaboration status & config
+  // Optional WebSocket Realtime Collaboration status, config, and short-lived WS ticket
   async getCollabStatus(): Promise<import('@/types/protocol').CollabStatusResponse> {
     return this.request('/api/v1/collab/status');
+  }
+
+  async mintCollabWsTicket(): Promise<{
+    ok: boolean;
+    ticket: string;
+    expires_in_secs?: number;
+    expires_in?: number;
+  }> {
+    return this.request(
+      '/api/v1/collab/ws-ticket',
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+      8_000
+    );
   }
 
   async updateCollabConfig(

@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue';
+import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { openExternalUrl } from '@/services/tauriBridge';
 import { useSettingsStore } from '@/stores/settings';
 import { renderMermaidToSvg } from '@/utils/mermaidRenderer';
+import { safeHttpUrl } from '@/utils/urlSafety';
 
 const props = defineProps<{
   code: string;
@@ -58,6 +61,29 @@ watch(
   { immediate: true }
 );
 
+/**
+ * Intercept every `<a>` click inside rendered Mermaid SVGs on canvas cards
+ * so Mermaid `click` directives can never trigger a `_self` WebView navigation hijack.
+ */
+function handleSvgLinkClick(ev: MouseEvent) {
+  const target = ev.target as Element | null;
+  const anchor = target?.closest?.('a') as Element | null;
+  if (!anchor) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const rawHref =
+    anchor.getAttribute('href') ??
+    anchor.getAttribute('xlink:href') ??
+    anchor.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+  const safe = safeHttpUrl(rawHref);
+  if (!safe) return;
+  if (isAndroidNativeApp()) {
+    openAuthBrowser(safe);
+  } else {
+    void openExternalUrl(safe);
+  }
+}
+
 onUnmounted(() => {
   if (debounceTimer) {
     clearTimeout(debounceTimer);
@@ -70,7 +96,7 @@ onUnmounted(() => {
   <div class="mmd-node-body">
     <div v-if="errorMsg" class="mmd-node-err mono">{{ errorMsg }}</div>
     <!-- eslint-disable-next-line vue/no-v-html -->
-    <div v-else-if="svgHtml" class="mmd-node-svg" v-html="svgHtml" />
+    <div v-else-if="svgHtml" class="mmd-node-svg" @click="handleSvgLinkClick" v-html="svgHtml" />
     <div v-else class="mmd-node-loading">Rendering…</div>
   </div>
 </template>

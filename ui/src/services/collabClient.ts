@@ -24,6 +24,12 @@ import { isSafeBearerEndpoint } from './endpointRace';
 
 export type CollabConnectionState = 'disabled' | 'offline' | 'connecting' | 'connected' | 'unavailable';
 
+export type CollabWsTicketResult =
+  | { status: 'ok'; ticket: string }
+  | { status: 'unsupported' }
+  | { status: 'unauthorized'; error?: string }
+  | { status: 'error'; error?: string };
+
 export interface CollabClientOptions {
   isEnabled: () => boolean;
   isOffline: () => boolean;
@@ -32,6 +38,8 @@ export interface CollabClientOptions {
   getCustomRelayUrl: () => string;
   getResolvedAutoUrl?: () => string | null;
   getAuthToken: () => string;
+  mintWsTicket?: () => Promise<CollabWsTicketResult>;
+  onAuthError?: (reason: string) => void;
   getResolvedAutoAuthToken?: () => string;
   onUnexpectedDisconnect?: () => void;
   getIdentity: () => {
@@ -78,18 +86,88 @@ export interface CollabClientOptions {
 
 const BACKOFF_MS = [1000, 2000, 5000, 10_000, 30_000];
 const HEARTBEAT_MS = 25_000;
+const MAX_CONSECUTIVE_POST_OPEN_QUICK_FAILS = 3;
+const MAX_CONSECUTIVE_AUTH_FAILS = 2;
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function isSafeKey(val: unknown): val is string {
+  return (
+    typeof val === 'string' &&
+    val.length > 0 &&
+    val !== '__proto__' &&
+    val !== 'constructor' &&
+    val !== 'prototype'
+  );
+}
+
+function isValidActor(val: unknown): val is CollabActor {
+  if (!isPlainRecord(val)) return false;
+  return (
+    isSafeKey(val.user_id) &&
+    isSafeKey(val.client_id) &&
+    typeof val.display_name === 'string' &&
+    typeof val.device_name === 'string' &&
+    typeof val.platform === 'string'
+  );
+}
+
+function isValidPresenceEntry(val: unknown): val is CollabPresenceEntry {
+  if (!isPlainRecord(val)) return false;
+  return isValidActor(val.actor) && typeof val.activity === 'string';
+}
+
+function isValidDraftState(val: unknown): val is CollabDraftState {
+  if (!isPlainRecord(val)) return false;
+  return (
+    isSafeKey(val.room_id) &&
+    typeof val.project_id === 'string' &&
+    typeof val.session_key === 'string' &&
+    typeof val.text === 'string' &&
+    typeof val.version === 'number' &&
+    Number.isFinite(val.version) &&
+    isValidActor(val.updated_by) &&
+    typeof val.updated_at === 'string'
+  );
+}
+
+function isValidNoteLiveState(val: unknown): val is CollabNoteLiveState {
+  if (!isPlainRecord(val)) return false;
+  const contentOk =
+    val.content === undefined || val.content === null || typeof val.content === 'string';
+  return (
+    isSafeKey(val.room_id) &&
+    typeof val.project_id === 'string' &&
+    typeof val.rel_path === 'string' &&
+    typeof val.revision === 'number' &&
+    Number.isFinite(val.revision) &&
+    typeof val.dirty === 'boolean' &&
+    contentOk &&
+    isValidActor(val.updated_by) &&
+    typeof val.updated_at === 'string'
+  );
+}
+
+function isValidScope(val: unknown): val is CollabScope {
+  if (!isPlainRecord(val)) return false;
+  return val.kind === 'personal' || val.kind === 'org';
+}
 
 export class RealtimeCollabClient {
   private ws: WebSocket | null = null;
   private state: CollabConnectionState = 'disabled';
   private started = false;
-  private activeUrl: string | null = null;
+  private activeTargetKey: string | null = null;
+  private connectSeq = 0;
   private backoffIdx = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private roomRefCounts = new Map<string, number>();
   private openedOnce = false;
   private consecutiveQuickFails = 0;
+  private consecutiveAuthFails = 0;
   private lastScope: CollabScope | null = null;
   private lastActor: CollabActor | null = null;
   private lastConfig: CollabConfig | null = null;
@@ -123,6 +201,7 @@ export class RealtimeCollabClient {
 
   stop(): void {
     this.started = false;
+    this.connectSeq += 1;
     this.clearTimers();
     this.closeSocket();
     this.lastScope = null;
@@ -135,12 +214,14 @@ export class RealtimeCollabClient {
   reconcileConnection(resetBackoff = false): void {
     if (!this.started) return;
     if (!this.opts.isEnabled()) {
+      this.connectSeq += 1;
       this.clearTimers();
       this.closeSocket();
       this.setState('disabled');
       return;
     }
     if (this.opts.isOffline()) {
+      this.connectSeq += 1;
       this.clearTimers();
       this.closeSocket();
       this.setState('offline');
@@ -161,36 +242,137 @@ export class RealtimeCollabClient {
       mode === 'auto' && this.opts.getResolvedAutoAuthToken
         ? this.opts.getResolvedAutoAuthToken()
         : this.opts.getAuthToken();
-    const targetUrl = buildCollabWsUrl({
+    const isTargetingLocalServer =
+      mode === 'daemon' ||
+      (mode === 'auto' &&
+        (!resolvedAutoUrl?.trim() ||
+          resolvedAutoUrl.trim().replace(/\/+$/, '').toLowerCase() ===
+            serverUrl.trim().replace(/\/+$/, '').toLowerCase()));
+    // Validate base endpoint without credentials first to obtain a stable target identity
+    const canonicalBaseUrl = buildCollabWsUrl({
       mode,
       serverUrl,
       customRelayUrl,
       resolvedAutoUrl,
-      authToken,
-      attachToken: mode !== 'relay' && isSafeBearerEndpoint(effectiveBase),
+      attachToken: false,
     });
 
-    if (!targetUrl) {
+    if (!canonicalBaseUrl) {
+      this.connectSeq += 1;
       this.clearTimers();
       this.closeSocket();
       this.setState('offline');
       return;
     }
 
+    const targetKey = `${mode}|${canonicalBaseUrl}`;
+
     if (resetBackoff) {
       this.backoffIdx = 0;
       this.consecutiveQuickFails = 0;
+      this.consecutiveAuthFails = 0;
     }
 
     if (
       this.ws &&
-      this.activeUrl === targetUrl &&
+      this.activeTargetKey === targetKey &&
       (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
     ) {
       return;
     }
 
-    this.connect(targetUrl);
+    const seq = ++this.connectSeq;
+    this.clearTimers();
+    this.closeSocket();
+    this.activeTargetKey = targetKey;
+    this.setState('connecting');
+
+    if (
+      isTargetingLocalServer &&
+      authToken.trim() &&
+      isSafeBearerEndpoint(effectiveBase) &&
+      this.opts.mintWsTicket
+    ) {
+      void this.opts
+        .mintWsTicket()
+        .then((ticketRes) => {
+          if (seq !== this.connectSeq || !this.started || !this.opts.isEnabled() || this.opts.isOffline()) {
+            return;
+          }
+          if (ticketRes.status === 'ok' && ticketRes.ticket.trim()) {
+            const ticketUrl = buildCollabWsUrl({
+              mode,
+              serverUrl,
+              resolvedAutoUrl,
+              wsTicket: ticketRes.ticket.trim(),
+              attachToken: false,
+            });
+            if (ticketUrl) {
+              this.openSocket(ticketUrl, targetKey, seq);
+              return;
+            }
+            this.setState('offline');
+            return;
+          }
+          if (ticketRes.status === 'unsupported') {
+            // Graceful fallback for older daemons without POST /api/v1/collab/ws-ticket
+            const legacyUrl = buildCollabWsUrl({
+              mode,
+              serverUrl,
+              resolvedAutoUrl,
+              authToken,
+              attachToken: isSafeBearerEndpoint(effectiveBase),
+            });
+            if (legacyUrl) {
+              this.openSocket(legacyUrl, targetKey, seq);
+            } else {
+              this.setState('offline');
+            }
+            return;
+          }
+          if (ticketRes.status === 'unauthorized') {
+            this.handleAuthFailure(
+              ticketRes.error || 'Authentication expired — sign in again to resume realtime collaboration'
+            );
+            return;
+          }
+          this.activeTargetKey = null;
+          this.setState(
+            'offline',
+            ticketRes.status === 'error' ? (ticketRes.error ?? null) : 'Empty collab WS ticket'
+          );
+          this.scheduleReconnect();
+        })
+        .catch(() => {
+          if (seq !== this.connectSeq || !this.started) return;
+          this.activeTargetKey = null;
+          this.setState('offline');
+          this.scheduleReconnect();
+        });
+      return;
+    }
+
+    // Relay mode, remote auto-elected peer, or unauthenticated local loopback daemon
+    const directUrl = buildCollabWsUrl({
+      mode,
+      serverUrl,
+      customRelayUrl,
+      resolvedAutoUrl,
+      authToken:
+        mode !== 'relay' && (!isTargetingLocalServer || !this.opts.mintWsTicket)
+          ? authToken
+          : undefined,
+      attachToken:
+        mode !== 'relay' &&
+        (!isTargetingLocalServer || !this.opts.mintWsTicket) &&
+        isSafeBearerEndpoint(effectiveBase),
+    });
+    if (!directUrl) {
+      this.activeTargetKey = null;
+      this.setState('offline');
+      return;
+    }
+    this.openSocket(directUrl, targetKey, seq);
   }
 
   joinRoom(roomId: string): () => void {
@@ -331,7 +513,7 @@ export class RealtimeCollabClient {
   private closeSocket(): void {
     const sock = this.ws;
     this.ws = null;
-    this.activeUrl = null;
+    this.activeTargetKey = null;
     if (sock) {
       sock.onopen = null;
       sock.onmessage = null;
@@ -345,20 +527,41 @@ export class RealtimeCollabClient {
     }
   }
 
-  private connect(url: string): void {
+  private handleAuthFailure(reason: string): void {
+    this.consecutiveAuthFails += 1;
+    this.clearTimers();
+    this.closeSocket();
+    this.lastActor = null;
+    this.setState('offline', reason);
+    try {
+      this.opts.onAuthError?.(reason);
+    } catch {
+      // ignore listener errors
+    }
+    // Never spin an infinite 30s reconnect loop when credentials are rejected; wait for
+    // explicit re-auth / token change (which triggers `reconcileConnection(true)`).
+    if (this.consecutiveAuthFails >= MAX_CONSECUTIVE_AUTH_FAILS) {
+      return;
+    }
+  }
+
+  private openSocket(url: string, targetKey: string, seq: number): void {
+    if (seq !== this.connectSeq) return;
     if (typeof WebSocket === 'undefined') {
+      this.activeTargetKey = null;
       this.setState('unavailable');
       return;
     }
     this.clearTimers();
     this.closeSocket();
-    this.activeUrl = url;
+    this.activeTargetKey = targetKey;
     this.setState('connecting');
 
     let ws: WebSocket;
     try {
       ws = new WebSocket(url);
     } catch {
+      this.activeTargetKey = null;
       this.scheduleReconnect();
       return;
     }
@@ -366,10 +569,11 @@ export class RealtimeCollabClient {
     const startedAt = Date.now();
 
     ws.onopen = () => {
-      if (this.ws !== ws) return;
+      if (this.ws !== ws || seq !== this.connectSeq) return;
       this.openedOnce = true;
       this.backoffIdx = 0;
       this.consecutiveQuickFails = 0;
+      this.consecutiveAuthFails = 0;
 
       const id = this.opts.getIdentity();
       this.send({
@@ -394,68 +598,104 @@ export class RealtimeCollabClient {
     };
 
     ws.onmessage = (ev) => {
-      if (this.ws !== ws || typeof ev.data !== 'string') return;
-      let frame: Record<string, unknown>;
+      if (this.ws !== ws || seq !== this.connectSeq || typeof ev.data !== 'string') return;
+      let parsed: unknown;
       try {
-        frame = JSON.parse(ev.data) as Record<string, unknown>;
+        parsed = JSON.parse(ev.data);
       } catch {
         return;
       }
+      if (!isPlainRecord(parsed)) return;
+      const frame = parsed;
       const kind = frame.type;
       if (kind === 'welcome') {
-        this.lastScope = (frame.scope as CollabScope) ?? null;
-        this.lastActor = (frame.actor as CollabActor) ?? null;
-        this.lastConfig = (frame.config as CollabConfig) ?? null;
+        this.lastScope = isValidScope(frame.scope) ? frame.scope : null;
+        this.lastActor = isValidActor(frame.actor) ? frame.actor : null;
+        this.lastConfig = isPlainRecord(frame.config) ? (frame.config as unknown as CollabConfig) : null;
         this.connectedPeers =
-          typeof frame.connected_peers === 'number' ? frame.connected_peers : 1;
+          typeof frame.connected_peers === 'number' && Number.isFinite(frame.connected_peers)
+            ? Math.max(0, Math.floor(frame.connected_peers))
+            : 1;
         this.setState('connected');
       } else if (kind === 'room_snapshot') {
+        if (!isSafeKey(frame.room_id)) return;
+        const peers = Array.isArray(frame.peers)
+          ? frame.peers.filter(isValidPresenceEntry)
+          : [];
+        const drafts = Array.isArray(frame.drafts)
+          ? frame.drafts.filter(isValidDraftState)
+          : [];
+        const note = isValidNoteLiveState(frame.note) ? frame.note : null;
         this.opts.onRoomSnapshot({
-          roomId: String(frame.room_id ?? ''),
-          peers: Array.isArray(frame.peers) ? (frame.peers as CollabPresenceEntry[]) : [],
-          drafts: Array.isArray(frame.drafts) ? (frame.drafts as CollabDraftState[]) : [],
-          note: (frame.note as CollabNoteLiveState | null | undefined) ?? null,
+          roomId: frame.room_id,
+          peers,
+          drafts,
+          note,
         });
       } else if (kind === 'presence_update') {
-        if (typeof frame.room_id === 'string' && frame.peer) {
-          this.opts.onPresenceUpdate(frame.room_id, frame.peer as CollabPresenceEntry);
+        if (isSafeKey(frame.room_id) && isValidPresenceEntry(frame.peer)) {
+          this.opts.onPresenceUpdate(frame.room_id, frame.peer);
         }
       } else if (kind === 'peer_left') {
-        if (typeof frame.room_id === 'string') {
-          this.opts.onPeerLeft(
-            frame.room_id,
-            String(frame.client_id ?? ''),
-            String(frame.user_id ?? '')
-          );
+        if (
+          isSafeKey(frame.room_id) &&
+          typeof frame.client_id === 'string' &&
+          typeof frame.user_id === 'string'
+        ) {
+          this.opts.onPeerLeft(frame.room_id, frame.client_id, frame.user_id);
         }
-      } else if (kind === 'draft_broadcast' && frame.draft) {
-        this.opts.onDraftBroadcast(frame.draft as CollabDraftState);
+      } else if (kind === 'draft_broadcast') {
+        if (isValidDraftState(frame.draft)) {
+          this.opts.onDraftBroadcast(frame.draft);
+        }
       } else if (kind === 'draft_cleared') {
-        this.opts.onDraftCleared({
-          roomId: String(frame.room_id ?? ''),
-          projectId: String(frame.project_id ?? ''),
-          sessionKey: String(frame.session_key ?? ''),
-          version: Number(frame.version ?? 0),
-          clearedBy: frame.cleared_by as CollabActor,
-        });
-      } else if (kind === 'note_live_broadcast' && frame.note) {
-        this.opts.onNoteLiveBroadcast(frame.note as CollabNoteLiveState);
+        if (
+          isSafeKey(frame.room_id) &&
+          typeof frame.project_id === 'string' &&
+          typeof frame.session_key === 'string' &&
+          typeof frame.version === 'number' &&
+          Number.isFinite(frame.version) &&
+          isValidActor(frame.cleared_by)
+        ) {
+          this.opts.onDraftCleared({
+            roomId: frame.room_id,
+            projectId: frame.project_id,
+            sessionKey: frame.session_key,
+            version: frame.version,
+            clearedBy: frame.cleared_by,
+          });
+        }
+      } else if (kind === 'note_live_broadcast') {
+        if (isValidNoteLiveState(frame.note)) {
+          this.opts.onNoteLiveBroadcast(frame.note);
+        }
       } else if (kind === 'note_persisted_broadcast') {
-        this.opts.onNotePersistedBroadcast({
-          roomId: String(frame.room_id ?? ''),
-          projectId: String(frame.project_id ?? ''),
-          relPath: String(frame.rel_path ?? ''),
-          persistedVersion: Number(frame.persisted_version ?? 0),
-          contentHash: (frame.content_hash as string | null | undefined) ?? null,
-          savedBy: frame.saved_by as CollabActor,
-        });
+        if (
+          isSafeKey(frame.room_id) &&
+          typeof frame.project_id === 'string' &&
+          typeof frame.rel_path === 'string' &&
+          typeof frame.persisted_version === 'number' &&
+          Number.isFinite(frame.persisted_version) &&
+          isValidActor(frame.saved_by)
+        ) {
+          this.opts.onNotePersistedBroadcast({
+            roomId: frame.room_id,
+            projectId: frame.project_id,
+            relPath: frame.rel_path,
+            persistedVersion: frame.persisted_version,
+            contentHash: typeof frame.content_hash === 'string' ? frame.content_hash : null,
+            savedBy: frame.saved_by,
+          });
+        }
       } else if (kind === 'error') {
-        const code = String(frame.code ?? '');
-        const msg = String(frame.message ?? '');
+        const code = typeof frame.code === 'string' ? frame.code : '';
+        const msg = typeof frame.message === 'string' ? frame.message : '';
         if (code === 'disabled') {
           this.clearTimers();
           this.closeSocket();
           this.setState('unavailable', msg || 'Disabled on daemon');
+        } else if (code === 'unauthorized' || code === 'auth_expired' || code === 'forbidden') {
+          this.handleAuthFailure(msg || 'Authentication required for realtime collaboration');
         }
       }
     };
@@ -464,11 +704,11 @@ export class RealtimeCollabClient {
       // handled in onclose
     };
 
-    ws.onclose = () => {
-      if (this.ws !== ws) return;
+    ws.onclose = (closeEv) => {
+      if (this.ws !== ws || seq !== this.connectSeq) return;
       this.clearTimers();
       this.ws = null;
-      this.activeUrl = null;
+      this.activeTargetKey = null;
       if (!this.started || !this.opts.isEnabled()) {
         this.setState('disabled');
         return;
@@ -477,13 +717,29 @@ export class RealtimeCollabClient {
         this.setState('offline');
         return;
       }
-      // If an older daemon doesn't implement /api/v1/collab/ws, stop retrying rapidly after 3 quick failures
-      if (!this.openedOnce && Date.now() - startedAt < 1500) {
+      // Explicit auth/policy close codes from daemon/relay -> stop looping and surface auth check
+      if (closeEv.code === 4401 || closeEv.code === 4403 || closeEv.code === 1008) {
+        this.handleAuthFailure(closeEv.reason || 'Realtime session unauthorized');
+        return;
+      }
+      const quickFail = Date.now() - startedAt < 1500;
+      if (quickFail) {
         this.consecutiveQuickFails += 1;
-        if (this.consecutiveQuickFails >= 3) {
+        // Before first successful open: likely an older daemon without /api/v1/collab/ws
+        if (!this.openedOnce && this.consecutiveQuickFails >= 3) {
           this.setState('unavailable');
           return;
         }
+        // After a previously-working session: repeated instant handshake rejections (e.g. HTTP 401
+        // after token expiry) should stop spinning 30s reconnect loops and trigger auth check.
+        if (this.openedOnce && this.consecutiveQuickFails >= MAX_CONSECUTIVE_POST_OPEN_QUICK_FAILS) {
+          this.handleAuthFailure(
+            'Realtime connection rejected repeatedly — check authentication or sign in again'
+          );
+          return;
+        }
+      } else {
+        this.consecutiveQuickFails = 0;
       }
       this.setState('offline');
       this.opts.onUnexpectedDisconnect?.();

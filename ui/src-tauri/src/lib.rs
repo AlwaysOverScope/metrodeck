@@ -144,9 +144,14 @@ fn restart_desktop_app(app: tauri::AppHandle) {
 }
 
 /// Restricts main WebView top-level navigations strictly to the trusted local app origin
-/// (`tauri://localhost`, `http(s)://tauri.localhost` with default port, or loopback `localhost` / `127.0.0.1`)
-/// so clicked links or Mermaid `click` directives can never hijack the Tauri WebView to an external origin.
-fn is_allowed_webview_navigation(url: &tauri::Url) -> bool {
+/// (`tauri://localhost`, `http(s)://tauri.localhost` with default port; plus loopback
+/// `localhost` / `127.0.0.1` ONLY in debug builds for the Vite dev server) so clicked links or
+/// Mermaid `click` directives can never hijack the Tauri WebView to an external or arbitrary
+/// local-service origin in release builds.
+fn is_allowed_webview_navigation_with_dev_loopback(
+    url: &tauri::Url,
+    allow_dev_loopback: bool,
+) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
@@ -158,11 +163,19 @@ fn is_allowed_webview_navigation(url: &tauri::Url) -> bool {
         "tauri" => host_lower == "localhost" && url.port().is_none(),
         "http" | "https" => match host_lower.as_str() {
             "tauri.localhost" => url.port().is_none(),
-            "localhost" | "127.0.0.1" => true,
+            "localhost" | "127.0.0.1" => allow_dev_loopback,
             _ => false,
         },
         _ => false,
     }
+}
+
+fn is_allowed_webview_navigation(url: &tauri::Url) -> bool {
+    #[cfg(debug_assertions)]
+    let allow_dev_loopback = true;
+    #[cfg(not(debug_assertions))]
+    let allow_dev_loopback = false;
+    is_allowed_webview_navigation_with_dev_loopback(url, allow_dev_loopback)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -295,16 +308,37 @@ mod tests {
 
     #[test]
     fn webview_navigation_guard_restricts_to_trusted_app_origins() {
-        use super::is_allowed_webview_navigation;
+        use super::{
+            is_allowed_webview_navigation, is_allowed_webview_navigation_with_dev_loopback,
+        };
         for ok in [
             "tauri://localhost/index.html",
             "https://tauri.localhost/work",
             "http://tauri.localhost/settings",
-            "http://localhost:1420/",
-            "http://127.0.0.1:1420/work",
         ] {
             let u = tauri::Url::parse(ok).unwrap();
             assert!(is_allowed_webview_navigation(&u), "should allow {ok}");
+            assert!(
+                is_allowed_webview_navigation_with_dev_loopback(&u, false),
+                "release build should allow {ok}"
+            );
+        }
+        // Loopback Vite dev origins are permitted ONLY in debug builds, never in release builds
+        for dev_origin in ["http://localhost:1420/", "http://127.0.0.1:1420/work"] {
+            let u = tauri::Url::parse(dev_origin).unwrap();
+            assert!(
+                is_allowed_webview_navigation_with_dev_loopback(&u, true),
+                "debug build should allow {dev_origin}"
+            );
+            assert!(
+                !is_allowed_webview_navigation_with_dev_loopback(&u, false),
+                "release build must block {dev_origin}"
+            );
+            assert_eq!(
+                is_allowed_webview_navigation(&u),
+                cfg!(debug_assertions),
+                "cfg!(debug_assertions) mismatch for {dev_origin}"
+            );
         }
         for bad in [
             "https://evil.example.com/phish",

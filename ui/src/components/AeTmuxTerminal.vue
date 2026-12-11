@@ -13,7 +13,7 @@ import {
   terminalContrastRatioForMode,
 } from '@/utils/terminalTheme';
 import { buildTmuxWsUrl, safeHttpUrl } from '@/utils/urlSafety';
-import { detectIsMac, isPasteShortcut } from '@/utils/terminalPaste';
+import { detectIsMac, isPasteShortcut, sanitizeTerminalPaste } from '@/utils/terminalPaste';
 
 /** Fixed for the lifetime of the page, so it is read once rather than per keystroke. */
 const isMacPlatform = detectIsMac(typeof navigator === 'undefined' ? undefined : navigator);
@@ -1160,13 +1160,31 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   };
 
   // Hand the paste shortcut back to the browser. Returning `false` here makes xterm bail out of
-  // its keydown handler before it cancels the event, so the native `paste` fires and xterm's own
-  // listener applies bracketed-paste mode to it. Without this, Ctrl+V was turned into `0x16` and
-  // the event cancelled, so the terminal printed `^V` and nothing was pasted.
+  // its keydown handler before it cancels the event, so the native `paste` fires and our capture-phase
+  // paste sanitizer below strips bracketed-paste breakout markers / control chars before calling
+  // `term.paste(cleaned)`. Without this, Ctrl+V was turned into `0x16` and printed `^V`.
   term.attachCustomKeyEventHandler((ev) => {
     if (isPasteShortcut(ev, isMacPlatform)) return false;
     return true;
   });
+
+  if (term.textarea) {
+    const ta = term.textarea;
+    const onPasteCapture = (ev: ClipboardEvent) => {
+      const raw = ev.clipboardData?.getData('text/plain');
+      if (typeof raw !== 'string') return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      const cleaned = sanitizeTerminalPaste(raw);
+      if (cleaned) {
+        term.paste(cleaned);
+      }
+    };
+    ta.addEventListener('paste', onPasteCapture, true);
+    pane.cleanupFns.push(() => {
+      ta.removeEventListener('paste', onPasteCapture, true);
+    });
+  }
 
   term.onData((data) => {
     pane.termDataSeq += 1;
