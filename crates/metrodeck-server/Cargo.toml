@@ -9,6 +9,7 @@ name = "metrodeck-daemon"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 metrodeck-clawtree.workspace = true
 metrodeck-host.workspace = true
 metrodeck-policy.workspace = true
