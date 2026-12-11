@@ -317,15 +317,26 @@ pub fn detect_netbird_summary() -> NetbirdSummary {
 }
 
 pub fn detect_tailscale_summary() -> TailscaleSummary {
-    let out = std::process::Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-        .or_else(|_| {
-            // On WSL2, fall back to the Windows host Tailscale client if installed.
-            std::process::Command::new("/mnt/c/Program Files/Tailscale/tailscale.exe")
+    // `tailscale` on PATH first; then Homebrew (apps launched from Finder get a minimal PATH),
+    // and on WSL2 the Windows host client. Never the Mac app binary
+    // (/Applications/Tailscale.app/Contents/MacOS/Tailscale): run from a background process it
+    // tries to launch a second GUI instead of acting as a CLI. On macOS, tunnel detection uses
+    // the network interfaces instead (peer_federation::tailscale_tunnel_interface_present).
+    let candidates = [
+        "tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/mnt/c/Program Files/Tailscale/tailscale.exe",
+    ];
+    let out = candidates
+        .iter()
+        .find_map(|bin| {
+            std::process::Command::new(bin)
                 .args(["status", "--json"])
                 .output()
-        });
+                .ok()
+        })
+        .ok_or(());
     let Ok(out) = out else {
         return TailscaleSummary::default();
     };
