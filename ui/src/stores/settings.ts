@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import { generateUuidV7 } from '@/services/uuid7';
 import { syncAndroidStatusBar } from '@/services/androidBridge';
+import { resolveCanvasGridVisible } from '@/utils/canvasGrid';
 import {
   FILE_OPEN_EDITOR_OPTIONS,
   isValidFileOpenEditor,
@@ -275,6 +276,14 @@ interface PersistedSettings {
   developerMode: boolean;
   useAcpMode?: boolean;
   fileOpenEditor?: FileOpenEditorId;
+  /**
+   * Whether the canvas draws its grid dots.
+   *
+   * A view preference rather than board content: kept here so toggling it cannot touch a board
+   * document or its undo history, and so it persists on a board you never edit. The cost is that
+   * it applies to every canvas rather than per board.
+   */
+  canvasGridVisible?: boolean;
   /** Version the "What's New" screen was last shown (or silently recorded) for. */
   lastSeenWhatsNewVersion?: string | null;
   /** The user ticked "don't show this again" on the "What's New" screen. */
@@ -337,6 +346,7 @@ function loadInitialSettings(): PersistedSettings {
     developerMode: false,
     useAcpMode: false,
     fileOpenEditor: 'vscode',
+    canvasGridVisible: true,
     lastSeenWhatsNewVersion: null,
     whatsNewOptOut: false,
     activeBranchName: null,
@@ -419,6 +429,7 @@ function loadInitialSettings(): PersistedSettings {
       uiZoom: clampUiZoom(parsed.uiZoom ?? defaults.uiZoom),
       developerMode: Boolean(parsed.developerMode),
       useAcpMode: Boolean(parsed.useAcpMode),
+      canvasGridVisible: resolveCanvasGridVisible(parsed.canvasGridVisible),
       lastSeenWhatsNewVersion:
         typeof parsed.lastSeenWhatsNewVersion === 'string' ? parsed.lastSeenWhatsNewVersion : null,
       whatsNewOptOut: Boolean(parsed.whatsNewOptOut),
@@ -461,6 +472,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const uiZoom = ref<number>(initial.uiZoom);
   const developerMode = ref<boolean>(initial.developerMode);
   const fileOpenEditor = ref<FileOpenEditorId>(initial.fileOpenEditor ?? 'vscode');
+  const canvasGridVisible = ref<boolean>(initial.canvasGridVisible ?? true);
   const lastSeenWhatsNewVersion = ref<string | null>(initial.lastSeenWhatsNewVersion ?? null);
   const whatsNewOptOut = ref<boolean>(Boolean(initial.whatsNewOptOut));
   const activeBranchName = ref<string | null>(initial.activeBranchName ?? null);
@@ -612,6 +624,7 @@ export const useSettingsStore = defineStore('settings', () => {
         developerMode: developerMode.value,
         useAcpMode: useAcpMode.value,
         fileOpenEditor: fileOpenEditor.value,
+        canvasGridVisible: canvasGridVisible.value,
         lastSeenWhatsNewVersion: lastSeenWhatsNewVersion.value,
         whatsNewOptOut: whatsNewOptOut.value,
         activeBranchName: activeBranchName.value,
@@ -682,6 +695,7 @@ export const useSettingsStore = defineStore('settings', () => {
       developerMode,
       useAcpMode,
       fileOpenEditor,
+      canvasGridVisible,
       lastSeenWhatsNewVersion,
       whatsNewOptOut,
       activeBranchName,
@@ -726,6 +740,14 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function toggleSimulatedOffline() {
     simulatedOffline.value = !simulatedOffline.value;
+  }
+
+  function setCanvasGridVisible(val: boolean) {
+    canvasGridVisible.value = Boolean(val);
+  }
+
+  function toggleCanvasGrid() {
+    canvasGridVisible.value = !canvasGridVisible.value;
   }
 
   function markWhatsNewSeen(version: string) {
@@ -899,6 +921,9 @@ export const useSettingsStore = defineStore('settings', () => {
     useAcpMode,
     fileOpenEditor,
     setFileOpenEditor,
+    canvasGridVisible,
+    setCanvasGridVisible,
+    toggleCanvasGrid,
     lastSeenWhatsNewVersion,
     whatsNewOptOut,
     markWhatsNewSeen,

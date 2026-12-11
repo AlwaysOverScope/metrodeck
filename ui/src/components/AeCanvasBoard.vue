@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
+import { useSettingsStore } from '@/stores/settings';
+import { canvasGridStyle } from '@/utils/canvasGrid';
 import {
   createHistoryStack,
   recordHistoryEdit,
@@ -306,6 +308,7 @@ function parseBoardJson(raw: string): BoardState {
 }
 
 // ---- Core Reactive Board State ----
+const settings = useSettingsStore();
 const board = reactive<BoardState>(parseBoardJson(props.modelValue));
 let lastEmittedJson = props.modelValue;
 const localHistory = ref<HistoryStackState>(createHistoryStack(props.modelValue));
@@ -540,15 +543,9 @@ const showColorSubbar = computed(
 
 const zoomPercent = computed(() => Math.round(board.viewport.zoom * 100));
 
-const gridStyle = computed(() => {
-  const step = Math.max(10, 24 * board.viewport.zoom);
-  const offsetX = ((board.viewport.x % step) + step) % step;
-  const offsetY = ((board.viewport.y % step) + step) % step;
-  return {
-    backgroundSize: `${step}px ${step}px`,
-    backgroundPosition: `${offsetX}px ${offsetY}px`,
-  };
-});
+const gridStyle = computed(() =>
+  canvasGridStyle(settings.canvasGridVisible, board.viewport)
+);
 
 const worldTransformStyle = computed(() => ({
   transform: `translate(${board.viewport.x}px, ${board.viewport.y}px) scale(${board.viewport.zoom})`,
@@ -2085,6 +2082,7 @@ function onKeyDown(e: KeyboardEvent) {
   } else if (k === 'p') activeTool.value = 'pen';
   else if (k === 'f') activeTool.value = 'section';
   else if (k === '0') fitToView();
+  else if (k === 'g') settings.toggleCanvasGrid();
   else if (k === ']' && selectedNodeIds.value.size > 0) bringSelectedToFront();
   else if (k === '[' && selectedNodeIds.value.size > 0) sendSelectedToBack();
 }
@@ -2753,6 +2751,36 @@ const uid = Math.random().toString(36).slice(2, 7);
       <span class="zoom-sep" />
       <button type="button" class="zoom-fit-btn" title="Fit board to view (0)" @click="fitToView">
         Fit
+      </button>
+      <span class="zoom-sep" />
+      <button
+        type="button"
+        class="zoom-btn"
+        role="switch"
+        :aria-checked="settings.canvasGridVisible"
+        :class="{ 'zoom-btn--off': !settings.canvasGridVisible }"
+        :title="settings.canvasGridVisible ? 'Hide grid dots (G)' : 'Show grid dots (G)'"
+        :aria-label="settings.canvasGridVisible ? 'Hide grid dots' : 'Show grid dots'"
+        @click="settings.toggleCanvasGrid()"
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+          <circle cx="4" cy="4" r="1.1" fill="currentColor" />
+          <circle cx="8" cy="4" r="1.1" fill="currentColor" />
+          <circle cx="12" cy="4" r="1.1" fill="currentColor" />
+          <circle cx="4" cy="8" r="1.1" fill="currentColor" />
+          <circle cx="8" cy="8" r="1.1" fill="currentColor" />
+          <circle cx="12" cy="8" r="1.1" fill="currentColor" />
+          <circle cx="4" cy="12" r="1.1" fill="currentColor" />
+          <circle cx="8" cy="12" r="1.1" fill="currentColor" />
+          <circle cx="12" cy="12" r="1.1" fill="currentColor" />
+          <path
+            v-if="!settings.canvasGridVisible"
+            d="m2.6 13.4 10.8-10.8"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+          />
+        </svg>
       </button>
     </div>
 
@@ -3491,6 +3519,39 @@ const uid = Math.random().toString(36).slice(2, 7);
             </svg>
             <span class="ctx-label">Reset zoom (100%)</span>
           </button>
+
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            class="ctx-item"
+            :aria-checked="settings.canvasGridVisible"
+            @click="runCtxAction(settings.toggleCanvasGrid)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <template v-if="settings.canvasGridVisible">
+                <circle cx="4" cy="4" r="1.1" fill="currentColor" />
+                <circle cx="8" cy="4" r="1.1" fill="currentColor" />
+                <circle cx="12" cy="4" r="1.1" fill="currentColor" />
+                <circle cx="4" cy="8" r="1.1" fill="currentColor" />
+                <circle cx="8" cy="8" r="1.1" fill="currentColor" />
+                <circle cx="12" cy="8" r="1.1" fill="currentColor" />
+                <circle cx="4" cy="12" r="1.1" fill="currentColor" />
+                <circle cx="8" cy="12" r="1.1" fill="currentColor" />
+                <circle cx="12" cy="12" r="1.1" fill="currentColor" />
+              </template>
+              <template v-else>
+                <circle cx="4" cy="4" r="1.1" fill="currentColor" opacity="0.35" />
+                <circle cx="12" cy="4" r="1.1" fill="currentColor" opacity="0.35" />
+                <circle cx="4" cy="12" r="1.1" fill="currentColor" opacity="0.35" />
+                <circle cx="12" cy="12" r="1.1" fill="currentColor" opacity="0.35" />
+                <path d="m3 13 10-10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </template>
+            </svg>
+            <span class="ctx-label">
+              {{ settings.canvasGridVisible ? 'Hide grid dots' : 'Show grid dots' }}
+            </span>
+            <span class="ctx-kbd mono">G</span>
+          </button>
         </template>
       </div>
     </Transition>
@@ -3512,6 +3573,11 @@ const uid = Math.random().toString(36).slice(2, 7);
 
 .board-stage--embedded {
   min-height: 220px;
+}
+
+/* Grid hidden: the control dims so the state is legible without reading the icon's slash. */
+.zoom-btn--off {
+  opacity: 0.55;
 }
 
 .board-stage--embedded .board-zoom-pill {
