@@ -2095,6 +2095,208 @@ def test_24_markdown_table_rendering(page: Page, h: FlowHarness) -> None:
     h.assert_no_runtime_errors("markdown_table_rendering")
 
 
+def test_25_specflow_right_click_context_menus(page: Page, h: FlowHarness) -> None:
+    """SpecFlow supports right-click context menus across sidebar background, entries, editor, and topbar."""
+    h.goto_hash(page, "/specflow")
+    tree = page.locator(".sf-tree-scroll").first
+    expect(tree).to_be_visible(timeout=8_000)
+
+    # 1. Right-click empty space in SpecFlow sidebar tree -> create a spec via context menu
+    tree_box = tree.bounding_box()
+    assert tree_box is not None and tree_box["height"] > 40
+    page.mouse.click(
+        tree_box["x"] + tree_box["width"] * 0.5,
+        tree_box["y"] + tree_box["height"] - 10,
+        button="right",
+    )
+    menu = page.locator(".ae-ctx-menu[role='menu']").first
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="New Spec Note")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="New Spatial Canvas Board")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="New Folder")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Refresh Tree")).to_be_visible()
+    menu.get_by_role("menuitem", name="New Spec Note").click()
+
+    modal_input = page.locator(".sf-modal input[type='text']").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("CtxMenuSpec")
+    page.locator(".sf-modal button[type='submit']").first.click()
+
+    spec_row = page.locator(".sf-tree-row--file", has_text="CtxMenuSpec").first
+    expect(spec_row).to_be_visible(timeout=8_000)
+
+    # 2. Right-click the spec row -> verify rich actions & Duplicate Spec
+    spec_row.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="Open Twin .context")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Version History")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Copy Path")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Delete Spec")).to_be_visible()
+    menu.get_by_role("menuitem", name="Duplicate Spec").click()
+
+    dup_row = page.locator(".sf-tree-row--file", has_text="CtxMenuSpec Copy").first
+    expect(dup_row).to_be_visible(timeout=8_000)
+
+    # 3. Right-click the SpecFlow document editor surface -> insert a Markdown table & open twin .context
+    editor_pane = page.locator(".sf-editor-pane").first
+    expect(editor_pane).to_be_visible(timeout=5_000)
+    editor_pane.locator(".sf-doc-title").first.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="Insert Inline Canvas")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Insert Mermaid Diagram")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Insert Markdown Table")).to_be_visible()
+    menu.get_by_role("menuitem", name="Insert Markdown Table").click()
+    expect(page.locator(".cm-obs-table-card table").first).to_be_visible(timeout=8_000)
+
+    editor_pane.locator(".sf-doc-title").first.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    menu.get_by_role("menuitem", name="Open Twin .context").click()
+    expect(page.get_by_role("tab", name="Context")).to_have_attribute("aria-selected", "true", timeout=5_000)
+
+    # 4. Right-click the SpecFlow topbar -> verify topbar context menu & Escape dismissal
+    page.locator(".sf-topbar .sf-crumb").first.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="Back to Note")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Version History")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Ship & Archive as Contract")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden(timeout=3_000)
+
+    h.assert_no_runtime_errors("specflow_right_click_context_menus")
+
+
+def test_26_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -> None:
+    """FigJam smart snapping, section auto-containment/nested parenting, and Backspace deletion work on canvas."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    # Create a dedicated standalone Canvas Board in SpecFlow
+    page.get_by_role("button", name="New Spatial Canvas Board").first.click()
+    modal_input = page.locator(".sf-modal input[type='text']").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("SnapSectionBoard")
+    page.locator(".sf-modal button[type='submit']").first.click()
+
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+    stage_box = stage.bounding_box()
+    assert stage_box is not None and stage_box["width"] > 500 and stage_box["height"] > 400
+
+    # 1. Place Sticky A and Sticky B
+    page.locator(".sf-canvas-wrap .dock-btn[title*='Sticky']").first.click()
+    page.mouse.click(stage_box["x"] + 300, stage_box["y"] + 220)
+    ta_a = stage.locator(".sticky-textarea").first
+    expect(ta_a).to_be_visible(timeout=5_000)
+    ta_a.fill("Card A")
+    page.keyboard.press("Escape")
+
+    page.locator(".sf-canvas-wrap .dock-btn[title*='Sticky']").first.click()
+    page.mouse.click(stage_box["x"] + 380, stage_box["y"] + 470)
+    ta_b = stage.locator(".sticky-textarea").first
+    expect(ta_b).to_be_visible(timeout=5_000)
+    ta_b.fill("Card B")
+    page.keyboard.press("Escape")
+
+    sticky_a = stage.locator(".board-node--sticky", has_text="Card A").first
+    sticky_b = stage.locator(".board-node--sticky", has_text="Card B").first
+    expect(sticky_a).to_be_visible(timeout=5_000)
+    expect(sticky_b).to_be_visible(timeout=5_000)
+
+    box_a = sticky_a.bounding_box()
+    box_b = sticky_b.bounding_box()
+    assert box_a is not None and box_b is not None
+
+    # 2. Drag Sticky B until its left edge is within 4px of Sticky A's left edge -> FigJam smart snap!
+    b_cx = box_b["x"] + box_b["width"] * 0.5
+    b_cy = box_b["y"] + box_b["height"] * 0.5
+    dx_to_near_align = (box_a["x"] + 3) - box_b["x"]
+    page.mouse.move(b_cx, b_cy)
+    page.mouse.down()
+    page.mouse.move(b_cx + dx_to_near_align, b_cy, steps=10)
+    expect(stage.locator(".board-snap-layer .snap-guide-line").first).to_be_visible(timeout=3_000)
+    page.mouse.up()
+
+    box_b_snapped = sticky_b.bounding_box()
+    assert box_b_snapped is not None
+    assert abs(box_b_snapped["x"] - box_a["x"]) <= 2, (
+        f"Expected Sticky B left ({box_b_snapped['x']}) to snap to Sticky A left ({box_a['x']})"
+    )
+
+    # 3. Draw an Inner Section fully containing Sticky A -> auto-parents Sticky A
+    page.locator(".sf-canvas-wrap .dock-btn[title*='Section']").first.click()
+    page.mouse.move(box_a["x"] - 24, box_a["y"] - 24)
+    page.mouse.down()
+    page.mouse.move(box_a["x"] + box_a["width"] + 24, box_a["y"] + box_a["height"] + 24, steps=10)
+    page.mouse.up()
+    page.keyboard.press("Escape")
+
+    inner_sec = stage.locator(".board-section").first
+    expect(inner_sec).to_be_visible(timeout=5_000)
+    inner_sec_id = inner_sec.get_attribute("data-node-id")
+    assert inner_sec_id, "Expected inner section data-node-id"
+    expect(sticky_a).to_have_attribute("data-parent-id", inner_sec_id, timeout=5_000)
+    expect(inner_sec.locator(".section-pill-count")).to_have_text("1", timeout=5_000)
+
+    # 4. Draw an Outer Section fully containing Inner Section (and Sticky A) -> nested section parenting!
+    inner_box = inner_sec.bounding_box()
+    assert inner_box is not None
+    page.locator(".sf-canvas-wrap .dock-btn[title*='Section']").first.click()
+    page.mouse.move(inner_box["x"] - 34, inner_box["y"] - 34)
+    page.mouse.down()
+    page.mouse.move(
+        inner_box["x"] + inner_box["width"] + 34,
+        inner_box["y"] + inner_box["height"] + 34,
+        steps=10,
+    )
+    page.mouse.up()
+    page.keyboard.press("Escape")
+
+    expect(stage.locator(".board-section")).to_have_count(2, timeout=5_000)
+    # Outermost section renders first in DOM (sorted by nesting depth ascending)
+    outer_sec = stage.locator(".board-section").nth(0)
+    outer_sec_id = outer_sec.get_attribute("data-node-id")
+    assert outer_sec_id and outer_sec_id != inner_sec_id
+    inner_sec_by_id = stage.locator(f".board-section[data-node-id='{inner_sec_id}']")
+    expect(inner_sec_by_id).to_have_attribute("data-parent-id", outer_sec_id, timeout=5_000)
+    expect(outer_sec.locator(".section-pill-count")).to_have_text("2", timeout=5_000)
+
+    # 5. Drag Outer Section via its pill -> Inner Section AND Sticky A move together in lockstep
+    before_inner = inner_sec_by_id.bounding_box()
+    before_a = sticky_a.bounding_box()
+    outer_pill_box = outer_sec.locator(".section-pill").first.bounding_box()
+    assert before_inner is not None and before_a is not None and outer_pill_box is not None
+    px = outer_pill_box["x"] + outer_pill_box["width"] * 0.5
+    py = outer_pill_box["y"] + outer_pill_box["height"] * 0.5
+    page.mouse.move(px, py)
+    page.mouse.down()
+    page.mouse.move(px + 90, py + 24, steps=10)
+    page.mouse.up()
+
+    after_inner = inner_sec_by_id.bounding_box()
+    after_a = sticky_a.bounding_box()
+    assert after_inner is not None and after_a is not None
+    assert after_inner["x"] - before_inner["x"] >= 70, (
+        f"Expected inner section to move with outer section: {before_inner} -> {after_inner}"
+    )
+    assert after_a["x"] - before_a["x"] >= 70, (
+        f"Expected Sticky A inside inner section to move with outer section: {before_a} -> {after_a}"
+    )
+
+    # 6. Backspace deletes selected Sticky B cleanly
+    sticky_b.click()
+    page.keyboard.press("Backspace")
+    expect(stage.locator(".board-node--sticky")).to_have_count(1, timeout=5_000)
+
+    # 7. Backspace deletes selected Outer Section while preserving Inner Section & Sticky A cleanly detached
+    outer_sec.locator(".section-pill").first.click()
+    page.keyboard.press("Backspace")
+    expect(stage.locator(".board-section")).to_have_count(1, timeout=5_000)
+    expect(inner_sec_by_id).to_have_attribute("data-parent-id", "", timeout=5_000)
+    expect(sticky_a).to_have_attribute("data-parent-id", inner_sec_id, timeout=5_000)
+
+    h.assert_no_runtime_errors("canvas_snapping_sections_and_backspace")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -2120,6 +2322,8 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("22_mermaid_diagram_rendering", test_22_mermaid_diagram_rendering),
     ("23_safe_note_and_folder_deletion", test_23_safe_note_and_folder_deletion),
     ("24_markdown_table_rendering", test_24_markdown_table_rendering),
+    ("25_specflow_right_click_context_menus", test_25_specflow_right_click_context_menus),
+    ("26_canvas_snapping_sections_and_backspace", test_26_canvas_snapping_sections_and_backspace),
 ]
 
 
