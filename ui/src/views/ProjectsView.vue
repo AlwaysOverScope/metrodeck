@@ -122,6 +122,11 @@ let pendingSavePayload: { path: string; pid: string | null; content: string } | 
 const PROJECTS_TREE_CACHE_PATH = '__notes_tree__.json';
 
 function isProjectsOfflineNow(): boolean {
+  if (app.isClientCloudNotesActive) {
+    // Client-owned notes vault lives locally and syncs directly with the active cloud provider
+    // — do NOT treat a disconnected/reconnecting daemon as offline for notes!
+    return settings.simulatedOffline;
+  }
   return (
     settings.simulatedOffline ||
     (typeof navigator !== 'undefined' && navigator.onLine === false) ||
@@ -3357,17 +3362,22 @@ function onProjectsSseNotesUpdated(ev: Event) {
   const detail = (ev as CustomEvent<{
     kind?: string;
     project_id?: string | null;
+    projectId?: string | null;
     rel_path?: string;
     from_path?: string;
     to_path?: string;
   }>).detail;
   if (!detail) return;
-  if (detail.project_id && activeProjectId.value && detail.project_id !== activeProjectId.value) return;
+  const evProjectId = detail.project_id ?? detail.projectId ?? null;
+  if (evProjectId && activeProjectId.value && evProjectId !== activeProjectId.value) return;
   if (detail.kind === 'tree_changed') {
     if (detail.from_path && detail.to_path && activeNotePath.value === detail.from_path) {
       activeNotePath.value = detail.to_path;
     }
     void refreshVault(activeNotePath.value);
+    if (activeNotePath.value && !pendingSavePayload) {
+      void pollExternalDiskEdits();
+    }
     return;
   }
   if (detail.rel_path && detail.rel_path === activeNotePath.value && !pendingSavePayload) {
