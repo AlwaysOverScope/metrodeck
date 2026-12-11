@@ -1790,6 +1790,81 @@ def test_21_obsidian_editor_editing_and_inline_canvas(page: Page, h: FlowHarness
     h.assert_no_runtime_errors("obsidian_editor_editing_and_inline_canvas")
 
 
+def test_22_safe_note_and_folder_deletion(page: Page, h: FlowHarness) -> None:
+    """Notes and folders must never have hair-trigger delete buttons and must require confirmation."""
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+
+    # 1. Create a folder 'GuardFolder' and a nested note 'InsideNote' inside it
+    page.get_by_role("button", name="New folder").first.click()
+    create_input = page.locator(".vault-create-input").first
+    expect(create_input).to_be_visible(timeout=5_000)
+    create_input.fill("GuardFolder")
+    create_input.press("Enter")
+
+    folder_row = page.locator(".tree-row", has_text="GuardFolder").first
+    expect(folder_row).to_be_visible(timeout=5_000)
+
+    # Create a note inside GuardFolder via the folder's row menu ('More actions' or right-click)
+    folder_row.click(button="right")
+    page.get_by_role("menuitem", name="New Note Here").first.click()
+    expect(create_input).to_be_visible(timeout=5_000)
+    create_input.fill("InsideNote")
+    create_input.press("Enter")
+    expect(page.locator(".tree-row", has_text="InsideNote").first).to_be_visible(timeout=5_000)
+
+    # 2. Verify NO hair-trigger inline '.tree-del-btn' exists anywhere in the sidebar tree
+    assert page.locator(".tree-del-btn").count() == 0, (
+        "Hair-trigger inline .tree-del-btn delete buttons must not exist on note/folder rows"
+    )
+
+    # 3. Right-click non-empty folder -> Delete Folder must open confirmation modal & block deletion
+    folder_row.click(button="right")
+    page.get_by_role("menuitem", name="Delete Folder").first.click()
+
+    dialog = page.locator("[role='dialog']").first
+    expect(dialog).to_be_visible(timeout=5_000)
+    confirm_btn = dialog.get_by_role("button", name="Delete Folder")
+    expect(confirm_btn).to_be_disabled()
+
+    # Clicking Cancel must keep GuardFolder and InsideNote intact
+    dialog.get_by_role("button", name="Cancel").click()
+    expect(dialog).not_to_be_visible(timeout=5_000)
+    expect(page.locator(".tree-row", has_text="GuardFolder").first).to_be_visible(timeout=5_000)
+    expect(page.locator(".tree-row", has_text="InsideNote").first).to_be_visible(timeout=5_000)
+
+    # 4. Re-open Delete Folder: wrong name stays disabled, exact folder name unlocks & deletes
+    folder_row.click(button="right")
+    page.get_by_role("menuitem", name="Delete Folder").first.click()
+    expect(dialog).to_be_visible(timeout=5_000)
+    confirm_input = dialog.locator("#ndm-confirm-input")
+    expect(confirm_input).to_be_visible(timeout=5_000)
+    confirm_input.fill("wrong-name")
+    expect(confirm_btn).to_be_disabled()
+    confirm_input.fill("GuardFolder")
+    expect(confirm_btn).to_be_enabled()
+    confirm_btn.click()
+    expect(dialog).not_to_be_visible(timeout=5_000)
+    expect(page.locator(".tree-row", has_text="GuardFolder")).to_have_count(0, timeout=5_000)
+
+    # 5. In SpecFlow, clicking Delete Spec in the '...' menu must also require modal confirmation
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-doc-title").first).to_be_visible(timeout=8_000)
+    spec_title = page.locator(".sf-doc-title").first.inner_text().strip()
+    page.get_by_role("button", name="Spec actions").first.click()
+    page.get_by_role("button", name="Delete Spec").first.click()
+
+    sf_dialog = page.locator("[role='dialog']").first
+    expect(sf_dialog).to_be_visible(timeout=5_000)
+    sf_dialog.get_by_role("button", name="Cancel").click()
+    expect(sf_dialog).not_to_be_visible(timeout=5_000)
+    assert page.locator(".sf-doc-title").first.inner_text().strip() == spec_title, (
+        "Canceling Delete Spec modal must preserve the active spec"
+    )
+
+    h.assert_no_runtime_errors("safe_note_and_folder_deletion")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -1812,6 +1887,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("19_oidc_startup_connect_401_recovery_and_sign_out", test_19_oidc_startup_connect_401_recovery_and_sign_out),
     ("20_config_sidebar_no_collapse_and_host_machine_modal", test_20_config_sidebar_no_collapse_and_host_machine_modal),
     ("21_obsidian_editor_editing_and_inline_canvas", test_21_obsidian_editor_editing_and_inline_canvas),
+    ("22_safe_note_and_folder_deletion", test_22_safe_note_and_folder_deletion),
 ]
 
 
