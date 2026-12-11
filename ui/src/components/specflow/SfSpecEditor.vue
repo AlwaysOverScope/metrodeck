@@ -7,6 +7,12 @@ import {
   doesCommentMatchBlock,
   isCommentAttachedToDoc,
 } from '@/stores/specflow';
+import { useAppStore } from '@/stores/app';
+import {
+  copyTextWithToast,
+  openContextMenu,
+  type ContextMenuItem,
+} from '@/composables/useContextMenu';
 import type { SpecFlowCommentCard } from '@/types/specflow';
 import type { MarkdownBlock } from '@/utils/markdown';
 import { parseBlockMeta } from '@/utils/obsidianEditor';
@@ -22,12 +28,14 @@ const props = withDefaults(
     comments: SpecFlowCommentCard[];
     activeCommentId: string | null;
     commentsEnabled?: boolean;
+    isContextView?: boolean;
   }>(),
   {
     subtitle: '',
     placeholder: '',
     docKey: '',
     commentsEnabled: true,
+    isContextView: false,
   }
 );
 
@@ -40,6 +48,10 @@ const emit = defineEmits<{
   (e: 'close-comment-manual', commentId: string): void;
   (e: 'send-bottom-prompt', text: string): void;
   (e: 'open-wikilink', targetName: string): void;
+  (e: 'toggle-raw-mode'): void;
+  (e: 'open-history'): void;
+  (e: 'toggle-context'): void;
+  (e: 'run-explore'): void;
   (
     e: 'dispatch-selection',
     payload: {
@@ -49,6 +61,8 @@ const emit = defineEmits<{
     }
   ): void;
 }>();
+
+const app = useAppStore();
 
 const editorRef = ref<InstanceType<typeof AeObsidianEditor> | null>(null);
 const commentReplyDrafts = ref<Record<string, string>>({});
@@ -145,15 +159,193 @@ function insertMermaidDiagram() {
   editorRef.value?.insertMermaidDiagram();
 }
 
+function insertMarkdownTable() {
+  editorRef.value?.insertMarkdownTable();
+}
+
+function openEditorContextMenu(ev: MouseEvent) {
+  // Shift+Right-click preserves native browser menu (spellcheck / inspect).
+  if (ev.shiftKey) return;
+  const target = ev.target as HTMLElement | null;
+  if (
+    target?.closest(
+      '.board-stage, .ae-ed-canvas-card, .sf-cm-card, .sf-cm-rail, .sf-bottom-bar, input'
+    )
+  ) {
+    return;
+  }
+
+  const selectedText = editorRef.value?.getSelectedText() || '';
+  const items: ContextMenuItem[] = [];
+
+  if (selectedText) {
+    if (props.commentsEnabled) {
+      items.push({
+        id: 'sf-ed-comment-selection',
+        label: 'Comment on Selection',
+        icon: 'quote',
+        action: () => {
+          newCommentDraft.value = {
+            quoteExact: selectedText.slice(0, 80),
+            lineHint: null,
+            text: '',
+          };
+        },
+      });
+    }
+    items.push(
+      {
+        id: 'sf-ed-dispatch-selection',
+        label: 'Send Selection to Agent',
+        icon: 'chat',
+        action: () => {
+          emit('dispatch-selection', { excerpt: selectedText, mode: 'modal' });
+        },
+      },
+      {
+        id: 'sf-ed-copy-selection',
+        label: 'Copy Selection',
+        icon: 'copy',
+        action: () => copyTextWithToast(selectedText, 'selection', app.addToast),
+      }
+    );
+  }
+
+  if (props.commentsEnabled) {
+    items.push({
+      id: 'sf-ed-new-comment',
+      label: 'New Comment Card',
+      icon: 'chat',
+      separatorBefore: items.length > 0,
+      action: () => openDraftComment(null),
+    });
+  }
+
+  items.push(
+    {
+      id: 'sf-ed-insert-canvas',
+      label: 'Insert Inline Canvas',
+      icon: 'plus',
+      separatorBefore: items.length > 0,
+      action: () => insertInlineCanvas(),
+    },
+    {
+      id: 'sf-ed-insert-mermaid',
+      label: 'Insert Mermaid Diagram',
+      icon: 'plus',
+      action: () => insertMermaidDiagram(),
+    },
+    {
+      id: 'sf-ed-insert-table',
+      label: 'Insert Markdown Table',
+      icon: 'plus',
+      action: () => insertMarkdownTable(),
+    },
+    {
+      id: 'sf-ed-insert-heading',
+      label: 'Insert Heading (H2)',
+      icon: 'edit',
+      action: () => editorRef.value?.insertMarkdownHelper('h2'),
+    },
+    {
+      id: 'sf-ed-insert-task',
+      label: 'Insert Checklist Item',
+      icon: 'check',
+      action: () => editorRef.value?.insertMarkdownHelper('task'),
+    },
+    {
+      id: 'sf-ed-toggle-raw',
+      label: props.rawSourceMode ? 'Switch to Live Editor' : 'View Raw Markdown',
+      icon: 'code',
+      separatorBefore: true,
+      action: () => emit('toggle-raw-mode'),
+    },
+    {
+      id: 'sf-ed-history',
+      label: 'Version History',
+      icon: 'info',
+      action: () => emit('open-history'),
+    },
+    {
+      id: 'sf-ed-toggle-context',
+      label: props.isContextView ? 'Back to Spec Note' : 'Open Twin .context',
+      icon: 'split',
+      action: () => emit('toggle-context'),
+    },
+    {
+      id: 'sf-ed-explore',
+      label: 'Explore Spec with Agents',
+      icon: 'play',
+      action: () => emit('run-explore'),
+    }
+  );
+
+  openContextMenu(ev, {
+    title: props.title || 'Spec Editor',
+    subtitle: selectedText ? `${selectedText.length} chars selected · Shift+Right-click for browser menu` : 'Shift+Right-click for browser menu',
+    items,
+  });
+}
+
+function openCommentContextMenu(ev: MouseEvent, cm: SpecFlowCommentCard) {
+  const threadText = cm.messages.map((m) => `${m.role === 'user' ? 'User' : cm.agent_name}: ${m.text}`).join('\n');
+  const items: ContextMenuItem[] = [
+    {
+      id: 'sf-cm-focus',
+      label: 'Focus Anchor in Spec',
+      icon: 'open',
+      action: () => emit('select-comment', cm.id),
+    },
+    {
+      id: 'sf-cm-fullscreen',
+      label: 'Expand Full-Screen Chat',
+      icon: 'external',
+      action: () => emit('open-comment-fullscreen', cm.id),
+    },
+  ];
+  if (cm.anchor.quote_exact) {
+    items.push({
+      id: 'sf-cm-copy-quote',
+      label: 'Copy Anchored Quote',
+      icon: 'quote',
+      separatorBefore: true,
+      action: () => copyTextWithToast(cm.anchor.quote_exact || '', 'quote', app.addToast),
+    });
+  }
+  items.push(
+    {
+      id: 'sf-cm-copy-thread',
+      label: 'Copy Comment Thread',
+      icon: 'copy',
+      separatorBefore: !cm.anchor.quote_exact,
+      action: () => copyTextWithToast(threadText, 'comment thread', app.addToast),
+    },
+    {
+      id: 'sf-cm-close',
+      label: 'Close Card Manually',
+      icon: 'close',
+      danger: true,
+      separatorBefore: true,
+      action: () => emit('close-comment-manual', cm.id),
+    }
+  );
+  openContextMenu(ev, {
+    title: cm.agent_name,
+    subtitle: cm.anchor.quote_exact ? `"${cm.anchor_label}"` : 'General note',
+    items,
+  });
+}
+
 defineExpose({
   openGeneralComment: () => openDraftComment(null),
   insertInlineCanvas,
   insertMermaidDiagram,
+  insertMarkdownTable,
 });
 </script>
 
 <template>
-  <section class="sf-editor-pane" @click="handleSurfaceClick">
+  <section class="sf-editor-pane" @click="handleSurfaceClick" @contextmenu="openEditorContextMenu">
     <div
       class="sf-notepad-grid"
       :class="{ 'sf-notepad-grid--centered': openComments.length === 0 && !newCommentDraft }"
@@ -257,6 +449,7 @@ defineExpose({
             'sf-cm-card--active': activeCommentId === cm.id,
           }"
           @click="emit('select-comment', cm.id)"
+          @contextmenu.prevent.stop="openCommentContextMenu($event, cm)"
         >
           <div class="sf-cm-head">
             <div class="sf-cm-head-l">

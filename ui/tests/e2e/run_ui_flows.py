@@ -2095,6 +2095,149 @@ def test_24_markdown_table_rendering(page: Page, h: FlowHarness) -> None:
     h.assert_no_runtime_errors("markdown_table_rendering")
 
 
+def test_25_nested_folders_notes_and_canvases(page: Page, h: FlowHarness) -> None:
+    """Multi-layered nested folders work for both notes and canvas boards in SpecFlow and ProjectsView."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    # 1. Create top-level folder 'LayerOne' in SpecFlow
+    page.locator("button[title='New Folder']").first.click()
+    modal = page.locator(".sf-modal").first
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.locator("input.sf-input").fill("LayerOne")
+    modal.get_by_role("button", name="Create").click()
+    expect(modal).not_to_be_visible(timeout=5_000)
+
+    layer1 = page.locator(".sf-tree-row--folder", has_text="LayerOne").first
+    expect(layer1).to_be_visible(timeout=5_000)
+
+    # 2. Right-click LayerOne -> New Subfolder Here -> 'LayerTwo' (2nd folder layer)
+    layer1.click(button="right")
+    page.get_by_role("menuitem", name="New Subfolder Here").first.click()
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.locator("input.sf-input").fill("LayerTwo")
+    modal.get_by_role("button", name="Create").click()
+    expect(modal).not_to_be_visible(timeout=5_000)
+
+    layer2 = page.locator(".sf-tree-row--folder", has_text="LayerTwo").first
+    expect(layer2).to_be_visible(timeout=5_000)
+
+    # Verify LayerTwo is visibly indented deeper than LayerOne
+    pad1 = float(layer1.evaluate("el => parseFloat(getComputedStyle(el).paddingLeft)"))
+    pad2 = float(layer2.evaluate("el => parseFloat(getComputedStyle(el).paddingLeft)"))
+    assert pad2 > pad1, f"Expected nested LayerTwo padding ({pad2}) > LayerOne padding ({pad1})"
+
+    # 3. Create both a Canvas Board and a Note inside LayerOne/LayerTwo
+    layer2.click(button="right")
+    page.get_by_role("menuitem", name="New Canvas Board Here").first.click()
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.locator("input.sf-input").fill("DeepBoard")
+    modal.get_by_role("button", name="Create").click()
+    expect(modal).not_to_be_visible(timeout=5_000)
+    expect(page.locator(".sf-tree-row--file", has_text="DeepBoard").first).to_be_visible(timeout=5_000)
+
+    layer2.click(button="right")
+    page.get_by_role("menuitem", name="New Note Here").first.click()
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.locator("input.sf-input").fill("DeepSpec")
+    modal.get_by_role("button", name="Create").click()
+    expect(modal).not_to_be_visible(timeout=5_000)
+    expect(page.locator(".sf-tree-row--file", has_text="DeepSpec").first).to_be_visible(timeout=5_000)
+
+    # 4. In ProjectsView (/projects), right-click LayerOne -> New Subfolder Here -> 'SubCanvasDir'
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+    proj_l1 = page.locator(".tree-row", has_text="LayerOne").first
+    expect(proj_l1).to_be_visible(timeout=5_000)
+    proj_l1.click(button="right")
+    page.get_by_role("menuitem", name="New Subfolder Here").first.click()
+    create_input = page.locator(".vault-create-input").first
+    expect(create_input).to_be_visible(timeout=5_000)
+    create_input.fill("SubCanvasDir")
+    create_input.press("Enter")
+
+    sub_dir = page.locator(".tree-row", has_text="SubCanvasDir").first
+    expect(sub_dir).to_be_visible(timeout=5_000)
+    sub_dir.click(button="right")
+    page.get_by_role("menuitem", name="New Canvas Board Here").first.click()
+    expect(create_input).to_be_visible(timeout=5_000)
+    create_input.fill("ArchCanvas")
+    create_input.press("Enter")
+    expect(page.locator(".tree-row", has_text="ArchCanvas").first).to_be_visible(timeout=5_000)
+
+    h.assert_no_runtime_errors("nested_folders_notes_and_canvases")
+
+
+def test_26_specflow_right_click_context_menus(page: Page, h: FlowHarness) -> None:
+    """SpecFlow supports right-click context menus across sidebar background, entries, editor, and topbar."""
+    h.goto_hash(page, "/specflow")
+    tree = page.locator(".sf-tree-scroll").first
+    expect(tree).to_be_visible(timeout=8_000)
+
+    # 1. Right-click empty space in SpecFlow sidebar tree -> create a spec via context menu
+    tree_box = tree.bounding_box()
+    assert tree_box is not None and tree_box["height"] > 40
+    page.mouse.click(
+        tree_box["x"] + tree_box["width"] * 0.5,
+        tree_box["y"] + tree_box["height"] - 10,
+        button="right",
+    )
+    menu = page.locator(".ae-ctx-menu[role='menu']").first
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="New Spec Note")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="New Spatial Canvas Board")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="New Folder")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Refresh Tree")).to_be_visible()
+    menu.get_by_role("menuitem", name="New Spec Note").click()
+
+    modal_input = page.locator(".sf-modal input[type='text']").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("CtxMenuSpec")
+    page.locator(".sf-modal button[type='submit']").first.click()
+
+    spec_row = page.locator(".sf-tree-row--file", has_text="CtxMenuSpec").first
+    expect(spec_row).to_be_visible(timeout=8_000)
+
+    # 2. Right-click the spec row -> verify rich actions & Duplicate Spec
+    spec_row.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="Open Twin .context")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Version History")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Copy Path")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Delete Spec")).to_be_visible()
+    menu.get_by_role("menuitem", name="Duplicate Spec").click()
+
+    dup_row = page.locator(".sf-tree-row--file", has_text="CtxMenuSpec Copy").first
+    expect(dup_row).to_be_visible(timeout=8_000)
+
+    # 3. Right-click the SpecFlow document editor surface -> insert a Markdown table & open twin .context
+    editor_pane = page.locator(".sf-editor-pane").first
+    expect(editor_pane).to_be_visible(timeout=5_000)
+    editor_pane.locator(".sf-doc-title").first.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="Insert Inline Canvas")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Insert Mermaid Diagram")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Insert Markdown Table")).to_be_visible()
+    menu.get_by_role("menuitem", name="Insert Markdown Table").click()
+    expect(page.locator(".cm-obs-table-card table").first).to_be_visible(timeout=8_000)
+
+    editor_pane.locator(".sf-doc-title").first.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    menu.get_by_role("menuitem", name="Open Twin .context").click()
+    expect(page.get_by_role("tab", name="Context")).to_have_attribute("aria-selected", "true", timeout=5_000)
+
+    # 4. Right-click the SpecFlow topbar -> verify topbar context menu & Escape dismissal
+    page.locator(".sf-topbar .sf-crumb").first.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="Back to Note")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Version History")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Ship & Archive as Contract")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden(timeout=3_000)
+
+    h.assert_no_runtime_errors("specflow_right_click_context_menus")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -2120,6 +2263,8 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("22_mermaid_diagram_rendering", test_22_mermaid_diagram_rendering),
     ("23_safe_note_and_folder_deletion", test_23_safe_note_and_folder_deletion),
     ("24_markdown_table_rendering", test_24_markdown_table_rendering),
+    ("25_nested_folders_notes_and_canvases", test_25_nested_folders_notes_and_canvases),
+    ("26_specflow_right_click_context_menus", test_26_specflow_right_click_context_menus),
 ]
 
 
