@@ -10,8 +10,6 @@ import {
   formatRelativeAgeShort,
 } from '@/utils/sessionTiming';
 import {
-  NEAR_BOTTOM_PX,
-  REPIN_BOTTOM_PX,
   sessionScrollStore,
   shouldAutoScrollOnUpdate,
   shouldIgnoreProgrammaticScrollEvent,
@@ -51,6 +49,7 @@ import {
 } from '@/utils/chatDraftGate';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import { compareSessionStatus } from '@/utils/sessionOrder';
+import { nextNearBottomState } from '@/utils/chatScroll';
 import {
   canStartRecall,
   clampRecallCursor,
@@ -3067,6 +3066,14 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
 
 let lastStreamScrollTop = 0;
 let streamPeakScrollTop = 0;
+/**
+ * Viewport height as of the last scroll event.
+ *
+ * Carried so a scroll event caused by the viewport changing size can be told apart from the
+ * reader scrolling — see `nextNearBottomState`. Without it, growing the composer by one line
+ * unpinned the chat and raised the jump-to-bottom pill.
+ */
+let lastStreamClientHeight = 0;
 let programmaticScrollTargetTop: number | null = null;
 let userScrolledUpAt = 0;
 let ignoreProgrammaticScrollUntil = 0;
@@ -3356,42 +3363,38 @@ function onStreamScroll() {
     return;
   }
 
-  const movedDown = top > lastStreamScrollTop + 0.5;
-  if (top > streamPeakScrollTop) {
-    streamPeakScrollTop = top;
-  }
-  const movedUp =
-    top < streamPeakScrollTop - 2 || (isStreamTouching && streamTouchDraggedUp);
-  lastStreamScrollTop = top;
+  const next = nextNearBottomState({
+    scrollTop: top,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+    prevScrollTop: lastStreamScrollTop,
+    prevClientHeight: lastStreamClientHeight,
+    peakScrollTop: streamPeakScrollTop,
+    wasNearBottom: isUserNearBottom.value,
+    isTouching: isStreamTouching,
+    touchDraggedUp: streamTouchDraggedUp,
+    scrolledUpAtMs: userScrolledUpAt,
+    nowMs: Date.now(),
+  });
 
-  if (movedUp && dist > 2) {
-    isUserNearBottom.value = false;
-    userScrolledUpAt = Date.now();
+  lastStreamScrollTop = top;
+  lastStreamClientHeight = el.clientHeight;
+  streamPeakScrollTop = next.peakScrollTop;
+  userScrolledUpAt = next.scrolledUpAtMs;
+  isUserNearBottom.value = next.nearBottom;
+
+  // A resize carries no intent, so it must not save a position or clear the unseen badge.
+  if (next.viewportResized) return;
+
+  if (next.sawScrollUp) {
     if (key) {
       saveCurrentSessionScroll(key);
     }
     return;
   }
 
-  const recentlyScrolledUp = Date.now() - userScrolledUpAt < 400;
-  let near: boolean;
-  if (isUserNearBottom.value) {
-    near = !recentlyScrolledUp && !streamTouchDraggedUp && dist <= NEAR_BOTTOM_PX;
-  } else {
-    // Once unpinned, require intentionally returning all the way to the bottom edge before re-pinning
-    near =
-      !streamTouchDraggedUp &&
-      ((movedDown && dist <= 8) || (!recentlyScrolledUp && dist <= REPIN_BOTTOM_PX));
-  }
-  isUserNearBottom.value = near;
-  if (near) {
-    streamPeakScrollTop = top;
-    if (movedDown && dist <= 8) {
-      userScrolledUpAt = 0;
-    }
-    if (unseenMessagesCount.value > 0) {
-      unseenMessagesCount.value = 0;
-    }
+  if (next.nearBottom && unseenMessagesCount.value > 0) {
+    unseenMessagesCount.value = 0;
   }
   if (key) {
     saveCurrentSessionScroll(key);
@@ -3399,7 +3402,7 @@ function onStreamScroll() {
   // Auto-load older paginated history smoothly as the user scrolls near the top
   if (
     top < 110 &&
-    !near &&
+    !next.nearBottom &&
     activeTranscriptPagination.value.hasMore &&
     !activeTranscriptPagination.value.loading &&
     !isSessionTranscriptLoading.value
