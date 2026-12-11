@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
@@ -625,6 +625,7 @@ const allTeamInteractivePrompts = computed(() =>
 );
 
 watch(selectedAgent, (ag) => {
+  if (!isSpecFlowActive) return;
   if (ag) {
     selectedAgentId.value = ag.entity_id;
     void sf.refreshAgentTranscript(ag.entity_id);
@@ -646,7 +647,10 @@ function isNonEditorInput(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
+let isSpecFlowActive = true;
+
 function handleKeydown(ev: KeyboardEvent) {
+  if (!isSpecFlowActive) return;
   const isMod = ev.metaKey || ev.ctrlKey;
   if (isMod && ev.key.toLowerCase() === 'k') {
     ev.preventDefault();
@@ -715,6 +719,7 @@ async function handleRedoActive() {
 }
 
 onMounted(async () => {
+  isSpecFlowActive = true;
   window.addEventListener('keydown', handleKeydown);
   await sf.loadProject();
   sf.startBackgroundSync();
@@ -723,7 +728,24 @@ onMounted(async () => {
   }
 });
 
+onActivated(() => {
+  isSpecFlowActive = true;
+  sf.startBackgroundSync();
+  void sf.refreshNotesTree();
+  if (selectedAgent.value) {
+    void sf.refreshAgentTranscript(selectedAgent.value.entity_id);
+  }
+});
+
+onDeactivated(() => {
+  isSpecFlowActive = false;
+  sf.stopBackgroundSync();
+  void sf.flushActiveContent();
+  void sf.flushActiveContext();
+});
+
 onUnmounted(() => {
+  isSpecFlowActive = false;
   window.removeEventListener('keydown', handleKeydown);
   sf.stopBackgroundSync();
   void sf.flushActiveContent();

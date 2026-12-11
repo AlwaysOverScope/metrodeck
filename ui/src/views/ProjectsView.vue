@@ -2831,6 +2831,7 @@ async function copyActiveFilePath() {
 }
 
 function handleGlobalKeydown(e: KeyboardEvent) {
+  if (!stageRef.value?.isConnected) return;
   const isMod = e.metaKey || e.ctrlKey;
   const activeEl = document.activeElement as HTMLElement | null;
   if (
@@ -3276,6 +3277,7 @@ onMounted(() => {
 
 onActivated(() => {
   startNotesTimers();
+  void refreshVault(activeNotePath.value || undefined);
   void pollExternalDiskEdits();
 });
 

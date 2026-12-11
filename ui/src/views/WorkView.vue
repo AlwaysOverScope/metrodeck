@@ -2489,6 +2489,7 @@ async function prefetchSessionPreviews() {
 watch(
   () => sessions.value.map((s) => s.entityId).filter(Boolean).join(','),
   () => {
+    if (!isWorkViewActive.value) return;
     void prefetchSessionPreviews();
   },
   { immediate: true }
@@ -3628,7 +3629,7 @@ watch(
       .join(','),
   ] as const,
   ([projId, idsStr], prev) => {
-    if (!projId || !idsStr) return;
+    if (!isWorkViewActive.value || !projId || !idsStr) return;
     const prevProjId = prev?.[0];
     const ids = idsStr.split(',').filter(Boolean);
     if (projId !== prevProjId) {
@@ -3655,7 +3656,7 @@ watch(
       }
       qaFreeAnswer.value = '';
     }
-    if (mode === 'chat' && typeof entityId === 'string') {
+    if (isWorkViewActive.value && mode === 'chat' && typeof entityId === 'string') {
       hydratePrefetchedTranscript(entityId);
       if (switchedTarget && selectedKey.value) {
         requestSessionScrollRestore(selectedKey.value);
@@ -3729,6 +3730,7 @@ const isWorkspaceHydrating = computed(
 watch(
   () => [settings.serverUrl, app.syncState] as const,
   ([, nextSync], [, prevSync]) => {
+    if (!isWorkViewActive.value) return;
     const entityId = activeSession.value?.entityId;
     if (
       workMode.value === 'chat' &&
@@ -3745,6 +3747,7 @@ watch(
 watch(
   () => app.outbox.length,
   (nextLen, prevLen) => {
+    if (!isWorkViewActive.value) return;
     const entityId = activeSession.value?.entityId;
     if (
       typeof prevLen === 'number' &&
@@ -3845,6 +3848,7 @@ watch(
     const prevId = prev?.[0];
     const prevStatus = prev?.[1];
     if (
+      isWorkViewActive.value &&
       entityId &&
       entityId === prevId &&
       prevStatus === 'working' &&
@@ -3931,7 +3935,7 @@ watch(
         }
       }
     }
-    if (workMode.value === 'chat' && entityId && !isClientOffline()) {
+    if (isWorkViewActive.value && workMode.value === 'chat' && entityId && !isClientOffline()) {
       void fetchLiveTranscript(entityId, false);
     }
   }
@@ -4783,10 +4787,10 @@ watch(
       clearTimeout(switchFetchTimer);
       switchFetchTimer = null;
     }
-    if (!entityId || workMode.value !== 'chat' || isClientOffline()) return;
+    if (!isWorkViewActive.value || !entityId || workMode.value !== 'chat' || isClientOffline()) return;
     switchFetchTimer = setTimeout(() => {
       switchFetchTimer = null;
-      if (activeSession.value?.entityId !== entityId) return;
+      if (!isWorkViewActive.value || activeSession.value?.entityId !== entityId) return;
       void fetchLiveTranscript(entityId, false);
     }, 90);
   }
@@ -4800,6 +4804,7 @@ onUnmounted(() => {
 });
 
 function handleWorkResumeSync() {
+  if (!isWorkViewActive.value) return;
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   if (isClientOffline()) return;
   void app.refreshAll(true);
@@ -4873,6 +4878,22 @@ onActivated(() => {
     void loadDraftIntoComposer(selectedKey.value);
   }
   void refreshWorkspaceTerminals();
+  const activeIds = sessions.value
+    .map((s) => s.entityId)
+    .filter((id): id is string => Boolean(id));
+  if (activeIds.length > 0) {
+    void ensureProjectTmuxSessions(activeIds);
+    void prefetchSessionPreviews();
+  }
+  const entityId = activeSession.value?.entityId;
+  if (entityId) {
+    // Silently catch up any messages/activity that arrived while viewing Settings/other tabs,
+    // without clearing the kept-alive transcript cache or flashing a loading state.
+    if (workMode.value === 'chat') {
+      void fetchLiveTranscript(entityId, false);
+    }
+    void fetchBackgroundActivity(entityId);
+  }
   scheduleTranscriptPoll();
   if (
     selectedKey.value &&
@@ -4889,6 +4910,10 @@ onDeactivated(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
   cancelBottomSettle();
+  if (switchFetchTimer) {
+    clearTimeout(switchFetchTimer);
+    switchFetchTimer = null;
+  }
   isStreamTouching = false;
   streamTouchDraggedUp = false;
   isWorkViewActive.value = false;
@@ -4898,6 +4923,8 @@ onDeactivated(() => {
   hotkeyHeld.value = false;
   stopRailResize();
   clearTranscriptPoll();
+  activeTranscriptAbort?.abort();
+  activeTranscriptAbort = null;
 });
 
 onUnmounted(() => {
@@ -5637,6 +5664,7 @@ watch(
       .map((a) => `${a.entity_id}:${a.updated_at}`)
       .join(','),
   () => {
+    if (!isWorkViewActive.value) return;
     for (const a of app.agents) {
       if (mapEntityStatusToClawtree(a.status) !== 'waiting_on_subagents') continue;
       const key = `${a.entity_id}:${a.updated_at}`;
@@ -5676,7 +5704,7 @@ function openSubagentSession(subagentId: string) {
 watch(
   () => [activeSession.value?.entityId, activeSession.value?.status] as const,
   ([entityId, status], prev) => {
-    if (!entityId) return;
+    if (!isWorkViewActive.value || !entityId) return;
     const prevId = prev?.[0];
     const prevStatus = prev?.[1];
     if (
@@ -9346,6 +9374,7 @@ async function refreshProjectGitStatus() {
 watch(
   () => [activeProject.value?.id, activeProject.value?.workspace_seed],
   () => {
+    if (!isWorkViewActive.value) return;
     void refreshProjectGitStatus();
   },
   { immediate: true }
