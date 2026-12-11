@@ -542,7 +542,11 @@ fn collect_daemon_candidate_urls(infra: &ManagedInfraSpec) -> Vec<String> {
     // 2. Fallback: standalone Core Daemon infra specs whose primary endpoints point directly at :8420.
     for ep in &infra.endpoints {
         let u = ep.url.trim().trim_end_matches('/').to_string();
-        if u.is_empty() || u.contains("127.0.0.1") || u.contains("localhost") {
+        if u.is_empty()
+            || u.contains("127.0.0.1")
+            || u.contains("localhost")
+            || crate::infra_registry::is_likely_virtual_bridge_url(&u)
+        {
             continue;
         }
         cands.push((20 + ep.priority as u16, u));
@@ -551,6 +555,7 @@ fn collect_daemon_candidate_urls(infra: &ManagedInfraSpec) -> Vec<String> {
     if !primary.is_empty()
         && !primary.contains("127.0.0.1")
         && !primary.contains("localhost")
+        && !crate::infra_registry::is_likely_virtual_bridge_url(&primary)
         && !cands.iter().any(|(_, u)| u == &primary)
     {
         cands.push((35, primary));

@@ -1754,6 +1754,8 @@ export class AeApiClient {
   ): Promise<{
     ok: boolean;
     infra: ManagedInfraSpec;
+    probed_endpoint?: string | null;
+    probe_error?: string | null;
     info?: Record<string, unknown>;
     telemetry?: Record<string, unknown>;
     daemon_version?: string;
