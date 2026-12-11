@@ -4,7 +4,19 @@ import { useAppStore } from '@/stores/app';
 import { useSpecFlowStore } from '@/stores/specflow';
 import AeBrandLogo from '@/components/AeBrandLogo.vue';
 import SfStatusIcon from './SfStatusIcon.vue';
-import type { NoteTreeEntry } from '@/types/protocol';
+import type { NoteTreeEntry, AgentSessionSpec } from '@/types/protocol';
+import type { SpecFlowStatus } from '@/types/specflow';
+import {
+  copyTextWithToast,
+  openContextMenu,
+  type ContextMenuItem,
+} from '@/composables/useContextMenu';
+import {
+  buildNestedFolderTree,
+  flattenVisibleFolderTree,
+  isInvalidFolderDropTarget,
+  type FolderTreeNode,
+} from '@/utils/folderTree';
 
 const props = defineProps<{
   mode: 'specs' | 'agents';
@@ -22,6 +34,11 @@ const emit = defineEmits<{
   (e: 'open-new-note', folder: string | null): void;
   (e: 'open-new-board', folder: string | null): void;
   (e: 'open-new-folder', parentFolder: string | null): void;
+  (e: 'move-entry', entry: NoteTreeEntry): void;
+  (e: 'delete-entry', entry: NoteTreeEntry): void;
+  (e: 'duplicate-entry', entry: NoteTreeEntry): void;
+  (e: 'explore-entry', relPath: string): void;
+  (e: 'history-entry', relPath: string): void;
   (e: 'open-new-agent'): void;
   (e: 'toggle-drawer', drawer: 'inbox' | 'contracts' | 'memory' | 'routing'): void;
 }>();
@@ -31,7 +48,8 @@ const sf = useSpecFlowStore();
 
 const sidebarWidth = ref<number>(loadSidebarWidth());
 const draggingSpecPath = ref<string | null>(null);
-const dragOverFolder = ref<string | null>(null);
+const draggingKind = ref<'file' | 'folder' | null>(null);
+const dragOverFolder = ref<string | null>(null); // '' = vault root, 'a/b' = folder
 const permDropdownOpen = ref(false);
 const permWrapEl = ref<HTMLElement | null>(null);
 const busyPermKey = ref<string | null>(null);
@@ -95,12 +113,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onDocKeydown);
 });
 
-interface TreeNode {
-  entry: NoteTreeEntry;
-  depth: number;
-  isFolder: boolean;
-  children: TreeNode[];
-}
+type TreeNode = FolderTreeNode<NoteTreeEntry>;
 
 const treeNodes = computed<TreeNode[]>(() => {
   const archived = new Set(
@@ -113,54 +126,12 @@ const treeNodes = computed<TreeNode[]>(() => {
       e.kind === 'folder' ||
       (!sf.isContextPath(e.rel_path) && !archived.has(e.rel_path))
   );
-  const map = new Map<string, TreeNode>();
-  const roots: TreeNode[] = [];
-
-  // Ensure folders appear before files
-  const sorted = [...visible].sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
-    return a.rel_path.localeCompare(b.rel_path);
-  });
-
-  for (const entry of sorted) {
-    const parts = entry.rel_path.split('/');
-    const node: TreeNode = {
-      entry,
-      depth: parts.length - 1,
-      isFolder: entry.kind === 'folder',
-      children: [],
-    };
-    map.set(entry.rel_path, node);
-  }
-
-  for (const node of map.values()) {
-    const parts = node.entry.rel_path.split('/');
-    if (parts.length === 1) {
-      roots.push(node);
-    } else {
-      const parentPath = parts.slice(0, -1).join('/');
-      const parent = map.get(parentPath);
-      if (parent) parent.children.push(node);
-      else roots.push(node);
-    }
-  }
-
-  return roots;
+  return buildNestedFolderTree(visible);
 });
 
-const flattenedTree = computed<TreeNode[]>(() => {
-  const out: TreeNode[] = [];
-  const walk = (nodes: TreeNode[]) => {
-    for (const n of nodes) {
-      out.push(n);
-      if (n.isFolder && !sf.collapsedFolders[n.entry.rel_path]) {
-        walk(n.children);
-      }
-    }
-  };
-  walk(treeNodes.value);
-  return out;
-});
+const flattenedTree = computed<TreeNode[]>(() =>
+  flattenVisibleFolderTree(treeNodes.value, (relPath) => Boolean(sf.collapsedFolders[relPath]))
+);
 
 const pendingInteractiveList = computed(() =>
   sf.projectAgents
@@ -248,13 +219,20 @@ function handleProjectChange(ev: Event) {
   app.setActiveProject(val || null);
 }
 
-function onDragStartSpec(relPath: string, ev: DragEvent) {
-  draggingSpecPath.value = relPath;
-  ev.dataTransfer?.setData('text/plain', relPath);
+function onDragStartEntry(entry: NoteTreeEntry, ev: DragEvent) {
+  draggingSpecPath.value = entry.rel_path;
+  draggingKind.value = entry.kind === 'folder' ? 'folder' : 'file';
+  if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = 'move';
+    ev.dataTransfer.setData('text/plain', entry.rel_path);
+  }
 }
 
 function onDragOverFolder(folderPath: string, ev: DragEvent) {
-  if (!draggingSpecPath.value) return;
+  if (!draggingSpecPath.value || !draggingKind.value) return;
+  if (isInvalidFolderDropTarget(draggingSpecPath.value, draggingKind.value, folderPath)) {
+    return;
+  }
   ev.preventDefault();
   dragOverFolder.value = folderPath;
 }
@@ -262,17 +240,246 @@ function onDragOverFolder(folderPath: string, ev: DragEvent) {
 async function onDropOnFolder(folderPath: string, ev: DragEvent) {
   ev.preventDefault();
   const src = draggingSpecPath.value || ev.dataTransfer?.getData('text/plain');
+  const kind = draggingKind.value ?? 'file';
   draggingSpecPath.value = null;
+  draggingKind.value = null;
   dragOverFolder.value = null;
   if (!src) return;
-  const currentParent = src.includes('/') ? src.slice(0, src.lastIndexOf('/')) : '';
-  if (currentParent === folderPath) return;
+  if (isInvalidFolderDropTarget(src, kind, folderPath)) return;
   await sf.moveSpecToFolder(src, folderPath);
 }
 
 function onDragEnd() {
   draggingSpecPath.value = null;
+  draggingKind.value = null;
   dragOverFolder.value = null;
+}
+
+function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
+  const isFolder = entry.kind === 'folder';
+  const items: ContextMenuItem[] = [];
+  if (isFolder) {
+    const collapsed = Boolean(sf.collapsedFolders[entry.rel_path]);
+    items.push(
+      {
+        id: 'sf-toggle-folder',
+        label: collapsed ? 'Expand Folder' : 'Collapse Folder',
+        icon: 'folder',
+        action: () => toggleFolder(entry.rel_path),
+      },
+      {
+        id: 'sf-new-note-here',
+        label: 'New Note Here',
+        icon: 'plus',
+        separatorBefore: true,
+        action: () => {
+          sf.collapsedFolders[entry.rel_path] = false;
+          emit('open-new-note', entry.rel_path);
+        },
+      },
+      {
+        id: 'sf-new-board-here',
+        label: 'New Canvas Board Here',
+        icon: 'plus',
+        action: () => {
+          sf.collapsedFolders[entry.rel_path] = false;
+          emit('open-new-board', entry.rel_path);
+        },
+      },
+      {
+        id: 'sf-new-subfolder-here',
+        label: 'New Subfolder Here',
+        icon: 'folder',
+        action: () => {
+          sf.collapsedFolders[entry.rel_path] = false;
+          emit('open-new-folder', entry.rel_path);
+        },
+      },
+      {
+        id: 'sf-move-folder',
+        label: 'Move Folder…',
+        icon: 'folder',
+        separatorBefore: true,
+        action: () => emit('move-entry', entry),
+      },
+      {
+        id: 'sf-copy-folder-path',
+        label: 'Copy Path',
+        icon: 'copy',
+        action: () => copyTextWithToast(entry.rel_path, 'folder path', app.addToast),
+      },
+      {
+        id: 'sf-delete-folder',
+        label: 'Delete Folder',
+        icon: 'trash',
+        danger: true,
+        separatorBefore: true,
+        action: () => emit('delete-entry', entry),
+      }
+    );
+  } else {
+    const isBoard = sf.isBoardPath(entry.rel_path);
+    const currentStatus = sf.getSpecStatus(entry.rel_path);
+    const statusChoices: Array<{ id: SpecFlowStatus; label: string }> = [
+      { id: 'draft', label: 'Draft' },
+      { id: 'ready_review', label: 'Ready for Review' },
+      { id: 'completed', label: 'Completed' },
+    ];
+    items.push(
+      {
+        id: 'sf-open-entry',
+        label: isBoard ? 'Open Canvas Board' : 'Open Spec',
+        icon: 'open',
+        action: () => emit('select-spec', entry.rel_path),
+      },
+      {
+        id: 'sf-open-context',
+        label: 'Open Twin .context',
+        icon: 'code',
+        action: () => emit('select-spec-context', entry.rel_path),
+      },
+      {
+        id: 'sf-explore-entry',
+        label: 'Explore with Agents',
+        icon: 'play',
+        action: () => emit('explore-entry', entry.rel_path),
+      },
+      {
+        id: 'sf-history-entry',
+        label: 'Version History',
+        icon: 'info',
+        action: () => emit('history-entry', entry.rel_path),
+      },
+      {
+        id: 'sf-duplicate-entry',
+        label: isBoard ? 'Duplicate Board' : 'Duplicate Spec',
+        icon: 'copy',
+        separatorBefore: true,
+        action: () => emit('duplicate-entry', entry),
+      },
+      {
+        id: 'sf-move-entry',
+        label: 'Move to Folder…',
+        icon: 'folder',
+        action: () => emit('move-entry', entry),
+      },
+      {
+        id: 'sf-copy-entry-path',
+        label: 'Copy Path',
+        icon: 'copy',
+        action: () => copyTextWithToast(entry.rel_path, 'path', app.addToast),
+      },
+      ...statusChoices.map((st, idx) => ({
+        id: `sf-status-${st.id}`,
+        label: `Status: ${st.label}`,
+        icon: (currentStatus === st.id ? 'check' : 'edit') as 'check' | 'edit',
+        hint: currentStatus === st.id ? 'Current' : undefined,
+        separatorBefore: idx === 0,
+        action: () => sf.setSpecStatus(entry.rel_path, st.id),
+      })),
+      {
+        id: 'sf-delete-entry',
+        label: isBoard ? 'Delete Board' : 'Delete Spec',
+        icon: 'trash',
+        danger: true,
+        separatorBefore: true,
+        action: () => emit('delete-entry', entry),
+      }
+    );
+  }
+
+  openContextMenu(ev, {
+    title: isFolder ? entry.name : sf.displayNameForPath(entry.rel_path),
+    subtitle: entry.rel_path,
+    items,
+  });
+}
+
+function openTreeBackgroundMenu(ev: MouseEvent) {
+  const hasFolders = sf.notesTree.some((e) => e.kind === 'folder');
+  const items: ContextMenuItem[] = [
+    {
+      id: 'sf-bg-new-note',
+      label: 'New Spec Note',
+      icon: 'plus',
+      action: () => emit('open-new-note', null),
+    },
+    {
+      id: 'sf-bg-new-board',
+      label: 'New Spatial Canvas Board',
+      icon: 'plus',
+      action: () => emit('open-new-board', null),
+    },
+    {
+      id: 'sf-bg-new-folder',
+      label: 'New Folder',
+      icon: 'folder',
+      action: () => emit('open-new-folder', null),
+    },
+  ];
+  if (hasFolders) {
+    items.push(
+      {
+        id: 'sf-bg-expand-all',
+        label: 'Expand All Folders',
+        icon: 'folder',
+        separatorBefore: true,
+        action: () => sf.expandAllFolders(),
+      },
+      {
+        id: 'sf-bg-collapse-all',
+        label: 'Collapse All Folders',
+        icon: 'folder',
+        action: () => sf.collapseAllFolders(),
+      }
+    );
+  }
+  items.push({
+    id: 'sf-bg-refresh',
+    label: 'Refresh Tree',
+    icon: 'refresh',
+    separatorBefore: true,
+    action: () => sf.refreshNotesTree(),
+  });
+  openContextMenu(ev, {
+    title: 'Specs & Boards',
+    items,
+  });
+}
+
+function openTreeEntryByPath(ev: MouseEvent, relPath: string) {
+  const entry = sf.notesTree.find((e) => e.rel_path === relPath);
+  if (entry) {
+    openTreeEntryMenu(ev, entry);
+  }
+}
+
+function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
+  openContextMenu(ev, {
+    title: sf.agentDisplayName(agent),
+    subtitle: `${sf.getAgentMeta(agent.entity_id).domain} · ${agent.model || agent.runtime}`,
+    items: [
+      {
+        id: 'sf-agent-open-chat',
+        label: 'Open Agent Chat',
+        icon: 'chat',
+        action: () => emit('select-agent', agent.entity_id),
+      },
+      {
+        id: 'sf-agent-routing',
+        label: 'Configure Routing',
+        icon: 'settings',
+        action: () => emit('toggle-drawer', 'routing'),
+      },
+      {
+        id: 'sf-agent-copy-id',
+        label: 'Copy Agent ID',
+        icon: 'copy',
+        separatorBefore: true,
+        action: () => copyTextWithToast(agent.entity_id, 'agent ID', app.addToast),
+      },
+    ],
+  });
 }
 </script>
 
@@ -611,7 +818,13 @@ function onDragEnd() {
           </div>
         </div>
 
-        <div class="sf-tree-scroll">
+        <div
+          class="sf-tree-scroll"
+          :class="{ 'is-drop-root': draggingSpecPath !== null && dragOverFolder === '' }"
+          @contextmenu="openTreeBackgroundMenu"
+          @dragover="onDragOverFolder('', $event)"
+          @drop="onDropOnFolder('', $event)"
+        >
           <div v-if="sf.loadingTree && flattenedTree.length === 0" class="sf-sb-empty">
             Loading specs…
           </div>
@@ -624,9 +837,17 @@ function onDragEnd() {
             <div
               v-if="node.isFolder"
               class="sf-tree-row sf-tree-row--folder"
-              :class="{ 'is-drop-target': dragOverFolder === node.entry.rel_path }"
+              :class="{
+                'is-drop-target': dragOverFolder === node.entry.rel_path,
+                'is-dragging': draggingSpecPath === node.entry.rel_path,
+                'is-nested': node.depth > 0,
+              }"
               :style="{ paddingLeft: `${10 + node.depth * 14}px` }"
+              draggable="true"
               @click="toggleFolder(node.entry.rel_path)"
+              @contextmenu.prevent.stop="openTreeEntryMenu($event, node.entry)"
+              @dragstart.stop="onDragStartEntry(node.entry, $event)"
+              @dragend="onDragEnd"
               @dragover.stop="onDragOverFolder(node.entry.rel_path, $event)"
               @drop.stop="onDropOnFolder(node.entry.rel_path, $event)"
             >
@@ -669,10 +890,36 @@ function onDragEnd() {
               <button
                 type="button"
                 class="sf-tree-add"
+                title="New Subfolder inside folder"
+                aria-label="New Subfolder inside folder"
+                @click.stop="emit('open-new-folder', node.entry.rel_path)"
+              >
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M2.2 4.5C2.2 3.7 2.8 3.1 3.6 3.1H6.5L7.9 4.6H12.4C13.2 4.6 13.8 5.2 13.8 6V11.8C13.8 12.6 13.2 13.2 12.4 13.2H3.6C2.8 13.2 2.2 12.6 2.2 11.8V4.5Z"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                  />
+                  <path d="M8 7v3.6M6.2 8.8h3.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="sf-tree-add"
                 title="New Note inside folder"
+                aria-label="New Note inside folder"
                 @click.stop="emit('open-new-note', node.entry.rel_path)"
               >
                 +
+              </button>
+              <button
+                type="button"
+                class="sf-tree-add"
+                title="Folder actions"
+                aria-label="Folder actions"
+                @click.stop="openTreeEntryMenu($event, node.entry)"
+              >
+                ···
               </button>
             </div>
 
@@ -681,12 +928,19 @@ function onDragEnd() {
               v-else
               type="button"
               class="sf-tree-row sf-tree-row--file"
-              :class="{ 'is-active': sf.activeSpecPath === node.entry.rel_path }"
+              :class="{
+                'is-active': sf.activeSpecPath === node.entry.rel_path,
+                'is-dragging': draggingSpecPath === node.entry.rel_path,
+                'is-nested': node.depth > 0,
+              }"
               :style="{ paddingLeft: `${18 + node.depth * 14}px` }"
               draggable="true"
               @click="emit('select-spec', node.entry.rel_path)"
-              @dragstart="onDragStartSpec(node.entry.rel_path, $event)"
+              @contextmenu.prevent.stop="openTreeEntryMenu($event, node.entry)"
+              @dragstart.stop="onDragStartEntry(node.entry, $event)"
               @dragend="onDragEnd"
+              @dragover.stop="onDragOverFolder(node.parentFolder, $event)"
+              @drop.stop="onDropOnFolder(node.parentFolder, $event)"
             >
               <SfStatusIcon :status="sf.getSpecStatus(node.entry.rel_path)" :size="13" />
               <span class="sf-tree-label">{{ sf.displayNameForPath(node.entry.rel_path) }}</span>
@@ -731,6 +985,7 @@ function onDragEnd() {
               type="button"
               class="sf-team-agent-row"
               @click="emit('select-agent', entry.agent.entity_id)"
+              @contextmenu.prevent.stop="openAgentContextMenu($event, entry.agent)"
             >
               <SfStatusIcon :status="entry.status" :size="13" />
               <span class="sf-team-agent-name">{{ sf.agentDisplayName(entry.agent) }}</span>
@@ -750,6 +1005,7 @@ function onDragEnd() {
                 class="sf-team-spec-link"
                 :class="{ 'is-active': sf.activeSpecPath === sp }"
                 @click="emit('select-spec', sp)"
+                @contextmenu.prevent.stop="openTreeEntryByPath($event, sp)"
               >
                 <span class="sf-team-branch" />
                 <span class="sf-tree-label">{{ sf.displayNameForPath(sp) }}</span>
@@ -785,6 +1041,7 @@ function onDragEnd() {
           class="sf-agent-card"
           :class="{ 'is-active': props.selectedAgentId === ag.entity_id }"
           @click="emit('select-agent', ag.entity_id)"
+          @contextmenu.prevent.stop="openAgentContextMenu($event, ag)"
         >
           <div class="sf-agent-card__top">
             <SfStatusIcon :status="sf.getAgentStatus(ag)" :size="13" />
@@ -1336,6 +1593,16 @@ function onDragEnd() {
 .sf-tree-row--folder.is-drop-target {
   outline: 1.5px dashed var(--ae-accent-primary, #8b7dff);
   background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 12%, transparent);
+}
+
+.sf-tree-row.is-dragging {
+  opacity: 0.45;
+}
+
+.sf-tree-scroll.is-drop-root {
+  outline: 1.5px dashed color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 60%, transparent);
+  outline-offset: -3px;
+  border-radius: 8px;
 }
 
 .sf-tree-chev {
