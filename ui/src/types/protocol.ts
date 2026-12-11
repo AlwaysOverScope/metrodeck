@@ -2414,6 +2414,9 @@ export interface LinkAccountRequest {
   avatar_url?: string | null;
   integration_id?: string | null;
   access_token?: string | null;
+  refresh_token?: string | null;
+  id_token?: string | null;
+  expires_in?: number | null;
   oidc_issuer_url?: string | null;
   make_primary?: boolean;
 }

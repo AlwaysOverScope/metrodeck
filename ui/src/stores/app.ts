@@ -148,6 +148,11 @@ import {
 } from '@/services/authBroker';
 import { APP_VERSION } from '@/services/version';
 import { safeVsCodeUri } from '@/utils/urlSafety';
+import {
+  isPrimaryAccountSessionExpired,
+  isSessionExpiredSyncError,
+  isTransientAuthRefreshMiss,
+} from '@/utils/sessionExpiry';
 import { shouldRefreshDaemonBeforeDesktopUpdate } from '@/utils/updateAction';
 import {
   clearAllDeviceSessions,
@@ -379,6 +384,29 @@ export const useAppStore = defineStore('app', () => {
     baseUrl: settings.serverUrl,
     authToken: settings.authToken,
     onUnauthorized: refreshOidcAuthToken,
+    onAuthExpired: (path, payload) => {
+      // Storage sync 401 (`session_expired: true`) means Google Drive OAuth expired on the daemon,
+      // not the daemon bearer token — refresh accountProfile so `primaryAccountSessionExpired`
+      // immediately boots the user to Sign-In without disturbing the daemon connection.
+      if (path.startsWith('/api/v1/storage/') && payload?.session_expired === true) {
+        void refreshAccountProfile().catch(() => null);
+        return;
+      }
+      const devSess = loadDeviceSession(settings.serverUrl);
+      const hasUnexpiredDeviceSession = Boolean(
+        devSess && devSess.refreshExpiresAt > Date.now()
+      );
+      if (
+        !isTransientAuthRefreshMiss({
+          authExpired: true,
+          hasUnexpiredDeviceSession,
+          hasCloudRefreshToken: Boolean(cloudSession.value?.refreshToken),
+          lastCloudRefreshOutcome: getLastCloudRefreshOutcome(),
+        })
+      ) {
+        syncAuthExpired.value = true;
+      }
+    },
   }));
 
   // Core domain state
@@ -501,6 +529,9 @@ export const useAppStore = defineStore('app', () => {
   }
   const accountProfileRes = ref<AccountProfileResponse | null>(null);
   const accountProfile = computed(() => accountProfileRes.value?.profile ?? null);
+  const primaryAccountSessionExpired = computed(() =>
+    isPrimaryAccountSessionExpired(accountProfile.value)
+  );
   const lastAppliedProfileRevision = ref<number>(0);
   let applyingRemotePrefs = false;
   let localPrefsDirty = false;
@@ -966,13 +997,18 @@ export const useAppStore = defineStore('app', () => {
       }
       reconnectInSec.value = retrySec;
       syncError.value = errMsg ?? null;
-      // Avoid flashing a false "Sign in" banner when we still hold a refresh token and the
-      // refresh attempt has not been explicitly revoked (e.g. transient Doze/tunnel timeout).
-      const isTransientRefreshMiss =
-        Boolean(meta?.authExpired) &&
-        (Boolean(loadDeviceSession(settings.serverUrl)) ||
-          (Boolean(cloudSession.value?.refreshToken) &&
-            getLastCloudRefreshOutcome() !== 'revoked'));
+      // Avoid flashing a false "Sign in" banner only on genuine transient network/Doze hiccups
+      // or while a still-unexpired rotating device session is active.
+      const devSess = loadDeviceSession(settings.serverUrl);
+      const hasUnexpiredDeviceSession = Boolean(
+        devSess && devSess.refreshExpiresAt > Date.now()
+      );
+      const isTransientRefreshMiss = isTransientAuthRefreshMiss({
+        authExpired: Boolean(meta?.authExpired),
+        hasUnexpiredDeviceSession,
+        hasCloudRefreshToken: Boolean(cloudSession.value?.refreshToken),
+        lastCloudRefreshOutcome: getLastCloudRefreshOutcome(),
+      });
       syncAuthExpired.value = Boolean(meta?.authExpired) && !isTransientRefreshMiss;
     },
     onReconnectFailed: ({ consecutiveFailures, isAuthError }) => {
@@ -1292,6 +1328,10 @@ export const useAppStore = defineStore('app', () => {
             triggerHaptic('warning');
             sendMobileNotification(title, detail, 'agents', `auth-expired-${p.integration_id}`);
           }
+        }
+        if (ev.event_type === 'account.session_expired' || ev.event_type === 'account.profile_updated') {
+          void refreshAccountProfile();
+          void refreshStorageStatus();
         }
         if (ev.event_type === 'account.oauth_completed') {
           lastOAuthError.value = null;
@@ -2340,7 +2380,25 @@ export const useAppStore = defineStore('app', () => {
         );
       }
       await forceReconnect();
+      if (provider === 'google' && tokens.accessToken) {
+        // Push the fresh Google OAuth token bundle into the connected daemon's 0600 vault so
+        // homelab / local daemon Google Drive sync heals immediately and LWW-merges cloud state
+        // before pushing (preserving all synced projects, notes, and machines).
+        await api
+          .linkAccount({
+            provider: 'google',
+            email: email ?? null,
+            display_name: displayName ?? email ?? null,
+            access_token: tokens.accessToken,
+            refresh_token: tokens.refreshToken ?? null,
+            id_token: tokens.idToken ?? null,
+            expires_in: tokens.expiresIn ?? null,
+            make_primary: true,
+          })
+          .catch(() => null);
+      }
       await refreshAccountProfile().catch(() => null);
+      await refreshStorageStatus().catch(() => null);
       if (provider === 'google') {
         void syncFromGoogleDrive(true).catch(() => {});
       }
@@ -4679,18 +4737,26 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function syncStorageNow() {
-    const res = await api.syncStorageNow();
-    if (storageStatus.value) {
-      storageStatus.value = { ...storageStatus.value, config: res.config };
-    } else {
-      await refreshStorageStatus();
+    try {
+      const res = await api.syncStorageNow();
+      if (storageStatus.value) {
+        storageStatus.value = { ...storageStatus.value, config: res.config };
+      } else {
+        await refreshStorageStatus();
+      }
+      addToast(
+        'success',
+        'Portable state synced',
+        res.message ?? `Exported ${res.config.last_exported_files} secret-free files`
+      );
+      return res;
+    } catch (err) {
+      if (isSessionExpiredSyncError(err)) {
+        await refreshAccountProfile().catch(() => null);
+        await refreshStorageStatus().catch(() => null);
+      }
+      throw err;
     }
-    addToast(
-      'success',
-      'Portable state synced',
-      res.message ?? `Exported ${res.config.last_exported_files} secret-free files`
-    );
-    return res;
   }
 
   async function restoreStorage() {
@@ -6532,6 +6598,7 @@ export const useAppStore = defineStore('app', () => {
     reconnectInSec,
     syncError,
     syncAuthExpired,
+    primaryAccountSessionExpired,
     autoStartingLocalDaemon,
     loginModalRequested,
     requestLoginModal,

@@ -11,6 +11,7 @@ import type {
   SyncIdentityProvider,
 } from '@/types/protocol';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { createBrokerOAuthStartUrl } from '@/services/authBroker';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import { isTauriRuntime } from '@/services/tauriBridge';
 import AeBrandLogo from './AeBrandLogo.vue';
@@ -21,6 +22,7 @@ const isAndroid = isAndroidNativeApp();
 const props = defineProps<{
   open: boolean;
   dismissible?: boolean;
+  sessionExpired?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -66,7 +68,7 @@ const oauthForm = reactive({
 const isExistingAccountSignIn = ref(false);
 
 const canDismiss = computed(() =>
-  Boolean(props.dismissible || step.value === 'secrets' || step.value === 'ai')
+  Boolean(!props.sessionExpired && (props.dismissible || step.value === 'secrets' || step.value === 'ai'))
 );
 
 const bitwardenSecrets = computed(() =>
@@ -326,7 +328,10 @@ async function handleOAuthCompleted() {
   syncingPostSignIn.value = true;
   localError.value = null;
   try {
-    await app.syncSetupBundleNow(true).catch(() => {});
+    // Always pull & refresh remote account/storage/workspace state FIRST on sign-in / relog
+    // before pushing any local preferences, so relogging never overwrites synced data.
+    await app.refreshAccountProfile().catch(() => null);
+    await app.refreshStorageStatus().catch(() => null);
     await app.refreshAll(true).catch(() => {});
     await app.refreshBitwardenStatus().catch(() => null);
     await app.refreshDefaultSecretVault().catch(() => null);
@@ -465,6 +470,19 @@ function resetToDatastore() {
   localError.value = null;
 }
 
+async function handleSignOutFromExpiredModal() {
+  if (busy.value) return;
+  busy.value = true;
+  localError.value = null;
+  try {
+    await app.signOutAccount();
+  } catch (err) {
+    localError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function chooseLocalOnly() {
   if (busy.value) return;
   busy.value = true;
@@ -529,10 +547,24 @@ async function selectProvider(p: SyncIdentityProvider) {
   busy.value = true;
   try {
     if (
+      isAndroid &&
+      (p === 'google' || p === 'github' || p === 'gitlab') &&
+      (props.sessionExpired || app.syncAuthExpired || !isLocalhostUrl(settings.serverUrl))
+    ) {
+      const { authUrl } = await createBrokerOAuthStartUrl(p, {
+        targetServerUrl: settings.serverUrl,
+      });
+      activeAuthUrl.value = authUrl;
+      app.beginOAuthFlow(p, authUrl);
+      openAuthBrowser(authUrl);
+      step.value = 'waiting';
+      return;
+    }
+    if (
       isTauriRuntime() &&
       !isAndroid &&
       (p === 'google' || p === 'github' || p === 'gitlab') &&
-      (app.syncAuthExpired || !isLocalhostUrl(settings.serverUrl))
+      (props.sessionExpired || app.syncAuthExpired || !isLocalhostUrl(settings.serverUrl))
     ) {
       step.value = 'waiting';
       const result = await app.signInWithBroker(p, { showOverlay: false });
@@ -869,7 +901,9 @@ async function finishStartWorkingLocally() {
                   ? linkedElsewhereHeadline(linkedElsewhere.length)
                   : step === 'ai'
                     ? 'Connect an AI Provider'
-                    : 'Welcome to MetroDeck'
+                    : props.sessionExpired
+                      ? 'Session expired'
+                      : 'Welcome to MetroDeck'
             }}
           </h1>
           <p class="login-subtitle">
@@ -884,7 +918,9 @@ async function finishStartWorkingLocally() {
                   ? 'Sign-ins stay on the device where they were made, so sign in to each account on this device to use it here.'
                   : step === 'ai'
                     ? 'Jump into a coding agent now, or start working locally right away.'
-                    : 'Choose where your workspace lives.'
+                    : props.sessionExpired
+                      ? 'Sign in again to resume cloud sync. All your synced projects, notes, and machines are preserved.'
+                      : 'Choose where your workspace lives.'
             }}
           </p>
         </div>
@@ -1037,6 +1073,15 @@ async function finishStartWorkingLocally() {
             </button>
             <button type="button" class="alt-signin-pill" :disabled="busy" @click="selectProvider('oidc')">
               OIDC
+            </button>
+            <button
+              v-if="props.sessionExpired"
+              type="button"
+              class="alt-signin-pill"
+              :disabled="busy"
+              @click="handleSignOutFromExpiredModal"
+            >
+              Sign out
             </button>
           </div>
         </template>

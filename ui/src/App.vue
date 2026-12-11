@@ -29,6 +29,7 @@ import {
   nextPathForProjectSwitch,
   shouldRememberPathForProject,
 } from '@/utils/projectTabMemory';
+import { shouldForceSessionReauth } from '@/utils/sessionExpiry';
 import MobileConnectView from '@/views/MobileConnectView.vue';
 import {
   isAndroidNativeApp,
@@ -338,13 +339,32 @@ const showBootScreen = computed(
   () => !showCoreSetup.value && !app.initialSyncDone && route.path !== '/connect'
 );
 
-// Signed in, but the primary account's sync token is gone (expired or cleared): nothing can
-// sync, so offer sign-in again instead of silently showing an unsynced workspace.
-const primarySessionExpired = computed(() => {
-  const accounts = app.accountProfile?.linked_accounts ?? [];
-  const primary = accounts.find((a) => a.is_primary) ?? accounts[0];
-  return Boolean(primary && primary.provider !== 'local' && !primary.has_vault_token);
-});
+// Signed in, but either the daemon rejected our bearer/device session (401) OR the primary
+// cloud account's sync token expired/was revoked: boot the user to Sign-In so they never sit
+// in a silently failing workspace. Preserves all local & synced data until they sign back in.
+const primarySessionExpired = computed(() => app.primaryAccountSessionExpired);
+
+const sessionExpiredGate = computed(() =>
+  shouldForceSessionReauth({
+    showCoreSetup: showCoreSetup.value,
+    initialSyncDone: app.initialSyncDone,
+    syncAuthExpired: app.syncAuthExpired,
+    primaryAccountExpired: primarySessionExpired.value,
+  })
+);
+
+watch(
+  sessionExpiredGate,
+  (expired) => {
+    if (expired) {
+      firstRunDismissed.value = false;
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('ae_first_run_dismissed');
+      }
+    }
+  },
+  { immediate: true }
+);
 
 const showFirstRunModal = computed(
   () =>
@@ -353,7 +373,7 @@ const showFirstRunModal = computed(
     !isMobileShell.value &&
     !firstRunDismissed.value &&
     Boolean(app.accountProfile) &&
-    (app.accountProfile?.onboarding_completed === false || primarySessionExpired.value)
+    app.accountProfile?.onboarding_completed === false
 );
 
 // Keep the first-run modal mounted through its post-sign-in "Connect Secrets" step
@@ -2000,10 +2020,22 @@ function cancelOAuthFlow() {
     <AeContextMenu />
     <AeProjectDeleteModal />
 
-    <!-- First-Launch Setup Sync Picker (Local vs Google/GitHub/GitLab/OIDC Account Sync) -->
+    <!-- First-Launch Setup Sync Picker & Session-Expired Re-Auth Gate -->
     <AeFirstRunSyncModal
-      :open="showFirstRunModal || firstRunLatched || manualLoginModalOpen || app.loginModalRequested"
-      :dismissible="(manualLoginModalOpen || app.loginModalRequested) && !showFirstRunModal && !firstRunLatched"
+      :open="
+        showFirstRunModal ||
+        firstRunLatched ||
+        sessionExpiredGate ||
+        manualLoginModalOpen ||
+        app.loginModalRequested
+      "
+      :dismissible="
+        (manualLoginModalOpen || app.loginModalRequested) &&
+        !showFirstRunModal &&
+        !firstRunLatched &&
+        !sessionExpiredGate
+      "
+      :session-expired="sessionExpiredGate"
       @close="dismissFirstRunModal"
     />
 
