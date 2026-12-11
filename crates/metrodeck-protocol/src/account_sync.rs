@@ -234,6 +234,16 @@ pub struct LinkAccountRequest {
     /// Optional OAuth/OIDC access or ID token stored strictly in local `vault/account-sync/`.
     #[serde(default)]
     pub access_token: Option<String>,
+    /// Optional OAuth refresh token stored strictly in local `vault/account-sync/` so the daemon
+    /// can renew expiring Google Drive / OIDC access tokens without prompting again.
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// Optional OIDC ID token stored strictly in local `vault/account-sync/`.
+    #[serde(default)]
+    pub id_token: Option<String>,
+    /// Optional access token lifetime in seconds.
+    #[serde(default)]
+    pub expires_in: Option<u64>,
     #[serde(default)]
     pub oidc_issuer_url: Option<String>,
     #[serde(default)]
