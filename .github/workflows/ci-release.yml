@@ -28,6 +28,10 @@ on:
 permissions:
   contents: read
 
+env:
+  NPM_CONFIG_FETCH_RETRIES: "5"
+  NPM_CONFIG_FETCH_RETRY_MINTIMEOUT: "10000"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   # Cancel superseded PR runs, but never cancel in-flight main/tag deployments
@@ -41,6 +45,7 @@ jobs:
   changes:
     name: Detect changed components
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       core: ${{ steps.resolve.outputs.core }}
       tools: ${{ steps.resolve.outputs.tools }}
@@ -291,6 +296,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -314,6 +320,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.tools == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -334,6 +341,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -393,6 +401,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.site == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -435,6 +444,7 @@ jobs:
             suffix: windows-x86_64
             ext: ".exe"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
@@ -492,6 +502,7 @@ jobs:
             suffix: windows-x86_64
             ext: ".exe"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
@@ -542,6 +553,7 @@ jobs:
     needs: [changes, test-ui]
     if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
@@ -586,6 +598,7 @@ jobs:
             suffix: windows-x86_64
             triple: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ needs.changes.outputs.is_release == 'true' && 140 || 45 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
@@ -943,7 +956,7 @@ jobs:
     needs: [changes, test-ui]
     if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
@@ -1011,7 +1024,19 @@ jobs:
           # AndroidManifest.xml metrodeck:// intent filter + singleTask, ProGuard @JavascriptInterface
           # keep rules, androidx.browser:browser, targetSdk=35, cleartext HTTP for LAN/Tailscale).
           node scripts/android-apply-overlay.mjs
-          npx tauri android build --apk --target aarch64
+          # Retry Gradle/Maven fetches on transient registry blips (e.g., Maven Central HTTP 429)
+          for attempt in 1 2 3; do
+            if npx tauri android build --apk --target aarch64; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              echo "::error::Android APK build failed after ${attempt} attempts"
+              exit 1
+            fi
+            DELAY=$((attempt * 15))
+            echo "::warning::Android APK build failed on attempt ${attempt}; retrying in ${DELAY}s..."
+            sleep "${DELAY}"
+          done
 
       - name: Align, sign & verify Android APK
         shell: bash
@@ -1128,6 +1153,7 @@ jobs:
     needs: [changes, test-site]
     if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.site == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Tag releases build with the tag's version (scripts/bump-version.sh, same as a manual bump).
@@ -1206,6 +1232,7 @@ jobs:
         needs.build-site.result == 'success'
       )
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1580,6 +1607,7 @@ jobs:
     needs: [changes, publish-release]
     if: startsWith(github.ref, 'refs/tags/v') && needs.publish-release.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
