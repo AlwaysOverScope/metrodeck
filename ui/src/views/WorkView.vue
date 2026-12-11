@@ -3848,6 +3848,7 @@ watch(
     const prevId = prev?.[0];
     const prevStatus = prev?.[1];
     if (
+      isWorkViewActive.value &&
       entityId &&
       entityId === prevId &&
       prevStatus === 'working' &&
@@ -3934,7 +3935,7 @@ watch(
         }
       }
     }
-    if (workMode.value === 'chat' && entityId && !isClientOffline()) {
+    if (isWorkViewActive.value && workMode.value === 'chat' && entityId && !isClientOffline()) {
       void fetchLiveTranscript(entityId, false);
     }
   }
@@ -9373,6 +9374,7 @@ async function refreshProjectGitStatus() {
 watch(
   () => [activeProject.value?.id, activeProject.value?.workspace_seed],
   () => {
+    if (!isWorkViewActive.value) return;
     void refreshProjectGitStatus();
   },
   { immediate: true }
