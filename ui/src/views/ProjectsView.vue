@@ -3276,6 +3276,7 @@ onMounted(() => {
 
 onActivated(() => {
   startNotesTimers();
+  void refreshVault(activeNotePath.value || undefined);
   void pollExternalDiskEdits();
 });
 

@@ -730,6 +730,7 @@ onMounted(async () => {
 onActivated(() => {
   isSpecFlowActive = true;
   sf.startBackgroundSync();
+  void sf.refreshNotesTree();
 });
 
 onDeactivated(() => {
