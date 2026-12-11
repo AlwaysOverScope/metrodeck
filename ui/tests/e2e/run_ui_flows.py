@@ -1816,11 +1816,89 @@ def test_22_mermaid_diagram_rendering(page: Page, h: FlowHarness) -> None:
         f"Expected rendered Mermaid SVG with real dimensions, got: {svg_box!r}"
     )
 
-    # 2. Verify fullscreen Expand modal opens with SVG and closes cleanly
+    # 1b. Verify inline zoom in / zoom out visibly changes rendered SVG dimensions
+    mmd_card.hover()
+    inline_zoom_in = mmd_card.get_by_role("button", name="Zoom in inline").first
+    expect(inline_zoom_in).to_be_visible(timeout=5_000)
+    inline_zoom_in.click()
+    inline_zoom_in.click()
+    page.wait_for_timeout(120)
+    svg_box_zoomed = mmd_svg.bounding_box()
+    assert svg_box_zoomed is not None and svg_box_zoomed["width"] > svg_box["width"] * 1.2, (
+        f"Inline zoom in must grow SVG width: before={svg_box!r}, after={svg_box_zoomed!r}"
+    )
+    mmd_card.get_by_role("button", name="Zoom out inline").first.click()
+    mmd_card.get_by_role("button", name="Zoom out inline").first.click()
+    mmd_card.get_by_role("button", name="Zoom out inline").first.click()
+    page.wait_for_timeout(120)
+    svg_box_out = mmd_svg.bounding_box()
+    assert svg_box_out is not None and svg_box_out["width"] < svg_box_zoomed["width"] * 0.8, (
+        f"Inline zoom out must shrink SVG width: zoomed={svg_box_zoomed!r}, out={svg_box_out!r}"
+    )
+    mmd_card.get_by_role("button", name="Reset inline zoom").first.click()
+
+    # 2. Verify fullscreen Expand modal pan, button zoom, wheel zoom, Fit, and close
     mmd_card.get_by_role("button", name="Expand").click()
     modal = page.locator(".ae-mmd-modal").first
     expect(modal).to_be_visible(timeout=5_000)
-    expect(modal.locator(".ae-mmd-modal-svg svg").first).to_be_visible(timeout=5_000)
+    modal_svg = modal.locator(".ae-mmd-modal-svg svg").first
+    expect(modal_svg).to_be_visible(timeout=5_000)
+    page.wait_for_timeout(120)
+    m_box0 = modal_svg.bounding_box()
+    assert m_box0 is not None and m_box0["width"] > 20
+
+    # Zoom in button visibly increases rendered SVG size
+    modal.get_by_role("button", name="Zoom in").click()
+    modal.get_by_role("button", name="Zoom in").click()
+    page.wait_for_timeout(120)
+    m_box_in = modal_svg.bounding_box()
+    assert m_box_in is not None and m_box_in["width"] > m_box0["width"] * 1.35, (
+        f"Modal zoom in must enlarge SVG: before={m_box0!r}, after={m_box_in!r}"
+    )
+
+    # Zoom out button visibly decreases rendered SVG size
+    modal.get_by_role("button", name="Zoom out").click()
+    modal.get_by_role("button", name="Zoom out").click()
+    modal.get_by_role("button", name="Zoom out").click()
+    page.wait_for_timeout(120)
+    m_box_out = modal_svg.bounding_box()
+    assert m_box_out is not None and m_box_out["width"] < m_box_in["width"] * 0.75, (
+        f"Modal zoom out must shrink SVG: before={m_box_in!r}, after={m_box_out!r}"
+    )
+
+    # Mouse wheel zooms smoothly inside the modal viewport
+    vp = modal.locator(".ae-mmd-modal-viewport").first
+    vp_box = vp.bounding_box()
+    assert vp_box is not None
+    page.mouse.move(vp_box["x"] + vp_box["width"] / 2, vp_box["y"] + vp_box["height"] / 2)
+    page.mouse.wheel(0, -160)
+    page.wait_for_timeout(120)
+    m_box_wheel = modal_svg.bounding_box()
+    assert m_box_wheel is not None and m_box_wheel["width"] > m_box_out["width"] * 1.15, (
+        f"Mouse wheel up must zoom in modal SVG: before={m_box_out!r}, after={m_box_wheel!r}"
+    )
+
+    # Dragging the modal viewport pans the diagram smoothly
+    cx = vp_box["x"] + vp_box["width"] / 2
+    cy = vp_box["y"] + vp_box["height"] / 2
+    page.mouse.move(cx, cy)
+    page.mouse.down()
+    page.mouse.move(cx + 90, cy + 50, steps=6)
+    page.mouse.up()
+    page.wait_for_timeout(120)
+    m_box_panned = modal_svg.bounding_box()
+    assert m_box_panned is not None and m_box_panned["x"] > m_box_wheel["x"] + 45, (
+        f"Dragging modal viewport must pan SVG right: before={m_box_wheel!r}, after={m_box_panned!r}"
+    )
+
+    # Fit button re-centers the diagram inside the viewport
+    modal.get_by_role("button", name="Fit diagram").click()
+    page.wait_for_timeout(120)
+    m_box_fit = modal_svg.bounding_box()
+    assert m_box_fit is not None and m_box_fit["x"] >= vp_box["x"] and m_box_fit["y"] >= vp_box["y"], (
+        f"Fit must center SVG inside viewport: svg={m_box_fit!r}, vp={vp_box!r}"
+    )
+
     modal.get_by_role("button", name="Done").click()
     expect(modal).not_to_be_visible(timeout=5_000)
 
