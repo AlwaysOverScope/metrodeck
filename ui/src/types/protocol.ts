@@ -1113,6 +1113,8 @@ export interface OutboxEntry {
   lastAttemptAt?: string;
   lastError?: string;
   summary: string;
+  /** Normalized server URL that owns this command so switching daemons never replays across servers. */
+  serverOrigin?: string;
 }
 
 export interface HealthResponse {

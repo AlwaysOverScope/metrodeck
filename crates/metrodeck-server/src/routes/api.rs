@@ -645,8 +645,29 @@ pub async fn notes_write_file(
     State(state): State<AppState>,
     Json(req): Json<crate::notes::WriteNoteRequest>,
 ) -> ApiResult<Value> {
-    let file = crate::notes::write_note_with_meta(&state, &req)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let file = crate::notes::write_note_with_meta_checked(&state, &req).map_err(|e| match e {
+        crate::notes::NoteWriteError::Conflict {
+            rel_path,
+            current_version,
+            base_version,
+            current_content,
+            latest_author_label,
+            message,
+        } => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "conflict": true,
+                "error": message,
+                "rel_path": rel_path,
+                "current_version": current_version,
+                "base_version": base_version,
+                "current_content": current_content,
+                "latest_author_label": latest_author_label,
+            })),
+        ),
+        crate::notes::NoteWriteError::Other(msg) => err(StatusCode::BAD_REQUEST, msg),
+    })?;
     crate::storage_sync::mark_storage_dirty("notes_write");
     Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
 }
@@ -676,6 +697,7 @@ pub async fn notes_restore(
 ) -> ApiResult<Value> {
     let file = crate::notes::restore_note_version(&state, &req)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::storage_sync::mark_storage_dirty("notes_restore");
     Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
 }
 
@@ -685,6 +707,7 @@ pub async fn notes_undo(
 ) -> ApiResult<Value> {
     let file = crate::notes::undo_note(&state, &req)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::storage_sync::mark_storage_dirty("notes_undo");
     Ok(Json(serde_json::to_value(file).unwrap_or(Value::Null)))
 }
 
@@ -694,6 +717,7 @@ pub async fn notes_create_folder(
 ) -> ApiResult<Value> {
     let folder = crate::notes::create_folder(&state, req.project_id.as_deref(), &req.path)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    crate::storage_sync::mark_storage_dirty("notes_create_folder");
     Ok(Json(serde_json::to_value(folder).unwrap_or(Value::Null)))
 }
 

@@ -1654,6 +1654,10 @@ async fn execute_mcp_tool_direct(
                 author_label: Some(sender_label),
                 session_id: ctx.agent_id.clone(),
                 summary: args.get("summary").and_then(|v| v.as_str()).map(String::from),
+                base_version: args
+                    .get("base_version")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
             };
             match crate::specflow::write_specflow_context(state, &req) {
                 Ok(resp) => mcp_tool_ok(serde_json::to_value(resp).unwrap_or(Value::Null)),

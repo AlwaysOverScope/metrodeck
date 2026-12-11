@@ -3,6 +3,13 @@ import { shouldApplyTranscriptQueueSnapshot } from '@/utils/syncReconcile';
 import { computed, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
+import { ApiHttpError } from '@/services/api';
+import { durableStorage, type NotesOutboxEntry } from '@/services/storage';
+import {
+  mergeCanvasBoardJson,
+  mergeSpecFlowStateConflict,
+  threeWayMergeText,
+} from '@/utils/notesReconcile';
 import type {
   AgentRuntime,
   AgentSessionSpec,
@@ -90,6 +97,8 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   const historyStacks = ref<Record<string, HistoryStackState>>({});
   const versionHistoryByPath = ref<Record<string, NoteVersionItem[]>>({});
   const versionCountByPath = ref<Record<string, number>>({});
+  const baseContentByPath = ref<Record<string, string>>({});
+  const pendingOutboxCount = ref(0);
   const loadingHistory = ref(false);
   const restoringHistory = ref(false);
 
@@ -97,6 +106,58 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   let saveContextTimer: ReturnType<typeof setTimeout> | null = null;
   let saveStateTimer: ReturnType<typeof setTimeout> | null = null;
   let diskPollTimer: ReturnType<typeof setInterval> | null = null;
+  let drainingOutbox = false;
+  let eventsBound = false;
+
+  const TREE_CACHE_PATH = '__notes_tree__.json';
+  const STATE_CACHE_PATH = '__specflow_state__.json';
+
+  function isOfflineNow(): boolean {
+    return (
+      settings.simulatedOffline ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      app.syncState === 'offline' ||
+      app.syncState === 'reconnecting'
+    );
+  }
+
+  function isLikelyNetworkFailure(err: unknown): boolean {
+    if (err instanceof ApiHttpError) return false;
+    if (isOfflineNow()) return true;
+    if (!(err instanceof Error)) return false;
+    const msg = err.message.toLowerCase();
+    return (
+      err.name === 'TypeError' ||
+      err.name === 'AbortError' ||
+      msg.includes('failed to fetch') ||
+      msg.includes('network') ||
+      msg.includes('timed out') ||
+      msg.includes('load failed')
+    );
+  }
+
+  function mergeConflictingContent(
+    path: string,
+    base: string,
+    ours: string,
+    theirs: string
+  ): { content: string; hadConflicts: boolean } {
+    if (isBoardPath(path)) {
+      const merged = mergeCanvasBoardJson(base, ours, theirs);
+      return { content: merged.merged, hadConflicts: false };
+    }
+    const merged = threeWayMergeText(base, ours, theirs);
+    return { content: merged.merged, hadConflicts: merged.hasConflict };
+  }
+
+  async function refreshPendingOutboxCount() {
+    try {
+      const list = await durableStorage.listNotesOutbox();
+      pendingOutboxCount.value = list.length;
+    } catch {
+      // ignore
+    }
+  }
 
   const projectId = computed(() => app.activeProject?.id ?? null);
 
@@ -307,20 +368,70 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     return `${LOCAL_CACHE_PREFIX}${pid || 'global'}`;
   }
 
-  function scheduleSaveState() {
-    const pid = projectId.value;
+  function persistStateLocally(pid: string | null, nextState: SpecFlowState) {
+    const serialized = JSON.stringify(nextState);
     try {
-      localStorage.setItem(localCacheKey(pid), JSON.stringify(state.value));
+      localStorage.setItem(localCacheKey(pid), serialized);
     } catch {
       // ignore storage quota
     }
+    void durableStorage.saveCachedNoteEntry({
+      projectId: pid || 'global',
+      relPath: STATE_CACHE_PATH,
+      kind: 'specflow',
+      content: serialized,
+      versionCount: nextState.revision ?? 0,
+    });
+  }
+
+  async function pushSpecFlowStateWithReconcile(
+    pid: string | null,
+    snapshot: SpecFlowState
+  ): Promise<SpecFlowState> {
+    try {
+      const res = await app.putSpecFlowState(snapshot, pid, snapshot.revision);
+      const next = { ...snapshot, revision: res.revision };
+      persistStateLocally(pid, next);
+      return next;
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 409) {
+        const serverState = (err.payload?.state as SpecFlowState | undefined) ?? null;
+        if (serverState) {
+          const merged = mergeSpecFlowStateConflict(snapshot, serverState);
+          const retryRes = await app.putSpecFlowState(merged, pid, merged.revision);
+          const reconciled = { ...merged, revision: retryRes.revision };
+          persistStateLocally(pid, reconciled);
+          return reconciled;
+        }
+      }
+      throw err;
+    }
+  }
+
+  function scheduleSaveState() {
+    const pid = projectId.value;
+    persistStateLocally(pid, state.value);
     if (saveStateTimer) clearTimeout(saveStateTimer);
     saveStateTimer = setTimeout(async () => {
+      const snapshot = JSON.parse(JSON.stringify(state.value)) as SpecFlowState;
       try {
-        const res = await app.putSpecFlowState(state.value, pid);
-        state.value.revision = res.revision;
-      } catch {
-        // offline/older daemon: localStorage fallback already persisted
+        const saved = await pushSpecFlowStateWithReconcile(pid, snapshot);
+        if (projectId.value === pid) {
+          state.value = saved;
+        }
+      } catch (err) {
+        if (isLikelyNetworkFailure(err)) {
+          await durableStorage.upsertNotesOutboxEntry({
+            kind: 'specflow_state',
+            projectId: pid,
+            relPath: STATE_CACHE_PATH,
+            content: JSON.stringify(snapshot),
+            baseRevision: snapshot.revision,
+            queuedAt: new Date().toISOString(),
+            attempts: 0,
+          });
+          void refreshPendingOutboxCount();
+        }
       }
     }, 350);
   }
@@ -361,30 +472,226 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     };
   }
 
+  async function drainNotesOutbox() {
+    if (drainingOutbox || isOfflineNow()) return;
+    drainingOutbox = true;
+    try {
+      const entries = await durableStorage.listNotesOutbox();
+      pendingOutboxCount.value = entries.length;
+      if (entries.length === 0) return;
+
+      let replayed = 0;
+      let hadConflicts = false;
+      for (const entry of entries) {
+        if (isOfflineNow()) break;
+        try {
+          if (entry.kind === 'specflow_state') {
+            const parsed = normalizeSpecFlowState(JSON.parse(entry.content));
+            const saved = await pushSpecFlowStateWithReconcile(entry.projectId, parsed);
+            if (entry.projectId === projectId.value) {
+              state.value = normalizeSpecFlowState(saved);
+            }
+            await durableStorage.removeNotesOutboxEntry(entry.id);
+            replayed += 1;
+            continue;
+          }
+
+          if (entry.kind === 'context') {
+            const specPath = entry.relPath.replace(/\.context$/i, '.md');
+            try {
+              const res = await app.putSpecFlowContext({
+                spec_path: specPath,
+                content: entry.content,
+                mode: 'replace',
+                author_kind: 'user',
+                author_label: settings.operatorName || 'You',
+                base_version: entry.baseVersion ?? undefined,
+              });
+              const ver = typeof res?.version_count === 'number' ? res.version_count : (entry.baseVersion ?? 0) + 1;
+              versionCountByPath.value[entry.relPath] = ver;
+              baseContentByPath.value[entry.relPath] = entry.content;
+              void durableStorage.saveCachedNoteEntry({
+                projectId: entry.projectId || 'global',
+                relPath: entry.relPath,
+                kind: 'context',
+                content: entry.content,
+                versionCount: ver,
+              });
+            } catch (err) {
+              if (err instanceof ApiHttpError && err.status === 409) {
+                const latestContent = String(err.payload?.current_content ?? '');
+                const latestVersion = Number(err.payload?.current_version ?? 0);
+                const merged = mergeConflictingContent(
+                  entry.relPath,
+                  entry.baseContent ?? '',
+                  entry.content,
+                  latestContent
+                );
+                if (merged.hadConflicts) hadConflicts = true;
+                const retry = await app.putSpecFlowContext({
+                  spec_path: specPath,
+                  content: merged.content,
+                  mode: 'replace',
+                  author_kind: 'user',
+                  author_label: settings.operatorName || 'You',
+                  base_version: latestVersion,
+                });
+                const ver = typeof retry?.version_count === 'number' ? retry.version_count : latestVersion + 1;
+                versionCountByPath.value[entry.relPath] = ver;
+                baseContentByPath.value[entry.relPath] = merged.content;
+                void durableStorage.saveCachedNoteEntry({
+                  projectId: entry.projectId || 'global',
+                  relPath: entry.relPath,
+                  kind: 'context',
+                  content: merged.content,
+                  versionCount: ver,
+                });
+                if (entry.projectId === projectId.value && activeContextPath.value === entry.relPath && !contextDirty.value) {
+                  activeContextContent.value = merged.content;
+                  syncStackFromDisk(entry.relPath, merged.content);
+                }
+              } else {
+                throw err;
+              }
+            }
+            await durableStorage.removeNotesOutboxEntry(entry.id);
+            replayed += 1;
+            continue;
+          }
+
+          // note / board (.md / .board.json / .txt)
+          try {
+            const res = await app.notesWriteFile(
+              entry.relPath,
+              entry.content,
+              entry.projectId,
+              entry.baseVersion ?? undefined
+            );
+            const ver = typeof res?.version_count === 'number' ? res.version_count : (entry.baseVersion ?? 0) + 1;
+            versionCountByPath.value[entry.relPath] = ver;
+            baseContentByPath.value[entry.relPath] = entry.content;
+            void durableStorage.saveCachedNoteEntry({
+              projectId: entry.projectId || 'global',
+              relPath: entry.relPath,
+              kind: isBoardPath(entry.relPath) ? 'board' : 'note',
+              content: entry.content,
+              versionCount: ver,
+            });
+          } catch (err) {
+            if (err instanceof ApiHttpError && err.status === 409) {
+              const latestContent = String(err.payload?.current_content ?? '');
+              const latestVersion = Number(err.payload?.current_version ?? 0);
+              const merged = mergeConflictingContent(
+                entry.relPath,
+                entry.baseContent ?? '',
+                entry.content,
+                latestContent
+              );
+              if (merged.hadConflicts) hadConflicts = true;
+              const retry = await app.notesWriteFile(
+                entry.relPath,
+                merged.content,
+                entry.projectId,
+                latestVersion
+              );
+              const ver = typeof retry?.version_count === 'number' ? retry.version_count : latestVersion + 1;
+              versionCountByPath.value[entry.relPath] = ver;
+              baseContentByPath.value[entry.relPath] = merged.content;
+              void durableStorage.saveCachedNoteEntry({
+                projectId: entry.projectId || 'global',
+                relPath: entry.relPath,
+                kind: isBoardPath(entry.relPath) ? 'board' : 'note',
+                content: merged.content,
+                versionCount: ver,
+              });
+              if (entry.projectId === projectId.value && activeSpecPath.value === entry.relPath && !contentDirty.value) {
+                activeContent.value = merged.content;
+                syncStackFromDisk(entry.relPath, merged.content);
+              }
+            } else {
+              throw err;
+            }
+          }
+          await durableStorage.removeNotesOutboxEntry(entry.id);
+          replayed += 1;
+        } catch (err) {
+          if (isLikelyNetworkFailure(err)) break;
+          // Non-network permanent error: drop to avoid blocking queue forever
+          await durableStorage.removeNotesOutboxEntry(entry.id);
+        }
+      }
+
+      await refreshPendingOutboxCount();
+      if (replayed > 0) {
+        app.addToast(
+          hadConflicts ? 'warning' : 'success',
+          hadConflicts ? 'Synced offline edits with conflict markers' : `Synced ${replayed} offline edit${replayed === 1 ? '' : 's'}`
+        );
+      }
+    } finally {
+      drainingOutbox = false;
+    }
+  }
+
   async function loadProject(pid?: string | null) {
     const targetPid = pid !== undefined ? pid : projectId.value;
     loadingTree.value = true;
     lastError.value = null;
     try {
+      if (!isOfflineNow()) {
+        await drainNotesOutbox().catch(() => {});
+      }
+
       const [treeRes, sfRes] = await Promise.allSettled([
         app.notesList(targetPid),
         app.getSpecFlowState(targetPid),
       ]);
 
+      let treeLoadedFromServer = false;
       if (treeRes.status === 'fulfilled') {
         notesTree.value = treeRes.value.entries ?? [];
+        treeLoadedFromServer = true;
+        void durableStorage.saveCachedNoteEntry({
+          projectId: targetPid || 'global',
+          relPath: TREE_CACHE_PATH,
+          kind: 'tree',
+          content: JSON.stringify(notesTree.value),
+          versionCount: 0,
+        });
+      } else {
+        const cachedTree = await durableStorage.loadCachedNoteEntry(targetPid, TREE_CACHE_PATH);
+        if (cachedTree?.content) {
+          try {
+            const parsed = JSON.parse(cachedTree.content);
+            if (Array.isArray(parsed)) {
+              notesTree.value = parsed as NoteTreeEntry[];
+            }
+          } catch {
+            // ignore corrupted cached tree
+          }
+        }
       }
 
       if (sfRes.status === 'fulfilled' && sfRes.value?.state) {
         state.value = normalizeSpecFlowState(sfRes.value.state);
+        persistStateLocally(targetPid, state.value);
       } else {
-        try {
-          const cached = localStorage.getItem(localCacheKey(targetPid));
-          state.value = cached
-            ? normalizeSpecFlowState(JSON.parse(cached))
-            : defaultSpecFlowState();
-        } catch {
-          state.value = defaultSpecFlowState();
+        const cachedStateEntry = await durableStorage.loadCachedNoteEntry(targetPid, STATE_CACHE_PATH);
+        if (cachedStateEntry?.content) {
+          try {
+            state.value = normalizeSpecFlowState(JSON.parse(cachedStateEntry.content));
+          } catch {
+            state.value = defaultSpecFlowState();
+          }
+        } else {
+          try {
+            const cached = localStorage.getItem(localCacheKey(targetPid));
+            state.value = cached
+              ? normalizeSpecFlowState(JSON.parse(cached))
+              : defaultSpecFlowState();
+          } catch {
+            state.value = defaultSpecFlowState();
+          }
         }
       }
 
@@ -397,7 +704,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       );
       if (
         !activeSpecPath.value ||
-        !availableFiles.some((f) => f.rel_path === activeSpecPath.value)
+        (treeLoadedFromServer && !availableFiles.some((f) => f.rel_path === activeSpecPath.value))
       ) {
         const first =
           availableFiles.find((f) => f.rel_path.toLowerCase() === 'scratchpad.md') ??
@@ -405,7 +712,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           null;
         if (first) {
           await openSpec(first.rel_path);
-        } else {
+        } else if (treeLoadedFromServer) {
           activeSpecPath.value = null;
           activeContent.value = '';
           activeContentLoadedPath.value = null;
@@ -416,6 +723,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       } else if (activeSpecPath.value) {
         await openSpec(activeSpecPath.value, true);
       }
+      void refreshPendingOutboxCount();
     } catch (e) {
       lastError.value = e instanceof Error ? e.message : String(e);
     } finally {
@@ -486,22 +794,35 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   async function loadContextForSpec(specPath: string, silent = false) {
     if (!silent) loadingContext.value = true;
     const ctxPath = contextPathForSpec(specPath);
+    const pid = projectId.value;
     try {
-      const res = await app.getSpecFlowContext(specPath, projectId.value);
+      const res = await app.getSpecFlowContext(specPath, pid);
       if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
         const nextContent = res.content ?? '';
         activeContextContent.value = nextContent;
         activeContextExists.value = Boolean(res.exists);
         activeContextLoadedFor.value = specPath;
         contextDirty.value = false;
+        const ver = typeof res.version_count === 'number' ? res.version_count : 0;
+        if (typeof res.version_count === 'number') {
+          versionCountByPath.value[ctxPath] = res.version_count;
+        }
+        baseContentByPath.value[ctxPath] = nextContent;
+        void durableStorage.saveCachedNoteEntry({
+          projectId: pid || 'global',
+          relPath: ctxPath,
+          kind: 'context',
+          content: nextContent,
+          versionCount: ver,
+        });
         syncStackFromDisk(ctxPath, nextContent);
       }
     } catch {
       // Fallback for older daemons without /api/v1/specflow/context
       const existsInTree = contextPathsLowerSet.value.has(ctxPath.toLowerCase());
-      if (existsInTree) {
+      if (existsInTree && !isOfflineNow()) {
         try {
-          const file = await app.notesReadFile(ctxPath, projectId.value);
+          const file = await app.notesReadFile(ctxPath, pid);
           if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
             const nextContent = file.content ?? '';
             activeContextContent.value = nextContent;
@@ -511,19 +832,41 @@ export const useSpecFlowStore = defineStore('specflow', () => {
             if (typeof file.version_count === 'number') {
               versionCountByPath.value[ctxPath] = file.version_count;
             }
+            baseContentByPath.value[ctxPath] = nextContent;
+            void durableStorage.saveCachedNoteEntry({
+              projectId: pid || 'global',
+              relPath: ctxPath,
+              kind: 'context',
+              content: nextContent,
+              versionCount: file.version_count ?? 0,
+            });
             syncStackFromDisk(ctxPath, nextContent);
           }
           return;
         } catch {
-          // ignore
+          // fall through to offline cache
         }
       }
+      const cached = await durableStorage.loadCachedNoteEntry(pid, ctxPath);
       if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
-        activeContextContent.value = '';
-        activeContextExists.value = false;
-        activeContextLoadedFor.value = specPath;
-        contextDirty.value = false;
-        syncStackFromDisk(ctxPath, '');
+        if (cached) {
+          activeContextContent.value = cached.content;
+          activeContextExists.value = cached.content.length > 0;
+          activeContextLoadedFor.value = specPath;
+          contextDirty.value = false;
+          if (typeof cached.versionCount === 'number') {
+            versionCountByPath.value[ctxPath] = cached.versionCount;
+          }
+          baseContentByPath.value[ctxPath] = cached.content;
+          syncStackFromDisk(ctxPath, cached.content);
+        } else if (!isOfflineNow()) {
+          activeContextContent.value = '';
+          activeContextExists.value = false;
+          activeContextLoadedFor.value = specPath;
+          contextDirty.value = false;
+          baseContentByPath.value[ctxPath] = '';
+          syncStackFromDisk(ctxPath, '');
+        }
       }
     } finally {
       loadingContext.value = false;
@@ -544,6 +887,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       if (contextDirty.value) await flushActiveContext();
     }
     activeSpecPath.value = relPath;
+    const pid = projectId.value;
     if (!silent) {
       loadingFile.value = true;
       if (activeContextLoadedFor.value !== relPath) {
@@ -553,7 +897,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
     try {
       const [fileRes] = await Promise.all([
-        app.notesReadFile(relPath, projectId.value),
+        app.notesReadFile(relPath, pid),
         loadContextForSpec(relPath, silent),
       ]);
       // Optimistic concurrency guard: only overwrite if user isn't mid-edit on the same file
@@ -565,6 +909,14 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         if (typeof fileRes.version_count === 'number') {
           versionCountByPath.value[relPath] = fileRes.version_count;
         }
+        baseContentByPath.value[relPath] = nextContent;
+        void durableStorage.saveCachedNoteEntry({
+          projectId: pid || 'global',
+          relPath,
+          kind: isBoardPath(relPath) ? 'board' : 'note',
+          content: nextContent,
+          versionCount: fileRes.version_count ?? 0,
+        });
         syncStackFromDisk(relPath, nextContent);
       }
       // Refresh transcripts for linked agents
@@ -573,7 +925,23 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         void refreshAgentTranscript(ag.entity_id);
       }
     } catch (e) {
-      lastError.value = e instanceof Error ? e.message : String(e);
+      const cached = await durableStorage.loadCachedNoteEntry(pid, relPath);
+      if (cached && activeSpecPath.value === relPath && (!silent || !contentDirty.value)) {
+        activeContent.value = cached.content;
+        activeContentLoadedPath.value = relPath;
+        contentDirty.value = false;
+        if (typeof cached.versionCount === 'number') {
+          versionCountByPath.value[relPath] = cached.versionCount;
+        }
+        baseContentByPath.value[relPath] = cached.content;
+        syncStackFromDisk(relPath, cached.content);
+        const linked = getLinkedAgentsForSpec(relPath);
+        for (const ag of linked) {
+          void refreshAgentTranscript(ag.entity_id);
+        }
+      } else {
+        lastError.value = e instanceof Error ? e.message : String(e);
+      }
     } finally {
       loadingFile.value = false;
     }
@@ -606,15 +974,90 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
     const path = activeSpecPath.value;
     if (!path || !contentDirty.value) return;
+    const pid = projectId.value;
+    const sent = activeContent.value;
+    const baseVersion = versionCountByPath.value[path];
+    const baseContent = baseContentByPath.value[path] ?? '';
+    const noteKind = isBoardPath(path) ? 'board' : 'note';
+    void durableStorage.saveCachedNoteEntry({
+      projectId: pid || 'global',
+      relPath: path,
+      kind: noteKind,
+      content: sent,
+      versionCount: baseVersion ?? 0,
+    });
     savingFile.value = true;
     try {
-      const res = await app.notesWriteFile(path, activeContent.value, projectId.value);
-      contentDirty.value = false;
+      const res = await app.notesWriteFile(path, sent, pid, baseVersion);
       if (typeof res?.version_count === 'number') {
         versionCountByPath.value[path] = res.version_count;
       }
+      baseContentByPath.value[path] = sent;
+      void durableStorage.saveCachedNoteEntry({
+        projectId: pid || 'global',
+        relPath: path,
+        kind: noteKind,
+        content: sent,
+        versionCount: versionCountByPath.value[path] ?? 0,
+      });
+      if (activeSpecPath.value === path && activeContent.value === sent) {
+        contentDirty.value = false;
+      } else if (activeSpecPath.value === path && contentDirty.value) {
+        scheduleActiveContentSave();
+      }
     } catch (e) {
-      lastError.value = e instanceof Error ? e.message : String(e);
+      if (e instanceof ApiHttpError && e.status === 409) {
+        const latestContent = String(e.payload?.current_content ?? '');
+        const latestVersion = Number(e.payload?.current_version ?? 0);
+        const merged = mergeConflictingContent(path, baseContent, sent, latestContent);
+        baseContentByPath.value[path] = latestContent;
+        versionCountByPath.value[path] = latestVersion;
+        try {
+          const retry = await app.notesWriteFile(path, merged.content, pid, latestVersion);
+          const nextVer = typeof retry?.version_count === 'number' ? retry.version_count : latestVersion + 1;
+          versionCountByPath.value[path] = nextVer;
+          baseContentByPath.value[path] = merged.content;
+          void durableStorage.saveCachedNoteEntry({
+            projectId: pid || 'global',
+            relPath: path,
+            kind: noteKind,
+            content: merged.content,
+            versionCount: nextVer,
+          });
+          if (activeSpecPath.value === path && activeContent.value === sent) {
+            activeContent.value = merged.content;
+            contentDirty.value = false;
+            syncStackFromDisk(path, merged.content);
+          }
+          app.addToast(
+            merged.hadConflicts ? 'warning' : 'info',
+            merged.hadConflicts ? 'Merged edit with conflict markers' : 'Merged concurrent edit',
+            path
+          );
+          return;
+        } catch (retryErr) {
+          lastError.value = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          return;
+        }
+      }
+      if (isLikelyNetworkFailure(e)) {
+        await durableStorage.upsertNotesOutboxEntry({
+          kind: noteKind,
+          projectId: pid,
+          relPath: path,
+          content: sent,
+          baseContent,
+          baseVersion,
+          queuedAt: new Date().toISOString(),
+          attempts: 0,
+        });
+        void refreshPendingOutboxCount();
+        if (activeSpecPath.value === path && activeContent.value === sent) {
+          contentDirty.value = false;
+        }
+      } else {
+        lastError.value = e instanceof Error ? e.message : String(e);
+      }
     } finally {
       savingFile.value = false;
     }
@@ -649,31 +1092,123 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
     const path = activeSpecPath.value;
     if (!path || !contextDirty.value) return;
+    const pid = projectId.value;
+    const ctxPath = contextPathForSpec(path);
+    const sent = activeContextContent.value;
+    const baseVersion = versionCountByPath.value[ctxPath];
+    const baseContent = baseContentByPath.value[ctxPath] ?? '';
+    void durableStorage.saveCachedNoteEntry({
+      projectId: pid || 'global',
+      relPath: ctxPath,
+      kind: 'context',
+      content: sent,
+      versionCount: baseVersion ?? 0,
+    });
     savingContext.value = true;
     try {
-      const ctxPath = contextPathForSpec(path);
+      let nextVersion: number | undefined;
       try {
-        await app.putSpecFlowContext({
+        const res = await app.putSpecFlowContext({
           spec_path: path,
-          content: activeContextContent.value,
+          content: sent,
           mode: 'replace',
           author_kind: 'user',
           author_label: settings.operatorName || 'You',
+          base_version: baseVersion,
         });
-      } catch {
-        const res = await app.notesWriteFile(ctxPath, activeContextContent.value, projectId.value);
-        if (typeof res?.version_count === 'number') {
-          versionCountByPath.value[ctxPath] = res.version_count;
+        if (typeof res?.version_count === 'number') nextVersion = res.version_count;
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 409) {
+          throw err;
         }
+        if (isLikelyNetworkFailure(err)) {
+          throw err;
+        }
+        const res = await app.notesWriteFile(ctxPath, sent, pid, baseVersion);
+        if (typeof res?.version_count === 'number') nextVersion = res.version_count;
       }
+      if (typeof nextVersion === 'number') {
+        versionCountByPath.value[ctxPath] = nextVersion;
+      }
+      baseContentByPath.value[ctxPath] = sent;
+      void durableStorage.saveCachedNoteEntry({
+        projectId: pid || 'global',
+        relPath: ctxPath,
+        kind: 'context',
+        content: sent,
+        versionCount: versionCountByPath.value[ctxPath] ?? 0,
+      });
       activeContextExists.value = true;
-      contextDirty.value = false;
+      if (activeSpecPath.value === path && activeContextContent.value === sent) {
+        contextDirty.value = false;
+      } else if (activeSpecPath.value === path && contextDirty.value) {
+        scheduleActiveContextSave();
+      }
       if (!contextPathsLowerSet.value.has(ctxPath.toLowerCase())) {
-        const tree = await app.notesList(projectId.value);
+        const tree = await app.notesList(pid);
         notesTree.value = tree.entries ?? [];
       }
     } catch (e) {
-      lastError.value = e instanceof Error ? e.message : String(e);
+      if (e instanceof ApiHttpError && e.status === 409) {
+        const latestContent = String(e.payload?.current_content ?? '');
+        const latestVersion = Number(e.payload?.current_version ?? 0);
+        const merged = mergeConflictingContent(ctxPath, baseContent, sent, latestContent);
+        baseContentByPath.value[ctxPath] = latestContent;
+        versionCountByPath.value[ctxPath] = latestVersion;
+        try {
+          const retry = await app.putSpecFlowContext({
+            spec_path: path,
+            content: merged.content,
+            mode: 'replace',
+            author_kind: 'user',
+            author_label: settings.operatorName || 'You',
+            base_version: latestVersion,
+          });
+          const nextVer = typeof retry?.version_count === 'number' ? retry.version_count : latestVersion + 1;
+          versionCountByPath.value[ctxPath] = nextVer;
+          baseContentByPath.value[ctxPath] = merged.content;
+          void durableStorage.saveCachedNoteEntry({
+            projectId: pid || 'global',
+            relPath: ctxPath,
+            kind: 'context',
+            content: merged.content,
+            versionCount: nextVer,
+          });
+          if (activeSpecPath.value === path && activeContextContent.value === sent) {
+            activeContextContent.value = merged.content;
+            activeContextExists.value = true;
+            contextDirty.value = false;
+            syncStackFromDisk(ctxPath, merged.content);
+          }
+          app.addToast(
+            merged.hadConflicts ? 'warning' : 'info',
+            merged.hadConflicts ? 'Merged context with conflict markers' : 'Merged concurrent context edit',
+            ctxPath
+          );
+          return;
+        } catch (retryErr) {
+          lastError.value = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          return;
+        }
+      }
+      if (isLikelyNetworkFailure(e)) {
+        await durableStorage.upsertNotesOutboxEntry({
+          kind: 'context',
+          projectId: pid,
+          relPath: ctxPath,
+          content: sent,
+          baseContent,
+          baseVersion,
+          queuedAt: new Date().toISOString(),
+          attempts: 0,
+        });
+        void refreshPendingOutboxCount();
+        if (activeSpecPath.value === path && activeContextContent.value === sent) {
+          contextDirty.value = false;
+        }
+      } else {
+        lastError.value = e instanceof Error ? e.message : String(e);
+      }
     } finally {
       savingContext.value = false;
     }
@@ -1271,8 +1806,14 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     });
     const meta = ensureSpecMeta(specPath);
     meta.comments.unshift(res.comment);
+    if (typeof res.revision === 'number') {
+      state.value.revision = Math.max(state.value.revision, res.revision);
+    }
     if (!meta.linked_agent_ids.includes(ag.entity_id)) {
       meta.linked_agent_ids.unshift(ag.entity_id);
+      scheduleSaveState();
+    } else {
+      persistStateLocally(projectId.value, state.value);
     }
     // Deliver directly to the owning agent so it decides how to respond / act / close
     const ctxPath = contextPathForSpec(specPath);
@@ -1281,7 +1822,6 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       source: 'specflow_comment',
       metadata: { spec_path: specPath, comment_id: res.comment.id },
     });
-    scheduleSaveState();
     return res.comment;
   }
 
@@ -1300,6 +1840,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     const meta = ensureSpecMeta(specPath);
     const idx = meta.comments.findIndex((c) => c.id === commentId);
     if (idx >= 0) meta.comments[idx] = res.comment;
+    if (typeof res.revision === 'number') {
+      state.value.revision = Math.max(state.value.revision, res.revision);
+    }
+    persistStateLocally(projectId.value, state.value);
 
     // Route reply directly to owning agent (or pick one if detached)
     const owningAgent = res.comment.agent_id
@@ -1326,6 +1870,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     const meta = ensureSpecMeta(specPath);
     const idx = meta.comments.findIndex((c) => c.id === commentId);
     if (idx >= 0) meta.comments[idx] = res.comment;
+    if (typeof res.revision === 'number') {
+      state.value.revision = Math.max(state.value.revision, res.revision);
+    }
+    persistStateLocally(projectId.value, state.value);
     app.addToast('info', 'Comment closed', 'Marked resolved.');
   }
 
@@ -1341,6 +1889,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     );
     if (idx >= 0) state.value.domain_memory[idx] = res.memory;
     else state.value.domain_memory.push(res.memory);
+    if (typeof res.revision === 'number') {
+      state.value.revision = Math.max(state.value.revision, res.revision);
+    }
+    persistStateLocally(projectId.value, state.value);
     app.addToast('success', 'Memory saved', `Added to ${res.memory.domain}.`);
   }
 
@@ -1392,6 +1944,20 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   async function refreshAgentTranscript(agentId: string) {
     const startQueueSeq = app.getQueueMutationSeq(agentId);
+    if (isOfflineNow()) {
+      const pre = app.prefetchedTranscripts[agentId] ?? (await durableStorage.loadTranscriptSnapshot(agentId));
+      if (pre && !transcriptsByAgent.value[agentId]) {
+        transcriptsByAgent.value[agentId] = {
+          ok: true,
+          source: (pre.source ?? 'events') as AgentTranscriptResponse['source'],
+          messages: pre.messages as AgentTranscriptResponse['messages'],
+          total_count: pre.totalCount,
+          start_index: pre.startIndex,
+          has_more: pre.hasMore,
+        };
+      }
+      return;
+    }
     try {
       const res = await app.getAgentTranscript(agentId, { limit: 60 });
       transcriptsByAgent.value[agentId] = res;
@@ -1407,7 +1973,19 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         app.setAgentQueue(agentId, res.queued_prompts, { serverSeq: res.queue_seq });
       }
     } catch {
-      // ignore transient poll failures
+      if (!transcriptsByAgent.value[agentId]) {
+        const pre = app.prefetchedTranscripts[agentId] ?? (await durableStorage.loadTranscriptSnapshot(agentId));
+        if (pre) {
+          transcriptsByAgent.value[agentId] = {
+            ok: true,
+            source: (pre.source ?? 'events') as AgentTranscriptResponse['source'],
+            messages: pre.messages as AgentTranscriptResponse['messages'],
+            total_count: pre.totalCount,
+            start_index: pre.startIndex,
+            has_more: pre.hasMore,
+          };
+        }
+      }
     }
   }
 
@@ -1439,28 +2017,135 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
+  async function handleSseNotesUpdated(ev: Event) {
+    if (isOfflineNow()) return;
+    const detail = (ev as CustomEvent<{
+      kind?: string;
+      project_id?: string | null;
+      rel_path?: string;
+      from_path?: string;
+      to_path?: string;
+    }>).detail;
+    if (!detail) return;
+    if (detail.project_id && projectId.value && detail.project_id !== projectId.value) return;
+
+    if (detail.kind === 'tree_changed') {
+      try {
+        const tree = await app.notesList(projectId.value);
+        notesTree.value = tree.entries ?? [];
+        void durableStorage.saveCachedNoteEntry({
+          projectId: projectId.value || 'global',
+          relPath: TREE_CACHE_PATH,
+          kind: 'tree',
+          content: JSON.stringify(notesTree.value),
+          versionCount: 0,
+        });
+        if (detail.from_path && detail.to_path && activeSpecPath.value === detail.from_path) {
+          activeSpecPath.value = detail.to_path;
+          activeContentLoadedPath.value = detail.to_path;
+        }
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    const updatedPath = detail.rel_path;
+    if (!updatedPath) return;
+    if (activeSpecPath.value && updatedPath === activeSpecPath.value && !contentDirty.value) {
+      await openSpec(updatedPath, true);
+    } else if (activeContextPath.value && updatedPath === activeContextPath.value && !contextDirty.value) {
+      if (activeSpecPath.value) await loadContextForSpec(activeSpecPath.value, true);
+    }
+  }
+
+  async function handleSseSpecFlowUpdated(ev: Event) {
+    if (isOfflineNow()) return;
+    const detail = (ev as CustomEvent<{ project_id?: string | null; revision?: number }>).detail;
+    if (!detail) return;
+    if (detail.project_id && projectId.value && detail.project_id !== projectId.value) return;
+    if (typeof detail.revision === 'number' && detail.revision <= state.value.revision) return;
+    try {
+      const sfRes = await app.getSpecFlowState(projectId.value);
+      if (sfRes.revision > state.value.revision) {
+        state.value = normalizeSpecFlowState(sfRes.state);
+        persistStateLocally(projectId.value, state.value);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleSyncOnlineEvent() {
+    void drainNotesOutbox();
+  }
+
+  function handleSignOutClearCaches() {
+    stopBackgroundSync();
+    state.value = defaultSpecFlowState();
+    notesTree.value = [];
+    activeSpecPath.value = null;
+    activeContent.value = '';
+    activeContentLoadedPath.value = null;
+    contentDirty.value = false;
+    activeContextContent.value = '';
+    activeContextExists.value = false;
+    activeContextLoadedFor.value = null;
+    contextDirty.value = false;
+    historyStacks.value = {};
+    versionHistoryByPath.value = {};
+    versionCountByPath.value = {};
+    baseContentByPath.value = {};
+    transcriptsByAgent.value = {};
+    quickAskHistory.value = [];
+    lastRouteBySpec.value = {};
+    pendingOutboxCount.value = 0;
+  }
+
+  function bindGlobalEvents() {
+    if (eventsBound || typeof window === 'undefined') return;
+    eventsBound = true;
+    window.addEventListener('ae-notes-updated', handleSseNotesUpdated);
+    window.addEventListener('ae-specflow-updated', handleSseSpecFlowUpdated);
+    window.addEventListener('ae-sync-online', handleSyncOnlineEvent);
+    window.addEventListener('ae-sign-out-clear-caches', handleSignOutClearCaches);
+  }
+
   function startBackgroundSync() {
+    bindGlobalEvents();
     if (diskPollTimer) return;
     diskPollTimer = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (isOfflineNow()) return;
       if (!activeSpecPath.value) return;
       try {
         const sfRes = await app.getSpecFlowState(projectId.value);
         if (sfRes.revision > state.value.revision) {
           state.value = normalizeSpecFlowState(sfRes.state);
+          persistStateLocally(projectId.value, state.value);
         }
         if (!contentDirty.value && activeSpecPath.value) {
-          const file = await app.notesReadFile(activeSpecPath.value, projectId.value);
+          const curPath = activeSpecPath.value;
+          const file = await app.notesReadFile(curPath, projectId.value);
           if (typeof file.version_count === 'number') {
-            versionCountByPath.value[activeSpecPath.value] = file.version_count;
+            versionCountByPath.value[curPath] = file.version_count;
           }
-          if (file.content !== activeContent.value && !contentDirty.value) {
+          if (file.content !== activeContent.value && !contentDirty.value && activeSpecPath.value === curPath) {
             activeContent.value = file.content;
-            syncStackFromDisk(activeSpecPath.value, file.content);
+            baseContentByPath.value[curPath] = file.content;
+            void durableStorage.saveCachedNoteEntry({
+              projectId: projectId.value || 'global',
+              relPath: curPath,
+              kind: isBoardPath(curPath) ? 'board' : 'note',
+              content: file.content,
+              versionCount: file.version_count ?? 0,
+            });
+            syncStackFromDisk(curPath, file.content);
             // An agent write is not a user edit. Without this its text comes back as
             // "[ADDED/EDITED]" in the next Explore diff, so the sweep re-reads the agent's own
             // output and reports on itself instead of on anything the user changed.
             if (file.latest_author_kind === 'session') {
-              ensureSpecMeta(activeSpecPath.value).last_explored_content = file.content;
+              ensureSpecMeta(curPath).last_explored_content = file.content;
             }
           }
         }
@@ -1484,6 +2169,8 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       diskPollTimer = null;
     }
   }
+
+  bindGlobalEvents();
 
   // Watch SSE transcript version bumps to refresh transcripts live
   watch(
@@ -1538,6 +2225,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     quickAskHistory,
     collapsedFolders,
     lastError,
+    pendingOutboxCount,
     loadingHistory,
     restoringHistory,
     projectId,
@@ -1600,5 +2288,6 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     runQuickAsk,
     startBackgroundSync,
     stopBackgroundSync,
+    drainNotesOutbox,
   };
 });

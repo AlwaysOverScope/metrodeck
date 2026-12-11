@@ -4,6 +4,7 @@ mod desktop_oauth;
 mod desktop_updater;
 mod native_ssh;
 mod pqc_tls;
+mod private_http;
 #[cfg(desktop)]
 mod tray;
 #[cfg(desktop)]
@@ -191,6 +192,7 @@ pub fn run() {
             native_ssh::ssh_native_close,
             native_ssh::ssh_native_list,
             native_ssh::ssh_native_scrollback,
+            private_http::mobile_private_http_fetch,
         ])
         .build(tauri::generate_context!())
         .expect("error while building MetroDeck Tauri application")

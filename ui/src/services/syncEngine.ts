@@ -13,6 +13,7 @@ import { isLocalhostUrl, isSafeBearerEndpoint } from './endpointRace';
 import { durableStorage } from './storage';
 import { generateUuidV7 } from './uuid7';
 import {
+  normalizeSyncServerKey,
   reconcileCursorWithServerLatest,
   resolveInitialCursor,
   switchServerCursor,
@@ -192,10 +193,12 @@ export class DurableSyncEngine {
   }
 
   async hydrate(): Promise<ServerEvent[]> {
+    const serverUrl = this.cb.getServerUrl();
+    durableStorage.setActiveServerKey(serverUrl);
     const [meta, outbox, events, acks] = await Promise.all([
       durableStorage.getSyncMeta(),
       durableStorage.listOutbox(),
-      durableStorage.listCachedEvents(150),
+      durableStorage.listCachedEvents(150, serverUrl),
       durableStorage.getRecentAcks(),
     ]);
     const cursor = resolveInitialCursor(meta, this.cb.getServerUrl());
@@ -252,7 +255,7 @@ export class DurableSyncEngine {
     void this.syncNow();
   }
 
-  stop(): void {
+  stop(discardPending = false): void {
     this.started = false;
     this.syncEpoch += 1;
     this.syncAbort?.abort();
@@ -262,7 +265,21 @@ export class DurableSyncEngine {
     this.syncPendingAfterCurrent = false;
     this.needsReconnectOnVisible = false;
     this.stopLivenessWatchdog();
-    this.flushSsePersistenceNow();
+    if (discardPending) {
+      if (this.ssePersistTimer) {
+        clearTimeout(this.ssePersistTimer);
+        this.ssePersistTimer = null;
+      }
+      this.pendingSseEventsToPersist = [];
+      this.sseMetaDirty = false;
+      this.outbox = [];
+      this.recentAcks = [];
+      this.lastSeenSeq = 0;
+      this.seqByServer = {};
+      this.lastSyncedAt = null;
+    } else {
+      this.flushSsePersistenceNow();
+    }
     this.stopSse();
     this.clearTimers();
     if (typeof window !== 'undefined') {
@@ -486,6 +503,7 @@ export class DurableSyncEngine {
       status: 'queued',
       attempts: 0,
       summary: customSummary ?? describeCommandAction(action),
+      serverOrigin: normalizeSyncServerKey(this.cb.getServerUrl()) || undefined,
     };
 
     await durableStorage.upsertOutboxEntry(entry);
@@ -547,8 +565,15 @@ export class DurableSyncEngine {
       this.setState('syncing');
     }
 
+    // Ensure cursor matches the currently selected daemon before choosing deliverable commands
+    this.alignCursorToActiveServer();
+    durableStorage.setActiveServerKey(this.cb.getServerUrl());
+    const activeOrigin = this.activeServerKey;
+
     const deliverable = this.outbox.filter(
-      (e) => e.status === 'queued' || e.status === 'ambiguous_retry'
+      (e) =>
+        (e.status === 'queued' || e.status === 'ambiguous_retry') &&
+        (!e.serverOrigin || !activeOrigin || e.serverOrigin === activeOrigin)
     );
 
     const nowIso = new Date().toISOString();
@@ -616,7 +641,7 @@ export class DurableSyncEngine {
         // so stale `agent.queue_updated` replays can never resurrect an already-sent prompt.
         const freshEvents = filterFreshSyncEvents(resp.events, this.lastSeenSeq, didResetCursor);
         if (freshEvents.length > 0) {
-          await durableStorage.appendCachedEvents(freshEvents).catch(() => {});
+          await durableStorage.appendCachedEvents(freshEvents, this.activeServerKey).catch(() => {});
           collectedEvents.push(...freshEvents);
         }
 
@@ -822,7 +847,7 @@ export class DurableSyncEngine {
     }
     if (this.pendingSseEventsToPersist.length > 0) {
       const batch = this.pendingSseEventsToPersist.splice(0, this.pendingSseEventsToPersist.length);
-      void durableStorage.appendCachedEvents(batch).catch(() => {});
+      void durableStorage.appendCachedEvents(batch, this.activeServerKey).catch(() => {});
     }
   }
 
