@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import AeMermaidBlock from '@/components/AeMermaidBlock.vue';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
 import { openEditorUri } from '@/services/tauriBridge';
 import { useAppStore } from '@/stores/app';
@@ -10,6 +11,7 @@ import {
   getFileOpenEditorMeta,
   resolveRemoteSshTargetForServer,
 } from '@/utils/editorLinks';
+import { splitMarkdownWithMermaidSegments } from '@/utils/mermaidRenderer';
 
 const props = defineProps<{
   text: string;
@@ -389,11 +391,13 @@ function cachedRender(src: string): string {
   return html;
 }
 
-const renderedHtml = computed(() => {
-  const src = (props.text || '').replace(/\r\n/g, '\n');
-  if (!src.trim()) return '';
-  return cachedRender(src);
-});
+const segments = computed(() =>
+  splitMarkdownWithMermaidSegments(props.text || '').map((seg) =>
+    seg.kind === 'markdown'
+      ? { kind: 'markdown' as const, html: seg.text.trim() ? cachedRender(seg.text) : '' }
+      : { kind: 'mermaid' as const, code: seg.code }
+  )
+);
 
 function renderMarkdownSource(src: string): string {
 
@@ -677,21 +681,25 @@ function renderMarkdownSource(src: string): string {
   return html.join('');
 }
 
-watch(renderedHtml, () => {
+watch(segments, () => {
   void nextTick(updateTableOverflowFlags);
 });
 </script>
 
 <template>
-  <!-- eslint-disable-next-line vue/no-v-html -->
   <div
     ref="rootEl"
     class="ae-md"
     :class="{ 'ae-md--android': isAndroid }"
     @click="handleMarkdownClick"
     @mouseover="handleMarkdownMouseOver"
-    v-html="renderedHtml"
-  />
+  >
+    <template v-for="(seg, idx) in segments" :key="idx">
+      <!-- eslint-disable-next-line vue/no-v-html -->
+      <div v-if="seg.kind === 'markdown'" class="ae-md-chunk" v-html="seg.html" />
+      <AeMermaidBlock v-else :code="seg.code" />
+    </template>
+  </div>
 </template>
 
 <style scoped>
