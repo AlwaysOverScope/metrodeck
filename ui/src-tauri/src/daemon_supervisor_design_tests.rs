@@ -80,13 +80,20 @@ impl Drop for TempHome {
 #[cfg(unix)]
 fn fake_daemon(path: &Path, version: &str) {
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id()
+    ));
     fs::write(
-        path,
+        &tmp,
         format!("#!/bin/sh\necho \"metrodeck-daemon {version} (test build)\"\n"),
     )
     .unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&tmp, path).unwrap();
 }
 
 /// A long-running process whose argv[0] is `path`, so it matches the supervisor's
@@ -94,15 +101,41 @@ fn fake_daemon(path: &Path, version: &str) {
 /// test binary running only `sleeper_process` (macOS kills copied system binaries).
 #[cfg(unix)]
 fn spawn_long_running_at(path: &Path) -> Child {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::copy(std::env::current_exe().unwrap(), path).unwrap();
-    Command::new(path)
-        .args(["--ignored", "--exact", "daemon_supervisor::design_tests::sleeper_process", "--nocapture"])
-        .env("MD_TEST_SLEEPER", "1")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap()
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id()
+    ));
+    fs::copy(std::env::current_exe().unwrap(), &tmp).unwrap();
+    fs::rename(&tmp, path).unwrap();
+
+    // On Linux, a parallel test thread calling `fork()` while `fs::copy()` holds a write fd
+    // briefly inherits that `O_CLOEXEC` fd until the sibling child finishes `execve()`, causing
+    // a transient `ETXTBSY` (errno 26) if we `execve(path)` in that microsecond window.
+    let mut last_err = None;
+    for _ in 0..20 {
+        match Command::new(path)
+            .args(["--ignored", "--exact", "daemon_supervisor::design_tests::sleeper_process", "--nocapture"])
+            .env("MD_TEST_SLEEPER", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => return child,
+            Err(err) if err.raw_os_error() == Some(26) => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => panic!("failed to spawn test sleeper at {}: {err}", path.display()),
+        }
+    }
+    panic!(
+        "failed to spawn test sleeper at {} after ETXTBSY retries: {:?}",
+        path.display(),
+        last_err
+    );
 }
 
 /// Not a test: the body of `spawn_long_running_at`'s child process.
@@ -260,6 +293,52 @@ fn dmg_opens_as_branded_drag_to_install_window() {
     ] {
         assert!(CI_WORKFLOW.contains(needle), "DMG layout CI guard lost: {needle}");
     }
+}
+
+#[test]
+fn every_ci_job_has_explicit_timeout() {
+    // Without a job-level timeout-minutes, GitHub defaults to 360m (6h), so a single
+    // wedged runner holds the `main` concurrency lock for hours.
+    let mut in_jobs = false;
+    let mut current_job: Option<String> = None;
+    let mut has_timeout = false;
+    let mut missing = Vec::new();
+
+    for line in CI_WORKFLOW.lines() {
+        if !in_jobs {
+            if line == "jobs:" {
+                in_jobs = true;
+            }
+            continue;
+        }
+        if !line.starts_with(' ') && !line.trim().is_empty() && !line.starts_with('#') {
+            break;
+        }
+        if line.starts_with("  ")
+            && !line.starts_with("   ")
+            && line.trim_end().ends_with(':')
+            && !line.trim_start().starts_with('#')
+        {
+            if let Some(job) = current_job.take() {
+                if !has_timeout {
+                    missing.push(job);
+                }
+            }
+            current_job = Some(line.trim().trim_end_matches(':').to_string());
+            has_timeout = false;
+        } else if line.starts_with("    timeout-minutes:") {
+            has_timeout = true;
+        }
+    }
+    if let Some(job) = current_job {
+        if !has_timeout {
+            missing.push(job);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "every job in .github/workflows/ci-release.yml must declare job-level timeout-minutes; missing: {missing:?}"
+    );
 }
 
 #[test]
