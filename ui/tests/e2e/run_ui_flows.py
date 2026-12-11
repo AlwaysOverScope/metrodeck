@@ -2168,6 +2168,76 @@ def test_25_nested_folders_notes_and_canvases(page: Page, h: FlowHarness) -> Non
     h.assert_no_runtime_errors("nested_folders_notes_and_canvases")
 
 
+def test_26_specflow_right_click_context_menus(page: Page, h: FlowHarness) -> None:
+    """SpecFlow supports right-click context menus across sidebar background, entries, editor, and topbar."""
+    h.goto_hash(page, "/specflow")
+    tree = page.locator(".sf-tree-scroll").first
+    expect(tree).to_be_visible(timeout=8_000)
+
+    # 1. Right-click empty space in SpecFlow sidebar tree -> create a spec via context menu
+    tree_box = tree.bounding_box()
+    assert tree_box is not None and tree_box["height"] > 40
+    page.mouse.click(
+        tree_box["x"] + tree_box["width"] * 0.5,
+        tree_box["y"] + tree_box["height"] - 10,
+        button="right",
+    )
+    menu = page.locator(".ae-ctx-menu[role='menu']").first
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="New Spec Note")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="New Spatial Canvas Board")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="New Folder")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Refresh Tree")).to_be_visible()
+    menu.get_by_role("menuitem", name="New Spec Note").click()
+
+    modal_input = page.locator(".sf-modal input[type='text']").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("CtxMenuSpec")
+    page.locator(".sf-modal button[type='submit']").first.click()
+
+    spec_row = page.locator(".sf-tree-row--file", has_text="CtxMenuSpec").first
+    expect(spec_row).to_be_visible(timeout=8_000)
+
+    # 2. Right-click the spec row -> verify rich actions & Duplicate Spec
+    spec_row.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="Open Twin .context")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Version History")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Copy Path")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Delete Spec")).to_be_visible()
+    menu.get_by_role("menuitem", name="Duplicate Spec").click()
+
+    dup_row = page.locator(".sf-tree-row--file", has_text="CtxMenuSpec Copy").first
+    expect(dup_row).to_be_visible(timeout=8_000)
+
+    # 3. Right-click the SpecFlow document editor surface -> insert a Markdown table & open twin .context
+    editor_pane = page.locator(".sf-editor-pane").first
+    expect(editor_pane).to_be_visible(timeout=5_000)
+    editor_pane.locator(".sf-doc-title").first.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="Insert Inline Canvas")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Insert Mermaid Diagram")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Insert Markdown Table")).to_be_visible()
+    menu.get_by_role("menuitem", name="Insert Markdown Table").click()
+    expect(page.locator(".cm-obs-table-card table").first).to_be_visible(timeout=8_000)
+
+    editor_pane.locator(".sf-doc-title").first.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    menu.get_by_role("menuitem", name="Open Twin .context").click()
+    expect(page.get_by_role("tab", name="Context")).to_have_attribute("aria-selected", "true", timeout=5_000)
+
+    # 4. Right-click the SpecFlow topbar -> verify topbar context menu & Escape dismissal
+    page.locator(".sf-topbar .sf-crumb").first.click(button="right")
+    expect(menu).to_be_visible(timeout=5_000)
+    expect(menu.get_by_role("menuitem", name="Back to Note")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Version History")).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Ship & Archive as Contract")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden(timeout=3_000)
+
+    h.assert_no_runtime_errors("specflow_right_click_context_menus")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -2194,6 +2264,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("23_safe_note_and_folder_deletion", test_23_safe_note_and_folder_deletion),
     ("24_markdown_table_rendering", test_24_markdown_table_rendering),
     ("25_nested_folders_notes_and_canvases", test_25_nested_folders_notes_and_canvases),
+    ("26_specflow_right_click_context_menus", test_26_specflow_right_click_context_menus),
 ]
 
 

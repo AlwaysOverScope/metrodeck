@@ -27,7 +27,11 @@ import {
   trailingInterruptDivider,
 } from '@/utils/chatMessage';
 import type { SpecialChatMessage } from '@/utils/specialChatMessages';
-import { copyTextWithToast, openContextMenu } from '@/composables/useContextMenu';
+import {
+  copyTextWithToast,
+  openContextMenu,
+  type ContextMenuItem,
+} from '@/composables/useContextMenu';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import {
@@ -1058,6 +1062,141 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
   sf.state.routing_prefs.policy = policy;
   sf.scheduleSaveState();
 }
+
+async function handleDuplicateEntry(entry: NoteTreeEntry) {
+  await sf.duplicateSpecEntry(entry.rel_path);
+}
+
+async function handleExploreEntry(relPath: string) {
+  await handleSelectSpec(relPath);
+  await sf.runExplore(relPath);
+}
+
+async function handleHistoryEntry(relPath: string) {
+  await handleSelectSpec(relPath);
+  activeDrawer.value = 'history';
+  void sf.fetchHistoryForPath(relPath);
+}
+
+function openTopbarContextMenu(ev: MouseEvent) {
+  if (!activeSpecPath.value) {
+    openEmptyStageContextMenu(ev);
+    return;
+  }
+  const path = activeSpecPath.value;
+  const isBoard = activeIsBoard.value;
+  const items: ContextMenuItem[] = [
+    {
+      id: 'sf-hdr-explore',
+      label: 'Explore Spec with Agents',
+      icon: 'play',
+      action: () => sf.runExplore(path),
+    },
+    {
+      id: 'sf-hdr-history',
+      label: 'Version History',
+      icon: 'info',
+      action: () => toggleDrawer('history'),
+    },
+    {
+      id: 'sf-hdr-context',
+      label: activeSubView.value === 'context' ? (isBoard ? 'Back to Canvas' : 'Back to Note') : 'Open Twin .context',
+      icon: 'split',
+      action: () => {
+        activeSubView.value = activeSubView.value === 'context' ? 'doc' : 'context';
+      },
+    },
+    {
+      id: 'sf-hdr-duplicate',
+      label: isBoard ? 'Duplicate Board' : 'Duplicate Spec',
+      icon: 'copy',
+      separatorBefore: true,
+      action: async () => {
+        await sf.duplicateSpecEntry(path);
+      },
+    },
+    {
+      id: 'sf-hdr-move',
+      label: 'Move to Folder…',
+      icon: 'folder',
+      action: () => {
+        moveEntryTarget.value = null;
+        moveTargetFolder.value = activeBreadcrumb.value.folder;
+        moveModalOpen.value = true;
+      },
+    },
+    {
+      id: 'sf-hdr-copy-path',
+      label: 'Copy Path',
+      icon: 'copy',
+      action: () => copyTextWithToast(path, 'path', app.addToast),
+    },
+  ];
+  if (!isBoard || activeSubView.value === 'context') {
+    items.push({
+      id: 'sf-hdr-raw',
+      label: rawSourceMode.value ? 'Switch to Live Editor' : 'View Raw Markdown',
+      icon: 'code',
+      action: () => {
+        rawSourceMode.value = !rawSourceMode.value;
+      },
+    });
+  }
+  items.push(
+    {
+      id: 'sf-hdr-ship',
+      label: 'Ship & Archive as Contract',
+      icon: 'check',
+      separatorBefore: true,
+      action: () => openShipModal(),
+    },
+    {
+      id: 'sf-hdr-delete',
+      label: isBoard ? 'Delete Board' : 'Delete Spec',
+      icon: 'trash',
+      danger: true,
+      separatorBefore: true,
+      action: () => handleDeleteActiveSpec(),
+    }
+  );
+  openContextMenu(ev, {
+    title: activeBreadcrumb.value.title,
+    subtitle: path,
+    items,
+  });
+}
+
+function openEmptyStageContextMenu(ev: MouseEvent) {
+  openContextMenu(ev, {
+    title: 'SpecFlow',
+    items: [
+      {
+        id: 'sf-empty-new-note',
+        label: 'New Spec Note',
+        icon: 'plus',
+        action: () => {
+          createModal.value = { kind: 'note', folder: '', value: '' };
+        },
+      },
+      {
+        id: 'sf-empty-new-board',
+        label: 'New Spatial Canvas Board',
+        icon: 'plus',
+        action: () => {
+          createModal.value = { kind: 'board', folder: '', value: '' };
+        },
+      },
+      {
+        id: 'sf-empty-new-folder',
+        label: 'New Folder',
+        icon: 'folder',
+        action: () => {
+          createModal.value = { kind: 'folder', folder: '', value: '' };
+        },
+      },
+    ],
+  });
+}
 </script>
 
 <template>
@@ -1085,6 +1224,9 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
         @open-new-folder="(folder) => (createModal = { kind: 'folder', folder: folder ?? '', value: '' })"
         @move-entry="openMoveEntryModal"
         @delete-entry="handleRequestDeleteEntry"
+        @duplicate-entry="handleDuplicateEntry"
+        @explore-entry="handleExploreEntry"
+        @history-entry="handleHistoryEntry"
         @open-new-agent="openNewAgentModal"
         @toggle-drawer="toggleDrawer"
       />
@@ -1216,7 +1358,7 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
         <!-- STANDARD SPEC / CANVAS / ACTIVITY STAGE -->
         <template v-else>
           <!-- Opinionated Minimal Top Bar -->
-          <header class="sf-topbar">
+          <header class="sf-topbar" @contextmenu="openTopbarContextMenu">
             <div class="sf-topbar__left">
               <button
                 type="button"
@@ -1591,7 +1733,11 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
 
           <!-- MAIN DOCUMENT / CANVAS / ACTIVITY CONTENT -->
           <div class="sf-stage-body">
-            <div v-if="!activeSpecPath" class="sf-empty-stage">
+            <div
+              v-if="!activeSpecPath"
+              class="sf-empty-stage"
+              @contextmenu="openEmptyStageContextMenu"
+            >
               <h2>SpecFlow</h2>
               <p>
                 Write living specs and spatial boards. Click <strong>Explore</strong> to verify your diff with deterministic tests across your connected team.
@@ -1660,10 +1806,15 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
                 :comments="[]"
                 :active-comment-id="null"
                 :comments-enabled="false"
+                :is-context-view="true"
                 @update:model-value="sf.updateActiveContext"
                 @send-bottom-prompt="handleBottomNotePrompt"
                 @open-wikilink="handleOpenWikilink"
                 @dispatch-selection="handleCanvasDispatch"
+                @toggle-raw-mode="rawSourceMode = !rawSourceMode"
+                @open-history="toggleDrawer('history')"
+                @toggle-context="activeSubView = 'doc'"
+                @run-explore="handleExplore"
               />
             </div>
 
@@ -1699,6 +1850,10 @@ function updateRoutingPolicy(policy: SpecFlowRoutingPolicy) {
               @send-bottom-prompt="handleBottomNotePrompt"
               @open-wikilink="handleOpenWikilink"
               @dispatch-selection="handleCanvasDispatch"
+              @toggle-raw-mode="rawSourceMode = !rawSourceMode"
+              @open-history="toggleDrawer('history')"
+              @toggle-context="activeSubView = 'context'"
+              @run-explore="handleExplore"
             />
           </div>
         </template>
