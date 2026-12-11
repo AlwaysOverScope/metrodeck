@@ -10464,7 +10464,7 @@ async function quickApproveSessionReview(approvalId: string) {
               />
             </button>
 
-            <div v-if="stageMoreOpen" class="stage-more-menu" role="menu">
+            <div v-if="stageMoreOpen" v-edge-guard class="stage-more-menu" role="menu">
               <div
                 v-if="activeSession?.entityId && activeSessionCompatibleAccounts.length > 0"
                 class="stage-more-section"
@@ -12826,7 +12826,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     </svg>
                   </button>
 
-                  <div v-if="showRunInPicker" class="spawn-vm-picker__menu" role="listbox" aria-label="Select VM">
+                  <div v-if="showRunInPicker" v-edge-guard class="spawn-vm-picker__menu" role="listbox" aria-label="Select VM">
                     <button
                       v-if="!selectedSpawnUsesSharedHostDefault"
                       type="button"
