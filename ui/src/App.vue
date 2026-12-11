@@ -18,7 +18,12 @@ import AeContextMenu from '@/components/AeContextMenu.vue';
 import AeCommandPalette from '@/components/AeCommandPalette.vue';
 import AeWhatsNewModal from '@/components/AeWhatsNewModal.vue';
 import AeProjectDeleteModal from '@/components/AeProjectDeleteModal.vue';
-import { isTauriRuntime as isTauriShell, onCoreStatusChanged } from '@/services/tauriBridge';
+import {
+  isTauriRuntime as isTauriShell,
+  onCoreStatusChanged,
+  openExternalUrl,
+} from '@/services/tauriBridge';
+import { externalLinkToOpen } from '@/utils/externalLinks';
 import MobileConnectView from '@/views/MobileConnectView.vue';
 import {
   isAndroidNativeApp,
@@ -368,6 +373,46 @@ function dismissFirstRunModal() {
     sessionStorage.setItem('ae_first_run_dismissed', '1');
   }
 }
+
+/**
+ * Open `target="_blank"` links ourselves.
+ *
+ * The desktop webview has no tab to open one in and no new-window handler, so every such anchor
+ * was simply dead — including every URL in a chat message. Delegated from the document rather
+ * than wired per anchor: there were 24 of them across 8 files, and a link added tomorrow should
+ * work without anyone remembering this.
+ *
+ * `externalLinkToOpen` decides what is safe to take over; bubble phase, so a handler closer to
+ * the element (Android's browser hand-off, a file chip opening an editor) gets it first and this
+ * sees `defaultPrevented`.
+ */
+function handleExternalLinkClick(ev: MouseEvent) {
+  const anchor = (ev.target as HTMLElement | null)?.closest?.('a[href]') as
+    | HTMLAnchorElement
+    | null;
+  if (!anchor) return;
+  const url = externalLinkToOpen({
+    href: anchor.getAttribute('href'),
+    target: anchor.getAttribute('target'),
+    defaultPrevented: ev.defaultPrevented,
+    button: ev.button,
+  });
+  if (!url) return;
+  ev.preventDefault();
+  void openExternalUrl(url);
+}
+
+onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', handleExternalLinkClick);
+  }
+});
+
+onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('click', handleExternalLinkClick);
+  }
+});
 
 // Menu bar / tray changed Core (start, stop, Host mode): resync the window.
 let unlistenCoreStatus: (() => void) | null = null;
