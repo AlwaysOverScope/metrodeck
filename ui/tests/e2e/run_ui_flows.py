@@ -2095,6 +2095,79 @@ def test_24_markdown_table_rendering(page: Page, h: FlowHarness) -> None:
     h.assert_no_runtime_errors("markdown_table_rendering")
 
 
+def test_25_nested_folders_notes_and_canvases(page: Page, h: FlowHarness) -> None:
+    """Multi-layered nested folders work for both notes and canvas boards in SpecFlow and ProjectsView."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    # 1. Create top-level folder 'LayerOne' in SpecFlow
+    page.locator("button[title='New Folder']").first.click()
+    modal = page.locator(".sf-modal").first
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.locator("input.sf-input").fill("LayerOne")
+    modal.get_by_role("button", name="Create").click()
+    expect(modal).not_to_be_visible(timeout=5_000)
+
+    layer1 = page.locator(".sf-tree-row--folder", has_text="LayerOne").first
+    expect(layer1).to_be_visible(timeout=5_000)
+
+    # 2. Right-click LayerOne -> New Subfolder Here -> 'LayerTwo' (2nd folder layer)
+    layer1.click(button="right")
+    page.get_by_role("menuitem", name="New Subfolder Here").first.click()
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.locator("input.sf-input").fill("LayerTwo")
+    modal.get_by_role("button", name="Create").click()
+    expect(modal).not_to_be_visible(timeout=5_000)
+
+    layer2 = page.locator(".sf-tree-row--folder", has_text="LayerTwo").first
+    expect(layer2).to_be_visible(timeout=5_000)
+
+    # Verify LayerTwo is visibly indented deeper than LayerOne
+    pad1 = float(layer1.evaluate("el => parseFloat(getComputedStyle(el).paddingLeft)"))
+    pad2 = float(layer2.evaluate("el => parseFloat(getComputedStyle(el).paddingLeft)"))
+    assert pad2 > pad1, f"Expected nested LayerTwo padding ({pad2}) > LayerOne padding ({pad1})"
+
+    # 3. Create both a Canvas Board and a Note inside LayerOne/LayerTwo
+    layer2.click(button="right")
+    page.get_by_role("menuitem", name="New Canvas Board Here").first.click()
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.locator("input.sf-input").fill("DeepBoard")
+    modal.get_by_role("button", name="Create").click()
+    expect(modal).not_to_be_visible(timeout=5_000)
+    expect(page.locator(".sf-tree-row--file", has_text="DeepBoard").first).to_be_visible(timeout=5_000)
+
+    layer2.click(button="right")
+    page.get_by_role("menuitem", name="New Note Here").first.click()
+    expect(modal).to_be_visible(timeout=5_000)
+    modal.locator("input.sf-input").fill("DeepSpec")
+    modal.get_by_role("button", name="Create").click()
+    expect(modal).not_to_be_visible(timeout=5_000)
+    expect(page.locator(".sf-tree-row--file", has_text="DeepSpec").first).to_be_visible(timeout=5_000)
+
+    # 4. In ProjectsView (/projects), right-click LayerOne -> New Subfolder Here -> 'SubCanvasDir'
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+    proj_l1 = page.locator(".tree-row", has_text="LayerOne").first
+    expect(proj_l1).to_be_visible(timeout=5_000)
+    proj_l1.click(button="right")
+    page.get_by_role("menuitem", name="New Subfolder Here").first.click()
+    create_input = page.locator(".vault-create-input").first
+    expect(create_input).to_be_visible(timeout=5_000)
+    create_input.fill("SubCanvasDir")
+    create_input.press("Enter")
+
+    sub_dir = page.locator(".tree-row", has_text="SubCanvasDir").first
+    expect(sub_dir).to_be_visible(timeout=5_000)
+    sub_dir.click(button="right")
+    page.get_by_role("menuitem", name="New Canvas Board Here").first.click()
+    expect(create_input).to_be_visible(timeout=5_000)
+    create_input.fill("ArchCanvas")
+    create_input.press("Enter")
+    expect(page.locator(".tree-row", has_text="ArchCanvas").first).to_be_visible(timeout=5_000)
+
+    h.assert_no_runtime_errors("nested_folders_notes_and_canvases")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -2120,6 +2193,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("22_mermaid_diagram_rendering", test_22_mermaid_diagram_rendering),
     ("23_safe_note_and_folder_deletion", test_23_safe_note_and_folder_deletion),
     ("24_markdown_table_rendering", test_24_markdown_table_rendering),
+    ("25_nested_folders_notes_and_canvases", test_25_nested_folders_notes_and_canvases),
 ]
 
 
