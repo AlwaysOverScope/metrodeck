@@ -71,10 +71,10 @@ watch([() => props.code, themeMode], () => {
 }
 
 .mmd-node-svg :deep(svg) {
+  width: 100%;
+  height: 100%;
   max-width: 100%;
   max-height: 100%;
-  width: auto;
-  height: auto;
   display: block;
 }
 
