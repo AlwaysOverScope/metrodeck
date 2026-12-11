@@ -1309,6 +1309,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "libc",
  "metrodeck-clawtree",
  "metrodeck-host",
  "metrodeck-policy",
