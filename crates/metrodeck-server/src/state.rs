@@ -149,6 +149,8 @@ pub struct AppState {
     pub hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
     /// Daemon-lifetime random HMAC-SHA256 signing key for per-session MCP tokens.
     pub mcp_signing_key: Arc<[u8; 32]>,
+    /// Provider-agnostic cloud sync vault & in-memory notes/SpecFlow cache (zero daemon disk notes in cloud mode).
+    pub cloud_vault: Arc<crate::cloud_vault::CloudVaultManager>,
 }
 
 fn generate_daemon_signing_key() -> Arc<[u8; 32]> {
@@ -196,6 +198,7 @@ impl AppState {
             config.hub_refresh_token.as_deref(),
         ));
         let mcp_signing_key = generate_daemon_signing_key();
+        let cloud_vault = Arc::new(crate::cloud_vault::CloudVaultManager::new());
         let git_delegate = Arc::new(GitBuiltinToolDelegate {
             config: config.clone(),
             store: store.clone(),
@@ -207,6 +210,7 @@ impl AppState {
             vault_plugins: vault_plugins.clone(),
             hub_lease: hub_lease.clone(),
             mcp_signing_key: mcp_signing_key.clone(),
+            cloud_vault: cloud_vault.clone(),
         });
         let tools = ToolsBridge::new(store.clone(), config.push_webhook_url.clone())
             .with_builtin_delegate(git_delegate);
@@ -228,6 +232,7 @@ impl AppState {
             vault_plugins,
             hub_lease,
             mcp_signing_key,
+            cloud_vault,
         };
         crate::extensions::ensure_default_core_extensions(&app);
         crate::compat::reconcile_compatibility_sync_on_startup(&app);
@@ -249,6 +254,7 @@ struct GitBuiltinToolDelegate {
     vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
     mcp_signing_key: Arc<[u8; 32]>,
+    cloud_vault: Arc<crate::cloud_vault::CloudVaultManager>,
 }
 
 #[async_trait]
@@ -301,6 +307,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         vault_plugins: self.vault_plugins.clone(),
                         hub_lease: self.hub_lease.clone(),
                         mcp_signing_key: self.mcp_signing_key.clone(),
+                        cloud_vault: self.cloud_vault.clone(),
                     };
                     return Some(
                         crate::extensions::execute_extension_action(&temp_state, &ext, req)
@@ -333,6 +340,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             vault_plugins: self.vault_plugins.clone(),
             hub_lease: self.hub_lease.clone(),
             mcp_signing_key: self.mcp_signing_key.clone(),
+            cloud_vault: self.cloud_vault.clone(),
         };
 
         if tool.name.starts_with("notes.") {
@@ -352,17 +360,36 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                 .as_ref()
                 .map(|a| serde_json::to_value(&a.runtime).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "agent".into()));
 
+            let use_cloud = temp_state.cloud_vault.is_cloud_notes_mode(&temp_state);
             let res = match tool.name.as_str() {
-                "notes.list" => crate::notes::list_notes(&temp_state, project_id.as_deref())
-                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null)),
+                "notes.list" => {
+                    if use_cloud {
+                        temp_state
+                            .cloud_vault
+                            .list_notes(&temp_state, project_id.as_deref())
+                            .await
+                            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    } else {
+                        crate::notes::list_notes(&temp_state, project_id.as_deref())
+                            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    }
+                }
                 "notes.read" => {
                     let path = req
                         .args
                         .get("path")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Scratchpad.md");
-                    crate::notes::read_note(&temp_state, project_id.as_deref(), path)
-                        .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    if use_cloud {
+                        temp_state
+                            .cloud_vault
+                            .read_note(&temp_state, project_id.as_deref(), path)
+                            .await
+                            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    } else {
+                        crate::notes::read_note(&temp_state, project_id.as_deref(), path)
+                            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    }
                 }
                 "notes.write" => {
                     let path = req
@@ -377,21 +404,28 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    crate::notes::write_note_with_meta(
-                        &temp_state,
-                        &crate::notes::WriteNoteRequest {
-                            project_id: project_id.clone(),
-                            path,
-                            content,
-                            author_kind: Some("session".into()),
-                            author_label: Some(author_label),
-                            session_id: req.requester_entity_id.clone(),
-                            runtime: runtime_str,
-                            summary: req.args.get("summary").and_then(|v| v.as_str()).map(String::from),
+                    let wreq = crate::notes::WriteNoteRequest {
+                        project_id: project_id.clone(),
+                        path,
+                        content,
+                        author_kind: Some("session".into()),
+                        author_label: Some(author_label),
+                        session_id: req.requester_entity_id.clone(),
+                        runtime: runtime_str,
+                        summary: req.args.get("summary").and_then(|v| v.as_str()).map(String::from),
                         base_version: None,
-                        },
-                    )
-                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    };
+                    if use_cloud {
+                        temp_state
+                            .cloud_vault
+                            .write_note_checked(&temp_state, &wreq)
+                            .await
+                            .map_err(crate::notes::NoteWriteError::into_string)
+                            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    } else {
+                        crate::notes::write_note_with_meta(&temp_state, &wreq)
+                            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    }
                 }
                 "notes.check" => {
                     let path = req
@@ -411,19 +445,25 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         .get("checked")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                    crate::notes::check_note_item(
-                        &temp_state,
-                        &crate::notes::CheckNoteItemRequest {
-                            project_id: project_id.clone(),
-                            path,
-                            needle,
-                            checked,
-                            author_label: Some(author_label),
-                            session_id: req.requester_entity_id.clone(),
-                            runtime: runtime_str,
-                        },
-                    )
-                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    let creq = crate::notes::CheckNoteItemRequest {
+                        project_id: project_id.clone(),
+                        path,
+                        needle,
+                        checked,
+                        author_label: Some(author_label),
+                        session_id: req.requester_entity_id.clone(),
+                        runtime: runtime_str,
+                    };
+                    if use_cloud {
+                        temp_state
+                            .cloud_vault
+                            .check_note_item(&temp_state, &creq)
+                            .await
+                            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    } else {
+                        crate::notes::check_note_item(&temp_state, &creq)
+                            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                    }
                 }
                 _ => return None,
             };

@@ -2272,6 +2272,7 @@ export interface SetupSyncProfile {
   storage_mode: SyncStorageMode;
   display_name: string;
   primary_email?: string | null;
+  cloud_provider?: string | null;
   cloud_sync_endpoint?: string | null;
   auto_sync_android: boolean;
   linked_accounts: LinkedIdentityAccount[];
@@ -2456,6 +2457,8 @@ export interface SetupSyncBundle {
   extensions: ExtensionPackage[];
   tasks?: TaskItem[];
   notes?: Record<string, Record<string, string>>;
+  note_meta?: Record<string, Record<string, string>>;
+  note_tombstones?: Record<string, Record<string, string>>;
   project_secrets?: ProjectSecretSpec[];
   secrets?: ProjectSecretSpec[];
   tombstones?: Record<string, string>;

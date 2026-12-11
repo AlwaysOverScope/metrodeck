@@ -37,6 +37,7 @@ pub mod specflow;
 
 // Provider integrations, host-side secrets, and multi-device encrypted sync
 pub mod account_sync;
+pub mod cloud_vault;
 pub mod integrations;
 pub mod mcp_integrations;
 pub mod secret_access;
