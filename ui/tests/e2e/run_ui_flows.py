@@ -2018,6 +2018,83 @@ def test_23_safe_note_and_folder_deletion(page: Page, h: FlowHarness) -> None:
     h.assert_no_runtime_errors("safe_note_and_folder_deletion")
 
 
+def test_24_markdown_table_rendering(page: Page, h: FlowHarness) -> None:
+    """GFM Markdown tables render cleanly as HTML tables in .md files and switch to raw edit on click."""
+    sample_table = "\n".join(
+        [
+            "# Data Domains",
+            "",
+            "| Data domain | Single writer of truth | Storage & replication path | Touched by Farvegur? |",
+            "| --- | --- | --- | --- |",
+            "| Accounts, identity, API keys, billing, entitlements, quotas | Global plane | Global HA store; read-only snapshots cached downward by PoPs as needed | **No** |",
+            "| PoP registry, liveness heartbeats, Farvegur state/lag | Global plane (`global-registry`) | Global HA store (updated by PoP heartbeats + health probes) | **No** |",
+            "| Desired resource state (`desired_vms`, monotonic `generation`) | Global plane | Global HA store → pushed/pulled downward into PoP's excluded local namespace | **No** |",
+            "| Observed resource state (`observed_vms`, lifecycle events, errors) | Regional PoP | Local Spoke MongoDB RS → **Farvegur** → Global Hub MongoDB (`{ dc: 1, _id: 1 }`) | **Yes** |",
+            "| Regional capacity summaries & usage/billing ledger | Regional PoP | Local Spoke MongoDB RS → **Farvegur** → Global Hub MongoDB | **Yes** |",
+            "| High-frequency telemetry (CPU/net metrics, logs, serial console) | Regional PoP | Dedicated observability pipeline (Prometheus/OTel) — **never MongoDB** | **No** |",
+            "| Data-plane state (VM root/data disks, volumes, custom images) | Regional PoP / Storage layer | Separate object/block replication pipeline (outside MongoDB) | **No** |",
+        ]
+    )
+
+    h.goto_hash(page, "/specflow")
+    doc = page.locator(".ae-ed-doc").first
+    expect(doc).to_be_visible(timeout=8_000)
+
+    # Clear the active spec and paste/insert the table cleanly via clipboard/keyboard
+    doc_box = doc.bounding_box()
+    assert doc_box is not None
+    page.mouse.click(doc_box["x"] + 24, doc_box["y"] + 20)
+    page.wait_for_timeout(120)
+    page.keyboard.press("Control+a")
+    page.keyboard.press("Backspace")
+    page.keyboard.insert_text(sample_table)
+    page.wait_for_timeout(150)
+
+    # Click the doc title to blur editor so Live Preview renders the full table
+    title_el = page.locator(".sf-doc-title").first
+    spec_title = title_el.inner_text().strip()
+    title_el.click()
+    page.wait_for_timeout(150)
+
+    table_card = page.locator(".cm-obs-table-card").first
+    expect(table_card).to_be_visible(timeout=5_000)
+    table_el = table_card.locator("table.md-table").first
+    expect(table_el).to_be_visible(timeout=5_000)
+    assert table_el.locator("thead th").count() == 4, (
+        f"Expected 4 table headers, got {table_el.locator('thead th').count()}"
+    )
+    assert table_el.locator("tbody tr").count() == 7, (
+        f"Expected 7 table body rows, got {table_el.locator('tbody tr').count()}"
+    )
+    assert table_el.locator("strong", has_text="Farvegur").count() >= 1, (
+        "Expected bold **Farvegur** to render as <strong> inside table cell"
+    )
+    assert table_el.locator("code.md-inline-code", has_text="global-registry").count() >= 1, (
+        "Expected inline code `global-registry` to render inside table cell"
+    )
+
+    # Clicking a rendered row enters raw Markdown edit mode with 'Render Table' banner
+    table_el.locator("tbody tr").first.click()
+    render_btn = page.get_by_role("button", name="Render Table").first
+    expect(render_btn).to_be_visible(timeout=5_000)
+    render_btn.click()
+    expect(page.locator(".cm-obs-table-card table.md-table").first).to_be_visible(timeout=5_000)
+
+    # Also verify the saved .md file renders the table cleanly on open in ProjectsView (/projects)
+    page.wait_for_timeout(750)  # allow SpecFlow 550ms autosave to flush
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+    spec_row = page.locator(".tree-row", has_text=spec_title).first
+    expect(spec_row).to_be_visible(timeout=5_000)
+    spec_row.click()
+    proj_table = page.locator(".cm-obs-table-card table.md-table").first
+    expect(proj_table).to_be_visible(timeout=8_000)
+    assert proj_table.locator("thead th").count() == 4
+    assert proj_table.locator("tbody tr").count() == 7
+
+    h.assert_no_runtime_errors("markdown_table_rendering")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -2042,6 +2119,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("21_obsidian_editor_editing_and_inline_canvas", test_21_obsidian_editor_editing_and_inline_canvas),
     ("22_mermaid_diagram_rendering", test_22_mermaid_diagram_rendering),
     ("23_safe_note_and_folder_deletion", test_23_safe_note_and_folder_deletion),
+    ("24_markdown_table_rendering", test_24_markdown_table_rendering),
 ]
 
 
