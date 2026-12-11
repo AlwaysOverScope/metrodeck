@@ -140,6 +140,11 @@ pub struct AcpSessionHandle {
     /// otherwise leave a credit behind that swallows a real completion and hangs that turn.
     stale_turn_results: Mutex<Vec<Instant>>,
     live: Mutex<AcpLiveState>,
+    /// When this session last emitted an `agent.transcript_updated`.
+    ///
+    /// Shared with the keepalive task so it can tell "nothing to report yet" from "this session
+    /// has gone quiet while still working". See `acp_turn_keepalive_loop`.
+    last_stream_emit: Mutex<Instant>,
     stderr_tail: Mutex<String>,
     closed: AtomicBool,
 }
@@ -589,6 +594,7 @@ impl AcpManager {
                 status: Some(spec.status),
                 ..Default::default()
             }),
+            last_stream_emit: Mutex::new(Instant::now()),
             stderr_tail: Mutex::new(String::new()),
             closed: AtomicBool::new(false),
         });
@@ -611,6 +617,12 @@ impl AcpManager {
         let reader_state = state.clone();
         tokio::spawn(async move {
             acp_stdout_reader_loop(reader_state, reader_handle, stdout).await;
+        });
+
+        let keepalive_handle = Arc::clone(&handle);
+        let keepalive_state = state.clone();
+        tokio::spawn(async move {
+            acp_turn_keepalive_loop(keepalive_state, keepalive_handle).await;
         });
 
         let effective_cwd = spawn_cfg.cwd.unwrap_or_else(|| {
@@ -1688,6 +1700,7 @@ async fn maybe_emit_stream_sse(
     if activity_changed || last_sse_emit.elapsed() >= Duration::from_millis(180) {
         *last_sse_emit = Instant::now();
         *last_emitted_activity = current_activity.clone();
+        *handle.last_stream_emit.lock().await = Instant::now();
         let _ = state.store.append_event(
             "agent.transcript_updated",
             Some(handle.agent_id.clone()),
@@ -1698,6 +1711,63 @@ async fn maybe_emit_stream_sse(
                 "transport": "acp",
                 "protocol": handle.protocol.as_str(),
                 "activity": current_activity,
+            }),
+        );
+    }
+}
+
+/// How long a working ACP session may emit nothing before the keepalive re-announces it.
+const STREAM_KEEPALIVE_SILENCE: Duration = Duration::from_secs(5);
+/// How often the keepalive checks for silence.
+const STREAM_KEEPALIVE_TICK: Duration = Duration::from_secs(2);
+
+/// Re-announce a working session that has gone quiet.
+///
+/// Every chat-side liveness signal is derived from `agent.transcript_updated`, and those are only
+/// emitted when a frame actually changes the transcript. Claude's extended thinking changes
+/// nothing observable: the `thinking_delta` frames carry empty strings (only signatures), so they
+/// are dropped as no-ops — and a long reasoning stretch emits *nothing at all*. Measured on a
+/// live session: a prompt at 01:31:18, one `Thinking` event, then 122 seconds of total silence
+/// before the reply resumed.
+///
+/// To the operator that reads as a reply that stopped mid-thought with nothing working on it —
+/// whatever lead-in last streamed ("we need to determine:") sits there while every staleness
+/// heuristic in the UI, which has only these events to go on, decides the turn is over.
+///
+/// The turn is fine; only the reporting is missing. So emit a heartbeat carrying the current
+/// activity while the session is `Working` and genuinely silent. Nothing is fabricated: the
+/// status and activity are whatever the stream last established.
+async fn acp_turn_keepalive_loop(state: AppState, handle: Arc<AcpSessionHandle>) {
+    loop {
+        tokio::time::sleep(STREAM_KEEPALIVE_TICK).await;
+        if handle.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let activity = {
+            let live = handle.live.lock().await;
+            if live.status != Some(EntityStatus::Working) {
+                continue;
+            }
+            live.activity.clone()
+        };
+        {
+            let mut last = handle.last_stream_emit.lock().await;
+            if last.elapsed() < STREAM_KEEPALIVE_SILENCE {
+                continue;
+            }
+            *last = Instant::now();
+        }
+        let _ = state.store.append_event(
+            "agent.transcript_updated",
+            Some(handle.agent_id.clone()),
+            handle.project_id.clone(),
+            json!({
+                "agent_id": handle.agent_id,
+                "streaming": true,
+                "transport": "acp",
+                "protocol": handle.protocol.as_str(),
+                "activity": activity,
+                "keepalive": true,
             }),
         );
     }
@@ -3878,6 +3948,129 @@ for line in sys.stdin:
             "server needs its session identity env: {rest}"
         );
 
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_working_session_that_goes_silent_mid_turn_keeps_reporting_that_it_works() {
+        // Measured on a live session: a prompt, one `Thinking` event, then 122 seconds of total
+        // silence before the reply resumed. Claude's extended thinking emits `thinking_delta`
+        // frames with empty strings, which change nothing and so emit nothing — leaving the
+        // lead-in that last streamed on screen with no sign the turn is still running.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-keepalive-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        // Streams a lead-in, then goes quiet the way a reasoning stretch does: empty thinking
+        // deltas that the frame handler correctly drops, and no other frames at all.
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-silent",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+send({"type": "system", "subtype": "init", "session_id": "keepalive-1"})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "user":
+        continue
+    send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m"}}})
+    send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "we need to determine:"}}})
+    for _ in range(8):
+        time.sleep(1.0)
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "thinking_delta", "thinking": ""}}})
+    send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": " the answer is 42."}}})
+    send({"type": "result", "subtype": "success", "is_error": False, "result": ""})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_keepalive";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+        state.acp.ensure_session(&state, agent_id).await.expect("session");
+
+        let s1 = state.clone();
+        let turn = tokio::spawn(async move { s1.acp.run_prompt(&s1, agent_id, "go").await });
+
+        // Let the lead-in land, then watch the silent stretch.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let baseline_seq = state
+            .store
+            .list_events_for_entity(agent_id, 2000)
+            .unwrap()
+            .iter()
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(0);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        // The turn is still running and must still say so.
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        assert_eq!(
+            snap.status,
+            Some(EntityStatus::Working),
+            "a silent reasoning stretch is still a running turn"
+        );
+        let during = state.store.list_events_for_entity(agent_id, 2000).unwrap();
+        let fresh: Vec<_> = during
+            .iter()
+            .filter(|e| e.seq > baseline_seq && e.event_type == "agent.transcript_updated")
+            .collect();
+        assert!(
+            !fresh.is_empty(),
+            "a working session silent for >5s must re-announce itself; chat has no other \
+             liveness signal and reads the silence as a finished turn"
+        );
+        // The heartbeat reports what the stream established, inventing nothing.
+        assert!(
+            fresh.iter().any(|e| e.payload.get("keepalive")
+                == Some(&serde_json::Value::Bool(true))),
+            "the re-announcement should be marked as a keepalive"
+        );
+        for e in &fresh {
+            assert_eq!(
+                e.payload.get("streaming"),
+                Some(&serde_json::Value::Bool(true)),
+                "a keepalive means the turn is still streaming"
+            );
+        }
+        // Bounded: a 2s tick against a 5s silence window, not a per-tick flood.
+        assert!(
+            fresh.len() <= 4,
+            "keepalives must stay rare, got {} in ~6s",
+            fresh.len()
+        );
+
+        let (text, _) = tokio::time::timeout(Duration::from_secs(30), turn)
+            .await
+            .expect("turn")
+            .unwrap()
+            .expect("prompt ok");
+        assert!(
+            text.contains("the answer is 42."),
+            "the reply must still complete after the silence, got {text:?}"
+        );
         state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
