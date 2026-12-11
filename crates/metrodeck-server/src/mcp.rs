@@ -1134,7 +1134,8 @@ pub struct McpSessionClaims {
 }
 
 /// Mint an HMAC-SHA256 signed MCP session token binding `(agent_id, project_id, agent_name, role)`
-/// with the daemon's random per-boot signing key so agents cannot forge query parameters.
+/// with the daemon's persisted HMAC signing key so agents cannot forge query parameters and
+/// surviving tmux/ACP sessions stay authenticated across daemon restarts.
 pub fn sign_mcp_session_token(
     state: &AppState,
     agent_id: Option<&str>,
@@ -4366,6 +4367,65 @@ mod tests {
         assert!(!topo_txt.contains("hidden-box"), "hidden station must be filtered");
         assert!(topo_txt.contains("open-box"), "visible station should be returned");
         assert!(!topo_txt.contains("root@10.0.0.5"), "ssh_target must be scrubbed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_and_git_broker_signing_keys_persist_across_daemon_restarts() {
+        let tmp = std::env::temp_dir().join(format!("mdt-mcp-persist-{}", uuid::Uuid::new_v4()));
+        let creds_dir = tmp.join("credentials");
+        let ws_dir = tmp.join("workspaces");
+
+        let make_state = || {
+            let mut cfg = crate::state::AppConfig::default();
+            cfg.credentials_dir = creds_dir.clone();
+            cfg.workspaces_dir = ws_dir.clone();
+            cfg.enable_local_agent_exec = false;
+            AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap())
+        };
+
+        // Boot 1: mint signed MCP session token & scoped Git broker token
+        let state1 = make_state();
+        let mcp_tok = sign_mcp_session_token(
+            &state1,
+            Some("agent-surviving-1"),
+            Some("proj-1"),
+            Some("worker-one"),
+            "worker",
+        );
+        let git_tok = state1
+            .integrations
+            .sign_scoped_git_broker_token(&["int_github".into()]);
+        drop(state1);
+
+        // Boot 2 (simulated daemon restart / upgrade): tokens from Boot 1 MUST still verify!
+        let state2 = make_state();
+        let claims = verify_mcp_session_token(&state2, &mcp_tok)
+            .expect("MCP session token signed before daemon restart must remain valid");
+        assert_eq!(claims.agent_id.as_deref(), Some("agent-surviving-1"));
+        assert_eq!(claims.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(claims.agent_name.as_deref(), Some("worker-one"));
+        assert_eq!(claims.agent_role, "worker");
+
+        state2
+            .integrations
+            .verify_git_broker_token(&git_tok, "int_github")
+            .expect("Git broker token signed before daemon restart must remain valid");
+
+        // Verify persisted key files exist and have owner-only 0600 permissions on Unix
+        let mcp_key_path = creds_dir.join(".mcp_signing_key");
+        let git_key_path = creds_dir.join(".git_broker_key");
+        assert!(mcp_key_path.is_file());
+        assert!(git_key_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mcp_mode = std::fs::metadata(&mcp_key_path).unwrap().permissions().mode() & 0o777;
+            let git_mode = std::fs::metadata(&git_key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mcp_mode, 0o600, ".mcp_signing_key must be 0600");
+            assert_eq!(git_mode, 0o600, ".git_broker_key must be 0600");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
