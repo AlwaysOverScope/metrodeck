@@ -4097,7 +4097,9 @@ const uid = Math.random().toString(36).slice(2, 7);
 }
 
 .board-stage--embedded .board-selection-bar {
-  top: 46px;
+  top: 8px;
+  left: 8px;
+  max-width: calc(100% - 236px);
 }
 
 .board-stage--embedded .board-dock {
@@ -4537,9 +4539,8 @@ const uid = Math.random().toString(36).slice(2, 7);
 /* Floating Selection-to-Session Action Bar */
 .board-selection-bar {
   position: absolute;
-  top: 52px;
-  left: 50%;
-  transform: translateX(-50%);
+  top: 14px;
+  left: 14px;
   z-index: 35;
   display: inline-flex;
   align-items: center;
@@ -4551,7 +4552,7 @@ const uid = Math.random().toString(36).slice(2, 7);
   -webkit-backdrop-filter: blur(22px) saturate(180%);
   border: 1px solid var(--ae-accent-border);
   box-shadow: var(--ae-shadow-popover);
-  max-width: calc(100% - 24px);
+  max-width: calc(100% - 260px);
   overflow-x: auto;
   scrollbar-width: none;
 }
