@@ -1195,53 +1195,78 @@ pub(crate) fn collect_disk_notes_readonly(
 
     let mut by_project = std::collections::BTreeMap::new();
     let mut meta_by_project = std::collections::BTreeMap::new();
-    for proj in projects {
-        // A workspace path from another machine doesn't exist here: read the local notes vault
-        // the editor (and the sync merge) use for such projects, so they are still uploaded.
-        let notes_dir = match proj.workspace_seed.as_deref() {
-            Some(ws) if std::path::Path::new(ws).exists() => {
-                std::path::Path::new(ws).join(".metrodeck").join("notes")
-            }
-            _ => crate::notes::notes_root_path(state, Some(&proj.id)),
-        };
-        if notes_dir.is_dir() {
-            let mut proj_notes = std::collections::BTreeMap::new();
-            let mut proj_meta = std::collections::BTreeMap::new();
-            walk(&notes_dir, &notes_dir, &mut proj_notes, &mut proj_meta);
-            // Explicitly include versioned SpecFlow state (`.specflow/state.json`) when secret-clean & non-symlink
-            let sf_dir = notes_dir.join(".specflow");
-            let sf_file = sf_dir.join("state.json");
-            let sf_dir_ok = std::fs::symlink_metadata(&sf_dir)
-                .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                .unwrap_or(false);
-            let sf_file_meta = std::fs::symlink_metadata(&sf_file).ok();
-            let sf_file_ok = sf_file_meta
-                .as_ref()
-                .map(|m| m.is_file() && !m.file_type().is_symlink())
-                .unwrap_or(false);
-            if sf_dir_ok && sf_file_ok {
-                if let Ok(text) = std::fs::read_to_string(&sf_file) {
-                    if text.len() <= 512 * 1024
-                        && crate::storage_sync::scan_for_secrets(&text).is_ok()
-                    {
-                        proj_notes.insert(
+
+    let scan_dir_into = |notes_dir: &std::path::Path,
+                         proj_notes: &mut std::collections::BTreeMap<String, String>,
+                         proj_meta: &mut std::collections::BTreeMap<String, chrono::DateTime<Utc>>| {
+        if !notes_dir.is_dir() {
+            return;
+        }
+        let mut dir_notes = std::collections::BTreeMap::new();
+        let mut dir_meta = std::collections::BTreeMap::new();
+        walk(notes_dir, notes_dir, &mut dir_notes, &mut dir_meta);
+        // Explicitly include versioned SpecFlow state (`.specflow/state.json`) when secret-clean & non-symlink
+        let sf_dir = notes_dir.join(".specflow");
+        let sf_file = sf_dir.join("state.json");
+        let sf_dir_ok = std::fs::symlink_metadata(&sf_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        let sf_file_meta = std::fs::symlink_metadata(&sf_file).ok();
+        let sf_file_ok = sf_file_meta
+            .as_ref()
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if sf_dir_ok && sf_file_ok {
+            if let Ok(text) = std::fs::read_to_string(&sf_file) {
+                if text.len() <= 512 * 1024
+                    && crate::storage_sync::scan_for_secrets(&text).is_ok()
+                {
+                    dir_notes.insert(crate::specflow::SPECFLOW_STATE_REL_PATH.to_string(), text);
+                    if let Some(Ok(mtime)) = sf_file_meta.map(|m| m.modified()) {
+                        dir_meta.insert(
                             crate::specflow::SPECFLOW_STATE_REL_PATH.to_string(),
-                            text,
+                            chrono::DateTime::<Utc>::from(mtime),
                         );
-                        if let Some(Ok(mtime)) = sf_file_meta.map(|m| m.modified()) {
-                            proj_meta.insert(
-                                crate::specflow::SPECFLOW_STATE_REL_PATH.to_string(),
-                                chrono::DateTime::<Utc>::from(mtime),
-                            );
-                        }
                     }
                 }
             }
-            if !proj_notes.is_empty() {
-                by_project.insert(proj.id.clone(), proj_notes);
-                if !proj_meta.is_empty() {
-                    meta_by_project.insert(proj.id.clone(), proj_meta);
+        }
+        for (rel_key, text) in dir_notes {
+            let incoming_ts = dir_meta.get(&rel_key).copied();
+            let keep_incoming = match (proj_meta.get(&rel_key).copied(), incoming_ts) {
+                (Some(cur_ts), Some(new_ts)) => new_ts > cur_ts,
+                (None, _) => !proj_notes.contains_key(&rel_key),
+                (Some(_), None) => false,
+            };
+            if keep_incoming {
+                proj_notes.insert(rel_key.clone(), text);
+                if let Some(ts) = incoming_ts {
+                    proj_meta.insert(rel_key, ts);
                 }
+            }
+        }
+    };
+
+    for proj in projects {
+        let mut proj_notes = std::collections::BTreeMap::new();
+        let mut proj_meta = std::collections::BTreeMap::new();
+        // Scan BOTH the workspace `.metrodeck/notes/` dir (when present on this host) AND the
+        // fallback `<data>/notes/<slug>/` dir so legacy notes from either location are never missed.
+        let fallback_dir = crate::notes::notes_root_path(state, Some(&proj.id));
+        scan_dir_into(&fallback_dir, &mut proj_notes, &mut proj_meta);
+        if let Some(ws) = proj.workspace_seed.as_deref() {
+            let ws_path = std::path::Path::new(ws);
+            if ws_path.exists() {
+                let ws_notes = ws_path.join(".metrodeck").join("notes");
+                if ws_notes != fallback_dir {
+                    scan_dir_into(&ws_notes, &mut proj_notes, &mut proj_meta);
+                }
+            }
+        }
+        if !proj_notes.is_empty() {
+            by_project.insert(proj.id.clone(), proj_notes);
+            if !proj_meta.is_empty() {
+                meta_by_project.insert(proj.id.clone(), proj_meta);
             }
         }
     }
