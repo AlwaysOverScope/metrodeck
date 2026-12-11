@@ -7,7 +7,7 @@
  * 3. Teams & Organizations (different `user_id`s -> non-destructive teammate draft previews)
  */
 
-export type CollabEndpointMode = 'daemon' | 'relay';
+export type CollabEndpointMode = 'auto' | 'daemon' | 'relay';
 
 export interface CollabActorLike {
   user_id: string;
@@ -74,13 +74,16 @@ export function buildCollabWsUrl(opts: {
   mode: CollabEndpointMode;
   serverUrl: string;
   customRelayUrl?: string | null;
+  resolvedAutoUrl?: string | null;
   authToken?: string | null;
   attachToken?: boolean;
 }): string | null {
   const rawBase =
     opts.mode === 'relay'
       ? (opts.customRelayUrl ?? '').trim()
-      : (opts.serverUrl ?? '').trim();
+      : opts.mode === 'auto' && opts.resolvedAutoUrl?.trim()
+        ? opts.resolvedAutoUrl.trim()
+        : (opts.serverUrl ?? '').trim();
   if (!rawBase) return null;
 
   let parsed: URL;
@@ -106,7 +109,7 @@ export function buildCollabWsUrl(opts: {
   }
 
   const token = (opts.authToken ?? '').trim();
-  if (opts.attachToken && token && opts.mode === 'daemon') {
+  if (opts.attachToken && token && opts.mode !== 'relay') {
     parsed.searchParams.set('token', token);
   }
   return parsed.toString();

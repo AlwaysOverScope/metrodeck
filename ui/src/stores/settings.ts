@@ -39,7 +39,7 @@ export type MonoFontId =
   | 'system-mono';
 export type VoiceHotkeyMode = 'hold' | 'toggle';
 export type ProjectSwitcherMode = 'tabs' | 'dropdown';
-export type CollabEndpointMode = 'daemon' | 'relay';
+export type CollabEndpointMode = 'auto' | 'daemon' | 'relay';
 
 export interface UiFontMeta {
   id: UiFontId;
@@ -386,7 +386,7 @@ function loadInitialSettings(): PersistedSettings {
     activeBranchMode: null,
     branchReturnServerUrl: null,
     collabEnabled: true,
-    collabEndpointMode: 'daemon',
+    collabEndpointMode: 'auto',
     collabRelayUrl: '',
     collabDraftSync: true,
     collabNoteLiveSync: true,
@@ -489,7 +489,12 @@ function loadInitialSettings(): PersistedSettings {
         typeof parsed.lastSeenWhatsNewVersion === 'string' ? parsed.lastSeenWhatsNewVersion : null,
       whatsNewOptOut: Boolean(parsed.whatsNewOptOut),
       collabEnabled: parsed.collabEnabled !== false,
-      collabEndpointMode: parsed.collabEndpointMode === 'relay' ? 'relay' : 'daemon',
+      collabEndpointMode:
+        parsed.collabEndpointMode === 'relay'
+          ? 'relay'
+          : parsed.collabEndpointMode === 'daemon'
+            ? 'daemon'
+            : 'auto',
       collabRelayUrl: typeof parsed.collabRelayUrl === 'string' ? parsed.collabRelayUrl.trim() : '',
       collabDraftSync: parsed.collabDraftSync !== false,
       collabNoteLiveSync: parsed.collabNoteLiveSync !== false,

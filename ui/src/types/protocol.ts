@@ -2255,6 +2255,7 @@ export interface SyncedDeviceRecord {
   device_name: string;
   platform: string;
   last_sync_at: string;
+  collab_endpoints?: string[];
 }
 
 export interface SyncedClientPreferences {
