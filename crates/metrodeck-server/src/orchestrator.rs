@@ -643,6 +643,7 @@ mod tests {
             permission_mode: None,
             active_goal: None,
             status: EntityStatus::Idle,
+            created_at: None,
             updated_at: Utc::now(),
         }
     }
