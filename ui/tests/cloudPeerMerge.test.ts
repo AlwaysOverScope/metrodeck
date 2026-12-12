@@ -1,0 +1,213 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  extractLocalCollabEndpoints,
+  isSelfDesktopMachineInfra,
+  mergeSyncedDevicesList,
+  mergeSyncedManagedInfrasList,
+} from '../src/utils/cloudPeerMerge.ts';
+import {
+  buildAutoCollabCandidates,
+  electAutoCollabHub,
+} from '../src/utils/collabAutoPeer.ts';
+import type { ManagedInfraSpec, SyncedDeviceRecord } from '../src/types/protocol.ts';
+
+function makeInfra(overrides: Partial<ManagedInfraSpec> & { id: string; name: string }): ManagedInfraSpec {
+  return {
+    id: overrides.id,
+    name: overrides.name,
+    mode: overrides.mode ?? 'host_node',
+    endpoint: overrides.endpoint ?? 'http://100.64.0.10:8420',
+    endpoints: overrides.endpoints ?? [
+      { kind: 'tailscale', url: overrides.endpoint ?? 'http://100.64.0.10:8420', priority: 20, label: 'Tailscale' },
+    ],
+    connectivity: overrides.connectivity ?? 'tailscale',
+    auth_mode: overrides.auth_mode ?? 'oidc',
+    allocation_mode: overrides.allocation_mode ?? 'shared_host',
+    drivers: overrides.drivers ?? ['local', 'tmux'],
+    has_credentials: overrides.has_credentials ?? false,
+    health: overrides.health ?? 'healthy',
+    tags: overrides.tags ?? ['desktop', 'auto_peer'],
+    metadata: overrides.metadata ?? { auto_hosted_peer: 'true', local_machine_id: overrides.id },
+    created_at: overrides.created_at ?? '2026-12-11T10:00:00Z',
+    updated_at: overrides.updated_at ?? '2026-12-11T10:00:00Z',
+  };
+}
+
+describe('cloudPeerMerge — Mac & PC Direct Machines and collab discovery', () => {
+  it('merges profile.devices across Mac and PC without wiping peer devices or collab_endpoints', () => {
+    const macDevice: SyncedDeviceRecord = {
+      client_id: 'mac-client-1',
+      device_name: 'MacBook Pro',
+      platform: 'desktop',
+      last_sync_at: '2026-12-12T00:10:00Z',
+      collab_endpoints: ['http://100.64.0.11:8420'],
+    };
+    const pcDevice: SyncedDeviceRecord = {
+      client_id: 'pc-client-2',
+      device_name: 'Gaming PC',
+      platform: 'desktop',
+      last_sync_at: '2026-12-12T00:09:00Z',
+      collab_endpoints: ['http://100.64.0.22:8420'],
+    };
+    // Mac only knows about itself locally; remote Google Drive bundle has PC
+    const merged = mergeSyncedDevicesList([macDevice], [pcDevice]);
+    assert.equal(merged.length, 2);
+    const mac = merged.find((d) => d.client_id === 'mac-client-1');
+    const pc = merged.find((d) => d.client_id === 'pc-client-2');
+    assert.deepEqual(mac?.collab_endpoints, ['http://100.64.0.11:8420']);
+    assert.deepEqual(pc?.collab_endpoints, ['http://100.64.0.22:8420']);
+  });
+
+  it('merges managed_infras across Mac and PC, strips legacy local-pc, and respects tombstones', () => {
+    const localPcAlias = makeInfra({
+      id: 'local-pc',
+      name: 'Local PC (Hosted Infra)',
+      mode: 'local_hosted',
+      endpoint: 'http://100.64.0.11:8420',
+    });
+    const macHost = makeInfra({
+      id: 'host-macbook-1111aaaa',
+      name: 'MacBook Pro',
+      endpoint: 'http://100.64.0.11:8420',
+      updated_at: '2026-12-12T00:10:00Z',
+    });
+    const pcHost = makeInfra({
+      id: 'host-gaming-pc-2222bbbb',
+      name: 'Gaming PC',
+      endpoint: 'http://100.64.0.22:8420',
+      updated_at: '2026-12-12T00:09:00Z',
+    });
+    const deletedHost = makeInfra({
+      id: 'host-old-box-3333cccc',
+      name: 'Old Box',
+      endpoint: 'http://100.64.0.33:8420',
+      updated_at: '2026-12-11T00:00:00Z',
+    });
+
+    const merged = mergeSyncedManagedInfrasList({
+      localInfras: [localPcAlias, macHost],
+      remoteInfras: [localPcAlias, pcHost, deletedHost],
+      tombstones: { 'host-old-box-3333cccc': '2026-12-12T00:00:00Z' },
+      excludeLocalPc: true,
+      selfMachineInfraId: 'host-macbook-1111aaaa',
+    });
+
+    assert.deepEqual(
+      merged.map((m) => m.id).sort(),
+      ['host-gaming-pc-2222bbbb', 'host-macbook-1111aaaa']
+    );
+  });
+
+  it('hides only this machine from Direct Machines while keeping the other same-account machine visible', () => {
+    const macHost = makeInfra({
+      id: 'host-macbook-1111aaaa',
+      name: 'MacBook Pro',
+      endpoint: 'http://100.64.0.11:8420',
+    });
+    const pcHost = makeInfra({
+      id: 'host-gaming-pc-2222bbbb',
+      name: 'Gaming PC',
+      endpoint: 'http://100.64.0.22:8420',
+    });
+    const localPc = makeInfra({
+      id: 'local-pc',
+      name: 'MacBook Pro',
+      mode: 'local_hosted',
+      endpoint: 'http://100.64.0.11:8420',
+    });
+
+    const macLocalInfra = {
+      machine_infra_id: 'host-macbook-1111aaaa',
+      config: { enabled: true },
+      detected_urls: ['http://127.0.0.1:8420', 'http://100.64.0.11:8420'],
+      endpoints: [{ kind: 'tailscale' as const, url: 'http://100.64.0.11:8420', priority: 20, label: 'TS' }],
+      peer_listener_urls: ['http://100.64.0.11:8420'],
+      peer_listener_active: true,
+    };
+
+    const allOnMac = [localPc, macHost, pcHost];
+    const directMachinesOnMac = allOnMac.filter((inf) => !isSelfDesktopMachineInfra(inf, macLocalInfra));
+    assert.deepEqual(directMachinesOnMac.map((m) => m.id), ['host-gaming-pc-2222bbbb']);
+
+    const pcLocalInfra = {
+      machine_infra_id: 'host-gaming-pc-2222bbbb',
+      config: { enabled: true },
+      detected_urls: ['http://127.0.0.1:8420', 'http://100.64.0.22:8420'],
+      endpoints: [{ kind: 'tailscale' as const, url: 'http://100.64.0.22:8420', priority: 20, label: 'TS' }],
+      peer_listener_urls: ['http://100.64.0.22:8420'],
+      peer_listener_active: true,
+    };
+    const directMachinesOnPc = allOnMac.filter((inf) => !isSelfDesktopMachineInfra(inf, pcLocalInfra));
+    assert.deepEqual(directMachinesOnPc.map((m) => m.id), ['host-macbook-1111aaaa']);
+  });
+
+  it('extracts only non-loopback endpoints when peer hosting is active', () => {
+    const urls = extractLocalCollabEndpoints({
+      config: { enabled: true, bind_addr: '0.0.0.0:8420', auth_mode: 'oidc', connectivity: 'tailscale', endpoints: [], monitoring_enabled: true, ups_policy_enabled: false, updated_at: '2026-12-12T00:00:00Z' },
+      detected_urls: ['http://127.0.0.1:8420', 'http://192.168.1.50:8420'],
+      peer_listener_urls: ['http://100.64.0.11:8420'],
+      peer_listener_active: true,
+    });
+    assert.deepEqual(urls, ['http://100.64.0.11:8420', 'http://192.168.1.50:8420']);
+
+    const disabledUrls = extractLocalCollabEndpoints({
+      config: { enabled: false, bind_addr: '0.0.0.0:8420', auth_mode: 'oidc', connectivity: 'tailscale', endpoints: [], monitoring_enabled: true, ups_policy_enabled: false, updated_at: '2026-12-12T00:00:00Z' },
+      detected_urls: ['http://192.168.1.50:8420'],
+      peer_listener_urls: [],
+      peer_listener_active: false,
+    });
+    assert.deepEqual(disabledUrls, []);
+  });
+
+  it('Mac and PC with unique host-* auto_hosted_peer records converge on the exact same collab hub', async () => {
+    const macHost = makeInfra({
+      id: 'host-macbook-1111aaaa',
+      name: 'MacBook Pro',
+      endpoint: 'http://100.64.0.11:8420',
+    });
+    const pcHost = makeInfra({
+      id: 'host-gaming-pc-2222bbbb',
+      name: 'Gaming PC',
+      endpoint: 'http://100.64.0.22:8420',
+    });
+
+    const macCandidates = buildAutoCollabCandidates({
+      managedInfras: [macHost, pcHost],
+      syncedDevices: [],
+      localInfra: { machine_infra_id: 'host-macbook-1111aaaa', peer_listener_urls: ['http://100.64.0.11:8420'] },
+      selfClientId: 'mac-client',
+      selfMachineInfraId: 'host-macbook-1111aaaa',
+    });
+    const pcCandidates = buildAutoCollabCandidates({
+      managedInfras: [macHost, pcHost],
+      syncedDevices: [],
+      localInfra: { machine_infra_id: 'host-gaming-pc-2222bbbb', peer_listener_urls: ['http://100.64.0.22:8420'] },
+      selfClientId: 'pc-client',
+      selfMachineInfraId: 'host-gaming-pc-2222bbbb',
+    });
+
+    // Both compute identical canonical ordering: host-gaming-pc-2222bbbb < host-macbook-1111aaaa
+    assert.deepEqual(
+      macCandidates.map((c) => c.id),
+      pcCandidates.map((c) => c.id)
+    );
+
+    const macElection = await electAutoCollabHub({
+      serverUrl: 'http://127.0.0.1:8420',
+      candidates: macCandidates,
+      probeDaemonUrl: async () => true,
+    });
+    const pcElection = await electAutoCollabHub({
+      serverUrl: 'http://127.0.0.1:8420',
+      candidates: pcCandidates,
+      probeDaemonUrl: async () => true,
+    });
+
+    // PC hosts locally; Mac connects to PC over Tailscale -> SAME HUB!
+    assert.equal(pcElection.source, 'elected_self');
+    assert.equal(pcElection.targetUrl, 'http://127.0.0.1:8420');
+    assert.equal(macElection.source, 'auto_peer');
+    assert.equal(macElection.targetUrl, 'http://100.64.0.22:8420');
+  });
+});

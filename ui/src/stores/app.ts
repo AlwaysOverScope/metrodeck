@@ -9,6 +9,11 @@ import {
   shouldAcceptQueueServerSeq,
   shouldApplyTranscriptQueueSnapshot,
 } from '@/utils/syncReconcile';
+import {
+  extractLocalCollabEndpoints,
+  mergeSyncedDevicesList,
+  mergeSyncedManagedInfrasList,
+} from '@/utils/cloudPeerMerge';
 import type {
   AccountProfileResponse,
   ActivateBranchRequest,
@@ -2381,7 +2386,15 @@ export const useAppStore = defineStore('app', () => {
       }
       void refreshBrowserTabs();
       if (acctRes) {
-        accountProfileRes.value = acctRes;
+        const cachedDevices = loadCachedDriveBundle()?.profile?.devices ?? [];
+        const mergedDevices = mergeSyncedDevicesList(acctRes.profile?.devices, cachedDevices);
+        accountProfileRes.value = {
+          ...acctRes,
+          profile: {
+            ...acctRes.profile,
+            devices: mergedDevices,
+          },
+        };
         applySyncedPreferencesIfNewer(acctRes.profile);
       }
       const secRes = await api.listProjectSecrets().catch(() => null);
@@ -4698,6 +4711,9 @@ export const useAppStore = defineStore('app', () => {
         : 'Remote clients can no longer reach this machine.'
     );
     await refreshAll(true);
+    if (cloudSession.value) {
+      void pushCloudBundleToDrive(true).catch(() => null);
+    }
     return res;
   }
 
@@ -6539,8 +6555,10 @@ export const useAppStore = defineStore('app', () => {
     if (Array.isArray(bundle.managed_infras)) {
       // Merge with already-hydrated offlineSnap managedInfras so fresher local endpoint metadata
       // is never clobbered by a slightly older cached Google Drive bundle!
+      // Ignore legacy `"local-pc"` entries from remote bundles so Mac & PC never collide.
       const merged = new Map<string, ManagedInfraSpec>();
       for (const inf of bundle.managed_infras) {
+        if (!inf?.id || inf.id === 'local-pc') continue;
         merged.set(inf.id, isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf);
       }
       for (const existing of managedInfras.value) {
@@ -6606,14 +6624,61 @@ export const useAppStore = defineStore('app', () => {
       projectSecrets.value = [...incomingSecrets];
     }
     if (bundle.profile) {
+      const mergedDevices = mergeSyncedDevicesList(
+        accountProfileRes.value?.profile?.devices,
+        bundle.profile.devices
+      );
       accountProfileRes.value = {
         ok: true,
-        profile: bundle.profile,
-        oauth_configured: { google: true, github: false, gitlab: false, oidc: false },
-        linkable_integrations: [],
-        android_sync_uri: '',
+        profile: {
+          ...bundle.profile,
+          devices: mergedDevices,
+        },
+        oauth_configured: accountProfileRes.value?.oauth_configured ?? {
+          google: true,
+          github: false,
+          gitlab: false,
+          oidc: false,
+        },
+        linkable_integrations: accountProfileRes.value?.linkable_integrations ?? [],
+        android_sync_uri: accountProfileRes.value?.android_sync_uri ?? '',
       };
       applySyncedPreferencesIfNewer(bundle.profile);
+    }
+    // Persist cloud-synced peer Direct Machines & devices into the connected local daemon so
+    // periodic `refreshAll()` polls never overwrite cloud-synced Mac/PC peers!
+    const cloudPeerInfras = (bundle.managed_infras ?? []).filter((i) => i?.id && i.id !== 'local-pc');
+    const cloudPeerDevices = bundle.profile?.devices ?? [];
+    if (
+      settings.serverUrl &&
+      !settings.simulatedOffline &&
+      (cloudPeerInfras.length > 0 || cloudPeerDevices.length > 0)
+    ) {
+      void api
+        .mergeCloudPeerBundle({
+          managed_infras: cloudPeerInfras,
+          devices: cloudPeerDevices,
+          tombstones: bundle.tombstones ?? {},
+        })
+        .then((res) => {
+          if (res?.ok) {
+            if (Array.isArray(res.managed_infras) && res.managed_infras.length > 0) {
+              managedInfras.value = res.managed_infras.map((inf) =>
+                isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
+              );
+            }
+            if (Array.isArray(res.devices) && accountProfileRes.value?.profile) {
+              accountProfileRes.value = {
+                ...accountProfileRes.value,
+                profile: {
+                  ...accountProfileRes.value.profile,
+                  devices: mergeSyncedDevicesList(res.devices, cloudPeerDevices),
+                },
+              };
+            }
+          }
+        })
+        .catch(() => null);
     }
     if (!settings.activeProjectId && projects.value.length > 0) {
       settings.activeProjectId = projects.value[0].id;
@@ -6993,10 +7058,49 @@ export const useAppStore = defineStore('app', () => {
           theme: settings.theme,
         }).profile;
 
-      const otherDevices = (baseProfile.devices ?? []).filter(
-        (d) => d.client_id !== settings.clientId
+      const selfCollabEndpoints = extractLocalCollabEndpoints(localInfra.value);
+      const mergedDevices = mergeSyncedDevicesList(
+        [
+          ...(baseProfile.devices ?? []),
+          {
+            client_id: settings.clientId,
+            device_name: dev.device_name,
+            platform: dev.platform,
+            last_sync_at: now,
+            collab_endpoints: selfCollabEndpoints.length > 0 ? selfCollabEndpoints : undefined,
+          },
+        ],
+        remoteBundle?.profile?.devices
       );
       const existingCached = remoteBundle ?? loadCachedDriveBundle();
+      const mergedTombstones: Record<string, string> = {
+        ...(existingCached?.tombstones ?? {}),
+        ...(remoteBundle?.tombstones ?? {}),
+      };
+      const mergedManagedInfras = mergeSyncedManagedInfrasList({
+        localInfras: managedInfras.value,
+        remoteInfras: remoteBundle?.managed_infras,
+        tombstones: mergedTombstones,
+        excludeLocalPc: true,
+        selfMachineInfraId: localInfra.value?.machine_infra_id ?? null,
+      });
+      // Also feed remote peer Direct Machines & devices back into the local daemon immediately!
+      if (
+        remoteBundle &&
+        settings.serverUrl &&
+        ((remoteBundle.managed_infras?.length ?? 0) > 0 ||
+          (remoteBundle.profile?.devices?.length ?? 0) > 0)
+      ) {
+        void api
+          .mergeCloudPeerBundle({
+            managed_infras: (remoteBundle.managed_infras ?? []).filter(
+              (i) => i?.id && i.id !== 'local-pc'
+            ),
+            devices: remoteBundle.profile?.devices ?? [],
+            tombstones: mergedTombstones,
+          })
+          .catch(() => null);
+      }
       type SetupSyncBundleV2 = SetupSyncBundle & { integrations?: ProviderIntegration[] };
       const remoteIntegrations = (remoteBundle as SetupSyncBundleV2 | null)?.integrations;
       const cachedIntegrations = (existingCached as SetupSyncBundleV2 | null)?.integrations;
@@ -7021,15 +7125,7 @@ export const useAppStore = defineStore('app', () => {
           sync_revision: Math.max(baseProfile.sync_revision ?? 0, remoteBundle?.profile?.sync_revision ?? 0) + 1,
           last_synced_at: now,
           updated_at: now,
-          devices: [
-            ...otherDevices,
-            {
-              client_id: settings.clientId,
-              device_name: dev.device_name,
-              platform: dev.platform,
-              last_sync_at: now,
-            },
-          ],
+          devices: mergedDevices,
           preferences: {
             project_tab_order: [...settings.projectTabOrder],
             active_project_id: settings.activeProjectId,
@@ -7043,8 +7139,7 @@ export const useAppStore = defineStore('app', () => {
           },
         },
         projects: projects.value.length > 0 ? projects.value : (remoteBundle?.projects ?? []),
-        managed_infras:
-          managedInfras.value.length > 0 ? managedInfras.value : (remoteBundle?.managed_infras ?? []),
+        managed_infras: mergedManagedInfras,
         extensions: extensions.value.length > 0 ? extensions.value : (remoteBundle?.extensions ?? []),
         tasks: tasks.value.length > 0 ? tasks.value : (remoteBundle?.tasks ?? []),
         notes: vaultExport.notes,
@@ -7052,7 +7147,7 @@ export const useAppStore = defineStore('app', () => {
         note_tombstones: vaultExport.note_tombstones,
         secrets: canonicalSecrets,
         integrations: preservedIntegrations,
-        tombstones: existingCached?.tombstones ?? {},
+        tombstones: mergedTombstones,
         exported_at: now,
       };
       const res = await provider.pushBundle(bundle);

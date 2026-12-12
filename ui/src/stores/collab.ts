@@ -224,6 +224,7 @@ export const useCollabStore = defineStore('collab', () => {
         syncedDevices: app.accountProfile?.devices ?? [],
         localInfra: app.localInfra,
         selfClientId: settings.clientId,
+        selfMachineInfraId: app.localInfra?.machine_infra_id ?? null,
       });
       const prevUrl = electedHub.value?.targetUrl ?? null;
       const result = await electAutoCollabHub({
@@ -261,9 +262,30 @@ export const useCollabStore = defineStore('collab', () => {
     getCustomRelayUrl: () => settings.collabRelayUrl,
     getResolvedAutoUrl: () => electedHub.value?.targetUrl ?? null,
     getAuthToken: () => settings.authToken,
-    mintWsTicket: async (): Promise<CollabWsTicketResult> => {
+    mintWsTicket: async (targetBaseUrl?: string, bearerToken?: string): Promise<CollabWsTicketResult> => {
       try {
-        const res = await api.mintCollabWsTicket();
+        const cleanTarget = (targetBaseUrl ?? settings.serverUrl).trim().replace(/\/+$/, '');
+        const cleanLocal = settings.serverUrl.trim().replace(/\/+$/, '');
+        const isRemoteTarget =
+          Boolean(cleanTarget) && cleanTarget.toLowerCase() !== cleanLocal.toLowerCase();
+        let effectiveToken = (bearerToken ?? settings.authToken).trim();
+
+        // Refresh Google OIDC ID token proactively before connecting to a remote same-account peer
+        // so an expired 1-hour JWT never causes silent 401 failures between Mac and PC.
+        if (isRemoteTarget && app.cloudSession?.refreshToken) {
+          const fresh = await app.ensureFreshSessionTokens(false).catch(() => null);
+          if (fresh && app.cloudSession?.idToken?.trim()) {
+            effectiveToken = app.cloudSession.idToken.trim();
+          }
+        }
+
+        const targetApi = isRemoteTarget
+          ? new AeApiClient(() => ({
+              baseUrl: cleanTarget,
+              authToken: effectiveToken,
+            }))
+          : api;
+        const res = await targetApi.mintCollabWsTicket();
         if (res && typeof res.ticket === 'string' && res.ticket.trim()) {
           return { status: 'ok', ticket: res.ticket.trim() };
         }
@@ -284,7 +306,17 @@ export const useCollabStore = defineStore('collab', () => {
       }
     },
     onAuthError: () => {
-      // Trigger a lightweight daemon status check / auth refresh without spinning a 30s WS loop
+      // If a remote auto-elected peer rejected an expired OIDC token, refresh once cleanly;
+      // otherwise run a lightweight daemon status check without spinning a reconnect loop.
+      if (settings.collabEndpointMode === 'auto' && electedHub.value?.isRemotePeer && app.cloudSession?.refreshToken) {
+        void app
+          .ensureFreshSessionTokens(true)
+          .then((tok) => {
+            if (tok) client.reconcileConnection(true);
+          })
+          .catch(() => null);
+        return;
+      }
       void refreshDaemonCollabStatus().catch(() => null);
     },
     getResolvedAutoAuthToken: resolveAutoAuthToken,
@@ -423,6 +455,7 @@ export const useCollabStore = defineStore('collab', () => {
           syncedDevices: app.accountProfile?.devices ?? [],
           localInfra: app.localInfra,
           selfClientId: settings.clientId,
+          selfMachineInfraId: app.localInfra?.machine_infra_id ?? null,
         });
         if (candidates.some((c) => !c.isSelf)) {
           void refreshAutoHubElection(false);

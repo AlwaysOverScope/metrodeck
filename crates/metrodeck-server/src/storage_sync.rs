@@ -552,6 +552,9 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
             }
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(mut spec) = serde_json::from_str::<ManagedInfraSpec>(&raw) {
+                    if spec.id == "local-pc" {
+                        continue;
+                    }
                     if let Some(del_at) = tombstones.get(&spec.id) {
                         if *del_at >= spec.updated_at {
                             continue;
@@ -997,13 +1000,190 @@ pub fn merge_remote_sync_bundle(
     (merged_projects, merged_tasks, merged_infras, merged_notes)
 }
 
+/// Merge synced device records (including `collab_endpoints`) into the local account profile
+/// using per-`client_id` LWW on `last_sync_at` so peer machines converge automatically.
+pub(crate) fn merge_synced_devices_into_profile(
+    state: &AppState,
+    incoming_devices: &[metrodeck_protocol::SyncedDeviceRecord],
+) -> usize {
+    if incoming_devices.is_empty() {
+        return 0;
+    }
+    let mut profile = crate::account_sync::get_or_init_profile(state);
+    let mut changed = 0usize;
+    for inc in incoming_devices {
+        let cid = inc.client_id.trim();
+        if cid.is_empty() {
+            continue;
+        }
+        if let Some(existing) = profile.devices.iter_mut().find(|d| d.client_id == cid) {
+            let incoming_newer = inc.last_sync_at > existing.last_sync_at;
+            let gained_endpoints =
+                existing.collab_endpoints.is_empty() && !inc.collab_endpoints.is_empty();
+            if incoming_newer || gained_endpoints {
+                let preserved_endpoints = if !inc.collab_endpoints.is_empty() {
+                    inc.collab_endpoints.clone()
+                } else {
+                    existing.collab_endpoints.clone()
+                };
+                if incoming_newer {
+                    existing.device_name = inc.device_name.clone();
+                    existing.platform = inc.platform.clone();
+                    existing.last_sync_at = inc.last_sync_at;
+                }
+                existing.collab_endpoints = preserved_endpoints;
+                changed += 1;
+            }
+        } else {
+            profile.devices.push(inc.clone());
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        let _ = crate::account_sync::save_profile(state, &mut profile);
+    }
+    changed
+}
+
+/// Merge remote `managed_infras` + `profile.devices` + `tombstones` delivered by client-owned
+/// cloud sync providers (Google Drive, iCloud, OneDrive) into the local daemon store so
+/// periodic UI refreshes never overwrite cloud-synced Direct Machines or peer collab endpoints.
+pub(crate) fn merge_cloud_peer_state(
+    state: &AppState,
+    remote_infras: Vec<ManagedInfraSpec>,
+    remote_devices: Vec<metrodeck_protocol::SyncedDeviceRecord>,
+    remote_tombstones: std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+) -> (usize, usize) {
+    let mut tombstones = state
+        .store
+        .get_system_setting::<std::collections::BTreeMap<String, chrono::DateTime<Utc>>>(
+            "sync_tombstones",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    for (id, deleted_at) in &remote_tombstones {
+        tombstones
+            .entry(id.clone())
+            .and_modify(|cur| {
+                if *deleted_at > *cur {
+                    *cur = *deleted_at;
+                }
+            })
+            .or_insert(*deleted_at);
+    }
+    if !tombstones.is_empty() {
+        let _ = state
+            .store
+            .set_system_setting("sync_tombstones", &tombstones);
+    }
+
+    let merged_devices = merge_synced_devices_into_profile(state, &remote_devices);
+    let merged_infras = merge_remote_managed_infras_locked(state, remote_infras, &tombstones);
+    (merged_infras, merged_devices)
+}
+
+fn merge_remote_managed_infras_locked(
+    state: &AppState,
+    remote_infras: Vec<ManagedInfraSpec>,
+    tombstones: &std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+) -> usize {
+    let mut merged_infras = 0usize;
+    let self_machine_id = crate::infra_registry::get_or_create_local_machine_infra_id(state);
+    let local_infras: std::collections::HashMap<String, ManagedInfraSpec> = state
+        .store
+        .list_managed_infras()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| (i.id.clone(), i))
+        .collect();
+    // Apply incoming tombstones to already-present local infras deleted on another device
+    // (never delete our own `local-pc` alias or active self machine record).
+    for (id, local) in &local_infras {
+        if id == "local-pc" || id == &self_machine_id {
+            continue;
+        }
+        if let Some(del_at) = tombstones.get(id) {
+            if *del_at >= local.updated_at {
+                let _ = state.store.delete_managed_infra(id);
+            }
+        }
+    }
+    for mut infra in remote_infras {
+        // Never import legacy `"local-pc"` aliases from another device (causes Mac/PC collisions
+        // and hides peers in Direct Machines); each machine publishes its own unique `host-*` ID.
+        if infra.id == "local-pc" || infra.id == self_machine_id {
+            continue;
+        }
+        if let Some(del_at) = tombstones.get(&infra.id) {
+            if *del_at >= infra.updated_at {
+                continue;
+            }
+        }
+        let should_apply = match local_infras.get(&infra.id) {
+            Some(local) => {
+                // Only merge when durable config actually differs and remote is newer;
+                // ignore pure health/last_seen_at timestamp churn to prevent sync ping-pong.
+                let durable_diff = local.name != infra.name
+                    || local.mode != infra.mode
+                    || local.endpoint != infra.endpoint
+                    || local.endpoints != infra.endpoints
+                    || local.connectivity != infra.connectivity
+                    || local.auth_mode != infra.auth_mode
+                    || local.allocation_mode != infra.allocation_mode
+                    || local.tags != infra.tags
+                    || local.metadata != infra.metadata;
+                durable_diff && infra.updated_at > local.updated_at
+            }
+            None => true,
+        };
+        if should_apply {
+            if let Some(local) = local_infras.get(&infra.id) {
+                // Security (SRV-R4-H9): Always preserve local compute_policy (Kill Switch,
+                // allow_direct_ssh, allow_container_network) so a remote sync bundle can never
+                // disengage the local Kill Switch or widen compute execution privileges.
+                infra.compute_policy = local.compute_policy.clone();
+                // Health is strictly per-device network reachability — never let another device's
+                // cloud bundle downgrade this daemon's live health state to `Offline`.
+                infra.health = local.health;
+                if local.last_seen_at > infra.last_seen_at {
+                    infra.last_seen_at = local.last_seen_at;
+                }
+                // Wipe local vaulted infra token if the endpoint origin changed so credentials
+                // cannot be redirected to a different host/scheme/port.
+                if infra_endpoint_origin_changed(local, &infra) {
+                    tracing::warn!(
+                        infra_id = %infra.id,
+                        "Managed infra endpoint origin changed in remote sync bundle; wiping local vaulted infra token"
+                    );
+                    crate::infra_registry::delete_infra_token(state, &infra.id);
+                }
+            } else {
+                // Brand-new synced infras start fail-closed for elevated compute privileges.
+                infra.compute_policy.allow_direct_ssh = false;
+                infra.compute_policy.allow_container_network = false;
+            }
+            infra.endpoints =
+                crate::infra_registry::prune_virtual_bridge_candidates(infra.endpoints);
+            infra.has_credentials =
+                crate::infra_registry::resolve_infra_auth_token(state, &infra).is_some();
+            if state.store.upsert_managed_infra(infra).is_ok() {
+                merged_infras += 1;
+            }
+        }
+    }
+    merged_infras
+}
+
 fn merge_remote_sync_bundle_metadata(
     state: &AppState,
     remote: metrodeck_protocol::SetupSyncBundle,
 ) -> (usize, usize, usize) {
     let mut merged_projects = 0usize;
     let mut merged_tasks = 0usize;
-    let mut merged_infras = 0usize;
+
+    // 0. Merge synced device roster & collab endpoints
+    let _ = merge_synced_devices_into_profile(state, &remote.profile.devices);
 
     // 1. Merge tombstones (newest deletion timestamp per item_id wins)
     let mut tombstones = state
@@ -1100,80 +1280,10 @@ fn merge_remote_sync_bundle_metadata(
         }
     }
 
-    // 4. Merge Managed Infras (preserve local vault has_credentials; respect deletion tombstones)
-    let local_infras: std::collections::HashMap<String, ManagedInfraSpec> = state
-        .store
-        .list_managed_infras()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|i| (i.id.clone(), i))
-        .collect();
-    // Apply incoming tombstones to already-present local infras deleted on another device.
-    for (id, local) in &local_infras {
-        if let Some(del_at) = tombstones.get(id) {
-            if *del_at >= local.updated_at {
-                let _ = state.store.delete_managed_infra(id);
-            }
-        }
-    }
-    for mut infra in remote.managed_infras {
-        if let Some(del_at) = tombstones.get(&infra.id) {
-            if *del_at >= infra.updated_at {
-                continue;
-            }
-        }
-        let should_apply = match local_infras.get(&infra.id) {
-            Some(local) => {
-                // Only merge when durable config actually differs and remote is newer;
-                // ignore pure health/last_seen_at timestamp churn to prevent sync ping-pong.
-                let durable_diff = local.name != infra.name
-                    || local.mode != infra.mode
-                    || local.endpoint != infra.endpoint
-                    || local.endpoints != infra.endpoints
-                    || local.connectivity != infra.connectivity
-                    || local.auth_mode != infra.auth_mode
-                    || local.allocation_mode != infra.allocation_mode
-                    || local.tags != infra.tags
-                    || local.metadata != infra.metadata;
-                durable_diff && infra.updated_at > local.updated_at
-            }
-            None => true,
-        };
-        if should_apply {
-            if let Some(local) = local_infras.get(&infra.id) {
-                // Security (SRV-R4-H9): Always preserve local compute_policy (Kill Switch,
-                // allow_direct_ssh, allow_container_network) so a remote sync bundle can never
-                // disengage the local Kill Switch or widen compute execution privileges.
-                infra.compute_policy = local.compute_policy.clone();
-                // Health is strictly per-device network reachability — never let another device's
-                // cloud bundle downgrade this daemon's live health state to `Offline`.
-                infra.health = local.health;
-                if local.last_seen_at > infra.last_seen_at {
-                    infra.last_seen_at = local.last_seen_at;
-                }
-                // Wipe local vaulted infra token if the endpoint origin changed so credentials
-                // cannot be redirected to a different host/scheme/port.
-                if infra_endpoint_origin_changed(local, &infra) {
-                    tracing::warn!(
-                        infra_id = %infra.id,
-                        "Managed infra endpoint origin changed in remote sync bundle; wiping local vaulted infra token"
-                    );
-                    crate::infra_registry::delete_infra_token(state, &infra.id);
-                }
-            } else {
-                // Brand-new synced infras start fail-closed for elevated compute privileges.
-                infra.compute_policy.allow_direct_ssh = false;
-                infra.compute_policy.allow_container_network = false;
-            }
-            infra.endpoints =
-                crate::infra_registry::prune_virtual_bridge_candidates(infra.endpoints);
-            infra.has_credentials =
-                crate::infra_registry::resolve_infra_auth_token(state, &infra).is_some();
-            if state.store.upsert_managed_infra(infra).is_ok() {
-                merged_infras += 1;
-            }
-        }
-    }
+    // 4. Merge Managed Infras (preserve local vault has_credentials; respect deletion tombstones;
+    //    never collide on legacy `"local-pc"` alias)
+    let merged_infras =
+        merge_remote_managed_infras_locked(state, remote.managed_infras, &tombstones);
 
     // 5. Merge Extensions
     let local_exts: std::collections::HashMap<String, metrodeck_protocol::ExtensionPackage> = state
@@ -3637,6 +3747,143 @@ mod tests {
             merged.endpoints.iter().any(|e| e.url.contains("100.70.189.55")),
             "legitimate Tailscale endpoint must still be merged"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cloud_peer_merge_syncs_unique_desktop_hosts_and_devices_without_local_pc_collision() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-cloud-peer-merge-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Enable local hosting on this machine (creates local-pc alias + unique host-* record)
+        let mut local_cfg = crate::infra_registry::get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.auth_mode = metrodeck_protocol::InfraAuthMode::Oidc;
+        local_cfg.public_url = Some("https://mac.example.ts.net".into());
+        state
+            .store
+            .set_system_setting("local_host_infra_config", &local_cfg)
+            .unwrap();
+        let (self_machine_id, _, _) =
+            crate::infra_registry::upsert_local_hosted_infra_records(&state, &local_cfg);
+        assert_ne!(self_machine_id, "local-pc");
+        assert!(state.store.get_managed_infra(&self_machine_id).is_ok());
+
+        // Exported bundle must NEVER include the local-only `"local-pc"` alias
+        let profile = crate::account_sync::get_or_init_profile(&state);
+        let exported = crate::account_sync::build_sync_bundle_async(&state, profile).await;
+        assert!(
+            !exported.managed_infras.iter().any(|i| i.id == "local-pc"),
+            "local-pc alias must never be exported into cloud sync bundles"
+        );
+        assert!(
+            exported.managed_infras.iter().any(|i| i.id == self_machine_id),
+            "unique host-* record must be exported so peer machines see this host in Direct Machines"
+        );
+
+        // Simulate receiving PC's unique Direct Machine + legacy local-pc + PC device collab endpoints
+        let now = chrono::Utc::now();
+        let legacy_local_pc = ManagedInfraSpec {
+            id: "local-pc".into(),
+            name: "Should Be Ignored".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::LocalHosted,
+            endpoint: "http://100.64.0.99:8420".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into()],
+            has_credentials: false,
+            health: metrodeck_protocol::HealthState::Healthy,
+            version: Some("0.2.25".into()),
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now + chrono::Duration::seconds(10),
+        };
+        let pc_host = ManagedInfraSpec {
+            id: "host-gaming-pc-abcd1234".into(),
+            name: "Gaming PC".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::HostNode,
+            endpoint: "http://100.64.0.22:8420".into(),
+            endpoints: vec![metrodeck_protocol::InfraEndpointCandidate {
+                kind: metrodeck_protocol::InfraEndpointKind::Tailscale,
+                url: "http://100.64.0.22:8420".into(),
+                priority: 20,
+            }],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: metrodeck_protocol::InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into(), "tmux".into()],
+            has_credentials: false,
+            health: metrodeck_protocol::HealthState::Healthy,
+            version: Some("0.2.25".into()),
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec!["desktop".into(), "auto_peer".into()],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let pc_device = metrodeck_protocol::SyncedDeviceRecord {
+            client_id: "pc-client-99".into(),
+            device_name: "Gaming PC".into(),
+            platform: "desktop".into(),
+            last_sync_at: now,
+            collab_endpoints: vec!["http://100.64.0.22:8420".into()],
+        };
+
+        let (merged_infras, merged_devices) = merge_cloud_peer_state(
+            &state,
+            vec![legacy_local_pc, pc_host],
+            vec![pc_device],
+            Default::default(),
+        );
+        assert_eq!(merged_infras, 1);
+        assert_eq!(merged_devices, 1);
+        // PC's Direct Machine is persisted, and our own local-pc was NOT clobbered
+        assert!(state.store.get_managed_infra("host-gaming-pc-abcd1234").is_ok());
+        assert_ne!(
+            state.store.get_managed_infra("local-pc").unwrap().name,
+            "Should Be Ignored"
+        );
+        let updated_profile = crate::account_sync::get_or_init_profile(&state);
+        let saved_pc = updated_profile
+            .devices
+            .iter()
+            .find(|d| d.client_id == "pc-client-99")
+            .expect("pc device merged into daemon profile");
+        assert_eq!(saved_pc.collab_endpoints, vec!["http://100.64.0.22:8420"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

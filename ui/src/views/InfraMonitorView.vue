@@ -25,6 +25,7 @@ import AeAllocationModePicker, {
   describeAllocationMode,
 } from '@/components/AeAllocationModePicker.vue';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { isSelfDesktopMachineInfra } from '@/utils/cloudPeerMerge';
 import { safeHttpUrl, sanitizeShellHostName } from '@/utils/urlSafety';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
@@ -1452,15 +1453,26 @@ const localPcInfra = computed(
 
 /**
  * External/remote machines shown in "Direct Machines" and "VM Orchestrators".
- * On Desktop, "This Machine" (`local-pc`) is always shown in its own dedicated
- * "This Machine" group so an unhosted PC is never mislabeled as a hosted Machine,
- * while explicitly connected peer machines always remain visible even if they
- * advertise `local_hosted`.
+ * On Desktop, "This Machine" (`local-pc` and this machine's own unique `host-<machine_id>`
+ * peer record) stays in its dedicated "This Machine" section, while all other same-account
+ * Mac/PC/Linux peer machines appear automatically under "Direct Machines".
  */
 const remoteManagedInfras = computed(() => {
-  if (isAndroid) return app.managedInfras;
-  return app.managedInfras.filter((i) => i.id !== 'local-pc');
+  if (isAndroid) {
+    const hasUniqueHosts = app.managedInfras.some((i) => i.id !== 'local-pc');
+    return hasUniqueHosts
+      ? app.managedInfras.filter((i) => i.id !== 'local-pc')
+      : app.managedInfras;
+  }
+  return app.managedInfras.filter((i) => !isSelfDesktopMachineInfra(i, app.localInfra));
 });
+
+async function onLocalComputePolicyUpdated() {
+  await app.refreshAll(true);
+  if (app.cloudSession) {
+    void app.pushCloudBundleToDrive(true).catch(() => null);
+  }
+}
 
 const VM_ORCHESTRATOR_DRIVERS = new Set([
   'proxmox',
@@ -2553,7 +2565,7 @@ onUnmounted(() => {
           infra-name="This Machine"
           :is-local="true"
           :initial-policy="app.localInfra?.config?.compute_policy ?? null"
-          @updated="app.refreshAll(true)"
+          @updated="onLocalComputePolicyUpdated"
         />
       </div>
 
