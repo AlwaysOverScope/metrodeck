@@ -6488,15 +6488,30 @@ export const useAppStore = defineStore('app', () => {
     if (infraLiveEndpoints.value[inf.id]?.online) return true;
     if (syncState.value === 'live_sse' && settings.serverUrl) {
       const cur = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
-      if (inf.endpoint && inf.endpoint.trim().replace(/\/+$/, '').toLowerCase() === cur) {
-        return true;
+      let curHost = '';
+      if (!isLocalhostUrl(cur)) {
+        try {
+          curHost = new URL(cur).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+        } catch {
+          curHost = '';
+        }
       }
-      if (
-        (inf.endpoints ?? []).some(
-          (e) => e.url.trim().replace(/\/+$/, '').toLowerCase() === cur
-        )
-      ) {
-        return true;
+      // Match against ALL known URLs for this Machine, including `metadata.daemon_endpoints`
+      // (`:8420`) and `endpoints` (`:8430`) on the same non-loopback host, so being connected live
+      // to a unified homelab daemon on `:8420` never flags that homelab as offline.
+      const candidates = collectInfraCandidates(inf);
+      for (const c of candidates) {
+        const u = c.url.trim().replace(/\/+$/, '').toLowerCase();
+        if (!u) continue;
+        if (u === cur) return true;
+        if (curHost && !isLocalhostUrl(u)) {
+          try {
+            const h = new URL(u).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+            if (h && h === curHost) return true;
+          } catch {
+            // ignore malformed candidate URL
+          }
+        }
       }
     }
     return false;
@@ -6545,10 +6560,29 @@ export const useAppStore = defineStore('app', () => {
             seenUrl.add(k);
             dedupEp.push(ep);
           }
-          merged.set(existing.id, {
+          const combined: ManagedInfraSpec = {
             ...fromBundle,
             endpoint: existing.endpoint || fromBundle.endpoint,
             endpoints: dedupEp,
+          };
+          // Health is device-local reachability — never let a synced Google Drive bundle
+          // downgrade a locally healthy or live-connected Machine to `offline`.
+          const preservedHealth =
+            isInfraReachableLocally(combined) ||
+            syncState.value === 'live_sse' ||
+            (existing.health !== 'offline' && fromBundle.health === 'offline')
+              ? isInfraReachableLocally(combined)
+                ? 'healthy'
+                : existing.health
+              : fromBundle.health;
+          merged.set(existing.id, {
+            ...combined,
+            health: preservedHealth,
+            last_seen_at:
+              existing.last_seen_at &&
+              (!fromBundle.last_seen_at || existing.last_seen_at >= fromBundle.last_seen_at)
+                ? existing.last_seen_at
+                : fromBundle.last_seen_at,
           });
         }
       }
