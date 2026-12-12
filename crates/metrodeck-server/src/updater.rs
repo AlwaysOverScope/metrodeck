@@ -701,13 +701,16 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
         None => None,
     };
 
-    let raw_changelog = src_dir
+    let disk_changelog = src_dir
         .as_deref()
         .map(|d| d.join("CHANGELOG.md"))
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| EMBEDDED_CHANGELOG.to_string());
-    let changelog_excerpt = extract_changelog_section(&raw_changelog, DAEMON_VERSION);
+        .filter(|s| !s.trim().is_empty());
+    let changelog_excerpt = resolve_changelog_excerpt(
+        disk_changelog.as_deref(),
+        EMBEDDED_CHANGELOG,
+        DAEMON_VERSION,
+    );
 
     let schema_versions = state.store.schema_info().ok().map(|info| DataSchemaVersions {
         sqlite_schema_version: info.schema_version,
@@ -771,17 +774,50 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
 
 const EMBEDDED_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
 
-/// Extract the Markdown body of the matching `## [v<version>]` (or `## [<version>]`)
-/// section from `CHANGELOG.md`, falling back to the top-most release section when the
-/// running version is not explicitly listed (e.g. a dev build). Truncates safely on a
-/// UTF-8 character boundary.
-fn extract_changelog_section(changelog: &str, version: &str) -> Option<String> {
-    let ver = version.trim().trim_start_matches(['v', 'V']);
-    let mut exact_lines: Option<Vec<&str>> = None;
-    let mut first_lines: Option<Vec<&str>> = None;
-    let mut active_exact = false;
-    let mut active_first = false;
+/// Resolve the active daemon's changelog excerpt without letting a stale local
+/// `source_repo_dir/CHANGELOG.md` shadow the running release binary's compiled-in notes.
+fn resolve_changelog_excerpt(
+    disk_changelog: Option<&str>,
+    embedded_changelog: &str,
+    version: &str,
+) -> Option<String> {
+    if let Some(exact) = extract_changelog_section_exact(embedded_changelog, version) {
+        return Some(exact);
+    }
+    if let Some(disk) = disk_changelog {
+        if let Some(exact) = extract_changelog_section_exact(disk, version) {
+            return Some(exact);
+        }
+        if let Some(fallback) = extract_changelog_section(disk, version) {
+            return Some(fallback);
+        }
+    }
+    extract_changelog_section(embedded_changelog, version)
+}
 
+fn truncate_changelog_excerpt(body: String) -> Option<String> {
+    let trimmed = body.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const MAX_BYTES: usize = 4000;
+    if trimmed.len() <= MAX_BYTES {
+        return Some(trimmed);
+    }
+    let mut end = MAX_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(trimmed[..end].trim_end().to_string())
+}
+
+/// Extract ONLY an exact `## [v<version>]` (or `## [<version>]`) section body.
+fn extract_changelog_section_exact(changelog: &str, version: &str) -> Option<String> {
+    let ver = version.trim().trim_start_matches(['v', 'V']);
+    if ver.is_empty() {
+        return None;
+    }
+    let mut lines_buf: Option<Vec<&str>> = None;
     for line in changelog.lines() {
         if let Some(rest) = line.strip_prefix("## [") {
             let heading_ver = rest
@@ -790,47 +826,51 @@ fn extract_changelog_section(changelog: &str, version: &str) -> Option<String> {
                 .unwrap_or("")
                 .trim()
                 .trim_start_matches(['v', 'V']);
-            if active_exact {
+            if lines_buf.is_some() {
                 break;
             }
-            if active_first {
-                active_first = false;
+            if heading_ver == ver {
+                lines_buf = Some(Vec::new());
             }
-            if !ver.is_empty() && heading_ver == ver {
-                active_exact = true;
-                exact_lines = Some(Vec::new());
-            } else if first_lines.is_none() && !heading_ver.is_empty() {
-                active_first = true;
+            continue;
+        }
+        if let Some(buf) = lines_buf.as_mut() {
+            buf.push(line);
+        }
+    }
+    truncate_changelog_excerpt(lines_buf?.join("\n"))
+}
+
+/// Extract the Markdown body of the matching `## [v<version>]` (or `## [<version>]`)
+/// section from `CHANGELOG.md`, falling back to the top-most release section when the
+/// running version is not explicitly listed (e.g. a dev build). Truncates safely on a
+/// UTF-8 character boundary.
+fn extract_changelog_section(changelog: &str, version: &str) -> Option<String> {
+    if let Some(exact) = extract_changelog_section_exact(changelog, version) {
+        return Some(exact);
+    }
+    let mut first_lines: Option<Vec<&str>> = None;
+    for line in changelog.lines() {
+        if let Some(rest) = line.strip_prefix("## [") {
+            let heading_ver = rest
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches(['v', 'V']);
+            if first_lines.is_some() {
+                break;
+            }
+            if !heading_ver.is_empty() {
                 first_lines = Some(Vec::new());
             }
             continue;
         }
-        if active_exact {
-            if let Some(buf) = exact_lines.as_mut() {
-                buf.push(line);
-            }
-        }
-        if active_first {
-            if let Some(buf) = first_lines.as_mut() {
-                buf.push(line);
-            }
+        if let Some(buf) = first_lines.as_mut() {
+            buf.push(line);
         }
     }
-
-    let picked = exact_lines.or(first_lines)?;
-    let body = picked.join("\n").trim().to_string();
-    if body.is_empty() {
-        return None;
-    }
-    const MAX_BYTES: usize = 4000;
-    if body.len() <= MAX_BYTES {
-        return Some(body);
-    }
-    let mut end = MAX_BYTES;
-    while end > 0 && !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(body[..end].trim_end().to_string())
+    truncate_changelog_excerpt(first_lines?.join("\n"))
 }
 
 // -----------------------------------------------------------------------------
@@ -3521,5 +3561,21 @@ mod tests {
 
         let embedded = extract_changelog_section(EMBEDDED_CHANGELOG, DAEMON_VERSION);
         assert!(embedded.is_some(), "embedded CHANGELOG.md should produce an excerpt");
+    }
+
+    #[test]
+    fn resolve_changelog_excerpt_prefers_embedded_exact_version_over_stale_disk_checkout() {
+        let stale_disk = "# Changelog\n\n## [v0.2.10] - 2026-12-01\n\n- Old disk entry\n";
+        let embedded = "# Changelog\n\n## [v0.2.26] - 2026-12-12\n\n### Features\n\n- Fresh binary notes\n";
+        assert_eq!(
+            resolve_changelog_excerpt(Some(stale_disk), embedded, "0.2.26").as_deref(),
+            Some("### Features\n\n- Fresh binary notes")
+        );
+        // If a dev build runs an unreleased version edited on disk, disk exact match wins over embedded fallback
+        let dev_disk = "# Changelog\n\n## [v0.2.27] - 2026-12-12\n\n- Dev notes\n";
+        assert_eq!(
+            resolve_changelog_excerpt(Some(dev_disk), embedded, "0.2.27").as_deref(),
+            Some("- Dev notes")
+        );
     }
 }

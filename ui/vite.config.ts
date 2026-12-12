@@ -26,11 +26,44 @@ function readGitSha(): string {
   }
 }
 
+function readAppChangelog(version: string): string {
+  try {
+    const raw = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf-8').replace(/\r\n/g, '\n');
+    const ver = version.trim().replace(/^[vV]/, '');
+    if (!ver) return '';
+    let collecting = false;
+    const collected: string[] = [];
+    for (const line of raw.split('\n')) {
+      if (line.startsWith('## [')) {
+        if (collecting) break;
+        const headingVer = line
+          .slice(4)
+          .split(']', 1)[0]
+          .trim()
+          .replace(/^[vV]/, '');
+        if (headingVer === ver) {
+          collecting = true;
+        }
+        continue;
+      }
+      if (collecting) collected.push(line);
+    }
+    const body = collected.join('\n').trim();
+    if (!body || body === `- Release v${ver}` || body === `- Release ${ver}`) return '';
+    return body.slice(0, 4000);
+  } catch {
+    return '';
+  }
+}
+
+const appVersion = readAppVersion();
+
 export default defineConfig({
   plugins: [vue()],
   clearScreen: false,
   define: {
-    __AE_APP_VERSION__: JSON.stringify(readAppVersion()),
+    __AE_APP_VERSION__: JSON.stringify(appVersion),
+    __AE_APP_CHANGELOG__: JSON.stringify(readAppChangelog(appVersion)),
     __AE_GIT_SHA__: JSON.stringify(readGitSha()),
     __AE_BUILD_TIME__: JSON.stringify(new Date().toISOString()),
   },
