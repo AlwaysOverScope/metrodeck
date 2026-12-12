@@ -11,6 +11,22 @@ import { isLoopbackHost } from './urlSafety.ts';
 
 export type CollabEndpointMode = 'auto' | 'daemon' | 'relay';
 
+/**
+ * Resolves the persisted `collabEndpointMode` setting while performing a one-time migration from
+ * the legacy `'daemon'` default (written before automatic same-account peer discovery existed)
+ * to `'auto'`. Once `autoModeMigrated === true`, an explicit `'daemon'` choice is respected.
+ */
+export function resolvePersistedCollabEndpointMode(
+  rawMode: unknown,
+  autoModeMigrated: unknown
+): CollabEndpointMode {
+  if (rawMode === 'relay') return 'relay';
+  if (rawMode === 'daemon') {
+    return autoModeMigrated === true ? 'daemon' : 'auto';
+  }
+  return 'auto';
+}
+
 export interface CollabActorLike {
   user_id: string;
   client_id: string;

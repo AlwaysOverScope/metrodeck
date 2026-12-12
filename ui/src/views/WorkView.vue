@@ -8406,11 +8406,20 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
       serverHostname = '';
     }
   }
+  const localInfraUrls = [
+    ...(app.localInfra?.detected_urls ?? []),
+    ...(app.localInfra?.endpoints ?? []).map((e) => e.url),
+    ...(app.localInfra?.peer_listener_urls ?? []),
+    app.localInfra?.config?.public_url ?? '',
+    app.localInfra?.tailscale?.dns_name ? `http://${app.localInfra.tailscale.dns_name}` : '',
+    app.localInfra?.tailscale?.ip ? `http://${app.localInfra.tailscale.ip}` : '',
+  ].filter(Boolean);
   const connectedRemoteInfra = resolveConnectedRemoteInfra({
     serverUrl: settings.serverUrl,
     lastConnectedServerUrl: app.lastConnectedServerUrl,
     lastConnectedInfraId: app.lastConnectedInfraId,
     localInfraNodeName: app.localInfra?.tailscale?.dns_name?.split('.')[0] ?? null,
+    localInfraUrls,
     managedInfras: app.managedInfras,
     infraLiveEndpoints: app.infraLiveEndpoints,
     isLocalhost: isLocalhostUrl,
@@ -8525,11 +8534,20 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
   const serverUrlNormalized = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
   const isConnectedToRemoteServer =
     Boolean(serverUrlNormalized) && !isLocalhostUrl(serverUrlNormalized);
+  const spawnLocalInfraUrls = [
+    ...(app.localInfra?.detected_urls ?? []),
+    ...(app.localInfra?.endpoints ?? []).map((e) => e.url),
+    ...(app.localInfra?.peer_listener_urls ?? []),
+    app.localInfra?.config?.public_url ?? '',
+    app.localInfra?.tailscale?.dns_name ? `http://${app.localInfra.tailscale.dns_name}` : '',
+    app.localInfra?.tailscale?.ip ? `http://${app.localInfra.tailscale.ip}` : '',
+  ].filter(Boolean);
   const connectedRemoteForSpawn = resolveConnectedRemoteInfra({
     serverUrl: settings.serverUrl,
     lastConnectedServerUrl: app.lastConnectedServerUrl,
     lastConnectedInfraId: app.lastConnectedInfraId,
     localInfraNodeName: app.localInfra?.tailscale?.dns_name?.split('.')[0] ?? null,
+    localInfraUrls: spawnLocalInfraUrls,
     managedInfras: app.managedInfras,
     infraLiveEndpoints: app.infraLiveEndpoints,
     isLocalhost: isLocalhostUrl,
