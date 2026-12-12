@@ -2643,18 +2643,36 @@ def test_30_canvas_drag_and_drop_elements(page: Page, h: FlowHarness) -> None:
 
 
 def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> None:
-    """Canvas connectors support forward, reverse, bidirectional, and plain-line (no arrows) modes."""
+    """Canvas connectors support forward, reverse, bidirectional, plain-line, anchor hotspots, and draggable endpoints."""
     h.goto_hash(page, "/specflow")
     expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
 
-    # Open the DragDropBoard created in test 30 (which has Dragged Sticky + Shape)
-    board_row = page.locator(".sf-tree-row--file", has_text="DragDropBoard").first
-    expect(board_row).to_be_visible(timeout=5_000)
-    board_row.click()
+    # Create a dedicated clean Canvas Board for connector arrow & hotspot testing
+    page.get_by_role("button", name="New Spatial Canvas Board").first.click()
+    modal_input = page.locator(".sf-modal input[type='text']").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("ArrowHotspotBoard")
+    page.locator(".sf-modal button[type='submit']").first.click()
 
     stage = page.locator(".sf-canvas-wrap .board-stage").first
     expect(stage).to_be_visible(timeout=8_000)
-    sticky = stage.locator(".board-node--sticky", has_text="Dragged Sticky").first
+    stage_box = stage.bounding_box()
+    assert stage_box is not None and stage_box["width"] > 500 and stage_box["height"] > 400
+
+    # Place a Sticky and a Shape cleanly side-by-side
+    page.locator(".sf-canvas-wrap .dock-tool[title='Sticky Note (S)']").first.click()
+    page.mouse.click(stage_box["x"] + 220, stage_box["y"] + 260)
+    ta = stage.locator(".sticky-textarea").first
+    expect(ta).to_be_visible(timeout=5_000)
+    ta.fill("SourceCard")
+    page.keyboard.press("Escape")
+
+    page.locator(".sf-canvas-wrap .dock-tool[title='Shape (R)']").first.click()
+    stage.locator(".board-subbar button[aria-label='Database']").first.click()
+    page.mouse.click(stage_box["x"] + 560, stage_box["y"] + 260)
+    page.keyboard.press("Escape")
+
+    sticky = stage.locator(".board-node--sticky", has_text="SourceCard").first
     shape = stage.locator(".board-node--shape").first
     expect(sticky).to_be_visible(timeout=5_000)
     expect(shape).to_be_visible(timeout=5_000)
