@@ -57,6 +57,12 @@ import {
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
+import {
+  transcriptLoadLabel,
+  transcriptLoadState,
+  transcriptShowsSkeleton,
+  type TranscriptLoadState,
+} from '@/utils/transcriptLoadState';
 import { nextNearBottomState, shouldAutoLoadOlderHistory } from '@/utils/chatScroll';
 import { backgroundWorkBadge } from '@/utils/backgroundWorkBadge';
 import {
@@ -3738,19 +3744,36 @@ const pendingPrompts = computed(() => {
     });
 });
 
-const isSessionTranscriptLoading = computed(() => {
+/**
+ * Whether the stage is waiting on messages, and why.
+ *
+ * The `why` is the point: this used to be a single boolean that went false the moment the sync
+ * connection dropped, so "reconnecting and pulling your history" looked exactly like "this
+ * session is empty".
+ */
+const sessionTranscriptState = computed<TranscriptLoadState>(() => {
   const s = activeSession.value;
-  if (!s?.entityId) return false;
-  if (feedItems.value.length > 0 || pendingPrompts.value.length > 0) return false;
-  if (isClientOffline() || app.syncState === 'offline' || app.syncState === 'reconnecting') {
-    return false;
-  }
-  if (transcriptLoadingIds.value.has(s.entityId)) return true;
-  if (!transcriptFetchedIds.value.has(s.entityId) && !transcriptCache[s.entityId]) {
-    return true;
-  }
-  return false;
+  if (!s?.entityId) return 'ready';
+  return transcriptLoadState({
+    hasContent: feedItems.value.length > 0 || pendingPrompts.value.length > 0,
+    inFlight: transcriptLoadingIds.value.has(s.entityId),
+    fetched: transcriptFetchedIds.value.has(s.entityId),
+    hasCache: Boolean(transcriptCache[s.entityId]),
+    clientOffline: isClientOffline(),
+    syncState: app.syncState,
+  });
 });
+
+const isSessionTranscriptLoading = computed(() =>
+  transcriptShowsSkeleton(sessionTranscriptState.value)
+);
+
+const sessionTranscriptLoadLabel = computed(() =>
+  transcriptLoadLabel(sessionTranscriptState.value, activeSession.value?.label ?? '')
+);
+
+/** Offline with nothing stored for this session, so there is nothing coming and nothing to show. */
+const isSessionTranscriptOffline = computed(() => sessionTranscriptState.value === 'offline');
 
 const isWorkspaceHydrating = computed(
   () =>
@@ -11250,7 +11273,7 @@ async function quickApproveSessionReview(approvalId: string) {
             >
               <div class="stream-loading__head">
                 <span class="stream-loading__spinner" aria-hidden="true" />
-                <span class="stream-loading__text">Loading {{ activeSession.label }}…</span>
+                <span class="stream-loading__text">{{ sessionTranscriptLoadLabel }}</span>
               </div>
               <div class="stream-skeleton" aria-hidden="true">
                 <div class="skel-turn skel-turn--user">
@@ -11303,10 +11326,11 @@ async function quickApproveSessionReview(approvalId: string) {
                 </button>
               </div>
               <div
-                v-else-if="activeTranscriptPagination.offline"
+                v-else-if="isSessionTranscriptOffline || activeTranscriptPagination.offline"
                 class="welcome-offline-note"
               >
-                History not cached on this device yet. Reconnect to load past turns.
+                Offline — no messages cached on this device for this session. They will sync once
+                the connection is back.
               </div>
             </div>
 
