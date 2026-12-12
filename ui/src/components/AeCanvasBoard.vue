@@ -31,9 +31,34 @@ import {
   reparentForSectionBounds,
   sortSectionsForRender,
 } from '@/utils/canvasSections';
+import {
+  classifyDroppedPayload,
+  getDefaultNodeDimensions,
+  METRODECK_ENTRY_MIME,
+  type DroppedNodeSpec,
+} from '@/utils/canvasDrop';
+import {
+  computeConnectorGeometry,
+  CONCRETE_ANCHOR_SIDES,
+  findNearestHotspot,
+  getNodeHotspot,
+  normalizeAnchorSide,
+  type AnchorSide,
+  type ConcreteAnchorSide,
+  type HotspotPoint,
+} from '@/utils/canvasConnectors';
+import {
+  buildComplexShapePaths,
+  CANVAS_SHAPES,
+  getShapeMeta,
+  normalizeShapeVariant,
+  SHAPE_ICON_PATHS,
+  type CanvasShapeVariant,
+} from '@/utils/canvasShapes';
 
 export type BoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
-export type ShapeVariant = 'rect' | 'pill' | 'diamond' | 'circle';
+export type ShapeVariant = CanvasShapeVariant;
+export type ConnectorDirection = 'forward' | 'backward' | 'both' | 'none';
 export type ToolMode =
   | 'select'
   | 'hand'
@@ -64,6 +89,11 @@ export interface BoardConnector {
   toId: string;
   label?: string;
   color?: BoardColor;
+  direction?: ConnectorDirection;
+  fromAnchor?: AnchorSide;
+  toAnchor?: AnchorSide;
+  fromPoint?: { x: number; y: number } | null;
+  toPoint?: { x: number; y: number } | null;
 }
 
 export interface BoardStroke {
@@ -221,12 +251,21 @@ const RUNTIME_CHOICES: Array<{
   { id: 'codex', label: 'OpenAI Codex', provider: 'openai' },
 ];
 
-const SHAPE_VARIANTS: Array<{ id: ShapeVariant; label: string }> = [
-  { id: 'rect', label: 'Rectangle' },
-  { id: 'pill', label: 'Pill' },
-  { id: 'diamond', label: 'Diamond' },
-  { id: 'circle', label: 'Circle' },
+const SHAPE_VARIANTS = CANVAS_SHAPES;
+
+const CONNECTOR_DIRECTIONS: Array<{ id: ConnectorDirection; label: string }> = [
+  { id: 'forward', label: 'Forward arrow' },
+  { id: 'backward', label: 'Reverse arrow' },
+  { id: 'both', label: 'Bidirectional arrow' },
+  { id: 'none', label: 'Plain line (no arrows)' },
 ];
+
+function normalizeConnectorDirection(raw?: string | null): ConnectorDirection {
+  if (raw === 'forward' || raw === 'backward' || raw === 'both' || raw === 'none') {
+    return raw;
+  }
+  return 'forward';
+}
 
 const PEN_WIDTHS = [
   { size: 2.5, label: 'Fine' },
@@ -288,12 +327,7 @@ function parseBoardJson(raw: string): BoardState {
             h: typeof n.h === 'number' && n.h >= 28 ? n.h : 120,
             text: typeof n.text === 'string' ? n.text : '',
             color: validColor(n.color, n.type === 'sticky' ? 'amber' : 'sky'),
-            shape:
-              n.shape === 'rect' || n.shape === 'pill' || n.shape === 'diamond' || n.shape === 'circle'
-                ? n.shape
-                : n.type === 'shape'
-                  ? 'rect'
-                  : undefined,
+            shape: n.type === 'shape' ? normalizeShapeVariant(n.shape) : undefined,
             parentId: typeof n.parentId === 'string' && n.parentId ? n.parentId : undefined,
           }))
       : [];
@@ -305,17 +339,36 @@ function parseBoardJson(raw: string): BoardState {
                 c &&
                   typeof c === 'object' &&
                   typeof c.id === 'string' &&
-                  typeof c.fromId === 'string' &&
-                  typeof c.toId === 'string'
+                  (typeof c.fromId === 'string' || Boolean(c.fromPoint)) &&
+                  (typeof c.toId === 'string' || Boolean(c.toPoint))
               )
           )
-          .map((c) => ({
-            id: c.id,
-            fromId: c.fromId,
-            toId: c.toId,
-            label: typeof c.label === 'string' ? c.label : undefined,
-            color: c.color ? validColor(c.color, 'slate') : undefined,
-          }))
+          .map((c) => {
+            const fp =
+              c.fromPoint &&
+              typeof c.fromPoint.x === 'number' &&
+              typeof c.fromPoint.y === 'number'
+                ? { x: c.fromPoint.x, y: c.fromPoint.y }
+                : undefined;
+            const tp =
+              c.toPoint &&
+              typeof c.toPoint.x === 'number' &&
+              typeof c.toPoint.y === 'number'
+                ? { x: c.toPoint.x, y: c.toPoint.y }
+                : undefined;
+            return {
+              id: c.id,
+              fromId: typeof c.fromId === 'string' ? c.fromId : '',
+              toId: typeof c.toId === 'string' ? c.toId : '',
+              label: typeof c.label === 'string' ? c.label : undefined,
+              color: c.color ? validColor(c.color, 'slate') : undefined,
+              direction: c.direction ? normalizeConnectorDirection(c.direction) : undefined,
+              fromAnchor: c.fromAnchor ? normalizeAnchorSide(c.fromAnchor) : undefined,
+              toAnchor: c.toAnchor ? normalizeAnchorSide(c.toAnchor) : undefined,
+              fromPoint: fp,
+              toPoint: tp,
+            };
+          })
       : [];
     const strokes: BoardStroke[] = Array.isArray(parsed.strokes)
       ? parsed.strokes
@@ -522,6 +575,7 @@ const contextMenuRef = ref<HTMLElement | null>(null);
 const activeTool = ref<ToolMode>('select');
 const activeColor = ref<BoardColor>('amber');
 const activeShapeVariant = ref<ShapeVariant>('rect');
+const activeConnectorDirection = ref<ConnectorDirection>('forward');
 const activePenWidth = ref<number>(4.5);
 
 const selectedNodeIds = ref<Set<string>>(new Set());
@@ -537,6 +591,27 @@ watch([editingNodeId, editingConnectorId], ([nodeId, connId]) => {
   }
 });
 const pendingConnectorFromId = ref<string | null>(null);
+const pendingConnectorFromAnchor = ref<ConcreteAnchorSide | null>(null);
+const hoveredHotspot = ref<HotspotPoint | null>(null);
+const connectorDrag = reactive<{
+  active: boolean;
+  kind: 'new' | 'reattach';
+  connId: string | null;
+  end: 'from' | 'to';
+  pointerId: number | null;
+  startClientX: number;
+  startClientY: number;
+  moved: boolean;
+}>({
+  active: false,
+  kind: 'new',
+  connId: null,
+  end: 'to',
+  pointerId: null,
+  startClientX: 0,
+  startClientY: 0,
+  moved: false,
+});
 const cursorWorld = reactive({ x: 0, y: 0 });
 const spacePressed = ref(false);
 const stageActive = ref(false);
@@ -664,11 +739,606 @@ const activeSpacingGuides = ref<SnapSpacingGuide[]>([]);
 const capturePreviewNodeIds = ref<Set<string>>(new Set());
 const dropTargetSectionId = ref<string | null>(null);
 
+// ---- Drag-and-Drop From Tool Dock & External Drops (Sidebar Notes, Text, Mermaid, Files) ----
+const dockDrag = reactive<{
+  active: boolean;
+  dragging: boolean;
+  pointerId: number | null;
+  type: BoardNode['type'];
+  shape?: ShapeVariant;
+  startClientX: number;
+  startClientY: number;
+  worldX: number;
+  worldY: number;
+  w: number;
+  h: number;
+  overStage: boolean;
+}>({
+  active: false,
+  dragging: false,
+  pointerId: null,
+  type: 'sticky',
+  shape: undefined,
+  startClientX: 0,
+  startClientY: 0,
+  worldX: 0,
+  worldY: 0,
+  w: 204,
+  h: 168,
+  overStage: false,
+});
+
+let suppressNextDockClick = false;
+
+const externalDrop = reactive<{
+  active: boolean;
+  depth: number;
+  worldX: number;
+  worldY: number;
+  label: string;
+}>({
+  active: false,
+  depth: 0,
+  worldX: 0,
+  worldY: 0,
+  label: 'Drop onto canvas',
+});
+
+function cancelConnectorDrag() {
+  if (!connectorDrag.active) return;
+  connectorDrag.active = false;
+  connectorDrag.connId = null;
+  connectorDrag.pointerId = null;
+  connectorDrag.moved = false;
+  hoveredHotspot.value = null;
+  window.removeEventListener('pointermove', onConnectorDragMove, true);
+  window.removeEventListener('pointerup', onConnectorDragUp, true);
+  window.removeEventListener('pointercancel', onConnectorDragUp, true);
+}
+
+function showHotspotsForNode(nodeId: string): boolean {
+  if (editingNodeId.value === nodeId) return false;
+  if (activeTool.value === 'connector') return true;
+  if (connectorDrag.active) return true;
+  return activeTool.value === 'select' && selectedNodeIds.value.size === 1 && selectedNodeIds.value.has(nodeId);
+}
+
+function isHotspotSnapped(nodeId: string, side: ConcreteAnchorSide): boolean {
+  return Boolean(hoveredHotspot.value && hoveredHotspot.value.nodeId === nodeId && hoveredHotspot.value.side === side);
+}
+
+function onHotspotPointerDown(node: BoardNode, side: ConcreteAnchorSide, e: PointerEvent) {
+  if (e.button !== 0) return;
+  e.stopPropagation();
+  e.preventDefault();
+  stageActive.value = true;
+  closeContextMenu();
+  finishInlineNodeEdit();
+
+  // If user already started a connector via click-to-connect, clicking a second hotspot completes it cleanly!
+  if (
+    activeTool.value === 'connector' &&
+    pendingConnectorFromId.value &&
+    pendingConnectorFromId.value !== node.id &&
+    !connectorDrag.active
+  ) {
+    const conn: BoardConnector = {
+      id: makeId('conn'),
+      fromId: pendingConnectorFromId.value,
+      toId: node.id,
+      fromAnchor: pendingConnectorFromAnchor.value ?? 'auto',
+      toAnchor: side,
+      label: '',
+      color: activeColor.value === 'amber' ? 'slate' : activeColor.value,
+      direction: activeConnectorDirection.value,
+    };
+    board.connectors.push(conn);
+    pendingConnectorFromId.value = null;
+    pendingConnectorFromAnchor.value = null;
+    hoveredHotspot.value = null;
+    selectedNodeIds.value = new Set();
+    selectedStrokeIds.value = new Set();
+    selectedConnectorIds.value = new Set([conn.id]);
+    emitBoardState();
+    activeTool.value = 'select';
+    return;
+  }
+
+  const hp = getNodeHotspot(node, side);
+  pendingConnectorFromId.value = node.id;
+  pendingConnectorFromAnchor.value = side;
+  cursorWorld.x = hp.x;
+  cursorWorld.y = hp.y;
+  hoveredHotspot.value = null;
+
+  connectorDrag.active = true;
+  connectorDrag.kind = 'new';
+  connectorDrag.connId = null;
+  connectorDrag.end = 'to';
+  connectorDrag.pointerId = e.pointerId;
+  connectorDrag.startClientX = e.clientX;
+  connectorDrag.startClientY = e.clientY;
+  connectorDrag.moved = false;
+
+  window.addEventListener('pointermove', onConnectorDragMove, true);
+  window.addEventListener('pointerup', onConnectorDragUp, true);
+  window.addEventListener('pointercancel', onConnectorDragUp, true);
+}
+
+function onConnectorEndpointPointerDown(
+  conn: BoardConnector,
+  end: 'from' | 'to',
+  e: PointerEvent
+) {
+  if (e.button !== 0) return;
+  e.stopPropagation();
+  e.preventDefault();
+  stageActive.value = true;
+  closeContextMenu();
+  finishInlineNodeEdit();
+
+  if (!selectedConnectorIds.value.has(conn.id)) {
+    selectedNodeIds.value = new Set();
+    selectedStrokeIds.value = new Set();
+    selectedConnectorIds.value = new Set([conn.id]);
+  }
+
+  const world = clientToWorld(e.clientX, e.clientY);
+  cursorWorld.x = world.x;
+  cursorWorld.y = world.y;
+
+  connectorDrag.active = true;
+  connectorDrag.kind = 'reattach';
+  connectorDrag.connId = conn.id;
+  connectorDrag.end = end;
+  connectorDrag.pointerId = e.pointerId;
+  connectorDrag.startClientX = e.clientX;
+  connectorDrag.startClientY = e.clientY;
+  connectorDrag.moved = false;
+
+  window.addEventListener('pointermove', onConnectorDragMove, true);
+  window.addEventListener('pointerup', onConnectorDragUp, true);
+  window.addEventListener('pointercancel', onConnectorDragUp, true);
+}
+
+function onConnectorDragMove(e: PointerEvent) {
+  if (!connectorDrag.active || (connectorDrag.pointerId !== null && e.pointerId !== connectorDrag.pointerId)) {
+    return;
+  }
+  if (!connectorDrag.moved) {
+    if (Math.hypot(e.clientX - connectorDrag.startClientX, e.clientY - connectorDrag.startClientY) <= 4) {
+      return;
+    }
+    connectorDrag.moved = true;
+  }
+
+  const world = clientToWorld(e.clientX, e.clientY);
+  cursorWorld.x = world.x;
+  cursorWorld.y = world.y;
+
+  if (connectorDrag.kind === 'new') {
+    const hit = findNearestHotspot(board.nodes, world.x, world.y, board.viewport.zoom, {
+      excludeNodeId: pendingConnectorFromId.value,
+    });
+    hoveredHotspot.value = hit;
+    if (hit) {
+      cursorWorld.x = hit.x;
+      cursorWorld.y = hit.y;
+    }
+    return;
+  }
+
+  // Reattaching or freely moving an existing connector endpoint
+  const conn = board.connectors.find((c) => c.id === connectorDrag.connId);
+  if (!conn) return;
+  const otherNodeId = connectorDrag.end === 'from' ? conn.toId : conn.fromId;
+  const hit = findNearestHotspot(board.nodes, world.x, world.y, board.viewport.zoom, {
+    excludeNodeId: otherNodeId || null,
+  });
+  hoveredHotspot.value = hit;
+
+  if (connectorDrag.end === 'from') {
+    if (hit) {
+      conn.fromId = hit.nodeId;
+      conn.fromAnchor = hit.side;
+      conn.fromPoint = null;
+    } else {
+      conn.fromId = '';
+      conn.fromAnchor = 'auto';
+      conn.fromPoint = { x: Math.round(world.x), y: Math.round(world.y) };
+    }
+  } else {
+    if (hit) {
+      conn.toId = hit.nodeId;
+      conn.toAnchor = hit.side;
+      conn.toPoint = null;
+    } else {
+      conn.toId = '';
+      conn.toAnchor = 'auto';
+      conn.toPoint = { x: Math.round(world.x), y: Math.round(world.y) };
+    }
+  }
+}
+
+function onConnectorDragUp(e: PointerEvent) {
+  if (!connectorDrag.active || (connectorDrag.pointerId !== null && e.pointerId !== connectorDrag.pointerId)) {
+    return;
+  }
+  const kind = connectorDrag.kind;
+  const moved = connectorDrag.moved;
+  const snapHit = hoveredHotspot.value;
+  const world = clientToWorld(e.clientX, e.clientY);
+  const fromId = pendingConnectorFromId.value;
+  const fromAnchor = pendingConnectorFromAnchor.value;
+
+  cancelConnectorDrag();
+
+  if (kind === 'new') {
+    if (!moved) {
+      // Short click on a hotspot -> enter click-to-connect mode from that exact hotspot!
+      activeTool.value = 'connector';
+      return;
+    }
+    if (fromId) {
+      const conn: BoardConnector = snapHit
+        ? {
+            id: makeId('conn'),
+            fromId,
+            toId: snapHit.nodeId,
+            fromAnchor: fromAnchor ?? 'auto',
+            toAnchor: snapHit.side,
+            label: '',
+            color: activeColor.value === 'amber' ? 'slate' : activeColor.value,
+            direction: activeConnectorDirection.value,
+          }
+        : {
+            id: makeId('conn'),
+            fromId,
+            toId: '',
+            fromAnchor: fromAnchor ?? 'auto',
+            toAnchor: 'auto',
+            toPoint: { x: Math.round(world.x), y: Math.round(world.y) },
+            label: '',
+            color: activeColor.value === 'amber' ? 'slate' : activeColor.value,
+            direction: activeConnectorDirection.value,
+          };
+      board.connectors.push(conn);
+      pendingConnectorFromId.value = null;
+      pendingConnectorFromAnchor.value = null;
+      selectedNodeIds.value = new Set();
+      selectedStrokeIds.value = new Set();
+      selectedConnectorIds.value = new Set([conn.id]);
+      activeTool.value = 'select';
+      emitBoardState();
+      stageRef.value?.focus({ preventScroll: true });
+    }
+    return;
+  }
+
+  // Reattach finished
+  if (moved) {
+    emitBoardState();
+  }
+}
+
 function clearTransientGuides() {
   activeSnapGuides.value = [];
   activeSpacingGuides.value = [];
   capturePreviewNodeIds.value = new Set();
   dropTargetSectionId.value = null;
+}
+
+function isPointOverCanvasDropZone(clientX: number, clientY: number): boolean {
+  const stage = stageRef.value;
+  if (!stage) return false;
+  const sr = stage.getBoundingClientRect();
+  if (clientX < sr.left || clientX > sr.right || clientY < sr.top || clientY > sr.bottom) {
+    return false;
+  }
+  const el = typeof document !== 'undefined' ? document.elementFromPoint(clientX, clientY) : null;
+  if (el?.closest('.board-dock, .board-subbar, .board-zoom-pill, .board-context-menu')) {
+    return false;
+  }
+  return true;
+}
+
+function cancelDockDrag() {
+  if (!dockDrag.active) return;
+  dockDrag.active = false;
+  dockDrag.dragging = false;
+  dockDrag.pointerId = null;
+  dockDrag.overStage = false;
+  window.removeEventListener('pointermove', onDockDragMove, true);
+  window.removeEventListener('pointerup', onDockDragUp, true);
+  window.removeEventListener('pointercancel', onDockDragUp, true);
+  clearTransientGuides();
+}
+
+function onDockToolClick(type: BoardNode['type'], shapeOverride?: ShapeVariant) {
+  if (suppressNextDockClick) {
+    suppressNextDockClick = false;
+    return;
+  }
+  if (shapeOverride) {
+    activeShapeVariant.value = shapeOverride;
+  }
+  activeTool.value = type;
+}
+
+function onDockToolPointerDown(
+  type: BoardNode['type'],
+  e: PointerEvent,
+  shapeOverride?: ShapeVariant
+) {
+  if (e.button !== 0) return;
+  finishInlineNodeEdit();
+  closeContextMenu();
+  const shape = type === 'shape' ? (shapeOverride ?? activeShapeVariant.value) : undefined;
+  const dims = getDefaultNodeDimensions(type, shape);
+  const world = clientToWorld(e.clientX, e.clientY);
+  dockDrag.active = true;
+  dockDrag.dragging = false;
+  dockDrag.pointerId = e.pointerId;
+  dockDrag.type = type;
+  dockDrag.shape = shape;
+  dockDrag.startClientX = e.clientX;
+  dockDrag.startClientY = e.clientY;
+  dockDrag.w = dims.w;
+  dockDrag.h = dims.h;
+  dockDrag.worldX = Math.round(world.x - dims.w / 2);
+  dockDrag.worldY = Math.round(world.y - dims.h / 2);
+  dockDrag.overStage = false;
+  window.addEventListener('pointermove', onDockDragMove, true);
+  window.addEventListener('pointerup', onDockDragUp, true);
+  window.addEventListener('pointercancel', onDockDragUp, true);
+}
+
+function onDockDragMove(e: PointerEvent) {
+  if (!dockDrag.active || (dockDrag.pointerId !== null && e.pointerId !== dockDrag.pointerId)) {
+    return;
+  }
+  if (!dockDrag.dragging) {
+    const dist = Math.hypot(e.clientX - dockDrag.startClientX, e.clientY - dockDrag.startClientY);
+    if (dist <= 6) return;
+    dockDrag.dragging = true;
+    suppressNextDockClick = true;
+    stageActive.value = true;
+  }
+
+  const over = isPointOverCanvasDropZone(e.clientX, e.clientY);
+  dockDrag.overStage = over;
+  if (!over) {
+    clearTransientGuides();
+    return;
+  }
+
+  const world = clientToWorld(e.clientX, e.clientY);
+  let nextX = world.x - dockDrag.w / 2;
+  let nextY = world.y - dockDrag.h / 2;
+
+  if (smartSnapEnabled.value && !e.altKey && board.nodes.length > 0) {
+    const others = board.nodes.map((n) => ({ id: n.id, x: n.x, y: n.y, w: n.w, h: n.h }));
+    const snap = computeDragSnap(
+      { x: nextX, y: nextY, w: dockDrag.w, h: dockDrag.h },
+      others,
+      board.viewport.zoom
+    );
+    nextX += snap.dx;
+    nextY += snap.dy;
+    activeSnapGuides.value = snap.guides;
+    activeSpacingGuides.value = snap.spacingGuides;
+  } else {
+    activeSnapGuides.value = [];
+    activeSpacingGuides.value = [];
+  }
+
+  dockDrag.worldX = Math.round(nextX);
+  dockDrag.worldY = Math.round(nextY);
+
+  if (dockDrag.type === 'section') {
+    dropTargetSectionId.value = null;
+    capturePreviewNodeIds.value = new Set(
+      findNodesFullyContainedByRect(
+        board.nodes,
+        { x: dockDrag.worldX, y: dockDrag.worldY, w: dockDrag.w, h: dockDrag.h },
+        '__dock_ghost__'
+      )
+    );
+  } else {
+    capturePreviewNodeIds.value = new Set();
+    const ghostRect: BoardNode = {
+      id: '__dock_ghost__',
+      type: dockDrag.type,
+      x: dockDrag.worldX,
+      y: dockDrag.worldY,
+      w: dockDrag.w,
+      h: dockDrag.h,
+      text: '',
+      color: activeColor.value,
+    };
+    const targetSec = findEnclosingSection(board.nodes, ghostRect);
+    dropTargetSectionId.value = targetSec?.id ?? null;
+  }
+}
+
+function onDockDragUp(e: PointerEvent) {
+  if (!dockDrag.active || (dockDrag.pointerId !== null && e.pointerId !== dockDrag.pointerId)) {
+    return;
+  }
+  const wasDragging = dockDrag.dragging;
+  const shouldDrop = wasDragging && dockDrag.overStage;
+  const dropType = dockDrag.type;
+  const dropShape = dockDrag.shape;
+  const dropCenterX = dockDrag.worldX + dockDrag.w / 2;
+  const dropCenterY = dockDrag.worldY + dockDrag.h / 2;
+
+  cancelDockDrag();
+
+  if (wasDragging) {
+    setTimeout(() => {
+      suppressNextDockClick = false;
+    }, 0);
+  }
+
+  if (shouldDrop) {
+    if (dropShape) {
+      activeShapeVariant.value = dropShape;
+    }
+    createNodeAt(dropType, dropCenterX, dropCenterY, dropType !== 'mermaid', dropShape);
+    activeTool.value = 'select';
+    if (dropType === 'mermaid') {
+      stageRef.value?.focus({ preventScroll: true });
+    }
+  }
+}
+
+function hasCanvasDroppablePayload(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  const types = Array.from(dt.types ?? []);
+  return (
+    types.includes(METRODECK_ENTRY_MIME) ||
+    types.includes('Files') ||
+    types.includes('text/plain') ||
+    types.includes('text/markdown')
+  );
+}
+
+function labelForDragDataTransfer(dt: DataTransfer | null): string {
+  if (!dt) return 'Drop onto canvas';
+  const types = Array.from(dt.types ?? []);
+  if (types.includes(METRODECK_ENTRY_MIME)) return 'Drop note or board onto canvas';
+  if (types.includes('Files')) return 'Drop file onto canvas';
+  return 'Drop text or Mermaid onto canvas';
+}
+
+function onStageDragEnter(e: DragEvent) {
+  if (!hasCanvasDroppablePayload(e.dataTransfer)) return;
+  e.preventDefault();
+  externalDrop.depth += 1;
+  externalDrop.active = true;
+  externalDrop.label = labelForDragDataTransfer(e.dataTransfer);
+  const world = clientToWorld(e.clientX, e.clientY);
+  externalDrop.worldX = Math.round(world.x);
+  externalDrop.worldY = Math.round(world.y);
+}
+
+function onStageDragOver(e: DragEvent) {
+  if (!hasCanvasDroppablePayload(e.dataTransfer)) return;
+  e.preventDefault();
+  if (e.dataTransfer) {
+    e.dataTransfer.dropEffect = 'copy';
+  }
+  externalDrop.active = true;
+  externalDrop.label = labelForDragDataTransfer(e.dataTransfer);
+  const world = clientToWorld(e.clientX, e.clientY);
+  externalDrop.worldX = Math.round(world.x);
+  externalDrop.worldY = Math.round(world.y);
+  const probe: BoardNode = {
+    id: '__ext_drop__',
+    type: 'sticky',
+    x: world.x - 10,
+    y: world.y - 10,
+    w: 20,
+    h: 20,
+    text: '',
+    color: activeColor.value,
+  };
+  dropTargetSectionId.value = findEnclosingSection(board.nodes, probe)?.id ?? null;
+}
+
+function onStageDragLeave() {
+  externalDrop.depth = Math.max(0, externalDrop.depth - 1);
+  if (externalDrop.depth === 0) {
+    externalDrop.active = false;
+    dropTargetSectionId.value = null;
+  }
+}
+
+function createNodeFromDroppedSpec(
+  spec: DroppedNodeSpec,
+  worldX: number,
+  worldY: number
+): BoardNode {
+  const dims = getDefaultNodeDimensions(spec.type, spec.shape);
+  const w = spec.w ?? dims.w;
+  const h = spec.h ?? dims.h;
+  const node: BoardNode = {
+    id: makeId(spec.type),
+    type: spec.type,
+    x: Math.round(worldX - w / 2),
+    y: Math.round(worldY - h / 2),
+    w,
+    h,
+    text: spec.text,
+    color: spec.color ?? (spec.type === 'text' ? 'slate' : activeColor.value),
+    shape: spec.type === 'shape' ? (spec.shape ?? 'rect') : undefined,
+  };
+  if (spec.type !== 'section') {
+    const enclosing = findEnclosingSection(board.nodes, node);
+    if (enclosing) {
+      node.parentId = enclosing.id;
+    }
+  }
+  board.nodes.push(node);
+  if (spec.type === 'section') {
+    reparentForSectionBounds(board.nodes, node.id);
+  }
+  return node;
+}
+
+async function onStageDrop(e: DragEvent) {
+  const dt = e.dataTransfer;
+  externalDrop.active = false;
+  externalDrop.depth = 0;
+  dropTargetSectionId.value = null;
+  if (!hasCanvasDroppablePayload(dt)) return;
+
+  e.preventDefault();
+  e.stopPropagation();
+  stageActive.value = true;
+  finishInlineNodeEdit();
+  closeContextMenu();
+
+  const world = clientToWorld(e.clientX, e.clientY);
+  const specs: DroppedNodeSpec[] = [];
+
+  const entryJson = dt?.getData(METRODECK_ENTRY_MIME) || '';
+  if (entryJson) {
+    const spec = classifyDroppedPayload({ entryJson });
+    if (spec) specs.push(spec);
+  } else if (dt?.files && dt.files.length > 0) {
+    const readableExtRe = /\.(?:md|markdown|txt|mmd|mermaid|json|ya?ml|toml|csv|ts|tsx|js|jsx|rs|py|go|sh|css|html)$/i;
+    for (const file of Array.from(dt.files).slice(0, 8)) {
+      if (file.size > 512 * 1024) continue;
+      if (!file.type.startsWith('text/') && !readableExtRe.test(file.name)) continue;
+      try {
+        const fileText = await file.text();
+        const spec = classifyDroppedPayload({ fileName: file.name, fileText });
+        if (spec) specs.push(spec);
+      } catch {
+        // ignore unreadable file
+      }
+    }
+  } else {
+    const plain = dt?.getData('text/markdown') || dt?.getData('text/plain') || '';
+    const spec = classifyDroppedPayload({ text: plain });
+    if (spec) specs.push(spec);
+  }
+
+  if (specs.length === 0) return;
+
+  const createdIds = new Set<string>();
+  specs.forEach((spec, idx) => {
+    const node = createNodeFromDroppedSpec(spec, world.x + idx * 28, world.y + idx * 28);
+    createdIds.add(node.id);
+  });
+
+  selectedNodeIds.value = createdIds;
+  selectedConnectorIds.value = new Set();
+  selectedStrokeIds.value = new Set();
+  activeTool.value = 'select';
+  emitBoardState();
+  stageRef.value?.focus({ preventScroll: true });
 }
 
 function sectionChildCount(sectionId: string): number {
@@ -686,10 +1356,81 @@ const showColorSubbar = computed(
     activeTool.value === 'sticky' ||
     activeTool.value === 'shape' ||
     activeTool.value === 'text' ||
+    activeTool.value === 'connector' ||
     activeTool.value === 'pen' ||
     activeTool.value === 'section' ||
     activeTool.value === 'mermaid'
 );
+
+const selectedConnectorDirection = computed<ConnectorDirection | null>(() => {
+  if (selectedConnectorIds.value.size === 0) return null;
+  let shared: ConnectorDirection | null = null;
+  for (const c of board.connectors) {
+    if (!selectedConnectorIds.value.has(c.id)) continue;
+    const dir = normalizeConnectorDirection(c.direction);
+    if (shared === null) shared = dir;
+    else if (shared !== dir) return null;
+  }
+  return shared;
+});
+
+function connectorMarkerStart(direction: ConnectorDirection | undefined, selected: boolean): string | undefined {
+  const dir = normalizeConnectorDirection(direction);
+  if (dir !== 'backward' && dir !== 'both') return undefined;
+  return selected ? `url(#arrow-active-${uid})` : `url(#arrow-${uid})`;
+}
+
+function connectorMarkerEnd(direction: ConnectorDirection | undefined, selected: boolean): string | undefined {
+  const dir = normalizeConnectorDirection(direction);
+  if (dir !== 'forward' && dir !== 'both') return undefined;
+  return selected ? `url(#arrow-active-${uid})` : `url(#arrow-${uid})`;
+}
+
+const hasSelectedShape = computed(() => {
+  for (const id of selectedNodeIds.value) {
+    if (nodeById(id)?.type === 'shape') return true;
+  }
+  return false;
+});
+
+const selectedShapeVariant = computed<ShapeVariant | null>(() => {
+  let shared: ShapeVariant | null = null;
+  for (const id of selectedNodeIds.value) {
+    const n = nodeById(id);
+    if (!n || n.type !== 'shape') continue;
+    const v = normalizeShapeVariant(n.shape);
+    if (shared === null) shared = v;
+    else if (shared !== v) return null;
+  }
+  return shared;
+});
+
+function applyShapeVariant(variant: ShapeVariant) {
+  activeShapeVariant.value = variant;
+  if (selectedNodeIds.value.size === 0) return;
+  let changed = false;
+  for (const id of selectedNodeIds.value) {
+    const n = nodeById(id);
+    if (n && n.type === 'shape' && normalizeShapeVariant(n.shape) !== variant) {
+      n.shape = variant;
+      changed = true;
+    }
+  }
+  if (changed) emitBoardState();
+}
+
+function setSelectedConnectorDirection(dir: ConnectorDirection) {
+  activeConnectorDirection.value = dir;
+  if (selectedConnectorIds.value.size === 0) return;
+  let changed = false;
+  for (const c of board.connectors) {
+    if (selectedConnectorIds.value.has(c.id) && normalizeConnectorDirection(c.direction) !== dir) {
+      c.direction = dir;
+      changed = true;
+    }
+  }
+  if (changed) emitBoardState();
+}
 
 const zoomPercent = computed(() => Math.round(board.viewport.zoom * 100));
 
@@ -868,12 +1609,13 @@ function createNodeAt(
   skipEmit = false
 ): BoardNode {
   const shapeVariant = shapeOverride ?? activeShapeVariant.value;
+  const shapeMeta = getShapeMeta(shapeVariant);
   const defaults: Record<BoardNode['type'], { w: number; h: number; text: string; color: BoardColor }> = {
     sticky: { w: 204, h: 168, text: '', color: activeColor.value },
     shape: {
-      w: shapeVariant === 'circle' || shapeVariant === 'diamond' ? 144 : 186,
-      h: shapeVariant === 'circle' || shapeVariant === 'diamond' ? 144 : 92,
-      text: 'Node',
+      w: shapeMeta.defaultW,
+      h: shapeMeta.defaultH,
+      text: shapeMeta.defaultLabel,
       color: activeColor.value,
     },
     text: { w: 240, h: 48, text: 'Heading', color: 'slate' },
@@ -990,6 +1732,12 @@ function onStagePointerDown(e: PointerEvent) {
   const world = clientToWorld(e.clientX, e.clientY);
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
+
+  if (activeTool.value === 'connector' && pendingConnectorFromId.value && !connectorDrag.active) {
+    hoveredHotspot.value = findNearestHotspot(board.nodes, world.x, world.y, board.viewport.zoom, {
+      excludeNodeId: pendingConnectorFromId.value,
+    });
+  }
 
   if (activeTool.value === 'connector') {
     pendingConnectorFromId.value = null;
@@ -1167,21 +1915,29 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
   finishInlineNodeEdit();
 
   if (activeTool.value === 'connector') {
+    const world = clientToWorld(e.clientX, e.clientY);
     if (!pendingConnectorFromId.value) {
+      const hp = findNearestHotspot([node], world.x, world.y, board.viewport.zoom);
       pendingConnectorFromId.value = node.id;
-      const world = clientToWorld(e.clientX, e.clientY);
-      cursorWorld.x = world.x;
-      cursorWorld.y = world.y;
+      pendingConnectorFromAnchor.value = hp?.side ?? null;
+      cursorWorld.x = hp?.x ?? world.x;
+      cursorWorld.y = hp?.y ?? world.y;
     } else if (pendingConnectorFromId.value !== node.id) {
+      const targetHp = findNearestHotspot([node], world.x, world.y, board.viewport.zoom);
       const conn: BoardConnector = {
         id: makeId('conn'),
         fromId: pendingConnectorFromId.value,
         toId: node.id,
+        fromAnchor: pendingConnectorFromAnchor.value ?? 'auto',
+        toAnchor: targetHp?.side ?? 'auto',
         label: '',
-        color: 'slate',
+        color: activeColor.value === 'amber' ? 'slate' : activeColor.value,
+        direction: activeConnectorDirection.value,
       };
       board.connectors.push(conn);
       pendingConnectorFromId.value = null;
+      pendingConnectorFromAnchor.value = null;
+      hoveredHotspot.value = null;
       selectedNodeIds.value = new Set();
       selectedStrokeIds.value = new Set();
       selectedConnectorIds.value = new Set([conn.id]);
@@ -1189,6 +1945,7 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
       activeTool.value = 'select';
     } else {
       pendingConnectorFromId.value = null;
+      pendingConnectorFromAnchor.value = null;
     }
     return;
   }
@@ -1353,6 +2110,12 @@ function onStagePointerMove(e: PointerEvent) {
   const world = clientToWorld(e.clientX, e.clientY);
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
+
+  if (activeTool.value === 'connector' && pendingConnectorFromId.value && !connectorDrag.active) {
+    hoveredHotspot.value = findNearestHotspot(board.nodes, world.x, world.y, board.viewport.zoom, {
+      excludeNodeId: pendingConnectorFromId.value,
+    });
+  }
 
   if (interaction.mode === 'pan') {
     board.viewport.x = interaction.startVpX + (e.clientX - interaction.startClientX);
@@ -1800,6 +2563,14 @@ function applyColor(color: BoardColor) {
       }
     }
   }
+  if (selectedConnectorIds.value.size > 0) {
+    for (const c of board.connectors) {
+      if (selectedConnectorIds.value.has(c.id) && c.color !== color) {
+        c.color = color;
+        changed = true;
+      }
+    }
+  }
   if (changed) emitBoardState();
 }
 
@@ -1999,9 +2770,15 @@ function reverseSelectedConnectors() {
   let changed = false;
   for (const c of board.connectors) {
     if (selectedConnectorIds.value.has(c.id)) {
-      const prevFrom = c.fromId;
+      const prevFromId = c.fromId;
+      const prevFromAnchor = c.fromAnchor;
+      const prevFromPoint = c.fromPoint;
       c.fromId = c.toId;
-      c.toId = prevFrom;
+      c.toId = prevFromId;
+      c.fromAnchor = c.toAnchor;
+      c.toAnchor = prevFromAnchor;
+      c.fromPoint = c.toPoint;
+      c.toPoint = prevFromPoint;
       changed = true;
     }
   }
@@ -2212,16 +2989,27 @@ const renderedConnectors = computed(() => {
     c1: { x: number; y: number };
     c2: { x: number; y: number };
     p3: { x: number; y: number };
+    fromSide: ConcreteAnchorSide | null;
+    toSide: ConcreteAnchorSide | null;
     stroke: string;
   }> = [];
   for (const conn of board.connectors) {
-    const from = nodeById(conn.fromId);
-    const to = nodeById(conn.toId);
-    if (!from || !to) continue;
-    const anchors = bestAnchorPair(from, to);
-    const geo = bezierForAnchors(anchors.from, anchors.to);
+    const geo = computeConnectorGeometry(conn, nodeById);
+    if (!geo) continue;
     const stroke = conn.color ? COLOR_MAP[conn.color].stroke : '#7E8BA3';
-    list.push({ conn, ...geo, stroke });
+    list.push({
+      conn,
+      d: geo.d,
+      midX: geo.midX,
+      midY: geo.midY,
+      p0: geo.p0,
+      c1: geo.c1,
+      c2: geo.c2,
+      p3: geo.p3,
+      fromSide: geo.fromSide,
+      toSide: geo.toSide,
+      stroke,
+    });
   }
   return list;
 });
@@ -2313,6 +3101,20 @@ const svgBounds = computed(() => {
       maxY = Math.max(maxY, py + 200);
     }
   }
+  for (const c of board.connectors) {
+    if (c.fromPoint) {
+      minX = Math.min(minX, c.fromPoint.x - 200);
+      minY = Math.min(minY, c.fromPoint.y - 200);
+      maxX = Math.max(maxX, c.fromPoint.x + 200);
+      maxY = Math.max(maxY, c.fromPoint.y + 200);
+    }
+    if (c.toPoint) {
+      minX = Math.min(minX, c.toPoint.x - 200);
+      minY = Math.min(minY, c.toPoint.y - 200);
+      maxX = Math.max(maxX, c.toPoint.x + 200);
+      maxY = Math.max(maxY, c.toPoint.y + 200);
+    }
+  }
   const pad = 600;
   const x = Math.floor(minX - pad);
   const y = Math.floor(minY - pad);
@@ -2322,21 +3124,28 @@ const svgBounds = computed(() => {
 });
 
 const pendingConnectorPreview = computed(() => {
-  if (activeTool.value !== 'connector' || !pendingConnectorFromId.value) return null;
-  const from = nodeById(pendingConnectorFromId.value);
-  if (!from) return null;
-  const fakeTarget: BoardNode = {
-    id: '__cursor',
-    type: 'text',
-    x: cursorWorld.x,
-    y: cursorWorld.y,
-    w: 2,
-    h: 2,
-    text: '',
-    color: 'slate',
-  };
-  const anchors = bestAnchorPair(from, fakeTarget);
-  return bezierForAnchors(anchors.from, anchors.to).d;
+  const showPreview =
+    (activeTool.value === 'connector' && Boolean(pendingConnectorFromId.value)) ||
+    (connectorDrag.active && connectorDrag.kind === 'new' && connectorDrag.moved && Boolean(pendingConnectorFromId.value));
+  if (!showPreview || !pendingConnectorFromId.value) return null;
+  const hit = hoveredHotspot.value;
+  const geo = computeConnectorGeometry(
+    hit
+      ? {
+          fromId: pendingConnectorFromId.value,
+          fromAnchor: pendingConnectorFromAnchor.value ?? 'auto',
+          toId: hit.nodeId,
+          toAnchor: hit.side,
+        }
+      : {
+          fromId: pendingConnectorFromId.value,
+          fromAnchor: pendingConnectorFromAnchor.value ?? 'auto',
+          toId: '',
+          toPoint: { x: cursorWorld.x, y: cursorWorld.y },
+        },
+    nodeById
+  );
+  return geo?.d ?? null;
 });
 
 function strokePathD(points: Array<[number, number]>): string {
@@ -2441,7 +3250,18 @@ function buildSelectionSpecExcerpt(): string {
       const from = nodeById(c.fromId);
       const to = nodeById(c.toId);
       if (!from || !to) continue;
-      const arrow = c.label?.trim() ? `--(${c.label.trim()})-->` : '-->';
+      const lbl = c.label?.trim();
+      const dir = normalizeConnectorDirection(c.direction);
+      let arrow: string;
+      if (dir === 'both') {
+        arrow = lbl ? `<--(${lbl})-->` : '<-->';
+      } else if (dir === 'backward') {
+        arrow = lbl ? `<--(${lbl})--` : '<--';
+      } else if (dir === 'none') {
+        arrow = lbl ? `--(${lbl})--` : '---';
+      } else {
+        arrow = lbl ? `--(${lbl})-->` : '-->';
+      }
       lines.push(`- "${labelForNode(from)}" ${arrow} "${labelForNode(to)}"`);
     }
     lines.push('');
@@ -2503,6 +3323,16 @@ function onKeyDown(e: KeyboardEvent) {
   const typing = isTypingElement(e.target);
 
   if (e.key === 'Escape') {
+    if (dockDrag.active) {
+      cancelDockDrag();
+      return;
+    }
+    if (connectorDrag.active) {
+      cancelConnectorDrag();
+      pendingConnectorFromId.value = null;
+      pendingConnectorFromAnchor.value = null;
+      return;
+    }
     if (contextMenu.open) {
       closeContextMenu();
       return;
@@ -2514,6 +3344,8 @@ function onKeyDown(e: KeyboardEvent) {
     }
     if (pendingConnectorFromId.value) {
       pendingConnectorFromId.value = null;
+      pendingConnectorFromAnchor.value = null;
+      hoveredHotspot.value = null;
       return;
     }
     if (activeTool.value !== 'select') {
@@ -2674,6 +3506,10 @@ function onWindowFocusIn(e: FocusEvent) {
 }
 
 function onWindowBlur() {
+  cancelDockDrag();
+  cancelConnectorDrag();
+  externalDrop.active = false;
+  externalDrop.depth = 0;
   stageActive.value = false;
   spacePressed.value = false;
   activePointers.clear();
@@ -2709,6 +3545,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  cancelDockDrag();
+  cancelConnectorDrag();
   clearTouchLongPress();
   if (textEmitTimer) {
     clearTimeout(textEmitTimer);
@@ -2760,6 +3598,10 @@ const uid = Math.random().toString(36).slice(2, 7);
     @dblclick="onStageDoubleClick"
     @contextmenu="onStageContextMenu"
     @wheel="onWheel"
+    @dragenter="onStageDragEnter"
+    @dragover="onStageDragOver"
+    @dragleave="onStageDragLeave"
+    @drop="onStageDrop"
   >
     <!-- Infinite World Layer -->
     <div class="board-world" :style="worldTransformStyle">
@@ -2815,6 +3657,24 @@ const uid = Math.random().toString(36).slice(2, 7);
             </span>
           </template>
         </div>
+
+        <!-- Connector Anchor Hotspots on Section Frame -->
+        <template v-if="showHotspotsForNode(sec.id)">
+          <span
+            v-for="side in CONCRETE_ANCHOR_SIDES"
+            :key="`hs-${sec.id}-${side}`"
+            class="node-hotspot"
+            :class="[
+              `node-hotspot--${side}`,
+              { 'node-hotspot--snap': isHotspotSnapped(sec.id, side) },
+            ]"
+            :data-hotspot-node="sec.id"
+            :data-hotspot-side="side"
+            :title="`Connect from ${side} edge`"
+            @pointerdown="onHotspotPointerDown(sec, side, $event)"
+            @dblclick.stop
+          />
+        </template>
 
         <!-- Resize Handles when single selected -->
         <template
@@ -2912,6 +3772,11 @@ const uid = Math.random().toString(36).slice(2, 7);
         <g
           v-for="item in renderedConnectors"
           :key="item.conn.id"
+          class="connector-group"
+          :data-connector-id="item.conn.id"
+          :data-direction="normalizeConnectorDirection(item.conn.direction)"
+          :data-from-anchor="item.fromSide || 'free'"
+          :data-to-anchor="item.toSide || 'free'"
           :style="{ color: selectedConnectorIds.has(item.conn.id) ? 'var(--ae-accent-primary)' : item.stroke }"
         >
           <path
@@ -2928,14 +3793,12 @@ const uid = Math.random().toString(36).slice(2, 7);
           <path
             :d="item.d"
             fill="none"
+            class="connector-path"
             :stroke="selectedConnectorIds.has(item.conn.id) ? 'var(--ae-accent-primary)' : item.stroke"
             :stroke-width="selectedConnectorIds.has(item.conn.id) ? 2.8 : 2"
             stroke-linecap="round"
-            :marker-end="
-              selectedConnectorIds.has(item.conn.id)
-                ? `url(#arrow-active-${uid})`
-                : `url(#arrow-${uid})`
-            "
+            :marker-start="connectorMarkerStart(item.conn.direction, selectedConnectorIds.has(item.conn.id))"
+            :marker-end="connectorMarkerEnd(item.conn.direction, selectedConnectorIds.has(item.conn.id))"
           />
         </g>
 
@@ -2948,7 +3811,8 @@ const uid = Math.random().toString(36).slice(2, 7);
           stroke-width="2"
           stroke-dasharray="6 5"
           stroke-linecap="round"
-          :marker-end="`url(#arrow-active-${uid})`"
+          :marker-start="connectorMarkerStart(activeConnectorDirection, true)"
+          :marker-end="connectorMarkerEnd(activeConnectorDirection, true)"
         />
       </svg>
 
@@ -3039,11 +3903,32 @@ const uid = Math.random().toString(36).slice(2, 7);
           </div>
         </div>
 
-        <!-- Shape Node (rect, pill, diamond, circle) -->
-        <div v-else-if="node.type === 'shape'" class="shape-shell">
+        <!-- Shape Node (rect, pill, diamond, circle, database, document, hexagon, parallelogram, cloud, callout) -->
+        <div
+          v-else-if="node.type === 'shape'"
+          class="shape-shell"
+          :data-shape="normalizeShapeVariant(node.shape)"
+        >
           <svg class="shape-svg" :viewBox="`0 0 ${node.w} ${node.h}`" preserveAspectRatio="none" aria-hidden="true">
+            <template v-if="buildComplexShapePaths(normalizeShapeVariant(node.shape), node.w, node.h)">
+              <path
+                :d="buildComplexShapePaths(normalizeShapeVariant(node.shape), node.w, node.h)!.body"
+                :fill="COLOR_MAP[node.color].shapeBg"
+                :stroke="COLOR_MAP[node.color].shapeBorder"
+                stroke-width="2"
+                stroke-linejoin="round"
+              />
+              <path
+                v-if="buildComplexShapePaths(normalizeShapeVariant(node.shape), node.w, node.h)!.detail"
+                :d="buildComplexShapePaths(normalizeShapeVariant(node.shape), node.w, node.h)!.detail"
+                fill="none"
+                :stroke="COLOR_MAP[node.color].shapeBorder"
+                stroke-width="1.8"
+                stroke-linecap="round"
+              />
+            </template>
             <polygon
-              v-if="node.shape === 'diamond'"
+              v-else-if="node.shape === 'diamond'"
               :points="`${node.w / 2},2 ${node.w - 2},${node.h / 2} ${node.w / 2},${node.h - 2} 2,${node.h / 2}`"
               :fill="COLOR_MAP[node.color].shapeBg"
               :stroke="COLOR_MAP[node.color].shapeBorder"
@@ -3072,7 +3957,7 @@ const uid = Math.random().toString(36).slice(2, 7);
               stroke-width="2"
             />
           </svg>
-          <div class="shape-content">
+          <div class="shape-content" :class="`shape-content--${normalizeShapeVariant(node.shape)}`">
             <textarea
               v-if="editingNodeId === node.id"
               :data-edit-node="node.id"
@@ -3161,6 +4046,24 @@ const uid = Math.random().toString(36).slice(2, 7);
           </div>
         </div>
 
+        <!-- Connector Anchor Hotspots on Regular Node -->
+        <template v-if="showHotspotsForNode(node.id)">
+          <span
+            v-for="side in CONCRETE_ANCHOR_SIDES"
+            :key="`hs-${node.id}-${side}`"
+            class="node-hotspot"
+            :class="[
+              `node-hotspot--${side}`,
+              { 'node-hotspot--snap': isHotspotSnapped(node.id, side) },
+            ]"
+            :data-hotspot-node="node.id"
+            :data-hotspot-side="side"
+            :title="`Connect from ${side} edge`"
+            @pointerdown="onHotspotPointerDown(node, side, $event)"
+            @dblclick.stop
+          />
+        </template>
+
         <!-- Selection Resize Handles -->
         <template
           v-if="
@@ -3180,6 +4083,30 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
         </template>
       </div>
+
+      <!-- Draggable Start & End Endpoint Handles for Selected Connectors -->
+      <template v-for="item in renderedConnectors" :key="`ep-${item.conn.id}`">
+        <template v-if="selectedConnectorIds.has(item.conn.id) && activeTool !== 'connector'">
+          <span
+            class="connector-endpoint-handle connector-endpoint-handle--start"
+            :data-endpoint-conn="item.conn.id"
+            data-endpoint-end="from"
+            title="Drag to move arrow start"
+            :style="{ left: `${item.p0.x}px`, top: `${item.p0.y}px` }"
+            @pointerdown="onConnectorEndpointPointerDown(item.conn, 'from', $event)"
+            @dblclick.stop
+          />
+          <span
+            class="connector-endpoint-handle connector-endpoint-handle--end"
+            :data-endpoint-conn="item.conn.id"
+            data-endpoint-end="to"
+            title="Drag to move arrow end"
+            :style="{ left: `${item.p3.x}px`, top: `${item.p3.y}px` }"
+            @pointerdown="onConnectorEndpointPointerDown(item.conn, 'to', $event)"
+            @dblclick.stop
+          />
+        </template>
+      </template>
 
       <!-- Layer 4: FigJam-Style Context Smart Alignment & Equal-Spacing Guides -->
       <svg
@@ -3291,6 +4218,64 @@ const uid = Math.random().toString(36).slice(2, 7);
         </g>
       </svg>
 
+      <!-- Live Ghost Preview while Dragging an Element from the Dock onto the Board -->
+      <div
+        v-if="dockDrag.dragging && dockDrag.overStage"
+        class="dock-drag-ghost"
+        :class="`dock-drag-ghost--${dockDrag.type}`"
+        :style="{
+          left: `${dockDrag.worldX}px`,
+          top: `${dockDrag.worldY}px`,
+          width: `${dockDrag.w}px`,
+          height: `${dockDrag.h}px`,
+          borderColor: COLOR_MAP[activeColor].dot,
+          background:
+            dockDrag.type === 'sticky'
+              ? COLOR_MAP[activeColor].stickyBg
+              : dockDrag.type === 'section'
+                ? COLOR_MAP[activeColor].sectionBg
+                : dockDrag.type === 'shape'
+                  ? COLOR_MAP[activeColor].shapeBg
+                  : 'var(--ae-bg-elevated)',
+          color:
+            dockDrag.type === 'sticky'
+              ? COLOR_MAP[activeColor].stickyText
+              : 'var(--ae-text-primary)',
+          borderRadius:
+            dockDrag.type === 'shape' && dockDrag.shape === 'circle'
+              ? '999px'
+              : dockDrag.type === 'shape' && dockDrag.shape === 'pill'
+                ? '999px'
+                : '12px',
+        }"
+        aria-hidden="true"
+      >
+        <span class="dock-drag-ghost__label mono">
+          {{
+            dockDrag.type === 'sticky'
+              ? 'Sticky Note'
+              : dockDrag.type === 'shape'
+                ? (dockDrag.shape || 'Shape')
+                : dockDrag.type === 'text'
+                  ? 'Text'
+                  : dockDrag.type === 'section'
+                    ? 'Section'
+                    : 'Mermaid Diagram'
+          }}
+        </span>
+      </div>
+
+      <!-- World-Space Drop Reticle for External Drops (Sidebar Notes, Text, Files) -->
+      <div
+        v-if="externalDrop.active"
+        class="board-drop-reticle"
+        :style="{
+          left: `${externalDrop.worldX}px`,
+          top: `${externalDrop.worldY}px`,
+        }"
+        aria-hidden="true"
+      />
+
       <!-- Marquee Selection Box -->
       <div
         v-if="interaction.marquee && (interaction.marquee.w > 3 || interaction.marquee.h > 3)"
@@ -3304,6 +4289,14 @@ const uid = Math.random().toString(36).slice(2, 7);
       />
     </div>
 
+    <!-- External Drag-and-Drop Overlay Pill -->
+    <Transition name="ae-modal">
+      <div v-if="externalDrop.active" class="board-drop-banner" aria-live="polite">
+        <span class="ae-beacon" style="background: var(--ae-accent-primary); width: 7px; height: 7px" />
+        <span>{{ externalDrop.label }}</span>
+      </div>
+    </Transition>
+
     <!-- Subtle Empty Canvas Guide -->
     <div v-if="isBoardEmpty" class="board-empty-hint">
       <div v-if="!embedded" class="board-empty-hint__title">
@@ -3311,10 +4304,10 @@ const uid = Math.random().toString(36).slice(2, 7);
       </div>
       <div class="board-empty-hint__sub">
         <template v-if="embedded">
-          Pick a tool below or right-click to add nodes · Double-click any item to edit
+          Drag tools from below, click to add, or drop notes &amp; text here · Double-click any item to edit
         </template>
         <template v-else>
-          Pick a tool below or right-click to add items · Double-click or press <span class="mono">Enter</span> to edit ·
+          Drag tools from the dock, drop sidebar notes/Mermaid/files, or right-click to add ·
           <span class="mono">S</span> Sticky · <span class="mono">T</span> Text ·
           <span class="mono">R</span> Shape · <span class="mono">C</span> Connect ·
           <span class="mono">M</span> Mermaid · <span class="mono">G</span> Grid
@@ -3356,8 +4349,97 @@ const uid = Math.random().toString(36).slice(2, 7);
           <span>Edit</span>
         </button>
 
+        <!-- In-Place Shape Converter when shape node(s) selected -->
+        <div
+          v-if="hasSelectedShape"
+          class="sel-dir-group sel-shape-group"
+          role="group"
+          aria-label="Change shape"
+        >
+          <button
+            v-for="sv in SHAPE_VARIANTS"
+            :key="`sel-sv-${sv.id}`"
+            type="button"
+            class="dock-mini-action sel-dir-btn"
+            :class="{ 'sel-dir-btn--active': selectedShapeVariant === sv.id }"
+            :title="`Shape: ${sv.label}`"
+            :aria-label="`Shape: ${sv.label}`"
+            :aria-pressed="selectedShapeVariant === sv.id"
+            @click="applyShapeVariant(sv.id)"
+          >
+            <svg viewBox="0 0 18 18" width="14" height="14" fill="none" aria-hidden="true">
+              <path
+                v-for="(d, pi) in SHAPE_ICON_PATHS[sv.id]"
+                :key="pi"
+                :d="d"
+                stroke="currentColor"
+                stroke-width="1.45"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Connector Arrow Direction Picker when connector(s) selected -->
+        <div
+          v-if="selectedConnectorIds.size > 0"
+          class="sel-dir-group"
+          role="group"
+          aria-label="Connector arrow style"
+        >
+          <button
+            v-for="cd in CONNECTOR_DIRECTIONS"
+            :key="cd.id"
+            type="button"
+            class="dock-mini-action sel-dir-btn"
+            :class="{ 'sel-dir-btn--active': selectedConnectorDirection === cd.id }"
+            :title="cd.label"
+            :aria-label="cd.label"
+            :aria-pressed="selectedConnectorDirection === cd.id"
+            @click="setSelectedConnectorDirection(cd.id)"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path
+                v-if="cd.id === 'forward'"
+                d="M2.5 8h10.5m0 0-3-3m3 3-3 3"
+                stroke="currentColor"
+                stroke-width="1.45"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <path
+                v-else-if="cd.id === 'backward'"
+                d="M13.5 8H3m0 0 3-3M3 8l3 3"
+                stroke="currentColor"
+                stroke-width="1.45"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <path
+                v-else-if="cd.id === 'both'"
+                d="M2.5 8h11M5.5 5 2.5 8l3 3M10.5 5l3 3-3 3"
+                stroke="currentColor"
+                stroke-width="1.45"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <path
+                v-else
+                d="M2.5 8h11"
+                stroke="currentColor"
+                stroke-width="1.55"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+
         <!-- Inline Quick Recolor Swatches -->
-        <div v-if="selectedNodeIds.size > 0 || selectedStrokeIds.size > 0" class="sel-swatches">
+        <div
+          v-if="selectedNodeIds.size > 0 || selectedStrokeIds.size > 0 || selectedConnectorIds.size > 0"
+          class="sel-swatches"
+        >
           <button
             v-for="sw in COLOR_SWATCHES"
             :key="sw.id"
@@ -3546,53 +4628,80 @@ const uid = Math.random().toString(36).slice(2, 7);
     <!-- Bottom Contextual Sub-Bar (Swatches, Shape Variants, Marker Width) -->
     <Transition name="ae-modal">
       <div v-if="showColorSubbar" class="board-subbar" @pointerdown.stop @dblclick.stop>
-        <!-- Shape Picker when Shape tool active -->
+        <!-- Shape Picker when Shape tool active (click or drag onto board) -->
         <template v-if="activeTool === 'shape'">
-          <div class="subbar-group">
+          <div class="subbar-group subbar-group--shapes">
             <button
               v-for="sv in SHAPE_VARIANTS"
               :key="sv.id"
               type="button"
               class="subbar-shape-btn"
               :class="{ 'subbar-shape-btn--active': activeShapeVariant === sv.id }"
-              :title="sv.label"
-              @click="activeShapeVariant = sv.id"
+              :title="`${sv.label} — click or drag onto board`"
+              :aria-label="sv.label"
+              @pointerdown="onDockToolPointerDown('shape', $event, sv.id)"
+              @click="onDockToolClick('shape', sv.id)"
             >
-              <svg viewBox="0 0 18 18" width="15" height="15" fill="none">
-                <rect
-                  v-if="sv.id === 'rect'"
-                  x="2.5"
-                  y="4"
-                  width="13"
-                  height="10"
-                  rx="2.2"
+              <svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true">
+                <path
+                  v-for="(d, pi) in SHAPE_ICON_PATHS[sv.id]"
+                  :key="pi"
+                  :d="d"
                   stroke="currentColor"
-                  stroke-width="1.5"
-                />
-                <rect
-                  v-else-if="sv.id === 'pill'"
-                  x="2"
-                  y="5"
-                  width="14"
-                  height="8"
-                  rx="4"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                />
-                <polygon
-                  v-else-if="sv.id === 'diamond'"
-                  points="9,2 16,9 9,16 2,9"
-                  stroke="currentColor"
-                  stroke-width="1.5"
+                  stroke-width="1.45"
+                  stroke-linecap="round"
                   stroke-linejoin="round"
                 />
-                <circle
-                  v-else
-                  cx="9"
-                  cy="9"
-                  r="6"
+              </svg>
+            </button>
+          </div>
+          <span class="sel-divider" />
+        </template>
+
+        <!-- Connector Arrow Style Picker when Connector tool active -->
+        <template v-if="activeTool === 'connector'">
+          <div class="subbar-group" role="group" aria-label="Default arrow style">
+            <button
+              v-for="cd in CONNECTOR_DIRECTIONS"
+              :key="cd.id"
+              type="button"
+              class="subbar-shape-btn"
+              :class="{ 'subbar-shape-btn--active': activeConnectorDirection === cd.id }"
+              :title="cd.label"
+              :aria-label="cd.label"
+              @click="setSelectedConnectorDirection(cd.id)"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+                <path
+                  v-if="cd.id === 'forward'"
+                  d="M2.5 8h10.5m0 0-3-3m3 3-3 3"
                   stroke="currentColor"
-                  stroke-width="1.5"
+                  stroke-width="1.45"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <path
+                  v-else-if="cd.id === 'backward'"
+                  d="M13.5 8H3m0 0 3-3M3 8l3 3"
+                  stroke="currentColor"
+                  stroke-width="1.45"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <path
+                  v-else-if="cd.id === 'both'"
+                  d="M2.5 8h11M5.5 5 2.5 8l3 3M10.5 5l3 3-3 3"
+                  stroke="currentColor"
+                  stroke-width="1.45"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <path
+                  v-else
+                  d="M2.5 8h11"
+                  stroke="currentColor"
+                  stroke-width="1.55"
+                  stroke-linecap="round"
                 />
               </svg>
             </button>
@@ -3679,10 +4788,11 @@ const uid = Math.random().toString(36).slice(2, 7);
 
       <button
         type="button"
-        class="dock-tool"
+        class="dock-tool dock-tool--draggable"
         :class="{ 'dock-tool--active': activeTool === 'sticky' }"
         title="Sticky Note (S)"
-        @click="activeTool = 'sticky'"
+        @pointerdown="onDockToolPointerDown('sticky', $event)"
+        @click="onDockToolClick('sticky')"
       >
         <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
           <path
@@ -3700,10 +4810,11 @@ const uid = Math.random().toString(36).slice(2, 7);
 
       <button
         type="button"
-        class="dock-tool"
+        class="dock-tool dock-tool--draggable"
         :class="{ 'dock-tool--active': activeTool === 'shape' }"
         title="Shape (R)"
-        @click="activeTool = 'shape'"
+        @pointerdown="onDockToolPointerDown('shape', $event)"
+        @click="onDockToolClick('shape')"
       >
         <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
           <rect x="3" y="4" width="12" height="10" rx="2.5" stroke="currentColor" stroke-width="1.45" />
@@ -3713,10 +4824,11 @@ const uid = Math.random().toString(36).slice(2, 7);
 
       <button
         type="button"
-        class="dock-tool"
+        class="dock-tool dock-tool--draggable"
         :class="{ 'dock-tool--active': activeTool === 'text' }"
         title="Text (T)"
-        @click="activeTool = 'text'"
+        @pointerdown="onDockToolPointerDown('text', $event)"
+        @click="onDockToolClick('text')"
       >
         <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
           <path d="M4 4.5h10M9 4.5v9.5M6.8 14h4.4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" />
@@ -3767,10 +4879,11 @@ const uid = Math.random().toString(36).slice(2, 7);
 
       <button
         type="button"
-        class="dock-tool"
+        class="dock-tool dock-tool--draggable"
         :class="{ 'dock-tool--active': activeTool === 'section' }"
         title="Section Frame (F)"
-        @click="activeTool = 'section'"
+        @pointerdown="onDockToolPointerDown('section', $event)"
+        @click="onDockToolClick('section')"
       >
         <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
           <rect x="2.8" y="4.5" width="12.4" height="10.2" rx="2" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.5 2" />
@@ -3781,10 +4894,11 @@ const uid = Math.random().toString(36).slice(2, 7);
 
       <button
         type="button"
-        class="dock-tool"
+        class="dock-tool dock-tool--draggable"
         :class="{ 'dock-tool--active': activeTool === 'mermaid' }"
         title="Mermaid Diagram (M)"
-        @click="activeTool = 'mermaid'"
+        @pointerdown="onDockToolPointerDown('mermaid', $event)"
+        @click="onDockToolClick('mermaid')"
       >
         <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
           <rect x="2.5" y="3" width="4.8" height="4.2" rx="1.2" stroke="currentColor" stroke-width="1.35" />
@@ -4041,6 +5155,56 @@ const uid = Math.random().toString(36).slice(2, 7);
             <span class="ctx-label">Edit label</span>
           </button>
 
+          <div class="ctx-color-row" role="group" aria-label="Arrow style">
+            <span class="ctx-color-label">Arrows</span>
+            <div class="ctx-shape-pills">
+              <button
+                v-for="cd in CONNECTOR_DIRECTIONS"
+                :key="cd.id"
+                type="button"
+                class="ctx-shape-pill"
+                :class="{ 'ctx-shape-pill--active': selectedConnectorDirection === cd.id }"
+                :title="cd.label"
+                :aria-label="cd.label"
+                @click="runCtxAction(() => setSelectedConnectorDirection(cd.id))"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path
+                    v-if="cd.id === 'forward'"
+                    d="M2.5 8h10.5m0 0-3-3m3 3-3 3"
+                    stroke="currentColor"
+                    stroke-width="1.45"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    v-else-if="cd.id === 'backward'"
+                    d="M13.5 8H3m0 0 3-3M3 8l3 3"
+                    stroke="currentColor"
+                    stroke-width="1.45"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    v-else-if="cd.id === 'both'"
+                    d="M2.5 8h11M5.5 5 2.5 8l3 3M10.5 5l3 3-3 3"
+                    stroke="currentColor"
+                    stroke-width="1.45"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    v-else
+                    d="M2.5 8h11"
+                    stroke="currentColor"
+                    stroke-width="1.55"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
+
           <button
             type="button"
             role="menuitem"
@@ -4130,7 +5294,7 @@ const uid = Math.random().toString(36).slice(2, 7);
               </svg>
               <span class="ctx-label">Add shape here</span>
             </button>
-            <div class="ctx-shape-pills" role="group" aria-label="Shape variants">
+            <div class="ctx-shape-pills ctx-shape-pills--grid" role="group" aria-label="Shape variants">
               <button
                 v-for="sv in SHAPE_VARIANTS"
                 :key="sv.id"
@@ -4140,41 +5304,15 @@ const uid = Math.random().toString(36).slice(2, 7);
                 :aria-label="`Add ${sv.label.toLowerCase()} here`"
                 @click.stop="onCtxAddNode('shape', sv.id)"
               >
-                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-                  <rect
-                    v-if="sv.id === 'rect'"
-                    x="2.2"
-                    y="3.8"
-                    width="11.6"
-                    height="8.4"
-                    rx="1.8"
+                <svg viewBox="0 0 18 18" width="13" height="13" fill="none" aria-hidden="true">
+                  <path
+                    v-for="(d, pi) in SHAPE_ICON_PATHS[sv.id]"
+                    :key="pi"
+                    :d="d"
                     stroke="currentColor"
                     stroke-width="1.5"
-                  />
-                  <rect
-                    v-else-if="sv.id === 'pill'"
-                    x="1.8"
-                    y="4.5"
-                    width="12.4"
-                    height="7"
-                    rx="3.5"
-                    stroke="currentColor"
-                    stroke-width="1.5"
-                  />
-                  <polygon
-                    v-else-if="sv.id === 'diamond'"
-                    points="8,1.8 14.2,8 8,14.2 1.8,8"
-                    stroke="currentColor"
-                    stroke-width="1.5"
+                    stroke-linecap="round"
                     stroke-linejoin="round"
-                  />
-                  <circle
-                    v-else
-                    cx="8"
-                    cy="8"
-                    r="5.4"
-                    stroke="currentColor"
-                    stroke-width="1.5"
                   />
                 </svg>
               </button>
@@ -4629,6 +5767,27 @@ const uid = Math.random().toString(36).slice(2, 7);
   text-align: center;
 }
 
+.shape-content--database {
+  padding-top: 18px;
+}
+
+.shape-content--callout {
+  padding-bottom: 14px;
+}
+
+.shape-content--document {
+  padding-bottom: 10px;
+}
+
+.shape-content--cloud {
+  width: 68%;
+  padding-top: 8px;
+}
+
+.shape-content--parallelogram {
+  width: 66%;
+}
+
 .shape-label,
 .shape-textarea {
   width: 100%;
@@ -4824,6 +5983,66 @@ const uid = Math.random().toString(36).slice(2, 7);
 .resize-handle--sw { bottom: -6px; left: -6px; cursor: nesw-resize; }
 .resize-handle--se { bottom: -6px; right: -6px; cursor: nwse-resize; }
 
+/* FigJam-Style Connector Anchor Hotspots on Node Edges */
+.node-hotspot {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--ae-bg-surface);
+  border: 2px solid var(--ae-accent-primary);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  z-index: 15;
+  cursor: crosshair;
+  transition: transform 110ms ease, background 110ms ease, box-shadow 110ms ease;
+}
+
+.node-hotspot--top { top: -6px; left: 50%; transform: translateX(-50%); }
+.node-hotspot--bottom { bottom: -6px; left: 50%; transform: translateX(-50%); }
+.node-hotspot--left { left: -6px; top: 50%; transform: translateY(-50%); }
+.node-hotspot--right { right: -6px; top: 50%; transform: translateY(-50%); }
+
+.node-hotspot:hover,
+.node-hotspot--snap {
+  background: var(--ae-accent-primary);
+  box-shadow: 0 0 0 4px var(--ae-accent-primary-soft), 0 2px 8px rgba(0, 0, 0, 0.32);
+}
+
+.node-hotspot--top:hover,
+.node-hotspot--top.node-hotspot--snap { transform: translateX(-50%) scale(1.28); }
+.node-hotspot--bottom:hover,
+.node-hotspot--bottom.node-hotspot--snap { transform: translateX(-50%) scale(1.28); }
+.node-hotspot--left:hover,
+.node-hotspot--left.node-hotspot--snap { transform: translateY(-50%) scale(1.28); }
+.node-hotspot--right:hover,
+.node-hotspot--right.node-hotspot--snap { transform: translateY(-50%) scale(1.28); }
+
+/* Draggable Connector Start / End Handles */
+.connector-endpoint-handle {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
+  margin-top: -7px;
+  border-radius: 999px;
+  background: var(--ae-bg-surface);
+  border: 2.5px solid var(--ae-accent-primary);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  z-index: 16;
+  cursor: grab;
+  transition: transform 100ms ease, background 100ms ease;
+}
+
+.connector-endpoint-handle:hover {
+  transform: scale(1.25);
+  background: var(--ae-accent-primary);
+}
+
+.connector-endpoint-handle:active {
+  cursor: grabbing;
+  transform: scale(1.3);
+}
+
 /* Marquee Box */
 .marquee-box {
   position: absolute;
@@ -4832,6 +6051,74 @@ const uid = Math.random().toString(36).slice(2, 7);
   background: var(--ae-accent-primary-soft);
   border-radius: 4px;
   pointer-events: none;
+}
+
+/* Live Dock Drag-and-Drop Ghost Preview */
+.dock-drag-ghost {
+  position: absolute;
+  z-index: 25;
+  pointer-events: none;
+  border: 1.5px dashed;
+  opacity: 0.82;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 14px 30px -10px rgba(0, 0, 0, 0.45);
+  transition: border-color 90ms ease;
+}
+
+.dock-drag-ghost__label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  opacity: 0.85;
+}
+
+/* External Drag-and-Drop Reticle & Banner */
+.board-drop-reticle {
+  position: absolute;
+  z-index: 24;
+  width: 24px;
+  height: 24px;
+  margin-left: -12px;
+  margin-top: -12px;
+  border-radius: 999px;
+  border: 2px solid var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--ae-accent-primary) 14%, transparent);
+  pointer-events: none;
+}
+
+.board-drop-banner {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 36;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-bg-glass);
+  backdrop-filter: blur(18px) saturate(170%);
+  -webkit-backdrop-filter: blur(18px) saturate(170%);
+  border: 1px solid var(--ae-accent-border);
+  box-shadow: var(--ae-shadow-popover);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  pointer-events: none;
+}
+
+.dock-tool--draggable {
+  cursor: grab;
+  touch-action: none;
+}
+
+.dock-tool--draggable:active {
+  cursor: grabbing;
 }
 
 /* Empty State */
@@ -4921,6 +6208,21 @@ const uid = Math.random().toString(36).slice(2, 7);
   align-items: center;
   gap: 4px;
   margin-left: 2px;
+}
+
+.sel-dir-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.sel-dir-btn--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
 }
 
 .swatch-dot {
@@ -5447,6 +6749,19 @@ const uid = Math.random().toString(36).slice(2, 7);
   align-items: center;
   gap: 2px;
   padding-right: 4px;
+}
+
+.ctx-shape-pills--grid {
+  display: grid;
+  grid-template-columns: repeat(5, 22px);
+  gap: 2px;
+  padding: 2px 6px 4px;
+}
+
+.ctx-item-split:has(.ctx-shape-pills--grid) {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
 }
 
 .ctx-shape-pill {
