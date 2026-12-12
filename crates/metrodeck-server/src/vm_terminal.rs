@@ -342,7 +342,7 @@ impl VmTerminalManager {
                 .map(|b| b.infra_id.clone())
                 .collect();
             for inf in infras {
-                if inf.mode == metrodeck_protocol::ManagedInfraMode::LocalHosted || inf.id == "local-pc" {
+                if crate::infra_registry::is_self_machine_infra(state, &inf) {
                     continue;
                 }
                 if !seen_hosts.insert(inf.id.clone()) {

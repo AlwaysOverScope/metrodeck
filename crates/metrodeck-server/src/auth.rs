@@ -602,6 +602,19 @@ pub(crate) fn daemon_effective_oidc_audiences(state: &AppState) -> Vec<String> {
     let issuer = daemon_oidc_issuer(state);
     let mut extra_audiences = state.config.oidc_audiences.clone();
     if extra_audiences.is_empty() {
+        let local_cfg = crate::infra_registry::get_local_infra_config(state);
+        if let Some(ref oidc) = local_cfg.oidc {
+            let cid = oidc.client_id.trim();
+            if !cid.is_empty() && cid != "metrodeck-client" && !extra_audiences.iter().any(|a| a == cid) {
+                extra_audiences.push(cid.to_string());
+            }
+            if let Some(ref aud) = oidc.audience {
+                let a = aud.trim();
+                if !a.is_empty() && !extra_audiences.iter().any(|x| x == a) {
+                    extra_audiences.push(a.to_string());
+                }
+            }
+        }
         let prof = crate::account_sync::get_or_init_profile(state);
         for acct in prof.linked_accounts {
             if let Some(cid) = acct.oidc_client_id.filter(|s| !s.trim().is_empty()) {
@@ -1104,6 +1117,7 @@ fn is_public_path(path: &str) -> bool {
         "/health"
             | "/healthz"
             | "/api/v1/info"
+            | "/infra/v1/info"
             | "/api/v1/account/oauth/callback"
             | "/api/v1/auth/device-session/refresh"
             | "/api/v1/auth/device-session/revoke"
@@ -1193,13 +1207,30 @@ fn resolve_effective_oidc_allowlist(state: &AppState) -> (Vec<String>, Vec<Strin
     let mut allowed_subs = state.config.oidc_allowed_subs.clone();
     let mut allowed_emails = state.config.oidc_allowed_emails.clone();
     if allowed_subs.is_empty() && allowed_emails.is_empty() {
+        let local_cfg = crate::infra_registry::get_local_infra_config(state);
+        if let Some(oidc) = local_cfg.oidc {
+            for s in oidc.allowed_subjects {
+                let t = s.trim();
+                if !t.is_empty() && !allowed_subs.iter().any(|x| x == t) {
+                    allowed_subs.push(t.to_string());
+                }
+            }
+            for em in oidc.allowed_emails {
+                let t = em.trim();
+                if !t.is_empty() && !allowed_emails.iter().any(|a| a.eq_ignore_ascii_case(t)) {
+                    allowed_emails.push(t.to_string());
+                }
+            }
+        }
         let prof = crate::account_sync::get_or_init_profile(state);
         for acct in prof.linked_accounts {
-            if !acct.subject.trim().is_empty() {
+            if !acct.subject.trim().is_empty() && !allowed_subs.iter().any(|x| x == &acct.subject) {
                 allowed_subs.push(acct.subject);
             }
             if let Some(em) = acct.email.filter(|s| !s.trim().is_empty()) {
-                allowed_emails.push(em);
+                if !allowed_emails.iter().any(|a| a.eq_ignore_ascii_case(&em)) {
+                    allowed_emails.push(em);
+                }
             }
         }
         if let Some(em) = prof.primary_email.filter(|s| !s.trim().is_empty()) {
@@ -1216,7 +1247,11 @@ fn identity_is_still_allowed(
     sub: &str,
     email: Option<&str>,
 ) -> bool {
-    if state.config.auth_mode != InfraAuthMode::Oidc {
+    let local_oidc_active = state.config.auth_mode == InfraAuthMode::Disabled && {
+        let local_cfg = crate::infra_registry::get_local_infra_config(state);
+        local_cfg.enabled && local_cfg.auth_mode == InfraAuthMode::Oidc
+    };
+    if state.config.auth_mode != InfraAuthMode::Oidc && !local_oidc_active {
         return true;
     }
     let (allowed_subs, allowed_emails) = resolve_effective_oidc_allowlist(state);
@@ -1291,8 +1326,13 @@ pub(crate) fn current_pairing_token_hash(state: &AppState) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| {
-            if state.config.auth_mode == InfraAuthMode::PairingToken {
-                crate::infra_registry::load_infra_token(state, "local-pc")
+            let local_pairing = state.config.auth_mode == InfraAuthMode::Disabled && {
+                let local_cfg = crate::infra_registry::get_local_infra_config(state);
+                local_cfg.enabled && local_cfg.auth_mode == InfraAuthMode::PairingToken
+            };
+            if state.config.auth_mode == InfraAuthMode::PairingToken || local_pairing {
+                crate::infra_registry::load_local_infra_pairing_token(state)
+                    .or_else(|| crate::infra_registry::load_infra_token(state, "local-pc"))
             } else {
                 None
             }
@@ -1330,9 +1370,7 @@ pub(crate) fn is_ws_identity_active(
                 return false;
             }
         }
-        if state.config.auth_mode == InfraAuthMode::Oidc
-            && !identity_is_still_allowed(state, &id.sub, id.email.as_deref())
-        {
+        if !identity_is_still_allowed(state, &id.sub, id.email.as_deref()) {
             return false;
         }
     }
@@ -1751,10 +1789,12 @@ pub async fn daemon_auth_middleware(
         || req.headers().contains_key("forwarded")
         || req.headers().contains_key("x-real-ip")
         || req.headers().contains_key("cf-connecting-ip");
-    let is_loopback_peer = req
+    let peer_addr = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .is_some_and(|ConnectInfo(addr)| addr.ip().is_loopback());
+        .map(|ConnectInfo(addr)| *addr);
+    let is_loopback_peer = peer_addr.is_some_and(|addr| addr.ip().is_loopback());
+    let is_non_loopback_peer = peer_addr.is_some_and(|addr| !addr.ip().is_loopback()) || has_forwarded;
     let trust_proxy = trust_proxy_enabled();
     if is_loopback_peer {
         let enforce_host_guard =
@@ -1820,9 +1860,26 @@ pub async fn daemon_auth_middleware(
         || req_path.ends_with("/ws")
         || req_path.contains("/ws/");
 
-    if state.config.auth_mode == InfraAuthMode::Disabled {
+    let effective_auth_mode = if state.config.auth_mode != InfraAuthMode::Disabled {
+        state.config.auth_mode
+    } else if !is_non_loopback_peer {
         return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
-    }
+    } else {
+        // Non-loopback peer connection (e.g. via hot Desktop Local Hosting peer listener):
+        // always allow public discovery endpoints & CORS preflight, and fail closed on every
+        // other route unless Local Hosting is enabled with OIDC or Pairing Token auth!
+        if req.method() == Method::OPTIONS || (!is_ws_upgrade && is_public_path(&req_path)) {
+            return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
+        }
+        let local_cfg = crate::infra_registry::get_local_infra_config(&state);
+        if !local_cfg.enabled || local_cfg.auth_mode == InfraAuthMode::Disabled {
+            return auth_error_response(
+                StatusCode::UNAUTHORIZED,
+                "remote peer authentication required (enable OIDC or Pairing Token hosting)",
+            );
+        }
+        local_cfg.auth_mode
+    };
     if req.method() == Method::OPTIONS || (!is_ws_upgrade && is_public_path(&req_path)) {
         return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
     }
@@ -1886,7 +1943,7 @@ pub async fn daemon_auth_middleware(
         );
     };
 
-    match state.config.auth_mode {
+    match effective_auth_mode {
         InfraAuthMode::Disabled => apply_branch_ui_csp(is_branch_ui, next.run(req).await),
         InfraAuthMode::PairingToken => {
             let expected = state
@@ -1896,6 +1953,7 @@ pub async fn daemon_auth_middleware(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from)
+                .or_else(|| crate::infra_registry::load_local_infra_pairing_token(&state))
                 .or_else(|| crate::infra_registry::load_infra_token(&state, "local-pc"));
             match expected {
                 Some(ref exp) if constant_time_eq(token.as_bytes(), exp.as_bytes()) => {
@@ -1940,7 +1998,15 @@ pub async fn daemon_auth_middleware(
                 }
             }
 
-            let issuer = daemon_oidc_issuer(&state);
+            let local_oidc_issuer = crate::infra_registry::get_local_infra_config(&state)
+                .oidc
+                .map(|o| o.issuer_url.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let issuer = if state.config.oidc_issuer.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                daemon_oidc_issuer(&state)
+            } else {
+                local_oidc_issuer.as_deref().unwrap_or_else(|| daemon_oidc_issuer(&state))
+            };
 
             let (allowed_subs, allowed_emails) = resolve_effective_oidc_allowlist(&state);
 
@@ -3248,6 +3314,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_replay.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn desktop_non_loopback_peer_requires_local_hosting_auth_and_allows_public_info() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-auth-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            bind_addr: "127.0.0.1:8420".into(),
+            db_path: tmp.join("test.db"),
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            auth_mode: InfraAuthMode::Disabled,
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let app = build_router(state.clone());
+        let remote_peer: SocketAddr = "100.64.0.22:54321".parse().unwrap();
+
+        // 1. Public discovery `/infra/v1/info` succeeds for non-loopback peer probes
+        let mut info_req = Request::builder()
+            .uri("/infra/v1/info")
+            .header(header::HOST, "100.64.0.11:8420")
+            .body(Body::empty())
+            .unwrap();
+        info_req.extensions_mut().insert(ConnectInfo(remote_peer));
+        let info_resp = app.clone().oneshot(info_req).await.unwrap();
+        assert_eq!(info_resp.status(), StatusCode::OK);
+
+        // 2. Protected route fails closed (401) from non-loopback peer when Local Hosting is off
+        let mut unauth_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "100.64.0.11:8420")
+            .body(Body::empty())
+            .unwrap();
+        unauth_req.extensions_mut().insert(ConnectInfo(remote_peer));
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Enable Local Hosting with PairingToken: invalid token -> 401, valid token -> 200
+        let mut local_cfg = crate::infra_registry::get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.auth_mode = InfraAuthMode::PairingToken;
+        state
+            .store
+            .set_system_setting("local_host_infra_config", &local_cfg)
+            .unwrap();
+        let tok_path = crate::infra_registry::local_infra_token_path(&state);
+        std::fs::create_dir_all(tok_path.parent().unwrap()).unwrap();
+        std::fs::write(&tok_path, "secret-peer-token-123").unwrap();
+
+        let mut bad_tok_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "100.64.0.11:8420")
+            .header(header::AUTHORIZATION, "Bearer wrong-token")
+            .body(Body::empty())
+            .unwrap();
+        bad_tok_req.extensions_mut().insert(ConnectInfo(remote_peer));
+        let bad_resp = app.clone().oneshot(bad_tok_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let mut ok_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "100.64.0.11:8420")
+            .header(header::AUTHORIZATION, "Bearer secret-peer-token-123")
+            .body(Body::empty())
+            .unwrap();
+        ok_req.extensions_mut().insert(ConnectInfo(remote_peer));
+        let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // 4. Loopback request still works seamlessly for local desktop UI
+        let mut local_req = Request::builder()
+            .uri("/api/v1/projects")
+            .header(header::HOST, "127.0.0.1:8420")
+            .body(Body::empty())
+            .unwrap();
+        local_req
+            .extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()));
+        let local_resp = app.oneshot(local_req).await.unwrap();
+        assert_eq!(local_resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

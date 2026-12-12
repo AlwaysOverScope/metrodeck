@@ -361,7 +361,16 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    let app = build_router(state);
+    // If the user already signed into an OIDC account on this desktop machine (and never explicitly
+    // disabled Local Hosting), ensure secure OIDC-authenticated peer hosting + unique machine Infra
+    // record are ready on boot before attaching the hot peer listener.
+    metrodeck_server::infra_registry::ensure_auto_local_hosting_for_account(&state);
+
+    let app = build_router(state.clone());
+    state
+        .peer_listener
+        .attach_router(app.clone(), tls_pair.is_some());
+    state.peer_listener.reconcile(&state);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     if let Some((cert_path, key_path)) = tls_pair {

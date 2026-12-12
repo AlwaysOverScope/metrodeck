@@ -1824,6 +1824,9 @@ export interface LocalHostInfraConfig {
 export interface LocalInfraStatusResponse {
   ok?: boolean;
   config: LocalHostInfraConfig;
+  machine_infra_id?: string | null;
+  peer_listener_urls?: string[];
+  peer_listener_active?: boolean;
   detected_urls: string[];
   endpoints?: InfraEndpointCandidate[];
   tailscale?: TailscaleSummary;
