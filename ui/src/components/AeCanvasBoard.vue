@@ -7260,6 +7260,10 @@ const uid = Math.random().toString(36).slice(2, 7);
     transform 120ms var(--ae-ease-spring);
 }
 
+.ctx-menu-leave-active {
+  pointer-events: none;
+}
+
 .ctx-menu-enter-from,
 .ctx-menu-leave-to {
   opacity: 0;

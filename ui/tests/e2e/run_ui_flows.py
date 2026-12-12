@@ -2721,6 +2721,7 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     ctx = stage.locator(".board-context-menu[role='menu']").first
     expect(ctx).to_be_visible(timeout=5_000)
     ctx.get_by_role("button", name="Forward arrow").click()
+    expect(ctx).to_be_hidden(timeout=5_000)
     expect(conn_group).to_have_attribute("data-direction", "forward")
     assert conn_path.get_attribute("marker-start") is None
     assert conn_path.get_attribute("marker-end") is not None
