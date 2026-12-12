@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.2.26] - 2026-12-12
+
+### Features
+
+- **release**: Unified `CHANGELOG.md` release notes pipeline—curated notes now flow automatically into GitHub Releases, `releases.json`, and the in-app **What's New** modal on binary installs (#139).
+
+### Fixes
+
+- **collab, infra, sync**: Fixed Mac/PC Direct Machines discovery and automatic same-account realtime collaboration end-to-end (#140).
+- **integrations (macOS)**: Allowed isolated CLI logins to reach the macOS login Keychain (#138).
+
 ## [v0.2.25] - 2026-12-12
 
 ### Features
