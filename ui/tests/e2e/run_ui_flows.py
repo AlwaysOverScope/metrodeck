@@ -2687,10 +2687,12 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     # 2. Connect Sticky -> Shape (default forward arrow)
     sticky.click()
     shape.click()
+    expect(stage.locator(".connector-group")).to_have_count(1, timeout=5_000)
     conn_group = stage.locator(".connector-group").first
     conn_path = conn_group.locator(".connector-path").first
-    expect(conn_group).to_be_visible(timeout=5_000)
     expect(conn_group).to_have_attribute("data-direction", "forward")
+    expect(conn_group).to_have_attribute("data-from-anchor", "right")
+    expect(conn_group).to_have_attribute("data-to-anchor", "left")
     assert conn_path.get_attribute("marker-start") is None
     assert conn_path.get_attribute("marker-end") is not None
 
