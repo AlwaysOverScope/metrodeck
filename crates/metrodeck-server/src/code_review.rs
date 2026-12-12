@@ -3264,6 +3264,7 @@ mod tests {
                 active_goal: None,
                 mcp_ids: Vec::new(),
                 status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: None,
                 updated_at: now,
             })
             .unwrap();

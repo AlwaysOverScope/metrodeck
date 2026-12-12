@@ -2000,6 +2000,7 @@ mod tests {
                 permission_mode: None,
                 active_goal: None,
                 status: EntityStatus::Active,
+                created_at: None,
                 updated_at: now,
             })
             .unwrap();

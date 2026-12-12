@@ -177,6 +177,8 @@ const isAndroidMobile = computed(
 interface UnifiedSession {
   key: string;
   label: string;
+  /** Daemon creation timestamp, for agent-backed rows. Seeds the rail order. */
+  createdAt?: string | null;
   runtime: string;
   status: ClawtreeStatus;
   entityId?: string;
@@ -810,6 +812,7 @@ const sessions = computed<UnifiedSession[]>(() => {
       projectId: a.project_id,
       executionTarget: a.execution_target ?? 'native',
       executionDistro: a.execution_distro ?? null,
+      createdAt: a.created_at ?? null,
     });
   }
 
@@ -850,9 +853,9 @@ const sessions = computed<UnifiedSession[]>(() => {
   // Claim slots in a deterministic pass (never inside the comparator, whose call order the
   // engine is free to choose) so first-seen order is reproducible.
   //
-  // Seeded by name rather than by the order the API returned, which is `ORDER BY updated_at DESC`
-  // and therefore different on every launch — that is what made the rail hold still within a
-  // session but shuffle between them.
+  // Seeded by creation order rather than by the order the API returned, which is
+  // `ORDER BY updated_at DESC` and therefore different on every launch — that is what made the
+  // rail hold still within a session but shuffle between them.
   for (const s of [...out].sort(compareSessionSeed)) {
     rememberSessionOrder(s.key);
   }

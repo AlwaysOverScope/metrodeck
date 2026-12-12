@@ -1081,6 +1081,7 @@ pub async fn spawn_agent(
             .map(str::to_string),
         active_goal: None,
         status: initial_status,
+        created_at: Some(Utc::now()),
         updated_at: Utc::now(),
     };
     state
@@ -6768,6 +6769,7 @@ All steps complete.
             yolo: false,
             permission_mode: None,
             active_goal: None,
+            created_at: None,
             updated_at: Utc::now(),
         };
         state.store.upsert_agent_session(spec.clone()).unwrap();
@@ -6851,6 +6853,7 @@ All steps complete.
             yolo: false,
             permission_mode: None,
             active_goal: None,
+            created_at: None,
             updated_at: now,
         };
         state.store.upsert_agent_session(spec).unwrap();
@@ -6995,6 +6998,7 @@ All steps complete.
                 permission_mode: None,
                 active_goal: None,
                 status: EntityStatus::Working,
+                created_at: None,
                 updated_at: now,
             })
             .unwrap();
@@ -7129,6 +7133,7 @@ All steps complete.
                 yolo: false,
                 permission_mode: None,
                 active_goal: None,
+                created_at: None,
                 updated_at: now,
             })
             .unwrap();
@@ -7325,6 +7330,7 @@ All steps complete.
                     active_goal: None,
                     mcp_ids: Vec::new(),
                     status: EntityStatus::Active,
+                    created_at: None,
                     updated_at: Utc::now(),
                 })
                 .unwrap();
@@ -7429,6 +7435,7 @@ for line in sys.stdin:
             active_goal: None,
             mcp_ids: Vec::new(),
             status: EntityStatus::Working,
+            created_at: None,
             updated_at: now,
         };
         state.store.upsert_agent_session(spec).unwrap();
@@ -7539,6 +7546,7 @@ for line in sys.stdin:
                     active_goal: None,
                     mcp_ids: Vec::new(),
                     status,
+                    created_at: None,
                     updated_at: now,
                 })
                 .unwrap();
@@ -7640,6 +7648,7 @@ for line in sys.stdin:
                 active_goal: None,
                 mcp_ids: Vec::new(),
                 status: EntityStatus::Idle,
+                created_at: None,
                 updated_at: now,
             })
             .unwrap();
@@ -7890,6 +7899,7 @@ for line in sys.stdin:
                     permission_mode: None,
                     active_goal: None,
                     status: EntityStatus::Working,
+                    created_at: None,
                     updated_at: now,
                 })
                 .unwrap();
@@ -7973,6 +7983,7 @@ for line in sys.stdin:
                 permission_mode: None,
                 active_goal: None,
                 status: EntityStatus::Idle,
+                created_at: None,
                 updated_at: now,
             })
             .unwrap();
