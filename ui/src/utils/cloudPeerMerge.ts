@@ -7,6 +7,7 @@ import type {
   InfraEndpointCandidate,
   LocalInfraStatusResponse,
   ManagedInfraSpec,
+  SetupSyncBundle,
   SyncedDeviceRecord,
 } from '@/types/protocol';
 
@@ -216,3 +217,61 @@ export function isSelfDesktopMachineInfra(
   }
   return false;
 }
+
+/**
+ * Returns `true` when this desktop machine has a local `host-<machine_id>` peer record or
+ * advertisable `collab_endpoints` that are missing or stale in the latest synced cloud bundle —
+ * meaning we should automatically push once so other Mac/PC devices immediately discover us.
+ */
+export function needsCloudMachinePublish(opts: {
+  cloudBundle: Pick<SetupSyncBundle, 'managed_infras' | 'profile'> | null | undefined;
+  localManagedInfras: ReadonlyArray<ManagedInfraSpec> | null | undefined;
+  localInfra: Pick<
+    LocalInfraStatusResponse,
+    'machine_infra_id' | 'config' | 'detected_urls' | 'endpoints' | 'peer_listener_urls' | 'peer_listener_active'
+  > | null | undefined;
+  selfClientId: string;
+}): boolean {
+  const selfMachineId = opts.localInfra?.machine_infra_id?.trim() || '';
+  const selfLocalInfra = selfMachineId
+    ? (opts.localManagedInfras ?? []).find((m) => m.id === selfMachineId) ?? null
+    : null;
+  const selfCollabEndpoints = extractLocalCollabEndpoints(opts.localInfra);
+
+  if (!selfLocalInfra && selfCollabEndpoints.length === 0) {
+    return false;
+  }
+
+  if (!opts.cloudBundle) {
+    return true;
+  }
+
+  if (selfLocalInfra) {
+    const remoteEntry = (opts.cloudBundle.managed_infras ?? []).find((m) => m.id === selfMachineId);
+    if (!remoteEntry) return true;
+    const localUrls = (selfLocalInfra.endpoints ?? []).map((e) => normalizeOrigin(e.url)).sort();
+    const remoteUrls = (remoteEntry.endpoints ?? []).map((e) => normalizeOrigin(e.url)).sort();
+    if (
+      normalizeOrigin(selfLocalInfra.endpoint || '') !== normalizeOrigin(remoteEntry.endpoint || '') ||
+      JSON.stringify(localUrls) !== JSON.stringify(remoteUrls) ||
+      selfLocalInfra.auth_mode !== remoteEntry.auth_mode
+    ) {
+      return true;
+    }
+  }
+
+  if (selfCollabEndpoints.length > 0 && opts.selfClientId.trim()) {
+    const remoteDev = (opts.cloudBundle.profile?.devices ?? []).find(
+      (d) => d.client_id === opts.selfClientId
+    );
+    if (!remoteDev) return true;
+    const localEps = [...selfCollabEndpoints].map(normalizeOrigin).sort();
+    const remoteEps = [...(remoteDev.collab_endpoints ?? [])].map(normalizeOrigin).sort();
+    if (JSON.stringify(localEps) !== JSON.stringify(remoteEps)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+

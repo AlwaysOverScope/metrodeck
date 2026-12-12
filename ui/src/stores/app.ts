@@ -13,6 +13,7 @@ import {
   extractLocalCollabEndpoints,
   mergeSyncedDevicesList,
   mergeSyncedManagedInfrasList,
+  needsCloudMachinePublish,
 } from '@/utils/cloudPeerMerge';
 import type {
   AccountProfileResponse,
@@ -2113,6 +2114,7 @@ export const useAppStore = defineStore('app', () => {
     } finally {
       bootProgress.value = 100;
       initialSyncDone.value = true;
+      startCloudPeerDiscoveryTimer();
       void refreshBitwardenStatus().catch(() => {});
     }
   }
@@ -2416,6 +2418,14 @@ export const useAppStore = defineStore('app', () => {
       }
       // Self-heal: if HTTP refresh succeeded, wake syncEngine out of any backoff/reconnecting state
       syncEngine.notifyDaemonReachable();
+      // Auto-link an existing browser Google cloud session to the local daemon (enabling OIDC peer
+      // hosting + unique `host-<machine_id>`) and auto-publish our machine to Google Drive once if
+      // missing or stale so other Mac/PC devices immediately see us in Direct Machines & Collab!
+      if (cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
+        void ensureCloudAccountLinkedToDaemon()
+          .then(() => ensureLocalMachinePublishedToCloud())
+          .catch(() => null);
+      }
       return true;
     } catch (err) {
       lastRefreshError.value = err instanceof Error ? err.message : String(err);
@@ -3007,6 +3017,91 @@ export const useAppStore = defineStore('app', () => {
   let clientVaultPushTimer: ReturnType<typeof setTimeout> | null = null;
   let lastCloudStatCheckAt = 0;
   let lastKnownCloudRevision: string | null = null;
+  let lastPulledCloudBundle: SetupSyncBundle | null = null;
+  let cloudAccountAutoLinkedKey: string | null = null;
+  let cloudMachinePublishCooldownUntil = 0;
+  let cloudPeerPollTimer: ReturnType<typeof setInterval> | null = null;
+
+  function startCloudPeerDiscoveryTimer() {
+    if (cloudPeerPollTimer || typeof window === 'undefined') return;
+    cloudPeerPollTimer = setInterval(() => {
+      if (
+        !cloudSession.value ||
+        settings.simulatedOffline ||
+        (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+        (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+      ) {
+        return;
+      }
+      void checkCloudProviderForUpdates(false).catch(() => false);
+    }, 45_000);
+  }
+
+  async function ensureCloudAccountLinkedToDaemon(): Promise<void> {
+    const session = cloudSession.value;
+    if (!session?.email || !isLocalhostUrl(settings.serverUrl) || settings.simulatedOffline) {
+      return;
+    }
+    const emailNorm = session.email.trim().toLowerCase();
+    const linkKey = `${settings.serverUrl}|${emailNorm}`;
+    if (cloudAccountAutoLinkedKey === linkKey) return;
+
+    const linked = accountProfileRes.value?.profile?.linked_accounts ?? [];
+    const alreadyLinked = linked.some(
+      (a) =>
+        a.provider === 'google' &&
+        (a.email?.trim().toLowerCase() === emailNorm || a.is_primary)
+    );
+    const localOidcReady = Boolean(localInfra.value?.account_oidc_available);
+    if (alreadyLinked && localOidcReady) {
+      cloudAccountAutoLinkedKey = linkKey;
+      return;
+    }
+
+    cloudAccountAutoLinkedKey = linkKey;
+    try {
+      await api.linkAccount({
+        provider: 'google',
+        email: session.email,
+        display_name: session.displayName ?? session.email,
+        access_token: session.accessToken || null,
+        refresh_token: session.refreshToken ?? null,
+        id_token: session.idToken ?? null,
+        make_primary: true,
+      });
+      await refreshLocalInfra();
+      const refreshedInfras = await api.listManagedInfras().catch(() => null);
+      if (Array.isArray(refreshedInfras) && refreshedInfras.length > 0) {
+        managedInfras.value = refreshedInfras.map((inf) =>
+          isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
+        );
+      }
+    } catch {
+      cloudAccountAutoLinkedKey = null;
+    }
+  }
+
+  async function ensureLocalMachinePublishedToCloud(): Promise<void> {
+    if (
+      !cloudSession.value ||
+      !isLocalhostUrl(settings.serverUrl) ||
+      settings.simulatedOffline ||
+      cloudSyncing.value ||
+      Date.now() < cloudMachinePublishCooldownUntil
+    ) {
+      return;
+    }
+    const knownBundle = lastPulledCloudBundle ?? loadCachedDriveBundle();
+    const needsPublish = needsCloudMachinePublish({
+      cloudBundle: knownBundle,
+      localManagedInfras: managedInfras.value,
+      localInfra: localInfra.value,
+      selfClientId: settings.clientId,
+    });
+    if (!needsPublish) return;
+    cloudMachinePublishCooldownUntil = Date.now() + 30_000;
+    await pushCloudBundleToDrive(true).catch(() => false);
+  }
 
   function scheduleClientCloudVaultPush(): void {
     if (!isClientCloudNotesActive.value || settings.simulatedOffline) return;
@@ -6949,6 +7044,7 @@ export const useAppStore = defineStore('app', () => {
       await ensureClientVaultReady();
       const pulled = await provider.pullBundle();
       const bundle = pulled.bundle;
+      lastPulledCloudBundle = bundle;
       if (pulled.revision) {
         lastKnownCloudRevision = pulled.revision;
       }
@@ -7151,6 +7247,8 @@ export const useAppStore = defineStore('app', () => {
         exported_at: now,
       };
       const res = await provider.pushBundle(bundle);
+      lastPulledCloudBundle = bundle;
+      saveCachedDriveBundle(bundle);
       if (res.revision) {
         lastKnownCloudRevision = res.revision;
       }

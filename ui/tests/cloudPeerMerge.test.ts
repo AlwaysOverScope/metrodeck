@@ -5,6 +5,7 @@ import {
   isSelfDesktopMachineInfra,
   mergeSyncedDevicesList,
   mergeSyncedManagedInfrasList,
+  needsCloudMachinePublish,
 } from '../src/utils/cloudPeerMerge.ts';
 import {
   buildAutoCollabCandidates,
@@ -209,5 +210,95 @@ describe('cloudPeerMerge — Mac & PC Direct Machines and collab discovery', () 
     assert.equal(pcElection.targetUrl, 'http://127.0.0.1:8420');
     assert.equal(macElection.source, 'auto_peer');
     assert.equal(macElection.targetUrl, 'http://100.64.0.22:8420');
+  });
+
+  it('needsCloudMachinePublish triggers once when host-* or collab_endpoints are missing/changed and settles once synced', () => {
+    const macHost = makeInfra({
+      id: 'host-macbook-1111aaaa',
+      name: 'MacBook Pro',
+      endpoint: 'http://100.64.0.11:8420',
+      endpoints: [
+        { kind: 'tailscale', url: 'http://100.64.0.11:8420', priority: 20, label: 'TS' },
+        { kind: 'lan', url: 'http://192.168.1.42:8420', priority: 10, label: 'LAN' },
+      ],
+    });
+    const macLocalInfra = {
+      machine_infra_id: 'host-macbook-1111aaaa',
+      config: { enabled: true, bind_addr: '0.0.0.0:8420', auth_mode: 'oidc' as const, connectivity: 'tailscale' as const, endpoints: [], monitoring_enabled: true, ups_policy_enabled: false, updated_at: '2026-12-12T00:00:00Z' },
+      detected_urls: ['http://192.168.1.42:8420', 'http://100.64.0.11:8420'],
+      peer_listener_urls: ['http://192.168.1.42:8420', 'http://100.64.0.11:8420'],
+      peer_listener_active: true,
+    };
+
+    // 1. Cloud bundle missing Mac -> must auto-publish
+    assert.equal(
+      needsCloudMachinePublish({
+        cloudBundle: {
+          managed_infras: [],
+          profile: { devices: [] } as never,
+        },
+        localManagedInfras: [macHost],
+        localInfra: macLocalInfra,
+        selfClientId: 'mac-client-1',
+      }),
+      true
+    );
+
+    // 2. Once published with matching endpoints -> no redundant push
+    assert.equal(
+      needsCloudMachinePublish({
+        cloudBundle: {
+          managed_infras: [macHost],
+          profile: {
+            devices: [
+              {
+                client_id: 'mac-client-1',
+                device_name: 'MacBook Pro',
+                platform: 'desktop',
+                last_sync_at: '2026-12-12T01:00:00Z',
+                collab_endpoints: ['http://100.64.0.11:8420', 'http://192.168.1.42:8420'],
+              },
+            ],
+          } as never,
+        },
+        localManagedInfras: [macHost],
+        localInfra: macLocalInfra,
+        selfClientId: 'mac-client-1',
+      }),
+      false
+    );
+
+    // 3. If Mac switches Wi-Fi IP -> must republish updated endpoint
+    const movedMacHost = makeInfra({
+      id: 'host-macbook-1111aaaa',
+      name: 'MacBook Pro',
+      endpoint: 'http://100.64.0.11:8420',
+      endpoints: [
+        { kind: 'tailscale', url: 'http://100.64.0.11:8420', priority: 20, label: 'TS' },
+        { kind: 'lan', url: 'http://10.0.0.99:8420', priority: 10, label: 'LAN' },
+      ],
+    });
+    assert.equal(
+      needsCloudMachinePublish({
+        cloudBundle: {
+          managed_infras: [macHost],
+          profile: {
+            devices: [
+              {
+                client_id: 'mac-client-1',
+                device_name: 'MacBook Pro',
+                platform: 'desktop',
+                last_sync_at: '2026-12-12T01:00:00Z',
+                collab_endpoints: ['http://100.64.0.11:8420', 'http://192.168.1.42:8420'],
+              },
+            ],
+          } as never,
+        },
+        localManagedInfras: [movedMacHost],
+        localInfra: { ...macLocalInfra, peer_listener_urls: ['http://100.64.0.11:8420', 'http://10.0.0.99:8420'] },
+        selfClientId: 'mac-client-1',
+      }),
+      true
+    );
   });
 });
