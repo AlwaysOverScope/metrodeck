@@ -133,6 +133,7 @@ import {
   ensureLocalDaemon,
   getPlatformInfo,
   isTauriRuntime,
+  openEditorUri,
   type DesktopAppApplyResult,
   type DesktopAppUpdateStatus,
   type PlatformInfo,
@@ -147,7 +148,7 @@ import {
   type BrokerProvider,
 } from '@/services/authBroker';
 import { APP_VERSION } from '@/services/version';
-import { safeVsCodeUri } from '@/utils/urlSafety';
+import { safeEditorUri } from '@/utils/editorLinks';
 import {
   isCloudSessionRefreshExpired,
   isPrimaryAccountSessionExpired,
@@ -158,6 +159,8 @@ import { shouldRefreshDaemonBeforeDesktopUpdate } from '@/utils/updateAction';
 import {
   clientNotesVault,
   getActiveCloudSyncProvider,
+  mergeDaemonAndCloudProjects,
+  mergeDaemonAndCloudTasks,
   type CloudSyncProvider,
 } from '@/services/cloudSync';
 import {
@@ -1234,62 +1237,63 @@ export const useAppStore = defineStore('app', () => {
           ev.event_type === 'notes.file_updated' ||
           ev.event_type === 'notes.tree_changed'
         ) {
+          const payloadObj =
+            ev.payload && typeof ev.payload === 'object'
+              ? (ev.payload as Record<string, unknown>)
+              : {};
+          const detail = {
+            kind: ev.event_type === 'notes.tree_changed' ? 'tree_changed' : 'file_updated',
+            eventType: ev.event_type,
+            project_id: ev.project_id ?? null,
+            projectId: ev.project_id ?? null,
+            rel_path:
+              typeof payloadObj.rel_path === 'string'
+                ? payloadObj.rel_path
+                : typeof payloadObj.path === 'string'
+                  ? payloadObj.path
+                  : undefined,
+            from_path:
+              ev.event_type === 'notes.tree_changed' && typeof payloadObj.path === 'string'
+                ? payloadObj.path
+                : undefined,
+            to_path:
+              typeof payloadObj.dest_path === 'string' ? payloadObj.dest_path : undefined,
+            payload: payloadObj,
+            seq: ev.seq,
+          };
           if (isClientCloudNotesActive.value) {
             // An agent on a connected daemon updated a note via MCP in the cloud vault;
             // pull the fresh cloud snapshot into our client vault before refreshing views.
             void syncFromGoogleDrive(true).then(() => {
               if (typeof window !== 'undefined') {
-                window.dispatchEvent(
-                  new CustomEvent('ae-notes-updated', {
-                    detail: {
-                      eventType: ev.event_type,
-                      projectId: ev.project_id ?? null,
-                      payload: ev.payload ?? {},
-                      seq: ev.seq,
-                    },
-                  })
-                );
+                window.dispatchEvent(new CustomEvent('ae-notes-updated', { detail }));
               }
             });
           } else if (typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('ae-notes-updated', {
-                detail: {
-                  eventType: ev.event_type,
-                  projectId: ev.project_id ?? null,
-                  payload: ev.payload ?? {},
-                  seq: ev.seq,
-                },
-              })
-            );
+            window.dispatchEvent(new CustomEvent('ae-notes-updated', { detail }));
           }
           continue;
         }
         if (ev.event_type === 'specflow.state_updated') {
+          const payloadObj =
+            ev.payload && typeof ev.payload === 'object'
+              ? (ev.payload as Record<string, unknown>)
+              : {};
+          const detail = {
+            project_id: ev.project_id ?? null,
+            projectId: ev.project_id ?? null,
+            revision: typeof payloadObj.revision === 'number' ? payloadObj.revision : undefined,
+            payload: payloadObj,
+            seq: ev.seq,
+          };
           if (isClientCloudNotesActive.value) {
             void syncFromGoogleDrive(true).then(() => {
               if (typeof window !== 'undefined') {
-                window.dispatchEvent(
-                  new CustomEvent('ae-specflow-updated', {
-                    detail: {
-                      projectId: ev.project_id ?? null,
-                      payload: ev.payload ?? {},
-                      seq: ev.seq,
-                    },
-                  })
-                );
+                window.dispatchEvent(new CustomEvent('ae-specflow-updated', { detail }));
               }
             });
           } else if (typeof window !== 'undefined') {
-            window.dispatchEvent(
-              new CustomEvent('ae-specflow-updated', {
-                detail: {
-                  projectId: ev.project_id ?? null,
-                  payload: ev.payload ?? {},
-                  seq: ev.seq,
-                },
-              })
-            );
+            window.dispatchEvent(new CustomEvent('ae-specflow-updated', { detail }));
           }
           continue;
         }
@@ -2304,7 +2308,21 @@ export const useAppStore = defineStore('app', () => {
       );
 
       overview.value = ov;
-      projects.value = projList;
+      const cachedCloudBundle = isClientCloudNotesActive.value ? loadCachedDriveBundle() : null;
+      const daemonCloudSynced = Boolean(
+        storageRes?.config?.backend &&
+          storageRes.config.backend !== 'local' &&
+          storageRes.config.last_sync_at
+      );
+      const effectiveProjects = cachedCloudBundle
+        ? mergeDaemonAndCloudProjects(
+            projList,
+            cachedCloudBundle.projects ?? [],
+            cachedCloudBundle.tombstones,
+            daemonCloudSynced
+          )
+        : projList;
+      projects.value = effectiveProjects;
       // If the active project was an optimistic offline creation that has now synced to the daemon,
       // seamlessly hand off activeProjectId to the canonical server project ID so it stays open.
       if (
@@ -2312,13 +2330,20 @@ export const useAppStore = defineStore('app', () => {
         pendingOfflineProjectCreations.has(settings.activeProjectId)
       ) {
         const expectedName = pendingOfflineProjectCreations.get(settings.activeProjectId)!;
-        const syncedMatch = projList.find((p) => p.name === expectedName);
+        const syncedMatch = effectiveProjects.find((p) => p.name === expectedName);
         if (syncedMatch) {
           pendingOfflineProjectCreations.delete(settings.activeProjectId);
           setActiveProject(syncedMatch.id);
         }
       }
-      tasks.value = taskList;
+      tasks.value = cachedCloudBundle
+        ? mergeDaemonAndCloudTasks(
+            taskList,
+            cachedCloudBundle.tasks ?? [],
+            cachedCloudBundle.tombstones,
+            daemonCloudSynced
+          )
+        : taskList;
       agents.value = mergedAgents;
       entities.value = entList;
       approvals.value = mergedApprovals;
@@ -2492,7 +2517,7 @@ export const useAppStore = defineStore('app', () => {
       await refreshAccountProfile().catch(() => null);
       await refreshStorageStatus().catch(() => null);
       if (provider === 'google') {
-        void syncFromGoogleDrive(true).catch(() => {});
+        await syncFromGoogleDrive(true).catch(() => null);
       }
       if (showOverlay) {
         clearOAuthFlow();
@@ -2949,12 +2974,21 @@ export const useAppStore = defineStore('app', () => {
   const activeCloudProviderId = computed(() => resolveActiveCloudProvider()?.id ?? null);
   const isClientCloudNotesActive = computed(() => Boolean(resolveActiveCloudProvider()));
 
+  let lastKnownCloudAccountEmail: string | null = null;
+  let pendingClientVaultHydration: Promise<void> | null = null;
+
   function clientNotesScopeKey(): string {
-    return (
+    const email =
       cloudSession.value?.email?.trim().toLowerCase() ||
       accountProfile.value?.primary_email?.trim().toLowerCase() ||
-      'default'
-    );
+      lastKnownCloudAccountEmail ||
+      loadCachedDriveBundle()?.profile?.primary_email?.trim().toLowerCase() ||
+      null;
+    if (email) {
+      lastKnownCloudAccountEmail = email;
+      return email;
+    }
+    return 'default';
   }
 
   let clientVaultPushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2979,8 +3013,11 @@ export const useAppStore = defineStore('app', () => {
     window.dispatchEvent(
       new CustomEvent('ae-notes-updated', {
         detail: {
+          kind: 'tree_changed',
           eventType: 'notes.cloud_synced',
+          project_id: ev.projectId,
           projectId: ev.projectId,
+          rel_path: ev.relPath,
           payload: { rel_path: ev.relPath ?? null },
         },
       })
@@ -2988,7 +3025,9 @@ export const useAppStore = defineStore('app', () => {
     window.dispatchEvent(
       new CustomEvent('ae-specflow-updated', {
         detail: {
+          project_id: ev.projectId,
           projectId: ev.projectId,
+          force: true,
           payload: { action: 'cloud_synced' },
         },
       })
@@ -2996,6 +3035,9 @@ export const useAppStore = defineStore('app', () => {
   });
 
   async function ensureClientVaultReady(): Promise<void> {
+    if (pendingClientVaultHydration) {
+      await pendingClientVaultHydration.catch(() => {});
+    }
     await clientNotesVault.ensureHydrated(clientNotesScopeKey());
   }
 
@@ -4275,12 +4317,21 @@ export const useAppStore = defineStore('app', () => {
     if (res.launched) {
       addToast('success', 'Opened in VS Code', res.file ? `${res.file}` : res.target_path);
     } else if (res.vscode_uri) {
-      const safeUri = safeVsCodeUri(res.vscode_uri);
-      if (safeUri) {
-        window.open(safeUri, '_blank', 'noopener,noreferrer');
+      const safeUri = safeEditorUri(res.vscode_uri);
+      const isVsCodeScheme = Boolean(safeUri && /^vscode(?:-insiders)?:\/\//i.test(safeUri));
+      if (safeUri && isVsCodeScheme) {
+        if (isTauriRuntime() && !isAndroidNativeApp()) {
+          await openEditorUri(safeUri);
+        } else {
+          window.open(safeUri, '_blank', 'noopener,noreferrer');
+        }
         addToast('info', 'Opening VS Code URI', safeUri);
       } else {
-        addToast('warning', 'Blocked invalid VS Code URI', 'Only vscode:// and vscode-insiders:// URIs are allowed.');
+        addToast(
+          'warning',
+          'Blocked invalid VS Code URI',
+          'Only canonical vscode:// and vscode-insiders:// file or ssh-remote URIs are allowed.'
+        );
       }
     } else if (res.error) {
       addToast('warning', 'Could not launch VS Code', res.error);
@@ -4856,10 +4907,42 @@ export const useAppStore = defineStore('app', () => {
       return { ok: Boolean(live?.online), infra: updated };
     }
     const res = await api.probeManagedInfra(id);
+    const daemonReportedHealthy = Boolean(res.ok && res.infra.health !== 'offline');
+    if (!daemonReportedHealthy) {
+      // Fallback: if the connected daemon couldn't reach this Machine (e.g. different subnet
+      // or older daemon), race LAN + Tailscale endpoints directly from this client as well.
+      const directLive = await resolveLiveEndpointForInfra(res.infra, true).catch(() => null);
+      if (directLive?.online) {
+        const patched: ManagedInfraSpec = {
+          ...res.infra,
+          health: 'healthy',
+          version: directLive.version ?? res.infra.version,
+          last_seen_at: new Date().toISOString(),
+        };
+        managedInfras.value = managedInfras.value.map((m) => (m.id === id ? patched : m));
+        addToast(
+          'success',
+          `Probed ${patched.name}`,
+          `Online via ${directLive.kind.toUpperCase()} (${directLive.latencyMs}ms)${patched.version ? ` • v${patched.version}` : ''}`
+        );
+        return { ...res, ok: true, infra: patched };
+      }
+    }
+    const routeHint = res.probed_endpoint
+      ? (() => {
+          try {
+            return ` • ${new URL(res.probed_endpoint).host}`;
+          } catch {
+            return '';
+          }
+        })()
+      : '';
     addToast(
-      res.ok ? 'success' : 'warning',
+      daemonReportedHealthy ? 'success' : 'warning',
       `Probed ${res.infra.name}`,
-      `Health: ${res.infra.health}${res.infra.version ? ` • v${res.infra.version}` : ''}${res.update_recommended ? ' • Update available' : ''}`
+      daemonReportedHealthy
+        ? `Health: ${res.infra.health}${routeHint}${res.infra.version ? ` • v${res.infra.version}` : ''}${res.update_recommended ? ' • Update available' : ''}`
+        : `Health: ${res.infra.health}${res.probe_error ? ` • ${res.probe_error}` : ' • Unreachable over Tailscale and LAN'}`
     );
     await refreshAll(true);
     return res;
@@ -5328,8 +5411,13 @@ export const useAppStore = defineStore('app', () => {
     if (isTauriRuntime()) {
       await bwsNativeDisconnect().catch(() => null);
     }
+    const signedOutScope =
+      cloudSession.value?.email ?? accountProfile.value?.primary_email ?? null;
     cloudSession.value = null;
-    clientNotesVault.resetMemory();
+    await clientNotesVault.purgePersistedAccount(signedOutScope).catch(() => {});
+    await clientNotesVault.purgePersistedAccount(null).catch(() => {});
+    lastKnownCloudAccountEmail = null;
+    pendingClientVaultHydration = null;
     lastKnownCloudRevision = null;
     desktopSetupMissing.value = false;
     syncAuthExpired.value = false;
@@ -6497,13 +6585,25 @@ export const useAppStore = defineStore('app', () => {
       settings.activeProjectId = projects.value[0].id;
     }
     // Hydrate & LWW-merge client-owned notes, boards, SpecFlow state, and per-note tombstones.
-    void clientNotesVault
-      .ensureHydrated(
-        bundle.profile?.primary_email?.trim().toLowerCase() || clientNotesScopeKey()
-      )
-      .then(() => {
-        clientNotesVault.mergeFromBundle(bundle);
-      });
+    const scope =
+      bundle.profile?.primary_email?.trim().toLowerCase() || clientNotesScopeKey();
+    if (scope !== 'default') {
+      lastKnownCloudAccountEmail = scope;
+    }
+    const prevHydration = pendingClientVaultHydration;
+    const nextHydration = (async () => {
+      if (prevHydration) {
+        await prevHydration.catch(() => {});
+      }
+      await clientNotesVault.ensureHydrated(scope);
+      clientNotesVault.mergeFromBundle(bundle);
+    })();
+    pendingClientVaultHydration = nextHydration;
+    void nextHydration.finally(() => {
+      if (pendingClientVaultHydration === nextHydration) {
+        pendingClientVaultHydration = null;
+      }
+    });
     saveCachedDriveBundle(bundle);
   }
 
@@ -6761,6 +6861,7 @@ export const useAppStore = defineStore('app', () => {
       cloudSyncAuthExpired.value = false;
       desktopSetupMissing.value = false;
       hydrateFromCloudBundle(bundle);
+      await ensureClientVaultReady();
       lastSyncedAt.value = pulled.syncedAt ?? new Date().toISOString();
       // Best-effort attach live compute Infra in background if any PC/homelab is reachable
       if (syncState.value !== 'live_sse' && !attachingInfra.value) {
@@ -6818,6 +6919,8 @@ export const useAppStore = defineStore('app', () => {
       await ensureClientVaultReady();
       // Pull & LWW-merge latest remote snapshot BEFORE pushing so edits from another device
       // (Mac, Desktop, Android) or a homelab agent MCP call are never overwritten.
+      // Fail closed on ANY non-DesktopNotSetUpError pull failure so transient errors can never
+      // overwrite Google Drive with stale or partial local state.
       let remoteBundle: SetupSyncBundle | null = null;
       try {
         const pulled = await provider.pullBundle();
@@ -6830,8 +6933,16 @@ export const useAppStore = defineStore('app', () => {
             (isSessionExpiredSyncError(pullErr) && getLastCloudRefreshOutcome() !== 'transient_error')
           ) {
             cloudSyncAuthExpired.value = true;
-            return false;
           }
+          if (!silent) {
+            const msg = pullErr instanceof Error ? pullErr.message : String(pullErr);
+            addToast(
+              'warning',
+              'Cloud sync paused',
+              `Aborted push because pulling latest cloud snapshot failed: ${msg}`
+            );
+          }
+          return false;
         }
       }
 
@@ -6852,8 +6963,23 @@ export const useAppStore = defineStore('app', () => {
         (d) => d.client_id !== settings.clientId
       );
       const existingCached = remoteBundle ?? loadCachedDriveBundle();
+      type SetupSyncBundleV2 = SetupSyncBundle & { integrations?: ProviderIntegration[] };
+      const remoteIntegrations = (remoteBundle as SetupSyncBundleV2 | null)?.integrations;
+      const cachedIntegrations = (existingCached as SetupSyncBundleV2 | null)?.integrations;
+      const preservedIntegrations =
+        integrations.value.length > 0
+          ? integrations.value
+          : Array.isArray(remoteIntegrations)
+            ? remoteIntegrations
+            : Array.isArray(cachedIntegrations)
+              ? cachedIntegrations
+              : [];
+      const canonicalSecrets =
+        projectSecrets.value.length > 0
+          ? projectSecrets.value
+          : (remoteBundle?.secrets ?? remoteBundle?.project_secrets ?? []);
       const vaultExport = clientNotesVault.exportForBundle();
-      const bundle: SetupSyncBundle = {
+      const bundle: SetupSyncBundleV2 = {
         schema_version: 2,
         profile: {
           ...baseProfile,
@@ -6890,10 +7016,8 @@ export const useAppStore = defineStore('app', () => {
         notes: vaultExport.notes,
         note_meta: vaultExport.note_meta,
         note_tombstones: vaultExport.note_tombstones,
-        project_secrets:
-          projectSecrets.value.length > 0
-            ? projectSecrets.value
-            : (remoteBundle?.project_secrets ?? remoteBundle?.secrets ?? []),
+        secrets: canonicalSecrets,
+        integrations: preservedIntegrations,
         tombstones: existingCached?.tombstones ?? {},
         exported_at: now,
       };
@@ -6903,7 +7027,6 @@ export const useAppStore = defineStore('app', () => {
       }
       cloudSyncAuthExpired.value = false;
       lastSyncedAt.value = res.syncedAt;
-      void silent;
       return true;
     } catch (err) {
       if (
@@ -6911,6 +7034,9 @@ export const useAppStore = defineStore('app', () => {
         (isSessionExpiredSyncError(err) && getLastCloudRefreshOutcome() !== 'transient_error')
       ) {
         cloudSyncAuthExpired.value = true;
+      } else if (!silent) {
+        const msg = err instanceof Error ? err.message : String(err);
+        addToast('warning', 'Cloud sync blocked', msg);
       }
       return false;
     } finally {

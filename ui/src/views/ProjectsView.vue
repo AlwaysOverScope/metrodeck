@@ -122,6 +122,11 @@ let pendingSavePayload: { path: string; pid: string | null; content: string } | 
 const PROJECTS_TREE_CACHE_PATH = '__notes_tree__.json';
 
 function isProjectsOfflineNow(): boolean {
+  if (app.isClientCloudNotesActive) {
+    // Client-owned notes vault lives locally and syncs directly with the active cloud provider
+    // — do NOT treat a disconnected/reconnecting daemon as offline for notes!
+    return settings.simulatedOffline;
+  }
   return (
     settings.simulatedOffline ||
     (typeof navigator !== 'undefined' && navigator.onLine === false) ||
@@ -795,7 +800,8 @@ function attachCollabNoteRoom(pid: string | null | undefined, path: string | nul
       incoming,
       selfClientId: settings.clientId,
     });
-    if (res.action === 'apply_live') {
+    const relayUnverified = settings.collabEndpointMode === 'relay' && !collab.selfActor;
+    if (res.action === 'apply_live' && !relayUnverified) {
       collabNoteRev = Math.max(collabNoteRev, res.revision);
       activeContent.value = res.content;
     }
@@ -3357,12 +3363,14 @@ function onProjectsSseNotesUpdated(ev: Event) {
   const detail = (ev as CustomEvent<{
     kind?: string;
     project_id?: string | null;
+    projectId?: string | null;
     rel_path?: string;
     from_path?: string;
     to_path?: string;
   }>).detail;
   if (!detail) return;
-  if (detail.project_id && activeProjectId.value && detail.project_id !== activeProjectId.value) return;
+  const evProjectId = detail.project_id ?? detail.projectId ?? null;
+  if (evProjectId && activeProjectId.value && evProjectId !== activeProjectId.value) return;
   if (detail.kind === 'tree_changed') {
     if (detail.from_path && detail.to_path && activeNotePath.value === detail.from_path) {
       activeNotePath.value = detail.to_path;
@@ -3735,6 +3743,7 @@ const selectedWordCount = computed(() =>
 
             <div
               v-if="showDefaultPicker"
+              v-edge-guard
               class="default-picker-menu"
               @click.stop
             >
@@ -3926,6 +3935,7 @@ const selectedWordCount = computed(() =>
 
             <div
               v-if="showSyncExportMenu"
+              v-edge-guard
               class="default-picker-menu sync-export-menu"
               @click.stop
             >

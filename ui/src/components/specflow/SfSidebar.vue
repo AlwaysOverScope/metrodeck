@@ -592,6 +592,7 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
         <!-- Permissions Dropdown List -->
         <div
           v-if="permDropdownOpen"
+          v-edge-guard
           class="sf-perm-dropdown"
           role="dialog"
           aria-label="Agent Permission Requests"

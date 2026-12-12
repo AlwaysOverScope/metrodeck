@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   buildCollabWsUrl,
   formatCollaboratorLabel,
+  isVerifiedRelaySelfActor,
   makeDraftRoomId,
   makeNoteRoomId,
   makeProjectRoomId,
@@ -229,4 +230,78 @@ test('reconcileIncomingNote applies live edits when idle and avoids interrupting
 test('formatCollaboratorLabel shows device name for self and name+device for teammates', () => {
   assert.equal(formatCollaboratorLabel(selfLaptop, selfDesktop.user_id), 'MacBook Pro');
   assert.equal(formatCollaboratorLabel(teammateBob, selfDesktop.user_id), 'Bob (ThinkPad)');
+});
+
+test('COL-R6-M1/M2: buildCollabWsUrl prefers wsTicket, blocks metadata/credentials, and requires wss:// for remote relays', () => {
+  // Single-use ticket takes precedence and never leaks raw authToken in URL
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'daemon',
+      serverUrl: 'https://homelab.tailnet.ts.net:8420',
+      authToken: 'secret-oidc-jwt',
+      wsTicket: 'tkt_single_use_nonce',
+      attachToken: true,
+    }),
+    'wss://homelab.tailnet.ts.net:8420/api/v1/collab/ws?ticket=tkt_single_use_nonce'
+  );
+
+  // Relay mode allows loopback & Tailscale ws://, plus wss:// anywhere
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'relay',
+      serverUrl: '',
+      customRelayUrl: 'ws://127.0.0.1:8420',
+    }),
+    'ws://127.0.0.1:8420/api/v1/collab/ws'
+  );
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'relay',
+      serverUrl: '',
+      customRelayUrl: 'ws://100.70.189.55:8420',
+    }),
+    'ws://100.70.189.55:8420/api/v1/collab/ws'
+  );
+  assert.equal(
+    buildCollabWsUrl({
+      mode: 'relay',
+      serverUrl: '',
+      customRelayUrl: 'ws://peer.tail1234.ts.net:8420',
+    }),
+    'ws://peer.tail1234.ts.net:8420/api/v1/collab/ws'
+  );
+
+  // Rejects cleartext public relay, embedded credentials, and cloud metadata endpoints
+  for (const bad of [
+    'ws://relay.evil.example.com/api/v1/collab/ws',
+    'http://relay.evil.example.com:8420',
+    'wss://user:pass@collab.metrodeck.app/api/v1/collab/ws',
+    'http://169.254.169.254/latest/meta-data',
+    'wss://169.254.169.254/api/v1/collab/ws',
+    'wss://metadata.google.internal/api/v1/collab/ws',
+    'wss://metadata.goog/api/v1/collab/ws',
+    'wss://[fd00:ec2::254]/api/v1/collab/ws',
+    'wss://[::ffff:169.254.169.254]/api/v1/collab/ws',
+    'ws://[fe80::1]:8420/api/v1/collab/ws',
+    'ws://0.0.0.0:8420/api/v1/collab/ws',
+  ]) {
+    assert.equal(
+      buildCollabWsUrl({ mode: 'relay', serverUrl: '', customRelayUrl: bad }),
+      null,
+      `expected rejection for relay URL: ${bad}`
+    );
+  }
+});
+
+test('COL-R6-M3: isVerifiedRelaySelfActor blocks unverified relay actors from spoofing self user_id', () => {
+  // No locally verified account -> never trust relay welcome.actor
+  assert.equal(isVerifiedRelaySelfActor(selfDesktop, []), false);
+  // Mismatched actor -> rejected
+  assert.equal(isVerifiedRelaySelfActor(teammateBob, ['alex@example.com', 'alex-sub']), false);
+  // Matching verified sub / email -> allowed
+  assert.equal(isVerifiedRelaySelfActor(selfDesktop, ['alex@example.com', 'alex-sub']), true);
+  assert.equal(
+    isVerifiedRelaySelfActor({ ...selfDesktop, user_id: 'alex@example.com' }, ['alex@example.com']),
+    true
+  );
 });

@@ -3,6 +3,8 @@
  * Zero Vue/DOM dependencies so they can be directly unit-tested under Node.
  */
 
+import { safeEditorUri } from './editorLinks.ts';
+
 export function safeHttpUrl(raw: string | undefined | null): string | null {
   const trimmed = (raw ?? '').trim();
   if (!trimmed) return null;
@@ -295,14 +297,15 @@ export function looksLikeSecretKey(key: string): boolean {
 }
 
 /**
- * Validates a desktop VS Code protocol URI (`vscode://...` or `vscode-insiders://...`).
+ * Validates a desktop VS Code protocol URI (`vscode://...` or `vscode-insiders://...`)
+ * by delegating to `safeEditorUri` (strictly enforcing `file/` or `vscode-remote/ssh-remote+`
+ * canonical paths, blocking UNC/SMB paths, `..` traversal, query/fragment, and extension URIs).
  */
 export function safeVsCodeUri(raw: string | undefined | null): string | null {
-  const trimmed = (raw ?? '').trim();
-  if (!trimmed) return null;
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
-  if (!/^vscode(?:-insiders)?:\/\//i.test(trimmed)) return null;
-  return trimmed;
+  const safe = safeEditorUri(raw);
+  if (!safe) return null;
+  if (!/^vscode(?:-insiders)?:\/\//i.test(safe)) return null;
+  return safe;
 }
 
 /**

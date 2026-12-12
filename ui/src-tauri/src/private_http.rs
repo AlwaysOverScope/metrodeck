@@ -9,10 +9,11 @@
 //! metadata IPs (`169.254.0.0/16`, `fe80::/10`), `0.0.0.0`, and HTTP redirects.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::OnceLock;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -46,18 +47,34 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
             v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_link_local() // blocks 169.254.169.254 metadata
+                || v4 == Ipv4Addr::new(100, 100, 100, 200) // Alibaba Cloud metadata
                 || v4.is_multicast()
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_disallowed_ip(IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
             v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (segs[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (segs[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) // AWS IMDSv2 IPv6
         }
     }
+}
+
+fn is_blocked_metadata_hostname(host: &str) -> bool {
+    let lower = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    )
 }
 
 fn is_private_or_mesh_ip(ip: IpAddr) -> bool {
@@ -121,10 +138,16 @@ fn is_private_or_mesh_host(host: &str) -> bool {
 /// - Rejects public plaintext HTTP, `169.254.169.254`, `fe80::`, `0.0.0.0`, and non-HTTP schemes.
 pub fn validate_private_http_url(raw: &str) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| format!("invalid URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not contain embedded credentials".to_string());
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| "URL missing hostname".to_string())?;
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if is_blocked_metadata_hostname(clean_host) {
+        return Err(format!("disallowed metadata host '{clean_host}'"));
+    }
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         if is_disallowed_ip(ip) {
             return Err(format!("disallowed target IP '{clean_host}'"));
@@ -145,17 +168,98 @@ pub fn validate_private_http_url(raw: &str) -> Result<reqwest::Url, String> {
     }
 }
 
-fn shared_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            // Never follow redirects automatically so a LAN host cannot redirect a Bearer token
-            // to a public cleartext endpoint.
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(8)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+#[derive(Debug)]
+struct PrivateHttpSafeDnsResolver {
+    require_private_or_mesh: bool,
+}
+
+impl Resolve for PrivateHttpSafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let require_private = self.require_private_or_mesh;
+        Box::pin(async move {
+            if is_blocked_metadata_hostname(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("blocked cloud metadata host '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let clean = host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            let addrs: Vec<SocketAddr> = if let Ok(ip) = clean.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, 0)]
+            } else {
+                let lookup_host = clean.clone();
+                tokio::task::spawn_blocking(move || {
+                    (lookup_host.as_str(), 0u16)
+                        .to_socket_addrs()
+                        .map(|iter| iter.collect::<Vec<_>>())
+                })
+                .await
+                .map_err(|e| {
+                    Box::new(std::io::Error::other(format!("DNS task join error: {e}")))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })?
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for '{host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                if is_disallowed_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("target host '{host}' resolved to disallowed IP '{ip}'"),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                if require_private && !is_private_or_mesh_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "plaintext http:// host '{host}' resolved to non-private IP '{ip}'"
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+fn build_hardened_client(require_private_or_mesh: bool) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        // Never follow redirects automatically so a LAN host cannot redirect a Bearer token
+        // to a public cleartext endpoint or metadata address.
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(PrivateHttpSafeDnsResolver {
+            require_private_or_mesh,
+        }))
+        .pool_max_idle_per_host(8)
+        .build()
+        .map_err(|e| format!("failed to build hardened HTTP client: {e}"))
+}
+
+fn shared_client(is_plaintext_http: bool) -> Result<&'static reqwest::Client, String> {
+    if is_plaintext_http {
+        static HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+        HTTP_CLIENT
+            .get_or_init(|| build_hardened_client(true))
+            .as_ref()
+            .map_err(Clone::clone)
+    } else {
+        static HTTPS_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+        HTTPS_CLIENT
+            .get_or_init(|| build_hardened_client(false))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
 }
 
 #[tauri::command]
@@ -163,6 +267,7 @@ pub async fn mobile_private_http_fetch(
     req: PrivateHttpFetchRequest,
 ) -> Result<PrivateHttpFetchResponse, String> {
     let url = validate_private_http_url(&req.url)?;
+    let is_plaintext_http = url.scheme() == "http";
     let method_str = req
         .method
         .as_deref()
@@ -176,7 +281,8 @@ pub async fn mobile_private_http_fetch(
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(300, MAX_TIMEOUT_MS);
 
-    let mut builder = shared_client()
+    let client = shared_client(is_plaintext_http)?;
+    let mut builder = client
         .request(method, url)
         .timeout(Duration::from_millis(timeout_ms));
 
@@ -192,7 +298,7 @@ pub async fn mobile_private_http_fetch(
         builder = builder.body(body);
     }
 
-    let resp = builder
+    let mut resp = builder
         .send()
         .await
         .map_err(|e| format!("private http fetch failed: {e}"))?;
@@ -204,15 +310,28 @@ pub async fn mobile_private_http_fetch(
         .and_then(|v| v.to_str().ok())
         .map(String::from);
 
-    let bytes = resp
-        .bytes()
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_RESPONSE_BYTES as u64 {
+            return Err(format!(
+                "response exceeded maximum size ({} bytes)",
+                MAX_RESPONSE_BYTES
+            ));
+        }
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("failed reading response body: {e}"))?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(format!(
-            "response exceeded maximum size ({} bytes)",
-            MAX_RESPONSE_BYTES
-        ));
+        .map_err(|e| format!("failed reading response body: {e}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "response exceeded maximum size ({} bytes)",
+                MAX_RESPONSE_BYTES
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let body = String::from_utf8_lossy(&bytes).into_owned();
 
@@ -254,6 +373,10 @@ mod tests {
             "http://172.32.0.1:8420/health",
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254/latest/meta-data",
+            "https://100.100.100.200/latest/meta-data",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@deck.example.com/api",
             "http://[fe80::1]:8420/health",
             "http://0.0.0.0:8420/health",
             "file:///etc/passwd",
