@@ -1,5 +1,20 @@
 # Changelog
 
+## [v0.2.27] - 2026-12-12
+
+### Features
+
+- **canvas**: Added drag-and-drop creation, 10 diagram shapes, arrow styles, hotspots, and drag-to-connect (#143).
+- **collab, canvas**: Added FigJam-style live multiplayer cursors, selection halos, and 3-way canvas merge (#142).
+- **sessions**: Recorded session creation timestamps and ordered the session rail by creation time (#148).
+
+### Fixes
+
+- **ui, updater**: Prevented blank **What's New** modals on Windows by snapshotting open modal notes, bundling a compile-time UI changelog fallback, and preferring embedded release notes over stale local checkouts (#147).
+- **ui**: Showed message syncing state while reconnecting (#150), kept session rail order stable across launches with live draft shimmer (#146), and re-measured note editor block widgets so clicks land on the right line (#141).
+- **server**: Stopped sessions from staying stuck as Working after `Esc` cancels a turn in tmux (#149).
+- **infra, sync**: Added macOS/Windows IP discovery and automatic startup peer publish for Direct Machines and collaboration (#145).
+
 ## [v0.2.26] - 2026-12-12
 
 ### Features
