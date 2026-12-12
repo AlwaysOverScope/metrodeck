@@ -2547,6 +2547,257 @@ def test_29_spec_note_side_click_preserves_scroll(page: Page, h: FlowHarness) ->
     h.assert_no_runtime_errors("spec_note_side_click_preserves_scroll")
 
 
+def test_30_canvas_drag_and_drop_elements(page: Page, h: FlowHarness) -> None:
+    """Users can drag tools directly from the dock onto the canvas and drop sidebar notes/Mermaid text onto the board."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    # Create a dedicated Canvas Board in SpecFlow
+    page.get_by_role("button", name="New Spatial Canvas Board").first.click()
+    modal_input = page.locator(".sf-modal input[type='text']").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("DragDropBoard")
+    page.locator(".sf-modal button[type='submit']").first.click()
+
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+    stage_box = stage.bounding_box()
+    assert stage_box is not None and stage_box["width"] > 500 and stage_box["height"] > 400
+
+    # 1. Drag Sticky Note tool from the bottom dock directly onto the board
+    sticky_btn = page.locator(".sf-canvas-wrap .dock-tool[title='Sticky Note (S)']").first
+    sticky_btn_box = sticky_btn.bounding_box()
+    assert sticky_btn_box is not None
+    page.mouse.move(sticky_btn_box["x"] + sticky_btn_box["width"] * 0.5, sticky_btn_box["y"] + sticky_btn_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(stage_box["x"] + 240, stage_box["y"] + 210, steps=10)
+    expect(stage.locator(".dock-drag-ghost").first).to_be_visible(timeout=3_000)
+    page.mouse.up()
+
+    sticky_ta = stage.locator(".sticky-textarea").first
+    expect(sticky_ta).to_be_visible(timeout=5_000)
+    sticky_ta.fill("Dragged Sticky")
+    page.keyboard.press("Escape")
+    expect(stage.locator(".board-node--sticky", has_text="Dragged Sticky").first).to_be_visible(timeout=5_000)
+
+    # 2. Click Shape tool -> drag a Database shape from the shape subbar directly onto the board
+    shape_btn = page.locator(".sf-canvas-wrap .dock-tool[title='Shape (R)']").first
+    shape_btn.click()
+    db_btn = stage.locator(".board-subbar button[aria-label='Database']").first
+    expect(db_btn).to_be_visible(timeout=5_000)
+    db_btn_box = db_btn.bounding_box()
+    assert db_btn_box is not None
+    page.mouse.move(db_btn_box["x"] + db_btn_box["width"] * 0.5, db_btn_box["y"] + db_btn_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(stage_box["x"] + 540, stage_box["y"] + 210, steps=10)
+    expect(stage.locator(".dock-drag-ghost").first).to_be_visible(timeout=3_000)
+    page.mouse.up()
+    page.keyboard.press("Escape")
+    db_shape = stage.locator(".board-node--shape .shape-shell[data-shape='database']").first
+    expect(db_shape).to_be_visible(timeout=5_000)
+
+    # Convert the selected Database shape in-place to Cloud via the selection bar, then back to Database
+    sel_bar = stage.locator(".board-selection-bar").first
+    expect(sel_bar).to_be_visible(timeout=5_000)
+    sel_bar.get_by_role("button", name="Shape: Cloud").click()
+    expect(stage.locator(".board-node--shape .shape-shell[data-shape='cloud']").first).to_be_visible(timeout=5_000)
+    sel_bar.get_by_role("button", name="Shape: Database").click()
+    expect(db_shape).to_be_visible(timeout=5_000)
+
+    # 3. Drag Mermaid Diagram tool from the bottom dock directly onto the board
+    mmd_btn = page.locator(".sf-canvas-wrap .dock-tool[title='Mermaid Diagram (M)']").first
+    mmd_btn_box = mmd_btn.bounding_box()
+    assert mmd_btn_box is not None
+    page.mouse.move(mmd_btn_box["x"] + mmd_btn_box["width"] * 0.5, mmd_btn_box["y"] + mmd_btn_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(stage_box["x"] + 360, stage_box["y"] + 460, steps=10)
+    expect(stage.locator(".dock-drag-ghost").first).to_be_visible(timeout=3_000)
+    page.mouse.up()
+    expect(stage.locator(".mermaid-node-card .mmd-node-svg svg").first).to_be_visible(timeout=10_000)
+
+    # 4. Drag a sidebar spec note directly onto the canvas board -> creates linked [[Note]] sticky
+    sidebar_note = page.locator(".sf-tree-row--file", has_text="E2E-Obsidian-UX").first
+    expect(sidebar_note).to_be_visible(timeout=5_000)
+    sidebar_note.drag_to(stage, target_position={"x": 700, "y": 420})
+    expect(stage.locator(".board-node--sticky", has_text="[[E2E-Obsidian-UX]]").first).to_be_visible(timeout=5_000)
+
+    # 5. Drop external Mermaid diagram text onto the board -> creates a second rendered Mermaid card
+    stage.evaluate(
+        """(el) => {
+          const rect = el.getBoundingClientRect();
+          const dt = new DataTransfer();
+          dt.setData('text/plain', 'flowchart LR\\n  Alpha --> Beta');
+          const ev = new DragEvent('drop', {
+            bubbles: true,
+            cancelable: true,
+            clientX: rect.left + 720,
+            clientY: rect.top + 220,
+            dataTransfer: dt,
+          });
+          el.dispatchEvent(ev);
+        }"""
+    )
+    expect(stage.locator(".mermaid-node-card")).to_have_count(2, timeout=8_000)
+
+    h.assert_no_runtime_errors("canvas_drag_and_drop_elements")
+
+
+def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> None:
+    """Canvas connectors support forward, reverse, bidirectional, plain-line, anchor hotspots, and draggable endpoints."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    # Create a dedicated clean Canvas Board for connector arrow & hotspot testing
+    page.get_by_role("button", name="New Spatial Canvas Board").first.click()
+    modal_input = page.locator(".sf-modal input[type='text']").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("ArrowHotspotBoard")
+    page.locator(".sf-modal button[type='submit']").first.click()
+
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+    stage_box = stage.bounding_box()
+    assert stage_box is not None and stage_box["width"] > 500 and stage_box["height"] > 400
+
+    # Place a Sticky and a Shape cleanly side-by-side
+    page.locator(".sf-canvas-wrap .dock-tool[title='Sticky Note (S)']").first.click()
+    page.mouse.click(stage_box["x"] + 220, stage_box["y"] + 260)
+    ta = stage.locator(".sticky-textarea").first
+    expect(ta).to_be_visible(timeout=5_000)
+    ta.fill("SourceCard")
+    page.keyboard.press("Escape")
+
+    page.locator(".sf-canvas-wrap .dock-tool[title='Shape (R)']").first.click()
+    stage.locator(".board-subbar button[aria-label='Database']").first.click()
+    page.mouse.click(stage_box["x"] + 560, stage_box["y"] + 260)
+    page.keyboard.press("Escape")
+
+    sticky = stage.locator(".board-node--sticky", has_text="SourceCard").first
+    shape = stage.locator(".board-node--shape").first
+    expect(sticky).to_be_visible(timeout=5_000)
+    expect(shape).to_be_visible(timeout=5_000)
+
+    # 1. Select Connector tool (C) and verify arrow style picker appears in subbar
+    page.locator(".sf-canvas-wrap .dock-tool[title='Connector Arrow (C)']").first.click()
+    subbar = stage.locator(".board-subbar").first
+    expect(subbar).to_be_visible(timeout=5_000)
+    expect(subbar.get_by_role("button", name="Bidirectional arrow")).to_be_visible()
+    expect(subbar.get_by_role("button", name="Plain line (no arrows)")).to_be_visible()
+
+    # 2. Connect Sticky -> Shape (default forward arrow)
+    sticky.click()
+    shape.click()
+    expect(stage.locator(".connector-group")).to_have_count(1, timeout=5_000)
+    conn_group = stage.locator(".connector-group").first
+    conn_path = conn_group.locator(".connector-path").first
+    expect(conn_group).to_have_attribute("data-direction", "forward")
+    expect(conn_group).to_have_attribute("data-from-anchor", "right")
+    expect(conn_group).to_have_attribute("data-to-anchor", "left")
+    assert conn_path.get_attribute("marker-start") is None
+    assert conn_path.get_attribute("marker-end") is not None
+
+    # 3. Switch to Bidirectional via selection bar
+    sel_bar = stage.locator(".board-selection-bar").first
+    expect(sel_bar).to_be_visible(timeout=5_000)
+    sel_bar.get_by_role("button", name="Bidirectional arrow").click()
+    expect(conn_group).to_have_attribute("data-direction", "both")
+    assert conn_path.get_attribute("marker-start") is not None
+    assert conn_path.get_attribute("marker-end") is not None
+
+    # 4. Switch to Reverse arrow via selection bar
+    sel_bar.get_by_role("button", name="Reverse arrow").click()
+    expect(conn_group).to_have_attribute("data-direction", "backward")
+    assert conn_path.get_attribute("marker-start") is not None
+    assert conn_path.get_attribute("marker-end") is None
+
+    # 5. Switch to Plain line (no arrows) via selection bar
+    sel_bar.get_by_role("button", name="Plain line (no arrows)").click()
+    expect(conn_group).to_have_attribute("data-direction", "none")
+    assert conn_path.get_attribute("marker-start") is None
+    assert conn_path.get_attribute("marker-end") is None
+
+    # 6. Right-click connector label pill -> switch back to Forward arrow via context menu
+    stage.locator(".connector-label-pill").first.click(button="right")
+    ctx = stage.locator(".board-context-menu[role='menu']").first
+    expect(ctx).to_be_visible(timeout=5_000)
+    ctx.get_by_role("button", name="Forward arrow").click()
+    expect(ctx).to_be_hidden(timeout=5_000)
+    expect(conn_group).to_have_attribute("data-direction", "forward")
+    assert conn_path.get_attribute("marker-start") is None
+    assert conn_path.get_attribute("marker-end") is not None
+
+    # 7. Drag the selected connector's end handle to Shape's top hotspot -> lands on 'top'
+    end_handle = stage.locator(".connector-endpoint-handle--end").first
+    expect(end_handle).to_be_visible(timeout=5_000)
+    eh_box = end_handle.bounding_box()
+    shape_box = shape.bounding_box()
+    assert eh_box is not None and shape_box is not None
+    page.mouse.move(eh_box["x"] + eh_box["width"] * 0.5, eh_box["y"] + eh_box["height"] * 0.5)
+    page.mouse.down()
+    # Move directly to Shape's top-center hotspot
+    page.mouse.move(shape_box["x"] + shape_box["width"] * 0.5, shape_box["y"], steps=10)
+    page.mouse.up()
+    expect(conn_group).to_have_attribute("data-to-anchor", "top", timeout=5_000)
+
+    # 8. Drag the end handle out onto blank canvas -> detaches freely ('free') and moves arrow tip
+    eh_box2 = end_handle.bounding_box()
+    stage_box = stage.bounding_box()
+    assert eh_box2 is not None and stage_box is not None
+    page.mouse.move(eh_box2["x"] + eh_box2["width"] * 0.5, eh_box2["y"] + eh_box2["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(stage_box["x"] + 680, stage_box["y"] + 80, steps=10)
+    page.mouse.up()
+    expect(conn_group).to_have_attribute("data-to-anchor", "free", timeout=5_000)
+
+    # 9. Select Sticky in Select mode -> drag directly out from its bottom hotspot onto Shape's bottom hotspot
+    sticky.click()
+    sticky_bottom_hs = sticky.locator(".node-hotspot--bottom").first
+    expect(sticky_bottom_hs).to_be_visible(timeout=5_000)
+    hs_box = sticky_bottom_hs.bounding_box()
+    assert hs_box is not None
+    page.mouse.move(hs_box["x"] + hs_box["width"] * 0.5, hs_box["y"] + hs_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(shape_box["x"] + shape_box["width"] * 0.5, shape_box["y"] + shape_box["height"], steps=10)
+    page.mouse.up()
+    expect(stage.locator(".connector-group")).to_have_count(2, timeout=5_000)
+    second_conn = stage.locator(".connector-group").nth(1)
+    expect(second_conn).to_have_attribute("data-from-anchor", "bottom", timeout=5_000)
+    expect(second_conn).to_have_attribute("data-to-anchor", "bottom", timeout=5_000)
+
+    # 10. Connector (C) mode: drag directly from Sticky body center -> Shape body center and release
+    #     -> immediately connects them on mouseup with facing sides (right -> left)!
+    sticky_id = sticky.get_attribute("data-node-id")
+    shape_id = shape.get_attribute("data-node-id")
+    assert sticky_id and shape_id
+    page.locator(".sf-canvas-wrap .dock-tool[title='Connector Arrow (C)']").first.click()
+    sticky_box = sticky.bounding_box()
+    shape_box2 = shape.bounding_box()
+    assert sticky_box is not None and shape_box2 is not None
+    page.mouse.move(sticky_box["x"] + sticky_box["width"] * 0.5, sticky_box["y"] + sticky_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(shape_box2["x"] + shape_box2["width"] * 0.5, shape_box2["y"] + shape_box2["height"] * 0.5, steps=10)
+    page.mouse.up()
+    expect(stage.locator(".connector-group")).to_have_count(3, timeout=5_000)
+    third_conn = stage.locator(".connector-group").nth(2)
+    expect(third_conn).to_have_attribute("data-from-node", sticky_id, timeout=5_000)
+    expect(third_conn).to_have_attribute("data-to-node", shape_id, timeout=5_000)
+    expect(third_conn).to_have_attribute("data-from-anchor", "right", timeout=5_000)
+    expect(third_conn).to_have_attribute("data-to-anchor", "left", timeout=5_000)
+
+    # 11. Connector (C) mode: drag a line from blank canvas onto Shape -> creates free-start arrow on release
+    page.locator(".sf-canvas-wrap .dock-tool[title='Connector Arrow (C)']").first.click()
+    page.mouse.move(stage_box["x"] + 90, stage_box["y"] + 90)
+    page.mouse.down()
+    page.mouse.move(shape_box2["x"] + shape_box2["width"] * 0.5, shape_box2["y"] + shape_box2["height"] * 0.5, steps=10)
+    page.mouse.up()
+    expect(stage.locator(".connector-group")).to_have_count(4, timeout=5_000)
+    fourth_conn = stage.locator(".connector-group").nth(3)
+    expect(fourth_conn).to_have_attribute("data-from-anchor", "free", timeout=5_000)
+    expect(fourth_conn).to_have_attribute("data-to-node", shape_id, timeout=5_000)
+
+    h.assert_no_runtime_errors("canvas_connector_arrow_directions")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -2577,6 +2828,8 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("27_canvas_ux_editing_and_grid", test_27_canvas_ux_editing_and_grid),
     ("28_canvas_snapping_sections_and_backspace", test_28_canvas_snapping_sections_and_backspace),
     ("29_spec_note_side_click_preserves_scroll", test_29_spec_note_side_click_preserves_scroll),
+    ("30_canvas_drag_and_drop_elements", test_30_canvas_drag_and_drop_elements),
+    ("31_canvas_connector_arrow_directions", test_31_canvas_connector_arrow_directions),
 ]
 
 

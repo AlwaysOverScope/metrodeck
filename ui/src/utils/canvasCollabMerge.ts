@@ -35,8 +35,13 @@ export interface CanvasConnectorLike {
   id: string;
   fromId: string;
   toId: string;
+  fromAnchor?: string;
+  toAnchor?: string;
+  fromPoint?: { x: number; y: number } | null;
+  toPoint?: { x: number; y: number } | null;
   label?: string;
   color?: string;
+  direction?: string;
 }
 
 export interface CanvasStrokeLike {
@@ -279,7 +284,11 @@ export function mergeCanvasBoardStates(opts: {
     localList: opts.local.connectors,
     remoteList: opts.remote.connectors,
     preferLocalOnConflict: preferLocal,
-  }).filter((c) => validNodeIds.has(c.fromId) && validNodeIds.has(c.toId));
+  }).filter((c) => {
+    const fromOk = c.fromId ? validNodeIds.has(c.fromId) : Boolean(c.fromPoint);
+    const toOk = c.toId ? validNodeIds.has(c.toId) : Boolean(c.toPoint);
+    return fromOk && toOk;
+  });
 
   const mergedStrokes = mergeCollectionById({
     baseList: opts.base?.strokes,

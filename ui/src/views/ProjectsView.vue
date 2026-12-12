@@ -41,6 +41,7 @@ import {
   flattenVisibleFolderTree,
   isInvalidFolderDropTarget,
 } from '@/utils/folderTree';
+import { METRODECK_ENTRY_MIME } from '@/utils/canvasDrop';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -1167,8 +1168,17 @@ function handleTreeDragStart(entry: NoteTreeEntry, e: DragEvent) {
   draggingPath.value = entry.rel_path;
   draggingKind.value = entry.kind === 'folder' ? 'folder' : 'file';
   if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.effectAllowed = 'copyMove';
     e.dataTransfer.setData('text/plain', entry.rel_path);
+    e.dataTransfer.setData(
+      METRODECK_ENTRY_MIME,
+      JSON.stringify({
+        rel_path: entry.rel_path,
+        name: entry.name,
+        kind: entry.kind,
+        isBoard: entry.rel_path.toLowerCase().endsWith('.board.json'),
+      })
+    );
   }
 }
 
