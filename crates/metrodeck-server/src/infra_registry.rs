@@ -333,6 +333,7 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
         "tailscale",
         "/opt/homebrew/bin/tailscale",
         "/usr/local/bin/tailscale",
+        r"C:\Program Files\Tailscale\tailscale.exe",
         "/mnt/c/Program Files/Tailscale/tailscale.exe",
     ];
     let out = candidates
@@ -345,6 +346,19 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
         })
         .ok_or(());
     let Ok(out) = out else {
+        // On macOS (App Store Tailscale) or Windows without CLI in PATH, fall back to detecting
+        // an active Tailscale CGNAT IPv4 (`100.64.0.0/10`) directly from host network interfaces.
+        if let Some(ts_ip) = detect_host_non_virtual_ipv4s()
+            .into_iter()
+            .find(|ip| is_tailscale_cgnat_ipv4(ip))
+        {
+            return TailscaleSummary {
+                installed: true,
+                active: true,
+                dns_name: None,
+                ip: Some(ts_ip),
+            };
+        }
         return TailscaleSummary::default();
     };
     if !out.status.success() {
@@ -515,27 +529,181 @@ fn state_tls_enabled(state: &AppState) -> bool {
         || env_tls_configured()
 }
 
-pub fn detect_local_endpoints_with_tls(
-    bind_addr: &str,
-    public_url: Option<&str>,
-    tls_enabled: bool,
-) -> Vec<InfraEndpointCandidate> {
-    let port = bind_addr.rsplit(':').next().unwrap_or("8420");
-    let scheme = if tls_enabled { "https" } else { "http" };
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+pub(crate) fn is_tailscale_cgnat_ipv4(ip: &str) -> bool {
+    let Ok(v4) = ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let [a, b, _, _] = v4.octets();
+    a == 100 && (64..=127).contains(&b) && ip.trim() != "100.100.100.200"
+}
 
-    // 1. LAN IPv4 addresses (priority 10) — prefer interface-aware `ip -4 -o addr show scope global`
-    //    so Docker (`docker0`, `br-*`) and libvirt (`virbr*`) bridge gateways are never advertised.
+fn is_macos_ignored_interface(iface: &str) -> bool {
+    let name = iface.trim().to_ascii_lowercase();
+    if is_virtual_bridge_interface(&name) {
+        return true;
+    }
+    const MAC_PREFIXES: &[&str] = &[
+        "lo", "awdl", "llw", "anpi", "bridge", "gif", "stf", "ap", "xhc", "p2p",
+    ];
+    MAC_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Parse macOS/BSD `ifconfig` output and return global non-loopback IPv4 addresses (LAN `en*`
+/// plus WireGuard/Tailscale/NetBird `utun*` CGNAT IPs), excluding virtual/bridge interfaces.
+pub(crate) fn parse_ifconfig_non_virtual_ipv4s(stdout: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut current_iface = String::new();
+    for line in stdout.lines() {
+        if !line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
+            if let Some((iface, _)) = line.split_once(':') {
+                current_iface = iface.trim().to_string();
+            }
+            continue;
+        }
+        if current_iface.is_empty() || is_macos_ignored_interface(&current_iface) {
+            continue;
+        }
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("inet ") else {
+            continue;
+        };
+        let Some(ip) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || is_likely_virtual_bridge_ip(ip) {
+            continue;
+        }
+        if seen.insert(ip.to_string()) {
+            ips.push(ip.to_string());
+        }
+    }
+    ips
+}
+
+/// Parse Windows `ipconfig` output and return global non-loopback IPv4 addresses (LAN + Tailscale),
+/// excluding virtual WSL/Docker/Hyper-V/VMware/VirtualBox switch adapters.
+pub(crate) fn parse_ipconfig_non_virtual_ipv4s(stdout: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut skip_adapter = false;
+    for line in stdout.lines() {
+        if !line.starts_with(char::is_whitespace) && line.trim_end().ends_with(':') {
+            let hdr = line.trim().to_ascii_lowercase();
+            skip_adapter = hdr.contains("vethernet (wsl")
+                || hdr.contains("vethernet (default switch")
+                || hdr.contains("docker")
+                || hdr.contains("vmware")
+                || hdr.contains("virtualbox")
+                || hdr.contains("loopback");
+            continue;
+        }
+        if skip_adapter {
+            continue;
+        }
+        let Some((left, right)) = line.split_once(':') else {
+            continue;
+        };
+        let left_lc = left.to_ascii_lowercase();
+        if !left_lc.contains("ipv4") && !left_lc.contains("ip address") && !left_lc.contains("ip-adres") {
+            continue;
+        }
+        let candidate = right
+            .trim()
+            .split(|c: char| c.is_whitespace() || c == '(')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(v4) = candidate.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        if v4.is_loopback()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || is_likely_virtual_bridge_ip(candidate)
+        {
+            continue;
+        }
+        if seen.insert(candidate.to_string()) {
+            ips.push(candidate.to_string());
+        }
+    }
+    ips
+}
+
+/// Pure-Rust cross-platform default-route IPv4 probe (sends zero packets; works on macOS,
+/// Windows, and Linux even when OS CLI tools are missing from Finder/service PATH).
+pub(crate) fn detect_udp_default_route_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    if sock.connect("1.1.1.1:80").is_err() && sock.connect("8.8.8.8:80").is_err() {
+        return None;
+    }
+    let std::net::IpAddr::V4(v4) = sock.local_addr().ok()?.ip() else {
+        return None;
+    };
+    let s = v4.to_string();
+    if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || is_likely_virtual_bridge_ip(&s) {
+        return None;
+    }
+    Some(s)
+}
+
+/// Cross-platform host non-loopback IPv4 discovery (Linux `ip`/`hostname -I`, macOS/BSD `ifconfig`,
+/// Windows `ipconfig`, plus universal pure-Rust UDP default-route fallback).
+pub(crate) fn detect_host_non_virtual_ipv4s() -> Vec<String> {
     let mut discovered_ips: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    fn push_unique(
+        discovered_ips: &mut Vec<String>,
+        seen: &mut std::collections::HashSet<String>,
+        ip: String,
+    ) {
+        if !ip.is_empty() && seen.insert(ip.clone()) {
+            discovered_ips.push(ip);
+        }
+    }
+
+    // 1. Linux: `ip -4 -o addr show scope global`
     if let Ok(ip_cmd) = std::process::Command::new("ip")
         .args(["-4", "-o", "addr", "show", "scope", "global"])
         .output()
     {
         if ip_cmd.status.success() {
-            discovered_ips = parse_non_virtual_lan_ipv4s(&String::from_utf8_lossy(&ip_cmd.stdout));
+            for ip in parse_non_virtual_lan_ipv4s(&String::from_utf8_lossy(&ip_cmd.stdout)) {
+                push_unique(&mut discovered_ips, &mut seen, ip);
+            }
         }
     }
+
+    // 2. macOS / BSD: `/sbin/ifconfig` or `ifconfig` (discovers Wi-Fi/Ethernet + Tailscale `utun*`)
+    if discovered_ips.is_empty() {
+        let ifcfg = std::process::Command::new("/sbin/ifconfig")
+            .output()
+            .or_else(|_| std::process::Command::new("ifconfig").output());
+        if let Ok(out_cmd) = ifcfg {
+            if out_cmd.status.success() {
+                for ip in parse_ifconfig_non_virtual_ipv4s(&String::from_utf8_lossy(&out_cmd.stdout)) {
+                    push_unique(&mut discovered_ips, &mut seen, ip);
+                }
+            }
+        }
+    }
+
+    // 3. Windows: `ipconfig` (discovers LAN + Tailscale adapters)
+    if discovered_ips.is_empty() {
+        if let Ok(out_cmd) = std::process::Command::new("ipconfig").output() {
+            if out_cmd.status.success() {
+                for ip in parse_ipconfig_non_virtual_ipv4s(&String::from_utf8_lossy(&out_cmd.stdout)) {
+                    push_unique(&mut discovered_ips, &mut seen, ip);
+                }
+            }
+        }
+    }
+
+    // 4. Legacy Linux fallback: `hostname -I`
     if discovered_ips.is_empty() {
         if let Ok(out_cmd) = std::process::Command::new("hostname").arg("-I").output() {
             if out_cmd.status.success() {
@@ -549,16 +717,35 @@ pub fn detect_local_endpoints_with_tls(
                     .filter(|ip| !is_likely_virtual_bridge_ip(ip))
                     .cloned()
                     .collect();
-                discovered_ips = if non_bridge.is_empty() {
-                    raw_ips
-                } else {
-                    non_bridge
-                };
+                for ip in if non_bridge.is_empty() { raw_ips } else { non_bridge } {
+                    push_unique(&mut discovered_ips, &mut seen, ip);
+                }
             }
         }
     }
+
+    // 5. Universal pure-Rust UDP default-route IPv4 fallback (guarantees primary LAN IP on all OSes)
+    if let Some(primary) = detect_udp_default_route_ipv4() {
+        push_unique(&mut discovered_ips, &mut seen, primary);
+    }
+
+    discovered_ips
+}
+
+pub fn detect_local_endpoints_with_tls(
+    bind_addr: &str,
+    public_url: Option<&str>,
+    tls_enabled: bool,
+) -> Vec<InfraEndpointCandidate> {
+    let port = bind_addr.rsplit(':').next().unwrap_or("8420");
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // 1. Cross-platform LAN & mesh IPv4 addresses (Linux `ip`, macOS `ifconfig`, Windows `ipconfig`, UDP fallback)
+    let discovered_ips = detect_host_non_virtual_ipv4s();
     for ip in discovered_ips {
-        let is_tailnet = ip.starts_with("100.");
+        let is_tailnet = is_tailscale_cgnat_ipv4(&ip);
         let url = format!("{scheme}://{ip}:{port}");
         if seen.insert(url.clone()) {
             out.push(InfraEndpointCandidate {
@@ -7796,5 +7983,51 @@ mod tests {
         server_handle.abort();
         clear_resolved_infra_endpoint(&spec.id);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_macos_ifconfig_and_windows_ipconfig_for_lan_and_tailscale_endpoints() {
+        let macos_ifconfig = r#"
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet6 fe80::1%en0 prefixlen 64
+	inet 192.168.1.42 netmask 0xffffff00 broadcast 192.168.1.255
+awdl0: flags=8943<UP,BROADCAST,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1500
+	inet 169.254.10.20 netmask 0xffff0000
+bridge100: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.64.1 netmask 0xffffff00
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+	inet 100.77.12.34 --> 100.77.12.34 netmask 0xffffffff
+"#;
+        let mac_ips = parse_ifconfig_non_virtual_ipv4s(macos_ifconfig);
+        assert_eq!(mac_ips, vec!["192.168.1.42", "100.77.12.34"]);
+
+        let windows_ipconfig = r#"
+Windows IP Configuration
+
+Wireless LAN adapter Wi-Fi:
+   Connection-specific DNS Suffix  . : home.lan
+   IPv4 Address. . . . . . . . . . . : 192.168.1.55(Preferred)
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Default Gateway . . . . . . . . . : 192.168.1.1
+
+Unknown adapter Tailscale:
+   Connection-specific DNS Suffix  . : tailnet.ts.net
+   IPv4 Address. . . . . . . . . . . : 100.88.22.11
+   Subnet Mask . . . . . . . . . . . : 255.192.0.0
+
+Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
+   IPv4 Address. . . . . . . . . . . : 172.25.160.1
+   Subnet Mask . . . . . . . . . . . : 255.255.240.0
+"#;
+        let win_ips = parse_ipconfig_non_virtual_ipv4s(windows_ipconfig);
+        assert_eq!(win_ips, vec!["192.168.1.55", "100.88.22.11"]);
+
+        assert!(is_tailscale_cgnat_ipv4("100.77.12.34"));
+        assert!(is_tailscale_cgnat_ipv4("100.64.0.1"));
+        assert!(!is_tailscale_cgnat_ipv4("100.100.100.200"));
+        assert!(!is_tailscale_cgnat_ipv4("100.1.2.3"));
+        assert!(!is_tailscale_cgnat_ipv4("192.168.1.55"));
     }
 }
