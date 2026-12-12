@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.2.28] - 2026-12-12
+
+### Fixes
+
+- **infra, collab**: Stopped Homelab auto-peer duplication in Machines and fixed automatic same-account collaboration discovery and auth (#151).
+
 ## [v0.2.27] - 2026-12-12
 
 ### Features
