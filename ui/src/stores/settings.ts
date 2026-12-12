@@ -9,6 +9,7 @@ import {
   isValidFileOpenEditor,
   type FileOpenEditorId,
 } from '@/utils/editorLinks';
+import { resolvePersistedCollabEndpointMode } from '@/utils/collabReconcile';
 
 export { FILE_OPEN_EDITOR_OPTIONS, type FileOpenEditorId };
 
@@ -319,6 +320,7 @@ interface PersistedSettings {
   /** Optional WebSocket Realtime Collaboration overlay (live drafts, notes presence, org rooms) */
   collabEnabled?: boolean;
   collabEndpointMode?: CollabEndpointMode;
+  collabAutoModeMigrated?: boolean;
   collabRelayUrl?: string;
   collabDraftSync?: boolean;
   collabNoteLiveSync?: boolean;
@@ -387,6 +389,7 @@ function loadInitialSettings(): PersistedSettings {
     branchReturnServerUrl: null,
     collabEnabled: true,
     collabEndpointMode: 'auto',
+    collabAutoModeMigrated: true,
     collabRelayUrl: '',
     collabDraftSync: true,
     collabNoteLiveSync: true,
@@ -489,12 +492,11 @@ function loadInitialSettings(): PersistedSettings {
         typeof parsed.lastSeenWhatsNewVersion === 'string' ? parsed.lastSeenWhatsNewVersion : null,
       whatsNewOptOut: Boolean(parsed.whatsNewOptOut),
       collabEnabled: parsed.collabEnabled !== false,
-      collabEndpointMode:
-        parsed.collabEndpointMode === 'relay'
-          ? 'relay'
-          : parsed.collabEndpointMode === 'daemon'
-            ? 'daemon'
-            : 'auto',
+      collabEndpointMode: resolvePersistedCollabEndpointMode(
+        parsed.collabEndpointMode,
+        parsed.collabAutoModeMigrated
+      ),
+      collabAutoModeMigrated: parsed.collabAutoModeMigrated === true,
       collabRelayUrl: typeof parsed.collabRelayUrl === 'string' ? parsed.collabRelayUrl.trim() : '',
       collabDraftSync: parsed.collabDraftSync !== false,
       collabNoteLiveSync: parsed.collabNoteLiveSync !== false,
@@ -547,7 +549,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const activeBranchMode = ref<string | null>(initial.activeBranchMode ?? null);
   const branchReturnServerUrl = ref<string | null>(initial.branchReturnServerUrl ?? null);
   const collabEnabled = ref<boolean>(initial.collabEnabled !== false);
-  const collabEndpointMode = ref<CollabEndpointMode>(initial.collabEndpointMode ?? 'daemon');
+  const collabEndpointMode = ref<CollabEndpointMode>(initial.collabEndpointMode ?? 'auto');
   const collabRelayUrl = ref<string>(initial.collabRelayUrl ?? '');
   const collabDraftSync = ref<boolean>(initial.collabDraftSync !== false);
   const collabNoteLiveSync = ref<boolean>(initial.collabNoteLiveSync !== false);
@@ -706,6 +708,7 @@ export const useSettingsStore = defineStore('settings', () => {
         branchReturnServerUrl: branchReturnServerUrl.value,
         collabEnabled: collabEnabled.value,
         collabEndpointMode: collabEndpointMode.value,
+        collabAutoModeMigrated: true,
         collabRelayUrl: collabRelayUrl.value,
         collabDraftSync: collabDraftSync.value,
         collabNoteLiveSync: collabNoteLiveSync.value,
@@ -714,6 +717,10 @@ export const useSettingsStore = defineStore('settings', () => {
     } catch {
       // ignore storage failure
     }
+  }
+
+  if (initial.collabAutoModeMigrated !== true) {
+    persist();
   }
 
   applyTheme(theme.value, themePreset.value);

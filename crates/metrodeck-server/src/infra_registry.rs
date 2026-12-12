@@ -1167,6 +1167,152 @@ fn select_primary_hosted_url(
         .unwrap_or_else(|| "http://127.0.0.1:8420".into())
 }
 
+fn extract_non_loopback_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        parsed.host_str().map(|s| s.to_string())
+    } else {
+        // Handle bare `user@host`, `user@host:port`, `host:port`, or `[ipv6]:port`
+        let after_at = trimmed.rsplit_once('@').map(|(_, h)| h).unwrap_or(trimmed);
+        let before_path = after_at.split('/').next().unwrap_or(after_at).trim();
+        if before_path.starts_with('[') {
+            before_path
+                .strip_prefix('[')
+                .and_then(|s| s.split(']').next())
+                .map(|s| s.to_string())
+        } else if before_path.matches(':').count() == 1 {
+            before_path.split(':').next().map(|s| s.to_string())
+        } else {
+            Some(before_path.to_string())
+        }
+    }?;
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean == "localhost"
+        || clean == "127.0.0.1"
+        || clean == "::1"
+        || clean == "0.0.0.0"
+        || clean == "::"
+        || clean.starts_with("127.")
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+fn delete_and_tombstone_managed_infra(state: &AppState, infra_id: &str) -> bool {
+    if state.store.get_managed_infra(infra_id).is_err() {
+        return false;
+    }
+    let _ = state.store.delete_managed_infra(infra_id);
+    let mut tombstones = state
+        .store
+        .get_system_setting::<std::collections::BTreeMap<String, chrono::DateTime<Utc>>>(
+            "sync_tombstones",
+        )
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    tombstones.insert(infra_id.to_string(), Utc::now());
+    let _ = state
+        .store
+        .set_system_setting("sync_tombstones", &tombstones);
+    true
+}
+
+/// Returns an existing explicitly registered (non-`auto_hosted_peer`) `ManagedInfraSpec` that
+/// already represents *this* machine (e.g. a `ControlPlane` `"Homelab"` record sharing this
+/// server's LAN/Tailscale/public IP or hostname). When present, we must NOT create a duplicate
+/// `host-<hostname>-<8hex>` auto-peer record that would shadow `"Homelab"` in session grouping.
+pub(crate) fn find_existing_explicit_self_infra(
+    state: &AppState,
+    machine_id: &str,
+    shareable_endpoints: &[InfraEndpointCandidate],
+    public_url: Option<&str>,
+) -> Option<ManagedInfraSpec> {
+    let mut local_hosts = std::collections::HashSet::new();
+    for ep in shareable_endpoints {
+        if let Some(h) = extract_non_loopback_host(&ep.url) {
+            local_hosts.insert(h);
+        }
+    }
+    if let Some(pub_url) = public_url {
+        if let Some(h) = extract_non_loopback_host(pub_url) {
+            local_hosts.insert(h);
+        }
+    }
+    if local_hosts.is_empty() {
+        return None;
+    }
+
+    let infras = state.store.list_managed_infras().ok()?;
+    let mut best: Option<(u8, ManagedInfraSpec)> = None;
+    for inf in infras {
+        if inf.id == "local-pc" || inf.id == machine_id || inf.mode == ManagedInfraMode::LocalHosted
+        {
+            continue;
+        }
+        let is_auto_peer = inf
+            .metadata
+            .get("auto_hosted_peer")
+            .map(String::as_str)
+            == Some("true")
+            || inf.tags.iter().any(|t| t == "auto_peer");
+        if is_auto_peer {
+            continue;
+        }
+
+        let mut candidate_hosts = Vec::new();
+        if let Some(h) = extract_non_loopback_host(&inf.endpoint) {
+            candidate_hosts.push(h);
+        }
+        for ep in &inf.endpoints {
+            if let Some(h) = extract_non_loopback_host(&ep.url) {
+                candidate_hosts.push(h);
+            }
+        }
+        for key in ["daemon_endpoint", "public_url", "tailscale_dns"] {
+            if let Some(val) = inf.metadata.get(key) {
+                if let Some(h) = extract_non_loopback_host(val) {
+                    candidate_hosts.push(h);
+                }
+            }
+        }
+        if let Some(list) = inf.metadata.get("daemon_endpoints") {
+            for part in list.split([',', ';', '\n']) {
+                if let Some(h) = extract_non_loopback_host(part) {
+                    candidate_hosts.push(h);
+                }
+            }
+        }
+        if let Some(ref ssh) = inf.ssh_target {
+            if let Some(h) = extract_non_loopback_host(ssh) {
+                candidate_hosts.push(h);
+            }
+        }
+
+        if candidate_hosts.iter().any(|h| local_hosts.contains(h)) {
+            let rank = if inf.mode == ManagedInfraMode::ControlPlane {
+                0
+            } else {
+                1
+            };
+            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                best = Some((rank, inf));
+            }
+        }
+    }
+    best.map(|(_, inf)| inf)
+}
+
 /// Keep both the local-only `"local-pc"` alias AND this machine's unique shareable peer record
 /// (`host-<machine_id>`) up to date in SQLite so other same-account machines automatically see this
 /// computer in Direct Machines and auto-elect it for realtime collaboration.
@@ -1185,21 +1331,7 @@ pub fn upsert_local_hosted_infra_records(
     if !cfg.enabled {
         // Remove our shareable peer record and tombstone it so peers stop targeting a machine
         // whose owner explicitly turned off hosting.
-        if state.store.get_managed_infra(&machine_id).is_ok() {
-            let _ = state.store.delete_managed_infra(&machine_id);
-            let mut tombstones = state
-                .store
-                .get_system_setting::<std::collections::BTreeMap<String, chrono::DateTime<Utc>>>(
-                    "sync_tombstones",
-                )
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            tombstones.insert(machine_id.clone(), Utc::now());
-            let _ = state
-                .store
-                .set_system_setting("sync_tombstones", &tombstones);
-        }
+        let _ = delete_and_tombstone_managed_infra(state, &machine_id);
         return (machine_id, endpoints, primary_url);
     }
 
@@ -1251,6 +1383,35 @@ pub fn upsert_local_hosted_infra_records(
         .collect();
     if !shareable_endpoints.is_empty() {
         let shareable_primary = select_primary_hosted_url(cfg, &shareable_endpoints);
+        // If this machine is ALREADY registered as an explicit / ControlPlane infra (e.g.
+        // `"Homelab"`), do NOT create a duplicate `host-<hostname>-<hex>` peer record that would
+        // shadow its friendly name in session grouping and Direct Machines. Instead, delete and
+        // tombstone any stale duplicate `machine_id` record and advertise this daemon's `:8420`
+        // URL on the explicit ControlPlane record if missing.
+        if let Some(mut explicit_self) = find_existing_explicit_self_infra(
+            state,
+            &machine_id,
+            &shareable_endpoints,
+            cfg.public_url.as_deref(),
+        ) {
+            let _ = delete_and_tombstone_managed_infra(state, &machine_id);
+            if explicit_self.mode == ManagedInfraMode::ControlPlane
+                && explicit_self
+                    .metadata
+                    .get("daemon_endpoint")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                explicit_self
+                    .metadata
+                    .insert("daemon_endpoint".into(), shareable_primary);
+                explicit_self.updated_at = now;
+                let _ = state.store.upsert_managed_infra(explicit_self);
+            }
+            return (machine_id, endpoints, primary_url);
+        }
+
         let existing_peer = state.store.get_managed_infra(&machine_id).ok();
         let mut metadata = existing_peer
             .as_ref()
@@ -1373,11 +1534,13 @@ pub fn ensure_auto_local_hosting_for_account(state: &AppState) -> bool {
     let machine_id = get_or_create_local_machine_infra_id(state);
     let had_peer_record = state.store.get_managed_infra(&machine_id).is_ok();
     let _ = upsert_local_hosted_infra_records(state, &cfg);
+    let has_peer_record = state.store.get_managed_infra(&machine_id).is_ok();
+    let peer_record_changed = had_peer_record != has_peer_record;
     state.peer_listener.reconcile(state);
-    if changed || !had_peer_record {
+    if changed || peer_record_changed {
         crate::storage_sync::mark_storage_dirty("local_infra_auto_host");
     }
-    changed || !had_peer_record
+    changed || peer_record_changed
 }
 
 #[derive(Debug, Deserialize)]
@@ -8029,5 +8192,136 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
         assert!(!is_tailscale_cgnat_ipv4("100.100.100.200"));
         assert!(!is_tailscale_cgnat_ipv4("100.1.2.3"));
         assert!(!is_tailscale_cgnat_ipv4("192.168.1.55"));
+    }
+
+    #[test]
+    fn upsert_local_hosted_skips_and_tombstones_duplicate_peer_when_explicit_homelab_exists() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-homelab-dedup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut app_cfg = crate::state::AppConfig::default();
+        app_cfg.credentials_dir = tmp.join("creds");
+        app_cfg.workspaces_dir = tmp.join("ws");
+        app_cfg.enable_local_agent_exec = false;
+        let state = AppState::new(app_cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = Utc::now();
+        let machine_id = get_or_create_local_machine_infra_id(&state);
+
+        // 1. Seed an explicit ControlPlane "Homelab" infra matching this host's public URL on :8430
+        let homelab = ManagedInfraSpec {
+            id: "homelab-5ee2ef81".into(),
+            name: "Homelab".into(),
+            mode: ManagedInfraMode::ControlPlane,
+            endpoint: "https://homelab.example.com:8430".into(),
+            endpoints: vec![InfraEndpointCandidate {
+                kind: InfraEndpointKind::Public,
+                url: "https://homelab.example.com:8430".into(),
+                priority: 10,
+            }],
+            connectivity: InfraConnectivityMode::default(),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into(), "tmux".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.2.27".into()),
+            last_seen_at: Some(now),
+            setup_state: Some(InfraSetupState::Ready),
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(homelab).unwrap();
+
+        // 2. Seed a pre-existing stale duplicate auto-hosted peer record (`host-sorrerserver-...`)
+        let mut stale_meta = std::collections::BTreeMap::new();
+        stale_meta.insert("auto_hosted_peer".into(), "true".into());
+        let stale_dup = ManagedInfraSpec {
+            id: machine_id.clone(),
+            name: "sorrerserver".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "https://homelab.example.com:8420".into(),
+            endpoints: vec![InfraEndpointCandidate {
+                kind: InfraEndpointKind::Public,
+                url: "https://homelab.example.com:8420".into(),
+                priority: 10,
+            }],
+            connectivity: InfraConnectivityMode::default(),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into(), "tmux".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.2.27".into()),
+            last_seen_at: Some(now),
+            setup_state: Some(InfraSetupState::Ready),
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec!["desktop".into(), "auto_peer".into()],
+            metadata: stale_meta,
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(stale_dup).unwrap();
+
+        let local_cfg = LocalHostInfraConfig {
+            enabled: true,
+            auth_mode: InfraAuthMode::Oidc,
+            public_url: Some("https://homelab.example.com:8420".into()),
+            ..LocalHostInfraConfig::default()
+        };
+
+        // 3. Reconciling local hosted infra records MUST delete & tombstone the duplicate peer,
+        //    never recreate it, and advertise `daemon_endpoint` on the explicit Homelab record.
+        let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
+        assert!(
+            state.store.get_managed_infra(&machine_id).is_err(),
+            "stale duplicate auto_hosted_peer record must be deleted when explicit Homelab exists"
+        );
+        let tombstones = state
+            .store
+            .get_system_setting::<std::collections::BTreeMap<String, chrono::DateTime<Utc>>>(
+                "sync_tombstones",
+            )
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            tombstones.contains_key(&machine_id),
+            "deleted duplicate peer must be tombstoned so Mac/PC/cloud sync prune it"
+        );
+        let updated_homelab = state.store.get_managed_infra("homelab-5ee2ef81").unwrap();
+        assert_eq!(updated_homelab.name, "Homelab");
+        assert_eq!(
+            updated_homelab
+                .metadata
+                .get("daemon_endpoint")
+                .map(String::as_str),
+            Some("https://homelab.example.com:8420")
+        );
+
+        // 4. Subsequent runs remain idempotent and never recreate the duplicate peer.
+        let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
+        assert!(state.store.get_managed_infra(&machine_id).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

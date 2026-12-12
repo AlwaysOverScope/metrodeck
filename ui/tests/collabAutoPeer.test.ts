@@ -195,3 +195,55 @@ test('buildCollabWsUrl supports auto mode with resolved peer URL and safe token 
     'wss://workstation.tailnet.ts.net:8420/api/v1/collab/ws?token=eyJ.google-id-token'
   );
 });
+
+test('Tier-0 Homelab control_plane derives companion :8420 daemon URLs from :8430 endpoints and deduplicates auto_hosted_peer', async () => {
+  const infras: AutoCollabInfraLike[] = [
+    {
+      id: 'host-sorrerserver-deadbeef',
+      name: 'sorrerserver',
+      mode: 'host_node',
+      endpoint: 'http://100.64.0.10:8420',
+      endpoints: [
+        { kind: 'tailscale', url: 'http://100.64.0.10:8420' },
+        { kind: 'lan', url: 'http://192.168.1.50:8420' },
+      ],
+      metadata: { auto_hosted_peer: 'true' },
+      auth_mode: 'oidc',
+    },
+    {
+      id: 'homelab-5ee2ef81',
+      name: 'Homelab',
+      mode: 'control_plane',
+      endpoint: 'http://100.64.0.10:8430',
+      endpoints: [
+        { kind: 'tailscale', url: 'http://100.64.0.10:8430' },
+        { kind: 'lan', url: 'http://192.168.1.50:8430' },
+      ],
+      auth_mode: 'oidc',
+    },
+  ];
+
+  const cands = buildAutoCollabCandidates({
+    managedInfras: infras,
+    syncedDevices: [],
+    localInfra: { detected_urls: ['http://100.64.0.99:8420'] },
+    selfClientId: 'mac-1',
+  });
+
+  // Homelab is Tier 0 with derived :8420 URLs ahead of :8430, and duplicate sorrerserver is deduplicated!
+  assert.equal(cands.length, 1);
+  assert.equal(cands[0].id, 'infra:homelab-5ee2ef81');
+  assert.equal(cands[0].tier, 0);
+  assert.equal(cands[0].urls[0], 'http://100.64.0.10:8420');
+  assert.ok(cands[0].urls.includes('http://192.168.1.50:8420'));
+
+  // Probe returns false for :8430 (ae-infra) and true for :8420 (metrodeck-daemon) -> elects Homelab!
+  const elected = await electAutoCollabHub({
+    serverUrl: 'http://127.0.0.1:8420',
+    candidates: cands,
+    probeDaemonUrl: async (url) => url.endsWith(':8420'),
+  });
+  assert.equal(elected.source, 'auto_peer');
+  assert.equal(elected.hubLabel, 'Homelab');
+  assert.equal(elected.targetUrl, 'http://100.64.0.10:8420');
+});

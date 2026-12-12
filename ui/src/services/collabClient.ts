@@ -306,7 +306,7 @@ export class RealtimeCollabClient {
 
     if (
       mode !== 'relay' &&
-      authToken.trim() &&
+      (authToken.trim() || !isTargetingLocalServer) &&
       isSafeBearerEndpoint(effectiveBase) &&
       this.opts.mintWsTicket
     ) {
@@ -730,7 +730,12 @@ export class RealtimeCollabClient {
           this.clearTimers();
           this.closeSocket();
           this.setState('unavailable', msg || 'Disabled on daemon');
-        } else if (code === 'unauthorized' || code === 'auth_expired' || code === 'forbidden') {
+        } else if (
+          code === 'unauthorized' ||
+          code === 'auth_expired' ||
+          code === 'session_expired' ||
+          code === 'forbidden'
+        ) {
           this.handleAuthFailure(msg || 'Authentication required for realtime collaboration');
         }
       }

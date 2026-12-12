@@ -5,6 +5,7 @@ export interface ConnectedInfraMatchInput {
   lastConnectedServerUrl?: string;
   lastConnectedInfraId?: string | null;
   localInfraNodeName?: string | null;
+  localInfraUrls?: string[];
   managedInfras: ManagedInfraSpec[];
   infraLiveEndpoints: Record<string, { url: string; online: boolean }>;
   isLocalhost: (url: string) => boolean;
@@ -19,10 +20,68 @@ function normalizeUrl(url?: string | null): string {
 function extractHost(url: string): string {
   if (!url) return '';
   try {
-    return new URL(url).hostname.toLowerCase();
+    return new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   } catch {
     return '';
   }
+}
+
+export function isAutoHostedPeerInfra(
+  m: Pick<ManagedInfraSpec, 'mode' | 'metadata' | 'tags'>
+): boolean {
+  return (
+    m.mode === 'local_hosted' ||
+    m.metadata?.auto_hosted_peer === 'true' ||
+    Boolean(m.tags?.includes('auto_peer'))
+  );
+}
+
+/**
+ * Ranks managed infras so explicit / `control_plane` servers (e.g. `"Homelab"`) ALWAYS take
+ * precedence over auto-generated desktop `auto_hosted_peer` records (e.g. `host-sorrerserver-*`)
+ * whenever both share a LAN, Tailscale, or public IP/hostname.
+ */
+export function rankManagedInfrasForMatching(
+  infras: ReadonlyArray<ManagedInfraSpec>
+): ManagedInfraSpec[] {
+  const rank = (m: ManagedInfraSpec): number => {
+    const autoPeer = isAutoHostedPeerInfra(m);
+    if (m.mode === 'control_plane' && !autoPeer) return 0;
+    if (!autoPeer) return 1;
+    return 2;
+  };
+  return [...infras].sort((a, b) => rank(a) - rank(b));
+}
+
+function collectInfraUrls(
+  m: ManagedInfraSpec,
+  infraLiveEndpoints: Record<string, { url: string; online: boolean }>
+): string[] {
+  return [
+    m.endpoint,
+    ...(m.endpoints ?? []).map((e) => e.url),
+    m.metadata?.daemon_endpoint ?? '',
+    ...(m.metadata?.daemon_endpoints ? m.metadata.daemon_endpoints.split(/[,;\n]+/) : []),
+    infraLiveEndpoints[m.id]?.url ?? '',
+  ]
+    .map(normalizeUrl)
+    .filter(Boolean);
+}
+
+function matchesTargetUrls(
+  m: ManagedInfraSpec,
+  targetUrls: string[],
+  infraLiveEndpoints: Record<string, { url: string; online: boolean }>
+): boolean {
+  const mUrls = collectInfraUrls(m, infraLiveEndpoints);
+  if (mUrls.length === 0) return false;
+  const mHosts = new Set(mUrls.map(extractHost).filter(Boolean));
+  for (const targetUrl of targetUrls) {
+    if (mUrls.includes(targetUrl)) return true;
+    const targetHost = extractHost(targetUrl);
+    if (targetHost && mHosts.has(targetHost)) return true;
+  }
+  return false;
 }
 
 /**
@@ -33,12 +92,34 @@ function extractHost(url: string): string {
 export function resolveConnectedRemoteInfra(
   input: ConnectedInfraMatchInput
 ): ManagedInfraSpec | null {
-  const candidates = input.managedInfras.filter((m) => m.id !== 'local-pc');
+  const candidates = rankManagedInfrasForMatching(
+    input.managedInfras.filter((m) => m.id !== 'local-pc')
+  );
   if (candidates.length === 0) return null;
 
+  const explicitCandidates = candidates.filter((m) => !isAutoHostedPeerInfra(m));
   const activeUrl = normalizeUrl(input.serverUrl);
   const isLiveLocalhost =
     input.isOffline === false && Boolean(activeUrl) && input.isLocalhost(activeUrl);
+
+  const localRemoteUrls = (input.localInfraUrls ?? [])
+    .map(normalizeUrl)
+    .filter((u) => Boolean(u) && !input.isLocalhost(u));
+
+  const upgradeAutoPeerToExplicit = (matched: ManagedInfraSpec): ManagedInfraSpec => {
+    if (!isAutoHostedPeerInfra(matched) || explicitCandidates.length === 0) {
+      return matched;
+    }
+    const overlapUrls = [
+      ...collectInfraUrls(matched, input.infraLiveEndpoints).filter((u) => !input.isLocalhost(u)),
+      ...localRemoteUrls,
+    ];
+    if (overlapUrls.length === 0) return matched;
+    const explicit = explicitCandidates.find((m) =>
+      matchesTargetUrls(m, overlapUrls, input.infraLiveEndpoints)
+    );
+    return explicit ?? matched;
+  };
 
   if (!isLiveLocalhost) {
     const urlCandidates = [
@@ -47,29 +128,27 @@ export function resolveConnectedRemoteInfra(
     ].filter((u) => Boolean(u) && !input.isLocalhost(u));
 
     // 1. Exact URL or hostname match against active or last-connected remote daemon URL
+    //    (ranked so explicit / control_plane "Homelab" always wins over duplicate auto_hosted_peer)
     for (const targetUrl of urlCandidates) {
-      const targetHost = extractHost(targetUrl);
-      const byUrl = candidates.find((m) => {
-        const mUrls = [
-          m.endpoint,
-          ...(m.endpoints ?? []).map((e) => e.url),
-          input.infraLiveEndpoints[m.id]?.url ?? '',
-        ]
-          .map(normalizeUrl)
-          .filter(Boolean);
-        if (mUrls.includes(targetUrl)) return true;
-        if (targetHost) {
-          return mUrls.some((u) => extractHost(u) === targetHost);
-        }
-        return false;
-      });
-      if (byUrl) return byUrl;
+      const byUrl = candidates.find((m) =>
+        matchesTargetUrls(m, [targetUrl], input.infraLiveEndpoints)
+      );
+      if (byUrl) return upgradeAutoPeerToExplicit(byUrl);
+    }
+
+    // 1b. Bridge via the connected daemon's own reported LAN/Tailscale/public URLs (e.g. client
+    //     connected over a reverse-proxy domain or Tailscale MagicDNS while Homelab stores LAN IP)
+    if (localRemoteUrls.length > 0) {
+      const byLocalRemote = candidates.find((m) =>
+        matchesTargetUrls(m, localRemoteUrls, input.infraLiveEndpoints)
+      );
+      if (byLocalRemote) return upgradeAutoPeerToExplicit(byLocalRemote);
     }
 
     // 2. Last known connected infra ID persisted in WorkspaceOfflineSnapshot
     if (input.lastConnectedInfraId && input.lastConnectedInfraId !== 'local-pc') {
       const byId = candidates.find((m) => m.id === input.lastConnectedInfraId);
-      if (byId) return byId;
+      if (byId) return upgradeAutoPeerToExplicit(byId);
     }
   }
 
@@ -77,7 +156,7 @@ export function resolveConnectedRemoteInfra(
   const localName = input.localInfraNodeName?.trim().toLowerCase();
   if (localName) {
     const byName = candidates.find((m) => m.name.trim().toLowerCase() === localName);
-    if (byName) return byName;
+    if (byName) return upgradeAutoPeerToExplicit(byName);
   }
 
   return null;
