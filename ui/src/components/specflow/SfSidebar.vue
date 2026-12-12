@@ -17,6 +17,7 @@ import {
   isInvalidFolderDropTarget,
   type FolderTreeNode,
 } from '@/utils/folderTree';
+import { METRODECK_ENTRY_MIME } from '@/utils/canvasDrop';
 
 const props = defineProps<{
   mode: 'specs' | 'agents';
@@ -223,8 +224,17 @@ function onDragStartEntry(entry: NoteTreeEntry, ev: DragEvent) {
   draggingSpecPath.value = entry.rel_path;
   draggingKind.value = entry.kind === 'folder' ? 'folder' : 'file';
   if (ev.dataTransfer) {
-    ev.dataTransfer.effectAllowed = 'move';
+    ev.dataTransfer.effectAllowed = 'copyMove';
     ev.dataTransfer.setData('text/plain', entry.rel_path);
+    ev.dataTransfer.setData(
+      METRODECK_ENTRY_MIME,
+      JSON.stringify({
+        rel_path: entry.rel_path,
+        name: entry.name,
+        kind: entry.kind,
+        isBoard: sf.isBoardPath(entry.rel_path),
+      })
+    );
   }
 }
 
