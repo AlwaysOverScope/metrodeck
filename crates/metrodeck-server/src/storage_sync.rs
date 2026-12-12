@@ -559,6 +559,12 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
                     }
                     if let Some(local) = local_infras.get(&spec.id) {
                         spec.compute_policy = local.compute_policy.clone();
+                        // Health is per-device network reachability, never clobber a locally
+                        // reachable machine with another device's stale `offline` state.
+                        spec.health = local.health;
+                        if local.last_seen_at > spec.last_seen_at {
+                            spec.last_seen_at = local.last_seen_at;
+                        }
                         if infra_endpoint_origin_changed(local, &spec) {
                             crate::infra_registry::delete_infra_token(state, &spec.id);
                         }
@@ -566,6 +572,8 @@ pub fn restore_portable_tree(state: &AppState, src_dir: &Path) -> Result<(usize,
                         spec.compute_policy.allow_direct_ssh = false;
                         spec.compute_policy.allow_container_network = false;
                     }
+                    spec.endpoints =
+                        crate::infra_registry::prune_virtual_bridge_candidates(spec.endpoints);
                     spec.has_credentials =
                         crate::infra_registry::load_infra_token(state, &spec.id).is_some();
                     let _ = state.store.upsert_managed_infra(spec);
@@ -1137,6 +1145,12 @@ fn merge_remote_sync_bundle_metadata(
                 // allow_direct_ssh, allow_container_network) so a remote sync bundle can never
                 // disengage the local Kill Switch or widen compute execution privileges.
                 infra.compute_policy = local.compute_policy.clone();
+                // Health is strictly per-device network reachability — never let another device's
+                // cloud bundle downgrade this daemon's live health state to `Offline`.
+                infra.health = local.health;
+                if local.last_seen_at > infra.last_seen_at {
+                    infra.last_seen_at = local.last_seen_at;
+                }
                 // Wipe local vaulted infra token if the endpoint origin changed so credentials
                 // cannot be redirected to a different host/scheme/port.
                 if infra_endpoint_origin_changed(local, &infra) {
@@ -1151,6 +1165,8 @@ fn merge_remote_sync_bundle_metadata(
                 infra.compute_policy.allow_direct_ssh = false;
                 infra.compute_policy.allow_container_network = false;
             }
+            infra.endpoints =
+                crate::infra_registry::prune_virtual_bridge_candidates(infra.endpoints);
             infra.has_credentials =
                 crate::infra_registry::resolve_infra_auth_token(state, &infra).is_some();
             if state.store.upsert_managed_infra(infra).is_ok() {
@@ -3515,6 +3531,111 @@ mod tests {
                 .last_sync_status
                 .as_deref()
                 .is_some_and(is_google_drive_session_expired_error)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_remote_bundle_preserves_local_infra_health_and_prunes_bridge_ips() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-sync-health-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            enable_local_agent_exec: false,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let t0 = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let t1 = chrono::Utc::now();
+        let local_infra = metrodeck_protocol::ManagedInfraSpec {
+            id: "homelab-local-health".into(),
+            name: "homelab".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
+            endpoint: "http://192.168.50.95:8430".into(),
+            endpoints: vec![metrodeck_protocol::InfraEndpointCandidate {
+                kind: metrodeck_protocol::InfraEndpointKind::Lan,
+                url: "http://192.168.50.95:8430".into(),
+                priority: 10,
+            }],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into()],
+            has_credentials: false,
+            health: metrodeck_protocol::HealthState::Healthy,
+            version: Some("0.2.24".into()),
+            last_seen_at: Some(t1),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: t0,
+            updated_at: t0,
+        };
+        state.store.upsert_managed_infra(local_infra.clone()).unwrap();
+
+        // Another device uploads a newer bundle where homelab was unreachable (Offline)
+        // and polluted with Docker bridge IPs.
+        let mut remote_infra = local_infra;
+        remote_infra.health = metrodeck_protocol::HealthState::Offline;
+        remote_infra.last_seen_at = Some(t0);
+        remote_infra.updated_at = t1 + chrono::Duration::seconds(30);
+        remote_infra.endpoints.push(metrodeck_protocol::InfraEndpointCandidate {
+            kind: metrodeck_protocol::InfraEndpointKind::Lan,
+            url: "http://172.17.0.1:8430".into(),
+            priority: 10,
+        });
+        remote_infra.endpoints.push(metrodeck_protocol::InfraEndpointCandidate {
+            kind: metrodeck_protocol::InfraEndpointKind::Tailscale,
+            url: "http://100.70.189.55:8430".into(),
+            priority: 20,
+        });
+
+        let bundle = metrodeck_protocol::SetupSyncBundle {
+            schema_version: metrodeck_protocol::SETUP_BUNDLE_SCHEMA_VERSION,
+            app_version: None,
+            profile: crate::account_sync::get_or_init_profile(&state),
+            projects: vec![],
+            managed_infras: vec![remote_infra],
+            tasks: vec![],
+            extensions: vec![],
+            notes: Default::default(),
+            note_meta: Default::default(),
+            note_tombstones: Default::default(),
+            secrets: vec![],
+            integrations: vec![],
+            tombstones: Default::default(),
+            exported_at: chrono::Utc::now(),
+        };
+
+        let _ = merge_remote_sync_bundle(&state, bundle);
+        let merged = state.store.get_managed_infra("homelab-local-health").unwrap();
+        assert_eq!(
+            merged.health,
+            metrodeck_protocol::HealthState::Healthy,
+            "remote bundle's offline health must NOT overwrite locally healthy infra"
+        );
+        assert!(
+            !merged.endpoints.iter().any(|e| e.url.contains("172.17.0.1")),
+            "virtual bridge IP must be pruned on bundle merge"
+        );
+        assert!(
+            merged.endpoints.iter().any(|e| e.url.contains("100.70.189.55")),
+            "legitimate Tailscale endpoint must still be merged"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
