@@ -111,25 +111,67 @@ test('the comparator is antisymmetric, so sort order cannot depend on input orde
  * still within a session and shuffled between launches.
  */
 
-test('the seed order is by name', () => {
+const T1 = '2026-01-01T10:00:00Z';
+const T2 = '2026-01-02T10:00:00Z';
+const T3 = '2026-01-03T10:00:00Z';
+
+test('the seed order is oldest-created first', () => {
   const sorted = [
-    { key: 'agent:3', label: 'zeta' },
-    { key: 'agent:1', label: 'alpha' },
-    { key: 'agent:2', label: 'mid' },
+    { key: 'agent:c', label: 'zeta', createdAt: T3 },
+    { key: 'agent:a', label: 'alpha', createdAt: T1 },
+    { key: 'agent:b', label: 'mid', createdAt: T2 },
   ].sort(compareSessionSeed);
-  assert.deepEqual(sorted.map((s) => s.label), ['alpha', 'mid', 'zeta']);
+  assert.deepEqual(sorted.map((s) => s.key), ['agent:a', 'agent:b', 'agent:c']);
+});
+
+test('creation order wins over the name', () => {
+  // The whole point of adding the field: a rail in creation order, not alphabetical.
+  const sorted = [
+    { key: 'agent:a', label: 'zzz oldest', createdAt: T1 },
+    { key: 'agent:b', label: 'aaa newest', createdAt: T2 },
+  ].sort(compareSessionSeed);
+  assert.deepEqual(sorted.map((s) => s.key), ['agent:a', 'agent:b']);
 });
 
 test('the same set seeds identically whatever order it arrives in', () => {
   // The actual bug: the API order varies between launches, so the seed must not depend on it.
   const rows = [
-    { key: 'agent:a', label: 'build' },
-    { key: 'agent:b', label: 'review' },
-    { key: 'ct:c', label: 'docs' },
+    { key: 'agent:a', label: 'build', createdAt: T2 },
+    { key: 'agent:b', label: 'review', createdAt: T1 },
+    { key: 'ct:c', label: 'docs', createdAt: T3 },
   ];
   const forward = [...rows].sort(compareSessionSeed).map((s) => s.key);
   const backward = [...rows].reverse().sort(compareSessionSeed).map((s) => s.key);
   assert.deepEqual(forward, backward);
+  assert.deepEqual(forward, ['agent:b', 'agent:a', 'ct:c']);
+});
+
+test('a session with no timestamp predates one that has it', () => {
+  // Sessions stored before the daemon recorded `created_at` really are the older ones, so they
+  // sort first. One coherent order during the changeover rather than two groups.
+  const sorted = [
+    { key: 'agent:new', label: 'new', createdAt: T1 },
+    { key: 'agent:legacy', label: 'legacy' },
+  ].sort(compareSessionSeed);
+  assert.deepEqual(sorted.map((s) => s.key), ['agent:legacy', 'agent:new']);
+});
+
+test('a malformed timestamp is unknown, not 1970', () => {
+  // Both would sort first, but only one of them keeps the rest of the list sane: Date.parse of
+  // junk is NaN, and NaN comparisons would make the comparator intransitive.
+  const sorted = [
+    { key: 'agent:a', label: 'a', createdAt: T1 },
+    { key: 'agent:b', label: 'b', createdAt: 'not a date' },
+  ].sort(compareSessionSeed);
+  assert.deepEqual(sorted.map((s) => s.key), ['agent:b', 'agent:a']);
+});
+
+test('legacy sessions fall back to names among themselves', () => {
+  const sorted = [
+    { key: 'agent:z', label: 'zeta' },
+    { key: 'agent:a', label: 'alpha', createdAt: null },
+  ].sort(compareSessionSeed);
+  assert.deepEqual(sorted.map((s) => s.key), ['agent:a', 'agent:z']);
 });
 
 test('names that differ only by case or digits still order sensibly', () => {
@@ -141,12 +183,13 @@ test('names that differ only by case or digits still order sensibly', () => {
   assert.deepEqual(sorted.map((s) => s.key), ['agent:2', 'agent:10']);
 });
 
-test('identical names fall back to the key, so the order is total', () => {
-  // Two sessions can share a label — the fallback label is the runtime name. Without a tiebreak
-  // the engine's sort choice shows up as a wobble between runs.
+test('identical names and times fall back to the key, so the order is total', () => {
+  // Two sessions can share a label — the fallback label is the runtime name — and two spawned in
+  // the same script can share a millisecond. Without a tiebreak the engine's sort choice shows up
+  // as a wobble between runs.
   const rows = [
-    { key: 'agent:zzz', label: 'claude' },
-    { key: 'agent:aaa', label: 'claude' },
+    { key: 'agent:zzz', label: 'claude', createdAt: T1 },
+    { key: 'agent:aaa', label: 'claude', createdAt: T1 },
   ];
   assert.deepEqual([...rows].sort(compareSessionSeed).map((s) => s.key), ['agent:aaa', 'agent:zzz']);
   assert.deepEqual(
@@ -157,8 +200,8 @@ test('identical names fall back to the key, so the order is total', () => {
 
 test('a session is never equal to a different session', () => {
   // A comparator returning 0 for distinct rows is how a "stable" list still drifts.
-  const a = { key: 'agent:a', label: 'same' };
-  const b = { key: 'agent:b', label: 'same' };
+  const a = { key: 'agent:a', label: 'same', createdAt: T1 };
+  const b = { key: 'agent:b', label: 'same', createdAt: T1 };
   assert.notEqual(compareSessionSeed(a, b), 0);
   assert.equal(compareSessionSeed(a, a), 0);
 });
