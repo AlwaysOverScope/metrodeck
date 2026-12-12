@@ -64,6 +64,8 @@ export function resolveSortSessionsByStatus(stored: unknown): boolean {
 export interface SessionSeed {
   key: string;
   label: string;
+  /** ISO timestamp from the daemon. Absent for sessions created before it recorded one. */
+  createdAt?: string | null;
 }
 
 /**
@@ -75,19 +77,38 @@ export interface SessionSeed {
  * was different on every launch: the list held still within a session and shuffled between them,
  * which is exactly as disorienting as reordering live, just harder to catch in the act.
  *
- * Sorted by name, which is stable, and findable in a way an opaque id is not. Creation order
- * would arguably read better for a work rail, but the server does not record a `created_at` for
- * agent sessions — only `updated_at` — so it is not available to sort by without a schema change.
+ * Creation order, oldest first. Ascending is the consistent direction rather than merely a
+ * choice: a session created later gets the next free slot and lands at the bottom, so the rail
+ * reads oldest-to-newest whether a session was there at load or started five minutes ago.
  *
- * Sessions started *during* a run still append at the bottom, since they claim the next free slot
- * when they appear. That is the same behaviour as before and the right one: a session you just
- * started should not insert itself into the middle of the list you are looking at.
+ * A missing timestamp means the session predates the daemon recording one, so it sorts as OLDER
+ * than anything with a timestamp — which is what it is. That keeps one coherent order during the
+ * changeover rather than two groups, and needs no invented creation time backfilled from
+ * `updated_at`, a value that has already churned.
  */
 export function compareSessionSeed(a: SessionSeed, b: SessionSeed): number {
+  const aTime = parseSeedTime(a.createdAt);
+  const bTime = parseSeedTime(b.createdAt);
+
+  if (aTime !== bTime) {
+    if (aTime === null) return -1;
+    if (bTime === null) return 1;
+    return aTime - bTime;
+  }
+
+  // Same instant, or both unknown. Names keep the legacy sessions in a findable order and settle
+  // the two-sessions-in-one-millisecond case.
   const byLabel = a.label.localeCompare(b.label, undefined, {
     sensitivity: 'base',
     numeric: true,
   });
   if (byLabel !== 0) return byLabel;
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+
+/** `null` for anything unusable, so a malformed timestamp is treated as unknown, not as 1970. */
+function parseSeedTime(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
 }

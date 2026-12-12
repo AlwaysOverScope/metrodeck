@@ -1599,6 +1599,8 @@ pub async fn fork_agent(
         permission_mode: source.permission_mode,
         active_goal: None,
         status: metrodeck_protocol::EntityStatus::Idle,
+        // A fork is a new session, so it starts its own clock rather than inheriting one.
+        created_at: Some(chrono::Utc::now()),
         updated_at: chrono::Utc::now(),
     };
     state
@@ -3661,6 +3663,7 @@ mod security_tests {
                 yolo: false,
                 permission_mode: None,
                 active_goal: None,
+                created_at: None,
                 updated_at: Utc::now(),
             })
             .unwrap();
@@ -3782,6 +3785,7 @@ mod security_tests {
                 yolo: false,
                 permission_mode: None,
                 active_goal: None,
+                created_at: None,
                 updated_at: now,
             })
             .unwrap();

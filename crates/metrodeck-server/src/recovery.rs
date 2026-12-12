@@ -2243,6 +2243,7 @@ mod tests {
             permission_mode: None,
             active_goal: None,
             status,
+            created_at: None,
             updated_at: Utc::now(),
         }
     }
