@@ -979,6 +979,11 @@ async fn fetch_remote_capabilities(
     if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
         return None;
     }
+    // Security (SRV-R6-H1): Pre-validate target URL before reqwest so literal metadata IPs
+    // (169.254.169.254, [fd00:ec2::254], 100.100.100.200, etc.) are blocked before TCP dial.
+    if crate::extensions::validate_outbound_http_url(base, &[]).is_err() {
+        return None;
+    }
     let mut req = http.get(format!("{base}/infra/v1/compute/capabilities"));
     if let Some(tok) = resolve_infra_auth_token_fresh(state, infra, false).await {
         req = req.bearer_auth(tok);
@@ -2181,6 +2186,46 @@ fn copy_sandbox_artifacts_safely(
     fetched
 }
 
+/// Security (SRV-R6-L2): Derive a daemon-owned `0700` root directory under the daemon's data
+/// directory (instead of world-writable `/tmp/mdt-compute*`) for local compute sandboxes and
+/// container `--env-file` directories.
+fn local_compute_root_dir(state: &AppState) -> PathBuf {
+    let base = state
+        .config
+        .db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            state
+                .config
+                .workspaces_dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+        })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data"));
+    let root = base.join("compute-sandboxes");
+    if root.is_absolute() {
+        root
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(root)
+    }
+}
+
+fn ensure_private_dir_0700(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to chmod 0700 {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_local_compute_job(
     state: &AppState,
@@ -2193,8 +2238,13 @@ async fn run_local_compute_job(
     timeout: Duration,
     cancel_rx: watch::Receiver<Option<(ComputeJobStatus, String)>>,
 ) -> (ExecOutcome, Vec<String>) {
-    let sandbox_dir = std::env::temp_dir().join("mdt-compute").join(job_id);
-    if let Err(e) = std::fs::create_dir_all(&sandbox_dir) {
+    let compute_root = local_compute_root_dir(state);
+    let jobs_parent = compute_root.join("jobs");
+    let sandbox_dir = jobs_parent.join(job_id);
+    if let Err(e) = ensure_private_dir_0700(&compute_root)
+        .and_then(|_| ensure_private_dir_0700(&jobs_parent))
+        .and_then(|_| ensure_private_dir_0700(&sandbox_dir))
+    {
         return (
             ExecOutcome {
                 status: ComputeJobStatus::Failed,
@@ -2206,11 +2256,6 @@ async fn run_local_compute_job(
             },
             Vec::new(),
         );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&sandbox_dir, std::fs::Permissions::from_mode(0o700));
     }
     let _cleanup = EphemeralDirGuard::new(sandbox_dir.clone());
 
@@ -2244,9 +2289,12 @@ async fn run_local_compute_job(
             } else {
                 "podman"
             };
-            // Security (SRV-R4-M1): Pass env vars via an ephemeral 0600 `--env-file` outside
-            // `sandbox_dir` instead of exposing values via `-e K=V` on process CLI argv.
-            let env_dir = std::env::temp_dir().join("mdt-compute-env").join(job_id);
+            // Security (SRV-R4-M1 & SRV-R6-L2): Pass env vars via an ephemeral 0600 `--env-file`
+            // inside the daemon-owned 0700 compute root (outside `sandbox_dir` and never in shared `/tmp`).
+            let env_parent = compute_root.join("env");
+            let env_dir = env_parent.join(job_id);
+            let _ = ensure_private_dir_0700(&env_parent)
+                .and_then(|_| ensure_private_dir_0700(&env_dir));
             let _env_cleanup = EphemeralDirGuard::new(env_dir.clone());
 
             let mut cmd = Command::new(runtime);
@@ -3047,6 +3095,19 @@ pub async fn infra_v1_compute_capabilities(
     })))
 }
 
+/// Security (SRV-R6-H3): Unconditionally bind remote `/infra/v1/compute/exec` requests to the
+/// authenticated peer tenant and strip local project/workspace/artifact references so a remote
+/// peer cannot spoof a local agent identity, exfiltrate another project's workspace, or write
+/// artifacts into local projects. Inline `workspace_patch` continues to work.
+fn sanitize_remote_compute_exec_request(req: &mut ComputeExecRequest, tenant: &str) {
+    req.infra_id = "local-pc".into();
+    req.access_tier = ComputeAccessTier::IsolatedBuild;
+    req.requester_entity_id = Some(format!("infra-peer:{tenant}"));
+    req.project_id = None;
+    req.sync_workspace = ComputeWorkspaceSyncMode::None;
+    req.fetch_artifacts.clear();
+}
+
 /// `POST /infra/v1/compute/exec` — Execute an authenticated offloaded isolated compute job on this host.
 pub async fn infra_v1_compute_exec(
     State(state): State<AppState>,
@@ -3056,17 +3117,7 @@ pub async fn infra_v1_compute_exec(
     let tenant = check_local_infra_auth(&state, &headers).await?;
     // Remote `/infra/v1/compute/exec` ALWAYS targets this host as `local-pc`, NEVER accepts
     // DirectSsh over HTTP, and enforces local compute policy & isolation checks (never blind operator_bypass).
-    req.infra_id = "local-pc".into();
-    req.access_tier = ComputeAccessTier::IsolatedBuild;
-    if req
-        .requester_entity_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        req.requester_entity_id = Some(format!("infra-peer:{tenant}"));
-    }
+    sanitize_remote_compute_exec_request(&mut req, &tenant);
     match start_compute_job(&state, req, false).await {
         Ok(job) => Ok(Json(json!({ "ok": true, "job": job }))),
         Err((status, err)) => Err((status, Json(json!({ "ok": false, "error": err })))),
@@ -3644,5 +3695,117 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(job.isolation_used, ComputeIsolationMode::Container);
+    }
+
+    #[test]
+    fn r6_remote_compute_exec_sanitizes_requester_project_sync_and_artifacts() {
+        let mut req = ComputeExecRequest {
+            infra_id: "other-station".into(),
+            command: "echo test".into(),
+            access_tier: ComputeAccessTier::DirectSsh,
+            isolation: ComputeIsolationMode::Auto,
+            sync_workspace: ComputeWorkspaceSyncMode::GitPatch,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(30),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec!["target/release/bin".into()],
+            project_id: Some("secret-project".into()),
+            requester_entity_id: Some("spoofed-local-admin-agent".into()),
+            workspace_patch: Some("diff --git a/x b/x\n".into()),
+            wait: true,
+        };
+        sanitize_remote_compute_exec_request(&mut req, "peer-tenant-1");
+        assert_eq!(req.infra_id, "local-pc");
+        assert_eq!(req.access_tier, ComputeAccessTier::IsolatedBuild);
+        assert_eq!(
+            req.requester_entity_id.as_deref(),
+            Some("infra-peer:peer-tenant-1")
+        );
+        assert!(req.project_id.is_none());
+        assert_eq!(req.sync_workspace, ComputeWorkspaceSyncMode::None);
+        assert!(req.fetch_artifacts.is_empty());
+        assert_eq!(
+            req.workspace_patch.as_deref(),
+            Some("diff --git a/x b/x\n"),
+            "inline workspace_patch must continue to work"
+        );
+    }
+
+    #[tokio::test]
+    async fn r6_fetch_remote_capabilities_blocks_literal_metadata_ips_and_sandbox_uses_daemon_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-compute-r6-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Sandbox root lives inside the daemon-owned data dir (NOT shared /tmp/mdt-compute*)
+        let root = local_compute_root_dir(&state);
+        assert!(
+            root.starts_with(&tmp),
+            "compute sandbox root {} must live under daemon data dir {}",
+            root.display(),
+            tmp.display()
+        );
+        ensure_private_dir_0700(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // Literal metadata IPs are rejected before sending any HTTP request
+        let http = crate::net_security::build_lan_http_client(Duration::from_secs(2), false).unwrap();
+        let now = Utc::now();
+        for bad_ep in [
+            "http://169.254.169.254",
+            "http://[fd00:ec2::254]",
+            "http://100.100.100.200",
+        ] {
+            let spec = ManagedInfraSpec {
+                id: "meta-ssrf".into(),
+                name: "Meta".into(),
+                mode: ManagedInfraMode::HostNode,
+                endpoint: bad_ep.into(),
+                endpoints: vec![],
+                connectivity: Default::default(),
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                oidc: None,
+                allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+                drivers: vec![],
+                has_credentials: false,
+                health: metrodeck_protocol::HealthState::Healthy,
+                version: None,
+                last_seen_at: None,
+                setup_state: None,
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: None,
+                strict_mode: false,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: ComputeHostPolicy::default(),
+                tags: vec![],
+                metadata: BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            };
+            assert!(
+                fetch_remote_capabilities(&state, &spec, &http).await.is_none(),
+                "metadata endpoint {bad_ep} must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

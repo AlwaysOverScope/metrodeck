@@ -454,6 +454,10 @@ export function migrateSetupSyncBundle(raw: unknown): SetupSyncBundle | null {
   if (!Array.isArray(obj.secrets) && Array.isArray(obj.project_secrets)) {
     obj.secrets = obj.project_secrets;
   }
+  // Remove legacy alias so canonical v2 bundles never carry duplicate `secrets` + `project_secrets`.
+  if ('project_secrets' in obj && Array.isArray(obj.secrets)) {
+    delete obj.project_secrets;
+  }
   obj.schema_version = SETUP_BUNDLE_SCHEMA_VERSION;
   return obj as unknown as SetupSyncBundle;
 }
@@ -684,15 +688,54 @@ export async function pullDriveBundleDirect(): Promise<{
   }
 }
 
+const CLIENT_SECRET_SCAN_PATTERNS: ReadonlyArray<{ pattern: string | RegExp; label: string }> = [
+  { pattern: 'ghp_', label: 'GitHub personal access token' },
+  { pattern: 'gho_', label: 'GitHub OAuth token' },
+  { pattern: 'github_pat_', label: 'GitHub fine-grained PAT' },
+  { pattern: 'glpat-', label: 'GitLab personal access token' },
+  { pattern: 'sk-ant-', label: 'Anthropic API key' },
+  { pattern: 'sk-proj-', label: 'OpenAI project API key' },
+  { pattern: /\bsk-(?:live|test)_[A-Za-z0-9]{16,}/, label: 'Stripe secret key' },
+  { pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, label: 'AWS access key ID' },
+  { pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}/, label: 'Slack token' },
+  { pattern: 'AIzaSy', label: 'Google API key' },
+  { pattern: 'BEGIN PRIVATE KEY', label: 'PEM private key' },
+  { pattern: 'BEGIN RSA PRIVATE KEY', label: 'RSA private key' },
+  { pattern: 'BEGIN EC PRIVATE KEY', label: 'EC private key' },
+  { pattern: 'BEGIN OPENSSH PRIVATE KEY', label: 'OpenSSH private key' },
+  { pattern: 'BEGIN PGP PRIVATE KEY BLOCK', label: 'PGP private key' },
+  { pattern: 'aei_', label: 'Raw Infra pairing token' },
+  { pattern: 'mdk_ds_', label: 'MetroDeck device session token' },
+  { pattern: 'mdk_dr_', label: 'MetroDeck device refresh token' },
+  { pattern: 'mdk_irt_', label: 'MetroDeck infra bootstrap token' },
+  { pattern: '"access_token"', label: 'OAuth access_token field' },
+  { pattern: '"refresh_token"', label: 'OAuth refresh_token field' },
+];
+
+/**
+ * Client-side secret-leak guard mirroring server `storage_sync::scan_for_secrets`.
+ * Blocks accidental upload of raw private keys, cloud/API tokens, or OAuth credentials to Drive.
+ */
+export function scanPayloadForSecrets(content: string): void {
+  for (const { pattern, label } of CLIENT_SECRET_SCAN_PATTERNS) {
+    const matched =
+      typeof pattern === 'string' ? content.includes(pattern) : pattern.test(content);
+    if (matched) {
+      throw new Error(
+        `Cloud sync blocked by secret-leak guard: detected potential ${label}. Remove raw credentials from notes or settings before syncing.`
+      );
+    }
+  }
+}
+
 async function findExistingDriveFileId(accessToken: string): Promise<string | null> {
-  const listUrl = `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27${GOOGLE_DRIVE_BUNDLE_NAME}%27&fields=files(id)`;
+  const listUrl = `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D%27${GOOGLE_DRIVE_BUNDLE_NAME}%27&orderBy=modifiedTime%20desc&fields=files(id,modifiedTime)`;
   const resp = await fetch(listUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  if (resp.status === 401) {
-    throw new Error('Google Drive list failed (HTTP 401)');
+  if (!resp.ok) {
+    throw new Error(`Google Drive list failed (HTTP ${resp.status})`);
   }
-  if (!resp.ok) return null;
   const json = (await resp.json()) as { files?: Array<{ id: string }> };
   return json.files?.[0]?.id ?? null;
 }
@@ -704,6 +747,9 @@ async function findExistingDriveFileId(accessToken: string): Promise<string | nu
 export async function pushDriveBundleDirect(
   bundle: SetupSyncBundle
 ): Promise<{ fileId: string; syncedAt: string }> {
+  const serializedBundle = JSON.stringify(bundle, null, 2);
+  scanPayloadForSecrets(serializedBundle);
+
   saveCachedDriveBundle(bundle);
 
   let session = await getFreshCloudSession(false);
@@ -716,7 +762,7 @@ export async function pushDriveBundleDirect(
 
   const doUpload = async (tok: string, existingId?: string): Promise<string> => {
     const fileId = existingId || (await findExistingDriveFileId(tok));
-    const jsonBody = JSON.stringify(bundle, null, 2);
+    const jsonBody = serializedBundle;
 
     if (fileId) {
       const resp = await fetch(
@@ -826,6 +872,7 @@ export function createInitialCloudBundle(opts: {
 }): SetupSyncBundle {
   const now = new Date().toISOString();
   return {
+    schema_version: SETUP_BUNDLE_SCHEMA_VERSION,
     profile: {
       profile_id: `prof_${Date.now().toString(36)}`,
       onboarding_completed: true,
@@ -874,7 +921,7 @@ export function createInitialCloudBundle(opts: {
     extensions: [],
     tasks: [],
     notes: {},
-    project_secrets: [],
+    secrets: [],
     tombstones: {},
     exported_at: now,
   };

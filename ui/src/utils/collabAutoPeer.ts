@@ -1,0 +1,296 @@
+/**
+ * Deterministic Same-Account Collab Hub Election for Standalone Multi-PC Setups.
+ *
+ * When two standalone computers sign into the same MetroDeck account (Google Drive, Homelab Peer,
+ * Private Git, NAS, or CloudKit), both receive the same `managed_infras` and `profile.devices`
+ * lists. Instead of forcing the user to manually copy/paste a WebSocket relay URL:
+ *
+ * 1. Both computers build the exact same deterministically ordered candidate list:
+ *    - Tier 0: Always-on `control_plane` hubs (e.g. Homelab daemon)
+ *    - Tier 1: Reachable standalone desktop peers (`local_hosted` infras & synced devices with
+ *      non-loopback `collab_endpoints`)
+ *    - Tier 2: Other registered infras with daemon endpoints
+ *    - Ties broken identically by canonical `id` (`localeCompare`), independent of boot order!
+ * 2. Each computer walks the list in order:
+ *    - If a remote peer ahead of it is reachable -> connect to that peer's `/api/v1/collab/ws`
+ *      using the shared account's OIDC ID token (or saved pairing token).
+ *    - If `self` is reached first -> host locally on `ws://127.0.0.1:8420/api/v1/collab/ws`,
+ *      knowing every other machine on the account will converge onto this machine!
+ *    - If a peer sleeps/goes offline -> automatically fail over to the next reachable peer or self.
+ */
+
+export interface AutoCollabInfraLike {
+  id: string;
+  name: string;
+  mode?: string;
+  endpoint?: string | null;
+  endpoints?: Array<{ kind?: string; url: string; priority?: number }> | null;
+  metadata?: Record<string, string> | null;
+  auth_mode?: string;
+}
+
+export interface AutoCollabDeviceLike {
+  client_id: string;
+  device_name: string;
+  platform: string;
+  last_sync_at?: string;
+  collab_endpoints?: string[] | null;
+}
+
+export interface AutoCollabLocalInfraLike {
+  config?: {
+    enabled?: boolean;
+    bind_addr?: string;
+    public_url?: string | null;
+  } | null;
+  detected_urls?: string[] | null;
+  endpoints?: Array<{ url: string }> | null;
+}
+
+export interface AutoCollabCandidate {
+  id: string;
+  name: string;
+  tier: 0 | 1 | 2;
+  urls: string[];
+  isSelf: boolean;
+  infraId?: string;
+  authMode?: string;
+}
+
+export type AutoCollabElectionSource =
+  | 'connected_daemon'
+  | 'daemon_relay'
+  | 'elected_self'
+  | 'auto_peer'
+  | 'local_fallback';
+
+export interface AutoCollabElectionResult {
+  source: AutoCollabElectionSource;
+  targetUrl: string;
+  hubLabel: string;
+  isRemotePeer: boolean;
+  infraId?: string;
+  authMode?: string;
+  candidateId?: string;
+}
+
+function isLoopbackHost(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl.trim());
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+  } catch {
+    return true;
+  }
+}
+
+function normalizeUrlOrigin(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl.trim());
+    return `${u.protocol}//${u.host}`.toLowerCase();
+  } catch {
+    return rawUrl.trim().replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function endpointSortRank(rawUrl: string): number {
+  try {
+    const u = new URL(rawUrl.trim());
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    // Prefer encrypted/mesh routes first (HTTPS, Tailscale MagicDNS/IP, NetBird), then LAN
+    if (u.protocol === 'https:') return 1;
+    if (h.endsWith('.ts.net') || h.endsWith('.netbird.cloud') || h.endsWith('.netbird.selfhosted')) {
+      return 2;
+    }
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return 3;
+    return 4;
+  } catch {
+    return 9;
+  }
+}
+
+function collectNonLoopbackUrls(rawUrls: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawUrls) {
+    const clean = (raw ?? '').trim().replace(/\/+$/, '');
+    if (!clean || isLoopbackHost(clean)) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+    const key = normalizeUrlOrigin(clean);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  out.sort((a, b) => endpointSortRank(a) - endpointSortRank(b) || a.localeCompare(b));
+  return out;
+}
+
+function collectInfraNonLoopbackUrls(infra: AutoCollabInfraLike): string[] {
+  const raw: string[] = [];
+  const metaList = infra.metadata?.daemon_endpoints;
+  if (metaList) {
+    for (const part of metaList.split(/[,;\n]+/)) {
+      if (part.trim()) raw.push(part.trim());
+    }
+  }
+  if (infra.metadata?.daemon_endpoint) {
+    raw.push(infra.metadata.daemon_endpoint);
+  }
+  for (const ep of infra.endpoints ?? []) {
+    if (ep?.url) raw.push(ep.url);
+  }
+  if (infra.endpoint) {
+    raw.push(infra.endpoint);
+  }
+  return collectNonLoopbackUrls(raw);
+}
+
+/**
+ * Builds the deterministic candidate list of same-account machines that can host the
+ * `/api/v1/collab/ws` hub. Every standalone PC on the same account computes the exact same
+ * ordering (tier first, then canonical id).
+ */
+export function buildAutoCollabCandidates(opts: {
+  managedInfras: AutoCollabInfraLike[];
+  syncedDevices: AutoCollabDeviceLike[];
+  localInfra?: AutoCollabLocalInfraLike | null;
+  selfClientId: string;
+}): AutoCollabCandidate[] {
+  const selfRawUrls: Array<string | null | undefined> = [
+    ...(opts.localInfra?.detected_urls ?? []),
+    ...(opts.localInfra?.endpoints ?? []).map((e) => e.url),
+    opts.localInfra?.config?.public_url,
+  ];
+  const selfOrigins = new Set(collectNonLoopbackUrls(selfRawUrls).map(normalizeUrlOrigin));
+  const candidates: AutoCollabCandidate[] = [];
+  const coveredOrigins = new Set<string>();
+
+  for (const infra of opts.managedInfras ?? []) {
+    const urls = collectInfraNonLoopbackUrls(infra);
+    if (urls.length === 0) continue;
+    const isSelf =
+      (infra.id === 'local-pc' && Boolean(opts.localInfra?.config?.enabled)) ||
+      urls.some((u) => selfOrigins.has(normalizeUrlOrigin(u)));
+    const tier: 0 | 1 | 2 =
+      infra.mode === 'control_plane' ? 0 : infra.mode === 'local_hosted' ? 1 : 2;
+    const canonicalId =
+      infra.id === 'local-pc' && isSelf ? `device:${opts.selfClientId}` : `infra:${infra.id}`;
+
+    candidates.push({
+      id: canonicalId,
+      name: infra.name || infra.id,
+      tier,
+      urls,
+      isSelf,
+      infraId: infra.id,
+      authMode: infra.auth_mode,
+    });
+    for (const u of urls) coveredOrigins.add(normalizeUrlOrigin(u));
+  }
+
+  for (const dev of opts.syncedDevices ?? []) {
+    if (!dev.client_id || dev.platform === 'android') continue;
+    const urls = collectNonLoopbackUrls(dev.collab_endpoints ?? []);
+    if (urls.length === 0) continue;
+    // Skip if already represented by a managed_infra entry with the exact same reachable URLs
+    const allCovered = urls.every((u) => coveredOrigins.has(normalizeUrlOrigin(u)));
+    if (allCovered) continue;
+
+    const isSelf =
+      dev.client_id === opts.selfClientId ||
+      urls.some((u) => selfOrigins.has(normalizeUrlOrigin(u)));
+    candidates.push({
+      id: `device:${dev.client_id}`,
+      name: dev.device_name || dev.client_id,
+      tier: 1,
+      urls,
+      isSelf,
+      authMode: 'oidc',
+    });
+    for (const u of urls) coveredOrigins.add(normalizeUrlOrigin(u));
+  }
+
+  candidates.sort((a, b) => a.tier - b.tier || a.id.localeCompare(b.id));
+  return candidates;
+}
+
+/**
+ * Deterministically elects the collaboration hub for two or more standalone computers signed into
+ * the same account.
+ */
+export async function electAutoCollabHub(opts: {
+  serverUrl: string;
+  daemonRelayUrl?: string | null;
+  candidates: AutoCollabCandidate[];
+  probeDaemonUrl: (url: string) => Promise<boolean>;
+}): Promise<AutoCollabElectionResult> {
+  const cleanServer = opts.serverUrl.trim().replace(/\/+$/, '');
+  const cleanRelay = (opts.daemonRelayUrl ?? '').trim().replace(/\/+$/, '');
+
+  // 1. If already connected to a shared non-localhost daemon (e.g. Homelab or peer PC), use it directly.
+  if (cleanServer && !isLoopbackHost(cleanServer)) {
+    return {
+      source: 'connected_daemon',
+      targetUrl: cleanServer,
+      hubLabel: 'Connected daemon',
+      isRemotePeer: false,
+    };
+  }
+
+  // 2. If the daemon/org explicitly configured a shared relay URL, honor it automatically.
+  if (cleanRelay) {
+    return {
+      source: 'daemon_relay',
+      targetUrl: cleanRelay,
+      hubLabel: 'Account relay',
+      isRemotePeer: true,
+    };
+  }
+
+  // 3. Walk the deterministically sorted same-account candidates.
+  for (const cand of opts.candidates) {
+    if (cand.isSelf) {
+      return {
+        source: 'elected_self',
+        targetUrl: cleanServer,
+        hubLabel: `${cand.name} (hosting hub)`,
+        isRemotePeer: false,
+        infraId: cand.infraId,
+        candidateId: cand.id,
+      };
+    }
+
+    // Probe candidate URLs in parallel and pick the first healthy daemon endpoint (in priority order)
+    const results = await Promise.all(
+      cand.urls.map(async (url) => ({
+        url,
+        ok: await opts.probeDaemonUrl(url).catch(() => false),
+      }))
+    );
+    const winner = results.find((r) => r.ok);
+    if (winner) {
+      return {
+        source: 'auto_peer',
+        targetUrl: winner.url,
+        hubLabel: cand.name,
+        isRemotePeer: true,
+        infraId: cand.infraId,
+        authMode: cand.authMode,
+        candidateId: cand.id,
+      };
+    }
+  }
+
+  return {
+    source: 'local_fallback',
+    targetUrl: cleanServer,
+    hubLabel: 'Local daemon',
+    isRemotePeer: false,
+  };
+}
