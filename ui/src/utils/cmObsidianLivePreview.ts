@@ -35,6 +35,7 @@ import {
   type ParsedMarkdownTable,
 } from './markdownTables.ts';
 import { safeHttpUrl } from './urlSafety.ts';
+import { trackWidgetHeight, untrackWidgetHeight } from './cmWidgetMeasure.ts';
 
 export interface ParsedCanvasFence {
   /** 0-based ordinal index among all canvas fences in the document */
@@ -348,6 +349,7 @@ class InlineCanvasBlockWidget extends WidgetType {
     wrap.className = 'cm-obs-canvas-host';
     wrap.contentEditable = 'false';
     this.renderInto(wrap, view);
+    trackWidgetHeight(wrap, view);
     return wrap;
   }
 
@@ -357,6 +359,7 @@ class InlineCanvasBlockWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    untrackWidgetHeight(dom);
     this.bridge.unmountCanvasCard(dom);
   }
 
@@ -545,6 +548,9 @@ class InlineMermaidBlockWidget extends WidgetType {
     wrap.className = 'cm-obs-canvas-host';
     wrap.contentEditable = 'false';
     this.renderInto(wrap, view);
+    // The diagram itself arrives several frames later, so this is the widget the stale height map
+    // was most visible under.
+    trackWidgetHeight(wrap, view);
     return wrap;
   }
 
@@ -554,6 +560,7 @@ class InlineMermaidBlockWidget extends WidgetType {
   }
 
   destroy(dom: HTMLElement): void {
+    untrackWidgetHeight(dom);
     this.bridge.unmountMermaidCard(dom);
   }
 
@@ -751,12 +758,19 @@ class InlineMarkdownTableWidget extends WidgetType {
     wrap.className = 'cm-obs-table-card';
     wrap.contentEditable = 'false';
     this.renderInto(wrap, view);
+    // Built synchronously, but its height still moves: the cells re-wrap whenever the editor is
+    // resized or the pane is split.
+    trackWidgetHeight(wrap, view);
     return wrap;
   }
 
   updateDOM(dom: HTMLElement, view: EditorView): boolean {
     this.renderInto(dom, view);
     return true;
+  }
+
+  destroy(dom: HTMLElement): void {
+    untrackWidgetHeight(dom);
   }
 
   ignoreEvent(): boolean {
