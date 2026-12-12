@@ -96,6 +96,7 @@ fn make_spec(id: &str, runtime: AgentRuntime) -> AgentSessionSpec {
         permission_mode: None,
         active_goal: None,
         status: EntityStatus::Idle,
+        created_at: None,
         updated_at: Utc::now(),
     }
 }

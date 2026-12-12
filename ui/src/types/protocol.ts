@@ -162,6 +162,11 @@ export interface AgentSessionSpec {
   permission_mode?: string | null;
   active_goal?: AgentGoalState | null;
   status: EntityStatus;
+  /**
+   * When the session was first created. Absent for sessions stored before the daemon recorded it,
+   * which the rail treats as older than any known timestamp rather than as unknown.
+   */
+  created_at?: string | null;
   updated_at: string;
 }
 
