@@ -1,6 +1,6 @@
 [package]
 name = "metrodeck-app"
-version = "0.2.24"
+version = "0.2.25"
 description = "MetroDeck Desktop & Mobile App"
 authors = ["AlwaysOverScope / MetroDeck contributors"]
 edition = "2021"
