@@ -42,6 +42,58 @@ export interface WhatsNewDecision {
 
 const NOTHING: WhatsNewDecision = { show: false, recordSeen: null };
 
+export interface WhatsNewSourceInput {
+  daemonVersion?: string | null;
+  daemonNotes?: string | null;
+  appVersion?: string | null;
+  appNotes?: string | null;
+}
+
+export interface WhatsNewResolvedContent {
+  version: string | null;
+  notes: string | null;
+}
+
+/**
+ * Resolve which version + notes the "What's New" modal should consider.
+ *
+ * Prefer the connected daemon's version & notes when available, but fall back to the
+ * bundled app's own compiled-in changelog notes when:
+ * - the daemon is on the same version but omitted `changelog_excerpt`, OR
+ * - the desktop/web app itself is newer than the connected daemon (e.g., Windows Desktop
+ *   just upgraded to v0.2.26 before its local daemon restarted or while pointing at an older peer).
+ */
+export function resolveWhatsNewContent({
+  daemonVersion,
+  daemonNotes,
+  appVersion,
+  appNotes,
+}: WhatsNewSourceInput): WhatsNewResolvedContent {
+  const dVer = (daemonVersion ?? '').trim() || null;
+  const dNotes = (daemonNotes ?? '').trim() || null;
+  const aVer = (appVersion ?? '').trim() || null;
+  const aNotes = (appNotes ?? '').trim() || null;
+
+  if (dVer && aVer) {
+    const cmp = compareSemVer(aVer, dVer);
+    if (cmp > 0 && aNotes) {
+      return { version: aVer, notes: aNotes };
+    }
+    if (cmp === 0) {
+      return { version: dVer, notes: dNotes ?? aNotes };
+    }
+    return { version: dVer, notes: dNotes };
+  }
+
+  if (dVer) {
+    return { version: dVer, notes: dNotes };
+  }
+  if (aVer && aNotes) {
+    return { version: aVer, notes: aNotes };
+  }
+  return { version: null, notes: null };
+}
+
 export function decideWhatsNew({
   currentVersion,
   lastSeenVersion,
