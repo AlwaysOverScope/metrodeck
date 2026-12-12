@@ -160,16 +160,28 @@ pub struct UpdateCollabConfigRequest {
 }
 
 /// Active presence of a single connected device inside a room.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CollabPresenceEntry {
     pub actor: CollabActor,
     pub room_id: String,
-    /// `"viewing"` | `"typing"` | `"editing"` | `"idle"`
+    /// `"viewing"` | `"typing"` | `"editing"` | `"dragging"` | `"drawing"` | `"idle"`
     pub activity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_col: Option<u32>,
+    /// Optional world-space X coordinate on an infinite canvas board (`.board.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_x: Option<f64>,
+    /// Optional world-space Y coordinate on an infinite canvas board (`.board.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_y: Option<f64>,
+    /// Optional IDs of canvas nodes/connectors currently selected or dragged by this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_ids: Option<Vec<String>>,
+    /// Optional active canvas tool (e.g. `"select"`, `"sticky"`, `"pen"`, `"connector"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
     pub last_seen_at: DateTime<Utc>,
 }
 
@@ -253,6 +265,14 @@ pub enum CollabClientFrame {
         cursor_line: Option<u32>,
         #[serde(default)]
         cursor_col: Option<u32>,
+        #[serde(default)]
+        cursor_x: Option<f64>,
+        #[serde(default)]
+        cursor_y: Option<f64>,
+        #[serde(default)]
+        selected_ids: Option<Vec<String>>,
+        #[serde(default)]
+        active_tool: Option<String>,
     },
     DraftUpdate {
         room_id: String,
