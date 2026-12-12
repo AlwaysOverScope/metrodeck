@@ -32,6 +32,12 @@ export interface HotspotPoint {
   ny: number;
 }
 
+export interface HotspotHit extends HotspotPoint {
+  /** True when the pointer landed directly within a hotspot port's magnetic radius;
+   *  false when matched via the node interior fallback. */
+  exactPort: boolean;
+}
+
 export interface ResolvedConnectorGeometry {
   x1: number;
   y1: number;
@@ -91,16 +97,21 @@ export function pickAutoSideTowardPoint(
 
 /**
  * Find the best magnetic hotspot near `(worldX, worldY)` across candidate nodes.
- * 1. First checks exact proximity to any node's 4 hotspot ports within `radiusWorld`.
- * 2. If `(worldX, worldY)` lies inside a node's bounds, snaps to that node's closest hotspot.
+ * 1. First checks exact proximity to any node's 4 hotspot ports within `radiusWorld` (`exactPort: true`).
+ * 2. If `(worldX, worldY)` lies inside a node's bounds, snaps to the side facing `sourcePoint` (if given)
+ *    or that node's closest edge hotspot (`exactPort: false`).
  */
 export function findNearestHotspot(
   nodes: ConnectorBox[],
   worldX: number,
   worldY: number,
   zoom = 1,
-  opts?: { excludeNodeId?: string | null; screenRadiusPx?: number }
-): HotspotPoint | null {
+  opts?: {
+    excludeNodeId?: string | null;
+    screenRadiusPx?: number;
+    sourcePoint?: { x: number; y: number } | null;
+  }
+): HotspotHit | null {
   const safeZoom = Number.isFinite(zoom) && zoom > 0.05 ? zoom : 1;
   const screenRadius = opts?.screenRadiusPx ?? 24;
   const radius = Math.max(16, Math.min(48, screenRadius / safeZoom));
@@ -118,10 +129,10 @@ export function findNearestHotspot(
       }
     }
   }
-  if (bestPort) return bestPort;
+  if (bestPort) return { ...bestPort, exactPort: true };
 
   // Fallback: if pointer is inside a node (iterate reverse so topmost painted node wins),
-  // snap to the nearest of its 4 edge hotspots.
+  // snap to the side facing sourcePoint (when dragging a line from another node) or nearest edge hotspot.
   for (let i = nodes.length - 1; i >= 0; i--) {
     const node = nodes[i];
     if (opts?.excludeNodeId && node.id === opts.excludeNodeId) continue;
@@ -131,6 +142,10 @@ export function findNearestHotspot(
       worldY >= node.y &&
       worldY <= node.y + node.h
     ) {
+      if (opts?.sourcePoint) {
+        const facing = pickAutoSideTowardPoint(node, opts.sourcePoint.x, opts.sourcePoint.y);
+        return { ...getNodeHotspot(node, facing), exactPort: false };
+      }
       let nearest: HotspotPoint | null = null;
       let nearestD = Infinity;
       for (const hp of getNodeHotspots(node)) {
@@ -140,7 +155,7 @@ export function findNearestHotspot(
           nearest = hp;
         }
       }
-      return nearest;
+      return nearest ? { ...nearest, exactPort: false } : null;
     }
   }
 

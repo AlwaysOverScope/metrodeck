@@ -2761,6 +2761,37 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     expect(second_conn).to_have_attribute("data-from-anchor", "bottom", timeout=5_000)
     expect(second_conn).to_have_attribute("data-to-anchor", "bottom", timeout=5_000)
 
+    # 10. Connector (C) mode: drag directly from Sticky body center -> Shape body center and release
+    #     -> immediately connects them on mouseup with facing sides (right -> left)!
+    sticky_id = sticky.get_attribute("data-node-id")
+    shape_id = shape.get_attribute("data-node-id")
+    assert sticky_id and shape_id
+    page.locator(".sf-canvas-wrap .dock-tool[title='Connector Arrow (C)']").first.click()
+    sticky_box = sticky.bounding_box()
+    shape_box2 = shape.bounding_box()
+    assert sticky_box is not None and shape_box2 is not None
+    page.mouse.move(sticky_box["x"] + sticky_box["width"] * 0.5, sticky_box["y"] + sticky_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(shape_box2["x"] + shape_box2["width"] * 0.5, shape_box2["y"] + shape_box2["height"] * 0.5, steps=10)
+    page.mouse.up()
+    expect(stage.locator(".connector-group")).to_have_count(3, timeout=5_000)
+    third_conn = stage.locator(".connector-group").nth(2)
+    expect(third_conn).to_have_attribute("data-from-node", sticky_id, timeout=5_000)
+    expect(third_conn).to_have_attribute("data-to-node", shape_id, timeout=5_000)
+    expect(third_conn).to_have_attribute("data-from-anchor", "right", timeout=5_000)
+    expect(third_conn).to_have_attribute("data-to-anchor", "left", timeout=5_000)
+
+    # 11. Connector (C) mode: drag a line from blank canvas onto Shape -> creates free-start arrow on release
+    page.locator(".sf-canvas-wrap .dock-tool[title='Connector Arrow (C)']").first.click()
+    page.mouse.move(stage_box["x"] + 90, stage_box["y"] + 90)
+    page.mouse.down()
+    page.mouse.move(shape_box2["x"] + shape_box2["width"] * 0.5, shape_box2["y"] + shape_box2["height"] * 0.5, steps=10)
+    page.mouse.up()
+    expect(stage.locator(".connector-group")).to_have_count(4, timeout=5_000)
+    fourth_conn = stage.locator(".connector-group").nth(3)
+    expect(fourth_conn).to_have_attribute("data-from-anchor", "free", timeout=5_000)
+    expect(fourth_conn).to_have_attribute("data-to-node", shape_id, timeout=5_000)
+
     h.assert_no_runtime_errors("canvas_connector_arrow_directions")
 
 

@@ -44,15 +44,25 @@ describe('canvasConnectors', () => {
   });
 
   it('finds the nearest magnetic hotspot port near an edge or inside a node', () => {
-    // Near boxB's top hotspot (550, 100)
+    // Near boxB's top hotspot (550, 100) -> exactPort = true
     const topHit = findNearestHotspot([boxA, boxB], 554, 92, 1);
     assert.equal(topHit?.nodeId, 'b');
     assert.equal(topHit?.side, 'top');
+    assert.equal(topHit?.exactPort, true);
 
     // Inside boxA near its left edge (110, 150)
     const leftHit = findNearestHotspot([boxA, boxB], 110, 150, 1);
     assert.equal(leftHit?.nodeId, 'a');
     assert.equal(leftHit?.side, 'left');
+
+    // Deep inside wide boxB center (550, 150) while dragging from boxA (200, 150) -> snaps to facing 'left' side
+    const dragCenterHit = findNearestHotspot([boxA, boxB], 550, 150, 1, {
+      excludeNodeId: 'a',
+      sourcePoint: { x: 200, y: 150 },
+    });
+    assert.equal(dragCenterHit?.nodeId, 'b');
+    assert.equal(dragCenterHit?.side, 'left');
+    assert.equal(dragCenterHit?.exactPort, false);
 
     // Far away on blank canvas -> null (allows detaching to free point)
     const miss = findNearestHotspot([boxA, boxB], 900, 900, 1);
