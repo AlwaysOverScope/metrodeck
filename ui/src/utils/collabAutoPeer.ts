@@ -100,15 +100,31 @@ function endpointSortRank(rawUrl: string): number {
   try {
     const u = new URL(rawUrl.trim());
     const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    // Prefer encrypted/mesh routes first (HTTPS, Tailscale MagicDNS/IP, NetBird), then LAN
-    if (u.protocol === 'https:') return 1;
+    const isInfraPort = u.port === '8430' ? 10 : 0;
+    // Prefer encrypted/mesh routes first (HTTPS, Tailscale MagicDNS/IP, NetBird), then LAN,
+    // and prefer core daemon ports (:8420 / default HTTPS) over standalone infra (:8430).
+    if (u.protocol === 'https:') return 1 + isInfraPort;
     if (h.endsWith('.ts.net') || h.endsWith('.netbird.cloud') || h.endsWith('.netbird.selfhosted')) {
-      return 2;
+      return 2 + isInfraPort;
     }
-    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return 3;
-    return 4;
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return 3 + isInfraPort;
+    return 4 + isInfraPort;
   } catch {
-    return 9;
+    return 99;
+  }
+}
+
+function deriveCompanionDaemonUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.port === '8430') {
+      parsed.port = '8420';
+      return parsed.toString().replace(/\/+$/, '');
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -145,11 +161,21 @@ function collectInfraNonLoopbackUrls(infra: AutoCollabInfraLike): string[] {
   if (infra.metadata?.daemon_endpoint) {
     raw.push(infra.metadata.daemon_endpoint);
   }
+  const baseUrls: string[] = [];
   for (const ep of infra.endpoints ?? []) {
-    if (ep?.url) raw.push(ep.url);
+    if (ep?.url) baseUrls.push(ep.url);
   }
   if (infra.endpoint) {
-    raw.push(infra.endpoint);
+    baseUrls.push(infra.endpoint);
+  }
+  for (const u of baseUrls) {
+    raw.push(u);
+    // Control-plane servers (e.g. Homelab) often register their :8430 infra endpoint while the
+    // realtime collab hub lives on the companion :8420 metrodeck-daemon port on the same host.
+    if (infra.mode === 'control_plane') {
+      const daemonCompanion = deriveCompanionDaemonUrl(u);
+      if (daemonCompanion) raw.push(daemonCompanion);
+    }
   }
   return collectNonLoopbackUrls(raw);
 }
@@ -181,24 +207,42 @@ export function buildAutoCollabCandidates(opts: {
   const candidates: AutoCollabCandidate[] = [];
   const coveredOrigins = new Set<string>();
 
-  for (const infra of opts.managedInfras ?? []) {
+  // Process Tier-0 control_plane hubs first so their daemon origins register in `coveredOrigins`
+  // before any duplicate auto-generated desktop peer record sharing the exact same host/IP.
+  const orderedInfras = [...(opts.managedInfras ?? [])].sort((a, b) => {
+    const rank = (inf: AutoCollabInfraLike): number => {
+      const isAutoPeer = inf.mode === 'local_hosted' || inf.metadata?.auto_hosted_peer === 'true';
+      if (inf.mode === 'control_plane' && !isAutoPeer) return 0;
+      if (!isAutoPeer) return 1;
+      return 2;
+    };
+    return rank(a) - rank(b) || a.id.localeCompare(b.id);
+  });
+
+  for (const infra of orderedInfras) {
     // Skip legacy `local-pc` when a unique `host-*` self machine record is also present so we
     // never duplicate self under two different IDs.
     if (
       infra.id === 'local-pc' &&
       selfMachineId &&
-      (opts.managedInfras ?? []).some((m) => m.id === selfMachineId)
+      orderedInfras.some((m) => m.id === selfMachineId)
     ) {
       continue;
     }
     const urls = collectInfraNonLoopbackUrls(infra);
     if (urls.length === 0) continue;
+    const isAutoDesktopPeer =
+      infra.mode === 'local_hosted' || infra.metadata?.auto_hosted_peer === 'true';
+    // Skip redundant auto-hosted peer entries whose reachable origins are already completely
+    // covered by an explicit Tier-0 control_plane hub (e.g. stale `host-sorrerserver-*` next to
+    // `"Homelab"`).
+    if (isAutoDesktopPeer && urls.every((u) => coveredOrigins.has(normalizeUrlOrigin(u)))) {
+      continue;
+    }
     const isSelf =
       (Boolean(selfMachineId) && infra.id === selfMachineId) ||
       (infra.id === 'local-pc' && Boolean(opts.localInfra?.config?.enabled)) ||
       urls.some((u) => selfOrigins.has(normalizeUrlOrigin(u)));
-    const isAutoDesktopPeer =
-      infra.mode === 'local_hosted' || infra.metadata?.auto_hosted_peer === 'true';
     const tier: 0 | 1 | 2 =
       infra.mode === 'control_plane' ? 0 : isAutoDesktopPeer ? 1 : 2;
     const canonicalId =

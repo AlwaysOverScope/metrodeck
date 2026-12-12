@@ -139,3 +139,58 @@ test('resolveFallbackVmFolderId keeps offline and mobile agents inside their VM 
     null
   );
 });
+
+test('resolveConnectedRemoteInfra prefers explicit Homelab over duplicate auto_hosted_peer sorrerserver', () => {
+  const duplicateAutoPeer = makeInfra({
+    id: 'host-sorrerserver-deadbeef',
+    name: 'sorrerserver',
+    mode: 'host_node',
+    endpoint: 'http://sorrerserver.tailaec756.ts.net:8420',
+    endpoints: [
+      { kind: 'tailscale', url: 'http://sorrerserver.tailaec756.ts.net:8420', priority: 10 },
+      { kind: 'lan', url: 'http://192.168.1.50:8420', priority: 20 },
+    ],
+    tags: ['desktop', 'auto_peer', 'linux'],
+    metadata: { auto_hosted_peer: 'true' },
+  });
+  const homelab = makeInfra({
+    id: 'homelab-5ee2ef81',
+    name: 'Homelab',
+    mode: 'control_plane',
+    endpoint: 'http://192.168.1.50:8430',
+    endpoints: [{ kind: 'lan', url: 'http://192.168.1.50:8430', priority: 20 }],
+  });
+
+  // Even when `host-sorrerserver-*` appears first AND matches the exact Tailscale URL while
+  // `Homelab` only stores the LAN IP on :8430, `Homelab` wins via host overlap / localInfraUrls!
+  const matched = resolveConnectedRemoteInfra({
+    serverUrl: 'http://sorrerserver.tailaec756.ts.net:8420',
+    lastConnectedServerUrl: '',
+    lastConnectedInfraId: 'host-sorrerserver-deadbeef',
+    localInfraNodeName: 'sorrerserver',
+    localInfraUrls: [
+      'http://sorrerserver.tailaec756.ts.net:8420',
+      'http://192.168.1.50:8420',
+    ],
+    managedInfras: [duplicateAutoPeer, homelab],
+    infraLiveEndpoints: {},
+    isLocalhost,
+    isOffline: false,
+  });
+  assert.equal(matched?.id, 'homelab-5ee2ef81');
+  assert.equal(matched?.name, 'Homelab');
+
+  // Even offline with stale `lastConnectedInfraId` pointing to `host-sorrerserver-*`, upgrades to Homelab!
+  const matchedOffline = resolveConnectedRemoteInfra({
+    serverUrl: 'http://127.0.0.1:8420',
+    lastConnectedServerUrl: '',
+    lastConnectedInfraId: 'host-sorrerserver-deadbeef',
+    localInfraNodeName: 'sorrerserver',
+    managedInfras: [duplicateAutoPeer, homelab],
+    infraLiveEndpoints: {},
+    isLocalhost,
+    isOffline: true,
+  });
+  assert.equal(matchedOffline?.id, 'homelab-5ee2ef81');
+  assert.equal(matchedOffline?.name, 'Homelab');
+});
