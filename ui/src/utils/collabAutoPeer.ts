@@ -38,6 +38,9 @@ export interface AutoCollabDeviceLike {
 }
 
 export interface AutoCollabLocalInfraLike {
+  machine_infra_id?: string | null;
+  peer_listener_active?: boolean;
+  peer_listener_urls?: string[] | null;
   config?: {
     enabled?: boolean;
     bind_addr?: string;
@@ -161,8 +164,15 @@ export function buildAutoCollabCandidates(opts: {
   syncedDevices: AutoCollabDeviceLike[];
   localInfra?: AutoCollabLocalInfraLike | null;
   selfClientId: string;
+  selfMachineInfraId?: string | null;
 }): AutoCollabCandidate[] {
+  const selfMachineId = (
+    opts.selfMachineInfraId ??
+    opts.localInfra?.machine_infra_id ??
+    ''
+  ).trim();
   const selfRawUrls: Array<string | null | undefined> = [
+    ...(opts.localInfra?.peer_listener_urls ?? []),
     ...(opts.localInfra?.detected_urls ?? []),
     ...(opts.localInfra?.endpoints ?? []).map((e) => e.url),
     opts.localInfra?.config?.public_url,
@@ -172,13 +182,25 @@ export function buildAutoCollabCandidates(opts: {
   const coveredOrigins = new Set<string>();
 
   for (const infra of opts.managedInfras ?? []) {
+    // Skip legacy `local-pc` when a unique `host-*` self machine record is also present so we
+    // never duplicate self under two different IDs.
+    if (
+      infra.id === 'local-pc' &&
+      selfMachineId &&
+      (opts.managedInfras ?? []).some((m) => m.id === selfMachineId)
+    ) {
+      continue;
+    }
     const urls = collectInfraNonLoopbackUrls(infra);
     if (urls.length === 0) continue;
     const isSelf =
+      (Boolean(selfMachineId) && infra.id === selfMachineId) ||
       (infra.id === 'local-pc' && Boolean(opts.localInfra?.config?.enabled)) ||
       urls.some((u) => selfOrigins.has(normalizeUrlOrigin(u)));
+    const isAutoDesktopPeer =
+      infra.mode === 'local_hosted' || infra.metadata?.auto_hosted_peer === 'true';
     const tier: 0 | 1 | 2 =
-      infra.mode === 'control_plane' ? 0 : infra.mode === 'local_hosted' ? 1 : 2;
+      infra.mode === 'control_plane' ? 0 : isAutoDesktopPeer ? 1 : 2;
     const canonicalId =
       infra.id === 'local-pc' && isSelf ? `device:${opts.selfClientId}` : `infra:${infra.id}`;
 

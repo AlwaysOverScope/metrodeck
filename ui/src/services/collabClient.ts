@@ -38,7 +38,7 @@ export interface CollabClientOptions {
   getCustomRelayUrl: () => string;
   getResolvedAutoUrl?: () => string | null;
   getAuthToken: () => string;
-  mintWsTicket?: () => Promise<CollabWsTicketResult>;
+  mintWsTicket?: (targetBaseUrl?: string, bearerToken?: string) => Promise<CollabWsTicketResult>;
   onAuthError?: (reason: string) => void;
   getResolvedAutoAuthToken?: () => string;
   onUnexpectedDisconnect?: () => void;
@@ -288,13 +288,13 @@ export class RealtimeCollabClient {
     this.setState('connecting');
 
     if (
-      isTargetingLocalServer &&
+      mode !== 'relay' &&
       authToken.trim() &&
       isSafeBearerEndpoint(effectiveBase) &&
       this.opts.mintWsTicket
     ) {
       void this.opts
-        .mintWsTicket()
+        .mintWsTicket(effectiveBase, authToken.trim())
         .then((ticketRes) => {
           if (seq !== this.connectSeq || !this.started || !this.opts.isEnabled() || this.opts.isOffline()) {
             return;

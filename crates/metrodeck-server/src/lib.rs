@@ -52,6 +52,7 @@ pub mod infra_leases;
 pub mod infra_registry;
 pub mod interop;
 pub mod peer_federation;
+pub mod peer_listener;
 
 use axum::http::{HeaderName, HeaderValue, Request};
 use axum::middleware::Next;

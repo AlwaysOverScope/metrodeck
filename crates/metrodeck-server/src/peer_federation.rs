@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use metrodeck_protocol::{
-    AgentSessionSpec, ApprovalItem, ClawtreeSession, InfraAuthMode, ManagedInfraMode,
+    AgentSessionSpec, ApprovalItem, ClawtreeSession, InfraAuthMode,
     ManagedInfraSpec, SpawnAgentRequest,
 };
 use serde_json::{json, Value};
@@ -829,7 +829,7 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
     {
         let cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
         for inf in infras {
-            if inf.mode == ManagedInfraMode::LocalHosted || inf.id == "local-pc" {
+            if crate::infra_registry::is_self_machine_infra(state, &inf) {
                 continue;
             }
             if let Some(entry) = cache.get(&inf.id) {

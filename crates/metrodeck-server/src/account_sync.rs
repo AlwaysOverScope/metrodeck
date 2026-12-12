@@ -1360,6 +1360,10 @@ fn assemble_sync_bundle(
         .list_managed_infras()
         .unwrap_or_default()
         .into_iter()
+        // Never export the machine-local `"local-pc"` alias into cloud/peer sync bundles —
+        // each desktop publishes its own unique `host-<machine_id>` peer record instead so
+        // Mac & PC never collide or hide each other in Direct Machines.
+        .filter(|i| i.id != "local-pc")
         .map(|mut i| {
             i.has_credentials = false;
             i
@@ -1733,6 +1737,10 @@ pub async fn api_link_account(
     let linked = upsert_linked_account_on_profile(&state, &mut profile, req)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e))?;
     save_profile(&state, &mut profile).map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    // Auto-enable secure OIDC-authenticated peer hosting & unique `host-<machine_id>` registration
+    // so two standalone machines signed into the same account immediately see each other in
+    // Direct Machines and auto-elect a shared WebSocket collab hub.
+    let _ = crate::infra_registry::ensure_auto_local_hosting_for_account(&state);
     let google_drive_sync = if linked.provider == SyncIdentityProvider::Google && has_fresh_token {
         let em = linked.email.as_deref().or(profile.primary_email.as_deref());
         crate::storage_sync::auto_enable_google_drive_sync(&state, em).await
@@ -2690,16 +2698,30 @@ fn is_loopback_http_url(url: &str) -> bool {
 /// for automatic standalone WebSocket collaboration hub election.
 pub(crate) fn detect_advertisable_collab_endpoints(state: &AppState) -> Vec<String> {
     let local_cfg = get_local_infra_config(state);
-    let effective_bind = if !is_loopback_bind_addr(&state.config.bind_addr) {
+    let peer_listener_urls = state.peer_listener.active_urls();
+    let main_non_loopback = !is_loopback_bind_addr(&state.config.bind_addr);
+    let has_public_url = local_cfg.enabled
+        && local_cfg
+            .public_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+    let effective_bind_owned: String;
+    let effective_bind: &str = if main_non_loopback {
         state.config.bind_addr.as_str()
-    } else if local_cfg.enabled && !is_loopback_bind_addr(&local_cfg.bind_addr) {
-        local_cfg.bind_addr.as_str()
-    } else if local_cfg
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-    {
+    } else if !peer_listener_urls.is_empty() {
+        let port = state
+            .config
+            .bind_addr
+            .trim()
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(8420);
+        effective_bind_owned = format!("0.0.0.0:{port}");
+        effective_bind_owned.as_str()
+    } else if has_public_url {
         local_cfg.bind_addr.as_str()
     } else {
         return Vec::new();
@@ -2717,7 +2739,48 @@ pub(crate) fn detect_advertisable_collab_endpoints(state: &AppState) -> Vec<Stri
             urls.push(clean);
         }
     }
+    for u in peer_listener_urls {
+        let clean = u.trim().trim_end_matches('/').to_string();
+        if !clean.is_empty() && !is_loopback_http_url(&clean) && !urls.contains(&clean) {
+            urls.push(clean);
+        }
+    }
     urls
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MergeCloudPeerBundleRequest {
+    #[serde(default)]
+    pub managed_infras: Vec<metrodeck_protocol::ManagedInfraSpec>,
+    #[serde(default)]
+    pub devices: Vec<SyncedDeviceRecord>,
+    #[serde(default)]
+    pub tombstones: std::collections::BTreeMap<String, chrono::DateTime<Utc>>,
+}
+
+/// `POST /api/v1/account/merge-cloud-bundle` — Merge cloud-synced Direct Machines (`managed_infras`),
+/// peer `devices` (including `collab_endpoints`), and deletion tombstones from client-owned cloud
+/// storage (Google Drive, iCloud, OneDrive) into this local daemon's store.
+pub async fn api_merge_cloud_bundle(
+    State(state): State<AppState>,
+    Json(req): Json<MergeCloudPeerBundleRequest>,
+) -> ApiResult<Value> {
+    let (merged_infras, merged_devices) = crate::storage_sync::merge_cloud_peer_state(
+        &state,
+        req.managed_infras,
+        req.devices,
+        req.tombstones,
+    );
+    let _ = crate::infra_registry::ensure_auto_local_hosting_for_account(&state);
+    let profile = get_or_init_profile(&state);
+    let infras = state.store.list_managed_infras().unwrap_or_default();
+    Ok(Json(json!({
+        "ok": true,
+        "merged_infras": merged_infras,
+        "merged_devices": merged_devices,
+        "managed_infras": infras,
+        "devices": profile.devices,
+    })))
 }
 
 /// `POST /api/v1/account/sync-bundle` — Push updated project/UI preferences from Desktop or Android,

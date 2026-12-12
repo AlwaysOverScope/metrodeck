@@ -2650,4 +2650,25 @@ export class AeApiClient {
       body: JSON.stringify(req),
     });
   }
+
+  async mergeCloudPeerBundle(req: {
+    managed_infras: import('@/types/protocol').ManagedInfraSpec[];
+    devices: import('@/types/protocol').SyncedDeviceRecord[];
+    tombstones?: Record<string, string>;
+  }): Promise<{
+    ok: boolean;
+    merged_infras: number;
+    merged_devices: number;
+    managed_infras: import('@/types/protocol').ManagedInfraSpec[];
+    devices: import('@/types/protocol').SyncedDeviceRecord[];
+  }> {
+    return this.request(
+      '/api/v1/account/merge-cloud-bundle',
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      10_000
+    );
+  }
 }

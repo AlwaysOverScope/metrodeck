@@ -154,6 +154,8 @@ pub struct AppState {
     pub cloud_vault: Arc<crate::cloud_vault::CloudVaultManager>,
     /// Optional WebSocket realtime collaboration hub (presence, live prompt drafts, live note overlay).
     pub collab: Arc<crate::collab::CollabHub>,
+    /// Hot-startable authenticated peer listener manager for Desktop Local Hosting over LAN/Tailscale.
+    pub peer_listener: Arc<crate::peer_listener::PeerListenerManager>,
 }
 
 fn generate_random_32_bytes() -> [u8; 32] {
@@ -238,6 +240,7 @@ impl AppState {
         let mcp_signing_key = load_or_create_mcp_signing_key(&config.credentials_dir);
         let cloud_vault = Arc::new(crate::cloud_vault::CloudVaultManager::new());
         let collab = Arc::new(crate::collab::CollabHub::new());
+        let peer_listener = Arc::new(crate::peer_listener::PeerListenerManager::new());
         let git_delegate = Arc::new(GitBuiltinToolDelegate {
             config: config.clone(),
             store: store.clone(),
@@ -251,6 +254,7 @@ impl AppState {
             mcp_signing_key: mcp_signing_key.clone(),
             cloud_vault: cloud_vault.clone(),
             collab: collab.clone(),
+            peer_listener: peer_listener.clone(),
         });
         let tools = ToolsBridge::new(store.clone(), config.push_webhook_url.clone())
             .with_builtin_delegate(git_delegate);
@@ -274,6 +278,7 @@ impl AppState {
             mcp_signing_key,
             cloud_vault,
             collab,
+            peer_listener,
         };
         crate::extensions::ensure_default_core_extensions(&app);
         crate::compat::reconcile_compatibility_sync_on_startup(&app);
@@ -297,6 +302,7 @@ struct GitBuiltinToolDelegate {
     mcp_signing_key: Arc<[u8; 32]>,
     cloud_vault: Arc<crate::cloud_vault::CloudVaultManager>,
     collab: Arc<crate::collab::CollabHub>,
+    peer_listener: Arc<crate::peer_listener::PeerListenerManager>,
 }
 
 #[async_trait]
@@ -351,6 +357,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         mcp_signing_key: self.mcp_signing_key.clone(),
                         cloud_vault: self.cloud_vault.clone(),
                         collab: self.collab.clone(),
+                        peer_listener: self.peer_listener.clone(),
                     };
                     return Some(
                         crate::extensions::execute_extension_action(&temp_state, &ext, req)
@@ -400,6 +407,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             mcp_signing_key: self.mcp_signing_key.clone(),
             cloud_vault: self.cloud_vault.clone(),
             collab: self.collab.clone(),
+            peer_listener: self.peer_listener.clone(),
         };
 
         if tool.name.starts_with("notes.") {
