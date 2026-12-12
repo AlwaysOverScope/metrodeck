@@ -2516,18 +2516,41 @@ fn is_tui_prompt_line(line: &str) -> bool {
         || line.starts_with("│ >")
 }
 
-fn line_looks_busy_chrome(line: &str) -> bool {
+/// Busy signals the CLI only ever draws while a turn is actually in flight.
+///
+/// Split out from the prose heuristic below because the two differ in how much they can be
+/// trusted: a spinner frame or an `esc to interrupt` hint is the CLI telling us it is working,
+/// where a verb at the start of a line is us guessing from assistant text.
+fn line_has_hard_busy_signal(line: &str, lower: &str) -> bool {
     // Match both 6-dot (`⠋..⠏`) and 8-dot (`⣾⣽⣻⢿⡿⣟⣯⣷` used by AGY) Braille spinner chars.
-    if line.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)) {
-        return true;
-    }
-    let lower = line.to_lowercase();
-    lower.contains("esc to interrupt")
+    line.chars()
+        .any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+        || lower.contains("esc to interrupt")
         || lower.contains("esc to cancel")
         || lower.contains("ctrl+c to interrupt")
         || lower.contains("running tool")
         || lower.contains("ctrl+b to run in background")
-        || line_has_busy_spinner_verb(line, &lower)
+}
+
+fn line_looks_busy_chrome(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    line_has_hard_busy_signal(line, &lower) || line_has_busy_spinner_verb(line, &lower)
+}
+
+/// The notice Claude Code leaves in the pane after `Esc` cancels a turn.
+///
+/// Matched tightly — anchored at the start of the line once the box drawing and tree glyphs are
+/// stripped — because the word also turns up in ordinary prose about interrupts, and a false
+/// positive here reads as a session that never looks busy.
+fn line_is_user_interrupt_notice(line: &str) -> bool {
+    let stripped = line
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_start()
+        .to_ascii_lowercase();
+    stripped.starts_with("interrupted by user")
+        || stripped.starts_with("interrupted \u{b7}")
+        || stripped.starts_with("interrupted.")
+        || stripped == "interrupted"
 }
 
 fn is_checklist_step_line(line: &str) -> bool {
@@ -2602,6 +2625,22 @@ pub(crate) fn pane_looks_busy(pane: &str) -> bool {
         .take(32)
         .collect();
     if bottom_up.is_empty() {
+        return false;
+    }
+
+    // `Esc` in the pane cancels the turn, and the CLI says so. Take it at its word, unless a hard
+    // busy signal is also on screen — a spinner means a NEW turn has started since.
+    //
+    // Without this the session could stay Working indefinitely: the interrupted line above the
+    // notice is often assistant prose like `Running the workspace tests…`, which starts with a
+    // busy verb and ends in an ellipsis, and the prose heuristic cannot tell that from a spinner.
+    // The pane then looks busy for as long as it stays on screen, and nothing else demotes a
+    // session whose pane is capturable and busy-looking.
+    if bottom_up.iter().take(12).any(|l| line_is_user_interrupt_notice(l))
+        && !bottom_up
+            .iter()
+            .any(|l| line_has_hard_busy_signal(l, &l.to_lowercase()))
+    {
         return false;
     }
 
@@ -8017,5 +8056,115 @@ for line in sys.stdin:
         .await
         .unwrap_err();
         assert!(err.contains("cross-project worktree sharing denied"));
+    }
+}
+
+
+#[cfg(test)]
+mod interrupt_pane_tests {
+    use super::{pane_looks_busy, pane_looks_idle_prompt};
+
+    /// `Esc` in the pane cancels the turn, but the session kept reading as Working.
+    ///
+    /// The interrupted line is usually the assistant's own prose, and when that prose happens to
+    /// start with a busy verb and end in an ellipsis the busy heuristic cannot tell it from a
+    /// spinner. Nothing else demotes a session whose pane is capturable and looks busy, so it sat
+    /// there as "Working · Running …" until the next turn.
+    const INTERRUPTED_MID_SENTENCE: &str = "\
+⏺ Running the workspace tests…
+  ⎿  Interrupted · What should Claude do instead?
+╭──────────────────────────────────────────╮
+│ >                                        │
+╰──────────────────────────────────────────╯
+  ? for shortcuts";
+
+    #[test]
+    fn a_pane_that_says_it_was_interrupted_is_not_working() {
+        assert!(!pane_looks_busy(INTERRUPTED_MID_SENTENCE));
+        assert!(pane_looks_idle_prompt(INTERRUPTED_MID_SENTENCE));
+    }
+
+    #[test]
+    fn the_notice_is_recognised_whatever_was_interrupted() {
+        // The line above the notice varies: a tool call, prose, a bare bullet. None of it should
+        // matter once the CLI has said the turn is over.
+        let panes = [
+            "⏺ Bash(cargo test --workspace)\n  ⎿  Interrupted · What should Claude do instead?\n│ > │",
+            "● Editing WorkView.vue…\n  ⎿  Interrupted by user\n│ > │",
+            "⏺ Searching for callers…\n  ⎿ Interrupted.\n│ > │",
+        ];
+        for pane in panes {
+            assert!(!pane_looks_busy(pane), "{pane}");
+        }
+    }
+
+    #[test]
+    fn a_new_turn_after_an_interrupt_is_busy_again() {
+        // The notice stays on screen while the next turn runs, so it must not outrank a live
+        // spinner — otherwise cancelling once would leave the session reading idle for good.
+        let pane = "\
+⏺ Running the workspace tests…
+  ⎿  Interrupted · What should Claude do instead?
+⏺ Thinking about the next step
+✻ Pondering… (esc to interrupt)
+╭──────────────────────────────────────────╮
+│ >                                        │
+╰──────────────────────────────────────────╯";
+        assert!(pane_looks_busy(pane));
+        assert!(!pane_looks_idle_prompt(pane));
+    }
+
+    #[test]
+    fn a_braille_spinner_alone_still_outranks_the_notice() {
+        // AGY and Codex draw a Braille frame with no `esc to interrupt` hint beside it.
+        let pane = "  ⎿  Interrupted by user\n⠋ Compiling metrodeck-server\n│ > │";
+        assert!(pane_looks_busy(pane));
+    }
+
+    #[test]
+    fn prose_mentioning_an_interrupt_does_not_fake_the_notice() {
+        // The fix must not hand every session a way to look idle: this pane is genuinely busy and
+        // merely talks about interrupts, which is exactly what this very session was doing.
+        let pane = "\
+⏺ The transcript records `[Request interrupted by user]` when a turn is interrupted by the user
+✻ Thinking… (esc to interrupt)
+│ >                                        │";
+        assert!(pane_looks_busy(pane));
+    }
+
+    #[test]
+    fn a_notice_pushed_up_the_pane_no_longer_speaks_for_the_current_turn() {
+        // Interrupted a while ago, then started another turn whose output has pushed the notice
+        // up the pane. This frame caught no spinner, so the prose line is the only evidence —
+        // and the stale notice must not be allowed to overrule it.
+        let mut pane = String::from("  ⎿  Interrupted by user\n");
+        for i in 0..14 {
+            pane.push_str(&format!("⏺ output line {i} from the turn after it\n"));
+        }
+        pane.push_str("⏺ Running the workspace tests…\n│ >                      │");
+        assert!(pane_looks_busy(&pane));
+    }
+
+    #[test]
+    fn the_phrase_inside_a_sentence_is_not_the_notice() {
+        // No spinner in this frame, so a loose match would make a busy session read as idle on
+        // nothing more than the agent discussing interrupts — which is this very change.
+        let pane = "\
+⏺ The transcript records `[Request interrupted by user]` for a cancelled turn
+⏺ Running the workspace tests…
+│ >                                        │";
+        assert!(pane_looks_busy(pane));
+    }
+
+    #[test]
+    fn an_interrupt_notice_scrolled_well_out_of_the_tail_is_ignored() {
+        // Only the live bottom of the pane is evidence. An old notice buried in scrollback says
+        // nothing about the turn running now.
+        let mut pane = String::from("  ⎿  Interrupted by user\n");
+        for i in 0..20 {
+            pane.push_str(&format!("⏺ step {i} of the next turn\n"));
+        }
+        pane.push_str("✻ Thinking… (esc to interrupt)\n│ > │");
+        assert!(pane_looks_busy(&pane));
     }
 }
