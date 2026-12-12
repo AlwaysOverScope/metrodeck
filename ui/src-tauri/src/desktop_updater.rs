@@ -402,6 +402,10 @@ fn is_running_as_appimage() -> bool {
 
 #[cfg(not(mobile))]
 fn auto_install_supported_here() -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::macos_updater::installed_bundle_for_update().is_ok() {
+        return true;
+    }
     cfg!(target_os = "windows") || is_running_as_appimage()
 }
 
@@ -790,7 +794,7 @@ async fn check_desktop_update_inner(
     })
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn schedule_clean_exit(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(160));
@@ -997,6 +1001,36 @@ pub async fn apply_desktop_app_update(
 
         #[cfg(target_os = "macos")]
         {
+            // In place: swap the installed app after quitting, relaunch, roll back on failure.
+            // Falls back to opening the DMG only where a swap is impossible (reason shown).
+            let fallback_reason = match crate::macos_updater::installed_bundle_for_update() {
+                Ok(target) => {
+                    let nonce = random_stage_nonce()?;
+                    let (dmg, ver_c, nonce_c) = (final_path.clone(), ver.clone(), nonce.clone());
+                    let prepared = tauri::async_runtime::spawn_blocking(move || {
+                        crate::macos_updater::prepare(&dmg, &target, &ver_c, &nonce_c)
+                    })
+                    .await
+                    .map_err(|e| format!("Update preparation crashed: {e}"))??;
+                    if let Err(e) =
+                        crate::macos_updater::spawn_swap_helper(&prepared, &staging_dir, &nonce, None)
+                    {
+                        let _ = fs::remove_dir_all(&prepared.staged);
+                        return Err(e);
+                    }
+                    let _ = fs::remove_file(&final_path);
+                    schedule_clean_exit(app);
+                    return Ok(DesktopAppApplyResult {
+                        ok: true,
+                        action: "installed_relaunching".to_string(),
+                        target_version: Some(ver.clone()),
+                        installer_path: Some(prepared.target.to_string_lossy().into_owned()),
+                        will_exit: true,
+                        message: format!("Installing MetroDeck v{ver} and relaunching…"),
+                    });
+                }
+                Err(reason) => reason,
+            };
             Command::new("open")
                 .arg(&final_path)
                 .spawn()
@@ -1009,7 +1043,7 @@ pub async fn apply_desktop_app_update(
                 installer_path: Some(final_path.to_string_lossy().into_owned()),
                 will_exit: false,
                 message: format!(
-                    "Downloaded & verified MetroDeck v{ver} DMG. Drag MetroDeck into Applications to finish updating."
+                    "Downloaded & verified MetroDeck v{ver}. It can't update itself here: {fallback_reason} Quit MetroDeck, then drag it from the opened window into Applications."
                 ),
             })
         }
