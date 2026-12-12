@@ -651,10 +651,16 @@ export const useCollabStore = defineStore('collab', () => {
     roomId: string,
     activity: string,
     cursorLine?: number | null,
-    cursorCol?: number | null
+    cursorCol?: number | null,
+    canvas?: {
+      cursorX?: number | null;
+      cursorY?: number | null;
+      selectedIds?: string[] | null;
+      activeTool?: string | null;
+    }
   ) {
     if (!settings.collabEnabled) return;
-    client.sendPresence(roomId, activity, cursorLine, cursorCol);
+    client.sendPresence(roomId, activity, cursorLine, cursorCol, canvas);
   }
 
   function getOtherPeersInRoom(roomId: string): CollabPresenceEntry[] {
