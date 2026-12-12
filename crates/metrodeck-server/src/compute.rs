@@ -713,6 +713,23 @@ pub fn update_local_compute_policy(
         spec.updated_at = Utc::now();
         let _ = state.store.upsert_managed_infra(spec);
     }
+    let machine_id = crate::infra_registry::get_or_create_local_machine_infra_id(state);
+    if let Ok(mut peer_spec) = state.store.get_managed_infra(&machine_id) {
+        peer_spec.compute_policy = cfg.compute_policy.clone();
+        peer_spec.updated_at = Utc::now();
+        let _ = state.store.upsert_managed_infra(peer_spec);
+    } else if !cfg.enabled
+        && matches!(
+            req.compute_mode,
+            Some(HostComputeMode::Active | HostComputeMode::IdleOnly)
+        )
+        && !cfg.compute_policy.kill_switch_engaged
+    {
+        // When the operator explicitly marks this machine Available ("Always" / "Idle Only")
+        // while signed into an OIDC account, auto-enable secure OIDC peer hosting so their
+        // other machines immediately see this host in Direct Machines & Collab.
+        crate::infra_registry::ensure_auto_local_hosting_for_account(state);
+    }
 
     let mut terminated = 0usize;
     let should_reclaim = cfg.compute_policy.kill_switch_engaged
@@ -1159,7 +1176,7 @@ pub async fn build_compute_catalog(
 
     // 2. Remote Managed Infras (VMs, Homelab Servers, Cloud Control Planes, Shared Hosts)
     for infra in &managed_infras {
-        if infra.id == "local-pc" {
+        if crate::infra_registry::is_self_machine_infra(state, infra) {
             continue;
         }
         let policy = &infra.compute_policy;

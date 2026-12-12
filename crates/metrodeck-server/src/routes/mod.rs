@@ -739,6 +739,10 @@ pub fn router(state: AppState) -> Router {
             get(crate::account_sync::api_get_sync_bundle)
                 .post(crate::account_sync::api_push_sync_bundle),
         )
+        .route(
+            "/api/v1/account/merge-cloud-bundle",
+            post(crate::account_sync::api_merge_cloud_bundle),
+        )
         // Extensions v2 (Core & Custom Extensions, MCP, Vault Secrets, Per-Extension Permissions)
         .route(
             "/api/v1/extensions",

@@ -89,8 +89,15 @@ pub fn delete_infra_token(state: &AppState, infra_id: &str) {
     let _ = std::fs::remove_file(path);
 }
 
-fn local_infra_token_path(state: &AppState) -> PathBuf {
+pub(crate) fn local_infra_token_path(state: &AppState) -> PathBuf {
     vault_root_dir(state).join("local-infra.token")
+}
+
+pub(crate) fn load_local_infra_pairing_token(state: &AppState) -> Option<String> {
+    std::fs::read_to_string(local_infra_token_path(state))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn load_or_generate_local_pairing_token(state: &AppState, rotate: bool) -> Result<(String, String), String> {
@@ -684,11 +691,14 @@ pub fn resolve_account_oidc_settings(state: &AppState) -> Option<InfraOidcSettin
         .clone()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| match primary.provider {
-            SyncIdentityProvider::Google => std::env::var("AE_GOOGLE_CLIENT_ID").ok(),
+            SyncIdentityProvider::Google => std::env::var("AE_GOOGLE_CLIENT_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| Some(crate::auth::DEFAULT_METRODECK_GOOGLE_CLIENT_ID.to_string())),
             SyncIdentityProvider::Gitlab => std::env::var("AE_GITLAB_CLIENT_ID").ok(),
             _ => std::env::var("AE_OIDC_CLIENT_ID").ok(),
         })
-        .unwrap_or_else(|| "metrodeck-client".into());
+        .unwrap_or_else(|| crate::auth::DEFAULT_METRODECK_GOOGLE_CLIENT_ID.to_string());
 
     let mut allowed_subjects = Vec::new();
     let mut allowed_emails = Vec::new();
@@ -806,6 +816,9 @@ fn firewall_port_commands(port: &str) -> Value {
 // 1-Button "Host this PC as Infra" Control API (`/api/v1/local-infra`)
 // -----------------------------------------------------------------------------
 
+const LOCAL_MACHINE_INFRA_ID_KEY: &str = "local_machine_infra_id";
+const LOCAL_INFRA_EXPLICITLY_DISABLED_KEY: &str = "local_infra_explicitly_disabled";
+
 pub fn get_local_infra_config(state: &AppState) -> LocalHostInfraConfig {
     state
         .store
@@ -813,6 +826,371 @@ pub fn get_local_infra_config(state: &AppState) -> LocalHostInfraConfig {
         .ok()
         .flatten()
         .unwrap_or_default()
+}
+
+fn is_loopback_endpoint_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return true;
+    };
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1"
+}
+
+fn detect_os_hostname_raw() -> Option<String> {
+    if let Some(ts_dns) = detect_tailscale_summary().dns_name {
+        let short = ts_dns.split('.').next().unwrap_or("").trim();
+        if !short.is_empty() {
+            return Some(short.to_string());
+        }
+    }
+    for env_key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(v) = std::env::var(env_key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.split('.').next().unwrap_or(trimmed).to_string());
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.split('.').next().unwrap_or(trimmed).to_string());
+        }
+    }
+    if let Ok(out) = std::process::Command::new("hostname").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.split('.').next().unwrap_or(trimmed).to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_local_machine_display_name() -> String {
+    detect_os_hostname_raw().unwrap_or_else(|| {
+        if cfg!(target_os = "macos") {
+            "Mac".into()
+        } else if cfg!(target_os = "windows") {
+            "Windows PC".into()
+        } else {
+            "Linux Machine".into()
+        }
+    })
+}
+
+fn slugify_machine_id_part(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 20 {
+            break;
+        }
+    }
+    let clean = slug.trim_matches('-').to_string();
+    if clean.is_empty() {
+        "machine".into()
+    } else {
+        clean
+    }
+}
+
+/// Stable, unique ManagedInfra ID representing *this* machine when synced to other same-account
+/// machines (never `"local-pc"`, so Mac and PC never collide in Direct Machines or Collab election).
+pub fn get_or_create_local_machine_infra_id(state: &AppState) -> String {
+    if let Ok(Some(existing)) = state
+        .store
+        .get_system_setting::<String>(LOCAL_MACHINE_INFRA_ID_KEY)
+    {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() && trimmed != "local-pc" {
+            return trimmed.to_string();
+        }
+    }
+    let host_slug = slugify_machine_id_part(&detect_local_machine_display_name());
+    let suffix = uuid::Uuid::now_v7().simple().to_string();
+    let id = format!("host-{host_slug}-{}", &suffix[..8]);
+    let _ = state
+        .store
+        .set_system_setting(LOCAL_MACHINE_INFRA_ID_KEY, &id);
+    id
+}
+
+/// Returns `true` when `infra` represents *this* machine (either the local-only `"local-pc"` alias
+/// or this machine's unique shareable `host-<machine_id>` record).
+pub fn is_self_machine_infra(state: &AppState, infra: &ManagedInfraSpec) -> bool {
+    if infra.id == "local-pc" || infra.mode == ManagedInfraMode::LocalHosted {
+        return true;
+    }
+    if let Ok(Some(self_id)) = state
+        .store
+        .get_system_setting::<String>(LOCAL_MACHINE_INFRA_ID_KEY)
+    {
+        if !self_id.trim().is_empty() && infra.id == self_id.trim() {
+            return true;
+        }
+    }
+    false
+}
+
+fn select_primary_hosted_url(
+    cfg: &LocalHostInfraConfig,
+    endpoints: &[InfraEndpointCandidate],
+) -> String {
+    cfg.public_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if cfg.connectivity == InfraConnectivityMode::Netbird {
+                endpoints
+                    .iter()
+                    .find(|e| e.kind == InfraEndpointKind::Netbird)
+                    .map(|e| e.url.clone())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            endpoints
+                .iter()
+                .find(|e| {
+                    e.kind == InfraEndpointKind::Tailscale || e.kind == InfraEndpointKind::Netbird
+                })
+                .map(|e| e.url.clone())
+        })
+        .or_else(|| {
+            endpoints
+                .iter()
+                .find(|e| e.kind == InfraEndpointKind::Lan)
+                .map(|e| e.url.clone())
+        })
+        .or_else(|| endpoints.first().map(|e| e.url.clone()))
+        .unwrap_or_else(|| "http://127.0.0.1:8420".into())
+}
+
+/// Keep both the local-only `"local-pc"` alias AND this machine's unique shareable peer record
+/// (`host-<machine_id>`) up to date in SQLite so other same-account machines automatically see this
+/// computer in Direct Machines and auto-elect it for realtime collaboration.
+pub fn upsert_local_hosted_infra_records(
+    state: &AppState,
+    cfg: &LocalHostInfraConfig,
+) -> (String, Vec<InfraEndpointCandidate>, String) {
+    let machine_id = get_or_create_local_machine_infra_id(state);
+    let endpoints = detect_local_endpoints_with_tls(
+        &cfg.bind_addr,
+        cfg.public_url.as_deref(),
+        state_tls_enabled(state),
+    );
+    let primary_url = select_primary_hosted_url(cfg, &endpoints);
+
+    if !cfg.enabled {
+        // Remove our shareable peer record and tombstone it so peers stop targeting a machine
+        // whose owner explicitly turned off hosting.
+        if state.store.get_managed_infra(&machine_id).is_ok() {
+            let _ = state.store.delete_managed_infra(&machine_id);
+            let mut tombstones = state
+                .store
+                .get_system_setting::<std::collections::BTreeMap<String, chrono::DateTime<Utc>>>(
+                    "sync_tombstones",
+                )
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            tombstones.insert(machine_id.clone(), Utc::now());
+            let _ = state
+                .store
+                .set_system_setting("sync_tombstones", &tombstones);
+        }
+        return (machine_id, endpoints, primary_url);
+    }
+
+    let now = Utc::now();
+    let display_name = detect_local_machine_display_name();
+
+    // 1. Local-only `"local-pc"` alias (never exported to cloud sync; used by local compute/auth APIs)
+    let existing_local = state.store.get_managed_infra("local-pc").ok();
+    let local_spec = ManagedInfraSpec {
+        id: "local-pc".into(),
+        name: existing_local
+            .as_ref()
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| display_name.clone()),
+        mode: ManagedInfraMode::LocalHosted,
+        endpoint: primary_url.clone(),
+        endpoints: endpoints.clone(),
+        connectivity: cfg.connectivity,
+        auth_mode: cfg.auth_mode,
+        oidc: cfg.oidc.clone(),
+        allocation_mode: SessionAllocationMode::SharedHost,
+        drivers: vec!["local".into(), "tmux".into()],
+        has_credentials: cfg.auth_mode == InfraAuthMode::PairingToken,
+        health: HealthState::Healthy,
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        last_seen_at: Some(now),
+        setup_state: Some(InfraSetupState::Ready),
+        setup_error: None,
+        setup_steps: Vec::new(),
+        last_setup_at: existing_local.as_ref().and_then(|e| e.last_setup_at),
+        strict_mode: existing_local.as_ref().map(|e| e.strict_mode).unwrap_or(false),
+        ssh_target: existing_local.as_ref().and_then(|e| e.ssh_target.clone()),
+        ssh_port: existing_local.as_ref().and_then(|e| e.ssh_port),
+        ssh_secret_id: existing_local.as_ref().and_then(|e| e.ssh_secret_id.clone()),
+        compute_policy: cfg.compute_policy.clone(),
+        tags: vec!["local".into(), "host".into()],
+        metadata: Default::default(),
+        created_at: existing_local.map(|e| e.created_at).unwrap_or(now),
+        updated_at: now,
+    };
+    let _ = state.store.upsert_managed_infra(local_spec);
+
+    // 2. Unique shareable peer Direct Machine record (`host-<machine_id>`) — ONLY non-loopback
+    //    endpoints so another machine on the same account never mistakenly probes its own localhost!
+    let shareable_endpoints: Vec<InfraEndpointCandidate> = endpoints
+        .iter()
+        .filter(|e| !is_loopback_endpoint_url(&e.url))
+        .cloned()
+        .collect();
+    if !shareable_endpoints.is_empty() {
+        let shareable_primary = select_primary_hosted_url(cfg, &shareable_endpoints);
+        let existing_peer = state.store.get_managed_infra(&machine_id).ok();
+        let mut metadata = existing_peer
+            .as_ref()
+            .map(|e| e.metadata.clone())
+            .unwrap_or_default();
+        metadata.insert("local_machine_id".into(), machine_id.clone());
+        metadata.insert("auto_hosted_peer".into(), "true".into());
+        metadata.insert("hosted_by".into(), "desktop".into());
+        metadata.insert("os".into(), std::env::consts::OS.into());
+        let peer_name = existing_peer
+            .as_ref()
+            .map(|e| e.name.clone())
+            .filter(|n| !n.trim().is_empty() && n != "Local PC (Hosted Infra)")
+            .unwrap_or_else(|| display_name.clone());
+        let peer_spec = ManagedInfraSpec {
+            id: machine_id.clone(),
+            name: peer_name,
+            mode: ManagedInfraMode::HostNode,
+            endpoint: shareable_primary,
+            endpoints: shareable_endpoints,
+            connectivity: cfg.connectivity,
+            auth_mode: cfg.auth_mode,
+            oidc: cfg.oidc.clone(),
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into(), "tmux".into()],
+            has_credentials: cfg.auth_mode == InfraAuthMode::PairingToken,
+            health: HealthState::Healthy,
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            last_seen_at: Some(now),
+            setup_state: Some(InfraSetupState::Ready),
+            setup_error: None,
+            setup_steps: Vec::new(),
+            last_setup_at: existing_peer.as_ref().and_then(|e| e.last_setup_at),
+            strict_mode: existing_peer.as_ref().map(|e| e.strict_mode).unwrap_or(false),
+            ssh_target: existing_peer.as_ref().and_then(|e| e.ssh_target.clone()),
+            ssh_port: existing_peer.as_ref().and_then(|e| e.ssh_port),
+            ssh_secret_id: existing_peer.as_ref().and_then(|e| e.ssh_secret_id.clone()),
+            compute_policy: cfg.compute_policy.clone(),
+            tags: vec!["desktop".into(), "auto_peer".into(), std::env::consts::OS.into()],
+            metadata,
+            created_at: existing_peer.map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        let _ = state.store.upsert_managed_infra(peer_spec);
+    }
+
+    (machine_id, endpoints, primary_url)
+}
+
+/// Automatically enable strict OIDC-authenticated Local Hosting & peer Direct Machine publishing
+/// when the operator signs into a MetroDeck OIDC account (e.g. Google), unless they explicitly
+/// turned off Local Hosting or engaged the Kill Switch / Paused compute availability.
+pub fn ensure_auto_local_hosting_for_account(state: &AppState) -> bool {
+    let explicitly_disabled = state
+        .store
+        .get_system_setting::<bool>(LOCAL_INFRA_EXPLICITLY_DISABLED_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if explicitly_disabled {
+        return false;
+    }
+
+    let mut cfg = get_local_infra_config(state);
+    if cfg.compute_policy.kill_switch_engaged
+        || cfg.compute_policy.compute_mode == metrodeck_protocol::HostComputeMode::Paused
+    {
+        return false;
+    }
+
+    let Some(acct_oidc) = resolve_account_oidc_settings(state) else {
+        // Still keep existing enabled local hosting records + peer listener reconciled.
+        if cfg.enabled && cfg.auth_mode != InfraAuthMode::Disabled {
+            let _ = upsert_local_hosted_infra_records(state, &cfg);
+            state.peer_listener.reconcile(state);
+        }
+        return false;
+    };
+
+    let mut changed = false;
+    if !cfg.enabled {
+        cfg.enabled = true;
+        cfg.auth_mode = InfraAuthMode::Oidc;
+        cfg.oidc = Some(acct_oidc.clone());
+        changed = true;
+    } else if cfg.auth_mode == InfraAuthMode::Disabled {
+        // Never allow an enabled desktop peer listener to run unauthenticated; upgrade to account OIDC.
+        cfg.auth_mode = InfraAuthMode::Oidc;
+        cfg.oidc = Some(acct_oidc.clone());
+        changed = true;
+    } else if cfg.auth_mode == InfraAuthMode::Oidc {
+        // Keep OIDC allowlist & Google client_id fresh when account profile updates.
+        let needs_oidc_refresh = cfg
+            .oidc
+            .as_ref()
+            .is_none_or(|o| o.client_id == "metrodeck-client" || o.allowed_emails != acct_oidc.allowed_emails || o.allowed_subjects != acct_oidc.allowed_subjects);
+        if needs_oidc_refresh {
+            cfg.oidc = Some(acct_oidc);
+            changed = true;
+        }
+    }
+
+    let endpoints = detect_local_endpoints_with_tls(
+        &cfg.bind_addr,
+        cfg.public_url.as_deref(),
+        state_tls_enabled(state),
+    );
+    if cfg.endpoints != endpoints {
+        cfg.endpoints = endpoints;
+        changed = true;
+    }
+
+    if changed {
+        cfg.updated_at = Utc::now();
+        let _ = state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &cfg);
+    }
+
+    let machine_id = get_or_create_local_machine_infra_id(state);
+    let had_peer_record = state.store.get_managed_infra(&machine_id).is_ok();
+    let _ = upsert_local_hosted_infra_records(state, &cfg);
+    state.peer_listener.reconcile(state);
+    if changed || !had_peer_record {
+        crate::storage_sync::mark_storage_dirty("local_infra_auto_host");
+    }
+    changed || !had_peer_record
 }
 
 #[derive(Debug, Deserialize)]
@@ -855,9 +1233,14 @@ pub async fn api_get_local_infra(
     let nb = detect_netbird_summary();
     let port = cfg.bind_addr.rsplit(':').next().unwrap_or("8420");
     let telemetry = collect_local_compute_telemetry();
+    let machine_infra_id = get_or_create_local_machine_infra_id(&state);
+    let peer_listener_urls = state.peer_listener.active_urls();
     Json(json!({
         "ok": true,
         "config": cfg,
+        "machine_infra_id": machine_infra_id,
+        "peer_listener_urls": peer_listener_urls,
+        "peer_listener_active": !peer_listener_urls.is_empty(),
         "detected_urls": urls,
         "endpoints": endpoints,
         "tailscale": ts,
@@ -876,6 +1259,9 @@ pub async fn api_update_local_infra(
     let mut cfg = get_local_infra_config(&state);
     if let Some(enabled) = req.enabled {
         cfg.enabled = enabled;
+        let _ = state
+            .store
+            .set_system_setting(LOCAL_INFRA_EXPLICITLY_DISABLED_KEY, &(!enabled));
     }
     if let Some(mode) = req.auth_mode {
         cfg.auth_mode = mode;
@@ -900,6 +1286,16 @@ pub async fn api_update_local_infra(
         }
     } else if let Some(oidc) = req.oidc {
         cfg.oidc = Some(oidc);
+    }
+    // Fail closed when enabling local hosting without an explicit auth mode: prefer account OIDC,
+    // otherwise fall back to a vaulted PairingToken so the peer listener is never unauthenticated.
+    if cfg.enabled && cfg.auth_mode == InfraAuthMode::Disabled && req.auth_mode.is_none() {
+        if let Some(acct_oidc) = resolve_account_oidc_settings(&state) {
+            cfg.auth_mode = InfraAuthMode::Oidc;
+            cfg.oidc = Some(acct_oidc);
+        } else {
+            cfg.auth_mode = InfraAuthMode::PairingToken;
+        }
     }
     if let Some(m) = req.monitoring_enabled {
         cfg.monitoring_enabled = m;
@@ -939,77 +1335,21 @@ pub async fn api_update_local_infra(
         serde_json::to_value(&cfg).unwrap_or(Value::Null),
     );
 
-    let primary_url = cfg
-        .public_url
-        .clone()
-        .or_else(|| {
-            if cfg.connectivity == InfraConnectivityMode::Netbird {
-                endpoints
-                    .iter()
-                    .find(|e| e.kind == InfraEndpointKind::Netbird)
-                    .map(|e| e.url.clone())
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            endpoints
-                .iter()
-                .find(|e| e.kind == InfraEndpointKind::Tailscale || e.kind == InfraEndpointKind::Netbird)
-                .map(|e| e.url.clone())
-        })
-        .or_else(|| {
-            endpoints
-                .iter()
-                .find(|e| e.kind == InfraEndpointKind::Lan)
-                .map(|e| e.url.clone())
-        })
-        .or_else(|| urls.first().cloned())
-        .unwrap_or_else(|| "http://127.0.0.1:8420".into());
-
-    // Keep a matching `local-pc` entry synced in the Managed Infras registry when enabled!
-    if cfg.enabled {
-        let now = Utc::now();
-        let existing = state.store.get_managed_infra("local-pc").ok();
-        let spec = ManagedInfraSpec {
-            id: "local-pc".into(),
-            name: existing
-                .as_ref()
-                .map(|e| e.name.clone())
-                .unwrap_or_else(|| "Local PC (Hosted Infra)".into()),
-            mode: ManagedInfraMode::LocalHosted,
-            endpoint: primary_url.clone(),
-            endpoints: endpoints.clone(),
-            connectivity: cfg.connectivity,
-            auth_mode: cfg.auth_mode,
-            oidc: cfg.oidc.clone(),
-            allocation_mode: SessionAllocationMode::SharedHost,
-            drivers: vec!["local".into(), "tmux".into()],
-            has_credentials: cfg.auth_mode == InfraAuthMode::PairingToken,
-            health: HealthState::Healthy,
-            version: Some(env!("CARGO_PKG_VERSION").into()),
-            last_seen_at: Some(now),
-            setup_state: Some(InfraSetupState::Ready),
-            setup_error: None,
-            setup_steps: Vec::new(),
-            last_setup_at: existing.as_ref().and_then(|e| e.last_setup_at),
-            strict_mode: existing.as_ref().map(|e| e.strict_mode).unwrap_or(false),
-            ssh_target: existing.as_ref().and_then(|e| e.ssh_target.clone()),
-            ssh_port: existing.as_ref().and_then(|e| e.ssh_port),
-            ssh_secret_id: existing.as_ref().and_then(|e| e.ssh_secret_id.clone()),
-            compute_policy: cfg.compute_policy.clone(),
-            tags: vec!["local".into(), "host".into()],
-            metadata: Default::default(),
-            created_at: existing.map(|e| e.created_at).unwrap_or(now),
-            updated_at: now,
-        };
-        let _ = state.store.upsert_managed_infra(spec);
-    }
+    // Sync local-pc alias + unique shareable peer record (`host-<machine_id>`) and reconcile the
+    // live non-loopback peer listener immediately (no daemon restart required).
+    let (machine_infra_id, endpoints, primary_url) =
+        upsert_local_hosted_infra_records(&state, &cfg);
+    state.peer_listener.reconcile(&state);
+    crate::storage_sync::mark_storage_dirty("local_infra_updated");
+    let peer_listener_urls = state.peer_listener.active_urls();
 
     let port = cfg.bind_addr.rsplit(':').next().unwrap_or("8420");
     Ok(Json(json!({
         "ok": true,
         "config": cfg,
+        "machine_infra_id": machine_infra_id,
+        "peer_listener_urls": peer_listener_urls,
+        "peer_listener_active": !peer_listener_urls.is_empty(),
         "detected_urls": urls,
         "endpoints": endpoints,
         "tailscale": detect_tailscale_summary(),
@@ -2219,7 +2559,7 @@ pub async fn api_list_infra_environments(
         )
     })?;
 
-    if infra.mode == ManagedInfraMode::LocalHosted || infra.id == "local-pc" {
+    if is_self_machine_infra(&state, &infra) {
         return Ok(Json(json!({
             "ok": true,
             "infra_id": infra.id,
@@ -2569,7 +2909,7 @@ async fn mark_infra_health_if_changed(
 
 /// Fast pre-flight reachability verification used before spawning a session on a remote Infra.
 pub async fn verify_infra_online_fast(state: &AppState, infra: &ManagedInfraSpec) -> bool {
-    if infra.mode == ManagedInfraMode::LocalHosted || infra.id == "local-pc" {
+    if is_self_machine_infra(state, infra) {
         return true;
     }
     // `/infra/v1/info` is public discovery — probing without a bearer token avoids spurious
@@ -2595,9 +2935,15 @@ pub fn spawn_infra_health_watcher(state: AppState) {
         interval.tick().await;
         loop {
             interval.tick().await;
+            // Re-reconcile peer listener & hosted machine endpoints on network/Tailscale changes
+            state.peer_listener.reconcile(&state);
+            let local_cfg = get_local_infra_config(&state);
+            if local_cfg.enabled {
+                let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
+            }
             let infras = state.store.list_managed_infras().unwrap_or_default();
             for infra in infras {
-                if infra.mode == ManagedInfraMode::LocalHosted || infra.id == "local-pc" {
+                if is_self_machine_infra(&state, &infra) {
                     continue;
                 }
                 let _ = verify_infra_online_fast(&state, &infra).await;

@@ -1767,21 +1767,7 @@ pub fn resolve_daemon_collab_scope(state: &AppState, cfg: &CollabConfig) -> Coll
 }
 
 fn current_pairing_token_hash(state: &AppState) -> Option<String> {
-    let tok = state
-        .config
-        .pairing_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            if state.config.auth_mode == InfraAuthMode::PairingToken {
-                crate::infra_registry::load_infra_token(state, "local-pc")
-            } else {
-                None
-            }
-        })?;
-    Some(sha256_b64(&tok))
+    crate::auth::current_pairing_token_hash(state)
 }
 
 /// Resolve the server-authoritative `CollabRole` for an authenticated caller.
