@@ -131,6 +131,32 @@ fn load_or_create_git_broker_token(abs_credentials_dir: &Path) -> String {
     token
 }
 
+/// macOS CLIs (Claude Code, gh) save logins in the user's login Keychain, which macOS finds via
+/// `$HOME/Library/Keychains`. Under the isolated `HOME` it can't, and logins fail with "A default
+/// keychain could not be found". Link only that folder back to the real one. Profiles stay
+/// separate: Claude Code names its Keychain entry after `CLAUDE_CONFIG_DIR`, which stays isolated.
+#[cfg(target_os = "macos")]
+fn link_macos_keychains(isolated_home: &Path, host_home: &Path) {
+    let real = host_home.join("Library").join("Keychains");
+    if !real.is_dir() {
+        return;
+    }
+    let lib = isolated_home.join("Library");
+    let link = lib.join("Keychains");
+    if std::fs::read_link(&link).is_ok_and(|t| t == real) {
+        return;
+    }
+    if std::fs::symlink_metadata(&link).is_ok() {
+        // Never replace a real directory; only repair a stale link.
+        if std::fs::read_link(&link).is_err() {
+            return;
+        }
+        let _ = std::fs::remove_file(&link);
+    }
+    let _ = std::fs::create_dir_all(&lib);
+    let _ = std::os::unix::fs::symlink(&real, &link);
+}
+
 impl IntegrationManager {
     pub fn new(store: Store, credentials_dir: PathBuf) -> Self {
         let abs_dir = if credentials_dir.is_absolute() {
@@ -679,6 +705,10 @@ exit 0
             "HOME".into(),
             profile_root.join("home").to_string_lossy().into_owned(),
         );
+        #[cfg(target_os = "macos")]
+        if let Some(ref hh) = host_home {
+            link_macos_keychains(&profile_root.join("home"), hh);
+        }
         env.insert(
             "XDG_CONFIG_HOME".into(),
             profile_root.join("config").to_string_lossy().into_owned(),
@@ -4137,6 +4167,49 @@ pub(crate) fn inspect_oauth_login_expiry(
 
 #[cfg(test)]
 mod tests {
+    /// Claude Code on macOS saves its login in the Keychain. Under the isolated HOME macOS must
+    /// still find the user's login keychain, or `claude auth login` fails with
+    /// "A default keychain could not be found".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn isolated_cli_home_still_resolves_the_macos_login_keychain() {
+        let real_home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+        if !real_home.join("Library/Keychains").is_dir() {
+            return; // CI user without a keychain folder
+        }
+        let iso = std::env::temp_dir().join(format!("md-keychain-{}", uuid::Uuid::now_v7().simple()));
+        let home = iso.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        super::link_macos_keychains(&home, &real_home);
+        super::link_macos_keychains(&home, &real_home); // idempotent
+        assert_eq!(
+            std::fs::read_link(home.join("Library/Keychains")).unwrap(),
+            real_home.join("Library/Keychains")
+        );
+        let has_default = std::process::Command::new("/usr/bin/security")
+            .arg("default-keychain")
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let real_has_default = std::process::Command::new("/usr/bin/security")
+            .arg("default-keychain")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if real_has_default {
+            assert!(has_default, "isolated HOME must resolve the login keychain");
+        }
+        // A real directory there is never replaced.
+        let home2 = iso.join("home2");
+        std::fs::create_dir_all(home2.join("Library/Keychains")).unwrap();
+        super::link_macos_keychains(&home2, &real_home);
+        assert!(std::fs::read_link(home2.join("Library/Keychains")).is_err());
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
     use super::*;
 
     #[test]
