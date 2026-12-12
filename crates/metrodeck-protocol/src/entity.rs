@@ -420,6 +420,14 @@ pub struct AgentSessionSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_goal: Option<AgentGoalState>,
     pub status: EntityStatus,
+    /// When the session was first created.
+    ///
+    /// `None` for sessions stored before this field existed, which is not a gap to paper over:
+    /// those sessions genuinely predate it, so "unknown" sorts as *older* than any known
+    /// timestamp and the ordering stays total without inventing a creation time from
+    /// `updated_at` — a value that is rewritten on every status change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 

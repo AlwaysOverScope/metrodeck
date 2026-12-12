@@ -4090,6 +4090,7 @@ mod tests {
             permission_mode: None,
             active_goal: None,
             status: metrodeck_protocol::EntityStatus::Idle,
+            created_at: None,
             updated_at: chrono::Utc::now(),
         };
         state.store.upsert_agent_session(agent.clone()).unwrap();
