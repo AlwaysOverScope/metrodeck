@@ -11,6 +11,7 @@ import {
   reconcileIncomingDraft,
   reconcileIncomingDraftClear,
   reconcileIncomingNote,
+  resolvePersistedCollabEndpointMode,
   type CollabActorLike,
   type CollabDraftLike,
   type CollabNoteLiveLike,
@@ -304,4 +305,13 @@ test('COL-R6-M3: isVerifiedRelaySelfActor blocks unverified relay actors from sp
     isVerifiedRelaySelfActor({ ...selfDesktop, user_id: 'alex@example.com' }, ['alex@example.com']),
     true
   );
+});
+
+test('resolvePersistedCollabEndpointMode migrates legacy persisted daemon mode once to auto', () => {
+  assert.equal(resolvePersistedCollabEndpointMode('daemon', undefined), 'auto');
+  assert.equal(resolvePersistedCollabEndpointMode('daemon', false), 'auto');
+  assert.equal(resolvePersistedCollabEndpointMode('daemon', true), 'daemon');
+  assert.equal(resolvePersistedCollabEndpointMode('relay', undefined), 'relay');
+  assert.equal(resolvePersistedCollabEndpointMode('auto', undefined), 'auto');
+  assert.equal(resolvePersistedCollabEndpointMode(undefined, undefined), 'auto');
 });

@@ -1951,6 +1951,18 @@ fn resolve_actor_from_profile(
         });
         let user_id = matched_account
             .map(|a| format!("{}:{}", a.provider.as_str(), a.subject))
+            .or_else(|| {
+                if profile.linked_accounts.is_empty() {
+                    if let (Some(pe), Some(ie)) =
+                        (profile.primary_email.as_deref(), id.email.as_deref())
+                    {
+                        if pe.trim().eq_ignore_ascii_case(ie.trim()) {
+                            return Some(profile.profile_id.clone());
+                        }
+                    }
+                }
+                None
+            })
             .unwrap_or_else(|| format!("oidc:{}", id.sub));
         // Bind display_name & email strictly from verified OIDC claims (or matching linked account),
         // never falling back to an unrelated daemon owner's profile display_name.

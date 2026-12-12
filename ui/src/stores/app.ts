@@ -201,6 +201,7 @@ import {
   raceInfraEndpoints,
 } from '@/services/endpointRace';
 import { clearSavedInfraTokens, loadSavedInfras } from '@/services/pairing';
+import { rankManagedInfrasForMatching } from '@/utils/sessionGrouping';
 import { generateUuidV7 } from '@/services/uuid7';
 import {
   getAndroidDeviceInfo,
@@ -2132,6 +2133,9 @@ export const useAppStore = defineStore('app', () => {
   let offlineSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
 
   function resolveConnectedInfraId(): string | null {
+    const rankedInfras = rankManagedInfrasForMatching(
+      managedInfras.value.filter((m) => m.id !== 'local-pc')
+    );
     const curUrl = settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
     if (curUrl && !isLocalhostUrl(curUrl)) {
       let curHost = '';
@@ -2140,11 +2144,11 @@ export const useAppStore = defineStore('app', () => {
       } catch {
         curHost = '';
       }
-      const match = managedInfras.value.find((m) => {
-        if (m.id === 'local-pc') return false;
+      const match = rankedInfras.find((m) => {
         const urls = [
           m.endpoint,
           ...(m.endpoints ?? []).map((e) => e.url),
+          m.metadata?.daemon_endpoint ?? '',
           infraLiveEndpoints.value[m.id]?.url ?? '',
         ]
           .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
@@ -2166,27 +2170,48 @@ export const useAppStore = defineStore('app', () => {
     const localUrls = [
       ...(localInfra.value?.detected_urls ?? []),
       ...(localInfra.value?.endpoints ?? []).map((e) => e.url),
+      ...(localInfra.value?.peer_listener_urls ?? []),
       localInfra.value?.config?.public_url ?? '',
     ]
       .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
       .filter((u) => Boolean(u) && !isLocalhostUrl(u));
     if (localUrls.length > 0) {
-      const byLocalUrl = managedInfras.value.find((m) => {
-        if (m.id === 'local-pc') return false;
-        const mUrls = [m.endpoint, ...(m.endpoints ?? []).map((e) => e.url)]
+      const localHosts = new Set(
+        localUrls
+          .map((u) => {
+            try {
+              return new URL(u).hostname.toLowerCase();
+            } catch {
+              return '';
+            }
+          })
+          .filter(Boolean)
+      );
+      const byLocalUrl = rankedInfras.find((m) => {
+        const mUrls = [
+          m.endpoint,
+          ...(m.endpoints ?? []).map((e) => e.url),
+          m.metadata?.daemon_endpoint ?? '',
+        ]
           .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
           .filter(Boolean);
-        return localUrls.some((lu) => mUrls.includes(lu));
+        return mUrls.some((u) => {
+          if (localUrls.includes(u)) return true;
+          try {
+            return localHosts.has(new URL(u).hostname.toLowerCase());
+          } catch {
+            return false;
+          }
+        });
       });
       if (byLocalUrl) return byLocalUrl.id;
     }
     const tsHost = localInfra.value?.tailscale?.dns_name?.trim().toLowerCase();
     if (tsHost) {
-      const byTs = managedInfras.value.find(
+      const byTs = rankedInfras.find(
         (m) =>
-          m.id !== 'local-pc' &&
-          (m.endpoint.toLowerCase().includes(tsHost) ||
-            (m.endpoints ?? []).some((e) => e.url.toLowerCase().includes(tsHost)))
+          m.endpoint.toLowerCase().includes(tsHost) ||
+          (m.endpoints ?? []).some((e) => e.url.toLowerCase().includes(tsHost))
       );
       if (byTs) return byTs.id;
     }
