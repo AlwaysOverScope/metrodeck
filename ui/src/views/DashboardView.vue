@@ -2061,7 +2061,7 @@ function openDashboardGitRowContextMenu(
                       >
                         …
                       </button>
-                      <div v-if="openMenuKey === agent.key" class="pop-menu">
+                      <div v-if="openMenuKey === agent.key" v-edge-guard class="pop-menu">
                         <button type="button" class="pop-menu__item" @click="togglePeek(agent); openMenuKey = null">
                           {{ expandedPeeks.has(agent.key) ? 'Hide recent turns' : 'Peek recent turns' }}
                         </button>

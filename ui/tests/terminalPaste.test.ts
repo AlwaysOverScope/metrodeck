@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   detectIsMac,
   isPasteShortcut,
+  sanitizeTerminalPaste,
   type PasteShortcutEvent,
 } from '../src/utils/terminalPaste.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const uiRoot = path.resolve(__dirname, '..');
 
 /**
  * Which key events get handed to the browser's native paste instead of becoming control codes.
@@ -98,4 +105,44 @@ test('a missing navigator is not macOS rather than a crash', () => {
   // SSR and the test runner both have no `navigator`, and the component reads this at module load.
   assert.equal(detectIsMac(undefined), false);
   assert.equal(detectIsMac({}), false);
+});
+
+test('UI-R6-H2: sanitizeTerminalPaste strips bracketed-paste breakouts, C1/CSI/OSC sequences, and control chars', () => {
+  // 7-bit bracketed-paste end breakout followed by injected command
+  assert.equal(
+    sanitizeTerminalPaste('hello\x1b[201~rm -rf /\x1b[200~world'),
+    'hellorm -rf /world'
+  );
+  // 8-bit C1 CSI bracketed-paste breakout
+  assert.equal(
+    sanitizeTerminalPaste('safe\u009b201~evil\u009b200~text'),
+    'safeeviltext'
+  );
+  // OSC title/clipboard sequence (ESC ] ... BEL and ESC \)
+  assert.equal(
+    sanitizeTerminalPaste('before\x1b]52;c;YWJj\x07middle\x1b]0;pwned\x1b\\after'),
+    'beforemiddleafter'
+  );
+  // 7-bit and 8-bit CSI color/cursor sequences + lone ESC + C0/DEL/C1 controls
+  assert.equal(
+    sanitizeTerminalPaste('\x1b[31mred\x1b[0m \u009b2J\x00\x03\x04\x07\x1b\x7f\u0085ok'),
+    'red ok'
+  );
+  // Printable text, Unicode, tabs, CR, and LF are preserved intact
+  const benign = 'echo "héllo 🌍"\n\tline 2\r\nline 3';
+  assert.equal(sanitizeTerminalPaste(benign), benign);
+});
+
+test('UI-R6-H2: terminal components intercept textarea paste in capture phase and sanitize clipboard reads', () => {
+  const tmux = fs.readFileSync(path.join(uiRoot, 'src/components/AeTmuxTerminal.vue'), 'utf8');
+  assert.ok(tmux.includes('sanitizeTerminalPaste'));
+  assert.ok(tmux.includes("addEventListener('paste', onPasteCapture, true)"));
+  assert.ok(tmux.includes('ev.stopImmediatePropagation()'));
+
+  const vm = fs.readFileSync(path.join(uiRoot, 'src/components/AeVmTerminalPane.vue'), 'utf8');
+  assert.ok(vm.includes('sanitizeTerminalPaste'));
+  assert.ok(vm.includes("addEventListener('paste', onPasteCapture, true)"));
+  assert.ok(vm.includes('ev.stopImmediatePropagation()'));
+  // Ctrl+Shift+V calls ev.preventDefault() so the browser does not also fire a duplicate paste
+  assert.match(vm, /if \(mod && ev\.shiftKey && ev\.code === 'KeyV'\) \{\s*ev\.preventDefault\(\);/);
 });

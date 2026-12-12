@@ -87,6 +87,11 @@ pub struct SyncedDeviceRecord {
     /// `"desktop"` | `"android"` | `"web"`
     pub platform: String,
     pub last_sync_at: DateTime<Utc>,
+    /// Optional non-loopback daemon endpoints (`https://...`, `http://100.x.y.z:8420`, LAN URLs)
+    /// advertised automatically so two standalone machines signed into the same account can elect
+    /// a realtime WebSocket collaboration hub without manual relay configuration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collab_endpoints: Vec<String>,
 }
 
 /// Portable UI & project settings synced automatically between Desktop and Android devices.

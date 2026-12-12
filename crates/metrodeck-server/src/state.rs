@@ -147,7 +147,8 @@ pub struct AppState {
     pub vault_plugins: Arc<metrodeck_vault::VaultPluginRegistry>,
     /// Client-side auto-rotating per-infra lease manager (active on remote Stations enrolled with a Control Plane).
     pub hub_lease: Arc<crate::infra_leases::HubLeaseClient>,
-    /// Daemon-lifetime random HMAC-SHA256 signing key for per-session MCP tokens.
+    /// Persistent daemon HMAC-SHA256 signing key for per-session MCP tokens (survives restarts
+    /// so long-lived detached tmux/ACP agent sessions keep valid MCP tokens across upgrades).
     pub mcp_signing_key: Arc<[u8; 32]>,
     /// Provider-agnostic cloud sync vault & in-memory notes/SpecFlow cache (zero daemon disk notes in cloud mode).
     pub cloud_vault: Arc<crate::cloud_vault::CloudVaultManager>,
@@ -155,7 +156,7 @@ pub struct AppState {
     pub collab: Arc<crate::collab::CollabHub>,
 }
 
-fn generate_daemon_signing_key() -> Arc<[u8; 32]> {
+fn generate_random_32_bytes() -> [u8; 32] {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut key = [0u8; 32];
     if SystemRandom::new().fill(&mut key).is_err() {
@@ -164,6 +165,41 @@ fn generate_daemon_signing_key() -> Arc<[u8; 32]> {
         key[..16].copy_from_slice(u1.as_bytes());
         key[16..].copy_from_slice(u2.as_bytes());
     }
+    key
+}
+
+/// Load the daemon's persisted 32-byte MCP HMAC signing key from `credentials_dir/.mcp_signing_key`,
+/// or generate and atomically persist a new `0600` key on first boot.
+/// Persisting this key ensures detached tmux/ACP agent sessions that survive a daemon restart or
+/// update do not get rejected with `"invalid or tampered MCP session token"`.
+fn load_or_create_mcp_signing_key(credentials_dir: &std::path::Path) -> Arc<[u8; 32]> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let abs_dir = if credentials_dir.is_absolute() {
+        credentials_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(credentials_dir))
+            .unwrap_or_else(|_| credentials_dir.to_path_buf())
+    };
+    let key_path = abs_dir.join(".mcp_signing_key");
+    if let Ok(meta) = std::fs::symlink_metadata(&key_path) {
+        if meta.file_type().is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&key_path) {
+                if let Ok(bytes) = URL_SAFE_NO_PAD.decode(raw.trim()) {
+                    if bytes.len() == 32 {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(&bytes);
+                        return Arc::new(key);
+                    }
+                }
+            }
+        }
+    }
+
+    let key = generate_random_32_bytes();
+    let encoded = URL_SAFE_NO_PAD.encode(key);
+    let _ = crate::net_security::write_secret_file_atomic(&key_path, encoded.as_bytes());
     Arc::new(key)
 }
 
@@ -199,7 +235,7 @@ impl AppState {
             config.hub_url.as_deref(),
             config.hub_refresh_token.as_deref(),
         ));
-        let mcp_signing_key = generate_daemon_signing_key();
+        let mcp_signing_key = load_or_create_mcp_signing_key(&config.credentials_dir);
         let cloud_vault = Arc::new(crate::cloud_vault::CloudVaultManager::new());
         let collab = Arc::new(crate::collab::CollabHub::new());
         let git_delegate = Arc::new(GitBuiltinToolDelegate {
@@ -326,13 +362,28 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             return None;
         }
 
-        let project_id = req
+        let req_project_id = req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let arg_project_id = req
             .args
             .get("project_id")
             .and_then(|v| v.as_str())
-            .map(String::from)
-            .or_else(|| req.project_id.clone())
-            .filter(|s| !s.trim().is_empty());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let (Some(rpid), Some(apid)) = (&req_project_id, &arg_project_id) {
+            if rpid != apid {
+                return Some(Err(ToolBridgeError::PolicyDenied(format!(
+                    "tool '{}' argument project_id '{}' conflicts with authoritative request project_id '{}'",
+                    tool.name, apid, rpid
+                ))));
+            }
+        }
+        let project_id = req_project_id.or(arg_project_id);
 
         let temp_state = AppState {
             config: self.config.clone(),
