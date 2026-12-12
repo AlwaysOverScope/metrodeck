@@ -12426,6 +12426,7 @@ async function quickApproveSessionReview(approvalId: string) {
         @contextmenu.prevent="closeSessionContextMenu"
       >
         <div
+          v-viewport-clamp
           class="ctx-menu"
           :style="{ left: `${sessionCtxMenu.x}px`, top: `${sessionCtxMenu.y}px` }"
           @click.stop
@@ -12567,6 +12568,7 @@ async function quickApproveSessionReview(approvalId: string) {
         @contextmenu.prevent="closeVmTermContextMenu"
       >
         <div
+          v-viewport-clamp
           class="ctx-menu"
           role="menu"
           aria-label="VM session actions"
@@ -12642,6 +12644,7 @@ async function quickApproveSessionReview(approvalId: string) {
         @contextmenu.prevent="closeVmFolderContextMenu"
       >
         <div
+          v-viewport-clamp
           class="ctx-menu"
           role="menu"
           aria-label="VM folder actions"
