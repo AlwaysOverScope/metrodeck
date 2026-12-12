@@ -2,8 +2,8 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
-import { formatShortVersion } from '@/services/version';
-import { decideWhatsNew } from '@/utils/whatsNew';
+import { APP_CHANGELOG_NOTES, APP_VERSION, formatShortVersion } from '@/services/version';
+import { decideWhatsNew, resolveWhatsNewContent } from '@/utils/whatsNew';
 import AeMarkdown from '@/components/AeMarkdown.vue';
 
 /**
@@ -24,12 +24,24 @@ const open = ref(false);
 const dontShowAgain = ref(false);
 /** Guard against a status refresh re-opening the screen in the same session after dismissal. */
 const resolvedForVersion = ref<string | null>(null);
+/** Snapshot the version & notes when opening so background server refreshes cannot blank the modal. */
+const shownVersion = ref<string | null>(null);
+const shownNotes = ref<string | null>(null);
 
 const versionInfo = computed(() => app.systemUpdateStatus?.version_info ?? null);
-const currentVersion = computed(() => versionInfo.value?.version ?? null);
-const notes = computed(() => versionInfo.value?.changelog_excerpt ?? null);
+const resolved = computed(() =>
+  resolveWhatsNewContent({
+    daemonVersion: versionInfo.value?.version ?? null,
+    daemonNotes: versionInfo.value?.changelog_excerpt ?? null,
+    appVersion: APP_VERSION,
+    appNotes: APP_CHANGELOG_NOTES,
+  })
+);
+const currentVersion = computed(() => resolved.value.version);
+const notes = computed(() => resolved.value.notes);
 
 function evaluate() {
+  if (open.value) return;
   const version = currentVersion.value;
   if (!version || resolvedForVersion.value === version) return;
 
@@ -46,7 +58,9 @@ function evaluate() {
     // Recorded without showing (first run, rollback, opted out) — settled for this version.
     if (!decision.show) resolvedForVersion.value = version;
   }
-  if (decision.show) {
+  if (decision.show && notes.value?.trim()) {
+    shownVersion.value = version;
+    shownNotes.value = notes.value.trim();
     dontShowAgain.value = false;
     open.value = true;
   }
@@ -56,7 +70,7 @@ function dismiss() {
   if (dontShowAgain.value) {
     settings.setWhatsNewOptOut(true);
   }
-  resolvedForVersion.value = currentVersion.value;
+  resolvedForVersion.value = shownVersion.value ?? currentVersion.value;
   open.value = false;
 }
 
@@ -79,7 +93,7 @@ function onScrimKeydown(ev: KeyboardEvent) {
 <template>
   <Transition name="ae-modal">
     <div
-      v-if="open"
+      v-if="open && shownNotes"
       class="ae-scrim"
       role="dialog"
       aria-modal="true"
@@ -90,12 +104,12 @@ function onScrimKeydown(ev: KeyboardEvent) {
     >
       <div class="ae-modal wn-modal">
         <div class="wn-head">
-          <span class="ae-pill ae-pill--info mono">{{ formatShortVersion(currentVersion) }}</span>
+          <span class="ae-pill ae-pill--info mono">{{ formatShortVersion(shownVersion) }}</span>
           <h2 id="whats-new-title" class="wn-title">What's New</h2>
         </div>
 
         <div class="wn-notes">
-          <AeMarkdown :text="notes ?? ''" />
+          <AeMarkdown :text="shownNotes" />
         </div>
 
         <div class="wn-foot">
@@ -122,6 +136,7 @@ function onScrimKeydown(ev: KeyboardEvent) {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 .wn-title {
@@ -132,6 +147,7 @@ function onScrimKeydown(ev: KeyboardEvent) {
 }
 
 .wn-notes {
+  min-height: 0;
   max-height: 52vh;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
@@ -148,6 +164,7 @@ function onScrimKeydown(ev: KeyboardEvent) {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
 }
 
 .wn-optout {

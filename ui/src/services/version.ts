@@ -1,6 +1,11 @@
 export const APP_VERSION: string =
   typeof __AE_APP_VERSION__ !== 'undefined' ? __AE_APP_VERSION__ : '0.1.0';
 
+export const APP_CHANGELOG_NOTES: string | null =
+  typeof __AE_APP_CHANGELOG__ !== 'undefined' && __AE_APP_CHANGELOG__.trim()
+    ? __AE_APP_CHANGELOG__.trim()
+    : null;
+
 export const APP_GIT_SHA: string =
   typeof __AE_GIT_SHA__ !== 'undefined' ? __AE_GIT_SHA__ : 'unknown';
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { decideWhatsNew } from '../src/utils/whatsNew.ts';
+import { decideWhatsNew, resolveWhatsNewContent } from '../src/utils/whatsNew.ts';
 
 /**
  * Every case here is one where showing the screen (or failing to record the version) would be
@@ -156,5 +156,49 @@ test('restartPending defaults to false, so an ordinary launch is unaffected', ()
   assert.equal(
     decideWhatsNew({ currentVersion: '0.2.20', lastSeenVersion: '0.2.19', notes }).show,
     true
+  );
+});
+
+test('resolveWhatsNewContent falls back to bundled app notes when daemon omits them or lags behind', () => {
+  const appNotes = '### Features\n\n- Bundled desktop release notes';
+  // Same version, daemon omitted changelog_excerpt -> use appNotes
+  assert.deepEqual(
+    resolveWhatsNewContent({
+      daemonVersion: '0.2.26',
+      daemonNotes: null,
+      appVersion: '0.2.26',
+      appNotes,
+    }),
+    { version: '0.2.26', notes: appNotes }
+  );
+  // Desktop app upgraded to 0.2.26 while connected daemon is still 0.2.25 -> use 0.2.26 appNotes
+  assert.deepEqual(
+    resolveWhatsNewContent({
+      daemonVersion: '0.2.25',
+      daemonNotes: null,
+      appVersion: '0.2.26',
+      appNotes,
+    }),
+    { version: '0.2.26', notes: appNotes }
+  );
+  // No daemon connected yet -> still resolves appNotes
+  assert.deepEqual(
+    resolveWhatsNewContent({
+      daemonVersion: null,
+      daemonNotes: null,
+      appVersion: '0.2.26',
+      appNotes,
+    }),
+    { version: '0.2.26', notes: appNotes }
+  );
+  // Daemon is newer than app and supplied notes -> prefer daemon notes
+  assert.deepEqual(
+    resolveWhatsNewContent({
+      daemonVersion: '0.2.27',
+      daemonNotes: '- Newer daemon notes',
+      appVersion: '0.2.26',
+      appNotes,
+    }),
+    { version: '0.2.27', notes: '- Newer daemon notes' }
   );
 });
