@@ -45,7 +45,7 @@ import {
   normalizeAnchorSide,
   type AnchorSide,
   type ConcreteAnchorSide,
-  type HotspotPoint,
+  type HotspotHit,
 } from '@/utils/canvasConnectors';
 import {
   buildComplexShapePaths,
@@ -592,7 +592,7 @@ watch([editingNodeId, editingConnectorId], ([nodeId, connId]) => {
 });
 const pendingConnectorFromId = ref<string | null>(null);
 const pendingConnectorFromAnchor = ref<ConcreteAnchorSide | null>(null);
-const hoveredHotspot = ref<HotspotPoint | null>(null);
+const hoveredHotspot = ref<HotspotHit | null>(null);
 const connectorDrag = reactive<{
   active: boolean;
   kind: 'new' | 'reattach';
@@ -601,6 +601,7 @@ const connectorDrag = reactive<{
   pointerId: number | null;
   startClientX: number;
   startClientY: number;
+  fromPoint: { x: number; y: number } | null;
   moved: boolean;
 }>({
   active: false,
@@ -610,6 +611,7 @@ const connectorDrag = reactive<{
   pointerId: null,
   startClientX: 0,
   startClientY: 0,
+  fromPoint: null,
   moved: false,
 });
 const cursorWorld = reactive({ x: 0, y: 0 });
@@ -732,6 +734,7 @@ const sectionNodes = computed(() =>
   )
 );
 const regularNodes = computed(() => board.nodes.filter((n) => n.type !== 'section'));
+const orderedConnectorNodes = computed(() => [...sectionNodes.value, ...regularNodes.value]);
 
 const smartSnapEnabled = ref(true);
 const activeSnapGuides = ref<SnapAlignmentGuide[]>([]);
@@ -789,11 +792,56 @@ function cancelConnectorDrag() {
   connectorDrag.active = false;
   connectorDrag.connId = null;
   connectorDrag.pointerId = null;
+  connectorDrag.fromPoint = null;
   connectorDrag.moved = false;
   hoveredHotspot.value = null;
   window.removeEventListener('pointermove', onConnectorDragMove, true);
   window.removeEventListener('pointerup', onConnectorDragUp, true);
   window.removeEventListener('pointercancel', onConnectorDragUp, true);
+}
+
+function getNewConnectorSourcePoint(): { x: number; y: number } | null {
+  if (pendingConnectorFromId.value) {
+    const src = nodeById(pendingConnectorFromId.value);
+    if (!src) return null;
+    if (pendingConnectorFromAnchor.value) {
+      const hp = getNodeHotspot(src, pendingConnectorFromAnchor.value);
+      return { x: hp.x, y: hp.y };
+    }
+    return { x: src.x + src.w / 2, y: src.y + src.h / 2 };
+  }
+  return connectorDrag.fromPoint;
+}
+
+function startNewConnectorDrag(
+  e: PointerEvent,
+  opts: {
+    fromId?: string | null;
+    fromAnchor?: ConcreteAnchorSide | null;
+    fromPoint?: { x: number; y: number } | null;
+    cursorX: number;
+    cursorY: number;
+  }
+) {
+  pendingConnectorFromId.value = opts.fromId ?? null;
+  pendingConnectorFromAnchor.value = opts.fromAnchor ?? null;
+  cursorWorld.x = opts.cursorX;
+  cursorWorld.y = opts.cursorY;
+  hoveredHotspot.value = null;
+
+  connectorDrag.active = true;
+  connectorDrag.kind = 'new';
+  connectorDrag.connId = null;
+  connectorDrag.end = 'to';
+  connectorDrag.pointerId = e.pointerId;
+  connectorDrag.startClientX = e.clientX;
+  connectorDrag.startClientY = e.clientY;
+  connectorDrag.fromPoint = opts.fromPoint ? { ...opts.fromPoint } : null;
+  connectorDrag.moved = false;
+
+  window.addEventListener('pointermove', onConnectorDragMove, true);
+  window.addEventListener('pointerup', onConnectorDragUp, true);
+  window.addEventListener('pointercancel', onConnectorDragUp, true);
 }
 
 function showHotspotsForNode(nodeId: string): boolean {
@@ -845,24 +893,13 @@ function onHotspotPointerDown(node: BoardNode, side: ConcreteAnchorSide, e: Poin
   }
 
   const hp = getNodeHotspot(node, side);
-  pendingConnectorFromId.value = node.id;
-  pendingConnectorFromAnchor.value = side;
-  cursorWorld.x = hp.x;
-  cursorWorld.y = hp.y;
-  hoveredHotspot.value = null;
-
-  connectorDrag.active = true;
-  connectorDrag.kind = 'new';
-  connectorDrag.connId = null;
-  connectorDrag.end = 'to';
-  connectorDrag.pointerId = e.pointerId;
-  connectorDrag.startClientX = e.clientX;
-  connectorDrag.startClientY = e.clientY;
-  connectorDrag.moved = false;
-
-  window.addEventListener('pointermove', onConnectorDragMove, true);
-  window.addEventListener('pointerup', onConnectorDragUp, true);
-  window.addEventListener('pointercancel', onConnectorDragUp, true);
+  startNewConnectorDrag(e, {
+    fromId: node.id,
+    fromAnchor: side,
+    fromPoint: null,
+    cursorX: hp.x,
+    cursorY: hp.y,
+  });
 }
 
 function onConnectorEndpointPointerDown(
@@ -917,8 +954,9 @@ function onConnectorDragMove(e: PointerEvent) {
   cursorWorld.y = world.y;
 
   if (connectorDrag.kind === 'new') {
-    const hit = findNearestHotspot(board.nodes, world.x, world.y, board.viewport.zoom, {
+    const hit = findNearestHotspot(orderedConnectorNodes.value, world.x, world.y, board.viewport.zoom, {
       excludeNodeId: pendingConnectorFromId.value,
+      sourcePoint: getNewConnectorSourcePoint(),
     });
     hoveredHotspot.value = hit;
     if (hit) {
@@ -932,15 +970,22 @@ function onConnectorDragMove(e: PointerEvent) {
   const conn = board.connectors.find((c) => c.id === connectorDrag.connId);
   if (!conn) return;
   const otherNodeId = connectorDrag.end === 'from' ? conn.toId : conn.fromId;
-  const hit = findNearestHotspot(board.nodes, world.x, world.y, board.viewport.zoom, {
+  const otherNode = otherNodeId ? nodeById(otherNodeId) : undefined;
+  const otherPt = otherNode
+    ? { x: otherNode.x + otherNode.w / 2, y: otherNode.y + otherNode.h / 2 }
+    : connectorDrag.end === 'from'
+      ? conn.toPoint ?? null
+      : conn.fromPoint ?? null;
+  const hit = findNearestHotspot(orderedConnectorNodes.value, world.x, world.y, board.viewport.zoom, {
     excludeNodeId: otherNodeId || null,
+    sourcePoint: otherPt,
   });
   hoveredHotspot.value = hit;
 
   if (connectorDrag.end === 'from') {
     if (hit) {
       conn.fromId = hit.nodeId;
-      conn.fromAnchor = hit.side;
+      conn.fromAnchor = hit.exactPort ? hit.side : 'auto';
       conn.fromPoint = null;
     } else {
       conn.fromId = '';
@@ -950,7 +995,7 @@ function onConnectorDragMove(e: PointerEvent) {
   } else {
     if (hit) {
       conn.toId = hit.nodeId;
-      conn.toAnchor = hit.side;
+      conn.toAnchor = hit.exactPort ? hit.side : 'auto';
       conn.toPoint = null;
     } else {
       conn.toId = '';
@@ -966,27 +1011,51 @@ function onConnectorDragUp(e: PointerEvent) {
   }
   const kind = connectorDrag.kind;
   const moved = connectorDrag.moved;
-  const snapHit = hoveredHotspot.value;
   const world = clientToWorld(e.clientX, e.clientY);
   const fromId = pendingConnectorFromId.value;
   const fromAnchor = pendingConnectorFromAnchor.value;
+  const fromPoint = connectorDrag.fromPoint ? { ...connectorDrag.fromPoint } : null;
+  const sourcePt = getNewConnectorSourcePoint();
+  const snapHit =
+    hoveredHotspot.value ??
+    (kind === 'new' && moved
+      ? findNearestHotspot(orderedConnectorNodes.value, world.x, world.y, board.viewport.zoom, {
+          excludeNodeId: fromId,
+          sourcePoint: sourcePt,
+        })
+      : null);
 
   cancelConnectorDrag();
 
   if (kind === 'new') {
     if (!moved) {
-      // Short click on a hotspot -> enter click-to-connect mode from that exact hotspot!
-      activeTool.value = 'connector';
+      // Short click on a node or hotspot -> stay in click-to-connect mode from that source!
+      if (fromId) {
+        activeTool.value = 'connector';
+      }
       return;
     }
     if (fromId) {
+      // If pointer stayed inside the starting node itself without reaching another node, keep click-to-connect
+      const fromNode = nodeById(fromId);
+      if (
+        !snapHit &&
+        fromNode &&
+        world.x >= fromNode.x &&
+        world.x <= fromNode.x + fromNode.w &&
+        world.y >= fromNode.y &&
+        world.y <= fromNode.y + fromNode.h
+      ) {
+        activeTool.value = 'connector';
+        return;
+      }
       const conn: BoardConnector = snapHit
         ? {
             id: makeId('conn'),
             fromId,
             toId: snapHit.nodeId,
             fromAnchor: fromAnchor ?? 'auto',
-            toAnchor: snapHit.side,
+            toAnchor: snapHit.exactPort ? snapHit.side : 'auto',
             label: '',
             color: activeColor.value === 'amber' ? 'slate' : activeColor.value,
             direction: activeConnectorDirection.value,
@@ -1005,6 +1074,44 @@ function onConnectorDragUp(e: PointerEvent) {
       board.connectors.push(conn);
       pendingConnectorFromId.value = null;
       pendingConnectorFromAnchor.value = null;
+      selectedNodeIds.value = new Set();
+      selectedStrokeIds.value = new Set();
+      selectedConnectorIds.value = new Set([conn.id]);
+      activeTool.value = 'select';
+      emitBoardState();
+      stageRef.value?.focus({ preventScroll: true });
+      return;
+    }
+    if (fromPoint) {
+      const dragDist = Math.hypot(world.x - fromPoint.x, world.y - fromPoint.y);
+      if (!snapHit && dragDist < 12) {
+        return;
+      }
+      const conn: BoardConnector = snapHit
+        ? {
+            id: makeId('conn'),
+            fromId: '',
+            toId: snapHit.nodeId,
+            fromAnchor: 'auto',
+            toAnchor: snapHit.exactPort ? snapHit.side : 'auto',
+            fromPoint,
+            label: '',
+            color: activeColor.value === 'amber' ? 'slate' : activeColor.value,
+            direction: activeConnectorDirection.value,
+          }
+        : {
+            id: makeId('conn'),
+            fromId: '',
+            toId: '',
+            fromAnchor: 'auto',
+            toAnchor: 'auto',
+            fromPoint,
+            toPoint: { x: Math.round(world.x), y: Math.round(world.y) },
+            label: '',
+            color: activeColor.value === 'amber' ? 'slate' : activeColor.value,
+            direction: activeConnectorDirection.value,
+          };
+      board.connectors.push(conn);
       selectedNodeIds.value = new Set();
       selectedStrokeIds.value = new Set();
       selectedConnectorIds.value = new Set([conn.id]);
@@ -1733,14 +1840,32 @@ function onStagePointerDown(e: PointerEvent) {
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
 
-  if (activeTool.value === 'connector' && pendingConnectorFromId.value && !connectorDrag.active) {
-    hoveredHotspot.value = findNearestHotspot(board.nodes, world.x, world.y, board.viewport.zoom, {
-      excludeNodeId: pendingConnectorFromId.value,
-    });
-  }
-
   if (activeTool.value === 'connector') {
-    pendingConnectorFromId.value = null;
+    if (pendingConnectorFromId.value) {
+      pendingConnectorFromId.value = null;
+      pendingConnectorFromAnchor.value = null;
+      hoveredHotspot.value = null;
+      return;
+    }
+    e.preventDefault();
+    const startHit = findNearestHotspot(orderedConnectorNodes.value, world.x, world.y, board.viewport.zoom);
+    if (startHit) {
+      startNewConnectorDrag(e, {
+        fromId: startHit.nodeId,
+        fromAnchor: startHit.exactPort ? startHit.side : null,
+        fromPoint: null,
+        cursorX: startHit.x,
+        cursorY: startHit.y,
+      });
+    } else {
+      startNewConnectorDrag(e, {
+        fromId: null,
+        fromAnchor: null,
+        fromPoint: { x: Math.round(world.x), y: Math.round(world.y) },
+        cursorX: world.x,
+        cursorY: world.y,
+      });
+    }
     return;
   }
 
@@ -1917,19 +2042,25 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
   if (activeTool.value === 'connector') {
     const world = clientToWorld(e.clientX, e.clientY);
     if (!pendingConnectorFromId.value) {
+      e.preventDefault();
       const hp = findNearestHotspot([node], world.x, world.y, board.viewport.zoom);
-      pendingConnectorFromId.value = node.id;
-      pendingConnectorFromAnchor.value = hp?.side ?? null;
-      cursorWorld.x = hp?.x ?? world.x;
-      cursorWorld.y = hp?.y ?? world.y;
+      startNewConnectorDrag(e, {
+        fromId: node.id,
+        fromAnchor: hp?.exactPort ? hp.side : null,
+        fromPoint: null,
+        cursorX: hp?.exactPort ? hp.x : world.x,
+        cursorY: hp?.exactPort ? hp.y : world.y,
+      });
     } else if (pendingConnectorFromId.value !== node.id) {
-      const targetHp = findNearestHotspot([node], world.x, world.y, board.viewport.zoom);
+      const targetHp = findNearestHotspot([node], world.x, world.y, board.viewport.zoom, {
+        sourcePoint: getNewConnectorSourcePoint(),
+      });
       const conn: BoardConnector = {
         id: makeId('conn'),
         fromId: pendingConnectorFromId.value,
         toId: node.id,
         fromAnchor: pendingConnectorFromAnchor.value ?? 'auto',
-        toAnchor: targetHp?.side ?? 'auto',
+        toAnchor: targetHp?.exactPort ? targetHp.side : 'auto',
         label: '',
         color: activeColor.value === 'amber' ? 'slate' : activeColor.value,
         direction: activeConnectorDirection.value,
@@ -2112,8 +2243,9 @@ function onStagePointerMove(e: PointerEvent) {
   cursorWorld.y = world.y;
 
   if (activeTool.value === 'connector' && pendingConnectorFromId.value && !connectorDrag.active) {
-    hoveredHotspot.value = findNearestHotspot(board.nodes, world.x, world.y, board.viewport.zoom, {
+    hoveredHotspot.value = findNearestHotspot(orderedConnectorNodes.value, world.x, world.y, board.viewport.zoom, {
       excludeNodeId: pendingConnectorFromId.value,
+      sourcePoint: getNewConnectorSourcePoint(),
     });
   }
 
@@ -3124,25 +3256,24 @@ const svgBounds = computed(() => {
 });
 
 const pendingConnectorPreview = computed(() => {
+  const hasFromNode = Boolean(pendingConnectorFromId.value);
+  const hasFreeStart = Boolean(
+    connectorDrag.active && connectorDrag.kind === 'new' && connectorDrag.moved && connectorDrag.fromPoint
+  );
   const showPreview =
-    (activeTool.value === 'connector' && Boolean(pendingConnectorFromId.value)) ||
-    (connectorDrag.active && connectorDrag.kind === 'new' && connectorDrag.moved && Boolean(pendingConnectorFromId.value));
-  if (!showPreview || !pendingConnectorFromId.value) return null;
+    (activeTool.value === 'connector' && hasFromNode) ||
+    (connectorDrag.active && connectorDrag.kind === 'new' && connectorDrag.moved && (hasFromNode || hasFreeStart));
+  if (!showPreview) return null;
   const hit = hoveredHotspot.value;
   const geo = computeConnectorGeometry(
-    hit
-      ? {
-          fromId: pendingConnectorFromId.value,
-          fromAnchor: pendingConnectorFromAnchor.value ?? 'auto',
-          toId: hit.nodeId,
-          toAnchor: hit.side,
-        }
-      : {
-          fromId: pendingConnectorFromId.value,
-          fromAnchor: pendingConnectorFromAnchor.value ?? 'auto',
-          toId: '',
-          toPoint: { x: cursorWorld.x, y: cursorWorld.y },
-        },
+    {
+      fromId: pendingConnectorFromId.value ?? '',
+      fromAnchor: pendingConnectorFromAnchor.value ?? 'auto',
+      fromPoint: !pendingConnectorFromId.value ? connectorDrag.fromPoint : null,
+      toId: hit ? hit.nodeId : '',
+      toAnchor: hit ? hit.side : 'auto',
+      toPoint: hit ? null : { x: cursorWorld.x, y: cursorWorld.y },
+    },
     nodeById
   );
   return geo?.d ?? null;
@@ -3774,6 +3905,8 @@ const uid = Math.random().toString(36).slice(2, 7);
           :key="item.conn.id"
           class="connector-group"
           :data-connector-id="item.conn.id"
+          :data-from-node="item.conn.fromId || ''"
+          :data-to-node="item.conn.toId || ''"
           :data-direction="normalizeConnectorDirection(item.conn.direction)"
           :data-from-anchor="item.fromSide || 'free'"
           :data-to-anchor="item.toSide || 'free'"
