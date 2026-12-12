@@ -31,6 +31,13 @@ import {
   reparentForSectionBounds,
   sortSectionsForRender,
 } from '@/utils/canvasSections';
+import type { CollabPresenceEntry } from '@/types/protocol';
+import { formatCollaboratorLabel } from '@/utils/collabReconcile';
+import {
+  getCollabColorForPeer,
+  mergeCanvasBoardStates,
+  type CanvasBoardLike,
+} from '@/utils/canvasCollabMerge';
 
 export type BoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type ShapeVariant = 'rect' | 'pill' | 'diamond' | 'circle';
@@ -90,12 +97,16 @@ const props = withDefaults(
     canUndo?: boolean;
     canRedo?: boolean;
     embedded?: boolean;
+    remotePeers?: CollabPresenceEntry[];
+    selfUserId?: string | null;
   }>(),
   {
     controlledHistory: false,
     canUndo: false,
     canRedo: false,
     embedded: false,
+    remotePeers: () => [],
+    selfUserId: null,
   }
 );
 
@@ -103,6 +114,16 @@ const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
   (e: 'undo'): void;
   (e: 'redo'): void;
+  (
+    e: 'collab-presence',
+    payload: {
+      activity: string;
+      cursorX?: number | null;
+      cursorY?: number | null;
+      selectedIds?: string[];
+      activeTool?: string;
+    }
+  ): void;
   (
     e: 'dispatch-selection',
     payload: {
@@ -358,7 +379,26 @@ const effectiveCanRedo = computed(() =>
   props.controlledHistory ? props.canRedo : localHistory.value.future.length > 0
 );
 
-function applySerializedBoard(nextVal: string, preserveViewport = false) {
+function snapshotBoardState(): BoardState {
+  return {
+    version: board.version,
+    viewport: {
+      x: board.viewport.x,
+      y: board.viewport.y,
+      zoom: board.viewport.zoom,
+    },
+    nodes: board.nodes.map((n) => ({ ...n })),
+    connectors: board.connectors.map((c) => ({ ...c })),
+    strokes: board.strokes.map((s) => ({
+      ...s,
+      points: s.points.map(([px, py]) => [px, py] as [number, number]),
+    })),
+  };
+}
+
+let lastSyncedBaseBoard: BoardState | null = parseBoardJson(props.modelValue);
+
+function applySerializedBoard(nextVal: string, preserveViewport = false, preserveSelection = false) {
   const parsed = parseBoardJson(nextVal);
   board.version = parsed.version;
   if (!preserveViewport) {
@@ -369,11 +409,21 @@ function applySerializedBoard(nextVal: string, preserveViewport = false) {
   board.nodes = parsed.nodes;
   board.connectors = parsed.connectors;
   board.strokes = parsed.strokes;
-  clearSelection();
-  editingNodeId.value = null;
-  editingConnectorId.value = null;
-  pendingConnectorFromId.value = null;
-  closeContextMenu();
+  lastSyncedBaseBoard = parsed;
+  if (preserveSelection) {
+    const validNodes = new Set(parsed.nodes.map((n) => n.id));
+    const validConns = new Set(parsed.connectors.map((c) => c.id));
+    const validStrokes = new Set(parsed.strokes.map((s) => s.id));
+    selectedNodeIds.value = new Set([...selectedNodeIds.value].filter((id) => validNodes.has(id)));
+    selectedConnectorIds.value = new Set([...selectedConnectorIds.value].filter((id) => validConns.has(id)));
+    selectedStrokeIds.value = new Set([...selectedStrokeIds.value].filter((id) => validStrokes.has(id)));
+  } else {
+    clearSelection();
+    editingNodeId.value = null;
+    editingConnectorId.value = null;
+    pendingConnectorFromId.value = null;
+    closeContextMenu();
+  }
 }
 
 function emitBoardState(opts?: { coalesce?: boolean }) {
@@ -399,6 +449,7 @@ function emitBoardState(opts?: { coalesce?: boolean }) {
     });
   }
   lastEmittedJson = serialized;
+  lastSyncedBaseBoard = payload;
   emit('update:modelValue', serialized);
 }
 
@@ -434,6 +485,62 @@ function triggerRedo() {
 
 let pendingExternalBoardJson: string | null = null;
 let textEmitTimer: ReturnType<typeof setTimeout> | null = null;
+let liveDragEmitTimer: ReturnType<typeof setTimeout> | null = null;
+let lastLiveDragEmitAt = 0;
+
+function scheduleLiveDragEmit() {
+  const now = Date.now();
+  const elapsed = now - lastLiveDragEmitAt;
+  if (elapsed >= 90) {
+    lastLiveDragEmitAt = now;
+    if (liveDragEmitTimer) {
+      clearTimeout(liveDragEmitTimer);
+      liveDragEmitTimer = null;
+    }
+    emitBoardState({ coalesce: true });
+    return;
+  }
+  if (!liveDragEmitTimer) {
+    liveDragEmitTimer = setTimeout(() => {
+      liveDragEmitTimer = null;
+      lastLiveDragEmitAt = Date.now();
+      emitBoardState({ coalesce: true });
+    }, Math.max(16, 90 - elapsed));
+  }
+}
+
+function getLocallyProtectedNodeIds(): Set<string> {
+  const set = new Set<string>();
+  if (editingNodeId.value) set.add(editingNodeId.value);
+  if (interaction.mode === 'drag-nodes') {
+    for (const id of Object.keys(interaction.dragOrigins)) set.add(id);
+  }
+  if (interaction.mode === 'resize' && interaction.resizeNodeId) {
+    set.add(interaction.resizeNodeId);
+  }
+  if (interaction.mode === 'create-drag' && interaction.draftNodeId) {
+    set.add(interaction.draftNodeId);
+  }
+  return set;
+}
+
+function applyConcurrentRemoteBoard(nextVal: string): boolean {
+  const parsedRemote = parseBoardJson(nextVal);
+  const protectedIds = getLocallyProtectedNodeIds();
+  const { merged, changed } = mergeCanvasBoardStates({
+    base: lastSyncedBaseBoard as CanvasBoardLike | null,
+    local: snapshotBoardState() as CanvasBoardLike,
+    remote: parsedRemote as CanvasBoardLike,
+    protectedNodeIds: protectedIds,
+    preferLocalOnConflict: true,
+  });
+  lastSyncedBaseBoard = parsedRemote;
+  if (!changed) return false;
+  board.nodes = merged.nodes as BoardNode[];
+  board.connectors = merged.connectors as BoardConnector[];
+  board.strokes = merged.strokes as BoardStroke[];
+  return true;
+}
 
 function flushPendingExternalBoard() {
   if (
@@ -452,7 +559,7 @@ function flushPendingExternalBoard() {
     if (!props.controlledHistory) {
       localHistory.value = createHistoryStack(deferred);
     }
-    applySerializedBoard(deferred, true);
+    applySerializedBoard(deferred, true, true);
   }
 }
 
@@ -494,13 +601,15 @@ watch(
   () => props.modelValue,
   (nextVal) => {
     if (nextVal === lastEmittedJson) return;
-    // Never blow away an in-progress edit or drag/resize/draw when a background poll arrives.
+    // During active local editing or drag/resize, merge non-conflicting remote objects live
+    // without disturbing the node/viewport the local operator is actively manipulating!
     if (
       editingNodeId.value !== null ||
       editingConnectorId.value !== null ||
       interaction.mode !== 'none' ||
       activePointers.size > 0
     ) {
+      applyConcurrentRemoteBoard(nextVal);
       pendingExternalBoardJson = nextVal;
       return;
     }
@@ -509,7 +618,7 @@ watch(
     if (!props.controlledHistory) {
       localHistory.value = createHistoryStack(nextVal);
     }
-    applySerializedBoard(nextVal, !wasEmpty);
+    applySerializedBoard(nextVal, !wasEmpty, !wasEmpty);
     if (wasEmpty && board.nodes.length > 0 && board.viewport.x === 0 && board.viewport.y === 0) {
       void nextTick(() => fitToView());
     }
@@ -535,6 +644,133 @@ watch([editingNodeId, editingConnectorId], ([nodeId, connId]) => {
   if (nodeId === null && connId === null) {
     flushPendingExternalBoard();
   }
+  emitCanvasCollabPresence(true);
+});
+
+// ---- Live Multiplayer Presence (Cursors, Selection Halos & Collaborator Strip) ----
+let pointerOnStage = false;
+let lastPresenceEmitAt = 0;
+let presenceEmitTimer: ReturnType<typeof setTimeout> | null = null;
+
+function computeCanvasActivity(): string {
+  if (editingNodeId.value || editingConnectorId.value) return 'typing';
+  if (interaction.mode === 'drag-nodes' || interaction.mode === 'resize') return 'dragging';
+  if (interaction.mode === 'draw') return 'drawing';
+  return 'viewing';
+}
+
+function emitCanvasCollabPresenceNow(includeCursor = pointerOnStage) {
+  lastPresenceEmitAt = Date.now();
+  const sel = [...selectedNodeIds.value, ...selectedConnectorIds.value].slice(0, 32);
+  emit('collab-presence', {
+    activity: computeCanvasActivity(),
+    cursorX: includeCursor ? Math.round(cursorWorld.x * 10) / 10 : null,
+    cursorY: includeCursor ? Math.round(cursorWorld.y * 10) / 10 : null,
+    selectedIds: sel,
+    activeTool: activeTool.value,
+  });
+}
+
+function emitCanvasCollabPresence(immediate = false) {
+  if (immediate) {
+    if (presenceEmitTimer) {
+      clearTimeout(presenceEmitTimer);
+      presenceEmitTimer = null;
+    }
+    emitCanvasCollabPresenceNow();
+    return;
+  }
+  const now = Date.now();
+  const elapsed = now - lastPresenceEmitAt;
+  if (elapsed >= 50) {
+    if (presenceEmitTimer) {
+      clearTimeout(presenceEmitTimer);
+      presenceEmitTimer = null;
+    }
+    emitCanvasCollabPresenceNow();
+    return;
+  }
+  if (!presenceEmitTimer) {
+    presenceEmitTimer = setTimeout(() => {
+      presenceEmitTimer = null;
+      emitCanvasCollabPresenceNow();
+    }, Math.max(16, 50 - elapsed));
+  }
+}
+
+function onStagePointerLeave() {
+  pointerOnStage = false;
+  if (presenceEmitTimer) {
+    clearTimeout(presenceEmitTimer);
+    presenceEmitTimer = null;
+  }
+  emitCanvasCollabPresenceNow(false);
+}
+
+watch(
+  [selectedNodeIds, selectedConnectorIds, activeTool],
+  () => {
+    emitCanvasCollabPresence(true);
+  },
+  { deep: false }
+);
+
+const remotePeerViews = computed(() =>
+  (props.remotePeers ?? []).map((peer) => {
+    const color = getCollabColorForPeer(peer.actor.client_id || peer.actor.user_id);
+    const label = formatCollaboratorLabel(peer.actor, props.selfUserId);
+    const hasCursor =
+      typeof peer.cursor_x === 'number' &&
+      Number.isFinite(peer.cursor_x) &&
+      typeof peer.cursor_y === 'number' &&
+      Number.isFinite(peer.cursor_y);
+    return {
+      clientId: peer.actor.client_id,
+      label,
+      color,
+      activity: peer.activity || 'viewing',
+      hasCursor,
+      cursorX: hasCursor ? (peer.cursor_x as number) : 0,
+      cursorY: hasCursor ? (peer.cursor_y as number) : 0,
+      selectedIds: Array.isArray(peer.selected_ids) ? peer.selected_ids : [],
+    };
+  })
+);
+
+const remoteCanvasCursors = computed(() =>
+  remotePeerViews.value.filter((p) => p.hasCursor)
+);
+
+const remoteSelectionHalos = computed(() => {
+  const halos: Array<{
+    key: string;
+    nodeId: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    label: string;
+    activity: string;
+    color: ReturnType<typeof getCollabColorForPeer>;
+  }> = [];
+  for (const peer of remotePeerViews.value) {
+    for (const id of peer.selectedIds) {
+      const n = board.nodes.find((item) => item.id === id);
+      if (!n) continue;
+      halos.push({
+        key: `${peer.clientId}:${n.id}`,
+        nodeId: n.id,
+        x: n.x,
+        y: n.y,
+        w: n.w,
+        h: n.h,
+        label: peer.label,
+        activity: peer.activity,
+        color: peer.color,
+      });
+    }
+  }
+  return halos;
 });
 const pendingConnectorFromId = ref<string | null>(null);
 const cursorWorld = reactive({ x: 0, y: 0 });
@@ -990,6 +1226,8 @@ function onStagePointerDown(e: PointerEvent) {
   const world = clientToWorld(e.clientX, e.clientY);
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
+  pointerOnStage = true;
+  emitCanvasCollabPresence(false);
 
   if (activeTool.value === 'connector') {
     pendingConnectorFromId.value = null;
@@ -1353,6 +1591,8 @@ function onStagePointerMove(e: PointerEvent) {
   const world = clientToWorld(e.clientX, e.clientY);
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
+  pointerOnStage = true;
+  emitCanvasCollabPresence(false);
 
   if (interaction.mode === 'pan') {
     board.viewport.x = interaction.startVpX + (e.clientX - interaction.startClientX);
@@ -1437,6 +1677,7 @@ function onStagePointerMove(e: PointerEvent) {
       }
     }
     dropTargetSectionId.value = nextDropSec;
+    scheduleLiveDragEmit();
     return;
   }
 
@@ -1504,6 +1745,9 @@ function onStagePointerMove(e: PointerEvent) {
     }
     if (n.type === 'section') {
       capturePreviewNodeIds.value = new Set(findNodesFullyContainedByRect(board.nodes, n, n.id));
+    }
+    if (interaction.dragMoved) {
+      scheduleLiveDragEmit();
     }
     return;
   }
@@ -2710,6 +2954,14 @@ onMounted(() => {
 
 onUnmounted(() => {
   clearTouchLongPress();
+  if (liveDragEmitTimer) {
+    clearTimeout(liveDragEmitTimer);
+    liveDragEmitTimer = null;
+  }
+  if (presenceEmitTimer) {
+    clearTimeout(presenceEmitTimer);
+    presenceEmitTimer = null;
+  }
   if (textEmitTimer) {
     clearTimeout(textEmitTimer);
     textEmitTimer = null;
@@ -2755,6 +3007,7 @@ const uid = Math.random().toString(36).slice(2, 7);
     @pointerdown.capture="onStageActivate($event)"
     @pointerdown="onStagePointerDown"
     @pointermove="onStagePointerMove"
+    @pointerleave="onStagePointerLeave"
     @pointerup="onStagePointerUp"
     @pointercancel="onStagePointerUp"
     @dblclick="onStageDoubleClick"
@@ -3302,6 +3555,88 @@ const uid = Math.random().toString(36).slice(2, 7);
           height: `${interaction.marquee.h}px`,
         }"
       />
+
+      <!-- Layer 5a: Remote Collaborator Selection & Drag Halos -->
+      <div
+        v-for="halo in remoteSelectionHalos"
+        :key="halo.key"
+        class="remote-selection-halo"
+        :class="{ 'remote-selection-halo--dragging': halo.activity === 'dragging' }"
+        :style="{
+          left: `${halo.x - 3}px`,
+          top: `${halo.y - 3}px`,
+          width: `${halo.w + 6}px`,
+          height: `${halo.h + 6}px`,
+          borderColor: halo.color.stroke,
+          boxShadow: `0 0 0 2px ${halo.color.halo}`,
+        }"
+        aria-hidden="true"
+      >
+        <span
+          class="remote-selection-tag"
+          :style="{
+            background: halo.color.pillBg,
+            color: halo.color.pillText,
+            transform: `scale(${1 / board.viewport.zoom})`,
+          }"
+        >
+          {{ halo.label }}
+        </span>
+      </div>
+
+      <!-- Layer 5b: Live Multiplayer Cursors (World-Space, Constant Screen Scale) -->
+      <div
+        v-for="peer in remoteCanvasCursors"
+        :key="peer.clientId"
+        class="remote-cursor"
+        :style="{
+          transform: `translate3d(${peer.cursorX}px, ${peer.cursorY}px, 0) scale(${1 / board.viewport.zoom})`,
+        }"
+        aria-hidden="true"
+      >
+        <svg
+          class="remote-cursor__arrow"
+          viewBox="0 0 18 18"
+          width="17"
+          height="17"
+          fill="none"
+        >
+          <path
+            d="M2.2 1.8L15.4 7.2L9.4 9.5L7.1 15.5L2.2 1.8Z"
+            :fill="peer.color.stroke"
+            stroke="#090B10"
+            stroke-width="1.35"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span
+          class="remote-cursor__pill"
+          :style="{
+            background: peer.color.pillBg,
+            color: peer.color.pillText,
+          }"
+        >
+          {{ peer.label }}
+        </span>
+      </div>
+    </div>
+
+    <!-- Active Multiplayer Collaborators HUD Strip -->
+    <div
+      v-if="remotePeerViews.length > 0"
+      class="board-collab-hud"
+      :class="{ 'board-collab-hud--embedded': embedded }"
+      @pointerdown.stop
+    >
+      <span
+        v-for="peer in remotePeerViews"
+        :key="peer.clientId"
+        class="board-collab-chip"
+        :title="`${peer.label} (${peer.activity})`"
+      >
+        <span class="board-collab-chip__dot" :style="{ background: peer.color.stroke }" />
+        <span class="board-collab-chip__name">{{ peer.label }}</span>
+      </span>
     </div>
 
     <!-- Subtle Empty Canvas Guide -->
@@ -5481,5 +5816,117 @@ const uid = Math.random().toString(36).slice(2, 7);
 .ctx-menu-leave-to {
   opacity: 0;
   transform: scale(0.96);
+}
+
+/* ---- Live Multiplayer Cursors, Selection Halos & Collaborator HUD ---- */
+.remote-selection-halo {
+  position: absolute;
+  border: 1.75px solid var(--ae-accent-primary);
+  border-radius: 12px;
+  pointer-events: none;
+  z-index: 44;
+  transition:
+    left 75ms linear,
+    top 75ms linear,
+    width 75ms linear,
+    height 75ms linear;
+}
+
+.remote-selection-halo--dragging {
+  border-style: dashed;
+}
+
+.remote-selection-tag {
+  position: absolute;
+  right: 0;
+  top: -22px;
+  transform-origin: bottom right;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+}
+
+.remote-cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  z-index: 60;
+  display: inline-flex;
+  align-items: flex-start;
+  will-change: transform;
+  transition: transform 75ms linear;
+}
+
+.remote-cursor__arrow {
+  display: block;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.32));
+}
+
+.remote-cursor__pill {
+  margin-left: 2px;
+  margin-top: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+.board-collab-hud {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 32;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 320px;
+  pointer-events: none;
+}
+
+.board-collab-hud--embedded {
+  top: 8px;
+  right: 8px;
+}
+
+.board-collab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ae-bg-elevated) 86%, transparent);
+  border: 1px solid var(--ae-border-subtle);
+  backdrop-filter: blur(12px);
+  color: var(--ae-text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+}
+
+.board-collab-chip__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.board-collab-chip__name {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>
