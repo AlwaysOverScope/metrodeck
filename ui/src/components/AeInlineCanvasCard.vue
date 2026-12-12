@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue';
 import AeCanvasBoard, { type DispatchSelectionMode } from '@/components/AeCanvasBoard.vue';
+import { useCollabStore } from '@/stores/collab';
 import {
   DEFAULT_INLINE_CANVAS_HEIGHT,
   summarizeInlineCanvasJson,
@@ -11,12 +12,35 @@ const props = withDefaults(
     modelValue: string;
     height?: number;
     expanded?: boolean;
+    collabRoomId?: string | null;
   }>(),
   {
     height: DEFAULT_INLINE_CANVAS_HEIGHT,
     expanded: false,
+    collabRoomId: null,
   }
 );
+
+const collab = useCollabStore();
+const inlineRemotePeers = computed(() =>
+  props.collabRoomId ? collab.getOtherPeersInRoom(props.collabRoomId) : []
+);
+
+function onInlineCollabPresence(payload: {
+  activity: string;
+  cursorX?: number | null;
+  cursorY?: number | null;
+  selectedIds?: string[];
+  activeTool?: string;
+}) {
+  if (!props.collabRoomId) return;
+  collab.publishPresence(props.collabRoomId, payload.activity, null, null, {
+    cursorX: payload.cursorX ?? null,
+    cursorY: payload.cursorY ?? null,
+    selectedIds: payload.selectedIds ?? [],
+    activeTool: payload.activeTool ?? null,
+  });
+}
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
@@ -163,7 +187,10 @@ onUnmounted(() => {
         v-else
         :model-value="modelValue"
         :embedded="true"
+        :remote-peers="inlineRemotePeers"
+        :self-user-id="collab.selfActor?.user_id ?? null"
         @update:model-value="emit('update:modelValue', $event)"
+        @collab-presence="onInlineCollabPresence"
         @dispatch-selection="emit('dispatch-selection', $event)"
       />
     </div>

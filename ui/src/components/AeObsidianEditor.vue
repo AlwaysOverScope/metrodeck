@@ -27,6 +27,7 @@ import { markdown } from '@codemirror/lang-markdown';
 import AeCanvasBoard, { type DispatchSelectionMode } from '@/components/AeCanvasBoard.vue';
 import AeInlineCanvasCard from '@/components/AeInlineCanvasCard.vue';
 import AeMermaidBlock from '@/components/AeMermaidBlock.vue';
+import { useCollabStore } from '@/stores/collab';
 import { splitMarkdownBlocks, type MarkdownBlock } from '@/utils/markdown';
 import { DEFAULT_MERMAID_TEMPLATE } from '@/utils/mermaidRenderer';
 import {
@@ -68,6 +69,8 @@ const props = withDefaults(
     blockClass?: (block: MarkdownBlock, idx: number) => Record<string, boolean> | string | string[];
     /** When true, bare Space on a selection emits a selection-shortcut instead of replacing text. */
     interceptSpaceOnSelection?: boolean;
+    /** Optional active realtime collab room ID (`note:<project_id>:<rel_path>`) for inline canvases. */
+    collabRoomId?: string | null;
   }>(),
   {
     rawSourceMode: false,
@@ -75,8 +78,30 @@ const props = withDefaults(
     docKey: '',
     blockClass: undefined,
     interceptSpaceOnSelection: false,
+    collabRoomId: null,
   }
 );
+
+const collab = useCollabStore();
+const expandedCanvasRemotePeers = computed(() =>
+  props.collabRoomId ? collab.getOtherPeersInRoom(props.collabRoomId) : []
+);
+
+function onExpandedCanvasCollabPresence(payload: {
+  activity: string;
+  cursorX?: number | null;
+  cursorY?: number | null;
+  selectedIds?: string[];
+  activeTool?: string;
+}) {
+  if (!props.collabRoomId) return;
+  collab.publishPresence(props.collabRoomId, payload.activity, null, null, {
+    cursorX: payload.cursorX ?? null,
+    cursorY: payload.cursorY ?? null,
+    selectedIds: payload.selectedIds ?? [],
+    activeTool: payload.activeTool ?? null,
+  });
+}
 
 const emit = defineEmits<{
   (e: 'update:modelValue', val: string): void;
@@ -264,6 +289,7 @@ function buildExtensions() {
             modelValue: params.json,
             height: params.height,
             expanded: params.expanded,
+            collabRoomId: props.collabRoomId ?? null,
             'onUpdate:modelValue': params.onUpdateJson,
             'onUpdate:height': params.onUpdateHeight,
             onExpand: params.onExpand,
@@ -857,7 +883,10 @@ defineExpose({
           <AeCanvasBoard
             :model-value="expandedCanvasFence.json"
             :embedded="false"
+            :remote-peers="expandedCanvasRemotePeers"
+            :self-user-id="collab.selfActor?.user_id ?? null"
             @update:model-value="updateExpandedCanvasJson"
+            @collab-presence="onExpandedCanvasCollabPresence"
             @dispatch-selection="emit('dispatch-selection', $event)"
           />
         </div>
