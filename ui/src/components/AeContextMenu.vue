@@ -100,6 +100,7 @@ onUnmounted(() => {
     <div
       v-if="contextMenuState.open && contextMenuState.items.length > 0"
       ref="menuEl"
+      v-viewport-clamp
       class="ae-ctx-menu"
       role="menu"
       :style="{ left: `${contextMenuState.x}px`, top: `${contextMenuState.y}px` }"
