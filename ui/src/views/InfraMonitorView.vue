@@ -1467,6 +1467,26 @@ const remoteManagedInfras = computed(() => {
   return app.managedInfras.filter((i) => !isSelfDesktopMachineInfra(i, app.localInfra));
 });
 
+const syncingDirectMachines = ref(false);
+
+async function syncDirectMachinesNow() {
+  if (syncingDirectMachines.value) return;
+  syncingDirectMachines.value = true;
+  try {
+    if (app.cloudSession) {
+      await app.syncFromGoogleDrive(true).catch(() => null);
+      await app.pushCloudBundleToDrive(true).catch(() => false);
+      await app.syncFromGoogleDrive(true).catch(() => null);
+    }
+    await app.refreshAll(true);
+    for (const inf of directMachineInfras.value) {
+      void app.probeManagedInfra(inf.id).catch(() => null);
+    }
+  } finally {
+    syncingDirectMachines.value = false;
+  }
+}
+
 async function onLocalComputePolicyUpdated() {
   await app.refreshAll(true);
   if (app.cloudSession) {
@@ -3167,8 +3187,21 @@ onUnmounted(() => {
           </div>
           <div class="section-sublabel">
             Static OS hosts — agents run directly on the machine filesystem
+            <template v-if="app.localInfra?.peer_listener_active">
+              · Sharing this machine on {{ app.localInfra.peer_listener_urls?.length ?? 1 }} route(s)
+            </template>
           </div>
         </div>
+        <button
+          v-if="app.cloudSession"
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :disabled="syncingDirectMachines"
+          title="Sync Direct Machines across your signed-in Mac & PC devices"
+          @click="syncDirectMachinesNow"
+        >
+          {{ syncingDirectMachines ? 'Syncing…' : 'Sync Machines' }}
+        </button>
       </div>
       <div v-if="directMachineInfras.length === 0" class="ae-card empty-infra-hint">
         <div class="muted" style="font-size: 12.5px">
