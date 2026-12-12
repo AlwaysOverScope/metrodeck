@@ -116,7 +116,24 @@ function isValidActor(val: unknown): val is CollabActor {
 
 function isValidPresenceEntry(val: unknown): val is CollabPresenceEntry {
   if (!isPlainRecord(val)) return false;
-  return isValidActor(val.actor) && typeof val.activity === 'string';
+  const cxOk =
+    val.cursor_x === undefined ||
+    val.cursor_x === null ||
+    (typeof val.cursor_x === 'number' && Number.isFinite(val.cursor_x));
+  const cyOk =
+    val.cursor_y === undefined ||
+    val.cursor_y === null ||
+    (typeof val.cursor_y === 'number' && Number.isFinite(val.cursor_y));
+  const selOk =
+    val.selected_ids === undefined ||
+    val.selected_ids === null ||
+    (Array.isArray(val.selected_ids) &&
+      val.selected_ids.every((s) => typeof s === 'string'));
+  const toolOk =
+    val.active_tool === undefined ||
+    val.active_tool === null ||
+    typeof val.active_tool === 'string';
+  return isValidActor(val.actor) && typeof val.activity === 'string' && cxOk && cyOk && selOk && toolOk;
 }
 
 function isValidDraftState(val: unknown): val is CollabDraftState {
@@ -397,7 +414,18 @@ export class RealtimeCollabClient {
     };
   }
 
-  sendPresence(roomId: string, activity: string, cursorLine?: number | null, cursorCol?: number | null): void {
+  sendPresence(
+    roomId: string,
+    activity: string,
+    cursorLine?: number | null,
+    cursorCol?: number | null,
+    canvas?: {
+      cursorX?: number | null;
+      cursorY?: number | null;
+      selectedIds?: string[] | null;
+      activeTool?: string | null;
+    }
+  ): void {
     if (!this.roomRefCounts.has(roomId)) return;
     this.send({
       type: 'presence',
@@ -405,6 +433,14 @@ export class RealtimeCollabClient {
       activity,
       cursor_line: cursorLine ?? null,
       cursor_col: cursorCol ?? null,
+      ...(canvas
+        ? {
+            cursor_x: canvas.cursorX ?? null,
+            cursor_y: canvas.cursorY ?? null,
+            selected_ids: canvas.selectedIds && canvas.selectedIds.length > 0 ? canvas.selectedIds : null,
+            active_tool: canvas.activeTool ?? null,
+          }
+        : {}),
     });
   }
 
