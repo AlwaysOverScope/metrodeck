@@ -928,11 +928,46 @@ pub fn mcp_tool_definitions() -> Value {
         }
     ]);
     if let Some(arr) = tools.as_array_mut() {
+        arr.push(notify_user_mcp_tool_definition());
         arr.extend(compute_mcp_tool_definitions());
         arr.extend(specflow_mcp_tool_definitions());
         arr.extend(mcp_integration_tool_definitions());
     }
     tools
+}
+
+fn notify_user_mcp_tool_definition() -> Value {
+    json!({
+        "name": "notify_user",
+        "description": "Send a live desktop and mobile notification (with optional configurable chime) to the user on any running MetroDeck client (PC, Mac, Linux, Android, Web) when work finishes, a long job completes, or attention is needed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Concise notification headline (e.g. 'PR checks passed' or 'Needs attention')."
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Notification body text summarizing what finished or what needs attention."
+                },
+                "level": {
+                    "type": "string",
+                    "enum": ["done", "attention", "info", "warning", "error"],
+                    "description": "Notification urgency/category: 'done' (work finished), 'attention' (human action needed), 'info' (default), 'warning', or 'error'."
+                },
+                "play_sound": {
+                    "type": "boolean",
+                    "description": "Whether to play the user's configured notification chime (default true; always respects user preferences)."
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional project ID (defaults to caller's active project)."
+                }
+            },
+            "required": ["title", "message"]
+        }
+    })
 }
 
 fn specflow_mcp_tool_definitions() -> Vec<Value> {
@@ -1996,6 +2031,120 @@ async fn execute_mcp_tool_direct(
                     mcp_tool_ok(val)
                 }
                 Err(e) => mcp_tool_err(e),
+            }
+        }
+        "notify_user" => {
+            let raw_title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title: String = raw_title
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(140)
+                .collect();
+            let raw_message = args
+                .get("message")
+                .or_else(|| args.get("body"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let message: String = raw_message
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(800)
+                .collect();
+            if title.is_empty() {
+                return mcp_tool_err("title is required");
+            }
+            if message.is_empty() {
+                return mcp_tool_err("message is required");
+            }
+            let level = match args
+                .get("level")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("done") | Some("success") | Some("complete") | Some("completed") => "done",
+                Some("attention") | Some("action") | Some("urgent") => "attention",
+                Some("warning") | Some("warn") => "warning",
+                Some("error") | Some("failed") | Some("failure") => "error",
+                _ => "info",
+            };
+            let priority = match level {
+                "attention" | "error" => "urgent",
+                "warning" => "high",
+                _ => "normal",
+            };
+            let channel = match level {
+                "attention" | "warning" | "error" => "approvals",
+                _ => "agents",
+            };
+            let play_sound = args
+                .get("play_sound")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let resolved_pid = resolve_pid().ok().or_else(|| project_id.clone());
+            let notif_id = format!("notif_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]);
+            let notif = metrodeck_protocol::NotificationRecord {
+                id: notif_id,
+                channel: channel.into(),
+                title: title.clone(),
+                body: message.clone(),
+                priority: priority.into(),
+                approval_id: None,
+                data: json!({
+                    "source": "mcp_notify_user",
+                    "level": level,
+                    "play_sound": play_sound,
+                    "agent_id": ctx.agent_id,
+                    "sender_label": sender_label,
+                    "project_id": resolved_pid,
+                }),
+                delivered: false,
+                created_at: chrono::Utc::now(),
+            };
+            match state.store.enqueue_notification(notif) {
+                Ok((saved, seq)) => {
+                    if let Some(webhook_url) = state
+                        .config
+                        .push_webhook_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                    {
+                        let t = saved.title.clone();
+                        let b = saved.body.clone();
+                        let p = saved.priority.clone();
+                        tokio::spawn(async move {
+                            let client = reqwest::Client::new();
+                            let _ = client
+                                .post(&webhook_url)
+                                .header("Title", t)
+                                .header("Priority", p)
+                                .body(b)
+                                .send()
+                                .await;
+                        });
+                    }
+                    mcp_tool_ok(json!({
+                        "ok": true,
+                        "notification_id": saved.id,
+                        "seq": seq,
+                        "level": level,
+                        "priority": saved.priority,
+                        "play_sound": play_sound,
+                        "delivered_via": ["sse_clients", "notification_log"],
+                    }))
+                }
+                Err(e) => mcp_tool_err(format!("failed to enqueue user notification: {e}")),
             }
         }
         "ask_user" => {
@@ -3568,6 +3717,7 @@ mod tests {
         assert!(names.contains(&"git_add_repo"));
         assert!(names.contains(&"git_unlink_resource"));
         assert!(names.contains(&"git_list_remote_repos"));
+        assert!(names.contains(&"notify_user"));
         assert!(names.contains(&"ask_user"));
         assert!(names.contains(&"get_approval_status"));
         assert!(names.contains(&"git_list_accounts"));
@@ -4427,6 +4577,98 @@ mod tests {
             assert_eq!(mcp_mode, 0o600, ".mcp_signing_key must be 0600");
             assert_eq!(git_mode, 0o600, ".git_broker_key must be 0600");
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn notify_user_mcp_tool_enqueues_notification_and_emits_live_event() {
+        let tmp = std::env::temp_dir().join(format!("mdt-mcp-notify-{}", uuid::Uuid::new_v4()));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let ctx = McpHttpQuery {
+            agent_id: Some("agent-builder-1".into()),
+            project_id: Some("proj-metrodeck".into()),
+            agent_name: Some("Builder".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. Missing required fields must fail cleanly
+        let err_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "notify_user",
+            &json!({ "title": "   ", "message": "Body" }),
+        )
+        .await;
+        assert_eq!(err_res["isError"], true);
+
+        // 2. Valid "attention" notification persists to store and emits live `notification.created`
+        let ok_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "notify_user",
+            &json!({
+                "title": "PR checks passed",
+                "message": "Ready for your merge confirmation.",
+                "level": "attention",
+                "play_sound": true
+            }),
+        )
+        .await;
+        assert_ne!(ok_res["isError"], true);
+        let parsed: Value =
+            serde_json::from_str(ok_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["level"], "attention");
+        assert_eq!(parsed["priority"], "urgent");
+        assert_eq!(parsed["play_sound"], true);
+        let notif_id = parsed["notification_id"].as_str().unwrap().to_string();
+
+        let stored = state.store.list_notifications(false).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, notif_id);
+        assert_eq!(stored[0].channel, "approvals");
+        assert_eq!(stored[0].title, "PR checks passed");
+        assert_eq!(stored[0].body, "Ready for your merge confirmation.");
+        assert_eq!(stored[0].data["source"], "mcp_notify_user");
+        assert_eq!(stored[0].data["level"], "attention");
+        assert_eq!(stored[0].data["agent_id"], "agent-builder-1");
+        assert_eq!(stored[0].data["project_id"], "proj-metrodeck");
+
+        // Verify live SSE event log contains `notification.created`
+        let (events, _, _) = state.store.list_events_after(0, 50).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.event_type == "notification.created"
+                    && e.payload.get("id").and_then(|v| v.as_str()) == Some(notif_id.as_str())
+            }),
+            "expected notification.created event in durable SSE event log"
+        );
+
+        // 3. "done" notification with play_sound: false uses normal priority & agents channel
+        let done_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "notify_user",
+            &json!({
+                "title": "Build finished",
+                "message": "All 570 UI tests passed.",
+                "level": "done",
+                "play_sound": false
+            }),
+        )
+        .await;
+        let done_parsed: Value =
+            serde_json::from_str(done_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(done_parsed["level"], "done");
+        assert_eq!(done_parsed["priority"], "normal");
+        assert_eq!(done_parsed["play_sound"], false);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

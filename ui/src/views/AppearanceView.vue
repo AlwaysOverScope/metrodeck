@@ -3,10 +3,17 @@ import { computed, onMounted } from 'vue';
 import {
   FILE_OPEN_EDITOR_OPTIONS,
   MONO_FONT_OPTIONS,
+  NOTIFICATION_CHIME_OPTIONS,
   THEME_PRESET_OPTIONS,
   UI_FONT_OPTIONS,
   useSettingsStore,
+  type NotificationChimeId,
 } from '@/stores/settings';
+import {
+  deliverUserNotification,
+  requestBrowserNotificationPermissionIfNeeded,
+} from '@/services/desktopNotifications';
+import { playNotificationChime } from '@/utils/notificationChime';
 import AeThemePicker from '@/components/AeThemePicker.vue';
 import AeBrandLogo from '@/components/AeBrandLogo.vue';
 
@@ -35,6 +42,55 @@ const activeFileEditor = computed(
     FILE_OPEN_EDITOR_OPTIONS.find((e) => e.id === settings.fileOpenEditor) ??
     FILE_OPEN_EDITOR_OPTIONS[0]
 );
+
+const activeNotificationChime = computed(
+  () =>
+    NOTIFICATION_CHIME_OPTIONS.find((c) => c.id === settings.notificationChimeSound) ??
+    NOTIFICATION_CHIME_OPTIONS[0]
+);
+
+const notificationVolumePct = computed(() =>
+  Math.round(settings.notificationChimeVolume * 100)
+);
+
+function selectNotificationChime(id: NotificationChimeId) {
+  settings.setNotificationChimeSound(id);
+  if (id !== 'none') {
+    settings.notificationChimeEnabled = true;
+    void playNotificationChime(id, settings.notificationChimeVolume, 'done');
+  }
+}
+
+function onVolumeInput(ev: Event) {
+  const val = Number((ev.target as HTMLInputElement).value);
+  settings.setNotificationChimeVolume(val / 100);
+}
+
+function previewCurrentChime() {
+  void playNotificationChime(
+    settings.notificationChimeSound,
+    settings.notificationChimeVolume,
+    'attention'
+  );
+}
+
+async function sendTestNotification() {
+  await requestBrowserNotificationPermissionIfNeeded();
+  await deliverUserNotification({
+    title: 'MetroDeck Test Notification',
+    body: 'Agents can alert you here when work finishes or attention is needed.',
+    level: 'done',
+    tag: 'metrodeck-test-notification',
+    forceOs: true,
+    preferences: {
+      notificationsEnabled: settings.notificationsEnabled,
+      notifyWhenFocused: settings.notifyWhenFocused,
+      notificationChimeEnabled: settings.notificationChimeEnabled,
+      notificationChimeSound: settings.notificationChimeSound,
+      notificationChimeVolume: settings.notificationChimeVolume,
+    },
+  });
+}
 
 const isDefaultTheme = computed(
   () =>
@@ -352,6 +408,133 @@ function resetToDefault() {
           <div class="font-card__name">{{ editor.name }}</div>
           <div class="font-card__tagline">{{ editor.tagline }}</div>
         </button>
+      </div>
+    </section>
+
+    <!-- Notifications & Chime -->
+    <section class="ae-card picker-section">
+      <div class="section-head">
+        <h2>Notifications &amp; Chime</h2>
+        <span class="section-hint mono">
+          {{ settings.notificationsEnabled ? activeNotificationChime.name : 'Muted' }}
+        </span>
+      </div>
+
+      <p class="editor-pref-desc">
+        Receive native desktop and mobile alerts with a configurable chime whenever an agent calls
+        <code class="mono">notify_user</code> to report finished work or request attention.
+      </p>
+
+      <div class="notif-toggles">
+        <label class="notif-toggle-row">
+          <input v-model="settings.notificationsEnabled" type="checkbox" />
+          <span>Enable desktop &amp; mobile notifications</span>
+        </label>
+        <label class="notif-toggle-row">
+          <input
+            v-model="settings.notifyWhenFocused"
+            type="checkbox"
+            :disabled="!settings.notificationsEnabled"
+          />
+          <span>Also show OS banner while MetroDeck is focused</span>
+        </label>
+        <label class="notif-toggle-row">
+          <input v-model="settings.notificationChimeEnabled" type="checkbox" />
+          <span>Play notification chime</span>
+        </label>
+      </div>
+
+      <div
+        class="editor-grid"
+        role="radiogroup"
+        aria-label="Notification chime preset"
+      >
+        <button
+          v-for="chime in NOTIFICATION_CHIME_OPTIONS"
+          :key="chime.id"
+          type="button"
+          role="radio"
+          class="font-card editor-card"
+          :class="{ 'font-card--active': settings.notificationChimeSound === chime.id }"
+          :aria-checked="settings.notificationChimeSound === chime.id"
+          @click="selectNotificationChime(chime.id)"
+        >
+          <div class="font-card__top">
+            <span class="editor-card__icon" aria-hidden="true">
+              <svg v-if="chime.id === 'none'" viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <path
+                  d="M3 7h3l4-3v10l-4-3H3V7ZM13 7l3 4m0-4-3 4"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <svg v-else viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <path
+                  d="M9 2.5a4 4 0 0 0-4 4v2.6c0 .7-.3 1.4-.8 1.9L3.3 12h11.4l-.9-1a2.7 2.7 0 0 1-.8-1.9V6.5a4 4 0 0 0-4-4ZM7.3 14.2a1.9 1.9 0 0 0 3.4 0"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+            <span v-if="chime.badge" class="font-card__badge">{{ chime.badge }}</span>
+            <span
+              v-if="settings.notificationChimeSound === chime.id"
+              class="font-card__check"
+              aria-hidden="true"
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+                <path
+                  d="M3.5 8.5 6.5 11.5 12.5 4.5"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+          </div>
+          <div class="font-card__name">{{ chime.name }}</div>
+          <div class="font-card__tagline">{{ chime.tagline }}</div>
+        </button>
+      </div>
+
+      <div class="notif-controls-row">
+        <label class="notif-volume-field">
+          <span class="notif-volume-label">
+            Chime Volume <strong class="mono">{{ notificationVolumePct }}%</strong>
+          </span>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="5"
+            class="notif-volume-slider"
+            :value="notificationVolumePct"
+            :disabled="!settings.notificationChimeEnabled || settings.notificationChimeSound === 'none'"
+            @input="onVolumeInput"
+          />
+        </label>
+        <div class="notif-test-actions">
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="settings.notificationChimeSound === 'none'"
+            @click="previewCurrentChime"
+          >
+            Preview Chime
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--secondary ae-btn--sm"
+            @click="sendTestNotification"
+          >
+            Send Test Notification
+          </button>
+        </div>
       </div>
     </section>
 
@@ -775,5 +958,66 @@ function resetToDefault() {
   border-color: var(--ae-accent-border);
   background: var(--ae-accent-primary-soft);
   color: var(--ae-accent-primary);
+}
+
+.notif-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.notif-toggle-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13px;
+  color: var(--ae-text-primary);
+  cursor: pointer;
+}
+
+.notif-toggle-row input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--ae-accent-primary);
+}
+
+.notif-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.notif-volume-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 200px;
+  flex: 1 1 220px;
+}
+
+.notif-volume-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--ae-text-secondary);
+}
+
+.notif-volume-slider {
+  width: 100%;
+  accent-color: var(--ae-accent-primary);
+}
+
+.notif-test-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 </style>
