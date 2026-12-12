@@ -54,3 +54,40 @@ export function compareSessionStatus(
 export function resolveSortSessionsByStatus(stored: unknown): boolean {
   return stored === true;
 }
+
+/**
+ * A session as the first-seen ordering pass sees it.
+ *
+ * `key` is required because it is the tiebreak of last resort: the comparator has to be a total
+ * order, or the engine's choice of sort algorithm becomes visible as a wobble between runs.
+ */
+export interface SessionSeed {
+  key: string;
+  label: string;
+}
+
+/**
+ * Order in which sessions claim their permanent slot in the rail.
+ *
+ * The rail keeps each session in the slot it was first seen in, which holds it still while you
+ * work. But "first seen" was whatever order the API returned, and that is
+ * `ORDER BY updated_at DESC` — and `updated_at` is rewritten on every status change. So the seed
+ * was different on every launch: the list held still within a session and shuffled between them,
+ * which is exactly as disorienting as reordering live, just harder to catch in the act.
+ *
+ * Sorted by name, which is stable, and findable in a way an opaque id is not. Creation order
+ * would arguably read better for a work rail, but the server does not record a `created_at` for
+ * agent sessions — only `updated_at` — so it is not available to sort by without a schema change.
+ *
+ * Sessions started *during* a run still append at the bottom, since they claim the next free slot
+ * when they appear. That is the same behaviour as before and the right one: a session you just
+ * started should not insert itself into the middle of the list you are looking at.
+ */
+export function compareSessionSeed(a: SessionSeed, b: SessionSeed): number {
+  const byLabel = a.label.localeCompare(b.label, undefined, {
+    sensitivity: 'base',
+    numeric: true,
+  });
+  if (byLabel !== 0) return byLabel;
+  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
