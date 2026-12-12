@@ -1105,6 +1105,10 @@ impl CollabHub {
             activity: "viewing".into(),
             cursor_line: None,
             cursor_col: None,
+            cursor_x: None,
+            cursor_y: None,
+            selected_ids: None,
+            active_tool: None,
             last_seen_at: Utc::now(),
         };
         room.peers.insert(conn_id.to_string(), presence.clone());
@@ -1177,6 +1181,7 @@ impl CollabHub {
         disconnect_connections_locked(&mut inner, vec![(conn_id.to_string(), None)]);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_presence(
         &self,
         conn_id: &str,
@@ -1184,6 +1189,10 @@ impl CollabHub {
         activity: String,
         cursor_line: Option<u32>,
         cursor_col: Option<u32>,
+        cursor_x: Option<f64>,
+        cursor_y: Option<f64>,
+        selected_ids: Option<Vec<String>>,
+        active_tool: Option<String>,
         allow_presence: bool,
     ) -> Result<(), (&'static str, String)> {
         if !allow_presence {
@@ -1195,6 +1204,38 @@ impl CollabHub {
             Some(_) => return Err(("not_joined", "join the room before sending presence".into())),
             None => return Err(("not_connected", "connection not registered".into())),
         };
+        let sanitize_coord = |v: Option<f64>| -> Option<f64> {
+            v.filter(|n| n.is_finite())
+                .map(|n| (n.clamp(-1_000_000.0, 1_000_000.0) * 10.0).round() / 10.0)
+        };
+        let (clean_x, clean_y) = match (sanitize_coord(cursor_x), sanitize_coord(cursor_y)) {
+            (Some(x), Some(y)) => (Some(x), Some(y)),
+            _ => (None, None),
+        };
+        let clean_selected: Option<Vec<String>> = selected_ids.and_then(|list| {
+            let mut out = Vec::new();
+            for raw in list.into_iter().take(32) {
+                let s: String = raw
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect();
+                if !s.is_empty() && !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            if out.is_empty() { None } else { Some(out) }
+        });
+        let clean_tool = active_tool.and_then(|raw| {
+            let s: String = raw
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(32)
+                .collect();
+            if s.is_empty() { None } else { Some(s) }
+        });
         let key = (scope_key, room_id.to_string());
         let entry = CollabPresenceEntry {
             actor,
@@ -1202,6 +1243,10 @@ impl CollabHub {
             activity: sanitize_short(&activity, "viewing"),
             cursor_line,
             cursor_col,
+            cursor_x: clean_x,
+            cursor_y: clean_y,
+            selected_ids: clean_selected,
+            active_tool: clean_tool,
             last_seen_at: Utc::now(),
         };
         let recipients: Vec<String> = if let Some(room) = inner.rooms.get_mut(&key) {
@@ -2475,6 +2520,10 @@ async fn handle_collab_ws(
                                 activity,
                                 cursor_line,
                                 cursor_col,
+                                cursor_x,
+                                cursor_y,
+                                selected_ids,
+                                active_tool,
                             } => {
                                 if let Err((code, message)) = state.collab.handle_presence(
                                     &conn_id,
@@ -2482,6 +2531,10 @@ async fn handle_collab_ws(
                                     activity,
                                     cursor_line,
                                     cursor_col,
+                                    cursor_x,
+                                    cursor_y,
+                                    selected_ids,
+                                    active_tool,
                                     cfg.allow_presence,
                                 ) {
                                     if tx.try_send(CollabServerFrame::Error {
@@ -3015,7 +3068,18 @@ mod tests {
 
         // Overflow c_slow's bounded channel (cap 2) -> c_slow is disconnected cleanly
         for i in 1..=5 {
-            hub.handle_presence(&c_fast, room, format!("typing-{i}"), None, None, true)
+            hub.handle_presence(
+                &c_fast,
+                room,
+                format!("typing-{i}"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
                 .unwrap();
         }
         assert!(kick_rx.try_recv().is_ok());
@@ -3529,5 +3593,104 @@ mod tests {
         assert_ne!(teammate_actor.user_id, loopback_actor.user_id);
         assert_eq!(teammate_actor.user_id, "oidc:99999999");
         assert_eq!(teammate_actor.role, CollabRole::Viewer);
+    }
+
+    #[test]
+    fn canvas_presence_sanitizes_coordinates_and_selected_ids_and_replays_in_snapshot() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof-canvas".into(),
+        };
+        let (tx_a, mut rx_a) = mpsc::channel(32);
+        let (tx_b, mut rx_b) = mpsc::channel(32);
+
+        let (conn_a, _) = hub
+            .register_connection(
+                scope.clone(),
+                CollabActor {
+                    user_id: "google:u1".into(),
+                    client_id: "mac-a".into(),
+                    display_name: "Alex".into(),
+                    email: Some("alex@example.com".into()),
+                    device_name: "MacBook Pro".into(),
+                    platform: "desktop".into(),
+                    role: CollabRole::Owner,
+                },
+                tx_a,
+            )
+            .unwrap();
+        let (conn_b, _) = hub
+            .register_connection(
+                scope,
+                CollabActor {
+                    user_id: "google:u1".into(),
+                    client_id: "pc-b".into(),
+                    display_name: "Alex".into(),
+                    email: Some("alex@example.com".into()),
+                    device_name: "Windows PC".into(),
+                    platform: "desktop".into(),
+                    role: CollabRole::Owner,
+                },
+                tx_b,
+            )
+            .unwrap();
+
+        let room = "note:proj-1:architecture.board.json";
+        hub.join_room(&conn_a, room, 16, true).unwrap();
+        hub.join_room(&conn_b, room, 16, true).unwrap();
+        // Drain join PresenceUpdate on A
+        let _ = rx_a.try_recv();
+
+        // Send world-space canvas cursor + selected IDs (including duplicates & control chars)
+        hub.handle_presence(
+            &conn_a,
+            room,
+            "dragging".into(),
+            None,
+            None,
+            Some(123.46),
+            Some(-456.74),
+            Some(vec!["node_1".into(), "node_1".into(), "node_2\n\t".into()]),
+            Some("select".into()),
+            true,
+        )
+        .unwrap();
+
+        match rx_b.try_recv().expect("peer B receives canvas presence") {
+            CollabServerFrame::PresenceUpdate { peer, .. } => {
+                assert_eq!(peer.activity, "dragging");
+                assert_eq!(peer.cursor_x, Some(123.5));
+                assert_eq!(peer.cursor_y, Some(-456.7));
+                assert_eq!(
+                    peer.selected_ids,
+                    Some(vec!["node_1".to_string(), "node_2".to_string()])
+                );
+                assert_eq!(peer.active_tool.as_deref(), Some("select"));
+            }
+            other => panic!("expected PresenceUpdate, got {other:?}"),
+        }
+
+        // Non-finite coordinates (NaN / Infinity) must be dropped cleanly
+        hub.handle_presence(
+            &conn_a,
+            room,
+            "viewing".into(),
+            None,
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        match rx_b.try_recv().expect("peer B receives cleared cursor") {
+            CollabServerFrame::PresenceUpdate { peer, .. } => {
+                assert_eq!(peer.cursor_x, None);
+                assert_eq!(peer.cursor_y, None);
+                assert_eq!(peer.selected_ids, None);
+            }
+            other => panic!("expected PresenceUpdate, got {other:?}"),
+        }
     }
 }
