@@ -55,7 +55,8 @@ import {
   shouldFlushDraftValue,
 } from '@/utils/chatDraftGate';
 import { resizeTextareaToContent } from '@/utils/composerResize';
-import { compareSessionStatus } from '@/utils/sessionOrder';
+import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
+import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
 import { nextNearBottomState, shouldAutoLoadOlderHistory } from '@/utils/chatScroll';
 import { backgroundWorkBadge } from '@/utils/backgroundWorkBadge';
 import {
@@ -848,7 +849,11 @@ const sessions = computed<UnifiedSession[]>(() => {
 
   // Claim slots in a deterministic pass (never inside the comparator, whose call order the
   // engine is free to choose) so first-seen order is reproducible.
-  for (const s of out) {
+  //
+  // Seeded by name rather than by the order the API returned, which is `ORDER BY updated_at DESC`
+  // and therefore different on every launch — that is what made the rail hold still within a
+  // session but shuffle between them.
+  for (const s of [...out].sort(compareSessionSeed)) {
     rememberSessionOrder(s.key);
   }
 
@@ -1044,6 +1049,10 @@ if (typeof window !== 'undefined') {
 }
 
 onUnmounted(() => {
+  if (draftTypingTimer) {
+    clearTimeout(draftTypingTimer);
+    draftTypingTimer = null;
+  }
   if (nowClockTimer !== null) {
     window.clearInterval(nowClockTimer);
     nowClockTimer = null;
@@ -5028,6 +5037,31 @@ function saveLastSessionKey(projectId: string | null | undefined, sessionKey: st
  */
 const draftPreviewByKey = ref<Record<string, string>>({});
 
+/**
+ * Which session is being typed into right now, or `null`.
+ *
+ * A self-expiring timeout rather than a clock: the only thing that needs to happen on idle is
+ * clearing this, and the view's shared `nowClockMs` ticks every 30s — three orders of magnitude
+ * too coarse for something that should fade a second after you stop.
+ *
+ * One key rather than a map because only one composer can have focus.
+ */
+const draftTypingKey = ref<string | null>(null);
+let draftTypingTimer: ReturnType<typeof setTimeout> | null = null;
+
+function markDraftTyping(sessionKey: string) {
+  draftTypingKey.value = sessionKey;
+  if (draftTypingTimer) clearTimeout(draftTypingTimer);
+  draftTypingTimer = setTimeout(() => {
+    draftTypingTimer = null;
+    draftTypingKey.value = null;
+  }, DRAFT_TYPING_IDLE_MS);
+}
+
+function sessionDraftTyping(s: UnifiedSession): boolean {
+  return draftTypingVisible(draftTypingKey.value, s.key, Boolean(sessionDraftPreview(s)));
+}
+
 function setDraftPreview(sessionKey: string, text: string) {
   const trimmed = text.trim();
   const current = draftPreviewByKey.value[sessionKey] ?? '';
@@ -5204,6 +5238,8 @@ watch(promptText, (val) => {
   hydratedDraftKey = sessionKey;
   draftCache[sessionKey] = val;
   setDraftPreview(sessionKey, val);
+  // Below the guards above on purpose: a draft being restored or recalled is not you typing.
+  markDraftTyping(sessionKey);
   // `draftCache` and the rail are already up to date; the two persisted mirrors are only there
   // to survive a reload, so they are debounced together. localStorage in particular is a
   // synchronous, disk-backed write — doing it per keystroke janked the caret on long drafts.
@@ -10148,6 +10184,11 @@ async function quickApproveSessionReview(approvalId: string) {
                       <span class="session-row__preview-text session-row__preview-text--draft">
                         {{ sessionDraftPreview(s) }}
                       </span>
+                      <span
+                        v-if="sessionDraftTyping(s)"
+                        class="session-row__draft-typing ae-shimmer-text"
+                        aria-hidden="true"
+                      >…</span>
                     </template>
                     <span
                       v-else-if="rowView(s.key).activityLabel"
@@ -15031,6 +15072,16 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-amber-fg);
   font-weight: 600;
   flex-shrink: 0;
+}
+
+/*
+ * The live-typing ellipsis. `flex-shrink: 0` so it survives the truncation of the draft text it
+ * follows — it is the part that carries the meaning, and a clipped shimmer reads as a glitch.
+ */
+.session-row__draft-typing {
+  flex-shrink: 0;
+  font-weight: 700;
+  letter-spacing: 0.08em;
 }
 
 .session-row__preview-text--draft {
