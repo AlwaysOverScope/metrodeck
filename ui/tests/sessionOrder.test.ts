@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  compareSessionSeed,
   compareSessionStatus,
   resolveSortSessionsByStatus,
   sessionStatusRank,
@@ -100,4 +101,64 @@ test('the comparator is antisymmetric, so sort order cannot depend on input orde
       );
     }
   }
+});
+
+/**
+ * The order sessions claim their permanent rail slot in.
+ *
+ * The rail holds each session in the slot it was first seen in, but "first seen" was the order the
+ * API returned — `ORDER BY updated_at DESC`, rewritten on every status change. So the rail held
+ * still within a session and shuffled between launches.
+ */
+
+test('the seed order is by name', () => {
+  const sorted = [
+    { key: 'agent:3', label: 'zeta' },
+    { key: 'agent:1', label: 'alpha' },
+    { key: 'agent:2', label: 'mid' },
+  ].sort(compareSessionSeed);
+  assert.deepEqual(sorted.map((s) => s.label), ['alpha', 'mid', 'zeta']);
+});
+
+test('the same set seeds identically whatever order it arrives in', () => {
+  // The actual bug: the API order varies between launches, so the seed must not depend on it.
+  const rows = [
+    { key: 'agent:a', label: 'build' },
+    { key: 'agent:b', label: 'review' },
+    { key: 'ct:c', label: 'docs' },
+  ];
+  const forward = [...rows].sort(compareSessionSeed).map((s) => s.key);
+  const backward = [...rows].reverse().sort(compareSessionSeed).map((s) => s.key);
+  assert.deepEqual(forward, backward);
+});
+
+test('names that differ only by case or digits still order sensibly', () => {
+  const sorted = [
+    { key: 'agent:10', label: 'Task 10' },
+    { key: 'agent:2', label: 'task 2' },
+  ].sort(compareSessionSeed);
+  // Numeric collation, so 2 precedes 10 rather than sorting as strings.
+  assert.deepEqual(sorted.map((s) => s.key), ['agent:2', 'agent:10']);
+});
+
+test('identical names fall back to the key, so the order is total', () => {
+  // Two sessions can share a label — the fallback label is the runtime name. Without a tiebreak
+  // the engine's sort choice shows up as a wobble between runs.
+  const rows = [
+    { key: 'agent:zzz', label: 'claude' },
+    { key: 'agent:aaa', label: 'claude' },
+  ];
+  assert.deepEqual([...rows].sort(compareSessionSeed).map((s) => s.key), ['agent:aaa', 'agent:zzz']);
+  assert.deepEqual(
+    [...rows].reverse().sort(compareSessionSeed).map((s) => s.key),
+    ['agent:aaa', 'agent:zzz']
+  );
+});
+
+test('a session is never equal to a different session', () => {
+  // A comparator returning 0 for distinct rows is how a "stable" list still drifts.
+  const a = { key: 'agent:a', label: 'same' };
+  const b = { key: 'agent:b', label: 'same' };
+  assert.notEqual(compareSessionSeed(a, b), 0);
+  assert.equal(compareSessionSeed(a, a), 0);
 });
