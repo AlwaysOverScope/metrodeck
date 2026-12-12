@@ -701,17 +701,13 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
         None => None,
     };
 
-    let changelog_excerpt = src_dir
+    let raw_changelog = src_dir
         .as_deref()
         .map(|d| d.join("CHANGELOG.md"))
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| {
-            if s.len() > 4000 {
-                s[..4000].to_string()
-            } else {
-                s
-            }
-        });
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| EMBEDDED_CHANGELOG.to_string());
+    let changelog_excerpt = extract_changelog_section(&raw_changelog, DAEMON_VERSION);
 
     let schema_versions = state.store.schema_info().ok().map(|info| DataSchemaVersions {
         sqlite_schema_version: info.schema_version,
@@ -771,6 +767,70 @@ pub async fn build_version_info(state: &AppState) -> BuildVersionInfo {
         dashboard_repo,
         changelog_excerpt,
     }
+}
+
+const EMBEDDED_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+
+/// Extract the Markdown body of the matching `## [v<version>]` (or `## [<version>]`)
+/// section from `CHANGELOG.md`, falling back to the top-most release section when the
+/// running version is not explicitly listed (e.g. a dev build). Truncates safely on a
+/// UTF-8 character boundary.
+fn extract_changelog_section(changelog: &str, version: &str) -> Option<String> {
+    let ver = version.trim().trim_start_matches(['v', 'V']);
+    let mut exact_lines: Option<Vec<&str>> = None;
+    let mut first_lines: Option<Vec<&str>> = None;
+    let mut active_exact = false;
+    let mut active_first = false;
+
+    for line in changelog.lines() {
+        if let Some(rest) = line.strip_prefix("## [") {
+            let heading_ver = rest
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches(['v', 'V']);
+            if active_exact {
+                break;
+            }
+            if active_first {
+                active_first = false;
+            }
+            if !ver.is_empty() && heading_ver == ver {
+                active_exact = true;
+                exact_lines = Some(Vec::new());
+            } else if first_lines.is_none() && !heading_ver.is_empty() {
+                active_first = true;
+                first_lines = Some(Vec::new());
+            }
+            continue;
+        }
+        if active_exact {
+            if let Some(buf) = exact_lines.as_mut() {
+                buf.push(line);
+            }
+        }
+        if active_first {
+            if let Some(buf) = first_lines.as_mut() {
+                buf.push(line);
+            }
+        }
+    }
+
+    let picked = exact_lines.or(first_lines)?;
+    let body = picked.join("\n").trim().to_string();
+    if body.is_empty() {
+        return None;
+    }
+    const MAX_BYTES: usize = 4000;
+    if body.len() <= MAX_BYTES {
+        return Some(body);
+    }
+    let mut end = MAX_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(body[..end].trim_end().to_string())
 }
 
 // -----------------------------------------------------------------------------
@@ -3433,5 +3493,33 @@ mod tests {
                 ("MDT_HUB_REFRESH_TOKEN", "secret-hub-2".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn extract_changelog_section_matches_exact_version_and_falls_back_to_latest() {
+        let sample = "# Changelog\n\n## [v0.2.26] - 2026-12-12\n\n### Features\n\n- Added real release notes\n\n## [v0.2.25] - 2026-12-12\n\n### Fixes\n\n- In-place macOS updater\n";
+        assert_eq!(
+            extract_changelog_section(sample, "0.2.25").as_deref(),
+            Some("### Fixes\n\n- In-place macOS updater")
+        );
+        assert_eq!(
+            extract_changelog_section(sample, "v0.2.26").as_deref(),
+            Some("### Features\n\n- Added real release notes")
+        );
+        assert_eq!(
+            extract_changelog_section(sample, "0.9.9-dev").as_deref(),
+            Some("### Features\n\n- Added real release notes")
+        );
+    }
+
+    #[test]
+    fn extract_changelog_section_handles_utf8_truncation_and_embedded_changelog() {
+        let long_body = format!("## [v0.2.25] - 2026-12-12\n\n{}", "—".repeat(2000));
+        let excerpt = extract_changelog_section(&long_body, "0.2.25").expect("non-empty excerpt");
+        assert!(excerpt.len() <= 4000);
+        assert!(excerpt.is_char_boundary(excerpt.len()));
+
+        let embedded = extract_changelog_section(EMBEDDED_CHANGELOG, DAEMON_VERSION);
+        assert!(embedded.is_some(), "embedded CHANGELOG.md should produce an excerpt");
     }
 }

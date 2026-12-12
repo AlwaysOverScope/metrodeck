@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Unified SemVer bump script for MetroDeck (Rust Core + Tools Workspace + Vue 3 / Tauri v2 UI + Site).
 # Usage:
-#   ./scripts/bump-version.sh patch|minor|major|beta|<X.Y.Z[-pre]> [--tag] [--dry-run]
+#   ./scripts/bump-version.sh patch|minor|major|beta|<X.Y.Z[-pre]> [--tag] [--dry-run] [--notes-file <path>]
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -n "${METRODECK_UI_DIR:-}" ]; then
@@ -17,17 +17,34 @@ BUMP="${1:-}"
 shift || true
 DO_TAG=0
 DRY_RUN=0
+NOTES_FILE=""
 
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --tag) DO_TAG=1 ;;
     --dry-run) DRY_RUN=1 ;;
-    *) echo "Unknown flag: $arg" >&2; exit 1 ;;
+    --notes-file)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "Missing path after --notes-file" >&2
+        exit 1
+      fi
+      NOTES_FILE="$1"
+      ;;
+    --notes-file=*)
+      NOTES_FILE="${1#--notes-file=}"
+      ;;
+    *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
+  shift
 done
 
 if [ -z "$BUMP" ]; then
-  echo "Usage: $0 <patch|minor|major|beta|X.Y.Z[-pre]> [--tag] [--dry-run]" >&2
+  echo "Usage: $0 <patch|minor|major|beta|X.Y.Z[-pre]> [--tag] [--dry-run] [--notes-file <path>]" >&2
+  exit 1
+fi
+if [ -n "$NOTES_FILE" ] && [ ! -f "$NOTES_FILE" ]; then
+  echo "Notes file not found: $NOTES_FILE" >&2
   exit 1
 fi
 
@@ -182,22 +199,79 @@ fi
 CHANGELOG="$ROOT_DIR/CHANGELOG.md"
 TODAY="$(date -u +%Y-%m-%d)"
 if [ "$DRY_RUN" = "0" ]; then
-  if [ ! -f "$CHANGELOG" ]; then
-    printf '# Changelog\n\n## [v%s] - %s\n\n- Release v%s\n' "$NEXT" "$TODAY" "$NEXT" > "$CHANGELOG"
-  elif ! grep -q "## \[v${NEXT}\]" "$CHANGELOG"; then
-    python3 - "$CHANGELOG" "$NEXT" "$TODAY" <<'PY'
-import sys, pathlib
-path, nxt, today = sys.argv[1], sys.argv[2], sys.argv[3]
-text = pathlib.Path(path).read_text(encoding="utf-8")
-entry = f"## [v{nxt}] - {today}\n\n- Release v{nxt}\n\n"
-if text.startswith("# Changelog"):
-    lines = text.splitlines(True)
-    out = lines[0] + "\n" + entry + "".join(lines[1:]).lstrip("\n")
+  python3 - "$CHANGELOG" "$NEXT" "$TODAY" "$ROOT_DIR" "$NOTES_FILE" <<'PY'
+import pathlib, re, subprocess, sys
+
+path = pathlib.Path(sys.argv[1])
+nxt, today, root_dir, notes_file = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+
+def generate_notes_from_git() -> str:
+    try:
+        tags_raw = subprocess.run(
+            ["git", "-C", root_dir, "tag", "-l", "v[0-9]*", "--sort=-version:refname"],
+            text=True, capture_output=True, check=False,
+        ).stdout.splitlines()
+        prev_tag = next((t.strip() for t in tags_raw if t.strip() and t.strip() != f"v{nxt}"), "")
+        rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD~20..HEAD"
+        subjects = subprocess.run(
+            ["git", "-C", root_dir, "log", "--no-merges", "--format=%s", rev_range],
+            text=True, capture_output=True, check=False,
+        ).stdout.splitlines()
+    except Exception:
+        subjects = []
+
+    sections = {"Features": [], "Security": [], "Fixes": [], "Other Changes": []}
+    cc_re = re.compile(r"^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$")
+    for subj in subjects:
+        subj = subj.strip()
+        if not subj or subj.startswith("chore(release):") or subj.startswith("Merge "):
+            continue
+        m = cc_re.match(subj)
+        if m:
+            kind, scope, _bang, desc = m.group(1).lower(), m.group(2), m.group(3), m.group(4).strip()
+            bullet = f"- **{scope}**: {desc}" if scope else f"- {desc}"
+            if scope and "security" in scope.lower():
+                sections["Security"].append(bullet)
+            elif kind in ("feat", "perf"):
+                sections["Features"].append(bullet)
+            elif kind == "fix":
+                sections["Fixes"].append(bullet)
+            else:
+                sections["Other Changes"].append(bullet)
+        else:
+            sections["Other Changes"].append(f"- {subj}")
+
+    parts = []
+    for title in ("Features", "Security", "Fixes", "Other Changes"):
+        if sections[title]:
+            parts.append(f"### {title}\n\n" + "\n".join(sections[title]))
+    return "\n\n".join(parts) if parts else f"- Release v{nxt}"
+
+custom_notes = ""
+if notes_file:
+    custom_notes = pathlib.Path(notes_file).read_text(encoding="utf-8").strip()
+
+body = custom_notes or generate_notes_from_git()
+entry = f"## [v{nxt}] - {today}\n\n{body}\n\n"
+sec_re = re.compile(rf"(?ms)^## \[v{re.escape(nxt)}\][^\n]*\n.*?(?=^## \[|\Z)")
+
+if not path.exists():
+    out = f"# Changelog\n\n{entry.rstrip()}\n"
 else:
-    out = "# Changelog\n\n" + entry + text
-pathlib.Path(path).write_text(out, encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    if sec_re.search(text):
+        if custom_notes:
+            out = sec_re.sub(entry, text, count=1)
+        else:
+            out = text
+    elif text.startswith("# Changelog"):
+        lines = text.splitlines(True)
+        out = lines[0] + "\n" + entry + "".join(lines[1:]).lstrip("\n")
+    else:
+        out = "# Changelog\n\n" + entry + text
+
+path.write_text(out, encoding="utf-8")
 PY
-  fi
   echo "  -> $CHANGELOG"
 fi
 
