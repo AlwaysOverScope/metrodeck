@@ -4,10 +4,14 @@ import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import {
   FILE_OPEN_EDITOR_OPTIONS,
+  NOTIFICATION_CHIME_OPTIONS,
   useSettingsStore,
   type FileOpenEditorId,
+  type NotificationChimeId,
 } from '@/stores/settings';
 import { triggerHaptic } from '@/services/androidBridge';
+import { deliverUserNotification } from '@/services/desktopNotifications';
+import { playNotificationChime } from '@/utils/notificationChime';
 import AeThemePicker from '@/components/AeThemePicker.vue';
 
 const app = useAppStore();
@@ -105,6 +109,36 @@ function onEditorChange(ev: Event) {
   settings.setFileOpenEditor(val as FileOpenEditorId);
 }
 
+function onChimeChange(ev: Event) {
+  const val = (ev.target as HTMLSelectElement | null)?.value;
+  if (!val) return;
+  triggerHaptic('tick');
+  const id = val as NotificationChimeId;
+  settings.setNotificationChimeSound(id);
+  if (id !== 'none') {
+    settings.notificationChimeEnabled = true;
+    void playNotificationChime(id, settings.notificationChimeVolume, 'done');
+  }
+}
+
+async function sendMobileTestNotification() {
+  triggerHaptic('success');
+  await deliverUserNotification({
+    title: 'MetroDeck Test Notification',
+    body: 'Agents can alert you here when work finishes or attention is needed.',
+    level: 'done',
+    tag: 'metrodeck-test-notification',
+    forceOs: true,
+    preferences: {
+      notificationsEnabled: settings.notificationsEnabled,
+      notifyWhenFocused: settings.notifyWhenFocused,
+      notificationChimeEnabled: settings.notificationChimeEnabled,
+      notificationChimeSound: settings.notificationChimeSound,
+      notificationChimeVolume: settings.notificationChimeVolume,
+    },
+  });
+}
+
 async function handleSignOut() {
   triggerHaptic('warning');
   await app.signOutCloudSession();
@@ -145,6 +179,61 @@ async function handleSignOut() {
             </option>
           </select>
         </div>
+      </div>
+    </section>
+
+    <!-- Notifications & Chime -->
+    <section class="settings-group">
+      <h2 class="group-header">Notifications &amp; Chime</h2>
+      <div class="group-list">
+        <button
+          type="button"
+          class="settings-row"
+          @click="settings.notificationsEnabled = !settings.notificationsEnabled"
+        >
+          <div class="row-body">
+            <span class="row-label">Agent Notifications</span>
+            <span class="row-desc">Alert when agents finish or need attention</span>
+          </div>
+          <span class="row-state">{{ settings.notificationsEnabled ? 'ON' : 'OFF' }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="settings-row"
+          @click="settings.notificationChimeEnabled = !settings.notificationChimeEnabled"
+        >
+          <div class="row-body">
+            <span class="row-label">Notification Chime</span>
+            <span class="row-desc">Play sound on incoming agent alerts</span>
+          </div>
+          <span class="row-state">{{ settings.notificationChimeEnabled ? 'ON' : 'OFF' }}</span>
+        </button>
+
+        <div class="settings-row settings-row--static">
+          <div class="row-body">
+            <label class="row-label" for="mobile-settings-chime">Chime Sound</label>
+            <span class="row-desc">Choose alert tone</span>
+          </div>
+          <select
+            id="mobile-settings-chime"
+            class="editor-select"
+            :value="settings.notificationChimeSound"
+            @change="onChimeChange"
+          >
+            <option v-for="chime in NOTIFICATION_CHIME_OPTIONS" :key="chime.id" :value="chime.id">
+              {{ chime.name }}
+            </option>
+          </select>
+        </div>
+
+        <button type="button" class="settings-row" @click="sendMobileTestNotification">
+          <div class="row-body">
+            <span class="row-label">Send Test Notification</span>
+            <span class="row-desc">Verify alert banner &amp; chime on this device</span>
+          </div>
+          <span class="row-chev" aria-hidden="true">›</span>
+        </button>
       </div>
     </section>
 
