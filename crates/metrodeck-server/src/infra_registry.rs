@@ -1502,9 +1502,12 @@ fn filter_safe_probed_endpoints(
 }
 
 /// Race all non-virtual candidate endpoints for `spec` in parallel with early-exit:
-/// - If the top-priority route (index 0: cached working route or primary LAN) responds, returns immediately.
-/// - If a fallback route (e.g. Tailscale MagicDNS/CGNAT) responds first, waits a short 250ms grace
-///   window for a higher-priority route, then returns immediately and aborts hanging LAN sockets.
+/// - For `InfraAuthMode::Oidc`, prefers an endpoint where OIDC bearer tokens may legally be sent
+///   (HTTPS, loopback, or active Tailscale WireGuard tunnel) over plain-HTTP LAN, matching
+///   `peer_federation::pick_peer_endpoint` so authenticated follow-ups (`/telemetry`, `/environments`)
+///   succeed instead of being refused on plain LAN HTTP.
+/// - If the best-ranked route responds first, returns immediately; otherwise waits a short 250ms
+///   grace window for a higher-ranked route, then aborts any hanging LAN sockets.
 /// - Records the winning URL in `RESOLVED_INFRA_ENDPOINTS` without mutating the synced `spec.endpoint`.
 pub(crate) async fn probe_remote_infra_endpoints(
     spec: &ManagedInfraSpec,
@@ -1516,9 +1519,17 @@ pub(crate) async fn probe_remote_infra_endpoints(
         return Err("no endpoint candidates configured for infra".into());
     }
     let client = crate::net_security::build_lan_http_client(timeout, false)?;
+    let needs_secure_oidc = spec.auth_mode == InfraAuthMode::Oidc;
     if candidates.len() == 1 {
         let ep = candidates.into_iter().next().unwrap();
-        let info = fetch_remote_infra_info_with_client(&client, &ep, token).await?;
+        let eff_tok = if needs_secure_oidc
+            && !crate::peer_federation::is_secure_oidc_peer_transport(&ep).await
+        {
+            None
+        } else {
+            token
+        };
+        let info = fetch_remote_infra_info_with_client(&client, &ep, eff_tok).await?;
         remember_resolved_infra_endpoint(&spec.id, &ep);
         return Ok((ep, info));
     }
@@ -1529,12 +1540,22 @@ pub(crate) async fn probe_remote_infra_endpoints(
         let c = client.clone();
         let tok = token_owned.clone();
         set.spawn(async move {
-            let res = fetch_remote_infra_info_with_client(&c, &url, tok.as_deref()).await;
-            (idx, url, res)
+            let secure = if needs_secure_oidc {
+                crate::peer_federation::is_secure_oidc_peer_transport(&url).await
+            } else {
+                true
+            };
+            let eff_tok = if needs_secure_oidc && !secure {
+                None
+            } else {
+                tok.as_deref()
+            };
+            let res = fetch_remote_infra_info_with_client(&c, &url, eff_tok).await;
+            (idx, secure, url, res)
         });
     }
 
-    let mut best_winner: Option<(usize, String, Value)> = None;
+    let mut best_winner: Option<(bool, usize, String, Value)> = None;
     let mut last_err = String::from("all endpoint candidates unreachable");
     let mut grace_deadline: Option<tokio::time::Instant> = None;
 
@@ -1555,14 +1576,19 @@ pub(crate) async fn probe_remote_infra_endpoints(
             break;
         };
         match joined {
-            Ok((idx, url, Ok(info))) => {
+            Ok((idx, secure, url, Ok(info))) => {
+                let rank = (needs_secure_oidc && !secure, idx);
                 let is_better = best_winner
                     .as_ref()
-                    .map_or(true, |(best_idx, _, _)| idx < *best_idx);
+                    .map_or(true, |(best_insecure, best_idx, _, _)| {
+                        rank < (*best_insecure, *best_idx)
+                    });
                 if is_better {
-                    best_winner = Some((idx, url, info));
+                    best_winner = Some((rank.0, idx, url, info));
                 }
-                if idx == 0 {
+                // Win immediately only when the top-priority candidate responded AND satisfies
+                // OIDC transport security (otherwise wait briefly for a secure Tailscale/HTTPS route).
+                if idx == 0 && !rank.0 {
                     break;
                 }
                 if grace_deadline.is_none() {
@@ -1570,7 +1596,7 @@ pub(crate) async fn probe_remote_infra_endpoints(
                         Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250));
                 }
             }
-            Ok((_, url, Err(err))) => {
+            Ok((_, _, url, Err(err))) => {
                 last_err = format!("{url}: {err}");
             }
             Err(join_err) => {
@@ -1582,7 +1608,7 @@ pub(crate) async fn probe_remote_infra_endpoints(
     // Dropping `set` aborts any still-pending hanging LAN/SYN probe tasks immediately.
     drop(set);
 
-    if let Some((_, url, info)) = best_winner {
+    if let Some((_, _, url, info)) = best_winner {
         remember_resolved_infra_endpoint(&spec.id, &url);
         Ok((url, info))
     } else {
@@ -1593,23 +1619,23 @@ pub(crate) async fn probe_remote_infra_endpoints(
 /// Resolve the best currently reachable base URL for `spec` on THIS daemon (preferring the
 /// per-daemon cached winner, or racing all filtered endpoints when not yet cached).
 pub(crate) async fn resolve_active_infra_base_url(
-    state: &AppState,
+    _state: &AppState,
     spec: &ManagedInfraSpec,
 ) -> String {
     let candidates = collect_infra_probe_candidates(spec);
     if let Some(cached) = get_resolved_infra_endpoint(&spec.id) {
         if candidates.iter().any(|c| c == &cached) {
-            return cached;
+            let needs_upgrade = spec.auth_mode == InfraAuthMode::Oidc
+                && !crate::peer_federation::is_secure_oidc_peer_transport(&cached).await
+                && candidates.len() > 1;
+            if !needs_upgrade {
+                return cached;
+            }
         }
     }
     if candidates.len() > 1 {
-        let token = resolve_infra_auth_token(state, spec);
-        if let Ok((winning, _)) = probe_remote_infra_endpoints(
-            spec,
-            token.as_deref(),
-            std::time::Duration::from_millis(2500),
-        )
-        .await
+        if let Ok((winning, _)) =
+            probe_remote_infra_endpoints(spec, None, std::time::Duration::from_millis(2500)).await
         {
             return winning;
         }
@@ -1851,11 +1877,9 @@ pub async fn api_probe_infra(
         .store
         .get_managed_infra(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
-
     let info_res = probe_remote_infra_endpoints(
         &spec,
-        token.as_deref(),
+        None,
         std::time::Duration::from_secs(4),
     )
     .await;
@@ -1865,6 +1889,7 @@ pub async fn api_probe_infra(
     // Short-circuit offline probes: skip telemetry round-trip when info probe already failed!
     let mut telem_res = if let Ok((ref active_ep, _)) = info_res {
         probed_endpoint = Some(active_ep.clone());
+        let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, active_ep, false).await;
         match crate::net_security::build_lan_http_client(std::time::Duration::from_secs(4), false) {
             Ok(client) => {
                 let mut res = fetch_remote_infra_telemetry_with_client(
@@ -1876,7 +1901,7 @@ pub async fn api_probe_infra(
                 if res.is_err() && spec.auth_mode == InfraAuthMode::Oidc {
                     if let Ok(Some(fresh_tok)) = tokio::time::timeout(
                         std::time::Duration::from_secs(5),
-                        resolve_infra_auth_token_fresh(&state, &spec, true),
+                        resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, active_ep, true),
                     )
                     .await
                     {
@@ -2075,14 +2100,18 @@ pub async fn api_probe_infra(
 ///   initial pairing) never shadows fresh OIDC credentials; fall back to `load_infra_token`
 ///   only when no OIDC account token is present.
 /// - Otherwise (`PairingToken` / static bearer): load the vaulted per-Infra token.
-pub fn resolve_infra_auth_token(state: &AppState, infra: &ManagedInfraSpec) -> Option<String> {
+pub fn resolve_infra_auth_token_for_endpoint(
+    state: &AppState,
+    infra: &ManagedInfraSpec,
+    target_endpoint: &str,
+) -> Option<String> {
     if infra.auth_mode == InfraAuthMode::Oidc {
         // Security (SRV-R6-H1): Never return an OIDC bearer token for an insecure plaintext
         // public/LAN `http://` endpoint (only HTTPS, loopback, or active Tailscale tunnel).
-        if !crate::peer_federation::is_secure_oidc_peer_url_sync(&infra.endpoint) {
+        if !crate::peer_federation::is_secure_oidc_peer_url_sync(target_endpoint) {
             tracing::warn!(
                 infra_id = %infra.id,
-                endpoint = %infra.endpoint,
+                endpoint = %target_endpoint,
                 "Refusing to attach OIDC bearer token over insecure HTTP infra endpoint"
             );
             return None;
@@ -2106,18 +2135,25 @@ pub fn resolve_infra_auth_token(state: &AppState, infra: &ManagedInfraSpec) -> O
     load_infra_token(state, &infra.id)
 }
 
-pub(crate) async fn resolve_infra_auth_token_fresh(
+pub fn resolve_infra_auth_token(state: &AppState, infra: &ManagedInfraSpec) -> Option<String> {
+    let active = get_resolved_infra_endpoint(&infra.id);
+    let target = active.as_deref().unwrap_or(&infra.endpoint);
+    resolve_infra_auth_token_for_endpoint(state, infra, target)
+}
+
+pub(crate) async fn resolve_infra_auth_token_fresh_for_endpoint(
     state: &AppState,
     infra: &ManagedInfraSpec,
+    target_endpoint: &str,
     force_refresh: bool,
 ) -> Option<String> {
     if infra.auth_mode == InfraAuthMode::Oidc {
         // Security (SRV-R6-H1): Enforce secure transport (HTTPS, loopback, or verified
-        // Tailscale tunnel) before returning an OIDC bearer token for any infra endpoint.
-        if !crate::peer_federation::is_secure_oidc_peer_transport(&infra.endpoint).await {
+        // Tailscale tunnel) against the actual endpoint being contacted.
+        if !crate::peer_federation::is_secure_oidc_peer_transport(target_endpoint).await {
             tracing::warn!(
                 infra_id = %infra.id,
-                endpoint = %infra.endpoint,
+                endpoint = %target_endpoint,
                 "Refusing to attach OIDC bearer token over insecure HTTP infra endpoint"
             );
             return None;
@@ -2157,6 +2193,16 @@ pub(crate) async fn resolve_infra_auth_token_fresh(
         return load_infra_token(state, &infra.id);
     }
     load_infra_token(state, &infra.id)
+}
+
+pub(crate) async fn resolve_infra_auth_token_fresh(
+    state: &AppState,
+    infra: &ManagedInfraSpec,
+    force_refresh: bool,
+) -> Option<String> {
+    let active = get_resolved_infra_endpoint(&infra.id);
+    let target = active.as_deref().unwrap_or(&infra.endpoint);
+    resolve_infra_auth_token_fresh_for_endpoint(state, infra, target, force_refresh).await
 }
 
 /// `GET /api/v1/infras/{id}/environments` — List live VMs / compute environments on a Managed Infra
@@ -2526,8 +2572,9 @@ pub async fn verify_infra_online_fast(state: &AppState, infra: &ManagedInfraSpec
     if infra.mode == ManagedInfraMode::LocalHosted || infra.id == "local-pc" {
         return true;
     }
-    let token = resolve_infra_auth_token_fresh(state, infra, false).await;
-    let ok = probe_remote_infra_endpoints(infra, token.as_deref(), std::time::Duration::from_secs(4))
+    // `/infra/v1/info` is public discovery — probing without a bearer token avoids spurious
+    // plaintext-LAN OIDC warnings while still selecting the preferred secure endpoint.
+    let ok = probe_remote_infra_endpoints(infra, None, std::time::Duration::from_secs(4))
         .await
         .is_ok();
     let next_health = if ok {
@@ -4685,9 +4732,9 @@ pub async fn api_infra_power_action(
         .store
         .get_managed_infra(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
     let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
     let base = resolved_base.trim_end_matches('/');
+    let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
 
     let client =
         crate::net_security::build_lan_http_client(std::time::Duration::from_secs(10), false)
@@ -4727,9 +4774,9 @@ pub async fn api_get_infra_remote_config(
         .store
         .get_managed_infra(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
     let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
     let base = resolved_base.trim_end_matches('/');
+    let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
     let client =
         crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
@@ -4764,9 +4811,9 @@ pub async fn api_put_infra_remote_config(
         .store
         .get_managed_infra(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
     let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
     let base = resolved_base.trim_end_matches('/');
+    let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
     let client =
         crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
@@ -4847,9 +4894,9 @@ pub async fn api_trigger_infra_update(
 
     let mut http_result: Option<Value> = None;
     if !req.prefer_ssh_push {
-        let token = resolve_infra_auth_token_fresh(&state, &spec, false).await;
         let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
         let base = resolved_base.trim_end_matches('/');
+        let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
         let payload = json!({
             "target_version": req.target_version,
             "release_url": req.release_url,
@@ -5682,10 +5729,9 @@ pub async fn api_setup_infra_tailscale(
     }
 
     // Also run a live `/infra/v1/info` probe to pull any updated endpoints from ae-infra
-    let token = resolve_infra_auth_token_fresh(&state, &infra, false).await;
     if let Ok((_, info)) = probe_remote_infra_endpoints(
         &infra,
-        token.as_deref(),
+        None,
         std::time::Duration::from_secs(4),
     )
     .await
@@ -6416,10 +6462,9 @@ pub async fn api_setup_infra_netbird(
             .insert("netbird_management_url".into(), mgmt.clone());
     }
 
-    let token = resolve_infra_auth_token_fresh(&state, &infra, false).await;
     if let Ok((_, info)) = probe_remote_infra_endpoints(
         &infra,
-        token.as_deref(),
+        None,
         std::time::Duration::from_secs(4),
     )
     .await
@@ -7247,6 +7292,162 @@ mod tests {
         assert_eq!(dead_resp["infra"]["health"], "offline");
         assert!(dead_resp["probe_error"].as_str().is_some());
 
+        clear_resolved_infra_endpoint(&spec.id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_probe_infra_attaches_oidc_token_to_winning_secure_endpoint_despite_plaintext_primary() {
+        use axum::{http::HeaderMap as AxumHeaderMap, routing::get, Json as AxumJson, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secure_port = listener.local_addr().unwrap().port();
+        let secure_url = format!("http://127.0.0.1:{secure_port}");
+
+        let mock_app = Router::new()
+            .route(
+                "/infra/v1/info",
+                get(|| async {
+                    AxumJson(json!({
+                        "infra_id": "mock-oidc-homelab",
+                        "version": "0.2.25",
+                        "drivers": ["local"],
+                        "auth_mode": "oidc"
+                    }))
+                }),
+            )
+            .route(
+                "/infra/v1/telemetry",
+                get(|headers: AxumHeaderMap| async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer oidc-secure-route-token" {
+                        (
+                            StatusCode::OK,
+                            AxumJson(json!({ "cpu_cores": 16, "health": "healthy" })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            AxumJson(json!({ "error": "missing bearer" })),
+                        )
+                    }
+                }),
+            );
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("mdt-oidc-probe-{}", uuid::Uuid::new_v4()));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Seed a live OIDC token in the account vault
+        let now = Utc::now();
+        let acct_dir = vault_root_dir(&state).join("account-sync");
+        std::fs::create_dir_all(&acct_dir).unwrap();
+        std::fs::write(
+            acct_dir.join("acct-oidc-test.json"),
+            serde_json::to_vec(&json!({
+                "access_token": "oidc-access-test",
+                "id_token": "oidc-secure-route-token",
+                "saved_at": now.to_rfc3339(),
+                "expires_in": 3600,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut profile = crate::account_sync::get_or_init_profile(&state);
+        profile.linked_accounts.push(metrodeck_protocol::LinkedIdentityAccount {
+            id: "acct-oidc-test".into(),
+            provider: SyncIdentityProvider::Google,
+            subject: "sub-1".into(),
+            email: Some("test@example.com".into()),
+            display_name: "Test".into(),
+            avatar_url: None,
+            is_primary: true,
+            integration_id: None,
+            oidc_issuer_url: Some("https://accounts.google.com".into()),
+            oidc_client_id: None,
+            linked_at: now,
+            has_vault_token: true,
+        });
+        state
+            .store
+            .set_system_setting(crate::account_sync::PROFILE_SETTING_KEY, &profile)
+            .unwrap();
+
+        // Primary spec.endpoint is unreachable (dead loopback port) while `endpoints[]` includes
+        // a plaintext LAN candidate AND a live secure loopback route.
+        let spec = ManagedInfraSpec {
+            id: "homelab-oidc-secure-fallback".into(),
+            name: "homelab".into(),
+            mode: ManagedInfraMode::ControlPlane,
+            endpoint: "http://127.0.0.1:1".into(),
+            endpoints: vec![
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: "http://192.0.2.50:8430".into(),
+                    priority: 10,
+                },
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Tailscale,
+                    url: secure_url.clone(),
+                    priority: 20,
+                },
+            ],
+            connectivity: InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: true,
+            health: HealthState::Offline,
+            version: None,
+            last_seen_at: None,
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(spec.clone()).unwrap();
+
+        // Direct token lookup on plaintext non-mesh HTTP MUST still fail closed (SRV-R6-H1),
+        // while a secure HTTPS endpoint on the same spec succeeds even if spec.endpoint is plaintext!
+        assert!(
+            resolve_infra_auth_token_for_endpoint(&state, &spec, "http://192.0.2.50:8430").is_none(),
+            "OIDC token must still be refused on plaintext non-mesh HTTP"
+        );
+        assert_eq!(
+            resolve_infra_auth_token_for_endpoint(&state, &spec, "https://homelab.example.com:8430")
+                .as_deref(),
+            Some("oidc-secure-route-token"),
+            "OIDC token must be allowed when targeting a secure HTTPS endpoint"
+        );
+        // Probing MUST select the live secure endpoint and attach the OIDC token to fetch telemetry!
+        let resp = api_probe_infra(State(state.clone()), AxumPath(spec.id.clone()))
+            .await
+            .expect("probe should succeed")
+            .0;
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["probed_endpoint"], secure_url);
+        assert_eq!(resp["telemetry"]["cpu_cores"], 16);
+
+        server_handle.abort();
         clear_resolved_infra_endpoint(&spec.id);
         let _ = std::fs::remove_dir_all(&tmp);
     }
