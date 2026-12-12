@@ -2,7 +2,13 @@
 
 ## [v0.2.25] - 2026-12-12
 
-- Release v0.2.25
+### Features
+
+- **desktop (macOS)**: Update the desktop app in place instead of opening the DMG and prompting Finder to replace it (#133).
+
+### Fixes
+
+- **server, ui**: Prefer secure OIDC infra routes and preserve local infra health status (#137).
 
 ## [v0.2.24] - 2026-12-11
 

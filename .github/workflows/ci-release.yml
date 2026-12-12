@@ -1391,6 +1391,30 @@ jobs:
           def link(rtag: str, fname: str) -> str:
               return f"[`{fname}`](https://github.com/{repo}/releases/download/{rtag}/{fname})"
 
+          def extract_changelog_notes(ver: str) -> str:
+              import re
+              cl_path = pathlib.Path("CHANGELOG.md")
+              if not cl_path.is_file():
+                  return ""
+              text = cl_path.read_text(encoding="utf-8")
+              m = re.search(
+                  rf"(?ms)^## \[v?{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  text,
+              )
+              if not m:
+                  return ""
+              body = m.group(1).strip()
+              if not body or body == f"- Release v{ver}" or body == f"- Release {ver}":
+                  return ""
+              return body
+
+          changelog_notes = extract_changelog_notes(version)
+          whats_changed_block = (
+              f"### What's Changed\n\n{changelog_notes}\n\n---\n\n"
+              if changelog_notes
+              else ""
+          )
+
           # 1. Core Server & CLI (vX.Y.Z)
           if "core" in built_groups:
               c_files = {p.name for p in built_groups["core"]}
@@ -1405,7 +1429,7 @@ jobs:
                   cli_cell = link(tag, cli_name) if cli_name in c_files else "—"
                   rows.append(f"| {label} | {d_cell} | {cli_cell} |")
               rows_md = "\n".join(rows)
-              notes = textwrap.dedent(f"""\
+              notes = whats_changed_block + textwrap.dedent(f"""\
                 ### Looking for another MetroDeck download?
                 - **Desktop, Android & Web App (Windows / macOS / Linux / Android APK / Web):** [`{app_tag}`](https://github.com/{repo}/releases/tag/{app_tag})
                 - **Tools Bundle (`mdt`, invoice, STT, UPS collector):** [`{tools_tag}`](https://github.com/{repo}/releases/tag/{tools_tag})
@@ -1445,7 +1469,7 @@ jobs:
                       plat = "App Artifact"
                   rows.append(f"| {plat} | {link(app_tag, fname)} |")
               rows_md = "\n".join(rows)
-              notes = textwrap.dedent(f"""\
+              notes = whats_changed_block + textwrap.dedent(f"""\
                 ### MetroDeck Desktop, Android & Web App (`{tag}`)
 
                 | Platform | Download |
@@ -1503,6 +1527,7 @@ jobs:
               "git_sha": git_sha,
               "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              **({"notes": changelog_notes} if changelog_notes else {}),
               "releases": {
                   "core": f"https://github.com/{repo}/releases/tag/{tag}",
                   "app": f"https://github.com/{repo}/releases/tag/{app_tag}",
