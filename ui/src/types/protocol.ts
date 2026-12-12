@@ -3016,6 +3016,10 @@ export interface CollabPresenceEntry {
   activity: string;
   cursor_line?: number | null;
   cursor_col?: number | null;
+  cursor_x?: number | null;
+  cursor_y?: number | null;
+  selected_ids?: string[] | null;
+  active_tool?: string | null;
   last_seen_at: string;
 }
 

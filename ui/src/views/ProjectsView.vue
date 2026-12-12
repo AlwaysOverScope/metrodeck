@@ -9,6 +9,7 @@ import {
   makeNoteRoomId,
   reconcileIncomingNote,
 } from '@/utils/collabReconcile';
+import { mergeCanvasBoardJson as mergeCollabCanvasBoardJson } from '@/utils/canvasCollabMerge';
 import { ApiHttpError } from '@/services/api';
 import { durableStorage } from '@/services/storage';
 import { mergeCanvasBoardJson, threeWayMergeText } from '@/utils/notesReconcile';
@@ -748,6 +749,7 @@ const activeCollabNoteRoom = ref<string | null>(null);
 const isProjectsViewActive = ref(true);
 let collabNoteRev = 0;
 let collabNotePublishTimer: ReturnType<typeof setTimeout> | null = null;
+let lastSyncedBoardJson: string | null = null;
 let leaveCollabNoteRoom: (() => void) | null = null;
 let unsubCollabNoteLive: (() => void) | null = null;
 let unsubCollabNotePersisted: (() => void) | null = null;
@@ -783,16 +785,56 @@ function detachCollabNoteRoom() {
   activeCollabNoteRoom.value = null;
 }
 
+function handleBoardCollabPresence(payload: {
+  activity: string;
+  cursorX?: number | null;
+  cursorY?: number | null;
+  selectedIds?: string[];
+  activeTool?: string;
+}) {
+  const roomId = activeCollabNoteRoom.value;
+  if (!roomId || !settings.collabEnabled) return;
+  collab.publishPresence(roomId, payload.activity, null, null, {
+    cursorX: payload.cursorX ?? null,
+    cursorY: payload.cursorY ?? null,
+    selectedIds: payload.selectedIds ?? [],
+    activeTool: payload.activeTool ?? null,
+  });
+}
+
 function attachCollabNoteRoom(pid: string | null | undefined, path: string | null | undefined) {
   detachCollabNoteRoom();
   if (!path || !isProjectsViewActive.value) return;
   const roomId = makeNoteRoomId(pid, path);
   activeCollabNoteRoom.value = roomId;
+  lastSyncedBoardJson = isBoardPath(path) ? activeContent.value : null;
   leaveCollabNoteRoom = collab.joinRoom(roomId);
   unsubCollabNoteLive = collab.onNoteLiveUpdate(roomId, (incoming) => {
     if (activeNotePath.value !== path || (activeProjectId.value || 'global') !== (pid || 'global')) {
       return;
     }
+    if (incoming.updated_by.client_id === settings.clientId) return;
+    collabNoteRev = Math.max(collabNoteRev, incoming.revision);
+    const relayUnverified = settings.collabEndpointMode === 'relay' && !collab.selfActor;
+    if (relayUnverified) return;
+
+    // FigJam-style 3-way per-object canvas merge: allows simultaneous editing across two PCs
+    // or teammates without clobbering active drags, text edits, or independent viewports!
+    if (isBoardPath(path) && typeof incoming.content === 'string') {
+      const merged = mergeCollabCanvasBoardJson({
+        baseJson: lastSyncedBoardJson,
+        localJson: activeContent.value,
+        remoteJson: incoming.content,
+        preferLocalOnConflict: Boolean(pendingSavePayload) || saveState.value === 'saving',
+        pretty: true,
+      });
+      lastSyncedBoardJson = incoming.content;
+      if (merged && merged.changed) {
+        activeContent.value = merged.mergedJson;
+      }
+      return;
+    }
+
     const res = reconcileIncomingNote({
       localContent: activeContent.value,
       localDirty: Boolean(pendingSavePayload) || saveState.value === 'saving',
@@ -801,8 +843,7 @@ function attachCollabNoteRoom(pid: string | null | undefined, path: string | nul
       incoming,
       selfClientId: settings.clientId,
     });
-    const relayUnverified = settings.collabEndpointMode === 'relay' && !collab.selfActor;
-    if (res.action === 'apply_live' && !relayUnverified) {
+    if (res.action === 'apply_live') {
       collabNoteRev = Math.max(collabNoteRev, res.revision);
       activeContent.value = res.content;
     }
@@ -835,9 +876,13 @@ function scheduleCollabNotePublish(pid: string | null | undefined, path: string,
   const roomId = activeCollabNoteRoom.value;
   if (!roomId || !path) return;
   if (collabNotePublishTimer) clearTimeout(collabNotePublishTimer);
+  const debounceMs = isBoardPath(path) ? 75 : 150;
   collabNotePublishTimer = setTimeout(() => {
     collabNotePublishTimer = null;
     collabNoteRev += 1;
+    if (isBoardPath(path)) {
+      lastSyncedBoardJson = content;
+    }
     collab.publishNoteLiveUpdate({
       roomId,
       projectId: pid || 'global',
@@ -847,7 +892,7 @@ function scheduleCollabNotePublish(pid: string | null | undefined, path: string,
       revision: collabNoteRev,
       dirty: true,
     });
-  }, 150);
+  }, debounceMs);
 }
 
 watch(
@@ -4132,7 +4177,10 @@ const selectedWordCount = computed(() =>
             <AeCanvasBoard
               :key="activeNotePath"
               :model-value="activeContent"
+              :remote-peers="collabNotePeers"
+              :self-user-id="collab.selfActor?.user_id ?? null"
               @update:model-value="handleBoardChange"
+              @collab-presence="handleBoardCollabPresence"
               @dispatch-selection="handleBoardDispatchSelection"
             />
             <!-- Live Chewing & Response Bubbles for Canvas Dispatches -->
@@ -4287,6 +4335,7 @@ const selectedWordCount = computed(() =>
                   ref="obsidianEditorRef"
                   :model-value="activeContent"
                   :doc-key="activeNotePath"
+                  :collab-room-id="activeCollabNoteRoom"
                   :block-class="projectsBlockClass"
                   :intercept-space-on-selection="true"
                   @update:model-value="handleObsidianModelUpdate"
