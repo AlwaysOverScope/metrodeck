@@ -1986,7 +1986,21 @@ pub async fn prompt_agent(
         }
     }
 
-    let mut is_busy = matches!(spec.status, EntityStatus::Working | EntityStatus::Provisioning);
+    // `WaitingOnSubagents` is busy. The agent is mid-turn with background work still running —
+    // its TUI is executing, not sitting at a prompt — so pasting into it drops the text on the
+    // floor: the TUI discards keystrokes it is not accepting, the paste leaves no trace in the
+    // pane, and nothing here can tell, because `send-keys` itself succeeded. The operator sees
+    // the prompt in chat and the session never receives it.
+    //
+    // Every other status check in this file already pairs it with `Working` (see
+    // `reconcile_status_and_prompt_from_tmux`); this was the one place it was missing. Queue it
+    // instead and let the drain watcher deliver it once the pane is genuinely ready. A session
+    // left *stale* in this status does not deadlock: the idle re-check below clears `is_busy`
+    // when the pane actually looks idle.
+    let mut is_busy = matches!(
+        spec.status,
+        EntityStatus::Working | EntityStatus::Provisioning | EntityStatus::WaitingOnSubagents
+    );
     if !forwarded && state.config.enable_local_agent_exec && is_busy && !immediate {
         let trimmed = req.prompt.trim();
         // If this exact prompt was JUST dispatched to this agent within the last 8s
@@ -6987,6 +7001,131 @@ All steps complete.
             );
         }
         assert!(!is_turn_watcher_active(&agent_id));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_sent_while_subagents_run_is_queued_not_pasted_into_a_busy_tui() {
+        // Measured on a live AGY session: at 05:50:21 it went `WaitingOnSubagents` with a
+        // background task running; a prompt sent at 05:53:45 was reported delivered
+        // (`queued=false`, no error) but appears nowhere in the pane's scrollback. The TUI was
+        // executing, so it discarded the paste — and `send-keys` succeeding means nothing
+        // downstream can tell. The operator saw the prompt in chat and the session never got it.
+        let tmp = std::env::temp_dir().join(format!("ae-queue-subagents-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: true,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+        let agent_id = format!("agt_qsub_{}", uuid::Uuid::now_v7().simple());
+        let now = Utc::now();
+        let mut spec = AgentSessionSpec {
+            entity_id: agent_id.clone(),
+            name: "waiting-on-subagents-test".into(),
+            runtime: AgentRuntime::Agy,
+            transport: Default::default(),
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            clawtree_session: Some(agent_id.clone()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: EntityStatus::WaitingOnSubagents,
+            updated_at: now,
+            created_at: Some(now),
+        };
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+
+        // A live turn watcher, as there is while background work runs: the pane re-check is for
+        // recovering a *stale* status, and must not be what decides this case.
+        let _watcher = ActiveWatcherGuard::enter(&agent_id);
+
+        let (res, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "can you add a desktop notification tool".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res.get("queued").and_then(|v| v.as_bool()),
+            Some(true),
+            "a prompt arriving while subagents run must queue, not be pasted into a busy TUI"
+        );
+        assert_eq!(
+            list_queued_prompts(&agent_id).len(),
+            1,
+            "the queued prompt must be held for delivery, not dropped"
+        );
+
+        // `immediate` is still an explicit operator override and bypasses the queue.
+        let mut imm_meta = BTreeMap::new();
+        imm_meta.insert("immediate".into(), "true".into());
+        let (imm, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "stop what you are doing".into(),
+                source: Some("workspace".into()),
+                metadata: imm_meta,
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            imm.get("queued").and_then(|v| v.as_bool()),
+            Some(true),
+            "an explicit immediate send must still bypass the queue"
+        );
+
+        // And an idle session is unaffected — it still sends straight through.
+        clear_prompt_queue(&agent_id);
+        spec.status = EntityStatus::Idle;
+        spec.updated_at = Utc::now();
+        state.store.upsert_agent_session(spec).unwrap();
+        let (idle_res, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "a fresh question".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            idle_res.get("queued").and_then(|v| v.as_bool()),
+            Some(true),
+            "an idle session must still receive prompts directly"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
