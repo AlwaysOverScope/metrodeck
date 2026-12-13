@@ -5346,6 +5346,11 @@ function detachCollabDraftRoom() {
 
 function applyIncomingCollabDraft(sessionKey: string, incoming: import('@/types/protocol').CollabDraftState) {
   if (selectedKey.value !== sessionKey || isRecalling.value) return;
+  if (incoming.updated_by.client_id === settings.clientId) {
+    // Keep our local version counter caught up with our own warm draft echoed in room_snapshot after reload.
+    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, incoming.version);
+    return;
+  }
   const res = reconcileIncomingDraft({
     localText: promptText.value,
     localVersion: collabDraftVersions[sessionKey] ?? 0,

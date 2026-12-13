@@ -143,6 +143,10 @@ export function useChatDraft(
     leaveCollabRoom = collab.joinRoom(roomId);
     unsubDraftUpdate = collab.onDraftUpdate(roomId, (incoming) => {
       if (conversationKey.value !== key || isPaused()) return;
+      if (incoming.updated_by.client_id === settings.clientId) {
+        draftVersions[key] = Math.max(draftVersions[key] ?? 0, incoming.version);
+        return;
+      }
       const res = reconcileIncomingDraft({
         localText: text.value,
         localVersion: draftVersions[key] ?? 0,

@@ -3030,8 +3030,8 @@ def test_33_two_client_live_collab_draft_sync(page: Page, h: FlowHarness) -> Non
             timeout=8_000,
         )
 
-        # 4. Reload Client B (resets in-memory draft version counter to 0) -> hydrates warm draft
-        #    from room_snapshot AND subsequent edit from reloaded Client B still mirrors to Client A!
+        # 4. Reload Client B (resets in-memory draft version counter to 0 while keeping same client_id)
+        #    -> reconnects, hydrates warm draft, and subsequent edit from reloaded Client B still mirrors to Client A!
         page_b.reload(wait_until="domcontentloaded")
         composer_b = page_b.locator("textarea.t3-composer-textarea").first
         expect(composer_b).to_be_visible(timeout=10_000)
@@ -3039,6 +3039,8 @@ def test_33_two_client_live_collab_draft_sync(page: Page, h: FlowHarness) -> Non
             "Half-typed prompt from PC in real time + finished on MBP",
             timeout=8_000,
         )
+        # Wait for reloaded Client B's WebSocket to rejoin the draft room before typing
+        expect(page_b.locator(".t3-collab-strip").first).to_be_visible(timeout=8_000)
 
         composer_b.click()
         composer_b.fill("Fresh draft typed after MBP reload")
