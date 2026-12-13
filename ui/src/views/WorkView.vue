@@ -132,7 +132,11 @@ import {
   mergeTailTranscriptPage,
   prependOlderTranscriptPage,
 } from '@/utils/transcriptPagination';
-import { shouldShowOutboxEntryInQueueTray } from '@/utils/syncReconcile';
+import {
+  formatOutboxOriginHost,
+  isOutboxEntryStranded,
+  shouldShowOutboxEntryInQueueTray,
+} from '@/utils/syncReconcile';
 import {
   DEFAULT_SECURITY_PROFILE,
   SECURITY_PROFILES,
@@ -3820,6 +3824,7 @@ const pendingPrompts = computed(() => {
   const recentDeliveredTexts = recentUserPromptNorms(displayMessages.value);
   return app.outbox
     .filter((e) => {
+      if (isOutboxEntryStranded(e, settings.serverUrl)) return false;
       if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
       if (e.command.action.type === 'prompt_agent' && s.entityId) {
         if (e.command.action.agent_id !== s.entityId) return false;
@@ -6624,6 +6629,8 @@ interface UnifiedQueuedPrompt extends QueuedPromptItem {
   pendingSpawnKey?: string;
   outboxCommandId?: string;
   outboxStatus?: 'queued' | 'in_flight' | 'ambiguous_retry' | 'failed';
+  outboxStranded?: boolean;
+  outboxServerOrigin?: string;
 }
 
 const sendingQueueIds = ref<Set<string>>(new Set());
@@ -6683,6 +6690,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
 
   const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
   for (const entry of app.outbox) {
+    const stranded = isOutboxEntryStranded(entry, settings.serverUrl);
     if (
       !shouldShowOutboxEntryInQueueTray({
         status: entry.status,
@@ -6691,6 +6699,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
         isDisconnected,
         isSyncing,
         nowMs,
+        isStranded: stranded,
       })
     ) {
       continue;
@@ -6717,6 +6726,8 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
       origin: 'offline_outbox',
       outboxCommandId: entry.command.command_id,
       outboxStatus: entry.status,
+      outboxStranded: stranded,
+      outboxServerOrigin: entry.serverOrigin,
     });
   }
 
@@ -6917,8 +6928,10 @@ async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
   if (item.origin === 'offline_outbox' && item.outboxCommandId) {
     if (item.outboxStatus === 'failed') {
       await app.dismissFailedCommand(item.outboxCommandId);
-    } else {
+    } else if (item.outboxStatus === 'queued' && !item.outboxStranded) {
       await app.cancelQueuedCommand(item.outboxCommandId);
+    } else {
+      await app.discardOutboxCommand(item.outboxCommandId);
     }
     return;
   }
@@ -12051,24 +12064,35 @@ async function quickApproveSessionReview(approvalId: string) {
                     v-else-if="qItem.origin === 'offline_outbox'"
                     class="ae-pill"
                     :class="
-                      qItem.outboxStatus === 'failed'
-                        ? 'ae-pill--rose'
+                      qItem.outboxStranded
+                        ? 'ae-pill--amber'
+                        : qItem.outboxStatus === 'failed'
+                          ? 'ae-pill--rose'
+                          : qItem.outboxStatus === 'ambiguous_retry'
+                            ? 'ae-pill--violet'
+                            : qItem.outboxStatus === 'in_flight'
+                              ? 'ae-pill--blue'
+                              : 'ae-pill--amber'
+                    "
+                    :title="
+                      qItem.outboxStranded
+                        ? `Recorded for ${formatOutboxOriginHost(qItem.outboxServerOrigin) || 'another server'} — will not auto-send to this server. Click × to discard.`
                         : qItem.outboxStatus === 'ambiguous_retry'
-                          ? 'ae-pill--violet'
-                          : qItem.outboxStatus === 'in_flight'
-                            ? 'ae-pill--blue'
-                            : 'ae-pill--amber'
+                          ? 'Transmitted before disconnect — verifying outcome with idempotency key. Click × to discard.'
+                          : undefined
                     "
                     style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
                   >
                     {{
-                      qItem.outboxStatus === 'failed'
-                        ? 'send failed'
-                        : qItem.outboxStatus === 'ambiguous_retry'
-                          ? 'verifying'
-                          : qItem.outboxStatus === 'in_flight'
-                            ? 'sending…'
-                            : 'offline'
+                      qItem.outboxStranded
+                        ? 'other server'
+                        : qItem.outboxStatus === 'failed'
+                          ? 'send failed'
+                          : qItem.outboxStatus === 'ambiguous_retry'
+                            ? 'verifying'
+                            : qItem.outboxStatus === 'in_flight'
+                              ? 'sending…'
+                              : 'offline'
                     }}
                   </span>
                   <span
@@ -12082,6 +12106,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     <button
                       v-if="
                         qItem.origin !== 'pending_spawn' &&
+                        !qItem.outboxStranded &&
                         (qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed')
                       "
                       type="button"
@@ -12114,7 +12139,7 @@ async function quickApproveSessionReview(approvalId: string) {
                       </span>
                     </button>
                     <button
-                      v-if="qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'queued'"
+                      v-if="qItem.origin !== 'offline_outbox' || (qItem.outboxStatus === 'queued' && !qItem.outboxStranded)"
                       type="button"
                       class="t3-queue-icon-btn"
                       :disabled="sendingQueueIds.has(qItem.id)"
@@ -12130,8 +12155,18 @@ async function quickApproveSessionReview(approvalId: string) {
                       type="button"
                       class="t3-queue-icon-btn t3-queue-icon-btn--danger"
                       :disabled="sendingQueueIds.has(qItem.id)"
-                      title="Revoke from queue"
-                      aria-label="Revoke queued prompt"
+                      :title="
+                        qItem.outboxStranded
+                          ? 'Discard stranded outbox entry'
+                          : qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
+                            ? 'Discard from outbox (may have already reached server)'
+                            : 'Revoke from queue'
+                      "
+                      :aria-label="
+                        qItem.outboxStranded || qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
+                          ? 'Discard outbox prompt'
+                          : 'Revoke queued prompt'
+                      "
                       @click="removeQueuedPrompt(qItem)"
                     >
                       <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
