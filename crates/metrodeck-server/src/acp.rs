@@ -145,6 +145,13 @@ pub struct AcpSessionHandle {
     /// Shared with the keepalive task so it can tell "nothing to report yet" from "this session
     /// has gone quiet while still working". See `acp_turn_keepalive_loop`.
     last_stream_emit: Mutex<Instant>,
+    /// When the child last wrote a frame we could parse.
+    ///
+    /// Deliberately separate from `last_stream_emit`: this is the child's own liveness, counting
+    /// every frame including no-ops, and nothing on our side ever refreshes it. The keepalive
+    /// writes `last_stream_emit` on a timer, so measuring silence against that would mask exactly
+    /// the stall the turn timeout exists to catch.
+    last_frame_at: Mutex<Instant>,
     stderr_tail: Mutex<String>,
     closed: AtomicBool,
 }
@@ -595,6 +602,7 @@ impl AcpManager {
                 ..Default::default()
             }),
             last_stream_emit: Mutex::new(Instant::now()),
+            last_frame_at: Mutex::new(Instant::now()),
             stderr_tail: Mutex::new(String::new()),
             closed: AtomicBool::new(false),
         });
@@ -702,15 +710,18 @@ impl AcpManager {
         // since the child was perfectly healthy. The deny above runs first on purpose: a turn
         // blocked on an unanswered permission must still be unblockable by the new prompt
         // instead of deadlocking behind it.
-        let _turn_guard = handle.turn_lock.lock().await;
-
-        // Append user message and prepare an active assistant accumulator slot.
-        let assistant_idx = {
+        // Record the prompt BEFORE waiting on the turn lock.
+        //
+        // A prompt queued behind a running turn is already accepted work, but until the lock was
+        // acquired it lived nowhere the server could serve — chat's optimistic echo was the only
+        // copy of it. Switching sessions and coming back refetched the transcript, which did not
+        // contain the prompt, so it vanished from the feed and only reappeared once the previous
+        // turn finished. Append it up front so every transcript read includes it from the moment
+        // it is accepted; the assistant slot below still belongs to the turn and waits its turn.
+        {
             let mut live = handle.live.lock().await;
             live.status = Some(EntityStatus::Working);
             live.activity = Some(crate::activity::activity_thinking());
-            live.pending_permission = None;
-            let now_iso = Utc::now().to_rfc3339();
             let msg_num = live.messages.len() + 1;
             live.messages.push(TranscriptMessage {
                 id: format!("acp-u-{msg_num}-{}", Utc::now().timestamp_millis()),
@@ -719,10 +730,19 @@ impl AcpManager {
                 thinking: None,
                 tool_calls: Vec::new(),
                 model: None,
-                created_at: Some(now_iso.clone()),
+                created_at: Some(Utc::now().to_rfc3339()),
                 queued: false,
                 images: parsed.image_paths.clone(),
             });
+        }
+
+        let _turn_guard = handle.turn_lock.lock().await;
+
+        // Prepare an active assistant accumulator slot for this turn.
+        let assistant_idx = {
+            let mut live = handle.live.lock().await;
+            live.pending_permission = None;
+            let now_iso = Utc::now().to_rfc3339();
             let a_idx = live.messages.len();
             live.messages.push(TranscriptMessage {
                 id: format!("acp-a-{a_idx}-{}", Utc::now().timestamp_millis()),
@@ -800,7 +820,7 @@ impl AcpManager {
                     handle.turn_waiter.lock().await.take();
                     Err(e)
                 } else {
-                    match tokio::time::timeout(turn_timeout, rx).await {
+                    match await_turn_until_child_goes_silent(&handle, rx, turn_timeout).await {
                         Ok(Ok(Ok((result_text, subtype)))) => {
                             if !result_text.is_empty() {
                                 let mut live = handle.live.lock().await;
@@ -819,7 +839,10 @@ impl AcpManager {
                         Err(_) => {
                             handle.turn_waiter.lock().await.take();
                             timed_out = true;
-                            Err("Claude stream-json turn timed out".into())
+                            Err(format!(
+                                "Claude stream-json turn timed out after {}s with no output",
+                                turn_timeout.as_secs().max(1)
+                            ))
                         }
                     }
                 }
@@ -859,14 +882,17 @@ impl AcpManager {
                         {
                             handle.live.lock().await.active_turn_id = turn_id;
                         }
-                        match tokio::time::timeout(turn_timeout, rx).await {
+                        match await_turn_until_child_goes_silent(&handle, rx, turn_timeout).await {
                             Ok(Ok(Ok((_, stop_reason)))) => Ok(stop_reason),
                             Ok(Ok(Err(e))) => Err(e),
                             Ok(Err(_)) => Err("Codex app-server exited mid-turn".into()),
                             Err(_) => {
                                 handle.turn_waiter.lock().await.take();
                                 timed_out = true;
-                                Err("Codex app-server turn timed out".into())
+                                Err(format!(
+                                    "Codex app-server turn timed out after {}s with no output",
+                                    turn_timeout.as_secs().max(1)
+                                ))
                             }
                         }
                     }
@@ -1584,6 +1610,7 @@ async fn acp_stdout_reader_loop(
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        *handle.last_frame_at.lock().await = Instant::now();
 
         match handle.protocol {
             AcpProtocolKind::StandardAcp => {
@@ -1770,6 +1797,44 @@ async fn acp_turn_keepalive_loop(state: AppState, handle: Arc<AcpSessionHandle>)
                 "keepalive": true,
             }),
         );
+    }
+}
+
+/// How often to re-check whether the child has gone silent while a turn is outstanding.
+const TURN_SILENCE_TICK: Duration = Duration::from_secs(5);
+
+/// Wait for a turn to finish, giving up only once the child has stopped talking.
+///
+/// The turn timeout used to be a deadline on the whole turn, which guillotined healthy work.
+/// Measured on a live session: 472 frames over 30 minutes, still emitting `Writing response` in
+/// the very second it was killed, and the operator got "the reply above is incomplete" halfway
+/// through a sentence. The longest silence anywhere in that turn was 26 seconds — nothing was
+/// stuck; the turn was simply long.
+///
+/// A stalled child is the thing worth killing, so measure that instead: the deadline resets on
+/// every frame the reader loop parses, and a turn that keeps producing output runs as long as it
+/// needs to.
+async fn await_turn_until_child_goes_silent<T>(
+    handle: &Arc<AcpSessionHandle>,
+    rx: oneshot::Receiver<T>,
+    silence_timeout: Duration,
+) -> Result<Result<T, oneshot::error::RecvError>, ()> {
+    // Never tick slower than the window itself, or a short timeout could not be observed.
+    let tick = TURN_SILENCE_TICK.min(silence_timeout.max(Duration::from_millis(50)));
+    tokio::pin!(rx);
+    loop {
+        tokio::select! {
+            res = &mut rx => return Ok(res),
+            _ = tokio::time::sleep(tick) => {
+                if handle.closed.load(Ordering::Relaxed) {
+                    return Err(());
+                }
+                let quiet_for = handle.last_frame_at.lock().await.elapsed();
+                if quiet_for >= silence_timeout {
+                    return Err(());
+                }
+            }
+        }
     }
 }
 
@@ -4089,6 +4154,278 @@ for line in sys.stdin:
             "the reply must still complete after the silence, got {text:?}"
         );
         state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_queued_behind_a_running_turn_is_in_the_transcript_while_it_waits() {
+        // Reported live: "my prompt I sent you just a second ago disappeared and then it took a
+        // little bit for the system to sync properly." Chat's optimistic echo was the only copy
+        // of a prompt waiting on the turn lock, so navigating away and back refetched a
+        // transcript that did not contain it — and it reappeared only once the turn ahead ended.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-queuedmsg-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-slowturn",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+send({"type": "system", "subtype": "init", "session_id": "queuedmsg-1"})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "user":
+        continue
+    text = ""
+    content = msg.get("message", {}).get("content")
+    if isinstance(content, list):
+        text = "".join(b.get("text", "") for b in content if isinstance(b, dict))
+    elif isinstance(content, str):
+        text = content
+    time.sleep(2.0)
+    send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m"}}})
+    send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "reply to " + text}}})
+    send({"type": "result", "subtype": "success", "is_error": False, "result": ""})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_queuedmsg";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+        state.acp.ensure_session(&state, agent_id).await.expect("session");
+
+        let s1 = state.clone();
+        let first = tokio::spawn(async move { s1.acp.run_prompt(&s1, agent_id, "first question").await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let s2 = state.clone();
+        let second =
+            tokio::spawn(async move { s2.acp.run_prompt(&s2, agent_id, "second question").await });
+
+        // The second prompt is now blocked on the turn lock. This is the moment the operator
+        // switches sessions and comes back: whatever the server serves here is the whole feed.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        let user_texts: Vec<&str> = snap
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert!(
+            user_texts.contains(&"second question"),
+            "a prompt waiting on the running turn must already be in the transcript, \
+             otherwise a refetch drops it from chat; got {user_texts:?}"
+        );
+        assert_eq!(
+            user_texts,
+            vec!["first question", "second question"],
+            "prompts must stay in the order they were sent"
+        );
+
+        let (t1, _) = tokio::time::timeout(Duration::from_secs(30), first)
+            .await
+            .expect("first")
+            .unwrap()
+            .expect("first ok");
+        let (t2, _) = tokio::time::timeout(Duration::from_secs(30), second)
+            .await
+            .expect("second")
+            .unwrap()
+            .expect("second ok");
+        assert!(t1.contains("first question"), "got {t1:?}");
+        assert!(t2.contains("second question"), "got {t2:?}");
+
+        // Both turns ran, and neither prompt was duplicated by being recorded up front.
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        let users: Vec<&str> = snap
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            users,
+            vec!["first question", "second question"],
+            "each prompt must appear exactly once"
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_long_turn_that_keeps_streaming_is_not_killed_by_the_turn_timeout() {
+        // Measured on a live session: 472 frames over 30 minutes, still emitting `Writing
+        // response` in the very second it was killed, and the operator got "the reply above is
+        // incomplete — the stream ended before the turn finished". The longest silence anywhere
+        // in that turn was 26 seconds. Nothing was stuck; the turn was simply long, and the
+        // timeout was a deadline on its whole duration.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-longturn-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        // Streams steadily for well past the silence window, then finishes normally.
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-longturn",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+send({"type": "system", "subtype": "init", "session_id": "longturn-1"})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    if json.loads(line).get("type") != "user":
+        continue
+    send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m"}}})
+    # 25 frames at 100ms = 2.5s of steady output, against a 600ms silence window.
+    for i in range(25):
+        time.sleep(0.1)
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "tick "}}})
+    send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done."}}})
+    send({"type": "result", "subtype": "success", "is_error": False, "result": ""})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        // A window far shorter than the turn: the turn outlives it four times over, and must
+        // still complete because the child never stops talking.
+        state
+            .acp
+            .set_turn_timeout_override(Some(Duration::from_millis(600)))
+            .await;
+
+        let agent_id = "agt_acp_longturn";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+        state.acp.ensure_session(&state, agent_id).await.expect("session");
+
+        let (text, _) = tokio::time::timeout(
+            Duration::from_secs(30),
+            state.acp.run_prompt(&state, agent_id, "take your time"),
+        )
+        .await
+        .expect("run_prompt should not hang")
+        .expect("a steadily streaming turn must not be cut off by the turn timeout");
+        assert!(
+            text.contains("done."),
+            "the turn must reach its own ending, got {text:?}"
+        );
+        assert!(
+            state.acp.has_live_handle(agent_id).await,
+            "a healthy turn must not recycle the child"
+        );
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_turn_whose_child_goes_silent_still_times_out() {
+        // The other half: the timeout must still fire for the case it exists for. Without this,
+        // "don't kill long turns" could quietly become "never time out".
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-silentturn-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        // Emits one frame, then stops talking forever without exiting.
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-silentturn",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+send({"type": "system", "subtype": "init", "session_id": "silentturn-1"})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    if json.loads(line).get("type") != "user":
+        continue
+    send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "half an ans"}}})
+    while True:
+        time.sleep(5)
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        state
+            .acp
+            .set_turn_timeout_override(Some(Duration::from_millis(600)))
+            .await;
+
+        let agent_id = "agt_acp_silentturn";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+        state.acp.ensure_session(&state, agent_id).await.expect("session");
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(30),
+            state.acp.run_prompt(&state, agent_id, "hello"),
+        )
+        .await
+        .expect("run_prompt should not hang")
+        .expect_err("a child that stopped talking must still time out");
+        assert!(
+            err.contains("timed out"),
+            "the error must still read as a timeout, got {err}"
+        );
+        assert!(
+            !state.acp.has_live_handle(agent_id).await,
+            "a stalled child must still be recycled"
+        );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
