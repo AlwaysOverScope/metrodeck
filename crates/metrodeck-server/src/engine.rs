@@ -1268,6 +1268,37 @@ fn normalize_prompt_for_dedup(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// How close two identical prompts must be before one is treated as an accidental resubmission.
+///
+/// Prompts are matched by their text here, because nothing below the sync layer carries the
+/// client's command id — so this window is the *only* thing separating "the UI fired twice" from
+/// "the operator typed `continue` twice". Retries are already handled above by
+/// `execute_idempotent_command`, which returns the stored ack for a replayed `command_id`, so a
+/// genuine retry never reaches this code at all. What arrives here as a duplicate is therefore
+/// either a double-fire — sub-second — or a deliberate repeat.
+///
+/// It used to be 8 seconds on the dispatch path and 15 on the queue path, which is far longer
+/// than any double-fire and well inside normal typing. Short repeated instructions (`continue`,
+/// `yes`, `retry`) are ordinary when driving an agent, and the second one was being discarded
+/// with no trace: the queue path handed back the *first* item as though it had been queued, and
+/// the dispatch path answered `queued: false, deduplicated: true` — neither queued nor delivered.
+pub(crate) const DUPLICATE_PROMPT_WINDOW_SECS: i64 = 2;
+
+/// Whether two identical prompts arrived close enough together to be one accidental submission.
+pub(crate) fn is_accidental_duplicate_prompt(
+    previous: &str,
+    previous_at: chrono::DateTime<Utc>,
+    next: &str,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let norm = normalize_prompt_for_dedup(next);
+    if norm.is_empty() {
+        return false;
+    }
+    normalize_prompt_for_dedup(previous) == norm
+        && (now - previous_at).num_seconds().abs() <= DUPLICATE_PROMPT_WINDOW_SECS
+}
+
 fn recent_dispatched_prompts(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, chrono::DateTime<Utc>)>>
 {
@@ -1353,9 +1384,8 @@ fn push_queued_prompt(
         if !norm.is_empty() {
             if let Some(list) = guard.get(agent_id) {
                 if let Some(existing) = list.iter().rev().find(|it| {
-                    normalize_prompt_for_dedup(&it.prompt) == norm
-                        && it.waiting_for_infra == waiting_for_infra
-                        && (now - it.created_at).num_seconds().abs() <= 15
+                    it.waiting_for_infra == waiting_for_infra
+                        && is_accidental_duplicate_prompt(&it.prompt, it.created_at, &prompt, now)
                 }) {
                     return (existing.clone(), list.clone());
                 }
@@ -2006,7 +2036,7 @@ pub async fn prompt_agent(
         // If this exact prompt was JUST dispatched to this agent within the last 8s
         // (e.g. concurrent retry or double-tap right as status flipped Idle -> Working),
         // deduplicate instead of stranding a duplicate copy in the queue!
-        if was_recently_dispatched_prompt(agent_id, trimmed, 8) {
+        if was_recently_dispatched_prompt(agent_id, trimmed, DUPLICATE_PROMPT_WINDOW_SECS) {
             let items = list_queued_prompts(agent_id);
             let seq = state.store.latest_seq().unwrap_or(0);
             return Ok((
@@ -8305,5 +8335,95 @@ mod interrupt_pane_tests {
         }
         pane.push_str("✻ Thinking… (esc to interrupt)\n│ > │");
         assert!(pane_looks_busy(&pane));
+    }
+}
+
+#[cfg(test)]
+mod duplicate_prompt_window_tests {
+    use super::{is_accidental_duplicate_prompt, DUPLICATE_PROMPT_WINDOW_SECS};
+    use chrono::{Duration, Utc};
+
+    /// Nothing below the sync layer carries the client's command id, so identical prompts are
+    /// told apart only by how close together they arrived. Retries never reach this code —
+    /// `execute_idempotent_command` answers those from the stored ack — so a duplicate here is
+    /// either a double-fire or an operator repeating themselves, and the window is the whole of
+    /// what separates them.
+    #[test]
+    fn a_double_fire_is_collapsed() {
+        let now = Utc::now();
+        assert!(is_accidental_duplicate_prompt(
+            "continue",
+            now - Duration::milliseconds(120),
+            "continue",
+            now
+        ));
+    }
+
+    #[test]
+    fn typing_the_same_instruction_twice_runs_twice() {
+        // The reported loss: short repeated instructions are ordinary when driving an agent, and
+        // the second was being discarded with no trace.
+        let now = Utc::now();
+        for gap in [3, 8, 15, 60] {
+            assert!(
+                !is_accidental_duplicate_prompt("continue", now - Duration::seconds(gap), "continue", now),
+                "a repeat {gap}s later was swallowed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_window_is_wide_enough_for_a_double_fire_and_no_wider() {
+        // Both halves matter: too narrow and a genuine double-submit queues twice, too wide and
+        // deliberate repeats vanish. The old 8s and 15s windows were deep into typing territory.
+        assert!(DUPLICATE_PROMPT_WINDOW_SECS >= 1);
+        assert!(DUPLICATE_PROMPT_WINDOW_SECS <= 3);
+    }
+
+    #[test]
+    fn the_boundary_itself_still_counts_as_one_submission() {
+        let now = Utc::now();
+        assert!(is_accidental_duplicate_prompt(
+            "go",
+            now - Duration::seconds(DUPLICATE_PROMPT_WINDOW_SECS),
+            "go",
+            now
+        ));
+        assert!(!is_accidental_duplicate_prompt(
+            "go",
+            now - Duration::seconds(DUPLICATE_PROMPT_WINDOW_SECS + 1),
+            "go",
+            now
+        ));
+    }
+
+    #[test]
+    fn different_prompts_are_never_merged() {
+        let now = Utc::now();
+        assert!(!is_accidental_duplicate_prompt("continue", now, "stop", now));
+    }
+
+    #[test]
+    fn only_whitespace_differences_count_as_the_same_prompt() {
+        // The normaliser collapses runs of whitespace, so a reflowed resend is still one prompt.
+        let now = Utc::now();
+        assert!(is_accidental_duplicate_prompt("run   the  tests", now, "run the tests", now));
+        assert!(!is_accidental_duplicate_prompt("run the test", now, "run the tests", now));
+    }
+
+    #[test]
+    fn an_empty_prompt_is_never_a_duplicate() {
+        // Image-only sends carry no text; collapsing them against each other would drop one.
+        let now = Utc::now();
+        assert!(!is_accidental_duplicate_prompt("", now, "", now));
+        assert!(!is_accidental_duplicate_prompt("   ", now, "  ", now));
+    }
+
+    #[test]
+    fn a_clock_that_moved_backwards_does_not_merge_unrelated_prompts() {
+        // `abs()` is load-bearing: a resumed machine can see a future timestamp, and treating
+        // that as "within the window" would merge two prompts minutes apart.
+        let now = Utc::now();
+        assert!(!is_accidental_duplicate_prompt("go", now + Duration::seconds(300), "go", now));
     }
 }
