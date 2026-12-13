@@ -108,6 +108,15 @@ export class DurableSyncEngine {
   private api: AeApiClient;
   private outbox: OutboxEntry[] = [];
   private recentAcks: CommandAck[] = [];
+
+  /**
+   * Callers waiting for a specific command's ack.
+   *
+   * The outbox deliberately returns before the network round trip, so a caller that needs the
+   * server's actual answer — delivered, or parked in the agent's queue — has no way to get it.
+   * This is that way, without making the send path itself blocking.
+   */
+  private ackWaiters = new Map<string, Array<(ack: CommandAck) => void>>();
   private lastSeenSeq = 0;
   private activeServerKey = '';
   private seqByServer: Record<string, number> = {};
@@ -518,6 +527,40 @@ export class DurableSyncEngine {
     return entry;
   }
 
+  /**
+   * The server's answer for one command, or `null` if it does not arrive in time.
+   *
+   * `null` means *unknown*, never "failed" — the command is still in the durable outbox and will
+   * be replayed. Callers must keep whatever local copy they are showing.
+   */
+  async waitForAck(commandId: string, timeoutMs = 8_000): Promise<CommandAck | null> {
+    // It may already have landed: a fast daemon can ack before the caller gets here.
+    const existing = this.recentAcks.find((a) => a.command_id === commandId);
+    if (existing) return existing;
+
+    return await new Promise<CommandAck | null>((resolve) => {
+      let settled = false;
+      const finish = (ack: CommandAck | null) => {
+        if (settled) return;
+        settled = true;
+        const waiters = this.ackWaiters.get(commandId);
+        if (waiters) {
+          const next = waiters.filter((w) => w !== onAck);
+          if (next.length > 0) this.ackWaiters.set(commandId, next);
+          else this.ackWaiters.delete(commandId);
+        }
+        resolve(ack);
+      };
+      const onAck = (ack: CommandAck) => finish(ack);
+
+      const waiters = this.ackWaiters.get(commandId) ?? [];
+      waiters.push(onAck);
+      this.ackWaiters.set(commandId, waiters);
+
+      setTimeout(() => finish(null), Math.max(0, timeoutMs));
+    });
+  }
+
   async cancelQueuedCommand(commandId: string): Promise<boolean> {
     const entry = this.outbox.find((e) => e.command.command_id === commandId);
     if (!entry || entry.status !== 'queued') {
@@ -628,6 +671,14 @@ export class DurableSyncEngine {
           }
           if (toRemove.length > 0) {
             await durableStorage.removeOutboxCommands(toRemove).catch(() => {});
+          }
+
+          for (const ack of resp.acks) {
+            const waiters = this.ackWaiters.get(ack.command_id);
+            if (waiters) {
+              this.ackWaiters.delete(ack.command_id);
+              for (const resolve of waiters) resolve(ack);
+            }
           }
 
           this.recentAcks = [...[...resp.acks].reverse(), ...this.recentAcks].slice(0, 20);
