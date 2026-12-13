@@ -887,16 +887,69 @@ pub async fn find_peer_for_target_infra(state: &AppState, target_infra_id: &str)
         .find(|p| p.hosts.iter().any(|h| target_hosts.contains(h)))
 }
 
+/// How long a peer's last-known sessions are still shown after it stops answering. Covers the
+/// seconds after waking from sleep (Wi-Fi and Tailscale reconnecting) and brief network blips,
+/// so the session list doesn't empty out and stay empty until the next refresh.
+const FEDERATED_AGENTS_GRACE: Duration = Duration::from_secs(5 * 60);
+
+type AgentsCache = Mutex<HashMap<String, (Instant, Vec<AgentSessionSpec>)>>;
+
+fn federated_agents_cache() -> &'static AgentsCache {
+    static CACHE: OnceLock<AgentsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Combines this round's answers (per infra) with recent answers from peers that didn't answer
+/// this time. Fresh answers replace the cache, so ended sessions disappear as soon as the peer
+/// answers again; entries older than `grace` or for infras that no longer exist are dropped.
+fn merge_with_last_known<T: Clone>(
+    fresh: HashMap<String, Vec<T>>,
+    cache: &mut HashMap<String, (Instant, Vec<T>)>,
+    now: Instant,
+    grace: Duration,
+    known_infras: &HashSet<String>,
+) -> Vec<T> {
+    cache.retain(|id, (at, _)| known_infras.contains(id) && now.saturating_duration_since(*at) < grace);
+    let mut out = Vec::new();
+    // Peers that didn't answer this round: their last-known sessions, while still recent.
+    for (id, (_, list)) in cache.iter() {
+        if !fresh.contains_key(id) {
+            out.extend(list.iter().cloned());
+        }
+    }
+    for (id, list) in fresh {
+        out.extend(list.iter().cloned());
+        cache.insert(id, (now, list));
+    }
+    out
+}
+
 /// Fetch live agent sessions from all reachable peer daemons and register their routes.
+/// Peers that briefly stop answering keep their last-known sessions for
+/// [`FEDERATED_AGENTS_GRACE`] (see [`merge_with_last_known`]).
 pub async fn fetch_federated_agents(state: &AppState) -> Vec<AgentSessionSpec> {
+    let known_infras: HashSet<String> = state
+        .store
+        .list_managed_infras()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    let fresh = fetch_federated_agents_fresh(state).await;
+    let mut cache = federated_agents_cache().lock().unwrap_or_else(|e| e.into_inner());
+    merge_with_last_known(fresh, &mut cache, Instant::now(), FEDERATED_AGENTS_GRACE, &known_infras)
+}
+
+/// One round of live answers, per infra id. Peers that didn't answer are absent.
+async fn fetch_federated_agents_fresh(state: &AppState) -> HashMap<String, Vec<AgentSessionSpec>> {
     let peers = discover_peer_daemons(state).await;
     if peers.is_empty() {
-        return Vec::new();
+        return HashMap::new();
     }
     let Ok(client) =
         crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
     else {
-        return Vec::new();
+        return HashMap::new();
     };
 
     let futs = peers.into_iter().map(|peer| {
@@ -923,14 +976,13 @@ pub async fn fetch_federated_agents(state: &AppState) -> Vec<AgentSessionSpec> {
                     list.push(spec);
                 }
             }
-            Some(list)
+            Some((peer.infra_id.clone(), list))
         }
     });
 
     futures_util::future::join_all(futs)
         .await
         .into_iter()
-        .flatten()
         .flatten()
         .collect()
 }
@@ -1527,5 +1579,38 @@ mod tests {
             let rt = tokio::runtime::Runtime::new().unwrap();
             assert!(rt.block_on(is_secure_oidc_peer_transport(&url)), "{url} must be accepted as a secure OIDC transport");
         }
+    }
+
+    #[test]
+    fn sessions_of_a_briefly_unreachable_peer_stay_listed_then_expire() {
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(300);
+        let known: HashSet<String> = ["homelab".to_string(), "pc".to_string()].into();
+        let mut cache: HashMap<String, (Instant, Vec<&str>)> = HashMap::new();
+
+        let fresh = HashMap::from([("homelab".to_string(), vec!["s1", "s2"]), ("pc".to_string(), vec!["p1"])]);
+        let mut all = merge_with_last_known(fresh, &mut cache, t0, grace, &known);
+        all.sort();
+        assert_eq!(all, vec!["p1", "s1", "s2"]);
+
+        // Just woke from sleep: nobody answers yet. The list must not empty out.
+        let mut woke = merge_with_last_known(HashMap::new(), &mut cache, t0 + Duration::from_secs(5), grace, &known);
+        woke.sort();
+        assert_eq!(woke, vec!["p1", "s1", "s2"]);
+
+        // Homelab answers again with s2 ended: the fresh answer wins, pc still from cache.
+        let back = HashMap::from([("homelab".to_string(), vec!["s1"])]);
+        let mut now_list = merge_with_last_known(back, &mut cache, t0 + Duration::from_secs(10), grace, &known);
+        now_list.sort();
+        assert_eq!(now_list, vec!["p1", "s1"]);
+
+        // Past the grace period an unreachable peer's sessions are dropped.
+        let later = merge_with_last_known(HashMap::new(), &mut cache, t0 + Duration::from_secs(10) + grace, grace, &known);
+        assert!(later.is_empty(), "{later:?}");
+
+        // A removed infra never lingers.
+        let mut cache2: HashMap<String, (Instant, Vec<&str>)> = HashMap::new();
+        merge_with_last_known(HashMap::from([("gone".to_string(), vec!["g1"])]), &mut cache2, t0, grace, &known);
+        assert!(merge_with_last_known(HashMap::new(), &mut cache2, t0, grace, &known).is_empty());
     }
 }
