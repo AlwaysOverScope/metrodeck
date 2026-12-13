@@ -34,6 +34,7 @@ pub mod notes;
 pub mod project_fs;
 pub mod self_host;
 pub mod specflow;
+pub mod specflow_tasks;
 
 // Provider integrations, host-side secrets, and multi-device encrypted sync
 pub mod account_sync;
