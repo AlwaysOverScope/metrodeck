@@ -1858,6 +1858,27 @@ pub fn sync_tool_allow_rules_to_profiles(state: &AppState) {
 /// ISOLATED profile directory so interactive tmux sessions launch directly into the ready agent
 /// prompt without repetitive welcome wizards.
 /// Never touches the host user's personal `~/.gemini`, `~/.claude`, or `~/.codex`.
+/// Every directory the Antigravity CLI will treat as a workspace.
+///
+/// Seeding only the working directory was a blocker: MetroDeck always launches AGY with
+/// `--add-dir <uploads>` so agents can read attached images, and the CLI gates on *all* of its
+/// workspace dirs. One unseeded directory is enough to park the session on
+/// "Do you trust the contents of this project?" before it ever sees a prompt — and the dialog
+/// names the primary workspace, so it looks like the trusted directory is the untrusted one.
+pub(crate) fn agy_workspace_dirs(cwd: Option<&str>, uploads: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for dir in [cwd, uploads].into_iter().flatten() {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|d| d == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 pub(crate) fn seed_runtime_onboarding_defaults(
     state: &AppState,
     spec: &metrodeck_protocol::AgentSessionSpec,
@@ -1902,18 +1923,24 @@ pub(crate) fn seed_runtime_onboarding_defaults(
             if let Some(obj) = settings.as_object_mut() {
                 obj.entry("theme").or_insert_with(|| json!("dark"));
                 obj.entry("verbosity").or_insert_with(|| json!("low"));
-                if let Some(dir) = cwd {
+                let uploads = crate::routes::api::uploads_root_dir(state);
+                let workspace_dirs =
+                    agy_workspace_dirs(cwd, uploads.to_str());
+                if !workspace_dirs.is_empty() {
                     let trusted = obj
                         .entry("trustedWorkspaces")
                         .or_insert_with(|| json!([]));
                     if let Some(arr) = trusted.as_array_mut() {
-                        let mut candidates = vec![dir.to_string()];
-                        if crate::interop::is_running_in_wsl() {
-                            let win = crate::interop::linux_to_windows_path(dir);
-                            candidates.push(win.clone());
-                            candidates.push(win.replace('\\', "/"));
-                        } else if cfg!(target_os = "windows") {
-                            candidates.push(crate::interop::windows_to_wsl_path(dir));
+                        let mut candidates: Vec<String> = Vec::new();
+                        for dir in &workspace_dirs {
+                            candidates.push(dir.clone());
+                            if crate::interop::is_running_in_wsl() {
+                                let win = crate::interop::linux_to_windows_path(dir);
+                                candidates.push(win.clone());
+                                candidates.push(win.replace('\\', "/"));
+                            } else if cfg!(target_os = "windows") {
+                                candidates.push(crate::interop::windows_to_wsl_path(dir));
+                            }
                         }
                         for c in candidates {
                             if !c.is_empty() && !arr.iter().any(|v| v.as_str() == Some(c.as_str())) {
@@ -6078,5 +6105,69 @@ mod running_subagent_tests {
         assert!(!inline.contains("glpat-inline"));
         assert!(inline.contains("X-Api-Key:***"));
         assert!(inline.contains("Private-Token:***"));
+    }
+}
+
+#[cfg(test)]
+mod agy_workspace_trust_tests {
+    use super::agy_workspace_dirs;
+
+    /// AGY parks on "Do you trust the contents of this project?" until every one of its workspace
+    /// directories is trusted, and MetroDeck always hands it a second one with
+    /// `--add-dir <uploads>` so agents can read attached images. Seeding only the working
+    /// directory left that second one unseeded, which blocked the session before it ever read a
+    /// prompt. Confirmed from the CLI's own log:
+    ///
+    /// ```text
+    /// Creating CLI server backend: workspaceDirs=[/storage3/... /storage3/.../uploads]
+    /// ```
+    #[test]
+    fn the_uploads_directory_is_seeded_alongside_the_working_directory() {
+        let dirs = agy_workspace_dirs(Some("/ws/project"), Some("/ae/uploads"));
+        assert_eq!(dirs, vec!["/ws/project".to_string(), "/ae/uploads".to_string()]);
+    }
+
+    #[test]
+    fn either_directory_alone_still_gets_seeded() {
+        // A session with no uploads root configured, and the reverse — neither should drop the
+        // other on the floor.
+        assert_eq!(
+            agy_workspace_dirs(Some("/ws/project"), None),
+            vec!["/ws/project".to_string()]
+        );
+        assert_eq!(
+            agy_workspace_dirs(None, Some("/ae/uploads")),
+            vec!["/ae/uploads".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_same_directory_twice_is_trusted_once() {
+        // An agent whose working directory IS the uploads root would otherwise add a duplicate
+        // entry to the settings file on every single spawn.
+        let dirs = agy_workspace_dirs(Some("/ae/uploads"), Some("/ae/uploads"));
+        assert_eq!(dirs, vec!["/ae/uploads".to_string()]);
+    }
+
+    #[test]
+    fn blank_paths_are_dropped_rather_than_trusted() {
+        // An empty entry in `trustedWorkspaces` is at best noise and at worst a path that matches
+        // something unintended.
+        assert!(agy_workspace_dirs(Some(""), Some("   ")).is_empty());
+        assert!(agy_workspace_dirs(None, None).is_empty());
+        assert_eq!(
+            agy_workspace_dirs(Some("  "), Some("/ae/uploads")),
+            vec!["/ae/uploads".to_string()]
+        );
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_trimmed_so_the_path_matches() {
+        // The CLI compares these against real paths; a stray space means a silent non-match and
+        // the trust prompt comes back with no clue why.
+        assert_eq!(
+            agy_workspace_dirs(Some(" /ws/project "), None),
+            vec!["/ws/project".to_string()]
+        );
     }
 }
