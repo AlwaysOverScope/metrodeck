@@ -702,15 +702,18 @@ impl AcpManager {
         // since the child was perfectly healthy. The deny above runs first on purpose: a turn
         // blocked on an unanswered permission must still be unblockable by the new prompt
         // instead of deadlocking behind it.
-        let _turn_guard = handle.turn_lock.lock().await;
-
-        // Append user message and prepare an active assistant accumulator slot.
-        let assistant_idx = {
+        // Record the prompt BEFORE waiting on the turn lock.
+        //
+        // A prompt queued behind a running turn is already accepted work, but until the lock was
+        // acquired it lived nowhere the server could serve — chat's optimistic echo was the only
+        // copy of it. Switching sessions and coming back refetched the transcript, which did not
+        // contain the prompt, so it vanished from the feed and only reappeared once the previous
+        // turn finished. Append it up front so every transcript read includes it from the moment
+        // it is accepted; the assistant slot below still belongs to the turn and waits its turn.
+        {
             let mut live = handle.live.lock().await;
             live.status = Some(EntityStatus::Working);
             live.activity = Some(crate::activity::activity_thinking());
-            live.pending_permission = None;
-            let now_iso = Utc::now().to_rfc3339();
             let msg_num = live.messages.len() + 1;
             live.messages.push(TranscriptMessage {
                 id: format!("acp-u-{msg_num}-{}", Utc::now().timestamp_millis()),
@@ -719,10 +722,19 @@ impl AcpManager {
                 thinking: None,
                 tool_calls: Vec::new(),
                 model: None,
-                created_at: Some(now_iso.clone()),
+                created_at: Some(Utc::now().to_rfc3339()),
                 queued: false,
                 images: parsed.image_paths.clone(),
             });
+        }
+
+        let _turn_guard = handle.turn_lock.lock().await;
+
+        // Prepare an active assistant accumulator slot for this turn.
+        let assistant_idx = {
+            let mut live = handle.live.lock().await;
+            live.pending_permission = None;
+            let now_iso = Utc::now().to_rfc3339();
             let a_idx = live.messages.len();
             live.messages.push(TranscriptMessage {
                 id: format!("acp-a-{a_idx}-{}", Utc::now().timestamp_millis()),
@@ -4088,6 +4100,124 @@ for line in sys.stdin:
             text.contains("the answer is 42."),
             "the reply must still complete after the silence, got {text:?}"
         );
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_queued_behind_a_running_turn_is_in_the_transcript_while_it_waits() {
+        // Reported live: "my prompt I sent you just a second ago disappeared and then it took a
+        // little bit for the system to sync properly." Chat's optimistic echo was the only copy
+        // of a prompt waiting on the turn lock, so navigating away and back refetched a
+        // transcript that did not contain it — and it reappeared only once the turn ahead ended.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-queuedmsg-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-slowturn",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+send({"type": "system", "subtype": "init", "session_id": "queuedmsg-1"})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "user":
+        continue
+    text = ""
+    content = msg.get("message", {}).get("content")
+    if isinstance(content, list):
+        text = "".join(b.get("text", "") for b in content if isinstance(b, dict))
+    elif isinstance(content, str):
+        text = content
+    time.sleep(2.0)
+    send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m"}}})
+    send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "reply to " + text}}})
+    send({"type": "result", "subtype": "success", "is_error": False, "result": ""})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_acp_queuedmsg";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+        state.acp.ensure_session(&state, agent_id).await.expect("session");
+
+        let s1 = state.clone();
+        let first = tokio::spawn(async move { s1.acp.run_prompt(&s1, agent_id, "first question").await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let s2 = state.clone();
+        let second =
+            tokio::spawn(async move { s2.acp.run_prompt(&s2, agent_id, "second question").await });
+
+        // The second prompt is now blocked on the turn lock. This is the moment the operator
+        // switches sessions and comes back: whatever the server serves here is the whole feed.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        let user_texts: Vec<&str> = snap
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert!(
+            user_texts.contains(&"second question"),
+            "a prompt waiting on the running turn must already be in the transcript, \
+             otherwise a refetch drops it from chat; got {user_texts:?}"
+        );
+        assert_eq!(
+            user_texts,
+            vec!["first question", "second question"],
+            "prompts must stay in the order they were sent"
+        );
+
+        let (t1, _) = tokio::time::timeout(Duration::from_secs(30), first)
+            .await
+            .expect("first")
+            .unwrap()
+            .expect("first ok");
+        let (t2, _) = tokio::time::timeout(Duration::from_secs(30), second)
+            .await
+            .expect("second")
+            .unwrap()
+            .expect("second ok");
+        assert!(t1.contains("first question"), "got {t1:?}");
+        assert!(t2.contains("second question"), "got {t2:?}");
+
+        // Both turns ran, and neither prompt was duplicated by being recorded up front.
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        let users: Vec<&str> = snap
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            users,
+            vec!["first question", "second question"],
+            "each prompt must appear exactly once"
+        );
+
         state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
