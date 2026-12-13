@@ -2798,6 +2798,113 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     h.assert_no_runtime_errors("canvas_connector_arrow_directions")
 
 
+def test_32_specflow_coordinator_queue_and_deltas(page: Page, h: FlowHarness) -> None:
+    """SpecFlow daemon-owned project FIFO queue, history claiming, checkbox vs research-only goals,
+    unclaimed mid-run user delta detection + claim, idle heartbeat, and done-exploring promotion."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    def create_spec_with_body(title: str, lines: list[str]) -> None:
+        page.locator("button[title='New Spec Note']").first.click()
+        modal_input = page.locator(".sf-modal input.sf-input").first
+        expect(modal_input).to_be_visible(timeout=5_000)
+        modal_input.fill(title)
+        page.locator(".sf-modal button[type='submit']").first.click()
+        doc = page.locator(".ae-ed-doc").first
+        expect(doc).to_be_visible(timeout=8_000)
+        page.wait_for_timeout(300)
+        doc_box = doc.bounding_box()
+        assert doc_box is not None
+        page.mouse.click(doc_box["x"] + 24, doc_box["y"] + 16)
+        page.keyboard.press("Control+a")
+        page.keyboard.press("Backspace")
+        for idx, line in enumerate(lines):
+            if idx > 0:
+                page.keyboard.press("Enter")
+            page.keyboard.type(line)
+        # Wait past the 550ms autosave debounce so the note is persisted on disk
+        page.wait_for_timeout(900)
+
+    # 1. Create QueueSpecA with 1 implementation checkbox goal and 1 research-only checkbox
+    create_spec_with_body(
+        "QueueSpecA",
+        [
+            "# QueueSpecA",
+            "- [ ] Implement token bucket",
+            "- [ ] Research more on storage engines",
+        ],
+    )
+
+    # 2. Launch Explore on QueueSpecA -> claims history and starts active project task
+    explore_btn = page.locator(".sf-explore-btn").first
+    expect(explore_btn).to_be_visible(timeout=5_000)
+    explore_btn.click()
+    # Switch to Activity tab to inspect the project Exploration Queue card
+    page.get_by_role("tab", name="Activity").first.click()
+    queue_card = page.locator("[data-testid='sf-exploration-queue']").first
+    expect(queue_card).to_be_visible(timeout=8_000)
+    active_card = queue_card.locator(".sf-task-card").first
+    expect(active_card).to_have_attribute("data-task-status", "running", timeout=5_000)
+    expect(active_card).to_contain_text("QueueSpecA.md")
+    expect(active_card).to_contain_text("1 checkbox goal(s)")
+    expect(active_card).to_contain_text("HB 0/3")
+
+    # 3. Create QueueSpecB and launch Explore while QueueSpecA is running -> queues in project FIFO queue
+    create_spec_with_body(
+        "QueueSpecB",
+        [
+            "# QueueSpecB",
+            "- [ ] Wire metrics endpoint",
+        ],
+    )
+    page.locator(".sf-explore-btn").first.click()
+    page.get_by_role("tab", name="Activity").first.click()
+    queued_row = page.locator(".sf-task-queued-row").first
+    expect(queued_row).to_be_visible(timeout=8_000)
+    expect(queued_row).to_contain_text("#1 Queued")
+    expect(queued_row).to_contain_text("QueueSpecB.md")
+
+    # 4. Return to QueueSpecA and type a new mid-run edit -> stays unclaimed until explicitly claimed
+    page.locator(".sf-sidebar").get_by_role("button", name="QueueSpecA").first.click()
+    page.locator(".sf-view-toggle").get_by_role("tab", name="Note").first.click()
+    doc = page.locator(".ae-ed-doc").first
+    expect(doc).to_be_visible(timeout=5_000)
+    page.wait_for_timeout(300)
+    doc_box = doc.bounding_box()
+    assert doc_box is not None
+    page.mouse.click(doc_box["x"] + 24, doc_box["y"] + doc_box["height"] - 10)
+    page.keyboard.press("End")
+    page.keyboard.press("Enter")
+    page.keyboard.type("- [ ] Add burst limit guard")
+    page.wait_for_timeout(1000)
+
+    page.get_by_role("tab", name="Activity").first.click()
+    delta_bar = page.locator("[data-testid='sf-unclaimed-delta']").first
+    expect(delta_bar).to_be_visible(timeout=8_000)
+    expect(delta_bar).to_contain_text("unclaimed user edit")
+
+    # Claim the mid-run edit into the active task
+    delta_bar.get_by_role("button", name="Claim Into Task").click()
+    expect(delta_bar).to_be_hidden(timeout=5_000)
+    expect(active_card).to_contain_text("2 checkbox goal(s)", timeout=5_000)
+
+    # 5. Trigger a Heartbeat and verify HB counter increments (HB 1/3)
+    active_card.get_by_role("button", name="Heartbeat").click()
+    expect(active_card).to_contain_text("HB 1/3", timeout=5_000)
+
+    # 6. Call ending action (Done Exploring) on QueueSpecA -> QueueSpecB auto-promotes to Running!
+    active_card.get_by_role("button", name="Done Exploring").click()
+    expect(active_card).to_contain_text("QueueSpecB.md", timeout=8_000)
+    expect(active_card).to_have_attribute("data-task-status", "running", timeout=5_000)
+    expect(page.locator(".sf-task-queued-row")).to_have_count(0, timeout=5_000)
+
+    # 7. Cancel QueueSpecB to leave queue clean
+    active_card.get_by_role("button", name="Cancel").click()
+    expect(page.locator(".sf-task-card")).to_have_count(0, timeout=5_000)
+
+    h.assert_no_runtime_errors("specflow_coordinator_queue_and_deltas")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -2830,6 +2937,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("29_spec_note_side_click_preserves_scroll", test_29_spec_note_side_click_preserves_scroll),
     ("30_canvas_drag_and_drop_elements", test_30_canvas_drag_and_drop_elements),
     ("31_canvas_connector_arrow_directions", test_31_canvas_connector_arrow_directions),
+    ("32_specflow_coordinator_queue_and_deltas", test_32_specflow_coordinator_queue_and_deltas),
 ]
 
 

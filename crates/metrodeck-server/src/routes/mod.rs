@@ -163,6 +163,14 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/specflow/context",
             get(crate::specflow::api_get_context).put(crate::specflow::api_put_context),
         )
+        .route(
+            "/api/v1/specflow/tasks",
+            get(crate::specflow_tasks::api_list_tasks).post(crate::specflow_tasks::api_launch_task),
+        )
+        .route(
+            "/api/v1/specflow/tasks/{task_id}/action",
+            post(crate::specflow_tasks::api_task_action),
+        )
         // Project Orchestrator & Inter-Session Routing (Clawtree-style direct typing)
         .route(
             "/api/v1/projects/{id}/orchestrator/spawn",

@@ -333,6 +333,7 @@ async fn main() -> anyhow::Result<()> {
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());
     metrodeck_server::infra_leases::spawn_hub_lease_refresher(state.clone());
+    metrodeck_server::specflow_tasks::spawn_specflow_task_supervisor(state.clone());
     {
         let compat_state = state.clone();
         tokio::spawn(async move {
