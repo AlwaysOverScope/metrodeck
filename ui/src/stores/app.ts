@@ -3360,6 +3360,17 @@ export const useAppStore = defineStore('app', () => {
     );
   }
 
+  /**
+   * The server's answer for a sent command, or `null` if it has not arrived yet.
+   *
+   * `promptAgent` resolves as soon as the command is durably queued, which is what makes sending
+   * instant and offline-safe — but it means the caller never sees whether the prompt was
+   * delivered or parked in the agent's queue. This is how to find out.
+   */
+  async function waitForCommandAck(commandId: string, timeoutMs?: number) {
+    return syncEngine.waitForAck(commandId, timeoutMs);
+  }
+
   async function cancelQueuedOutboxCommand(commandId: string): Promise<boolean> {
     return syncEngine.cancelQueuedCommand(commandId);
   }
@@ -7523,6 +7534,7 @@ export const useAppStore = defineStore('app', () => {
     updateTask,
     spawnAgent,
     cancelQueuedOutboxCommand,
+    waitForCommandAck,
     promptAgent,
     shutdownAgent,
     forkAgent,

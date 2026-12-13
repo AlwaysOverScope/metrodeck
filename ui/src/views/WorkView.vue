@@ -58,6 +58,7 @@ import { resizeTextareaToContent } from '@/utils/composerResize';
 import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
 import { resolveSendNowTarget } from '@/utils/sendNowTarget';
+import { interpretPromptAck } from '@/utils/promptAck';
 import {
   newestFeedTimestamp,
   resolveUnreadBoundary,
@@ -2233,6 +2234,19 @@ function localPendingWasAccepted(item: LocalPendingPrompt): boolean {
   return !app.outbox.some((e) => e.command.command_id === item.commandId);
 }
 
+/**
+ * The sync engine is still carrying this command.
+ *
+ * `failed` is excluded on purpose: that one genuinely needs surfacing, and it is the only outbox
+ * state that does.
+ */
+function localPendingIsInOutbox(item: LocalPendingPrompt): boolean {
+  if (!item.commandId) return false;
+  return app.outbox.some(
+    (e) => e.command.command_id === item.commandId && e.status !== 'failed'
+  );
+}
+
 function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[]) {
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
@@ -2248,6 +2262,7 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
         queued: isLocalPendingRepresentedInQueue(item.text, queuedNorms),
         ageMs: now - item.sentAt,
         accepted: localPendingWasAccepted(item),
+        inOutbox: localPendingIsInOutbox(item),
       })
     );
   });
@@ -3137,6 +3152,7 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
         queued: isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms),
         ageMs: nowMs - lp.sentAt,
         accepted: localPendingWasAccepted(lp),
+        inOutbox: localPendingIsInOutbox(lp),
       });
       if (disposition !== 'settled') {
         const attachedInterrupt = pendingInterrupt?.kind;
@@ -7150,17 +7166,20 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
         source: 'workspace',
         metadata: item.immediate ? { immediate: 'true' } : undefined,
       });
-      const serverResult = (
-        promptRes as { result?: { queued?: boolean; items?: QueuedPromptItem[] } } | undefined
-      )?.result;
-      if (serverResult?.queued) {
+      // The outbox resolves before the round trip, so the server's actual answer has to be waited
+      // for. Read off the ack rather than the entry: `OutboxEntry` has no `result`, and the cast
+      // that used to pretend otherwise meant this branch never ran.
+      const outcome = interpretPromptAck<QueuedPromptItem>(
+        await app.waitForCommandAck(promptRes.command.command_id)
+      );
+      if (outcome.queued) {
         if (localId && localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
             (lp) => lp.id !== localId
           );
         }
-        if (Array.isArray(serverResult.items)) {
-          app.setAgentQueue(entityId, serverResult.items);
+        if (outcome.items) {
+          app.setAgentQueue(entityId, outcome.items);
         }
       }
     } catch (err) {
@@ -7347,15 +7366,22 @@ async function sendPrompt(immediate = false) {
       if (carried) {
         carried.commandId = promptRes?.command?.command_id;
       }
-      const serverResult = (promptRes as { result?: { queued?: boolean; items?: QueuedPromptItem[] } } | undefined)?.result;
-      if (serverResult?.queued) {
+      // Same as the queue-flush path: the server's answer lives on the ack, not on the outbox
+      // entry, so it has to be waited for rather than cast into existence.
+      const outcome = interpretPromptAck<QueuedPromptItem>(
+        await app.waitForCommandAck(promptRes.command.command_id)
+      );
+      if (outcome.rejected) {
+        app.addToast('danger', 'Prompt rejected', outcome.error ?? undefined);
+      }
+      if (outcome.queued) {
         if (localPendingPrompts[targetId]) {
           localPendingPrompts[targetId] = localPendingPrompts[targetId].filter(
             (lp) => lp.id !== localId
           );
         }
-        if (Array.isArray(serverResult.items)) {
-          app.setAgentQueue(targetId, serverResult.items);
+        if (outcome.items) {
+          app.setAgentQueue(targetId, outcome.items);
         }
       }
       if (isGoalCmd) {

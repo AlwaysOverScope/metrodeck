@@ -155,3 +155,52 @@ test('the accepted window covers a cold agent start with room to spare', () => {
     'acceptance must buy more time, not less'
   );
 });
+
+/**
+ * In the engine's hands.
+ *
+ * `accepted` only turns true once the ack comes *back*, so every prompt spent its first seconds
+ * on the short window — including the cold start that takes longer than the window itself. The
+ * badge then fired on a prompt that was mid-delivery, which is the exact complaint: a message
+ * reported as never acknowledged while it was being answered.
+ */
+const IN_OUTBOX: PendingPromptInput = { ...JUST_SENT, inOutbox: true };
+
+test('a command the engine is still carrying is never called unacknowledged', () => {
+  // No ack yet, well past the short window — but the sync engine still holds the command, so it
+  // demonstrably has not been lost.
+  assert.equal(
+    pendingPromptDisposition({ ...IN_OUTBOX, ageMs: PENDING_PROMPT_GRACE_MS + 1 }),
+    'pending'
+  );
+  assert.equal(
+    pendingPromptDisposition({ ...IN_OUTBOX, ageMs: 10 * ACCEPTED_PROMPT_GRACE_MS }),
+    'pending',
+    'age gets no vote while the engine is still working on it'
+  );
+});
+
+test('leaving the outbox unacknowledged still escalates', () => {
+  // The entry is gone — acked or dropped — and nothing durable shows the message. That is the
+  // state the badge exists for, and it must survive this change.
+  assert.equal(
+    pendingPromptDisposition({ ...JUST_SENT, ageMs: PENDING_PROMPT_GRACE_MS + 1 }),
+    'unconfirmed'
+  );
+});
+
+test('a durable record still settles a command that is in the outbox', () => {
+  // Being carried must not outrank having actually arrived, or the bubble would linger next to
+  // the real message it duplicates.
+  assert.equal(pendingPromptDisposition({ ...IN_OUTBOX, reflected: true }), 'settled');
+  assert.equal(pendingPromptDisposition({ ...IN_OUTBOX, queued: true }), 'settled');
+});
+
+test('an explicit grace does not override being in the engine', () => {
+  // A caller tightening the window is asking "how long before I worry", and the answer while the
+  // command is still held is "not yet".
+  assert.equal(
+    pendingPromptDisposition({ ...IN_OUTBOX, ageMs: 60_000, graceMs: 10 }),
+    'pending'
+  );
+});
