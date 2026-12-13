@@ -32,6 +32,66 @@ use crate::state::AppState;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Commit-signing tools.
+///
+/// Declared here rather than in the main `json!` literal, which is already at the macro's
+/// recursion limit — the same reason the compute, SpecFlow and project tools live in their own
+/// functions.
+fn git_signing_mcp_tool_definitions() -> Vec<Value> {
+    match serde_json::json!([
+        {
+            "name": "git_signing_status",
+            "description": "Report SSH commit-signing setup for a connected GitHub/GitLab account: whether a signing key exists, its fingerprint, whether the forge has the public key, whether signing is on, and whether the account's commit email is verified (which the forge requires before it will show a signature as Verified). Never returns private key material.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration_id": {
+                        "type": "string",
+                        "description": "GitHub/GitLab integration ID (from git_list_accounts). Defaults to the account active on this project."
+                    },
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "git_signing_enable",
+            "description": "Turn on SSH commit signing for one GitHub/GitLab account: generate a signing key inside that account's isolated profile if absent, upload the public key using that account's own token, and write the signing config into that account's own gitconfig. Idempotent, and scoped to the single account — no other account or the host OS user's git config is touched. If the token lacks the scope to register a signing key, signing is still configured locally and the public key is returned to add by hand.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration_id": { "type": "string" },
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "git_signing_rotate",
+            "description": "Replace one account's SSH signing key with a freshly generated one and upload it. The previous public key is kept in that account's allowed_signers file so commits it already signed continue to verify locally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration_id": { "type": "string" },
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "git_signing_disable",
+            "description": "Stop signing new commits for one GitHub/GitLab account by removing the signing settings from that account's gitconfig. The key and allowed_signers file are deliberately left in place so existing signed history still verifies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration_id": { "type": "string" },
+                    "project_id": { "type": "string" }
+                }
+            }
+        }
+    ]) {
+        Value::Array(arr) => arr,
+        _ => Vec::new(),
+    }
+}
+
 fn compute_mcp_tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -929,6 +989,7 @@ pub fn mcp_tool_definitions() -> Value {
     ]);
     if let Some(arr) = tools.as_array_mut() {
         arr.push(notify_user_mcp_tool_definition());
+        arr.extend(git_signing_mcp_tool_definitions());
         arr.extend(compute_mcp_tool_definitions());
         arr.extend(specflow_mcp_tool_definitions());
         arr.extend(project_mcp_tool_definitions());
@@ -2675,6 +2736,50 @@ async fn execute_mcp_tool_direct(
                 Err(e) => mcp_tool_err(format!("approval '{aid}' not found: {e}")),
             }
         }
+        "git_signing_status" | "git_signing_enable" | "git_signing_rotate"
+        | "git_signing_disable" => {
+            // Default to whichever account the project already pushes with, so signing identity
+            // and push identity cannot drift apart by accident.
+            let integration_id = match args
+                .get("integration_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => id.to_string(),
+                None => {
+                    let from_project = resolve_pid()
+                        .ok()
+                        .and_then(|id| state.store.get_project(&id).ok())
+                        .and_then(|p| p.metadata.get("git_integration_id").cloned());
+                    match from_project {
+                        Some(id) => id,
+                        None => {
+                            return mcp_tool_err(
+                                "integration_id is required (this project has no active Git account — see git_list_accounts)",
+                            )
+                        }
+                    }
+                }
+            };
+
+            let result = match tool_name {
+                "git_signing_status" => {
+                    crate::git_signing::status(state, &integration_id).await
+                }
+                "git_signing_enable" => {
+                    crate::git_signing::enable(state, &integration_id, false).await
+                }
+                "git_signing_rotate" => {
+                    crate::git_signing::enable(state, &integration_id, true).await
+                }
+                _ => crate::git_signing::disable(state, &integration_id).await,
+            };
+            match result {
+                Ok(status) => mcp_tool_ok(json!({ "ok": true, "signing": status })),
+                Err(e) => mcp_tool_err(&e),
+            }
+        }
         "git_list_accounts" => {
             let pid = resolve_pid().ok();
             let active_integration_id = pid
@@ -4149,6 +4254,16 @@ mod tests {
         assert!(names.contains(&"ask_user"));
         assert!(names.contains(&"get_approval_status"));
         assert!(names.contains(&"git_list_accounts"));
+        // Signing tools live in their own definition fn because the main literal is at the
+        // macro's recursion limit, so it is worth asserting they actually made it into the list.
+        for tool in [
+            "git_signing_status",
+            "git_signing_enable",
+            "git_signing_rotate",
+            "git_signing_disable",
+        ] {
+            assert!(names.contains(&tool), "{tool} is not advertised");
+        }
         assert!(names.contains(&"git_switch_account"));
         assert!(names.contains(&"submit_suggestion"));
         assert!(names.contains(&"request_access"));
