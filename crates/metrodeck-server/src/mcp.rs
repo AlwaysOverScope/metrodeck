@@ -1058,6 +1058,76 @@ fn specflow_mcp_tool_definitions() -> Vec<Value> {
                 "required": ["spec_path", "content"]
             }
         }),
+        json!({
+            "name": "specflow_task_read",
+            "description": "Read the active (or specified) SpecFlow Exploration Task in this project's queue, including its claimed history diff, checkbox goals, worker assignments, thread events, and any unclaimed mid-run edits the user typed since the task started.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "Optional specific task_id; defaults to the project's active exploration task." },
+                    "project_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "specflow_task_assign",
+            "description": "Delegate a diff slice from an active SpecFlow Exploration Task to an existing warm worker session (`target`) or spawn a new scoped worker (`spawn_name`), automatically registering that agent on the task so heartbeats respect its live status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "Optional task_id; defaults to the active task." },
+                    "target": { "type": "string", "description": "Existing worker session ID or name to send the prompt to." },
+                    "spawn_name": { "type": "string", "description": "If no existing worker fits, spawn a new worker with this short name." },
+                    "runtime": { "type": "string", "enum": ["claude", "agy", "codex"], "description": "Optional runtime when spawning a new worker." },
+                    "role": { "type": "string", "description": "Optional worker role (e.g. 'backend-worker', 'ui-worker')." },
+                    "prompt": { "type": "string", "description": "Focused, actionable instructions for the worker." },
+                    "summary": { "type": "string", "description": "Short 1-line summary of the delegation for the task thread." },
+                    "diff_slice": { "type": "string", "description": "Optional excerpt of the diff slice assigned." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["prompt"]
+            }
+        }),
+        json!({
+            "name": "specflow_task_update",
+            "description": "Post a concise coordination or progress milestone onto the active SpecFlow Exploration Task thread (resets stalemate no-progress counter while keeping the .md spec clean).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "summary": { "type": "string", "description": "Concise 1-line progress or routing milestone." },
+                    "detail": { "type": "string", "description": "Optional extra detail." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["summary"]
+            }
+        }),
+        json!({
+            "name": "specflow_task_claim_delta",
+            "description": "Pull and claim any new unclaimed edits the user typed into the spec while this SpecFlow Exploration Task is running, updating the task's claimed revision and diff so they are incorporated into this run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "Optional task_id; defaults to the active task." },
+                    "project_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "specflow_task_complete",
+            "description": "Ending action ('done exploring') for an active SpecFlow Exploration Task. Marks the task complete/partial/blocked, advances the spec's explored history baseline to what this task claimed (leaving any unclaimed user edits for the next Explore), notifies the user, and starts the next queued task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "Optional task_id; defaults to the active task." },
+                    "outcome": { "type": "string", "enum": ["completed", "partial", "blocked"], "description": "Final task outcome (default 'completed')." },
+                    "summary": { "type": "string", "description": "Concise summary of what was verified, implemented, checked off, or blocked." },
+                    "notify_user": { "type": "boolean", "description": "Whether to send a desktop/mobile completion notification (default true)." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["summary"]
+            }
+        }),
     ]
 }
 
@@ -1554,7 +1624,19 @@ async fn execute_mcp_tool_direct(
                 read_note(state, project_id.as_deref(), path)
             };
             match res {
-                Ok(v) => mcp_tool_ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Ok(v) => {
+                    let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
+                    if let Some(notice) = crate::specflow_tasks::active_task_notice_for_spec(
+                        state,
+                        project_id.as_deref(),
+                        &v.rel_path,
+                    ) {
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert("specflow_active_task_notice".to_string(), notice);
+                        }
+                    }
+                    mcp_tool_ok(out)
+                }
                 Err(e) => mcp_tool_err(e),
             }
         }
@@ -1749,6 +1831,127 @@ async fn execute_mcp_tool_direct(
             };
             match res {
                 Ok(resp) => mcp_tool_ok(serde_json::to_value(resp).unwrap_or(Value::Null)),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "specflow_task_read" => {
+            let task_id = args.get("task_id").and_then(|v| v.as_str());
+            match crate::specflow_tasks::read_exploration_task(
+                state,
+                project_id.as_deref(),
+                task_id,
+            ) {
+                Ok(view) => mcp_tool_ok(serde_json::to_value(view).unwrap_or(Value::Null)),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "specflow_task_assign" => {
+            let resolved_pid = resolve_pid().ok().or_else(|| project_id.clone());
+            let req = crate::specflow_tasks::SpecFlowTaskAssignRequest {
+                project_id: resolved_pid,
+                task_id: args.get("task_id").and_then(|v| v.as_str()).map(String::from),
+                target: args.get("target").and_then(|v| v.as_str()).map(String::from),
+                spawn_name: args
+                    .get("spawn_name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                runtime: args.get("runtime").and_then(|v| v.as_str()).map(String::from),
+                role: args.get("role").and_then(|v| v.as_str()).map(String::from),
+                prompt: args
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                summary: args.get("summary").and_then(|v| v.as_str()).map(String::from),
+                diff_slice: args
+                    .get("diff_slice")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                actor: Some(sender_label),
+            };
+            match crate::specflow_tasks::assign_task_worker(state, &req, ctx.agent_id.as_deref())
+                .await
+            {
+                Ok((task, assignment)) => mcp_tool_ok(json!({
+                    "ok": true,
+                    "task_id": task.id,
+                    "assignment": assignment,
+                    "participant_agent_ids": task.participant_agent_ids,
+                })),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "specflow_task_update" => {
+            let req = crate::specflow_tasks::SpecFlowTaskUpdateRequest {
+                project_id,
+                task_id: args.get("task_id").and_then(|v| v.as_str()).map(String::from),
+                summary: args
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                detail: args.get("detail").and_then(|v| v.as_str()).map(String::from),
+                actor: Some(sender_label),
+            };
+            match crate::specflow_tasks::append_task_note(state, &req) {
+                Ok(task) => mcp_tool_ok(json!({
+                    "ok": true,
+                    "task_id": task.id,
+                    "status": task.status,
+                    "events_count": task.events.len(),
+                })),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "specflow_task_claim_delta" => {
+            let task_id = args.get("task_id").and_then(|v| v.as_str());
+            match crate::specflow_tasks::claim_task_delta(
+                state,
+                project_id.as_deref(),
+                task_id,
+                Some(&sender_label),
+            ) {
+                Ok((task, newly_claimed)) => mcp_tool_ok(json!({
+                    "ok": true,
+                    "task_id": task.id,
+                    "newly_claimed_changes": newly_claimed,
+                    "claimed_version": task.claimed_version,
+                    "delta_claims_count": task.delta_claims_count,
+                    "diff_summary": task.diff_summary,
+                })),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "specflow_task_complete" => {
+            let resolved_pid = resolve_pid().ok().or_else(|| project_id.clone());
+            let req = crate::specflow_tasks::SpecFlowTaskCompleteRequest {
+                project_id: resolved_pid,
+                task_id: args.get("task_id").and_then(|v| v.as_str()).map(String::from),
+                outcome: args.get("outcome").and_then(|v| v.as_str()).map(String::from),
+                summary: args
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                actor: Some(sender_label),
+                notify_user: args.get("notify_user").and_then(|v| v.as_bool()),
+            };
+            match crate::specflow_tasks::complete_exploration_task(state, &req, true).await {
+                Ok((completed, next_task)) => mcp_tool_ok(json!({
+                    "ok": true,
+                    "completed_task": {
+                        "id": completed.id,
+                        "spec_path": completed.spec_path,
+                        "status": completed.status,
+                        "outcome": completed.outcome,
+                        "claimed_version": completed.claimed_version,
+                    },
+                    "next_promoted_task": next_task.map(|nt| json!({
+                        "id": nt.id,
+                        "spec_path": nt.spec_path,
+                        "status": nt.status,
+                    })),
+                })),
                 Err(e) => mcp_tool_err(e),
             }
         }
@@ -3710,6 +3913,11 @@ mod tests {
         assert!(names.contains(&"notes_check"));
         assert!(names.contains(&"specflow_context_read"));
         assert!(names.contains(&"specflow_context_write"));
+        assert!(names.contains(&"specflow_task_read"));
+        assert!(names.contains(&"specflow_task_assign"));
+        assert!(names.contains(&"specflow_task_update"));
+        assert!(names.contains(&"specflow_task_claim_delta"));
+        assert!(names.contains(&"specflow_task_complete"));
         assert!(names.contains(&"submit_code_review"));
         assert!(names.contains(&"get_review_status"));
         assert!(names.contains(&"git_list_resources"));

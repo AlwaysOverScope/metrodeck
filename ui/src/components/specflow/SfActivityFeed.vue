@@ -26,7 +26,59 @@ const showWorking = ref(false);
 const showTests = ref(false);
 const showUpdates = ref(false);
 const showTranscript = ref(true);
+const showTaskDiff = ref(false);
+const showTaskHistory = ref(false);
+const taskActionBusy = ref<string | null>(null);
 const sendingPrompt = ref(false);
+
+const activeProjectTask = computed(() => sf.activeProjectTask);
+const queuedProjectTasks = computed(() => sf.queuedProjectTasks);
+const recentCompletedTasks = computed(() =>
+  sf.projectTasks
+    .filter((t) => (t.status === 'completed' || t.status === 'cancelled') && t.spec_path === props.specPath)
+    .slice(0, 6)
+);
+
+function taskStatusLabel(status: string): string {
+  switch (status) {
+    case 'running':
+      return 'Running';
+    case 'waiting_for_user':
+      return 'Waiting on you';
+    case 'stalled':
+      return 'Stalled';
+    case 'queued':
+      return 'Queued';
+    case 'completed':
+      return 'Done';
+    case 'cancelled':
+      return 'Cancelled';
+    default:
+      return status;
+  }
+}
+
+function formatTaskTime(iso?: string | null): string {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return iso;
+  }
+}
+
+async function runTaskAction(
+  taskId: string,
+  action: 'resume' | 'heartbeat' | 'complete' | 'cancel' | 'claim_delta'
+) {
+  if (taskActionBusy.value) return;
+  taskActionBusy.value = `${taskId}:${action}`;
+  try {
+    await sf.performTaskAction(taskId, action);
+  } finally {
+    taskActionBusy.value = null;
+  }
+}
 
 const meta = computed(() => sf.getSpecMeta(props.specPath));
 const linkedAgents = computed(() => sf.getLinkedAgentsForSpec(props.specPath));
@@ -288,6 +340,231 @@ async function refreshLinkedTranscripts() {
             >
               Open Full Chat ⤢
             </button>
+          </div>
+        </section>
+
+        <!-- PROJECT EXPLORATION QUEUE & DEDICATED COORDINATOR THREAD -->
+        <section
+          v-if="activeProjectTask || queuedProjectTasks.length > 0 || recentCompletedTasks.length > 0"
+          class="sf-task-queue"
+          data-testid="sf-exploration-queue"
+        >
+          <div class="sf-section-head">
+            <span class="sf-section-title">Exploration Queue</span>
+            <span class="sf-section-meta">
+              Project-wide FIFO ·
+              {{ activeProjectTask ? '1 active' : 'idle' }}
+              <template v-if="queuedProjectTasks.length > 0">
+                · {{ queuedProjectTasks.length }} queued
+              </template>
+            </span>
+          </div>
+
+          <!-- Active Project Task Card -->
+          <div
+            v-if="activeProjectTask"
+            class="sf-task-card"
+            :class="`sf-task-card--${activeProjectTask.status}`"
+            :data-task-id="activeProjectTask.id"
+            :data-task-status="activeProjectTask.status"
+          >
+            <div class="sf-task-card__head">
+              <span class="sf-task-pill" :class="`sf-task-pill--${activeProjectTask.status}`">
+                {{ taskStatusLabel(activeProjectTask.status) }}
+              </span>
+              <span class="sf-task-spec mono">{{ activeProjectTask.spec_path }}</span>
+              <span class="sf-task-ver mono">
+                v{{ activeProjectTask.from_version }} → v{{ activeProjectTask.claimed_version }}
+              </span>
+              <span class="sf-task-hb mono" title="Idle wrap-up heartbeats used before stalemate cutoff">
+                HB {{ activeProjectTask.heartbeat_count }}/{{ activeProjectTask.max_heartbeats }}
+              </span>
+            </div>
+
+            <!-- Coordinator & Assigned Workers Strip -->
+            <div class="sf-task-meta-row">
+              <span class="sf-task-coord">
+                Coordinator:
+                <button
+                  v-if="activeProjectTask.coordinator_agent_id"
+                  type="button"
+                  class="sf-link-agent"
+                  @click="emit('open-agent', activeProjectTask.coordinator_agent_id)"
+                >
+                  {{ activeProjectTask.coordinator_agent_name || 'SpecFlow Coordinator' }}
+                </button>
+                <span v-else class="sf-muted-sm">SpecFlow Coordinator</span>
+              </span>
+              <span class="sf-meta-dot">·</span>
+              <span class="sf-muted-sm">
+                {{ activeProjectTask.diff_items.filter((d) => d.goal_check_box).length }} checkbox goal(s)
+              </span>
+              <template v-if="activeProjectTask.assignments.length > 0">
+                <span class="sf-meta-dot">·</span>
+                <span class="sf-muted-sm">
+                  {{ activeProjectTask.assignments.length }} delegation(s)
+                </span>
+              </template>
+            </div>
+
+            <!-- Unclaimed Mid-Run User Edits Banner -->
+            <div
+              v-if="activeProjectTask.unclaimed_user_delta"
+              class="sf-task-delta-bar"
+              data-testid="sf-unclaimed-delta"
+            >
+              <span class="sf-task-delta-bar__text">
+                +{{ activeProjectTask.unclaimed_user_delta.unclaimed_changes_count }} unclaimed user
+                edit{{ activeProjectTask.unclaimed_user_delta.unclaimed_changes_count === 1 ? '' : 's' }}
+                (latest v{{ activeProjectTask.unclaimed_user_delta.latest_version }})
+              </span>
+              <button
+                type="button"
+                class="sf-btn sf-btn--ghost sf-btn--sm"
+                :disabled="Boolean(taskActionBusy)"
+                @click="runTaskAction(activeProjectTask.id, 'claim_delta')"
+              >
+                Claim Into Task
+              </button>
+            </div>
+
+            <!-- Stalemate / Token-Leak Protection Banner -->
+            <div
+              v-if="activeProjectTask.status === 'stalled'"
+              class="sf-task-stall-bar"
+              data-testid="sf-task-stalled"
+            >
+              <strong>Stalemate protection triggered:</strong>
+              <span>{{ activeProjectTask.stalled_reason || 'No progress detected across idle heartbeats.' }}</span>
+            </div>
+
+            <!-- Delegated Worker Chips -->
+            <div v-if="activeProjectTask.assignments.length > 0" class="sf-task-workers">
+              <button
+                v-for="asgn in activeProjectTask.assignments"
+                :key="asgn.id"
+                type="button"
+                class="sf-task-worker-chip"
+                :title="asgn.summary"
+                @click="emit('open-agent', asgn.agent_id)"
+              >
+                <span class="sf-task-worker-chip__name">{{ asgn.agent_name }}</span>
+                <span class="sf-task-worker-chip__sum">{{ asgn.summary }}</span>
+              </button>
+            </div>
+
+            <!-- Operator Controls -->
+            <div class="sf-task-actions">
+              <button
+                v-if="activeProjectTask.status === 'stalled' || activeProjectTask.status === 'waiting_for_user'"
+                type="button"
+                class="sf-btn sf-btn--bright sf-btn--sm"
+                :disabled="Boolean(taskActionBusy)"
+                @click="runTaskAction(activeProjectTask.id, 'resume')"
+              >
+                Resume
+              </button>
+              <button
+                v-if="activeProjectTask.status === 'running'"
+                type="button"
+                class="sf-btn sf-btn--ghost sf-btn--sm"
+                :disabled="Boolean(taskActionBusy)"
+                title="Send an immediate wrap-up heartbeat to the SpecFlow Coordinator"
+                @click="runTaskAction(activeProjectTask.id, 'heartbeat')"
+              >
+                Heartbeat
+              </button>
+              <button
+                type="button"
+                class="sf-btn sf-btn--ghost sf-btn--sm"
+                :disabled="Boolean(taskActionBusy)"
+                title="Call ending action (done exploring), advance baseline, and start next queued task"
+                @click="runTaskAction(activeProjectTask.id, 'complete')"
+              >
+                Done Exploring
+              </button>
+              <button
+                type="button"
+                class="sf-btn sf-btn--danger sf-btn--sm"
+                :disabled="Boolean(taskActionBusy)"
+                @click="runTaskAction(activeProjectTask.id, 'cancel')"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="sf-quiet-link"
+                @click="showTaskDiff = !showTaskDiff"
+              >
+                {{ showTaskDiff ? 'Hide Diff' : 'Claimed Diff' }}
+              </button>
+            </div>
+
+            <pre v-if="showTaskDiff" class="sf-task-diff-pre">{{ activeProjectTask.diff_summary }}</pre>
+
+            <!-- Compact Thread Timeline -->
+            <div v-if="activeProjectTask.events.length > 0" class="sf-task-events">
+              <div
+                v-for="ev in activeProjectTask.events.slice(-6)"
+                :key="ev.id"
+                class="sf-task-event"
+              >
+                <span class="sf-task-event__kind mono">{{ ev.kind }}</span>
+                <span class="sf-task-event__actor">{{ ev.actor }}</span>
+                <span class="sf-task-event__sum">{{ ev.summary }}</span>
+                <span class="sf-task-event__time mono">{{ formatTaskTime(ev.at) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Queued FIFO Tasks -->
+          <div v-if="queuedProjectTasks.length > 0" class="sf-task-queued-list">
+            <div
+              v-for="(qt, qIdx) in queuedProjectTasks"
+              :key="qt.id"
+              class="sf-task-queued-row"
+              :data-queued-task-id="qt.id"
+            >
+              <span class="sf-task-pill sf-task-pill--queued">#{{ qIdx + 1 }} Queued</span>
+              <span class="sf-task-spec mono">{{ qt.spec_path }}</span>
+              <span class="sf-muted-sm">
+                v{{ qt.from_version }} → v{{ qt.claimed_version }} · {{ qt.diff_items.length }} item(s)
+              </span>
+              <button
+                type="button"
+                class="sf-quiet-link sf-task-queued-cancel"
+                :disabled="Boolean(taskActionBusy)"
+                @click="runTaskAction(qt.id, 'cancel')"
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+
+          <!-- Collapsible Completed History for this spec -->
+          <div v-if="recentCompletedTasks.length > 0" class="sf-task-history-wrap">
+            <button
+              type="button"
+              class="sf-quiet-link"
+              @click="showTaskHistory = !showTaskHistory"
+            >
+              {{ showTaskHistory ? 'Hide' : 'Show' }} {{ recentCompletedTasks.length }} completed exploration(s)
+            </button>
+            <div v-if="showTaskHistory" class="sf-task-history-list">
+              <div
+                v-for="ct in recentCompletedTasks"
+                :key="ct.id"
+                class="sf-task-history-row"
+              >
+                <span class="sf-task-pill" :class="`sf-task-pill--${ct.status}`">
+                  {{ ct.outcome || ct.status }}
+                </span>
+                <span class="sf-task-history-sum">
+                  {{ ct.completion_summary || ct.diff_summary }}
+                </span>
+                <span class="sf-task-event__time mono">{{ formatTaskTime(ct.completed_at || ct.updated_at) }}</span>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -1349,5 +1626,256 @@ async function refreshLinkedTranscripts() {
   background: transparent;
   border-color: color-mix(in srgb, var(--ae-danger-fg, #f87171) 45%, transparent);
   color: var(--ae-danger-fg, #f87171);
+}
+
+/* Project Exploration Queue & Coordinator Thread */
+.sf-task-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+  background: var(--ae-bg-elevated, rgba(255, 255, 255, 0.02));
+}
+
+.sf-task-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.1));
+  background: var(--ae-bg-surface, rgba(255, 255, 255, 0.03));
+}
+
+.sf-task-card--stalled {
+  border-color: color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 55%, transparent);
+}
+
+.sf-task-card--waiting_for_user {
+  border-color: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 55%, transparent);
+}
+
+.sf-task-card__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sf-task-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ae-text-secondary);
+}
+
+.sf-task-pill--running {
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 20%, transparent);
+  color: var(--ae-accent-primary, #8b7dff);
+}
+
+.sf-task-pill--waiting_for_user,
+.sf-task-pill--stalled {
+  background: color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 20%, transparent);
+  color: var(--ae-amber-fg, #f59e0b);
+}
+
+.sf-task-pill--completed {
+  background: color-mix(in srgb, var(--ae-emerald-fg, #10b981) 18%, transparent);
+  color: var(--ae-emerald-fg, #10b981);
+}
+
+.sf-task-pill--queued {
+  background: color-mix(in srgb, var(--ae-sky-fg, #38bdf8) 16%, transparent);
+  color: var(--ae-sky-fg, #38bdf8);
+}
+
+.sf-task-spec {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.sf-task-ver,
+.sf-task-hb {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+}
+
+.sf-task-hb {
+  margin-left: auto;
+}
+
+.sf-task-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ae-text-secondary);
+}
+
+.sf-task-delta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ae-sky-fg, #38bdf8) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ae-sky-fg, #38bdf8) 32%, transparent);
+  font-size: 12px;
+  color: var(--ae-text-primary);
+}
+
+.sf-task-stall-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ae-amber-fg, #f59e0b) 38%, transparent);
+  font-size: 12px;
+  color: var(--ae-text-primary);
+}
+
+.sf-task-workers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sf-task-worker-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.1));
+  background: transparent;
+  color: var(--ae-text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.sf-task-worker-chip__name {
+  font-weight: 600;
+  color: var(--ae-accent-primary, #8b7dff);
+}
+
+.sf-task-worker-chip__sum {
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.sf-task-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sf-task-diff-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--ae-bg-base, rgba(0, 0, 0, 0.22));
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.08));
+  font-family: var(--ae-font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ae-text-secondary);
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.sf-task-events {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.06));
+}
+
+.sf-task-event {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--ae-text-secondary);
+}
+
+.sf-task-event__kind {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.sf-task-event__actor {
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  flex-shrink: 0;
+}
+
+.sf-task-event__sum {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sf-task-event__time {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.sf-task-queued-list,
+.sf-task-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sf-task-queued-row,
+.sf-task-history-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--ae-bg-surface, rgba(255, 255, 255, 0.02));
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.07));
+  font-size: 12px;
+}
+
+.sf-task-queued-cancel {
+  margin-left: auto;
+}
+
+.sf-task-history-sum {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ae-text-secondary);
 }
 </style>
