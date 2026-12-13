@@ -58,6 +58,11 @@ import { resizeTextareaToContent } from '@/utils/composerResize';
 import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
 import {
+  newestFeedTimestamp,
+  resolveUnreadBoundary,
+  shouldMarkRead,
+} from '@/utils/unreadDivider';
+import {
   pendingPromptDisposition,
   shouldKeepPendingPrompt,
 } from '@/utils/pendingPromptLifecycle';
@@ -3037,6 +3042,8 @@ interface CorrelatedTurnItem {
   interruptedKind?: InterruptKind;
   /** A sent prompt the agent has still not acknowledged. Work view only. */
   unconfirmed?: boolean;
+  /** The "new messages" line, spliced in for rendering only. */
+  unreadDivider?: boolean;
   specialMessage?: SpecialChatMessage;
   systemNotice?: string;
 }
@@ -3114,6 +3121,38 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   }
 
   return items;
+});
+
+/**
+ * Where this visit's "new messages" line sits, if anywhere.
+ *
+ * Held in a ref rather than derived fresh each render so the line stays put while you read past
+ * it. It is cleared on session switch, which is what makes the next visit compute a new one.
+ */
+const unreadBoundaryId = ref<string | null>(null);
+
+/**
+ * The feed as rendered, with the unread divider spliced in.
+ *
+ * Kept separate from `feedItems` on purpose: that one's length drives the "New messages (N)"
+ * pill and the empty-state checks, and an injected divider would quietly inflate both.
+ */
+const renderedFeedItems = computed(() => {
+  const boundary = unreadBoundaryId.value;
+  if (!boundary) return feedItems.value;
+  const at = feedItems.value.findIndex((i) => i.id === boundary);
+  if (at <= 0) return feedItems.value;
+  const out = feedItems.value.slice();
+  out.splice(at, 0, {
+    id: `unread-divider:${boundary}`,
+    role: 'system' as const,
+    text: 'New',
+    calls: [],
+    thoughts: [],
+    notes: [],
+    unreadDivider: true,
+  });
+  return out;
 });
 
 let lastStreamScrollTop = 0;
@@ -3902,6 +3941,56 @@ watch(
       return;
     }
     scrollChatToBottom(false);
+  },
+  { flush: 'post', immediate: true }
+);
+
+/**
+ * Maintain the unread divider and the per-session read marker.
+ *
+ * Reading is only credited when the reader could actually have seen the messages — active
+ * session, chat open, window visible, scrolled to the bottom. A marker that advances while the
+ * app sits behind another window stops being trustworthy, and an untrustworthy one is worse than
+ * none at all.
+ */
+watch(
+  [
+    () => selectedKey.value,
+    () => feedItems.value,
+    () => isUserNearBottom.value,
+    () => isWorkViewActive.value,
+    () => workMode.value,
+  ],
+  ([key], [prevKey]) => {
+    if (key !== prevKey) {
+      // A new visit gets a new line, computed from where the last one left off.
+      unreadBoundaryId.value = null;
+    }
+    if (!key) return;
+
+    unreadBoundaryId.value = resolveUnreadBoundary({
+      items: feedItems.value.map((i) => ({
+        id: i.id,
+        createdAt: i.created_at,
+        role: i.role,
+      })),
+      lastReadAt: settings.lastReadBySession[key],
+      pinnedId: unreadBoundaryId.value,
+    });
+
+    if (
+      shouldMarkRead({
+        isActiveSession: Boolean(activeSession.value),
+        isChatVisible: workMode.value === 'chat' && isWorkViewActive.value,
+        documentVisible: typeof document === 'undefined' || !document.hidden,
+        nearBottom: isUserNearBottom.value,
+      })
+    ) {
+      const newest = newestFeedTimestamp(
+        feedItems.value.map((i) => ({ id: i.id, createdAt: i.created_at, role: i.role }))
+      );
+      if (newest) settings.markSessionRead(key, newest);
+    }
   },
   { flush: 'post', immediate: true }
 );
@@ -11421,7 +11510,7 @@ async function quickApproveSessionReview(approvalId: string) {
             </div>
             <AeChatFeed
               ref="chatFeedRef"
-              :items="feedItems"
+              :items="renderedFeedItems"
               :agent-label="activeSession.runtime"
               :working="activeSession.status === 'working'"
               :attachment-base-url="attachmentBaseUrl"
