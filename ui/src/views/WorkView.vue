@@ -2230,6 +2230,19 @@ function localPendingWasAccepted(item: LocalPendingPrompt): boolean {
   return !app.outbox.some((e) => e.command.command_id === item.commandId);
 }
 
+/**
+ * The sync engine is still carrying this command.
+ *
+ * `failed` is excluded on purpose: that one genuinely needs surfacing, and it is the only outbox
+ * state that does.
+ */
+function localPendingIsInOutbox(item: LocalPendingPrompt): boolean {
+  if (!item.commandId) return false;
+  return app.outbox.some(
+    (e) => e.command.command_id === item.commandId && e.status !== 'failed'
+  );
+}
+
 function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[]) {
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
@@ -2245,6 +2258,7 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
         queued: isLocalPendingRepresentedInQueue(item.text, queuedNorms),
         ageMs: now - item.sentAt,
         accepted: localPendingWasAccepted(item),
+        inOutbox: localPendingIsInOutbox(item),
       })
     );
   });
@@ -3134,6 +3148,7 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
         queued: isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms),
         ageMs: nowMs - lp.sentAt,
         accepted: localPendingWasAccepted(lp),
+        inOutbox: localPendingIsInOutbox(lp),
       });
       if (disposition !== 'settled') {
         const attachedInterrupt = pendingInterrupt?.kind;
