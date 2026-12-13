@@ -737,6 +737,8 @@ export class RealtimeCollabClient {
           code === 'forbidden'
         ) {
           this.handleAuthFailure(msg || 'Authentication required for realtime collaboration');
+        } else if (msg || code) {
+          this.setState(this.state, msg || code);
         }
       }
     };

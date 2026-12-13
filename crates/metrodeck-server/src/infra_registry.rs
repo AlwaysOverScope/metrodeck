@@ -1395,13 +1395,12 @@ pub fn upsert_local_hosted_infra_records(
             cfg.public_url.as_deref(),
         ) {
             let _ = delete_and_tombstone_managed_infra(state, &machine_id);
-            if explicit_self.mode == ManagedInfraMode::ControlPlane
-                && explicit_self
-                    .metadata
-                    .get("daemon_endpoint")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .is_none()
+            if explicit_self
+                .metadata
+                .get("daemon_endpoint")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .is_none()
             {
                 explicit_self
                     .metadata

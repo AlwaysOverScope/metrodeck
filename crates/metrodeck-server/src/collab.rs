@@ -1348,16 +1348,20 @@ impl CollabHub {
             ));
         }
 
-        // Security (COL-R6-M4): Server-monotonic version (ignore strictly stale frames, never
-        // accept arbitrary client jumps to u64::MAX, cap at JS MAX_SAFE_INTEGER).
-        let current_ver = room
-            .drafts
-            .get(&actor.user_id)
+        // Security (COL-R6-M4): Server-monotonic version (ignore strictly stale frames from the
+        // SAME device, never drop a second device starting at local version 1 or a fresh draft
+        // after clear, never accept arbitrary client jumps to u64::MAX, cap at JS MAX_SAFE_INTEGER).
+        let active_draft = room.drafts.get(&actor.user_id);
+        let current_ver = active_draft
             .map(|d| d.version)
             .or_else(|| room.draft_versions.get(&actor.user_id).copied())
             .unwrap_or(0);
-        if current_ver > 0 && version < current_ver {
-            return Ok(());
+        if let Some(existing) = active_draft {
+            if version == 0
+                || (existing.updated_by.client_id == actor.client_id && version < existing.version)
+            {
+                return Ok(());
+            }
         }
         let next_version = current_ver.saturating_add(1);
         if next_version > MAX_SAFE_JS_INTEGER {
@@ -1465,14 +1469,17 @@ impl CollabHub {
         let Some(room) = inner.rooms.get_mut(&key) else {
             return Ok(());
         };
-        let current_ver = room
-            .drafts
-            .get(&actor.user_id)
+        let active_draft = room.drafts.get(&actor.user_id);
+        let current_ver = active_draft
             .map(|d| d.version)
             .or_else(|| room.draft_versions.get(&actor.user_id).copied())
             .unwrap_or(0);
-        if current_ver > 0 && version < current_ver {
-            return Ok(());
+        if let Some(existing) = active_draft {
+            if version == 0
+                || (existing.updated_by.client_id == actor.client_id && version < existing.version)
+            {
+                return Ok(());
+            }
         }
         let next_version = current_ver.saturating_add(1);
         if next_version > MAX_SAFE_JS_INTEGER {
@@ -3703,6 +3710,129 @@ mod tests {
                 assert_eq!(peer.selected_ids, None);
             }
             other => panic!("expected PresenceUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn second_device_draft_and_post_clear_draft_are_never_dropped_by_stale_version() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "acct_1".into(),
+        };
+        let (tx_a, mut rx_a) = mpsc::channel(32);
+        let (tx_b, mut rx_b) = mpsc::channel(32);
+
+        let (conn_a, _) = hub
+            .register_connection(
+                scope.clone(),
+                CollabActor {
+                    user_id: "google:u1".into(),
+                    client_id: "pc-a".into(),
+                    display_name: "Alex".into(),
+                    email: Some("alex@example.com".into()),
+                    device_name: "PC".into(),
+                    platform: "desktop".into(),
+                    role: CollabRole::Owner,
+                },
+                tx_a,
+            )
+            .unwrap();
+        let (conn_b, _) = hub
+            .register_connection(
+                scope,
+                CollabActor {
+                    user_id: "google:u1".into(),
+                    client_id: "mbp-b".into(),
+                    display_name: "Alex".into(),
+                    email: Some("alex@example.com".into()),
+                    device_name: "MBP".into(),
+                    platform: "desktop".into(),
+                    role: CollabRole::Owner,
+                },
+                tx_b,
+            )
+            .unwrap();
+
+        let room = "draft:proj_1:agent:sess_1";
+        hub.join_room(&conn_a, room, 32, true).unwrap();
+        hub.join_room(&conn_b, room, 32, true).unwrap();
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        // 1. PC types 5 bursts -> server version reaches 5
+        for i in 1..=5 {
+            hub.handle_draft_update(
+                &conn_a,
+                room.into(),
+                "proj_1".into(),
+                "agent:sess_1".into(),
+                format!("pc burst {i}"),
+                None,
+                None,
+                i,
+                true,
+            )
+            .unwrap();
+        }
+        while rx_b.try_recv().is_ok() {}
+
+        // 2. MBP (second device, local version starts at 1 < 5) types -> MUST NOT be dropped!
+        hub.handle_draft_update(
+            &conn_b,
+            room.into(),
+            "proj_1".into(),
+            "agent:sess_1".into(),
+            "from macbook".into(),
+            None,
+            None,
+            1,
+            true,
+        )
+        .unwrap();
+        match rx_a.try_recv().expect("PC must receive MBP's draft even at local version 1") {
+            CollabServerFrame::DraftBroadcast { draft } => {
+                assert_eq!(draft.text, "from macbook");
+                assert_eq!(draft.version, 6);
+                assert_eq!(draft.updated_by.client_id, "mbp-b");
+            }
+            other => panic!("expected DraftBroadcast, got {other:?}"),
+        }
+
+        // 3. PC clears draft (local version 1 < 6) -> MUST NOT be dropped!
+        hub.handle_draft_clear(
+            &conn_a,
+            room.into(),
+            "proj_1".into(),
+            "agent:sess_1".into(),
+            1,
+            true,
+        )
+        .unwrap();
+        match rx_b.try_recv().expect("MBP must receive clear from PC") {
+            CollabServerFrame::DraftCleared { version, .. } => assert_eq!(version, 7),
+            other => panic!("expected DraftCleared, got {other:?}"),
+        }
+
+        // 4. After clear (room.drafts empty while draft_versions == 7), a reloaded PC typing at
+        //    version 1 MUST NOT be silently dropped!
+        hub.handle_draft_update(
+            &conn_a,
+            room.into(),
+            "proj_1".into(),
+            "agent:sess_1".into(),
+            "fresh draft after reload".into(),
+            None,
+            None,
+            1,
+            true,
+        )
+        .unwrap();
+        match rx_b.try_recv().expect("MBP must receive fresh draft after clear/reload") {
+            CollabServerFrame::DraftBroadcast { draft } => {
+                assert_eq!(draft.text, "fresh draft after reload");
+                assert_eq!(draft.version, 8);
+            }
+            other => panic!("expected DraftBroadcast, got {other:?}"),
         }
     }
 }
