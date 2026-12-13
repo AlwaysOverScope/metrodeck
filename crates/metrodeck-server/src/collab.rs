@@ -414,6 +414,9 @@ struct RoomState {
     drafts: HashMap<String, CollabDraftState>,
     /// Monotonic server-assigned draft version per user (survives `DraftClear`).
     draft_versions: HashMap<String, u64>,
+    /// Live WebSocket `conn_id` that authored each user's currently active draft so a reloaded
+    /// tab/app (same `client_id`, brand-new `conn_id`) never has its fresh local version dropped.
+    draft_source_conns: HashMap<String, String>,
     /// Latest ephemeral live note buffer / cursor overlay.
     note: Option<CollabNoteLiveState>,
     /// Monotonic server-assigned note revision.
@@ -427,6 +430,7 @@ impl RoomState {
             peers: HashMap::new(),
             drafts: HashMap::new(),
             draft_versions: HashMap::new(),
+            draft_source_conns: HashMap::new(),
             note: None,
             note_revision: 0,
             last_activity: Instant::now(),
@@ -1357,9 +1361,12 @@ impl CollabHub {
             .or_else(|| room.draft_versions.get(&actor.user_id).copied())
             .unwrap_or(0);
         if let Some(existing) = active_draft {
-            if version == 0
-                || (existing.updated_by.client_id == actor.client_id && version < existing.version)
-            {
+            let same_live_conn = room
+                .draft_source_conns
+                .get(&actor.user_id)
+                .map(String::as_str)
+                == Some(conn_id);
+            if version == 0 || (same_live_conn && version < existing.version) {
                 return Ok(());
             }
         }
@@ -1381,6 +1388,8 @@ impl CollabHub {
                 .collect();
             room.draft_versions
                 .retain(|uid, _| uid == &actor.user_id || active_users.contains(uid));
+            room.draft_source_conns
+                .retain(|uid, _| uid == &actor.user_id || active_users.contains(uid));
         }
 
         let draft = CollabDraftState {
@@ -1396,8 +1405,11 @@ impl CollabHub {
         };
         if draft.text.is_empty() {
             room.drafts.remove(&actor.user_id);
+            room.draft_source_conns.remove(&actor.user_id);
         } else {
             room.drafts.insert(actor.user_id.clone(), draft.clone());
+            room.draft_source_conns
+                .insert(actor.user_id.clone(), conn_id.to_string());
         }
         if let Some(p) = room.peers.get_mut(conn_id) {
             p.activity = if draft.text.is_empty() {
@@ -1475,9 +1487,12 @@ impl CollabHub {
             .or_else(|| room.draft_versions.get(&actor.user_id).copied())
             .unwrap_or(0);
         if let Some(existing) = active_draft {
-            if version == 0
-                || (existing.updated_by.client_id == actor.client_id && version < existing.version)
-            {
+            let same_live_conn = room
+                .draft_source_conns
+                .get(&actor.user_id)
+                .map(String::as_str)
+                == Some(conn_id);
+            if version == 0 || (same_live_conn && version < existing.version) {
                 return Ok(());
             }
         }
@@ -1489,6 +1504,7 @@ impl CollabHub {
             ));
         }
         room.drafts.remove(&actor.user_id);
+        room.draft_source_conns.remove(&actor.user_id);
         room.draft_versions
             .insert(actor.user_id.clone(), next_version);
         if let Some(p) = room.peers.get_mut(conn_id) {
