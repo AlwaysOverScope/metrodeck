@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isEndedSessionResponse, SessionEndedError } from '../utils/sessionEnded';
 import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Terminal, type ILink } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -40,7 +41,7 @@ const directInputText = ref('');
 const directInputEl = ref<HTMLInputElement | null>(null);
 
 const poolEl = ref<HTMLElement | null>(null);
-const connState = ref<'connecting' | 'connected' | 'disconnected'>('connecting');
+const connState = ref<'connecting' | 'connected' | 'disconnected' | 'ended'>('connecting');
 const historyState = ref<'idle' | 'loading' | 'reloading' | 'ready'>('loading');
 const hasReceivedOutput = ref(false);
 const attachCmd = ref('');
@@ -100,7 +101,7 @@ interface TerminalPane {
   term: Terminal;
   fitAddon: FitAddon;
   ws: WebSocket | null;
-  connState: 'connecting' | 'connected' | 'disconnected';
+  connState: 'connecting' | 'connected' | 'disconnected' | 'ended';
   historyState: 'idle' | 'loading' | 'reloading' | 'ready';
   hasReceivedOutput: boolean;
   pendingResetOnFirstFrame: boolean;
@@ -271,6 +272,9 @@ const tmuxHeaderStatus = computed<{
       spinning: true,
     };
   }
+  if (connState.value === 'ended') {
+    return { label: 'session ended', tone: 'off', spinning: false };
+  }
   if (connState.value === 'disconnected') {
     return { label: 'reconnecting tmux…', tone: 'off', spinning: false };
   }
@@ -295,6 +299,12 @@ const tmuxCanvasBanner = computed<{
     return {
       label: hasReceivedOutput.value ? 'Reconnecting to tmux…' : 'Connecting to tmux…',
       centered: !hasReceivedOutput.value,
+    };
+  }
+  if (connState.value === 'ended') {
+    return {
+      label: 'This session has ended. It no longer exists on the machine that ran it.',
+      centered: true,
     };
   }
   if (connState.value === 'disconnected') {
@@ -584,6 +594,10 @@ async function resolveWsTargetForAgent(
       headers,
       signal: controller.signal,
     });
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => null);
+      if (isEndedSessionResponse(resp.status, body)) throw new SessionEndedError(agentId);
+    }
     if (resp.ok) {
       const data = (await resp.json().catch(() => null)) as {
         peer_base_url?: string;
@@ -605,7 +619,8 @@ async function resolveWsTargetForAgent(
         };
       }
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof SessionEndedError) throw err;
     // Fall back to default daemon URL (including timeout aborts)
   } finally {
     clearTimeout(ensureTimer);
@@ -799,8 +814,16 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       if (seq !== pane.connectSeq || disposed || pane.disposed) return;
       openSocket(target);
     })
-    .catch(() => {
+    .catch((err) => {
       if (seq !== pane.connectSeq || disposed || pane.disposed) return;
+      if (err instanceof SessionEndedError) {
+        // Gone on its host: stop retrying, say so, and refresh the list so it drops out.
+        pane.connState = 'ended';
+        pane.connectingSince = 0;
+        syncHeaderFromPane(pane);
+        void app.refreshAll(true);
+        return;
+      }
       openSocket({});
     });
 }
@@ -1272,7 +1295,9 @@ function activateSession(agentId: string) {
     pane.connState === 'connecting' &&
     pane.connectingSince > 0 &&
     Date.now() - pane.connectingSince > WS_CONNECT_TIMEOUT_MS;
-  const needsConnect = !pane.ws || pane.connState === 'disconnected' || stuckConnecting;
+  const needsConnect =
+    pane.connState !== 'ended' &&
+    (!pane.ws || pane.connState === 'disconnected' || stuckConnecting);
   if (needsConnect) {
     requestAnimationFrame(() => {
       if (props.agentId !== pane.agentId || !props.visible || pane.disposed) return;
@@ -1314,6 +1339,7 @@ function kickActiveIfStuck() {
   if (disposed || !props.agentId || !props.visible) return;
   const active = panes.get(props.agentId);
   if (!active || active.disposed) return;
+  if (active.connState === 'ended') return;
   const stuckConnecting =
     active.connState === 'connecting' &&
     active.connectingSince > 0 &&
