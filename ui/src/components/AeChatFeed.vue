@@ -157,7 +157,25 @@ defineExpose({
           </svg>
           <span>{{ item.systemNotice }}</span>
         </div>
-        <div class="t3-user-bubble" :class="{ 't3-user-bubble--queued': item.queued }">
+        <div
+          class="t3-user-bubble"
+          :class="{
+            't3-user-bubble--queued': item.queued,
+            't3-user-bubble--unconfirmed': item.unconfirmed,
+          }"
+        >
+          <div
+            v-if="item.unconfirmed"
+            class="t3-bubble-unconfirmed-tag mono"
+            role="status"
+            title="The agent has not acknowledged this message. Your text is still here — copy it or send it again."
+          >
+            <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
+              <circle cx="6" cy="6" r="4.75" stroke="currentColor" stroke-width="1.25" />
+              <path d="M6 3.6v2.6M6 7.9v.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+            <span>not acknowledged</span>
+          </div>
           <div
             v-if="item.interruptedKind"
             class="t3-bubble-interrupt-tag mono"
@@ -418,6 +436,25 @@ defineExpose({
   border-color: var(--ae-amber-border);
   background: color-mix(in srgb, var(--ae-amber-bg) 48%, var(--ae-bg-elevated));
   color: var(--ae-text-primary);
+}
+
+/*
+ * A prompt the agent never acknowledged. Deliberately quiet rather than alarming: in the common
+ * case where the transcript is just slow, this appears for a moment and then the bubble settles,
+ * so it has to read as "waiting, longer than expected" rather than as an error.
+ */
+.t3-user-bubble--unconfirmed {
+  border-color: var(--ae-amber-fg, #d8a657);
+}
+
+.t3-bubble-unconfirmed-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--ae-amber-fg, #d8a657);
 }
 
 .t3-bubble-interrupt-tag {
