@@ -117,8 +117,16 @@ defineExpose({
       "
       @contextmenu="emit('turn-contextmenu', $event, item)"
     >
+      <!-- Unread boundary: where reading left off last visit -->
+      <template v-if="item.unreadDivider">
+        <div class="t3-unread-divider" role="separator" aria-label="New messages">
+          <span class="t3-unread-divider__line" aria-hidden="true" />
+          <span class="t3-unread-divider__label mono">New</span>
+        </div>
+      </template>
+
       <!-- Standalone Interrupted Event: compact non-bubble divider -->
-      <template v-if="item.role === 'system' && item.interruptedKind">
+      <template v-else-if="item.role === 'system' && item.interruptedKind">
         <div class="t3-interrupt-event" role="status">
           <span class="t3-interrupt-event__line" aria-hidden="true" />
           <span class="t3-interrupt-event__pill mono">
@@ -471,6 +479,32 @@ defineExpose({
   color: var(--ae-amber-text);
   background: color-mix(in srgb, var(--ae-amber-bg) 70%, transparent);
   border: 1px solid color-mix(in srgb, var(--ae-amber-border) 75%, transparent);
+}
+
+/*
+ * The "new messages" line. Reads as a boundary rather than an alert: it marks where to start, and
+ * the reader is already looking at it, so it does not need to shout.
+ */
+.t3-unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 6px;
+}
+
+.t3-unread-divider__line {
+  flex: 1;
+  height: 1px;
+  background: var(--ae-amber-fg, #d8a657);
+  opacity: 0.55;
+}
+
+.t3-unread-divider__label {
+  flex-shrink: 0;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ae-amber-fg, #d8a657);
 }
 
 .t3-interrupt-event {

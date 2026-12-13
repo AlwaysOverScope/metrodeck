@@ -37,6 +37,11 @@ export interface ChatFeedItem<InterruptKindT extends string = string, SpecialT =
    */
   unconfirmed?: boolean;
   /**
+   * The "new messages" divider. Rendered rather than stored: the Work view splices it into a
+   * copy of the feed so the real item count keeps driving the unseen pill and the empty state.
+   */
+  unreadDivider?: boolean;
+  /**
    * Structured card for a non-user message (review, inter-agent, approval, goal, system).
    * Typed loosely here so this util does not depend on the card's own module; the feed passes
    * it straight through to `AeSpecialMessageCard`.
