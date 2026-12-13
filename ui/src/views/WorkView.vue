@@ -5305,7 +5305,7 @@ watch(promptText, (val) => {
   void durableStorage.saveDraft(idbKey, val);
   }, 200);
   scheduleCollabDraftPublish(sessionKey, val);
-});
+}, { flush: 'sync' });
 
 // --- Optional WebSocket Realtime Collaboration (Live Cross-Device Prompt Drafts & Presence) ---
 const activeCollabDraftRoom = ref<string | null>(null);

@@ -272,7 +272,7 @@ export function useChatDraft(
         });
       }, 80);
     }
-  });
+  }, { flush: 'sync' });
 
   onDeactivated(() => {
     flush();
