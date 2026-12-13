@@ -56,8 +56,8 @@ const accountPillTitle = computed(() => {
   if (showCollabCount.value) {
     const n = collabDeviceCount.value;
     return n === 1
-      ? 'Account · 1 device connected to live collab'
-      : `Account · ${n} signed-in devices collaborating live`;
+      ? 'Account · 1 collab device connected'
+      : `Account · ${n} signed-in collab devices connected`;
   }
   return 'Account, login method & storage details';
 });
@@ -281,7 +281,6 @@ async function handleDragMouseDown(e: MouseEvent) {
           class="account-pill__collab-count mono"
           :class="{ 'account-pill__collab-count--multi': collabDeviceCount > 1 }"
           data-testid="account-collab-count"
-          :aria-label="`${collabDeviceCount} live collab ${collabDeviceCount === 1 ? 'device' : 'devices'}`"
         >
           {{ collabDeviceCount }}
         </span>
