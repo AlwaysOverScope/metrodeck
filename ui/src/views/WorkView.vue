@@ -5325,44 +5325,48 @@ function detachCollabDraftRoom() {
   collabMirrorSourceLabel.value = null;
 }
 
+function applyIncomingCollabDraft(sessionKey: string, incoming: import('@/types/protocol').CollabDraftState) {
+  if (selectedKey.value !== sessionKey || isRecalling.value) return;
+  const res = reconcileIncomingDraft({
+    localText: promptText.value,
+    localVersion: collabDraftVersions[sessionKey] ?? 0,
+    incoming,
+    selfUserId: collab.selfActor?.user_id,
+    selfClientId: settings.clientId,
+  });
+  if (res.action === 'mirror_local') {
+    collabDraftVersions[sessionKey] = res.version;
+    draftCache[sessionKey] = res.text;
+    setDraftPreview(sessionKey, res.text);
+    hydratedDraftKey = sessionKey;
+    suppressDraftWatch = true;
+    promptText.value = res.text;
+    suppressDraftWatch = false;
+    void nextTick(() => autoResizeComposer());
+    try {
+      if (res.text) localStorage.setItem(lsDraftKey(sessionKey), res.text);
+      else localStorage.removeItem(lsDraftKey(sessionKey));
+    } catch {
+      // ignore storage quota errors
+    }
+    void durableStorage.saveDraft(`work:${sessionKey}`, res.text);
+    collabMirrorSourceLabel.value = formatCollaboratorLabel(res.actor, collab.selfActor?.user_id);
+    if (collabMirrorClearTimer) clearTimeout(collabMirrorClearTimer);
+    collabMirrorClearTimer = setTimeout(() => {
+      collabMirrorSourceLabel.value = null;
+    }, 4500);
+  }
+}
+
 function attachCollabDraftRoom(sessionKey: string | null) {
   detachCollabDraftRoom();
   if (!sessionKey || sessionKey.startsWith('pending:') || !isWorkViewActive.value) return;
   const pid = activeProject.value?.id ?? 'global';
   const roomId = makeDraftRoomId(pid, sessionKey);
   activeCollabDraftRoom.value = roomId;
-  leaveCollabDraftRoom = collab.joinRoom(roomId);
+  // Register listeners BEFORE joining so an immediate snapshot never races ahead of handlers.
   unsubCollabDraftUpdate = collab.onDraftUpdate(roomId, (incoming) => {
-    if (selectedKey.value !== sessionKey || isRecalling.value) return;
-    const res = reconcileIncomingDraft({
-      localText: promptText.value,
-      localVersion: collabDraftVersions[sessionKey] ?? 0,
-      incoming,
-      selfUserId: collab.selfActor?.user_id,
-      selfClientId: settings.clientId,
-    });
-    if (res.action === 'mirror_local') {
-      collabDraftVersions[sessionKey] = res.version;
-      draftCache[sessionKey] = res.text;
-      setDraftPreview(sessionKey, res.text);
-      hydratedDraftKey = sessionKey;
-      suppressDraftWatch = true;
-      promptText.value = res.text;
-      suppressDraftWatch = false;
-      void nextTick(() => autoResizeComposer());
-      try {
-        if (res.text) localStorage.setItem(lsDraftKey(sessionKey), res.text);
-        else localStorage.removeItem(lsDraftKey(sessionKey));
-      } catch {
-        // ignore storage quota errors
-      }
-      void durableStorage.saveDraft(`work:${sessionKey}`, res.text);
-      collabMirrorSourceLabel.value = formatCollaboratorLabel(res.actor, collab.selfActor?.user_id);
-      if (collabMirrorClearTimer) clearTimeout(collabMirrorClearTimer);
-      collabMirrorClearTimer = setTimeout(() => {
-        collabMirrorSourceLabel.value = null;
-      }, 4500);
-    }
+    applyIncomingCollabDraft(sessionKey, incoming);
   });
   unsubCollabDraftClear = collab.onDraftClear(roomId, (payload) => {
     if (selectedKey.value !== sessionKey || isRecalling.value) return;
@@ -5391,6 +5395,11 @@ function attachCollabDraftRoom(sessionKey: string | null) {
       void durableStorage.saveDraft(`work:${sessionKey}`, '');
     }
   });
+  leaveCollabDraftRoom = collab.joinRoom(roomId);
+  const cachedDrafts = Object.values(collab.roomDrafts[roomId] ?? {});
+  for (const draft of cachedDrafts) {
+    applyIncomingCollabDraft(sessionKey, draft);
+  }
 }
 
 function scheduleCollabDraftPublish(sessionKey: string, val: string) {
@@ -5427,6 +5436,18 @@ watch(
     }
   },
   { immediate: true }
+);
+
+watch(
+  () => collab.selfActor?.user_id,
+  (uid) => {
+    const roomId = activeCollabDraftRoom.value;
+    const key = selectedKey.value;
+    if (!uid || !roomId || !key || !isWorkViewActive.value) return;
+    for (const draft of Object.values(collab.roomDrafts[roomId] ?? {})) {
+      applyIncomingCollabDraft(key, draft);
+    }
+  }
 );
 
 onUnmounted(() => {
