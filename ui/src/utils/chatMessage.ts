@@ -32,6 +32,11 @@ export interface ChatFeedItem<InterruptKindT extends string = string, SpecialT =
   images?: string[];
   interruptedKind?: InterruptKindT;
   /**
+   * A sent prompt the agent has still not acknowledged. Work view only — it is set from the local
+   * optimistic copy, which is kept rather than swept precisely so this can be shown.
+   */
+  unconfirmed?: boolean;
+  /**
    * Structured card for a non-user message (review, inter-agent, approval, goal, system).
    * Typed loosely here so this util does not depend on the card's own module; the feed passes
    * it straight through to `AeSpecialMessageCard`.
