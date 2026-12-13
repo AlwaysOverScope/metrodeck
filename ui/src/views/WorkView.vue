@@ -1958,6 +1958,11 @@ interface LocalPendingPrompt {
    * its echo, compared server-clock to server-clock so skew plays no part.
    */
   afterServerTs: string | null;
+  /**
+   * Outbox command that carried this prompt. Its absence from the outbox is the daemon's ack —
+   * the signal that the prompt is not lost, independent of whether the transcript has echoed it.
+   */
+  commandId?: string;
 }
 
 interface AgentGoalState {
@@ -2191,6 +2196,18 @@ function isPendingPromptReflected(pendingText: string, transcriptUserText: strin
  * landed, silently. An unacknowledged prompt is now kept and labelled instead; see
  * `pendingPromptLifecycle`.
  */
+/**
+ * Whether the daemon acked the command that carried this prompt.
+ *
+ * `SyncEngine` splices an entry out of the outbox the moment the server acks it ok, and marks it
+ * `failed` when the server rejects it. So "gone from the outbox" is acceptance, and anything still
+ * sitting there — queued, in flight, ambiguously retrying, or failed — is not.
+ */
+function localPendingWasAccepted(item: LocalPendingPrompt): boolean {
+  if (!item.commandId) return false;
+  return !app.outbox.some((e) => e.command.command_id === item.commandId);
+}
+
 function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[]) {
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
@@ -2205,6 +2222,7 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
         reflected: tailUsers.some((u) => isPendingPromptReflected(item.text, u.text)),
         queued: isLocalPendingRepresentedInQueue(item.text, queuedNorms),
         ageMs: now - item.sentAt,
+        accepted: localPendingWasAccepted(item),
       })
     );
   });
@@ -3093,6 +3111,7 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
         reflected: tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text)),
         queued: isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms),
         ageMs: nowMs - lp.sentAt,
+        accepted: localPendingWasAccepted(lp),
       });
       if (disposition !== 'settled') {
         const attachedInterrupt = pendingInterrupt?.kind;
@@ -7287,6 +7306,13 @@ async function sendPrompt(immediate = false) {
       });
       // If the daemon queued this prompt (e.g., turn started right before send arrived),
       // drop the optimistic chat bubble immediately so it only lives in Queued (N).
+      // Remember which command carried this prompt. Once the daemon acks it, `SyncEngine` drops
+      // the entry from the outbox, and that absence is what tells us the prompt was accepted —
+      // so a slow transcript echo can no longer be mistaken for a message that never arrived.
+      const carried = localPendingPrompts[targetId]?.find((lp) => lp.id === localId);
+      if (carried) {
+        carried.commandId = promptRes?.command?.command_id;
+      }
       const serverResult = (promptRes as { result?: { queued?: boolean; items?: QueuedPromptItem[] } } | undefined)?.result;
       if (serverResult?.queued) {
         if (localPendingPrompts[targetId]) {
