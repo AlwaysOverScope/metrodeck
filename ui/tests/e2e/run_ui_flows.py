@@ -2866,7 +2866,7 @@ def test_32_specflow_coordinator_queue_and_deltas(page: Page, h: FlowHarness) ->
 
     # 4. Return to QueueSpecA and type a new mid-run edit -> stays unclaimed until explicitly claimed
     page.locator(".sf-sidebar").get_by_role("button", name="QueueSpecA").first.click()
-    page.get_by_role("tab", name="Spec").first.click()
+    page.locator(".sf-view-toggle").get_by_role("tab", name="Note").first.click()
     doc = page.locator(".ae-ed-doc").first
     expect(doc).to_be_visible(timeout=5_000)
     page.wait_for_timeout(300)
