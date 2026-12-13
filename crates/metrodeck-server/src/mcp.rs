@@ -302,17 +302,17 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a message or prompt directly into another session's live terminal (Clawtree-style direct typing). Use this to delegate tasks as a Project Orchestrator or communicate/coordinate with sibling sessions in the same project.",
+            "description": "Send a message or prompt directly into another MetroDeck session's live terminal (Clawtree-style direct typing). Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Incoming messages include the sender's canonical `id=<entity_id>` — pass that `entity_id` as `target` to reply reliably even if a session is renamed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Target session name, entity_id, or unique substring (from list_sessions)."
+                        "description": "Target session `entity_id` (preferred — shown as `id=<entity_id>` in `[From ...]` headers and `list_sessions`), session name, or unique substring."
                     },
                     "message": {
                         "type": "string",
-                        "description": "The message or prompt to type directly into the target session."
+                        "description": "The message or prompt to deliver into the target session."
                     },
                     "project_id": {
                         "type": "string",
@@ -324,7 +324,7 @@ pub fn mcp_tool_definitions() -> Value {
                     },
                     "raw": {
                         "type": "boolean",
-                        "description": "If true, deliver the message text verbatim without a sender header."
+                        "description": "If true, deliver the message text verbatim without a sender header or reply hint."
                     }
                 },
                 "required": ["target", "message"]
@@ -1307,21 +1307,89 @@ fn format_outgoing_message(
     raw: bool,
     sender_name: Option<&str>,
     sender_role: Option<&str>,
+    sender_id: Option<&str>,
+    sender_project_id: Option<&str>,
+    target_project_id: Option<&str>,
     message: &str,
 ) -> String {
     if raw {
         return message.to_string();
     }
-    if let Some(name) = sender_name.map(str::trim).filter(|s| !s.is_empty()) {
-        let role_tag = sender_role
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|r| format!(" ({r})"))
-            .unwrap_or_default();
-        format!("[From {name}{role_tag}]: {message}")
-    } else {
-        message.to_string()
+    let clean_name = sender_name.map(str::trim).filter(|s| !s.is_empty());
+    let clean_id = sender_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_role = sender_role.map(str::trim).filter(|s| !s.is_empty());
+    let cross_project = match (
+        sender_project_id.map(str::trim).filter(|s| !s.is_empty()),
+        target_project_id.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(sp), Some(tp)) if sp != tp => Some(sp),
+        _ => None,
+    };
+
+    let Some(display_name) = clean_name.or(clean_id) else {
+        return message.to_string();
+    };
+
+    let mut paren_parts: Vec<String> = Vec::new();
+    if let Some(role) = clean_role {
+        paren_parts.push(role.to_string());
     }
+    if let Some(id) = clean_id {
+        paren_parts.push(format!("id={id}"));
+    }
+    if let Some(sp) = cross_project {
+        paren_parts.push(format!("project={sp}"));
+    }
+    let meta_tag = if paren_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", paren_parts.join(", "))
+    };
+
+    let mut formatted = format!("[From {display_name}{meta_tag}]: {message}");
+    if let Some(id) = clean_id {
+        if let Some(sp) = cross_project {
+            formatted.push_str(&format!(
+                "\n\n[Reply via MetroDeck MCP `send_message` with target=\"{id}\" and project_id=\"{sp}\"]"
+            ));
+        } else {
+            formatted.push_str(&format!(
+                "\n\n[Reply via MetroDeck MCP `send_message` with target=\"{id}\"]"
+            ));
+        }
+    }
+    formatted
+}
+
+fn extract_target_arg(args: &Value) -> String {
+    for key in [
+        "target",
+        "target_entity_id",
+        "to_session",
+        "session_id",
+        "entity_id",
+        "recipient",
+        "to",
+    ] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_message_arg<'a>(args: &'a Value) -> &'a str {
+    for key in ["message", "prompt", "text", "body"] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1588,33 +1656,57 @@ async fn execute_mcp_tool_direct(
     match tool_name {
         "list_sessions" => match resolve_pid() {
             Ok(pid) => match list_project_orchestrator_sessions(state, &pid).await {
-                Ok(sessions) => mcp_tool_ok(json!({
-                    "project_id": pid,
-                    "self_agent_id": ctx.agent_id,
-                    "self_role": ctx.agent_role,
-                    "sessions": sessions,
-                })),
+                Ok(sessions) => {
+                    let live_self = ctx
+                        .agent_id
+                        .as_deref()
+                        .and_then(|id| state.store.get_agent_session(id).ok());
+                    let self_name = live_self
+                        .as_ref()
+                        .map(|s| s.name.clone())
+                        .or_else(|| ctx.agent_name.clone());
+                    mcp_tool_ok(json!({
+                        "project_id": pid,
+                        "self_agent_id": ctx.agent_id,
+                        "self_name": self_name,
+                        "self_role": live_self.as_ref().map(|s| s.role.clone()).or_else(|| ctx.agent_role.clone()),
+                        "sessions": sessions,
+                    }))
+                }
                 Err(e) => mcp_tool_err(e),
             },
             Err(e) => mcp_tool_err(e),
         },
         "send_message" => match resolve_pid() {
             Ok(pid) => {
-                let target = args
-                    .get("target")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let raw_msg = args
-                    .get("message")
-                    .or_else(|| args.get("prompt"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let target = extract_target_arg(args);
+                let raw_msg = extract_message_arg(args);
                 let raw_flag = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                // Resolve sender's live metadata from SQLite so renamed sessions never send a stale
+                // spawn-time name and always include their canonical `entity_id` for replies.
+                let live_sender = ctx
+                    .agent_id
+                    .as_deref()
+                    .and_then(|id| state.store.get_agent_session(id).ok());
+                let sender_name = live_sender
+                    .as_ref()
+                    .map(|s| s.name.as_str())
+                    .or(ctx.agent_name.as_deref());
+                let sender_role = live_sender
+                    .as_ref()
+                    .map(|s| s.role.as_str())
+                    .or(ctx.agent_role.as_deref());
+                let sender_project_id = live_sender
+                    .as_ref()
+                    .and_then(|s| s.project_id.as_deref())
+                    .or(ctx.project_id.as_deref());
                 let prompt = format_outgoing_message(
                     raw_flag,
-                    ctx.agent_name.as_deref(),
-                    ctx.agent_role.as_deref(),
+                    sender_name,
+                    sender_role,
+                    ctx.agent_id.as_deref(),
+                    sender_project_id,
+                    Some(pid.as_str()),
                     raw_msg,
                 );
                 let req = OrchestratorSendRequest {
@@ -1625,12 +1717,9 @@ async fn execute_mcp_tool_direct(
                         .get("note_path")
                         .and_then(|v| v.as_str())
                         .map(String::from),
-                    // Peer sessions are allowed to message the orchestrator back; orchestrators cannot self-loop unless explicit.
-                    allow_orchestrator_target: !ctx
-                        .agent_role
-                        .as_deref()
-                        .map(crate::orchestrator::is_orchestrator_role)
-                        .unwrap_or(false),
+                    // Distinct sessions (including peer workers and other orchestrators/coordinators)
+                    // can always message/reply to each other; self-loops remain blocked by default.
+                    allow_orchestrator_target: true,
                 };
                 match orchestrator_send_to_session(state, &pid, req).await {
                     Ok((val, _)) => mcp_tool_ok(val),
@@ -1641,13 +1730,13 @@ async fn execute_mcp_tool_direct(
         },
         "peek_session" => match resolve_pid() {
             Ok(pid) => {
-                let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                let target = extract_target_arg(args);
                 let lines = args
                     .get("lines")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize)
                     .unwrap_or(40);
-                match orchestrator_peek_session(state, &pid, target, lines).await {
+                match orchestrator_peek_session(state, &pid, &target, lines).await {
                     Ok(val) => mcp_tool_ok(val),
                     Err(e) => mcp_tool_err(e),
                 }
@@ -5275,5 +5364,59 @@ mod tests {
             .any(|p| p["id"] == pid && p["name"] == "SpecFlow Sandbox"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_outgoing_message_includes_canonical_id_and_reply_hint_and_extract_aliases() {
+        let same_proj = format_outgoing_message(
+            false,
+            Some("DC Claude A"),
+            Some("worker"),
+            Some("panascais-data-cente-1-cccd840b"),
+            Some("proj-1"),
+            Some("proj-1"),
+            "Check the router",
+        );
+        assert_eq!(
+            same_proj,
+            "[From DC Claude A (worker, id=panascais-data-cente-1-cccd840b)]: Check the router\n\n[Reply via MetroDeck MCP `send_message` with target=\"panascais-data-cente-1-cccd840b\"]"
+        );
+
+        let cross_proj = format_outgoing_message(
+            false,
+            Some("Global Orch"),
+            Some("global_orchestrator"),
+            Some("orch-global-1"),
+            Some("proj-alpha"),
+            Some("proj-beta"),
+            "Status update?",
+        );
+        assert!(cross_proj.contains("id=orch-global-1, project=proj-alpha"));
+        assert!(cross_proj.contains("target=\"orch-global-1\" and project_id=\"proj-alpha\""));
+
+        let verbatim = format_outgoing_message(
+            true,
+            Some("DC Claude A"),
+            Some("worker"),
+            Some("panascais-data-cente-1-cccd840b"),
+            Some("proj-1"),
+            Some("proj-1"),
+            "raw text",
+        );
+        assert_eq!(verbatim, "raw text");
+
+        assert_eq!(
+            extract_target_arg(&json!({ "target_entity_id": "agt-123" })),
+            "agt-123"
+        );
+        assert_eq!(
+            extract_target_arg(&json!({ "recipient": "agt-456" })),
+            "agt-456"
+        );
+        assert_eq!(
+            extract_target_arg(&json!({ "to_session": "agt-789" })),
+            "agt-789"
+        );
+        assert_eq!(extract_message_arg(&json!({ "text": "hello back" })), "hello back");
     }
 }
