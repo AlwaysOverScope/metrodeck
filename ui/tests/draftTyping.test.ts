@@ -4,10 +4,10 @@ import test from 'node:test';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '../src/utils/draftTyping.ts';
 
 /**
- * The shimmering ellipsis that marks a draft as being typed right now.
+ * The shimmer that marks a draft as being typed right now.
  *
- * Small enough to be obvious and still has one case worth pinning: it annotates the `Draft:` line,
- * so it must never outlive the draft it is attached to.
+ * Small enough to be obvious and still has one case worth pinning: it marks the `Draft:` line, so
+ * it must never outlive the draft it is attached to.
  */
 
 test('the session being typed into shows it', () => {
@@ -27,8 +27,8 @@ test('nobody typing shows nothing', () => {
 });
 
 test('an empty draft never shimmers, even mid-keystroke', () => {
-  // Deleting the last character is still a keystroke. Without this the row would drop its draft
-  // text and keep a shimmering ellipsis attached to nothing.
+  // Deleting the last character is still a keystroke. Without this the row would be left
+  // shimmering a line with nothing on it.
   assert.equal(draftTypingVisible('agent:a', 'agent:a', false), false);
 });
 

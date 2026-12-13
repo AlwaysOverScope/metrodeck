@@ -1,14 +1,18 @@
 /**
- * The "still typing" ellipsis on a session's draft line in the rail.
+ * Whether a session's draft line in the rail is being typed into right now.
  *
  * The rail's second line already shows `Draft: <text>` for any session holding an unsent prompt.
  * What it did not show is that the draft is *live* — that what you are typing is being captured
- * for that session rather than going nowhere. A shimmering ellipsis while keystrokes land says so
- * without adding a word to a line that is already truncated.
+ * for that session rather than going nowhere. The draft text shimmers while keystrokes land,
+ * which says so without adding anything to a line that is already truncated.
+ *
+ * It shimmers the text rather than a trailing ellipsis of its own: the preview is truncated with
+ * `text-overflow: ellipsis`, so an appended one sat right beside the truncation mark and read as
+ * a doubled `… …`.
  */
 
 /**
- * How long after the last keystroke the ellipsis keeps shimmering.
+ * How long after the last keystroke the draft keeps shimmering.
  *
  * Long enough to span a pause for thought mid-sentence, short enough that it reads as "now"
  * rather than as a state the row is stuck in.
@@ -16,12 +20,11 @@
 export const DRAFT_TYPING_IDLE_MS = 1100;
 
 /**
- * Whether a given session row should show the typing ellipsis.
+ * Whether a given session row should shimmer its draft text.
  *
- * Two conditions, and the second is the one that is easy to miss: the ellipsis annotates the
- * `Draft:` line, so it must not appear on a row that has no draft line to annotate. Deleting the
- * last character of a draft is still a keystroke, and without this the row would drop its draft
- * text and keep a shimmering ellipsis attached to nothing.
+ * Two conditions, and the second is the one that is easy to miss: the shimmer marks the `Draft:`
+ * line, so it means nothing on a row that has no draft. Deleting the last character of a draft is
+ * still a keystroke, and without this the row would be shimmering an empty line.
  */
 export function draftTypingVisible(
   typingKey: string | null | undefined,
