@@ -30,6 +30,7 @@ pub mod vscode;
 pub mod code_review;
 pub mod extensions;
 pub mod git;
+pub mod git_signing;
 pub mod notes;
 pub mod project_fs;
 pub mod self_host;

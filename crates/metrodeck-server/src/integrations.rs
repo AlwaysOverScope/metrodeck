@@ -507,7 +507,11 @@ impl IntegrationManager {
         self.credentials_dir.join(safe)
     }
 
-    fn ensure_profile_layout(&self, integration_id: &str) -> Result<PathBuf, String> {
+    /// Create (and harden) an integration's private profile tree, returning its root.
+    ///
+    /// `pub(crate)` so commit signing can place a key beside the account's own gitconfig using
+    /// the same guarded directory creation as the credential bundle.
+    pub(crate) fn ensure_profile_layout(&self, integration_id: &str) -> Result<PathBuf, String> {
         let root = self.profile_dir(integration_id);
         for sub in [
             "",
