@@ -1091,6 +1091,15 @@ pub fn extract_pane_delta(before: &str, after: &str, prompt: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_missing_on_its_peer_is_reported_as_ended_not_a_gateway_fault() {
+        let (code, body) = peer_ensure_error("not found: agent session metrodeck-1-b18ac450".into());
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert_eq!(body.0["ended"], true);
+        let (code, _) = peer_ensure_error("peer request timed out".into());
+        assert_eq!(code, StatusCode::BAD_GATEWAY);
+    }
+
     use super::*;
 
     #[test]
@@ -5133,6 +5142,18 @@ enum WsClientControl {
 }
 
 /// `POST /api/v1/agents/{id}/tmux/ensure`
+/// A peer that no longer has the session answers "not found": report that as 404 "session
+/// ended" so clients stop retrying, instead of a generic 502 that looks like a connection fault.
+fn peer_ensure_error(e: String) -> (StatusCode, Json<Value>) {
+    if e.to_ascii_lowercase().contains("not found: agent session") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "ended": true, "error": format!("session ended: {e}") })),
+        );
+    }
+    (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e })))
+}
+
 pub async fn api_tmux_ensure(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -5145,7 +5166,7 @@ pub async fn api_tmux_ensure(
             None,
         )
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
+        .map_err(peer_ensure_error)?;
         let peer_token =
             crate::peer_federation::resolve_peer_auth_token(&state, &peer, false).await;
         if let Some(obj) = val.as_object_mut() {
