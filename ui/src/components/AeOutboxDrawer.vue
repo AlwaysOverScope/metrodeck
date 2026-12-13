@@ -4,6 +4,8 @@ import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
+import type { OutboxEntry } from '@/types/protocol';
+import { formatOutboxOriginHost, isOutboxEntryStranded } from '@/utils/syncReconcile';
 import AeDrawer from './AeDrawer.vue';
 
 const app = useAppStore();
@@ -70,6 +72,14 @@ function statusPillClass(status: string) {
   if (status === 'ambiguous_retry') return 'ae-pill--violet';
   if (status === 'failed') return 'ae-pill--rose';
   return '';
+}
+
+function isStrandedEntry(entry: OutboxEntry): boolean {
+  return isOutboxEntryStranded(entry, settings.serverUrl);
+}
+
+function formatOrigin(origin?: string): string {
+  return formatOutboxOriginHost(origin) || 'another server';
 }
 </script>
 
@@ -189,6 +199,13 @@ function statusPillClass(status: string) {
             <span class="ae-pill" :class="statusPillClass(entry.status)">
               {{ entry.status.replace('_', ' ') }}
             </span>
+            <span
+              v-if="isStrandedEntry(entry)"
+              class="ae-pill ae-pill--amber"
+              :title="`Recorded for ${formatOrigin(entry.serverOrigin)} — will not auto-send to ${formatOrigin(settings.serverUrl)}`"
+            >
+              other server
+            </span>
             <span class="mono outbox-uuid" :title="entry.command.command_id">
               {{ entry.command.command_id.slice(0, 12) }}
             </span>
@@ -197,10 +214,15 @@ function statusPillClass(status: string) {
 
           <div class="outbox-item__summary">{{ entry.summary }}</div>
           <div class="outbox-item__sub mono">
-            {{ entry.command.action.type }} · attempts: {{ entry.attempts }}
+            {{ entry.command.action.type }} · attempts: {{ entry.attempts }}<template v-if="entry.serverOrigin"> · {{ formatOrigin(entry.serverOrigin) }}</template>
           </div>
 
-          <div v-if="entry.status === 'ambiguous_retry'" class="outbox-note">
+          <div v-if="isStrandedEntry(entry)" class="outbox-note outbox-note--stranded">
+            Recorded for <span class="mono">{{ formatOrigin(entry.serverOrigin) }}</span> (active endpoint is
+            <span class="mono">{{ formatOrigin(settings.serverUrl) }}</span>) — will not auto-send to this server.
+          </div>
+
+          <div v-else-if="entry.status === 'ambiguous_retry'" class="outbox-note">
             Idempotency key active — retrying safely without duplicate side effects.
           </div>
 
@@ -209,17 +231,54 @@ function statusPillClass(status: string) {
           </div>
 
           <div class="outbox-item__actions">
+            <template v-if="isStrandedEntry(entry)">
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm ae-btn--ghost"
+                @click="app.discardOutboxCommand(entry.command.command_id)"
+              >
+                Discard
+              </button>
+            </template>
             <button
-              v-if="entry.status === 'queued'"
+              v-else-if="entry.status === 'queued'"
               type="button"
               class="ae-btn ae-btn--sm ae-btn--ghost"
               @click="app.cancelQueuedCommand(entry.command.command_id)"
             >
               Cancel
             </button>
-            <span v-else-if="entry.status !== 'failed'" class="muted" style="font-size: 11px">
-              Transmitted — verifying server outcome
-            </span>
+            <template v-else-if="entry.status === 'ambiguous_retry'">
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm"
+                :disabled="reconnecting || app.syncState === 'syncing' || settings.simulatedOffline"
+                @click="handleDrawerReconnect"
+              >
+                Verify Now
+              </button>
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm ae-btn--ghost"
+                title="Remove from local outbox (command may have already reached the server)"
+                @click="app.discardOutboxCommand(entry.command.command_id)"
+              >
+                Discard
+              </button>
+            </template>
+            <template v-else-if="entry.status === 'in_flight'">
+              <span class="muted" style="font-size: 11px">
+                Transmitted — verifying server outcome
+              </span>
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm ae-btn--ghost"
+                title="Remove from local outbox (command may have already reached the server)"
+                @click="app.discardOutboxCommand(entry.command.command_id)"
+              >
+                Discard
+              </button>
+            </template>
             <template v-else>
               <button
                 type="button"
@@ -485,6 +544,11 @@ function statusPillClass(status: string) {
   background: var(--ae-violet-bg);
   border-radius: 6px;
   padding: 6px 9px;
+}
+
+.outbox-note--stranded {
+  color: var(--ae-amber-fg);
+  background: var(--ae-amber-bg);
 }
 
 .outbox-error {
