@@ -309,8 +309,25 @@ async function handleVisibilityOrOnlineSync() {
     if (!settings.simulatedOffline) {
       app.handleForegroundResume();
       void app.refreshAll(true);
+      scheduleWakeFollowUpRefreshes();
     }
   }
+}
+
+// Right after waking from sleep, Wi-Fi and Tailscale take a few seconds to reconnect, so the
+// first refresh can come back without remote sessions. Without polling the list would then stay
+// that way until something else changed, so refresh again a few times while the network settles.
+const WAKE_FOLLOW_UP_DELAYS_MS = [4000, 12000, 30000];
+let wakeFollowUpTimers: ReturnType<typeof setTimeout>[] = [];
+function scheduleWakeFollowUpRefreshes() {
+  wakeFollowUpTimers.forEach(clearTimeout);
+  wakeFollowUpTimers = WAKE_FOLLOW_UP_DELAYS_MS.map((delay) =>
+    setTimeout(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (settings.simulatedOffline) return;
+      void app.refreshAll(true);
+    }, delay)
+  );
 }
 
 function handleWindowFocusSync() {
@@ -1187,6 +1204,7 @@ onBeforeUnmount(() => {
   unlistenCoreStatus?.();
   window.removeEventListener('resize', handleResize);
   window.removeEventListener('keydown', handleGlobalZoomKeydown, true);
+  wakeFollowUpTimers.forEach(clearTimeout);
   window.removeEventListener('online', handleVisibilityOrOnlineSync);
   window.removeEventListener('focus', handleWindowFocusSync);
   window.removeEventListener('ae-ime-visibility', handleNativeImeVisibility);
