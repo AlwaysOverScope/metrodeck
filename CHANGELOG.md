@@ -1,5 +1,14 @@
 # Changelog
 
+## [v0.2.32] - 2026-12-13
+
+### Fixes
+
+- **sessions, ui**: Stopped discarding prompts that repeat a recent message (#176), wired the send path to read the server's actual response (#174), and surfaced stranded outbox entries with aborted `in_flight` recovery and `ambiguous_retry` discard (#173).
+- **mcp, orchestrator**: Included live sender `entity_id` and MCP reply hints so agents can reliably reply back (#175), and named available sessions when a target cannot be resolved (#169).
+- **tmux**: Trusted every workspace directory passed to AGY rather than only `cwd` (#171).
+- **collab, infra**: Published all Tailscale and LAN `daemon_endpoints` on explicit self infra records and clarified LAN OIDC errors (#172).
+
 ## [v0.2.31] - 2026-12-13
 
 ### Features
