@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  ACCEPTED_PROMPT_GRACE_MS,
   PENDING_PROMPT_GRACE_MS,
   pendingPromptDisposition,
   shouldKeepPendingPrompt,
@@ -82,5 +83,75 @@ test('the grace period is long enough to not cry wolf', () => {
   assert.ok(
     PENDING_PROMPT_GRACE_MS >= 5_000,
     `${PENDING_PROMPT_GRACE_MS}ms would flag healthy sends`
+  );
+});
+
+/**
+ * Acceptance vs. echo.
+ *
+ * The badge was telling readers their delivered messages had never been acknowledged. A session
+ * whose child had exited cold-started on the prompt and took 13s to produce its first frame — the
+ * daemon had the prompt the whole time and the agent answered it, but the transcript echo lost its
+ * race with the 15s window. Acceptance is a separate fact from visibility, so it gets its own input.
+ */
+const ACCEPTED: PendingPromptInput = { ...JUST_SENT, accepted: true };
+
+test('an accepted prompt is not called unacknowledged just because the echo is slow', () => {
+  // The reported bug: 13s cold start, 15s window, message delivered and answered.
+  const coldStart = { ...ACCEPTED, ageMs: 13_000 };
+  assert.equal(pendingPromptDisposition(coldStart), 'pending');
+  // And well past the old window, which is where it used to flip.
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, ageMs: PENDING_PROMPT_GRACE_MS + 1 }),
+    'pending',
+    'the daemon has it; nothing is lost yet'
+  );
+});
+
+test('an unaccepted prompt still escalates on the short window', () => {
+  // Nothing took responsibility for this one, so the original behaviour must be untouched.
+  assert.equal(
+    pendingPromptDisposition({ ...JUST_SENT, ageMs: PENDING_PROMPT_GRACE_MS + 1 }),
+    'unconfirmed'
+  );
+});
+
+test('acceptance is not delivery — an accepted prompt escalates eventually', () => {
+  // A prompt can be acked and then dropped below (pasted into a TUI that was mid-execution), so
+  // acceptance must buy time rather than silence.
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, ageMs: ACCEPTED_PROMPT_GRACE_MS + 1 }),
+    'unconfirmed'
+  );
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, ageMs: ACCEPTED_PROMPT_GRACE_MS }),
+    'pending',
+    'the boundary itself is still pending'
+  );
+});
+
+test('a durable record settles an accepted prompt at any age', () => {
+  const ancient = { ...ACCEPTED, ageMs: 10 * ACCEPTED_PROMPT_GRACE_MS };
+  assert.equal(pendingPromptDisposition({ ...ancient, reflected: true }), 'settled');
+  assert.equal(pendingPromptDisposition({ ...ancient, queued: true }), 'settled');
+});
+
+test('an explicit graceMs still wins over the accepted window', () => {
+  // Callers that know better keep control; otherwise this would be two knobs fighting.
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, ageMs: 3000, graceMs: 1000 }),
+    'unconfirmed'
+  );
+});
+
+test('the accepted window covers a cold agent start with room to spare', () => {
+  // 13s measured on a real cold start; the window should not be a near-miss away from it.
+  assert.ok(
+    ACCEPTED_PROMPT_GRACE_MS >= 60_000,
+    `${ACCEPTED_PROMPT_GRACE_MS}ms is too tight for a cold start plus a poll interval`
+  );
+  assert.ok(
+    ACCEPTED_PROMPT_GRACE_MS > PENDING_PROMPT_GRACE_MS,
+    'acceptance must buy more time, not less'
   );
 });
