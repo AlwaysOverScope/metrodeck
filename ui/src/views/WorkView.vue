@@ -58,6 +58,10 @@ import { resizeTextareaToContent } from '@/utils/composerResize';
 import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
 import {
+  pendingPromptDisposition,
+  shouldKeepPendingPrompt,
+} from '@/utils/pendingPromptLifecycle';
+import {
   transcriptLoadLabel,
   transcriptLoadState,
   transcriptShowsSkeleton,
@@ -2174,23 +2178,31 @@ function isPendingPromptReflected(pendingText: string, transcriptUserText: strin
   return false;
 }
 
+/**
+ * Drop the local copies of prompts that now exist somewhere durable.
+ *
+ * Age deliberately does not drop anything. It used to — any item older than 15s was swept
+ * whether or not it had been reflected — which deleted the only copy of a message that never
+ * landed, silently. An unacknowledged prompt is now kept and labelled instead; see
+ * `pendingPromptLifecycle`.
+ */
 function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[]) {
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
   const now = Date.now();
   const queuedNorms = buildQueuedPromptNormSet(app.agentQueues[agentId] ?? []);
-  const remaining: LocalPendingPrompt[] = [];
-  for (const item of list) {
-    if (now - item.sentAt > 15000) continue;
-    if (isLocalPendingRepresentedInQueue(item.text, queuedNorms)) continue;
+  const remaining = list.filter((item) => {
     const tailUsers = echoCandidatesForPendingPrompt(messages, {
       afterServerTs: item.afterServerTs,
     });
-    const reflected = tailUsers.some((u) => isPendingPromptReflected(item.text, u.text));
-    if (!reflected) {
-      remaining.push(item);
-    }
-  }
+    return shouldKeepPendingPrompt(
+      pendingPromptDisposition({
+        reflected: tailUsers.some((u) => isPendingPromptReflected(item.text, u.text)),
+        queued: isLocalPendingRepresentedInQueue(item.text, queuedNorms),
+        ageMs: now - item.sentAt,
+      })
+    );
+  });
   if (remaining.length !== list.length) {
     localPendingPrompts[agentId] = remaining;
   }
@@ -3023,6 +3035,8 @@ interface CorrelatedTurnItem {
   queued?: boolean;
   images?: string[];
   interruptedKind?: InterruptKind;
+  /** A sent prompt the agent has still not acknowledged. Work view only. */
+  unconfirmed?: boolean;
   specialMessage?: SpecialChatMessage;
   systemNotice?: string;
 }
@@ -3063,15 +3077,17 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   const entityId = activeSession.value?.entityId;
   const localList = entityId ? localPendingPrompts[entityId] ?? [] : [];
   if (localList.length > 0) {
+    const nowMs = Date.now();
     for (const lp of localList) {
-      if (isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms)) {
-        continue;
-      }
       const tailUsers = echoCandidatesForPendingPrompt(displayMessages.value, {
         afterServerTs: lp.afterServerTs,
       });
-      const reflected = tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text));
-      if (!reflected) {
+      const disposition = pendingPromptDisposition({
+        reflected: tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text)),
+        queued: isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms),
+        ageMs: nowMs - lp.sentAt,
+      });
+      if (disposition !== 'settled') {
         const attachedInterrupt = pendingInterrupt?.kind;
         pendingInterrupt = null;
         items.push({
@@ -3084,6 +3100,9 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           created_at: lp.createdAt,
           queued: false,
           interruptedKind: attachedInterrupt,
+          // Kept on screen rather than swept, so the marker is what tells the reader the agent
+          // never acknowledged it — and that the text is still theirs to resend.
+          unconfirmed: disposition === 'unconfirmed',
         });
       }
     }
