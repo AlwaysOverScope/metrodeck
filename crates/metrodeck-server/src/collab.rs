@@ -2383,6 +2383,28 @@ async fn resolve_peer_ws_ticket_bearer(
     pairing_token
 }
 
+fn format_missing_peer_token_error(
+    oidc_transport_verified: bool,
+    has_google: bool,
+    has_oidc_jwt: bool,
+    host: &str,
+    target_name: &str,
+) -> String {
+    if !oidc_transport_verified && (has_google || has_oidc_jwt) {
+        format!(
+            "Google sign-in cannot be sent over plaintext LAN ({host}) — enable Tailscale or use HTTPS / a pairing token for '{target_name}'"
+        )
+    } else if has_google && !has_oidc_jwt {
+        format!(
+            "Google account is linked, but has no OIDC ID token on this daemon — re-link Google in Account settings to join '{target_name}'"
+        )
+    } else {
+        format!(
+            "Sign in with Google on this daemon (or add a pairing token for '{target_name}') to join live collab"
+        )
+    }
+}
+
 /// `POST /api/v1/collab/peer-ws-ticket` — Broker a short-lived (30s) single-use collab WebSocket
 /// ticket from a registered same-account peer / Homelab hub using this local daemon's vaulted
 /// OIDC ID token or pairing token, so standalone Desktop Core clients can attach to a remote
@@ -2542,9 +2564,14 @@ pub async fn api_collab_peer_ws_ticket(
 
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             let msg = if token.is_none() {
-                format!(
-                    "Sign in with Google on this daemon (or add a pairing token for '{}') to join live collab",
-                    target.name
+                let has_google = crate::account_sync::has_linked_google_account(&state);
+                let has_oidc_jwt = crate::account_sync::load_oidc_id_token(&state).is_some();
+                format_missing_peer_token_error(
+                    oidc_transport_verified,
+                    has_google,
+                    has_oidc_jwt,
+                    parsed.host_str().unwrap_or("LAN"),
+                    &target.name,
                 )
             } else {
                 peer_err.unwrap_or_else(|| {
@@ -4599,5 +4626,19 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_peer_token_error_explains_plaintext_lan_vs_missing_google_signin() {
+        let lan_msg = format_missing_peer_token_error(false, true, true, "192.168.50.95", "homelab");
+        assert!(lan_msg.contains("plaintext LAN (192.168.50.95)"));
+        assert!(lan_msg.contains("Tailscale"));
+
+        let no_jwt_msg = format_missing_peer_token_error(true, true, false, "100.70.189.55", "homelab");
+        assert!(no_jwt_msg.contains("no OIDC ID token"));
+
+        let signed_out_msg =
+            format_missing_peer_token_error(true, false, false, "100.70.189.55", "homelab");
+        assert!(signed_out_msg.contains("Sign in with Google"));
     }
 }
