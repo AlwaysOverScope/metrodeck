@@ -3011,6 +3011,20 @@ def test_33_two_client_live_collab_draft_sync(page: Page, h: FlowHarness) -> Non
         # Peer presence strip should appear above the composer on Client A
         expect(page.locator(".t3-collab-strip").first).to_be_visible(timeout=8_000)
 
+        # 1b. Account dropdown pill should live-update to show "2" signed-in collab devices
+        #     and opening the dropdown should list both connected clients for human verification.
+        collab_count_badge = page.get_by_test_id("account-collab-count")
+        expect(collab_count_badge).to_be_visible(timeout=8_000)
+        expect(collab_count_badge).to_have_text("2", timeout=8_000)
+
+        page.locator(".account-pill").first.click()
+        expect(page.get_by_test_id("account-collab-section")).to_be_visible(timeout=5_000)
+        expect(page.get_by_test_id("account-popover-collab-count")).to_contain_text("2 live", timeout=5_000)
+        expect(page.get_by_test_id("account-collab-device-row")).to_have_count(2, timeout=5_000)
+        expect(page.get_by_test_id("account-collab-devices")).to_contain_text("This device", timeout=5_000)
+        page.keyboard.press("Escape")
+        expect(page.get_by_test_id("account-collab-section")).to_be_hidden(timeout=5_000)
+
         # 2. PC -> MBP: multiple debounced typing bursts on Client A mirror live into Client B
         composer_a.click()
         composer_a.fill("Half-typed prompt ")
@@ -3045,6 +3059,10 @@ def test_33_two_client_live_collab_draft_sync(page: Page, h: FlowHarness) -> Non
         composer_b.click()
         composer_b.fill("Fresh draft typed after MBP reload")
         expect(composer_a).to_have_value("Fresh draft typed after MBP reload", timeout=8_000)
+
+        # 5. Closing Client B drops Client A's account collab count badge live back to "1"
+        context_b.close()
+        expect(page.get_by_test_id("account-collab-count")).to_have_text("1", timeout=8_000)
 
         assert not page_b_errors, f"[collab_client_b] Uncaught page errors: {page_b_errors}"
         assert not page_b_console_errors, f"[collab_client_b] Console errors: {page_b_console_errors}"
