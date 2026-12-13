@@ -21,6 +21,22 @@
 /** How long a prompt may go unacknowledged before the bubble says so. */
 export const PENDING_PROMPT_GRACE_MS = 15_000;
 
+/**
+ * The same, once the daemon has acked the command that carried the prompt.
+ *
+ * "Did the daemon take this?" and "is the durable copy visible yet?" are different questions, and
+ * the transcript echo only answers the second. A session whose child has exited cold-starts on the
+ * next prompt — spawn, load the MCP config, resume the transcript — measured at 13s before the
+ * first frame on a real session, against this 15s window. The echo loses that race and the reader
+ * is told a message that was delivered and answered had never been acknowledged.
+ *
+ * So an acked command gets a much longer leash: it is demonstrably not lost, only not echoed yet.
+ * It still escalates eventually, because acceptance is not delivery — a prompt can be acked and
+ * then dropped further down (pasted into a TUI that was mid-execution, say), which is exactly the
+ * case worth surfacing.
+ */
+export const ACCEPTED_PROMPT_GRACE_MS = 120_000;
+
 export type PendingPromptDisposition =
   /** Represented somewhere durable. The local copy has done its job and can go. */
   | 'settled'
@@ -36,6 +52,11 @@ export interface PendingPromptInput {
   queued: boolean;
   /** How long since it was sent, in ms. */
   ageMs: number;
+  /**
+   * The daemon acked the command carrying this prompt, so it is not lost — whatever the echo says.
+   * Distinct from `reflected`/`queued`, which are about a durable copy being *visible*.
+   */
+  accepted?: boolean;
   graceMs?: number;
 }
 
@@ -44,7 +65,8 @@ export function pendingPromptDisposition(input: PendingPromptInput): PendingProm
   // good reason to forget the local copy.
   if (input.reflected || input.queued) return 'settled';
 
-  const grace = input.graceMs ?? PENDING_PROMPT_GRACE_MS;
+  const grace =
+    input.graceMs ?? (input.accepted ? ACCEPTED_PROMPT_GRACE_MS : PENDING_PROMPT_GRACE_MS);
   // A non-finite age comes from a clock that moved under us (suspend, NTP step). Treat it as
   // fresh: being told "unconfirmed" about a message that is fine is a smaller harm than the
   // reverse, and the next refresh will settle it properly.
