@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import type {
   CollabActor,
   CollabConfig,
@@ -11,7 +11,7 @@ import type {
   UpdateCollabConfigRequest,
 } from '@/types/protocol';
 import { AeApiClient, ApiHttpError } from '@/services/api';
-import { isAndroidNativeApp } from '@/services/androidBridge';
+import { getAndroidDeviceInfo, isAndroidNativeApp } from '@/services/androidBridge';
 import {
   RealtimeCollabClient,
   type CollabConnectionState,
@@ -32,6 +32,11 @@ import {
   electAutoCollabHub,
   type AutoCollabElectionResult,
 } from '@/utils/collabAutoPeer';
+import {
+  buildCollabDeviceList,
+  detectClientDeviceName,
+  formatCollabHubHost,
+} from '@/utils/collabDevices';
 import { useAppStore } from './app';
 import { useSettingsStore } from './settings';
 
@@ -65,9 +70,23 @@ export const useCollabStore = defineStore('collab', () => {
   const daemonConfig = ref<CollabConfig | null>(null);
   const daemonStatus = ref<CollabStatusResponse | null>(null);
   const connectedPeers = ref<number>(0);
+  const scopePeers = ref<CollabActor[]>([]);
+  const activeHubUrl = ref<string | null>(null);
   const lastError = ref<string | null>(null);
   const electedHub = ref<AutoCollabElectionResult | null>(null);
   const probingAutoPeer = ref<boolean>(false);
+
+  const collabDeviceSummary = computed(() =>
+    buildCollabDeviceList({
+      peers: scopePeers.value,
+      selfActor: selfActor.value,
+      selfClientId: settings.clientId,
+      connectionState: connectionState.value,
+      connectedPeers: connectedPeers.value,
+    })
+  );
+
+  const activeHubHost = computed(() => formatCollabHubHost(activeHubUrl.value));
 
   const roomPeers = ref<Record<string, CollabPresenceEntry[]>>({});
   const roomDrafts = ref<Record<string, Record<string, CollabDraftState>>>({});
@@ -84,16 +103,16 @@ export const useCollabStore = defineStore('collab', () => {
   }));
 
   function detectDeviceName(): string {
-    const tsHost = app.localInfra?.tailscale?.dns_name?.split('.')[0]?.trim();
-    if (tsHost) return tsHost;
-    if (isAndroidNativeApp()) return 'Android';
-    if (typeof navigator !== 'undefined') {
-      const ua = navigator.userAgent || '';
-      if (/Macintosh|Mac OS/i.test(ua)) return 'Mac';
-      if (/Windows/i.test(ua)) return 'Windows PC';
-      if (/Linux/i.test(ua)) return 'Linux PC';
-    }
-    return isTauriRuntime() ? 'Desktop' : 'Browser';
+    const androidInfo = getAndroidDeviceInfo();
+    return detectClientDeviceName({
+      isLocalDaemon: isLocalhostUrl(settings.serverUrl),
+      tailscaleDnsName: app.localInfra?.tailscale?.dns_name ?? null,
+      androidManufacturer: androidInfo?.manufacturer ?? null,
+      androidModel: androidInfo?.model ?? null,
+      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : null,
+      isAndroid: isAndroidNativeApp(),
+      isTauri: isTauriRuntime(),
+    });
   }
 
   function detectPlatform(): 'desktop' | 'web' | 'android' {
@@ -460,10 +479,22 @@ export const useCollabStore = defineStore('collab', () => {
       if (typeof info?.connectedPeers === 'number') {
         connectedPeers.value = info.connectedPeers;
       }
+      if (Array.isArray(info?.scopePeers)) {
+        scopePeers.value = info.scopePeers;
+      }
+      if (info?.activeTargetUrl !== undefined) {
+        activeHubUrl.value = info.activeTargetUrl;
+      }
       lastError.value = info?.error ?? null;
       if (next === 'disabled' || next === 'offline' || next === 'unavailable') {
         clearRoomCaches();
+        scopePeers.value = [];
+        connectedPeers.value = 0;
       }
+    },
+    onScopePeers: ({ connectedPeers: count, peers }) => {
+      scopePeers.value = peers;
+      connectedPeers.value = count;
     },
     onRoomSnapshot: ({ roomId, peers, drafts, note }) => {
       roomPeers.value = { ...roomPeers.value, [roomId]: peers };
@@ -804,6 +835,43 @@ export const useCollabStore = defineStore('collab', () => {
     }
   }
 
+  /**
+   * Refresh live collab status from whichever hub is actively serving WebSocket collaboration
+   * (either the active daemon or an auto-elected remote peer). Keeps the Account dropdown's
+   * connected devices list accurate even when connected to an older daemon without `scope_peers`.
+   */
+  async function refreshActiveHubCollabStatus(): Promise<CollabStatusResponse | null> {
+    if (!settings.collabEnabled || isDeviceOffline()) return null;
+    if (settings.collabEndpointMode === 'relay') return null;
+    const remoteHub =
+      settings.collabEndpointMode === 'auto' && electedHub.value?.isRemotePeer
+        ? electedHub.value
+        : null;
+    try {
+      const hubApi = remoteHub
+        ? new AeApiClient(() => ({
+            baseUrl: remoteHub.targetUrl,
+            authToken: resolveAutoAuthToken(),
+          }))
+        : api;
+      const res = await hubApi.getCollabStatus();
+      if (!remoteHub) {
+        daemonStatus.value = res;
+        daemonConfig.value = res.config;
+      }
+      if (connectionState.value === 'connected') {
+        scope.value = res.scope;
+        if (Array.isArray(res.peers) && res.peers.length > 0) {
+          scopePeers.value = res.peers;
+          connectedPeers.value = Math.max(res.active_connections, res.peers.length);
+        }
+      }
+      return res;
+    } catch {
+      return null;
+    }
+  }
+
   async function saveDaemonCollabConfig(req: UpdateCollabConfigRequest) {
     const res = await api.updateCollabConfig(req);
     daemonConfig.value = res.config;
@@ -820,6 +888,10 @@ export const useCollabStore = defineStore('collab', () => {
     daemonConfig,
     daemonStatus,
     connectedPeers,
+    scopePeers,
+    activeHubUrl,
+    activeHubHost,
+    collabDeviceSummary,
     lastError,
     electedHub,
     probingAutoPeer,
@@ -843,6 +915,7 @@ export const useCollabStore = defineStore('collab', () => {
     getOtherPeersInRoom,
     getTeammateDraftsInRoom,
     refreshDaemonCollabStatus,
+    refreshActiveHubCollabStatus,
     saveDaemonCollabConfig,
   };
 });

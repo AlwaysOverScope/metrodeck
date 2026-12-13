@@ -510,47 +510,129 @@ fn broadcast_or_evict_locked(
     }
 }
 
+fn scope_peers_locked(inner: &HubInner, scope_key: &str) -> Vec<CollabActor> {
+    let mut peers: Vec<CollabActor> = inner
+        .connections
+        .values()
+        .filter(|c| c.scope.partition_key() == scope_key)
+        .map(|c| c.actor.clone())
+        .collect();
+    peers.sort_by(|a, b| {
+        a.device_name
+            .to_ascii_lowercase()
+            .cmp(&b.device_name.to_ascii_lowercase())
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.client_id.cmp(&b.client_id))
+    });
+    peers
+}
+
+fn broadcast_scope_peers_locked(
+    inner: &mut HubInner,
+    scope_key: &str,
+    exclude_conn_id: Option<&str>,
+) -> Vec<CollabActor> {
+    let peers = scope_peers_locked(inner, scope_key);
+    let recipients: Vec<String> = inner
+        .connections
+        .iter()
+        .filter(|(cid, c)| {
+            c.scope.partition_key() == scope_key && exclude_conn_id != Some(cid.as_str())
+        })
+        .map(|(cid, _)| cid.clone())
+        .collect();
+    if !recipients.is_empty() {
+        let frame = CollabServerFrame::ScopePeers {
+            connected_peers: peers.len(),
+            peers: peers.clone(),
+        };
+        broadcast_or_evict_locked(inner, recipients, frame);
+    }
+    peers
+}
+
 fn disconnect_connections_locked(
     inner: &mut HubInner,
     initial: Vec<(String, Option<(&'static str, String)>)>,
 ) {
     let mut queue: VecDeque<(String, Option<(&'static str, String)>)> = initial.into();
-    while let Some((conn_id, reason)) = queue.pop_front() {
-        let Some(mut conn) = inner.connections.remove(&conn_id) else {
-            continue;
-        };
-        if let Some((code, msg)) = reason {
-            let _ = conn.tx.try_send(CollabServerFrame::Error {
-                code: code.into(),
-                message: msg.clone(),
-            });
-            if let Some(kick_tx) = conn.kick_tx.take() {
-                let _ = kick_tx.send((code, msg));
+    let mut affected_scopes: HashSet<String> = HashSet::new();
+    loop {
+        while let Some((conn_id, reason)) = queue.pop_front() {
+            let Some(mut conn) = inner.connections.remove(&conn_id) else {
+                continue;
+            };
+            if let Some((code, msg)) = reason {
+                let _ = conn.tx.try_send(CollabServerFrame::Error {
+                    code: code.into(),
+                    message: msg.clone(),
+                });
+                if let Some(kick_tx) = conn.kick_tx.take() {
+                    let _ = kick_tx.send((code, msg));
+                }
+            }
+            drop(conn.tx);
+
+            let scope_key = conn.scope.partition_key();
+            affected_scopes.insert(scope_key.clone());
+            for room_id in conn.rooms {
+                let key = (scope_key.clone(), room_id.clone());
+                let recipients: Vec<String> = if let Some(room) = inner.rooms.get_mut(&key) {
+                    room.peers.remove(&conn_id);
+                    room.last_activity = Instant::now();
+                    room.peers.keys().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                if recipients.is_empty() {
+                    continue;
+                }
+                let left_frame = CollabServerFrame::PeerLeft {
+                    room_id,
+                    client_id: conn.actor.client_id.clone(),
+                    user_id: conn.actor.user_id.clone(),
+                };
+                for rid in recipients {
+                    if let Some(peer_conn) = inner.connections.get(&rid) {
+                        if peer_conn.tx.try_send(left_frame.clone()).is_err() {
+                            queue.push_back((
+                                rid,
+                                Some((
+                                    "slow_consumer",
+                                    "outbound frame queue full; disconnecting slow consumer".into(),
+                                )),
+                            ));
+                        }
+                    }
+                }
             }
         }
-        drop(conn.tx);
-
-        let scope_key = conn.scope.partition_key();
-        for room_id in conn.rooms {
-            let key = (scope_key.clone(), room_id.clone());
-            let recipients: Vec<String> = if let Some(room) = inner.rooms.get_mut(&key) {
-                room.peers.remove(&conn_id);
-                room.last_activity = Instant::now();
-                room.peers.keys().cloned().collect()
-            } else {
-                Vec::new()
-            };
+        if affected_scopes.is_empty() {
+            break;
+        }
+        let scopes_to_notify: Vec<String> = affected_scopes.drain().collect();
+        for scope_key in scopes_to_notify {
+            let peers = scope_peers_locked(inner, &scope_key);
+            let recipients: Vec<String> = inner
+                .connections
+                .iter()
+                .filter(|(_, c)| c.scope.partition_key() == scope_key)
+                .map(|(cid, _)| cid.clone())
+                .collect();
             if recipients.is_empty() {
                 continue;
             }
-            let left_frame = CollabServerFrame::PeerLeft {
-                room_id,
-                client_id: conn.actor.client_id.clone(),
-                user_id: conn.actor.user_id.clone(),
+            let scope_frame = CollabServerFrame::ScopePeers {
+                connected_peers: peers.len(),
+                peers,
             };
             for rid in recipients {
                 if let Some(peer_conn) = inner.connections.get(&rid) {
-                    if peer_conn.tx.try_send(left_frame.clone()).is_err() {
+                    if peer_conn.tx.try_send(scope_frame.clone()).is_err() {
                         queue.push_back((
                             rid,
                             Some((
@@ -561,6 +643,9 @@ fn disconnect_connections_locked(
                     }
                 }
             }
+        }
+        if queue.is_empty() {
+            break;
         }
     }
     prune_stale_rooms(inner);
@@ -870,6 +955,8 @@ impl CollabHub {
             None => return Err(("not_connected", "connection not registered".into())),
         };
 
+        let prev_scope_key = current_scope.partition_key();
+
         let req_org = requested_org_id
             .as_deref()
             .map(str::trim)
@@ -1042,11 +1129,11 @@ impl CollabHub {
             }
         }
 
-        let peer_count = inner
-            .connections
-            .values()
-            .filter(|c| c.scope.partition_key() == scope_key)
-            .count();
+        let peers = broadcast_scope_peers_locked(&mut inner, &scope_key, Some(conn_id));
+        if prev_scope_key != scope_key {
+            let _ = broadcast_scope_peers_locked(&mut inner, &prev_scope_key, None);
+        }
+        let peer_count = peers.len();
         Ok((scope, actor, peer_count))
     }
 
@@ -1723,15 +1810,15 @@ impl CollabHub {
         Ok(())
     }
 
+    pub fn scope_peers(&self, scope: &CollabScope) -> Vec<CollabActor> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        scope_peers_locked(&inner, &scope.partition_key())
+    }
+
     pub fn status_snapshot(&self, scope: &CollabScope) -> (usize, usize, Vec<CollabActor>) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let scope_key = scope.partition_key();
-        let peers: Vec<CollabActor> = inner
-            .connections
-            .values()
-            .filter(|c| c.scope.partition_key() == scope_key)
-            .map(|c| c.actor.clone())
-            .collect();
+        let peers = scope_peers_locked(&inner, &scope_key);
         let active_rooms = inner
             .rooms
             .iter()
@@ -2320,12 +2407,14 @@ async fn handle_collab_ws(
         }
     };
 
+    let initial_peers = state.collab.scope_peers(&initial_scope);
     let _ = tx.try_send(CollabServerFrame::Welcome {
         server_instance_id: state.collab.instance_id().to_string(),
         scope: initial_scope.clone(),
         actor: registered_actor,
         config: initial_cfg.clone(),
-        connected_peers: peer_count,
+        connected_peers: initial_peers.len().max(peer_count),
+        peers: initial_peers,
     });
 
     let mut send_task = tokio::spawn(async move {
@@ -2485,12 +2574,14 @@ async fn handle_collab_ws(
                                 ) {
                                     Ok((scope, actor, connected_peers)) => {
                                         hello_received = true;
+                                        let scope_peers = state.collab.scope_peers(&scope);
                                         if tx.try_send(CollabServerFrame::Welcome {
                                             server_instance_id: state.collab.instance_id().to_string(),
                                             scope,
                                             actor,
                                             config: cfg,
-                                            connected_peers,
+                                            connected_peers: scope_peers.len().max(connected_peers),
+                                            peers: scope_peers,
                                         }).is_err() {
                                             break;
                                         }
@@ -3849,6 +3940,117 @@ mod tests {
                 assert_eq!(draft.version, 8);
             }
             other => panic!("expected DraftBroadcast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scope_peers_broadcast_updates_on_hello_and_disconnect_and_isolates_tenants() {
+        let hub = CollabHub::new();
+        let scope_a = CollabScope::Personal {
+            profile_id: "acct_alpha".into(),
+        };
+        let scope_b = CollabScope::Personal {
+            profile_id: "acct_beta".into(),
+        };
+
+        let (tx_a, mut rx_a) = mpsc::channel(32);
+        let (tx_b, mut rx_b) = mpsc::channel(32);
+        let (tx_other, _rx_other) = mpsc::channel(32);
+
+        let (conn_a, _) = hub
+            .register_connection(
+                scope_a.clone(),
+                make_actor("user_alpha", "init-a", "Device", CollabRole::Owner),
+                tx_a,
+            )
+            .unwrap();
+        hub.update_connection_hello(
+            &conn_a,
+            "pc-alpha".into(),
+            Some("Alex".into()),
+            Some("Windows PC".into()),
+            Some("desktop".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hub.scope_peers(&scope_a).len(), 1);
+        assert!(rx_a.try_recv().is_err());
+
+        // Second device in same scope joins & completes Hello -> Client A receives live ScopePeers(2)
+        let (conn_b, _) = hub
+            .register_connection(
+                scope_a.clone(),
+                make_actor("user_alpha", "init-b", "Device", CollabRole::Owner),
+                tx_b,
+            )
+            .unwrap();
+        hub.update_connection_hello(
+            &conn_b,
+            "mbp-alpha".into(),
+            Some("Alex".into()),
+            Some("Mac".into()),
+            Some("desktop".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        match rx_a.try_recv().expect("Client A must receive live ScopePeers on Client B Hello") {
+            CollabServerFrame::ScopePeers {
+                connected_peers,
+                peers,
+            } => {
+                assert_eq!(connected_peers, 2);
+                let names: Vec<&str> = peers.iter().map(|p| p.device_name.as_str()).collect();
+                assert_eq!(names, vec!["Mac", "Windows PC"]);
+            }
+            other => panic!("expected ScopePeers, got {other:?}"),
+        }
+
+        // Unrelated tenant joins -> Client A must NOT receive any cross-tenant ScopePeers frame
+        let (conn_other, _) = hub
+            .register_connection(
+                scope_b,
+                make_actor("user_beta", "init-other", "Device", CollabRole::Owner),
+                tx_other,
+            )
+            .unwrap();
+        hub.update_connection_hello(
+            &conn_other,
+            "linux-beta".into(),
+            Some("Beta".into()),
+            Some("Linux PC".into()),
+            Some("desktop".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+
+        // Client B disconnects -> Client A receives live ScopePeers(1) with only Windows PC
+        hub.unregister_connection(&conn_b);
+        match rx_a
+            .try_recv()
+            .expect("Client A must receive live ScopePeers when Client B disconnects")
+        {
+            CollabServerFrame::ScopePeers {
+                connected_peers,
+                peers,
+            } => {
+                assert_eq!(connected_peers, 1);
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0].client_id, "pc-alpha");
+                assert_eq!(peers[0].device_name, "Windows PC");
+            }
+            other => panic!("expected ScopePeers, got {other:?}"),
         }
     }
 }
