@@ -1153,7 +1153,7 @@ fn send_specflow_notification(
         _ => "agents",
     };
     let notif = NotificationRecord {
-        id: format!("notif_{}", &Uuid::now_v7().simple().to_string()[..12]),
+        id: format!("notif_{}", &Uuid::new_v4().simple().to_string()[..12]),
         channel: channel.into(),
         title: title.into(),
         body: body.into(),

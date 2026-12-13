@@ -2512,7 +2512,7 @@ async fn execute_mcp_tool_direct(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             let resolved_pid = resolve_pid().ok().or_else(|| project_id.clone());
-            let notif_id = format!("notif_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]);
+            let notif_id = format!("notif_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
             let notif = metrodeck_protocol::NotificationRecord {
                 id: notif_id,
                 channel: channel.into(),
