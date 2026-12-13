@@ -57,6 +57,7 @@ import {
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
+import { resolveSendNowTarget } from '@/utils/sendNowTarget';
 import {
   newestFeedTimestamp,
   resolveUnreadBoundary,
@@ -1351,7 +1352,27 @@ function onComposerKeydown(e: KeyboardEvent) {
       void saveQueueRecallEdit();
       return;
     }
-    void sendPrompt(true);
+    // One chord, one meaning — "send now" — with the context deciding what it acts on. With an
+    // empty composer that is the prompt just queued, which is otherwise only reachable by opening
+    // the tray and finding it: pressing Enter on a busy session empties the composer, and the
+    // "Send now" button beside it disappears along with the text that justified showing it.
+    const target = resolveSendNowTarget({
+      composerHasContent: Boolean(promptText.value.trim()) || pastedImages.value.length > 0,
+      isRecalling: isRecalling.value,
+      queued: activeQueuedPrompts.value.map((q) => ({
+        id: q.id,
+        createdAt: q.created_at,
+        waitingForInfra: q.waiting_for_infra,
+      })),
+    });
+    if (target.kind === 'composer') {
+      void sendPrompt(true);
+      return;
+    }
+    if (target.kind === 'queued') {
+      const item = activeQueuedPrompts.value.find((q) => q.id === target.id);
+      if (item) void quickSendQueuedPrompt(item);
+    }
     return;
   }
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -11971,7 +11992,7 @@ async function quickApproveSessionReview(approvalId: string) {
                       : activeSessionOfflineInfra
                         ? 'Waiting for Machine to reconnect — drains automatically'
                         : activeSession.status === 'working'
-                          ? 'Runs automatically when turn finishes'
+                          ? 'Runs automatically when turn finishes · Ctrl+Enter to jump the queue'
                           : 'Paused — click Send now to run'
                 }}
               </span>
@@ -12088,7 +12109,7 @@ async function quickApproveSessionReview(approvalId: string) {
                             ? 'Sending…'
                             : qItem.outboxStatus === 'failed'
                               ? 'Retry'
-                              : 'Send now'
+                              : 'Send now (Ctrl+Enter sends the newest)'
                         }}
                       </span>
                     </button>
