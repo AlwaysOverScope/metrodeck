@@ -247,3 +247,51 @@ test('Tier-0 Homelab control_plane derives companion :8420 daemon URLs from :843
   assert.equal(elected.hubLabel, 'Homelab');
   assert.equal(elected.targetUrl, 'http://100.64.0.10:8420');
 });
+
+test('explicit Homelab registered as host_node outranks standalone desktop PCs and derives :8420', async () => {
+  const infras: AutoCollabInfraLike[] = [
+    {
+      id: 'host-my-pc-11223344',
+      name: 'My Windows PC',
+      mode: 'host_node',
+      endpoint: 'http://100.64.0.50:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.64.0.50:8420' }],
+      metadata: { auto_hosted_peer: 'true' },
+      auth_mode: 'oidc',
+    },
+    {
+      id: 'homelab-5ee2ef81',
+      name: 'Homelab',
+      mode: 'host_node',
+      endpoint: 'http://100.64.0.10:8430',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.64.0.10:8430' }],
+      auth_mode: 'oidc',
+    },
+  ];
+
+  const cands = buildAutoCollabCandidates({
+    managedInfras: infras,
+    syncedDevices: [],
+    localInfra: {
+      machine_infra_id: 'host-my-pc-11223344',
+      detected_urls: ['http://100.64.0.50:8420'],
+    },
+    selfClientId: 'pc-1',
+  });
+
+  // Explicit Homelab (even with mode: 'host_node') MUST be Tier 0 ahead of self PC (Tier 1)
+  assert.equal(cands[0].id, 'infra:homelab-5ee2ef81');
+  assert.equal(cands[0].tier, 0);
+  assert.equal(cands[0].urls[0], 'http://100.64.0.10:8420');
+  assert.equal(cands[1].id, 'infra:host-my-pc-11223344');
+  assert.equal(cands[1].tier, 1);
+
+  const elected = await electAutoCollabHub({
+    serverUrl: 'http://127.0.0.1:8420',
+    candidates: cands,
+    probeDaemonUrl: async (url) => url === 'http://100.64.0.10:8420',
+  });
+  assert.equal(elected.source, 'auto_peer');
+  assert.equal(elected.hubLabel, 'Homelab');
+  assert.equal(elected.targetUrl, 'http://100.64.0.10:8420');
+});
