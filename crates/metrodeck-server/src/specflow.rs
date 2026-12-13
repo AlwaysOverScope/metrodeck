@@ -35,8 +35,11 @@ const MAX_SPECS: usize = 500;
 const MAX_COMMENTS_PER_SPEC: usize = 500;
 const MAX_MESSAGES_PER_COMMENT: usize = 500;
 const MAX_PREV_CONTENT_BYTES: usize = 128 * 1024;
+const MAX_TASKS_PER_PROJECT: usize = 80;
+const MAX_EVENTS_PER_TASK: usize = 120;
+const MAX_TASK_CONTENT_BYTES: usize = 128 * 1024;
 
-fn specflow_project_lock(key: &str) -> Arc<Mutex<()>> {
+pub(crate) fn specflow_project_lock(key: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -343,6 +346,8 @@ pub struct SpecFlowSpecMeta {
     pub last_verify: Option<String>,
     #[serde(default)]
     pub last_explored_content: String,
+    #[serde(default)]
+    pub last_explored_version: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_explored_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,6 +372,7 @@ impl Default for SpecFlowSpecMeta {
             verify_cmd: None,
             last_verify: None,
             last_explored_content: String::new(),
+            last_explored_version: 0,
             last_explored_at: None,
             last_explore_summary: None,
             linked_agent_ids: Vec::new(),
@@ -374,6 +380,228 @@ impl Default for SpecFlowSpecMeta {
             comments: Vec::new(),
             auto_updates: Vec::new(),
         }
+    }
+}
+
+fn default_max_heartbeats() -> u32 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SpecFlowDiffItem {
+    /// `"unchecked"` | `"checked"` | `"added"` | `"removed"` | `"research_only"`
+    pub kind: String,
+    pub text: String,
+    pub raw: String,
+    /// True when this item is an unchecked `- [ ]` checkbox whose default goal is
+    /// to implement/verify and check the box off unless the user requested research-only.
+    pub goal_check_box: bool,
+}
+
+impl Default for SpecFlowDiffItem {
+    fn default() -> Self {
+        Self {
+            kind: "added".to_string(),
+            text: String::new(),
+            raw: String::new(),
+            goal_check_box: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SpecFlowTaskEvent {
+    pub id: String,
+    /// `"launched"` | `"started"` | `"coordinator_spawned"` | `"assigned"` | `"delta_claimed"`
+    /// | `"note"` | `"waiting_for_user"` | `"resumed"` | `"heartbeat"` | `"stalled"`
+    /// | `"completed"` | `"cancelled"`
+    pub kind: String,
+    pub actor: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub at: String,
+}
+
+impl Default for SpecFlowTaskEvent {
+    fn default() -> Self {
+        Self {
+            id: format!("ev-{}", Uuid::new_v4().simple()),
+            kind: "note".to_string(),
+            actor: "SpecFlow".to_string(),
+            summary: String::new(),
+            detail: None,
+            at: Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SpecFlowTaskAssignment {
+    pub id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_slice: Option<String>,
+    pub assigned_at: String,
+}
+
+impl Default for SpecFlowTaskAssignment {
+    fn default() -> Self {
+        Self {
+            id: format!("asgn-{}", Uuid::new_v4().simple()),
+            agent_id: String::new(),
+            agent_name: String::new(),
+            summary: String::new(),
+            diff_slice: None,
+            assigned_at: Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpecFlowTask {
+    pub id: String,
+    pub spec_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// `"queued"` | `"running"` | `"waiting_for_user"` | `"completed"` | `"stalled"` | `"cancelled"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_instruction: Option<String>,
+
+    // History claim snapshot
+    #[serde(default)]
+    pub from_version: usize,
+    #[serde(default)]
+    pub claimed_version: usize,
+    #[serde(default)]
+    pub from_content: String,
+    #[serde(default)]
+    pub claimed_content: String,
+    #[serde(default)]
+    pub diff_items: Vec<SpecFlowDiffItem>,
+    #[serde(default)]
+    pub diff_summary: String,
+    #[serde(default)]
+    pub delta_claims_count: u32,
+
+    // Dedicated under-the-hood coordinator & participating worker sessions
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_agent_name: Option<String>,
+    #[serde(default)]
+    pub participant_agent_ids: Vec<String>,
+    #[serde(default)]
+    pub assignments: Vec<SpecFlowTaskAssignment>,
+
+    // Idle heartbeat & stalemate / token-leak protection
+    #[serde(default)]
+    pub heartbeat_count: u32,
+    #[serde(default = "default_max_heartbeats")]
+    pub max_heartbeats: u32,
+    #[serde(default)]
+    pub consecutive_no_progress: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_progress_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled_reason: Option<String>,
+
+    // Ending action result (`specflow_task_complete`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_summary: Option<String>,
+
+    // Task thread timeline & timestamps
+    #[serde(default)]
+    pub events: Vec<SpecFlowTaskEvent>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+}
+
+impl Default for SpecFlowTask {
+    fn default() -> Self {
+        let now = Utc::now().to_rfc3339();
+        Self {
+            id: format!("sft-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            spec_path: String::new(),
+            project_id: None,
+            status: "queued".to_string(),
+            user_instruction: None,
+            from_version: 0,
+            claimed_version: 0,
+            from_content: String::new(),
+            claimed_content: String::new(),
+            diff_items: Vec::new(),
+            diff_summary: String::new(),
+            delta_claims_count: 0,
+            coordinator_agent_id: None,
+            coordinator_agent_name: None,
+            participant_agent_ids: Vec::new(),
+            assignments: Vec::new(),
+            heartbeat_count: 0,
+            max_heartbeats: default_max_heartbeats(),
+            consecutive_no_progress: 0,
+            last_progress_fingerprint: None,
+            last_activity_at: Some(now.clone()),
+            last_heartbeat_at: None,
+            stalled_reason: None,
+            outcome: None,
+            completion_summary: None,
+            events: Vec::new(),
+            created_at: now.clone(),
+            updated_at: now,
+            started_at: None,
+            completed_at: None,
+        }
+    }
+}
+
+impl SpecFlowTask {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "cancelled")
+    }
+
+    pub fn is_active_in_queue(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "waiting_for_user" | "stalled")
+    }
+
+    pub fn push_event(
+        &mut self,
+        kind: impl Into<String>,
+        actor: impl Into<String>,
+        summary: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        let now = Utc::now().to_rfc3339();
+        self.events.push(SpecFlowTaskEvent {
+            id: format!("ev-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            kind: kind.into(),
+            actor: actor.into(),
+            summary: summary.into(),
+            detail,
+            at: now.clone(),
+        });
+        if self.events.len() > MAX_EVENTS_PER_TASK {
+            let excess = self.events.len() - MAX_EVENTS_PER_TASK;
+            self.events.drain(0..excess);
+        }
+        self.updated_at = now;
     }
 }
 
@@ -393,6 +621,12 @@ pub struct SpecFlowState {
     pub agent_meta: BTreeMap<String, SpecFlowAgentMeta>,
     pub domain_memory: Vec<SpecFlowDomainMemory>,
     pub specs: BTreeMap<String, SpecFlowSpecMeta>,
+    /// Project-scoped dedicated under-the-hood SpecFlow Coordinator session ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_agent_id: Option<String>,
+    /// Project-wide FIFO exploration task queue & completed task history.
+    #[serde(default)]
+    pub tasks: Vec<SpecFlowTask>,
 }
 
 impl Default for SpecFlowState {
@@ -407,6 +641,8 @@ impl Default for SpecFlowState {
             agent_meta: BTreeMap::new(),
             domain_memory: default_domain_memory(),
             specs: BTreeMap::new(),
+            coordinator_agent_id: None,
+            tasks: Vec::new(),
         }
     }
 }
@@ -729,6 +965,32 @@ fn merge_specflow_states(local: &SpecFlowState, remote: &SpecFlowState) -> SpecF
     if merged.updated_at < local.updated_at {
         merged.updated_at = local.updated_at.clone();
     }
+    if merged.coordinator_agent_id.is_none() {
+        merged.coordinator_agent_id = secondary.coordinator_agent_id.clone();
+    }
+    for sec_task in &secondary.tasks {
+        if let Some(pri_task) = merged.tasks.iter_mut().find(|t| t.id == sec_task.id) {
+            if sec_task.updated_at > pri_task.updated_at {
+                let mut next = sec_task.clone();
+                for ev in &pri_task.events {
+                    if !next.events.iter().any(|x| x.id == ev.id) {
+                        next.events.push(ev.clone());
+                    }
+                }
+                next.events.sort_by(|a, b| a.at.cmp(&b.at));
+                *pri_task = next;
+            } else {
+                for ev in &sec_task.events {
+                    if !pri_task.events.iter().any(|x| x.id == ev.id) {
+                        pri_task.events.push(ev.clone());
+                    }
+                }
+                pri_task.events.sort_by(|a, b| a.at.cmp(&b.at));
+            }
+        } else {
+            merged.tasks.push(sec_task.clone());
+        }
+    }
     clamp_state_limits(&mut merged);
     merged
 }
@@ -760,7 +1022,7 @@ pub fn merge_specflow_state_json(
     Ok(Some(encoded))
 }
 
-fn read_state_from_path(notes_root: &Path) -> Result<SpecFlowState, String> {
+pub(crate) fn read_state_from_path(notes_root: &Path) -> Result<SpecFlowState, String> {
     let path = validated_specflow_state_path(notes_root)?;
     if !path.exists() {
         return Ok(SpecFlowState::default());
@@ -841,9 +1103,39 @@ fn clamp_state_limits(sf: &mut SpecFlowState) {
             }
         }
     }
+    for task in &mut sf.tasks {
+        if task.from_content.len() > MAX_TASK_CONTENT_BYTES {
+            task.from_content = truncate_utf8_bytes(&task.from_content, MAX_TASK_CONTENT_BYTES);
+        }
+        if task.claimed_content.len() > MAX_TASK_CONTENT_BYTES {
+            task.claimed_content =
+                truncate_utf8_bytes(&task.claimed_content, MAX_TASK_CONTENT_BYTES);
+        }
+        if task.events.len() > MAX_EVENTS_PER_TASK {
+            let keep_from = task.events.len() - MAX_EVENTS_PER_TASK;
+            task.events.drain(0..keep_from);
+        }
+    }
+    if sf.tasks.len() > MAX_TASKS_PER_PROJECT {
+        // Keep all non-terminal tasks plus the most recent terminal tasks up to MAX_TASKS_PER_PROJECT
+        let mut active: Vec<SpecFlowTask> = Vec::new();
+        let mut terminal: Vec<SpecFlowTask> = Vec::new();
+        for t in sf.tasks.drain(..) {
+            if t.is_terminal() {
+                terminal.push(t);
+            } else {
+                active.push(t);
+            }
+        }
+        terminal.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let keep_terminal = MAX_TASKS_PER_PROJECT.saturating_sub(active.len());
+        terminal.truncate(keep_terminal);
+        active.extend(terminal);
+        sf.tasks = active;
+    }
 }
 
-fn save_specflow_state_unlocked(
+pub(crate) fn save_specflow_state_unlocked(
     notes_root: &Path,
     mut sf: SpecFlowState,
 ) -> Result<SpecFlowState, String> {
@@ -1254,8 +1546,20 @@ pub(crate) fn apply_specflow_move_in_memory(
                 changed = true;
             }
         }
+        for task in &mut sf.tasks {
+            if task.spec_path.starts_with(&old_prefix) {
+                let suffix = &task.spec_path[old_prefix.len()..];
+                task.spec_path = format!("{new_prefix}{suffix}");
+                changed = true;
+            }
+        }
     } else if let Some(meta) = sf.specs.remove(from_rel) {
         sf.specs.insert(to_rel.to_string(), meta);
+        for task in &mut sf.tasks {
+            if task.spec_path == from_rel {
+                task.spec_path = to_rel.to_string();
+            }
+        }
         changed = true;
     }
     changed
