@@ -29,6 +29,7 @@ import { isTauriRuntime } from '@/services/tauriBridge';
 import { isVerifiedRelaySelfActor } from '@/utils/collabReconcile';
 import {
   buildAutoCollabCandidates,
+  computeAutoCollabCandidateSignature,
   electAutoCollabHub,
   type AutoCollabElectionResult,
 } from '@/utils/collabAutoPeer';
@@ -253,6 +254,17 @@ export const useCollabStore = defineStore('collab', () => {
   let autoElectSeq = 0;
   let autoElectDebounce: ReturnType<typeof setTimeout> | null = null;
   let autoPeerRescanTimer: ReturnType<typeof setInterval> | null = null;
+  let lastAutoCandidateSig = '';
+
+  function buildCurrentAutoCandidates() {
+    return buildAutoCollabCandidates({
+      managedInfras: app.managedInfras,
+      syncedDevices: app.accountProfile?.devices ?? [],
+      localInfra: app.localInfra,
+      selfClientId: settings.clientId,
+      selfMachineInfraId: app.localInfra?.machine_infra_id ?? null,
+    });
+  }
 
   async function refreshAutoHubElection(forceReconnect = false): Promise<AutoCollabElectionResult | null> {
     if (!settings.collabEnabled || settings.collabEndpointMode !== 'auto' || isDeviceOffline()) {
@@ -262,12 +274,11 @@ export const useCollabStore = defineStore('collab', () => {
     const seq = ++autoElectSeq;
     probingAutoPeer.value = true;
     try {
-      const candidates = buildAutoCollabCandidates({
-        managedInfras: app.managedInfras,
-        syncedDevices: app.accountProfile?.devices ?? [],
-        localInfra: app.localInfra,
-        selfClientId: settings.clientId,
-        selfMachineInfraId: app.localInfra?.machine_infra_id ?? null,
+      const candidates = buildCurrentAutoCandidates();
+      lastAutoCandidateSig = computeAutoCollabCandidateSignature({
+        serverUrl: settings.serverUrl,
+        daemonRelayUrl: daemonConfig.value?.relay_url ?? null,
+        candidates,
       });
       const prevUrl = electedHub.value?.targetUrl ?? null;
       const result = await electAutoCollabHub({
@@ -278,12 +289,13 @@ export const useCollabStore = defineStore('collab', () => {
       });
       if (seq !== autoElectSeq) return null;
       electedHub.value = result;
-      if (
+      const targetChanged = result.targetUrl !== prevUrl;
+      const shouldReconnect =
         forceReconnect ||
-        result.targetUrl !== prevUrl ||
-        connectionState.value === 'offline' ||
-        connectionState.value === 'unavailable'
-      ) {
+        targetChanged ||
+        ((connectionState.value === 'offline' || connectionState.value === 'unavailable') &&
+          !lastError.value);
+      if (shouldReconnect) {
         client.reconcileConnection(true);
       }
       return result;
@@ -375,8 +387,49 @@ export const useCollabStore = defineStore('collab', () => {
         return { status: 'error', error: 'Invalid collab WS ticket response' };
       };
 
+      const callLocalDaemonPeerBroker = async (): Promise<CollabWsTicketResult | null> => {
+        try {
+          const res = await api.mintPeerCollabWsTicket({
+            target_url: cleanTarget,
+            infra_id: electedHub.value?.infraId ?? null,
+          });
+          if (res && typeof res.ticket === 'string' && res.ticket.trim()) {
+            return { status: 'ok', ticket: res.ticket.trim() };
+          }
+          return { status: 'error', error: 'Invalid brokered collab WS ticket response' };
+        } catch (brokerErr) {
+          if (brokerErr instanceof ApiHttpError) {
+            if (brokerErr.status === 404 || brokerErr.status === 405) {
+              if (brokerErr.payload?.unsupported === true) {
+                return { status: 'unsupported' };
+              }
+              // Older local daemon without `/api/v1/collab/peer-ws-ticket` — fall back to direct call
+              return null;
+            }
+            if (brokerErr.status === 401 || brokerErr.status === 403) {
+              return { status: 'unauthorized', error: brokerErr.message };
+            }
+            return { status: 'error', error: brokerErr.message };
+          }
+          return {
+            status: 'error',
+            error: brokerErr instanceof Error ? brokerErr.message : String(brokerErr),
+          };
+        }
+      };
+
       let effectiveToken = (bearerToken ?? (isRemoteTarget ? resolveAutoAuthToken() : settings.authToken)).trim();
       effectiveToken = await refreshBearer(false, effectiveToken);
+
+      // Standalone Desktop Core keeps Google OIDC & infra pairing tokens in the local daemon's
+      // Vault rather than browser storage. Broker the short-lived WS ticket server-side so
+      // long-lived credentials never enter the WebView and remote hubs never see an empty Bearer.
+      if (isRemoteTarget && !effectiveToken) {
+        const brokered = await callLocalDaemonPeerBroker();
+        if (brokered) {
+          return brokered;
+        }
+      }
 
       try {
         return await callMint(effectiveToken);
@@ -392,6 +445,10 @@ export const useCollabStore = defineStore('collab', () => {
               try {
                 return await callMint(retryToken);
               } catch (retryErr) {
+                if (isRemoteTarget) {
+                  const brokered = await callLocalDaemonPeerBroker();
+                  if (brokered) return brokered;
+                }
                 if (retryErr instanceof ApiHttpError && (retryErr.status === 401 || retryErr.status === 403)) {
                   return { status: 'unauthorized', error: retryErr.message };
                 }
@@ -400,6 +457,10 @@ export const useCollabStore = defineStore('collab', () => {
                   error: retryErr instanceof Error ? retryErr.message : String(retryErr),
                 };
               }
+            }
+            if (isRemoteTarget) {
+              const brokered = await callLocalDaemonPeerBroker();
+              if (brokered) return brokered;
             }
             return { status: 'unauthorized', error: err.message };
           }
@@ -666,23 +727,41 @@ export const useCollabStore = defineStore('collab', () => {
     }
   );
 
-  // Automatically re-elect when synced same-account machines, local endpoints, sync state, or OIDC tokens update
+  // Automatically re-elect ONLY when the set of same-account candidate hubs/URLs actually changes
+  // (ignoring routine CPU/RAM/heartbeat updates in `managedInfras` so we never spin in "Finding…").
   watch(
     [
       () => app.managedInfras,
       () => app.accountProfile?.devices,
       () => app.localInfra,
       () => daemonConfig.value?.relay_url,
-      () => app.cloudSession?.idToken,
-      () => app.cloudSession?.accessToken,
-      () => app.syncState,
     ],
     () => {
-      if (settings.collabEnabled && settings.collabEndpointMode === 'auto') {
+      if (!settings.collabEnabled || settings.collabEndpointMode !== 'auto') return;
+      const nextSig = computeAutoCollabCandidateSignature({
+        serverUrl: settings.serverUrl,
+        daemonRelayUrl: daemonConfig.value?.relay_url ?? null,
+        candidates: buildCurrentAutoCandidates(),
+      });
+      if (nextSig !== lastAutoCandidateSig) {
         scheduleAutoHubElection(false, 350);
       }
     },
     { deep: true }
+  );
+
+  // Re-try auto-collab authentication when credentials or linked accounts actually change
+  watch(
+    [
+      () => app.cloudSession?.idToken,
+      () => app.accountProfile?.linked_accounts?.map((a) => `${a.id}:${a.has_vault_token}`).join(','),
+    ],
+    (nextVals, prevVals) => {
+      if (!settings.collabEnabled || settings.collabEndpointMode !== 'auto') return;
+      if (nextVals[0] !== prevVals?.[0] || nextVals[1] !== prevVals?.[1]) {
+        scheduleAutoHubElection(true, 250);
+      }
+    }
   );
 
   function joinRoom(roomId: string): () => void {
@@ -847,6 +926,11 @@ export const useCollabStore = defineStore('collab', () => {
       settings.collabEndpointMode === 'auto' && electedHub.value?.isRemotePeer
         ? electedHub.value
         : null;
+    if (remoteHub && !resolveAutoAuthToken()) {
+      // Remote peer auth is daemon-brokered via short-lived WS tickets; live `ScopePeers` frames
+      // keep the peer roster updated without triggering unauthenticated browser HTTP 401s.
+      return null;
+    }
     try {
       const hubApi = remoteHub
         ? new AeApiClient(() => ({

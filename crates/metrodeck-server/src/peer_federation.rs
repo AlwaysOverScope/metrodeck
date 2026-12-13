@@ -242,7 +242,7 @@ fn tailscale_tunnel_interface_present() -> bool {
 }
 
 #[derive(Debug, Clone)]
-enum ValidatedOidcTransport {
+pub(crate) enum ValidatedOidcTransport {
     HttpsOrLoopback,
     PinnedTailscale {
         host: String,
@@ -358,11 +358,11 @@ async fn resolve_secure_oidc_peer_transport_with_ts(
     }
 }
 
-async fn resolve_secure_oidc_peer_transport(raw: &str) -> Option<ValidatedOidcTransport> {
+pub(crate) async fn resolve_secure_oidc_peer_transport(raw: &str) -> Option<ValidatedOidcTransport> {
     resolve_secure_oidc_peer_transport_with_ts(raw, is_tailscale_tunnel_active()).await
 }
 
-fn build_pinned_oidc_client(
+pub(crate) fn build_pinned_oidc_client(
     transport: &ValidatedOidcTransport,
     timeout: Duration,
 ) -> Option<reqwest::Client> {
