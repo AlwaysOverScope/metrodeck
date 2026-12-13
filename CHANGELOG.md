@@ -1,5 +1,27 @@
 # Changelog
 
+## [v0.2.31] - 2026-12-13
+
+### Features
+
+- **ui**: let Ctrl+Enter force the prompt you just queued (#170)
+- **ui**: mark where you left off with a "new messages" divider (#165)
+- **collab**: show live signed-in collab devices count and roster in account dropdown (#160)
+- **git**: per-account SSH commit signing with the operator's own identity (#161)
+
+### Fixes
+
+- **collab**: broker remote peer WS tickets via local daemon vault and stop Finding election loop (#168)
+- **terminal**: show 'session ended' instead of retrying a session that's gone
+- **ui**: don't call a delivered prompt "not acknowledged" because the echo is slow (#163)
+- **specflow**: serialize state/note saves to eliminate self-inflicted 409 conflicts (#166)
+- three ways a prompt or reply went missing (lost sends, vanishing prompts, guillotined turns) (#164)
+- **ui**: shimmer the draft text itself instead of appending a second ellipsis (#162)
+
+### Other Changes
+
+- **e2e**: add real 2-client live collab draft sync Playwright E2E flow (#159)
+
 ## [v0.2.30] - 2026-12-13
 
 ### Features
