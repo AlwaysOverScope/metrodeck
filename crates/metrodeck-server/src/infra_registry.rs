@@ -1313,6 +1313,128 @@ pub(crate) fn find_existing_explicit_self_infra(
     best.map(|(_, inf)| inf)
 }
 
+fn is_loopback_bind_addr_str(bind_addr: &str) -> bool {
+    let trimmed = bind_addr.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let host = if trimmed.starts_with('[') {
+        trimmed
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    is_loopback_host_str(&host.to_ascii_lowercase())
+}
+
+fn is_oidc_safe_endpoint_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() == "https" {
+        return true;
+    }
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.ends_with(".ts.net") {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| is_tailscale_cgnat_ipv4(&ip.to_string()))
+}
+
+fn merge_explicit_self_daemon_endpoints(
+    explicit_self: &mut ManagedInfraSpec,
+    shareable_endpoints: &[InfraEndpointCandidate],
+    shareable_primary: &str,
+) -> bool {
+    let mut changed = false;
+
+    // 1. Keep `metadata.daemon_endpoint` populated — and automatically upgrade a plaintext LAN URL
+    //    (e.g. `http://192.168.50.95:8420`) to a Tailscale/HTTPS primary URL when available so
+    //    remote OIDC clients (Mac/PC) can authenticate without hitting plaintext LAN refusal.
+    let current_primary = explicit_self
+        .metadata
+        .get("daemon_endpoint")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let should_update_primary = match current_primary {
+        None => !shareable_primary.trim().is_empty(),
+        Some(cur) => {
+            !is_oidc_safe_endpoint_url(cur)
+                && is_oidc_safe_endpoint_url(shareable_primary)
+                && cur != shareable_primary.trim()
+        }
+    };
+    if should_update_primary {
+        explicit_self
+            .metadata
+            .insert("daemon_endpoint".into(), shareable_primary.trim().to_string());
+        changed = true;
+    }
+
+    // 2. Always advertise ALL non-loopback daemon endpoints (Tailscale MagicDNS, Tailscale IP,
+    //    NetBird, Public HTTPS, LAN) in `metadata.daemon_endpoints` so peer federation and
+    //    auto-collab on Macs/PCs always see Tailscale/HTTPS routes alongside LAN.
+    let mut merged: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_unique = |raw: &str| {
+        let clean = raw.trim().trim_end_matches('/');
+        if clean.is_empty() || is_loopback_endpoint_url(clean) {
+            return;
+        }
+        let key = clean.to_ascii_lowercase();
+        if seen.insert(key) {
+            merged.push(clean.to_string());
+        }
+    };
+
+    push_unique(shareable_primary);
+    for ep in shareable_endpoints {
+        if is_oidc_safe_endpoint_url(&ep.url) {
+            push_unique(&ep.url);
+        }
+    }
+    for ep in shareable_endpoints {
+        push_unique(&ep.url);
+    }
+    if let Some(existing_list) = explicit_self.metadata.get("daemon_endpoints").cloned() {
+        for part in existing_list.split([',', ';', '\n']) {
+            push_unique(part);
+        }
+    }
+    if let Some(existing_single) = explicit_self.metadata.get("daemon_endpoint").cloned() {
+        push_unique(&existing_single);
+    }
+
+    if !merged.is_empty() {
+        let joined = merged.join(",");
+        if explicit_self
+            .metadata
+            .get("daemon_endpoints")
+            .map(String::as_str)
+            != Some(joined.as_str())
+        {
+            explicit_self
+                .metadata
+                .insert("daemon_endpoints".into(), joined);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Keep both the local-only `"local-pc"` alias AND this machine's unique shareable peer record
 /// (`host-<machine_id>`) up to date in SQLite so other same-account machines automatically see this
 /// computer in Direct Machines and auto-elect it for realtime collaboration.
@@ -1332,6 +1454,33 @@ pub fn upsert_local_hosted_infra_records(
         // Remove our shareable peer record and tombstone it so peers stop targeting a machine
         // whose owner explicitly turned off hosting.
         let _ = delete_and_tombstone_managed_infra(state, &machine_id);
+        // Even when desktop local-hosting is off, a dedicated server daemon (e.g. Homelab
+        // listening on `0.0.0.0:8420`) should still keep its explicit ManagedInfra record's
+        // `daemon_endpoint` / `daemon_endpoints` fresh with Tailscale & HTTPS routes.
+        let shareable_endpoints: Vec<InfraEndpointCandidate> = endpoints
+            .iter()
+            .filter(|e| !is_loopback_endpoint_url(&e.url))
+            .cloned()
+            .collect();
+        if !shareable_endpoints.is_empty() && !is_loopback_bind_addr_str(&state.config.bind_addr) {
+            let shareable_primary = select_primary_hosted_url(cfg, &shareable_endpoints);
+            if let Some(mut explicit_self) = find_existing_explicit_self_infra(
+                state,
+                &machine_id,
+                &shareable_endpoints,
+                cfg.public_url.as_deref(),
+            ) {
+                if merge_explicit_self_daemon_endpoints(
+                    &mut explicit_self,
+                    &shareable_endpoints,
+                    &shareable_primary,
+                ) {
+                    explicit_self.updated_at = Utc::now();
+                    let _ = state.store.upsert_managed_infra(explicit_self);
+                    crate::storage_sync::mark_storage_dirty("explicit_self_daemon_endpoints");
+                }
+            }
+        }
         return (machine_id, endpoints, primary_url);
     }
 
@@ -1395,18 +1544,14 @@ pub fn upsert_local_hosted_infra_records(
             cfg.public_url.as_deref(),
         ) {
             let _ = delete_and_tombstone_managed_infra(state, &machine_id);
-            if explicit_self
-                .metadata
-                .get("daemon_endpoint")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                explicit_self
-                    .metadata
-                    .insert("daemon_endpoint".into(), shareable_primary);
+            if merge_explicit_self_daemon_endpoints(
+                &mut explicit_self,
+                &shareable_endpoints,
+                &shareable_primary,
+            ) {
                 explicit_self.updated_at = now;
                 let _ = state.store.upsert_managed_infra(explicit_self);
+                crate::storage_sync::mark_storage_dirty("explicit_self_daemon_endpoints");
             }
             return (machine_id, endpoints, primary_url);
         }
@@ -8322,5 +8467,86 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
         assert!(state.store.get_managed_infra(&machine_id).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn explicit_self_daemon_endpoints_upgrade_plaintext_lan_to_tailscale_and_publish_all_routes() {
+        let now = Utc::now();
+        let mut homelab = ManagedInfraSpec {
+            id: "homelab-5ee2ef81".into(),
+            name: "homelab".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "http://192.168.50.95:8430".into(),
+            endpoints: vec![InfraEndpointCandidate {
+                kind: InfraEndpointKind::Lan,
+                url: "http://192.168.50.95:8430".into(),
+                priority: 10,
+            }],
+            connectivity: InfraConnectivityMode::default(),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: Default::default(),
+            drivers: vec!["local".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: Some(now),
+            setup_state: Some(InfraSetupState::Ready),
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: std::collections::BTreeMap::from([(
+                "daemon_endpoint".into(),
+                "http://192.168.50.95:8420".into(),
+            )]),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let shareable = vec![
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Lan,
+                url: "http://192.168.50.95:8420".into(),
+                priority: 10,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: "http://sorrerserver.tailaec756.ts.net:8420".into(),
+                priority: 20,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: "http://100.70.189.55:8420".into(),
+                priority: 22,
+            },
+        ];
+
+        assert!(merge_explicit_self_daemon_endpoints(
+            &mut homelab,
+            &shareable,
+            "http://sorrerserver.tailaec756.ts.net:8420",
+        ));
+        assert_eq!(
+            homelab.metadata.get("daemon_endpoint").map(String::as_str),
+            Some("http://sorrerserver.tailaec756.ts.net:8420")
+        );
+        assert_eq!(
+            homelab.metadata.get("daemon_endpoints").map(String::as_str),
+            Some(
+                "http://sorrerserver.tailaec756.ts.net:8420,http://100.70.189.55:8420,http://192.168.50.95:8420"
+            )
+        );
+        // Second call is idempotent
+        assert!(!merge_explicit_self_daemon_endpoints(
+            &mut homelab,
+            &shareable,
+            "http://sorrerserver.tailaec756.ts.net:8420",
+        ));
     }
 }
