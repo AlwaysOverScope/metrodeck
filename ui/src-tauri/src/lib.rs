@@ -1,5 +1,6 @@
 mod bitwarden_sm;
 mod daemon_supervisor;
+mod desktop_notify;
 mod desktop_oauth;
 mod desktop_updater;
 #[cfg(target_os = "macos")]
@@ -217,6 +218,7 @@ pub fn run() {
             daemon_supervisor::open_daemon_logs,
             desktop_oauth::open_external_url,
             desktop_oauth::open_editor_uri,
+            desktop_notify::send_desktop_notification,
             desktop_oauth::desktop_oauth_loopback_start,
             desktop_oauth::cli_oauth_loopback_relay_listen,
             desktop_oauth::cli_oauth_loopback_relay_cancel,
