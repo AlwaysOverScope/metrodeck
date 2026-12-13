@@ -2824,6 +2824,7 @@ def test_32_specflow_coordinator_queue_and_deltas(page: Page, h: FlowHarness) ->
             page.keyboard.type(line)
         # Wait past the 550ms autosave debounce so the note is persisted on disk
         page.wait_for_timeout(900)
+        expect(page.locator(".sf-saving-tag")).to_be_hidden(timeout=5_000)
 
     # 1. Create QueueSpecA with 1 implementation checkbox goal and 1 research-only checkbox
     create_spec_with_body(
@@ -2877,6 +2878,7 @@ def test_32_specflow_coordinator_queue_and_deltas(page: Page, h: FlowHarness) ->
     page.keyboard.press("Enter")
     page.keyboard.type("- [ ] Add burst limit guard")
     page.wait_for_timeout(1000)
+    expect(page.locator(".sf-saving-tag")).to_be_hidden(timeout=5_000)
 
     page.get_by_role("tab", name="Activity").first.click()
     delta_bar = page.locator("[data-testid='sf-unclaimed-delta']").first
