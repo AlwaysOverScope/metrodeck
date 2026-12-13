@@ -105,32 +105,144 @@ fn daemon_http_base(state: &AppState) -> String {
     }
 }
 
+/// Normalize copy-pasted sender labels (e.g. `"[From worker-1 (worker, id=worker-1-abc)]"`,
+/// `"worker-1 (worker)"`, `"worker-1 (worker-1-abc, claude, idle)"`, `"id=worker-1-abc"`) into
+/// candidate lookup keys without guessing across ambiguous sessions.
+fn extract_target_lookup_candidates(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut s = raw
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .trim();
+    if s.starts_with('[') && s.ends_with(']') && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim();
+    }
+    if let Some(rest) = s
+        .strip_prefix("From ")
+        .or_else(|| s.strip_prefix("from "))
+    {
+        s = rest.trim();
+    }
+
+    // 1. Explicit `id=<entity_id>` anywhere in the string (e.g. from `[From Name (role, id=...)]`)
+    let mut explicit_id: Option<String> = None;
+    let lower = s.to_ascii_lowercase();
+    if let Some(pos) = lower.find("id=") {
+        let after = &s[pos + 3..];
+        let tok: String = after
+            .chars()
+            .take_while(|c| !matches!(c, ',' | ')' | ']' | '"' | '\'' | ' ' | '\t'))
+            .collect();
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            explicit_id = Some(tok.to_string());
+        }
+    }
+
+    // 2. Trailing parenthetical: `"Name (worker)"` or `"Name (entity-id, claude, idle)"`
+    let mut base_name: Option<String> = None;
+    let mut paren_first_token: Option<String> = None;
+    if let Some(open) = s.rfind('(') {
+        if s.ends_with(')') && open > 0 {
+            let prefix = s[..open].trim();
+            if !prefix.is_empty() {
+                base_name = Some(prefix.to_string());
+            }
+            let inside = s[open + 1..s.len() - 1].trim();
+            if let Some(first) = inside.split(',').next().map(str::trim).filter(|t| !t.is_empty()) {
+                if !first.contains('=') {
+                    paren_first_token = Some(first.to_string());
+                }
+            }
+        }
+    }
+
+    (explicit_id, paren_first_token, base_name)
+}
+
 /// Resolve a target session within `sessions` by exact `entity_id`, exact `clawtree_session`,
-/// exact case-insensitive `name`, or unique case-insensitive substring match.
+/// exact case-insensitive `name`, copy-pasted `[From ...]` header metadata, or unique
+/// case-insensitive substring match.
 pub fn resolve_target_session<'a>(
     sessions: &'a [AgentSessionSpec],
     raw_target: &str,
 ) -> Result<&'a AgentSessionSpec, String> {
-    let q = raw_target.trim();
+    let q = raw_target
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .trim();
     if q.is_empty() {
         return Err("target session identifier cannot be empty".into());
     }
     let ql = q.to_ascii_lowercase();
 
+    let match_exact_id = |candidate: &str| -> Option<&'a AgentSessionSpec> {
+        sessions.iter().find(|s| {
+            s.entity_id.eq_ignore_ascii_case(candidate)
+                || s.clawtree_session
+                    .as_deref()
+                    .map(|c| c.eq_ignore_ascii_case(candidate))
+                    .unwrap_or(false)
+        })
+    };
+
     // 1. Exact entity_id or clawtree_session match
-    if let Some(hit) = sessions.iter().find(|s| {
-        s.entity_id.eq_ignore_ascii_case(q)
-            || s.clawtree_session
-                .as_deref()
-                .map(|c| c.eq_ignore_ascii_case(q))
-                .unwrap_or(false)
-    }) {
+    if let Some(hit) = match_exact_id(q) {
         return Ok(hit);
     }
 
-    // 2. Exact display name match
-    if let Some(hit) = sessions.iter().find(|s| s.name.trim().eq_ignore_ascii_case(q)) {
-        return Ok(hit);
+    // 1b. Extracted `id=<entity_id>` or parenthetical ID from copy-pasted `[From ...]` / list text
+    let (explicit_id, paren_first, base_name) = extract_target_lookup_candidates(q);
+    if let Some(ref eid) = explicit_id {
+        if let Some(hit) = match_exact_id(eid) {
+            return Ok(hit);
+        }
+    }
+    if let Some(ref pid_tok) = paren_first {
+        if let Some(hit) = match_exact_id(pid_tok) {
+            return Ok(hit);
+        }
+    }
+
+    // 2. Exact display name match (raw or with trailing `(role)` stripped)
+    let exact_name_hits: Vec<&AgentSessionSpec> = sessions
+        .iter()
+        .filter(|s| s.name.trim().eq_ignore_ascii_case(q))
+        .collect();
+    if exact_name_hits.len() == 1 {
+        return Ok(exact_name_hits[0]);
+    }
+    if exact_name_hits.len() > 1 {
+        let names: Vec<String> = exact_name_hits
+            .iter()
+            .map(|s| format!("{} ({})", s.name, s.entity_id))
+            .collect();
+        return Err(format!(
+            "ambiguous session target '{}' matched multiple sessions: {}",
+            q,
+            names.join(", ")
+        ));
+    }
+    if let Some(ref stripped) = base_name {
+        let stripped_hits: Vec<&AgentSessionSpec> = sessions
+            .iter()
+            .filter(|s| s.name.trim().eq_ignore_ascii_case(stripped))
+            .collect();
+        if stripped_hits.len() == 1 {
+            return Ok(stripped_hits[0]);
+        }
+        if stripped_hits.len() > 1 {
+            let names: Vec<String> = stripped_hits
+                .iter()
+                .map(|s| format!("{} ({})", s.name, s.entity_id))
+                .collect();
+            return Err(format!(
+                "ambiguous session target '{}' matched multiple sessions: {}",
+                q,
+                names.join(", ")
+            ));
+        }
     }
 
     // 3. Unique substring match on name / entity_id / clawtree_session
@@ -451,7 +563,7 @@ pub async fn orchestrator_peek_session(
         .list_agent_sessions()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|a| a.project_id.as_deref() == Some(project_id))
+        .filter(|a| a.project_id.as_deref() == Some(project_id) || a.project_id.is_none())
         .collect();
 
     let resolved = resolve_target_session(&sessions, target)?;
@@ -493,12 +605,16 @@ pub async fn orchestrator_send_to_session(
         .list_agent_sessions()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|a| a.project_id.as_deref() == Some(project_id))
+        .filter(|a| a.project_id.as_deref() == Some(project_id) || a.project_id.is_none())
         .collect();
 
     let target = resolve_target_session(&sessions, &req.target)?;
 
-    if is_orchestrator_role(&target.role) && !req.allow_orchestrator_target {
+    let is_self_loop = req
+        .from_orchestrator_id
+        .as_deref()
+        .is_some_and(|from_id| from_id.eq_ignore_ascii_case(&target.entity_id));
+    if is_self_loop || (is_orchestrator_role(&target.role) && !req.allow_orchestrator_target) {
         return Err(format!(
             "refusing to route to orchestrator session '{}' ({}); set allow_orchestrator_target=true to override",
             target.name, target.entity_id
@@ -541,6 +657,7 @@ pub async fn orchestrator_send_to_session(
     let routed_payload = json!({
         "project_id": project_id,
         "from_orchestrator_id": req.from_orchestrator_id,
+        "from_entity_id": req.from_orchestrator_id,
         "target_entity_id": target.entity_id,
         "target_name": target.name,
         "target_runtime": runtime_label(&target.runtime),
@@ -780,6 +897,41 @@ mod tests {
         );
         assert!(resolve_target_session(&list, "agent-").is_err()); // ambiguous
         assert!(resolve_target_session(&list, "nonexistent").is_err());
+    }
+
+    #[test]
+    fn resolve_target_session_handles_copy_pasted_from_headers_and_role_suffixes() {
+        let list = vec![
+            sample_session("panascais-data-cente-1-cccd840b", "DC Claude A", "worker"),
+            sample_session("panascais-data-cente-1-70bd666b", "DC Worker", "worker"),
+            sample_session("dup-1", "Shared Name", "worker"),
+            sample_session("dup-2", "Shared Name", "worker"),
+        ];
+
+        for copy_pasted in [
+            "[From DC Claude A (worker, id=panascais-data-cente-1-cccd840b)]",
+            "DC Claude A (worker, id=panascais-data-cente-1-cccd840b)",
+            "id=panascais-data-cente-1-cccd840b",
+            "\"panascais-data-cente-1-cccd840b\"",
+            "DC Claude A (worker)",
+            "DC Claude A (panascais-data-cente-1-cccd840b, claude, idle)",
+        ] {
+            assert_eq!(
+                resolve_target_session(&list, copy_pasted)
+                    .unwrap_or_else(|e| panic!("failed to resolve '{copy_pasted}': {e}"))
+                    .entity_id,
+                "panascais-data-cente-1-cccd840b"
+            );
+        }
+
+        // Duplicate display names must remain ambiguous unless disambiguated by id=
+        assert!(resolve_target_session(&list, "Shared Name (worker)").is_err());
+        assert_eq!(
+            resolve_target_session(&list, "Shared Name (worker, id=dup-2)")
+                .unwrap()
+                .entity_id,
+            "dup-2"
+        );
     }
 
     #[test]

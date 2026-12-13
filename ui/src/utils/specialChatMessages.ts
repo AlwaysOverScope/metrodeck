@@ -151,17 +151,36 @@ function parseSpecialOnly(trimmed: string): SpecialChatMessage | null {
     };
   }
 
-  // 4. Inter-Agent Message (`[From <name> (<role>)]: <msg>` or `[From <name>]: <msg>`)
+  // 4. Inter-Agent Message (`[From <name> (<role>, id=<id>)]: <msg>` or `[From <name> (<role>)]: <msg>`)
   const fromAgent = trimmed.match(/^\[From ([^\]()]+?)(?:\s+\(([^)]+)\))?\]:\s*([\s\S]+)$/);
   if (fromAgent) {
-    const [, senderName, senderRole, body] = fromAgent;
+    const [, senderName, senderParen, rawBody] = fromAgent;
+    let senderRole: string | undefined;
+    let senderId: string | undefined;
+    if (senderParen) {
+      for (const rawPart of senderParen.split(',')) {
+        const part = rawPart.trim();
+        if (!part) continue;
+        if (/^id=/i.test(part)) {
+          senderId = part.slice(3).trim() || undefined;
+        } else if (/^project=/i.test(part)) {
+          // Routing hint for cross-project replies; omit from compact human badge
+        } else if (!senderRole) {
+          senderRole = part;
+        }
+      }
+    }
+    const cleanBody = rawBody
+      .replace(/\n*\s*\[Reply via MetroDeck MCP `send_message`[^\]]*\]\s*$/i, '')
+      .trim();
     return {
       kind: 'agent_message',
       tone: 'violet',
       badge: 'From Agent',
       title: senderName.trim(),
-      subBadge: senderRole?.trim() || undefined,
-      body: body.trim(),
+      subBadge: senderRole,
+      meta: senderId,
+      body: cleanBody || rawBody.trim(),
       previewPrefix: senderName.trim(),
     };
   }
