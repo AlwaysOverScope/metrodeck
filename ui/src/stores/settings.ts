@@ -293,6 +293,8 @@ interface PersistedSettings {
    * note, which is absent from the new tree — so the fallback fires and you land on Scratchpad.
    */
   lastNoteByProject?: Record<string, string>;
+  /** Session key -> newest message timestamp the reader has seen. Drives the unread divider. */
+  lastReadBySession?: Record<string, string>;
   lastWorkMode?: 'chat' | 'tmux';
   pinnedProjectTabs: boolean;
   projectSwitcherMode: ProjectSwitcherMode;
@@ -385,6 +387,7 @@ function loadInitialSettings(): PersistedSettings {
     lastSessionByProject: {},
     lastRouteByProject: {},
     lastNoteByProject: {},
+    lastReadBySession: {},
     lastWorkMode: 'chat',
     pinnedProjectTabs: true,
     projectSwitcherMode: 'tabs',
@@ -506,6 +509,14 @@ function loadInitialSettings(): PersistedSettings {
               )
             )
           : {},
+      lastReadBySession:
+        parsed.lastReadBySession && typeof parsed.lastReadBySession === 'object'
+          ? Object.fromEntries(
+              Object.entries(parsed.lastReadBySession).filter(
+                ([k, v]) => typeof k === 'string' && typeof v === 'string' && v.trim().length > 0
+              )
+            )
+          : {},
       lastWorkMode: parsed.lastWorkMode === 'tmux' ? 'tmux' : 'chat',
       uiZoom: clampUiZoom(parsed.uiZoom ?? defaults.uiZoom),
       developerMode: Boolean(parsed.developerMode),
@@ -555,6 +566,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const lastSessionByProject = ref<Record<string, string>>(initial.lastSessionByProject ?? {});
   const lastRouteByProject = ref<Record<string, string>>(initial.lastRouteByProject ?? {});
   const lastNoteByProject = ref<Record<string, string>>(initial.lastNoteByProject ?? {});
+  const lastReadBySession = ref<Record<string, string>>(initial.lastReadBySession ?? {});
   const lastWorkMode = ref<'chat' | 'tmux'>(initial.lastWorkMode ?? 'chat');
   const pinnedProjectTabs = ref<boolean>(initial.pinnedProjectTabs);
   const projectSwitcherMode = ref<ProjectSwitcherMode>(initial.projectSwitcherMode);
@@ -1006,6 +1018,23 @@ export const useSettingsStore = defineStore('settings', () => {
     lastNoteByProject.value = { ...lastNoteByProject.value, [projectId]: relPath };
   }
 
+  /**
+   * Record how far a session has been read, for the unread divider.
+   *
+   * Only ever moves forward: a late-arriving older message, or a transcript page loaded from
+   * history, must not drag the marker back and resurrect a divider the reader already cleared.
+   */
+  function markSessionRead(sessionKey: string | null | undefined, newestAt: string) {
+    if (!sessionKey || !newestAt.trim()) return;
+    const current = lastReadBySession.value[sessionKey];
+    if (current) {
+      const prev = Date.parse(current);
+      const next = Date.parse(newestAt);
+      if (Number.isFinite(prev) && Number.isFinite(next) && next <= prev) return;
+    }
+    lastReadBySession.value = { ...lastReadBySession.value, [sessionKey]: newestAt };
+  }
+
   /** Record the tab a project was left on. Callers filter to project-scoped routes first. */
   function rememberProjectRoute(projectId: string | null | undefined, path: string) {
     if (!projectId || !path.trim()) return;
@@ -1074,6 +1103,8 @@ export const useSettingsStore = defineStore('settings', () => {
     rememberProjectRoute,
     lastNoteByProject,
     rememberProjectNote,
+    lastReadBySession,
+    markSessionRead,
     lastWorkMode,
     pinnedProjectTabs,
     projectSwitcherMode,
