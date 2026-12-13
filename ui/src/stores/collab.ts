@@ -285,7 +285,7 @@ export const useCollabStore = defineStore('collab', () => {
         serverUrl: settings.serverUrl,
         daemonRelayUrl: daemonConfig.value?.relay_url ?? null,
         candidates,
-        probeDaemonUrl: (url) => probeIsDaemonEndpoint(url, undefined, 1800),
+        probeDaemonUrl: (url) => probeIsDaemonEndpoint(url, undefined, 3000),
       });
       if (seq !== autoElectSeq) return null;
       electedHub.value = result;
