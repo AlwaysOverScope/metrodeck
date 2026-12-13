@@ -134,11 +134,11 @@ const daemonHost = computed(() => {
 const collabSummary = computed(() => collab.collabDeviceSummary);
 const collabStatusLabel = computed(() => {
   if (!settings.collabEnabled || collab.connectionState === 'disabled') return 'Off';
-  if (collab.probingAutoPeer) return 'Finding…';
   if (collab.connectionState === 'connected') {
     const n = collabSummary.value.totalCount;
     return `${n} live`;
   }
+  if (collab.probingAutoPeer && !collab.lastError) return 'Finding…';
   if (collab.connectionState === 'connecting') return 'Connecting…';
   if (collab.connectionState === 'unavailable') return 'Unavailable';
   return 'Offline';
@@ -328,7 +328,7 @@ onUnmounted(() => {
           </div>
 
           <div
-            v-if="collabHubSummary && collab.connectionState === 'connected'"
+            v-if="collabHubSummary && (collab.connectionState === 'connected' || Boolean(collab.lastError))"
             class="acct-collab__hub mono"
             :title="collab.activeHubUrl || undefined"
           >

@@ -299,6 +299,23 @@ export function buildAutoCollabCandidates(opts: {
 }
 
 /**
+ * Stable topology signature for auto-collab hub election so periodic telemetry updates
+ * (CPU/RAM/last_seen_at heartbeats inside `managed_infras`) do not re-trigger probing loops.
+ */
+export function computeAutoCollabCandidateSignature(opts: {
+  serverUrl: string;
+  daemonRelayUrl?: string | null;
+  candidates: AutoCollabCandidate[];
+}): string {
+  const srv = opts.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
+  const relay = (opts.daemonRelayUrl ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const cands = opts.candidates
+    .map((c) => `${c.tier}:${c.id}:${c.isSelf ? '1' : '0'}:${c.urls.join(',')}`)
+    .join('|');
+  return `${srv}#${relay}#${cands}`;
+}
+
+/**
  * Deterministically elects the collaboration hub for two or more standalone computers signed into
  * the same account.
  */

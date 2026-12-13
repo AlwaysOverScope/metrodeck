@@ -2681,6 +2681,28 @@ export class AeApiClient {
     );
   }
 
+  async mintPeerCollabWsTicket(req: {
+    target_url: string;
+    infra_id?: string | null;
+  }): Promise<{
+    ok: boolean;
+    ticket: string;
+    expires_in_secs?: number;
+    unsupported?: boolean;
+  }> {
+    return this.request(
+      '/api/v1/collab/peer-ws-ticket',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          target_url: req.target_url,
+          ...(req.infra_id ? { infra_id: req.infra_id } : {}),
+        }),
+      },
+      12_000
+    );
+  }
+
   async updateCollabConfig(
     req: import('@/types/protocol').UpdateCollabConfigRequest
   ): Promise<{
