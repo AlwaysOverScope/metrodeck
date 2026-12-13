@@ -10270,14 +10270,12 @@ async function quickApproveSessionReview(approvalId: string) {
                     </span>
                     <template v-else-if="sessionDraftPreview(s)">
                       <span class="preview-draft">Draft:</span>
-                      <span class="session-row__preview-text session-row__preview-text--draft">
+                      <span
+                        class="session-row__preview-text session-row__preview-text--draft"
+                        :class="{ 'ae-shimmer-text': sessionDraftTyping(s) }"
+                      >
                         {{ sessionDraftPreview(s) }}
                       </span>
-                      <span
-                        v-if="sessionDraftTyping(s)"
-                        class="session-row__draft-typing ae-shimmer-text"
-                        aria-hidden="true"
-                      >…</span>
                     </template>
                     <span
                       v-else-if="rowView(s.key).activityLabel"
@@ -15165,16 +15163,6 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-amber-fg);
   font-weight: 600;
   flex-shrink: 0;
-}
-
-/*
- * The live-typing ellipsis. `flex-shrink: 0` so it survives the truncation of the draft text it
- * follows — it is the part that carries the meaning, and a clipped shimmer reads as a glitch.
- */
-.session-row__draft-typing {
-  flex-shrink: 0;
-  font-weight: 700;
-  letter-spacing: 0.08em;
 }
 
 .session-row__preview-text--draft {
