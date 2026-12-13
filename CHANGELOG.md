@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.2.29] - 2026-12-13
+
+### Features
+
+- **specflow**: Added daemon coordinator queue, history claim, mid-run deltas, and stalemate protection (#157).
+- **notifications**: Added `notify_user` MCP tool with native desktop/mobile notifications and configurable chime (#152).
+
+### Fixes
+
+- **federation, ui**: Kept remote sessions listed across sleep and wake transitions (#154).
+- **collab, sync**: Resolved cross-device live draft sync drops, `host_node` Homelab election, and Personal-mode `org_mismatch` (#155).
+- **ui**: Stopped deleting sent prompts that the agent never acknowledged (#156), and kept click-anchored context menus inside the window (#153).
+
 ## [v0.2.28] - 2026-12-12
 
 ### Fixes
