@@ -2905,6 +2905,161 @@ def test_32_specflow_coordinator_queue_and_deltas(page: Page, h: FlowHarness) ->
     h.assert_no_runtime_errors("specflow_coordinator_queue_and_deltas")
 
 
+def test_33_two_client_live_collab_draft_sync(page: Page, h: FlowHarness) -> None:
+    """Real 2-browser-context end-to-end test proving live WebSocket prompt draft mirroring
+    between two independent MetroDeck clients (PC + MBP) connected to a live daemon:
+    1. Both independent Chromium contexts (separate localStorage, IndexedDB, client_id, WS)
+       open the exact same agent session in WorkView.
+    2. `/api/v1/collab/status` confirms >= 2 live connections on the hub and the collab strip
+       surfaces peer presence.
+    3. Multiple debounced typing bursts on Client A mirror live into Client B's composer.
+    4. Bidirectional edit from Client B (local version starting at 1) mirrors back to Client A.
+    5. Reloading Client B hydrates the warm draft from `room_snapshot`, and subsequent edits
+       from reloaded Client B still mirror live to Client A (no stale-version drops).
+    """
+    # Ensure we have a project and spawn a lightweight ACP agent session for both clients to open
+    projects = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
+    assert projects, "Expected at least one project before running 2-client collab E2E"
+    proj_id = projects[0]["id"]
+
+    spawn_resp = http_json(
+        f"{h.daemon_url}/api/v1/agents",
+        method="POST",
+        body={
+            "name": "e2e-collab-session",
+            "runtime": "claude",
+            "role": "worker",
+            "project_id": proj_id,
+            "transport": "acp",
+        },
+    )
+    agent = spawn_resp.get("agent") or {}
+    agent_id = agent.get("entity_id")
+    assert agent_id, f"Expected spawned ACP agent id for collab E2E, got {spawn_resp}"
+
+    browser = page.context.browser
+    assert browser is not None, "Expected active Playwright browser instance"
+    context_b = browser.new_context(viewport={"width": 1360, "height": 880})
+    page_b_errors: list[str] = []
+    page_b_console_errors: list[str] = []
+
+    try:
+        page_b = context_b.new_page()
+        page_b.on("pageerror", lambda exc: page_b_errors.append(str(exc)))
+        page_b.on(
+            "console",
+            lambda msg: (
+                page_b_console_errors.append(msg.text)
+                if msg.type == "error"
+                and "ERR_CONNECTION_REFUSED" not in msg.text
+                and "Failed to fetch" not in msg.text
+                else None
+            ),
+        )
+        # Seed Client B with its own distinct clientId, pointed at the exact same daemon & project
+        page_b.add_init_script(
+            f"""
+            (() => {{
+              if (!localStorage.getItem('__e2e_seeded_b')) {{
+                localStorage.setItem('__e2e_seeded_b', '1');
+                localStorage.setItem('metrodeck_settings_v1', JSON.stringify({{
+                  schemaVersion: 2,
+                  serverUrl: {json.dumps(h.daemon_url)},
+                  authToken: '',
+                  clientId: 'e2e-mbp-client-b',
+                  operatorName: 'E2E MacBook',
+                  activeProjectId: {json.dumps(proj_id)},
+                  theme: 'dark',
+                  themePreference: 'dark',
+                  themePreset: 'oled-ink',
+                  setupComplete: true,
+                  simulatedOffline: false,
+                  collabEnabled: true,
+                  collabEndpointMode: 'auto',
+                  collabAutoModeMigrated: true,
+                  collabDraftSync: true,
+                  collabNoteLiveSync: true
+                }}));
+                localStorage.setItem('md_desktop_core_setup_done_v1', '1');
+              }}
+              sessionStorage.setItem('ae_first_run_dismissed', '1');
+            }})();
+            """
+        )
+
+        # Open the exact same project & agent session on BOTH Client A and Client B
+        h.goto_hash(page, f"/?project={proj_id}&agent={agent_id}")
+        h.goto_hash(page_b, f"/?project={proj_id}&agent={agent_id}")
+
+        composer_a = page.locator("textarea.t3-composer-textarea").first
+        composer_b = page_b.locator("textarea.t3-composer-textarea").first
+        expect(composer_a).to_be_visible(timeout=10_000)
+        expect(composer_b).to_be_visible(timeout=10_000)
+
+        # 1. Wait for BOTH independent WebSocket clients to be registered on `/api/v1/collab/status`
+        deadline = time.time() + 10.0
+        collab_status: dict = {}
+        while time.time() < deadline:
+            collab_status = http_json(f"{h.daemon_url}/api/v1/collab/status")
+            if int(collab_status.get("active_connections", 0)) >= 2:
+                break
+            page.wait_for_timeout(200)
+        assert int(collab_status.get("active_connections", 0)) >= 2, (
+            f"Expected >= 2 live collab WebSocket connections, got {collab_status}"
+        )
+
+        # Peer presence strip should appear above the composer on Client A
+        expect(page.locator(".t3-collab-strip").first).to_be_visible(timeout=8_000)
+
+        # 2. PC -> MBP: multiple debounced typing bursts on Client A mirror live into Client B
+        composer_a.click()
+        composer_a.fill("Half-typed prompt ")
+        page.wait_for_timeout(250)
+        composer_a.fill("Half-typed prompt from PC ")
+        page.wait_for_timeout(250)
+        composer_a.fill("Half-typed prompt from PC in real time")
+
+        expect(composer_b).to_have_value("Half-typed prompt from PC in real time", timeout=8_000)
+        expect(page_b.locator(".t3-collab-strip").first).to_contain_text("Live draft from", timeout=5_000)
+
+        # 3. MBP -> PC: Client B continues editing -> mirrors live back into Client A's composer
+        composer_b.click()
+        composer_b.fill("Half-typed prompt from PC in real time + finished on MBP")
+        expect(composer_a).to_have_value(
+            "Half-typed prompt from PC in real time + finished on MBP",
+            timeout=8_000,
+        )
+
+        # 4. Reload Client B (resets in-memory draft version counter to 0 while keeping same client_id)
+        #    -> reconnects, hydrates warm draft, and subsequent edit from reloaded Client B still mirrors to Client A!
+        page_b.reload(wait_until="domcontentloaded")
+        composer_b = page_b.locator("textarea.t3-composer-textarea").first
+        expect(composer_b).to_be_visible(timeout=10_000)
+        expect(composer_b).to_have_value(
+            "Half-typed prompt from PC in real time + finished on MBP",
+            timeout=8_000,
+        )
+        # Wait for reloaded Client B's WebSocket to rejoin the draft room before typing
+        expect(page_b.locator(".t3-collab-strip").first).to_be_visible(timeout=8_000)
+
+        composer_b.click()
+        composer_b.fill("Fresh draft typed after MBP reload")
+        expect(composer_a).to_have_value("Fresh draft typed after MBP reload", timeout=8_000)
+
+        assert not page_b_errors, f"[collab_client_b] Uncaught page errors: {page_b_errors}"
+        assert not page_b_console_errors, f"[collab_client_b] Console errors: {page_b_console_errors}"
+        h.assert_no_runtime_errors("two_client_live_collab_draft_sync")
+    finally:
+        try:
+            context_b.close()
+        except Exception:
+            pass
+        try:
+            http_json(f"{h.daemon_url}/api/v1/agents/{agent_id}/shutdown", method="POST")
+        except Exception:
+            pass
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -2938,6 +3093,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("30_canvas_drag_and_drop_elements", test_30_canvas_drag_and_drop_elements),
     ("31_canvas_connector_arrow_directions", test_31_canvas_connector_arrow_directions),
     ("32_specflow_coordinator_queue_and_deltas", test_32_specflow_coordinator_queue_and_deltas),
+    ("33_two_client_live_collab_draft_sync", test_33_two_client_live_collab_draft_sync),
 ]
 
 
