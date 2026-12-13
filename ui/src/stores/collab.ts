@@ -297,8 +297,20 @@ export const useCollabStore = defineStore('collab', () => {
       const isRemoteTarget =
         Boolean(cleanTarget) && cleanTarget.toLowerCase() !== cleanLocal.toLowerCase();
 
-      const refreshRemoteBearer = async (force: boolean, currentToken: string): Promise<string> => {
-        if (!isRemoteTarget) return currentToken;
+      const refreshBearer = async (force: boolean, currentToken: string): Promise<string> => {
+        if (!isRemoteTarget) {
+          const jwtExp =
+            currentToken && looksLikeJwt(currentToken) ? getJwtExpMs(currentToken) : null;
+          const needsRefresh =
+            force || !currentToken || (jwtExp !== null && jwtExp <= Date.now() + 60_000);
+          if (needsRefresh) {
+            const refreshed = await app.ensureFreshSessionTokens(force).catch(() => null);
+            if (refreshed?.trim()) {
+              return refreshed.trim();
+            }
+          }
+          return currentToken;
+        }
         const devSess = loadDeviceSession(cleanTarget);
         if (devSess) {
           const refreshedDev = await refreshDeviceSession(
@@ -333,7 +345,10 @@ export const useCollabStore = defineStore('collab', () => {
               baseUrl: cleanTarget,
               authToken: token,
             }))
-          : api;
+          : new AeApiClient(() => ({
+              baseUrl: settings.serverUrl,
+              authToken: token || settings.authToken,
+            }));
         const res = await targetApi.mintCollabWsTicket();
         if (res && typeof res.ticket === 'string' && res.ticket.trim()) {
           return { status: 'ok', ticket: res.ticket.trim() };
@@ -342,9 +357,7 @@ export const useCollabStore = defineStore('collab', () => {
       };
 
       let effectiveToken = (bearerToken ?? (isRemoteTarget ? resolveAutoAuthToken() : settings.authToken)).trim();
-      if (isRemoteTarget) {
-        effectiveToken = await refreshRemoteBearer(false, effectiveToken);
-      }
+      effectiveToken = await refreshBearer(false, effectiveToken);
 
       try {
         return await callMint(effectiveToken);
@@ -355,20 +368,18 @@ export const useCollabStore = defineStore('collab', () => {
           }
           if (err.status === 401 || err.status === 403) {
             // Retry once after force-refreshing target device session or Google OIDC ID token
-            if (isRemoteTarget) {
-              const retryToken = await refreshRemoteBearer(true, effectiveToken);
-              if (retryToken && retryToken !== effectiveToken) {
-                try {
-                  return await callMint(retryToken);
-                } catch (retryErr) {
-                  if (retryErr instanceof ApiHttpError && (retryErr.status === 401 || retryErr.status === 403)) {
-                    return { status: 'unauthorized', error: retryErr.message };
-                  }
-                  return {
-                    status: 'error',
-                    error: retryErr instanceof Error ? retryErr.message : String(retryErr),
-                  };
+            const retryToken = await refreshBearer(true, effectiveToken);
+            if (retryToken && retryToken !== effectiveToken) {
+              try {
+                return await callMint(retryToken);
+              } catch (retryErr) {
+                if (retryErr instanceof ApiHttpError && (retryErr.status === 401 || retryErr.status === 403)) {
+                  return { status: 'unauthorized', error: retryErr.message };
                 }
+                return {
+                  status: 'error',
+                  error: retryErr instanceof Error ? retryErr.message : String(retryErr),
+                };
               }
             }
             return { status: 'unauthorized', error: err.message };
@@ -381,8 +392,8 @@ export const useCollabStore = defineStore('collab', () => {
       }
     },
     onAuthError: () => {
-      // If a remote auto-elected peer rejected an expired OIDC/device token, refresh once cleanly;
-      // otherwise run a lightweight daemon status check without spinning a reconnect loop.
+      // Refresh expired OIDC/device tokens once cleanly — both for remote auto-elected peers AND
+      // for the active connected daemon (e.g. Homelab after laptop sleep/token rotation).
       const hub = electedHub.value;
       if (settings.collabEndpointMode === 'auto' && hub?.isRemotePeer) {
         const devSess = loadDeviceSession(hub.targetUrl);
@@ -406,7 +417,18 @@ export const useCollabStore = defineStore('collab', () => {
           return;
         }
       }
-      void refreshDaemonCollabStatus().catch(() => null);
+      void app
+        .ensureFreshSessionTokens(true)
+        .then((tok) => {
+          if (tok) {
+            client.reconcileConnection(true);
+          } else {
+            void refreshDaemonCollabStatus().catch(() => null);
+          }
+        })
+        .catch(() => {
+          void refreshDaemonCollabStatus().catch(() => null);
+        });
     },
     getResolvedAutoAuthToken: resolveAutoAuthToken,
     onUnexpectedDisconnect: () => {
@@ -423,10 +445,9 @@ export const useCollabStore = defineStore('collab', () => {
         'Operator',
       deviceName: detectDeviceName(),
       platform: detectPlatform(),
-      orgId:
-        daemonConfig.value?.org_id ??
-        app.storageStatus?.config?.org_id ??
-        null,
+      // Only send org/workspace scope explicitly configured on the collab hub itself; never leak
+      // storage-sync `org_id` onto a Personal-mode collab hub (which rejects `Hello` with `org_mismatch`).
+      orgId: daemonConfig.value?.org_id ?? null,
       workspaceId: daemonConfig.value?.workspace_id ?? null,
     }),
     onStateChange: (next, info) => {

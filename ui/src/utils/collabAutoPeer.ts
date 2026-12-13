@@ -150,6 +150,12 @@ function collectNonLoopbackUrls(rawUrls: Array<string | null | undefined>): stri
   return out;
 }
 
+function isExplicitServerInfra(infra: AutoCollabInfraLike): boolean {
+  const isAutoDesktopPeer =
+    infra.mode === 'local_hosted' || infra.metadata?.auto_hosted_peer === 'true';
+  return !isAutoDesktopPeer && infra.id !== 'local-pc';
+}
+
 function collectInfraNonLoopbackUrls(infra: AutoCollabInfraLike): string[] {
   const raw: string[] = [];
   const metaList = infra.metadata?.daemon_endpoints;
@@ -168,11 +174,13 @@ function collectInfraNonLoopbackUrls(infra: AutoCollabInfraLike): string[] {
   if (infra.endpoint) {
     baseUrls.push(infra.endpoint);
   }
+  const shouldDeriveDaemonPort = isExplicitServerInfra(infra);
   for (const u of baseUrls) {
     raw.push(u);
-    // Control-plane servers (e.g. Homelab) often register their :8430 infra endpoint while the
-    // realtime collab hub lives on the companion :8420 metrodeck-daemon port on the same host.
-    if (infra.mode === 'control_plane') {
+    // Dedicated/always-on servers (e.g. Homelab registered as `control_plane` or explicit
+    // `host_node`) often store their :8430 infra endpoint while the realtime collab hub lives
+    // on the companion :8420 metrodeck-daemon port on the same host.
+    if (shouldDeriveDaemonPort) {
       const daemonCompanion = deriveCompanionDaemonUrl(u);
       if (daemonCompanion) raw.push(daemonCompanion);
     }
@@ -244,7 +252,11 @@ export function buildAutoCollabCandidates(opts: {
       (infra.id === 'local-pc' && Boolean(opts.localInfra?.config?.enabled)) ||
       urls.some((u) => selfOrigins.has(normalizeUrlOrigin(u)));
     const tier: 0 | 1 | 2 =
-      infra.mode === 'control_plane' ? 0 : isAutoDesktopPeer ? 1 : 2;
+      infra.mode === 'control_plane' || isExplicitServerInfra(infra)
+        ? 0
+        : isAutoDesktopPeer
+          ? 1
+          : 2;
     const canonicalId =
       infra.id === 'local-pc' && isSelf ? `device:${opts.selfClientId}` : `infra:${infra.id}`;
 
