@@ -57,6 +57,15 @@ export interface PendingPromptInput {
    * Distinct from `reflected`/`queued`, which are about a durable copy being *visible*.
    */
   accepted?: boolean;
+  /**
+   * The sync engine still holds this command as `queued` or `in_flight`.
+   *
+   * Also a not-lost state, and the one that was missing: `accepted` only becomes true once the
+   * ack comes *back*, so everything before that fell on the short window — including the cold
+   * start that takes longer than the window itself. A command the engine is still carrying has
+   * not been lost by definition, whatever the clock says.
+   */
+  inOutbox?: boolean;
   graceMs?: number;
 }
 
@@ -64,6 +73,10 @@ export function pendingPromptDisposition(input: PendingPromptInput): PendingProm
   // Either of these means the message exists somewhere that survives a reload, which is the only
   // good reason to forget the local copy.
   if (input.reflected || input.queued) return 'settled';
+
+  // Still in the engine's hands. Not settled — there is no durable copy to show yet — but there
+  // is nothing to warn about either, so age does not get a vote.
+  if (input.inOutbox) return 'pending';
 
   const grace =
     input.graceMs ?? (input.accepted ? ACCEPTED_PROMPT_GRACE_MS : PENDING_PROMPT_GRACE_MS);
