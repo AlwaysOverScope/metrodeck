@@ -931,6 +931,7 @@ pub fn mcp_tool_definitions() -> Value {
         arr.push(notify_user_mcp_tool_definition());
         arr.extend(compute_mcp_tool_definitions());
         arr.extend(specflow_mcp_tool_definitions());
+        arr.extend(project_mcp_tool_definitions());
         arr.extend(mcp_integration_tool_definitions());
     }
     tools
@@ -1126,6 +1127,55 @@ fn specflow_mcp_tool_definitions() -> Vec<Value> {
                     "project_id": { "type": "string" }
                 },
                 "required": ["summary"]
+            }
+        }),
+    ]
+}
+
+fn project_mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "project_list",
+            "description": "List MetroDeck projects (id, name, category, workspace_seed, and linked Git resources) so you can inspect existing projects before creating a new one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "project_create",
+            "description": "Create a new MetroDeck project and optionally hook it up to Git (clone an existing repo, create a new private GitHub/GitLab repo, or initialize a local git repo) and seed initial SpecFlow spec notes in `.metrodeck/notes/`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Display name for the new project, e.g. 'SpecFlow Sandbox'." },
+                    "description": { "type": "string", "description": "Optional short description of the project." },
+                    "category": { "type": "string", "description": "Optional category (e.g. 'sandbox', 'side_project', 'contract')." },
+                    "git_mode": {
+                        "type": "string",
+                        "enum": ["clone", "create_remote", "init_local", "none"],
+                        "description": "Git setup mode. Defaults to 'clone' when remote_url is provided, 'create_remote' when repo_name is provided, or 'none'."
+                    },
+                    "remote_url": { "type": "string", "description": "Existing Git repository URL to clone (for git_mode='clone')." },
+                    "repo_name": { "type": "string", "description": "New remote repository name (for git_mode='create_remote')." },
+                    "namespace": { "type": "string", "description": "Optional GitHub org or GitLab group namespace (for git_mode='create_remote')." },
+                    "private": { "type": "boolean", "description": "Whether a newly created remote repo should be private (default true)." },
+                    "default_branch": { "type": "string", "description": "Default branch name (default 'main')." },
+                    "integration_id": { "type": "string", "description": "Optional GitHub/GitLab integration ID (auto-resolves default connected provider if omitted)." },
+                    "initial_notes": {
+                        "type": "array",
+                        "description": "Optional initial SpecFlow Markdown notes to create inside the new project's `.metrodeck/notes/` vault.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative path, e.g. 'Rate-Limiter-Spec.md'." },
+                                "content": { "type": "string", "description": "Initial Markdown content." }
+                            },
+                            "required": ["path", "content"]
+                        }
+                    }
+                },
+                "required": ["name"]
             }
         }),
     ]
@@ -1953,6 +2003,174 @@ async fn execute_mcp_tool_direct(
                     })),
                 })),
                 Err(e) => mcp_tool_err(e),
+            }
+        }
+        "project_list" => match state.store.list_projects() {
+            Ok(projects) => {
+                let summary: Vec<Value> = projects
+                    .into_iter()
+                    .map(|p| {
+                        json!({
+                            "id": p.id,
+                            "name": p.name,
+                            "description": p.description,
+                            "category": p.category,
+                            "workspace_seed": p.workspace_seed,
+                            "resources": p.resources.iter().map(|r| json!({
+                                "id": r.id,
+                                "kind": r.kind,
+                                "label": r.label,
+                                "target": r.target,
+                            })).collect::<Vec<_>>(),
+                            "created_at": p.created_at,
+                        })
+                    })
+                    .collect();
+                mcp_tool_ok(json!({ "ok": true, "projects": summary }))
+            }
+            Err(e) => mcp_tool_err(format!("failed to list projects: {e}")),
+        },
+        "project_create" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                return mcp_tool_err("name is required");
+            }
+            let description = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let category = args
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("sandbox")
+                .to_string();
+            let remote_url = args
+                .get("remote_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let repo_name = args
+                .get("repo_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let raw_mode = args
+                .get("git_mode")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase());
+
+            let git_mode = match raw_mode.as_deref() {
+                Some("clone") => Some(metrodeck_protocol::ProjectGitMode::Clone),
+                Some("create_remote") => Some(metrodeck_protocol::ProjectGitMode::CreateRemote),
+                Some("init_local") => Some(metrodeck_protocol::ProjectGitMode::InitLocal),
+                Some("none") => None,
+                Some(other) => {
+                    return mcp_tool_err(format!(
+                        "invalid git_mode '{other}'; expected 'clone', 'create_remote', 'init_local', or 'none'"
+                    ))
+                }
+                None => {
+                    if remote_url.is_some() {
+                        Some(metrodeck_protocol::ProjectGitMode::Clone)
+                    } else if repo_name.is_some() {
+                        Some(metrodeck_protocol::ProjectGitMode::CreateRemote)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let git = git_mode.map(|mode| metrodeck_protocol::ProjectGitSetup {
+                mode,
+                integration_id: args
+                    .get("integration_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                remote_url,
+                additional_remote_urls: Vec::new(),
+                repo_name,
+                namespace: args
+                    .get("namespace")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                private: args.get("private").and_then(|v| v.as_bool()).unwrap_or(true),
+                default_branch: args
+                    .get("default_branch")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                local_path: None,
+                create_readme: false,
+                push_initial_commit: false,
+            });
+
+            let create_req = metrodeck_protocol::CreateProjectRequest {
+                name,
+                description,
+                category,
+                workspace_seed: None,
+                default_host_id: None,
+                allowed_capabilities: Vec::new(),
+                resources: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+                git,
+            };
+
+            match crate::engine::create_project(state, create_req).await {
+                Ok((project, seq)) => {
+                    let mut seeded_notes: Vec<String> = Vec::new();
+                    if let Some(items) = args.get("initial_notes").and_then(|v| v.as_array()) {
+                        for item in items.iter().take(20) {
+                            let npath = item
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let ncontent =
+                                item.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                            if npath.is_empty() {
+                                continue;
+                            }
+                            let wreq = WriteNoteRequest {
+                                project_id: Some(project.id.clone()),
+                                path: npath.to_string(),
+                                content: ncontent.to_string(),
+                                author_kind: Some("session".into()),
+                                author_label: Some(sender_label.clone()),
+                                session_id: ctx.agent_id.clone(),
+                                runtime: None,
+                                summary: Some("Seeded via project_create".into()),
+                                base_version: None,
+                            };
+                            if let Ok(written) = write_note_with_meta(state, &wreq) {
+                                seeded_notes.push(written.rel_path);
+                            }
+                        }
+                    }
+                    mcp_tool_ok(json!({
+                        "ok": true,
+                        "project": project,
+                        "seeded_notes": seeded_notes,
+                        "seq": seq,
+                    }))
+                }
+                Err(e) => mcp_tool_err(format!("failed to create project: {e}")),
             }
         }
         "submit_code_review" => {
@@ -3918,6 +4136,8 @@ mod tests {
         assert!(names.contains(&"specflow_task_update"));
         assert!(names.contains(&"specflow_task_claim_delta"));
         assert!(names.contains(&"specflow_task_complete"));
+        assert!(names.contains(&"project_list"));
+        assert!(names.contains(&"project_create"));
         assert!(names.contains(&"submit_code_review"));
         assert!(names.contains(&"get_review_status"));
         assert!(names.contains(&"git_list_resources"));
@@ -4877,6 +5097,67 @@ mod tests {
         assert_eq!(done_parsed["level"], "done");
         assert_eq!(done_parsed["priority"], "normal");
         assert_eq!(done_parsed["play_sound"], false);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_project_create_and_list_with_initial_notes() {
+        let tmp = std::env::temp_dir()
+            .join(format!("md-mcp-proj-create-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let ctx = McpHttpQuery {
+            project_id: None,
+            agent_id: Some("agt-builder".into()),
+            agent_name: Some("Builder".into()),
+            agent_role: Some("orchestrator".into()),
+            token: None,
+        };
+
+        let created = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "project_create",
+            &json!({
+                "name": "SpecFlow Sandbox",
+                "description": "Sandbox project for SpecFlow",
+                "category": "sandbox",
+                "git_mode": "init_local",
+                "initial_notes": [
+                    {
+                        "path": "Rate-Limiter-Spec.md",
+                        "content": "# Rate Limiter\n- [ ] Add retryAfterMs\n"
+                    }
+                ]
+            }),
+        )
+        .await;
+        assert_ne!(created["isError"], true, "unexpected error: {created:?}");
+        let parsed: Value =
+            serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        let pid = parsed["project"]["id"].as_str().unwrap().to_string();
+        assert_eq!(parsed["project"]["name"], "SpecFlow Sandbox");
+        assert_eq!(parsed["seeded_notes"], json!(["Rate-Limiter-Spec.md"]));
+
+        // Verify project_list returns the newly created project
+        let listed = execute_mcp_tool_direct(&state, &ctx, "project_list", &json!({})).await;
+        assert_ne!(listed["isError"], true);
+        let list_parsed: Value =
+            serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(list_parsed["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == pid && p["name"] == "SpecFlow Sandbox"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
