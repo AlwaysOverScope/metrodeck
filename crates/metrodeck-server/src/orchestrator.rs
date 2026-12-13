@@ -148,10 +148,49 @@ pub fn resolve_target_session<'a>(
 
     match matches.len() {
         1 => Ok(matches[0]),
-        0 => Err(format!(
-            "no session matching '{}' found in this project",
-            q
-        )),
+        0 => {
+            // A bare "not found" is a dead end, and a dead end is what makes an agent guess —
+            // which is how a message meant for one session gets typed into another's terminal.
+            // The ambiguous branch below already lists what it matched; this one must too.
+            //
+            // `runtime` is included on purpose. A runtime's own peer list (Claude's `ListAgents`,
+            // AGY's equivalent) shows only sessions of that same runtime, so an `agy` target is
+            // invisible from a Claude session and reads as "this session does not exist" even
+            // while it is alive and working. This list is the whole project, every runtime.
+            const MAX_LISTED: usize = 20;
+            let mut known: Vec<String> = sessions
+                .iter()
+                .map(|s| {
+                    let status = serde_json::to_value(s.status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    format!(
+                        "{} ({}, {}, {})",
+                        s.name.trim(),
+                        s.entity_id,
+                        runtime_label(&s.runtime),
+                        status
+                    )
+                })
+                .collect();
+            known.sort();
+            if known.is_empty() {
+                return Err(format!(
+                    "no session matching '{q}' found in this project, which has no other sessions"
+                ));
+            }
+            let total = known.len();
+            let shown = known.len().min(MAX_LISTED);
+            let mut listed = known[..shown].join(", ");
+            if total > shown {
+                listed.push_str(&format!(", and {} more", total - shown));
+            }
+            Err(format!(
+                "no session matching '{q}' found in this project. Addressable sessions \
+                 (name, entity_id, runtime, status): {listed}"
+            ))
+        }
         _ => {
             let names: Vec<String> = matches
                 .iter()
@@ -646,6 +685,77 @@ mod tests {
             created_at: None,
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn an_unresolvable_target_names_the_sessions_that_do_exist() {
+        // From a real incident: an agent was handed the id `panascais-data-cente-1-70bd666b` and
+        // could not resolve it, because the only peer list it had showed its own runtime's
+        // sessions and that target is an AGY one. It got a bare "not found", correctly refused to
+        // guess (the message was a clearance to touch hardware, and guessing would have started
+        // an unrelated agent on it), and the operator had to relay by hand.
+        //
+        // A dead end is what forces that choice, so the error has to carry the alternatives.
+        let mut agy = sample_session("panascais-data-cente-1-70bd666b", "DC Worker", "worker");
+        agy.runtime = AgentRuntime::Agy;
+        agy.status = EntityStatus::Working;
+        let list = vec![
+            sample_session("panascais-data-cente-1-cccd840b", "DC Claude A", "worker"),
+            agy,
+        ];
+
+        let err = resolve_target_session(&list, "isolated-pops").unwrap_err();
+        assert!(
+            err.contains("isolated-pops"),
+            "the error must repeat what was asked for: {err}"
+        );
+        // Every session, whatever its runtime — that is the fact the caller was missing.
+        assert!(
+            err.contains("panascais-data-cente-1-70bd666b"),
+            "an unresolvable target must list the AGY session too: {err}"
+        );
+        assert!(
+            err.contains("panascais-data-cente-1-cccd840b"),
+            "and the Claude one: {err}"
+        );
+        assert!(
+            err.contains("agy"),
+            "runtime is the detail that explains the invisibility: {err}"
+        );
+        assert!(err.contains("working"), "status helps pick the live one: {err}");
+
+        // The exact id still resolves — the point is discoverability, not a looser match.
+        assert_eq!(
+            resolve_target_session(&list, "panascais-data-cente-1-70bd666b")
+                .unwrap()
+                .entity_id,
+            "panascais-data-cente-1-70bd666b"
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_target_in_an_empty_project_says_so_plainly() {
+        // Listing nothing would read as a truncated sentence; say why the list is empty.
+        let err = resolve_target_session(&[], "anyone").unwrap_err();
+        assert!(err.contains("anyone"), "{err}");
+        assert!(
+            err.contains("no other sessions"),
+            "an empty project needs its own wording: {err}"
+        );
+    }
+
+    #[test]
+    fn a_long_session_list_is_capped_rather_than_dumped() {
+        // A busy project should not turn one failed send into a wall of text.
+        let list: Vec<_> = (0..40)
+            .map(|i| sample_session(&format!("agent-{i:02}"), &format!("Worker {i:02}"), "worker"))
+            .collect();
+        let err = resolve_target_session(&list, "zzz-nope").unwrap_err();
+        assert!(err.contains("and 20 more"), "expected a cap marker: {err}");
+        assert!(
+            err.matches("agent-").count() <= 21,
+            "the list must stay bounded: {err}"
+        );
     }
 
     #[test]
