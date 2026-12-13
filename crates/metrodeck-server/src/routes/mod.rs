@@ -100,6 +100,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/collab/ws-ticket",
             post(crate::collab::api_collab_ws_ticket),
         )
+        .route(
+            "/api/v1/collab/peer-ws-ticket",
+            post(crate::collab::api_collab_peer_ws_ticket),
+        )
         .route("/api/v1/collab/status", get(crate::collab::api_collab_status))
         .route(
             "/api/v1/collab/config",

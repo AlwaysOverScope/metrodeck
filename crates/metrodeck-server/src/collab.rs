@@ -2201,6 +2201,380 @@ pub async fn api_collab_ws_ticket(
     })))
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PeerCollabWsTicketRequest {
+    pub target_url: String,
+    #[serde(default)]
+    pub infra_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthorizedPeerTarget {
+    infra_id: Option<String>,
+    name: String,
+    auth_mode: InfraAuthMode,
+}
+
+fn url_origin_key(raw: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        "ws" => {
+            let _ = parsed.set_scheme("http");
+        }
+        "wss" => {
+            let _ = parsed.set_scheme("https");
+        }
+        _ => return None,
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        None
+    } else {
+        Some(origin.to_ascii_lowercase())
+    }
+}
+
+fn derive_companion_daemon_origin_url(raw: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    if parsed.port() == Some(8430) {
+        let _ = parsed.set_port(Some(8420));
+        return Some(parsed.as_str().trim_end_matches('/').to_string());
+    }
+    None
+}
+
+fn find_authorized_collab_peer_target(
+    state: &AppState,
+    target_url: &str,
+    requested_infra_id: Option<&str>,
+) -> Option<AuthorizedPeerTarget> {
+    let target_origin = url_origin_key(target_url)?;
+    let req_id = requested_infra_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let infras = state.store.list_managed_infras().unwrap_or_default();
+    let mut fallback_match: Option<AuthorizedPeerTarget> = None;
+
+    for infra in &infras {
+        let mut urls: Vec<String> = Vec::new();
+        if let Some(ep) = infra.metadata.get("daemon_endpoint") {
+            if !ep.trim().is_empty() {
+                urls.push(ep.trim().to_string());
+            }
+        }
+        if let Some(list) = infra.metadata.get("daemon_endpoints") {
+            for part in list.split([',', ';', '\n']) {
+                if !part.trim().is_empty() {
+                    urls.push(part.trim().to_string());
+                }
+            }
+        }
+        let is_auto_peer = infra.mode == metrodeck_protocol::ManagedInfraMode::LocalHosted
+            || infra.metadata.get("auto_hosted_peer").map(String::as_str) == Some("true");
+        let derive_daemon = !is_auto_peer && infra.id != "local-pc";
+        let mut base_urls: Vec<String> = Vec::new();
+        for ep in &infra.endpoints {
+            if !ep.url.trim().is_empty() {
+                base_urls.push(ep.url.trim().to_string());
+            }
+        }
+        if !infra.endpoint.trim().is_empty() {
+            base_urls.push(infra.endpoint.trim().to_string());
+        }
+        for u in base_urls {
+            if derive_daemon {
+                if let Some(comp) = derive_companion_daemon_origin_url(&u) {
+                    urls.push(comp);
+                }
+            }
+            urls.push(u);
+        }
+
+        let matched = urls
+            .iter()
+            .filter_map(|u| url_origin_key(u))
+            .any(|orig| orig == target_origin);
+        if matched {
+            let candidate = AuthorizedPeerTarget {
+                infra_id: Some(infra.id.clone()),
+                name: infra.name.clone(),
+                auth_mode: infra.auth_mode,
+            };
+            if req_id.is_some_and(|rid| rid == infra.id) {
+                return Some(candidate);
+            }
+            if fallback_match.is_none() {
+                fallback_match = Some(candidate);
+            }
+        }
+    }
+
+    if fallback_match.is_some() {
+        return fallback_match;
+    }
+
+    let profile = crate::account_sync::get_or_init_profile(state);
+    for dev in &profile.devices {
+        if dev
+            .collab_endpoints
+            .iter()
+            .filter_map(|u| url_origin_key(u))
+            .any(|orig| orig == target_origin)
+        {
+            return Some(AuthorizedPeerTarget {
+                infra_id: None,
+                name: dev.device_name.clone(),
+                auth_mode: InfraAuthMode::Oidc,
+            });
+        }
+    }
+
+    let cfg = get_collab_config(state);
+    if let Some(relay) = cfg.relay_url.as_deref() {
+        if url_origin_key(relay).as_deref() == Some(target_origin.as_str()) {
+            return Some(AuthorizedPeerTarget {
+                infra_id: None,
+                name: "Account Relay".into(),
+                auth_mode: InfraAuthMode::Oidc,
+            });
+        }
+    }
+
+    None
+}
+
+async fn resolve_peer_ws_ticket_bearer(
+    state: &AppState,
+    target: &AuthorizedPeerTarget,
+    oidc_transport_verified: bool,
+    force_refresh: bool,
+) -> Option<String> {
+    let pairing_token = target
+        .infra_id
+        .as_deref()
+        .and_then(|id| crate::infra_registry::load_infra_token(state, id));
+
+    if target.auth_mode == InfraAuthMode::PairingToken {
+        if pairing_token.is_some() {
+            return pairing_token;
+        }
+    }
+
+    if oidc_transport_verified {
+        if force_refresh {
+            let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+        }
+        if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
+            return Some(tok);
+        }
+        if !force_refresh {
+            let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+            if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
+                return Some(tok);
+            }
+        }
+    }
+
+    pairing_token
+}
+
+/// `POST /api/v1/collab/peer-ws-ticket` — Broker a short-lived (30s) single-use collab WebSocket
+/// ticket from a registered same-account peer / Homelab hub using this local daemon's vaulted
+/// OIDC ID token or pairing token, so standalone Desktop Core clients can attach to a remote
+/// collab hub without ever exposing long-lived credentials to the WebView.
+pub async fn api_collab_peer_ws_ticket(
+    State(state): State<AppState>,
+    verified_op: Option<Extension<VerifiedOperatorAuth>>,
+    Json(req): Json<PeerCollabWsTicketRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if state.config.auth_mode != InfraAuthMode::Disabled && verified_op.is_none() {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "verified authentication is required to broker a peer collab WS ticket"
+            })),
+        ));
+    }
+
+    let clean_base = req.target_url.trim().trim_end_matches('/').to_string();
+    let parsed = reqwest::Url::parse(&clean_base).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid target_url" })),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "target_url must be a clean http:// or https:// base URL"
+            })),
+        ));
+    }
+    let ticket_url = format!("{clean_base}/api/v1/collab/ws-ticket");
+    if let Err(msg) = crate::extensions::validate_outbound_http_url(&ticket_url, &[]) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": format!("blocked peer URL: {msg}") })),
+        ));
+    }
+
+    let Some(target) =
+        find_authorized_collab_peer_target(&state, &clean_base, req.infra_id.as_deref())
+    else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "target_url is not a registered peer or same-account collab device"
+            })),
+        ));
+    };
+
+    let oidc_transport =
+        crate::peer_federation::resolve_secure_oidc_peer_transport(&ticket_url).await;
+    let oidc_transport_verified = oidc_transport.is_some();
+
+    let client = match oidc_transport
+        .as_ref()
+        .and_then(|tr| crate::peer_federation::build_pinned_oidc_client(tr, Duration::from_secs(10)))
+    {
+        Some(pinned) => pinned,
+        None => reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": format!("failed to build HTTP client: {e}") })),
+                )
+            })?,
+    };
+
+    let mut token =
+        resolve_peer_ws_ticket_bearer(&state, &target, oidc_transport_verified, false).await;
+
+    for attempt in 0..2 {
+        let mut req_builder = client.post(&ticket_url).json(&json!({}));
+        if let Some(ref tok) = token {
+            req_builder = req_builder.bearer_auth(tok);
+        }
+        let resp = match req_builder.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "ok": false,
+                        "error": format!("failed to reach collab hub '{}': {e}", target.name)
+                    })),
+                ));
+            }
+        };
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 && oidc_transport_verified {
+            let refreshed =
+                resolve_peer_ws_ticket_bearer(&state, &target, true, true).await;
+            if refreshed.is_some() && refreshed != token {
+                token = refreshed;
+                continue;
+            }
+        }
+
+        if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "ok": false,
+                    "unsupported": true,
+                    "error": "peer daemon does not support /api/v1/collab/ws-ticket"
+                })),
+            ));
+        }
+
+        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if status.is_success() {
+            if let Some(ticket) = body
+                .get("ticket")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let expires_in_secs = body
+                    .get("expires_in_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(WS_TICKET_TTL_SECS);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "ticket": ticket,
+                    "expires_in_secs": expires_in_secs,
+                })));
+            }
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("collab hub '{}' returned an empty ws-ticket", target.name)
+                })),
+            ));
+        }
+
+        let peer_err = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            let msg = if token.is_none() {
+                format!(
+                    "Sign in with Google on this daemon (or add a pairing token for '{}') to join live collab",
+                    target.name
+                )
+            } else {
+                peer_err.unwrap_or_else(|| {
+                    format!("collab hub '{}' rejected authentication", target.name)
+                })
+            };
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": msg })),
+            ));
+        }
+
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": peer_err.unwrap_or_else(|| format!("collab hub '{}' returned HTTP {}", target.name, status.as_u16()))
+            })),
+        ));
+    }
+
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "ok": false,
+            "error": format!("collab hub '{}' rejected authentication", target.name)
+        })),
+    ))
+}
+
 /// `PUT /api/v1/collab/config` — Configure the optional WebSocket collaboration overlay.
 pub async fn api_update_collab_config(
     State(state): State<AppState>,
@@ -4052,5 +4426,178 @@ mod tests {
             }
             other => panic!("expected ScopePeers, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn peer_ws_ticket_broker_authorizes_registered_homelab_and_blocks_unregistered_hosts() {
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(AppConfig::default(), store);
+        let now = Utc::now();
+
+        let homelab = metrodeck_protocol::ManagedInfraSpec {
+            id: "homelab-5ee2ef81".into(),
+            name: "Homelab".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::HostNode,
+            endpoint: "http://100.70.189.55:8430".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::default(),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: Default::default(),
+            drivers: vec![],
+            has_credentials: false,
+            health: Default::default(),
+            version: None,
+            last_seen_at: None,
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(homelab).unwrap();
+
+        // Both registered :8430 and companion daemon :8420 on Homelab must be authorized
+        let matched = find_authorized_collab_peer_target(
+            &state,
+            "http://100.70.189.55:8420",
+            Some("homelab-5ee2ef81"),
+        )
+        .expect("derived :8420 Homelab companion must be authorized");
+        assert_eq!(matched.infra_id.as_deref(), Some("homelab-5ee2ef81"));
+        assert_eq!(matched.auth_mode, InfraAuthMode::Oidc);
+
+        // Arbitrary unregistered host MUST be rejected (prevents OIDC token exfiltration)
+        assert!(
+            find_authorized_collab_peer_target(&state, "https://evil.example.com", None).is_none()
+        );
+        assert!(
+            find_authorized_collab_peer_target(&state, "http://100.70.189.99:8420", None).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_ws_ticket_broker_exchanges_vault_token_for_single_use_ticket() {
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use axum::Router;
+
+        let expected_secret = "mdk_vault_pairing_secret_12345";
+        let app = Router::new().route(
+            "/api/v1/collab/ws-ticket",
+            post(move |headers: HeaderMap| async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == format!("Bearer {expected_secret}") {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "ticket": "mdk_wst_mock_peer_ticket_abc",
+                            "expires_in_secs": 30
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "ok": false,
+                            "error": "missing Authorization: Bearer token (or ?token=)"
+                        })),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("mdt-peer-broker-{}", Uuid::now_v7().simple()));
+        let cfg = AppConfig {
+            auth_mode: InfraAuthMode::Disabled,
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let now = Utc::now();
+        let peer_base = format!("http://127.0.0.1:{}", addr.port());
+        let infra = metrodeck_protocol::ManagedInfraSpec {
+            id: "homelab-test".into(),
+            name: "Homelab Mock".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::HostNode,
+            endpoint: peer_base.clone(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::default(),
+            auth_mode: InfraAuthMode::PairingToken,
+            oidc: None,
+            allocation_mode: Default::default(),
+            drivers: vec![],
+            has_credentials: true,
+            health: Default::default(),
+            version: None,
+            last_seen_at: None,
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(infra).unwrap();
+        crate::infra_registry::save_infra_token(&state, "homelab-test", expected_secret).unwrap();
+
+        let res = api_collab_peer_ws_ticket(
+            State(state.clone()),
+            None,
+            Json(PeerCollabWsTicketRequest {
+                target_url: peer_base.clone(),
+                infra_id: Some("homelab-test".into()),
+            }),
+        )
+        .await
+        .expect("broker should mint short-lived WS ticket using vaulted token");
+
+        assert_eq!(res.0["ok"], true);
+        assert_eq!(res.0["ticket"], "mdk_wst_mock_peer_ticket_abc");
+        // Must NEVER echo the long-lived vault secret back to the browser
+        assert!(!res.0.to_string().contains(expected_secret));
+
+        // Unregistered URL must fail closed with 403
+        let forbidden = api_collab_peer_ws_ticket(
+            State(state),
+            None,
+            Json(PeerCollabWsTicketRequest {
+                target_url: "http://127.0.0.1:9".into(),
+                infra_id: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(forbidden.0, StatusCode::FORBIDDEN);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
