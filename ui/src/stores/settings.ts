@@ -10,8 +10,21 @@ import {
   type FileOpenEditorId,
 } from '@/utils/editorLinks';
 import { resolvePersistedCollabEndpointMode } from '@/utils/collabReconcile';
+import {
+  clampNotificationVolume,
+  DEFAULT_NOTIFICATION_CHIME,
+  DEFAULT_NOTIFICATION_VOLUME,
+  NOTIFICATION_CHIME_OPTIONS,
+  resolveNotificationChime,
+  type NotificationChimeId,
+} from '@/utils/notificationChime';
 
-export { FILE_OPEN_EDITOR_OPTIONS, type FileOpenEditorId };
+export {
+  FILE_OPEN_EDITOR_OPTIONS,
+  NOTIFICATION_CHIME_OPTIONS,
+  type FileOpenEditorId,
+  type NotificationChimeId,
+};
 
 export type ThemeMode = 'dark' | 'light';
 export type ThemePreference = 'system' | 'dark' | 'light';
@@ -324,6 +337,12 @@ interface PersistedSettings {
   collabRelayUrl?: string;
   collabDraftSync?: boolean;
   collabNoteLiveSync?: boolean;
+  /** Desktop & mobile agent notifications (`notify_user` MCP tool) + configurable chime */
+  notificationsEnabled?: boolean;
+  notifyWhenFocused?: boolean;
+  notificationChimeEnabled?: boolean;
+  notificationChimeSound?: NotificationChimeId;
+  notificationChimeVolume?: number;
 }
 
 const STORAGE_KEY = 'metrodeck_settings_v1';
@@ -393,6 +412,11 @@ function loadInitialSettings(): PersistedSettings {
     collabRelayUrl: '',
     collabDraftSync: true,
     collabNoteLiveSync: true,
+    notificationsEnabled: true,
+    notifyWhenFocused: true,
+    notificationChimeEnabled: true,
+    notificationChimeSound: DEFAULT_NOTIFICATION_CHIME,
+    notificationChimeVolume: DEFAULT_NOTIFICATION_VOLUME,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -500,6 +524,11 @@ function loadInitialSettings(): PersistedSettings {
       collabRelayUrl: typeof parsed.collabRelayUrl === 'string' ? parsed.collabRelayUrl.trim() : '',
       collabDraftSync: parsed.collabDraftSync !== false,
       collabNoteLiveSync: parsed.collabNoteLiveSync !== false,
+      notificationsEnabled: parsed.notificationsEnabled !== false,
+      notifyWhenFocused: parsed.notifyWhenFocused !== false,
+      notificationChimeEnabled: parsed.notificationChimeEnabled !== false,
+      notificationChimeSound: resolveNotificationChime(parsed.notificationChimeSound),
+      notificationChimeVolume: clampNotificationVolume(parsed.notificationChimeVolume),
     };
   } catch {
     return defaults;
@@ -553,6 +582,15 @@ export const useSettingsStore = defineStore('settings', () => {
   const collabRelayUrl = ref<string>(initial.collabRelayUrl ?? '');
   const collabDraftSync = ref<boolean>(initial.collabDraftSync !== false);
   const collabNoteLiveSync = ref<boolean>(initial.collabNoteLiveSync !== false);
+  const notificationsEnabled = ref<boolean>(initial.notificationsEnabled !== false);
+  const notifyWhenFocused = ref<boolean>(initial.notifyWhenFocused !== false);
+  const notificationChimeEnabled = ref<boolean>(initial.notificationChimeEnabled !== false);
+  const notificationChimeSound = ref<NotificationChimeId>(
+    resolveNotificationChime(initial.notificationChimeSound)
+  );
+  const notificationChimeVolume = ref<number>(
+    clampNotificationVolume(initial.notificationChimeVolume)
+  );
 
   async function applyUiZoom(scale: number = uiZoom.value) {
     const safe = clampUiZoom(scale);
@@ -712,6 +750,11 @@ export const useSettingsStore = defineStore('settings', () => {
         collabRelayUrl: collabRelayUrl.value,
         collabDraftSync: collabDraftSync.value,
         collabNoteLiveSync: collabNoteLiveSync.value,
+        notificationsEnabled: notificationsEnabled.value,
+        notifyWhenFocused: notifyWhenFocused.value,
+        notificationChimeEnabled: notificationChimeEnabled.value,
+        notificationChimeSound: notificationChimeSound.value,
+        notificationChimeVolume: notificationChimeVolume.value,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
@@ -795,12 +838,25 @@ export const useSettingsStore = defineStore('settings', () => {
       collabRelayUrl,
       collabDraftSync,
       collabNoteLiveSync,
+      notificationsEnabled,
+      notifyWhenFocused,
+      notificationChimeEnabled,
+      notificationChimeSound,
+      notificationChimeVolume,
     ],
     () => {
       persist();
     },
     { deep: true }
   );
+
+  function setNotificationChimeSound(chime: NotificationChimeId) {
+    notificationChimeSound.value = resolveNotificationChime(chime);
+  }
+
+  function setNotificationChimeVolume(vol: number) {
+    notificationChimeVolume.value = clampNotificationVolume(vol);
+  }
 
   function setThemePreference(pref: ThemePreference) {
     themePreference.value = pref;
@@ -1054,6 +1110,13 @@ export const useSettingsStore = defineStore('settings', () => {
     collabRelayUrl,
     collabDraftSync,
     collabNoteLiveSync,
+    notificationsEnabled,
+    notifyWhenFocused,
+    notificationChimeEnabled,
+    notificationChimeSound,
+    notificationChimeVolume,
+    setNotificationChimeSound,
+    setNotificationChimeVolume,
     setUseAcpMode,
     toggleUseAcpMode,
     setDeveloperMode,

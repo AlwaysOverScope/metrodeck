@@ -201,6 +201,8 @@ import {
   raceInfraEndpoints,
 } from '@/services/endpointRace';
 import { clearSavedInfraTokens, loadSavedInfras } from '@/services/pairing';
+import { deliverUserNotification } from '@/services/desktopNotifications';
+import { normalizeNotificationLevel } from '@/utils/notificationChime';
 import { rankManagedInfrasForMatching } from '@/utils/sessionGrouping';
 import { generateUuidV7 } from '@/services/uuid7';
 import {
@@ -1033,6 +1035,7 @@ export const useAppStore = defineStore('app', () => {
     return false;
   }
 
+  const deliveredNotificationIds = new Set<string>();
   const syncEngine = new DurableSyncEngine({
     getServerUrl: () => settings.serverUrl,
     getAuthToken: () => settings.authToken,
@@ -1099,6 +1102,76 @@ export const useAppStore = defineStore('app', () => {
       let needsFullRefresh = false;
       // Immediately patch live agent/clawtree statuses with 0ms lag
       for (const ev of events) {
+        if (
+          ev.event_type === 'notification.created' &&
+          ev.payload &&
+          typeof ev.payload === 'object'
+        ) {
+          const payload = ev.payload as Record<string, unknown>;
+          const notifId = String(payload.id || ev.event_id || ev.seq);
+          if (!deliveredNotificationIds.has(notifId)) {
+            deliveredNotificationIds.add(notifId);
+            if (deliveredNotificationIds.size > 200) {
+              const oldest = deliveredNotificationIds.values().next().value;
+              if (oldest !== undefined) deliveredNotificationIds.delete(oldest);
+            }
+            const rawCreated =
+              typeof payload.created_at === 'string'
+                ? payload.created_at
+                : typeof ev.created_at === 'string'
+                  ? ev.created_at
+                  : '';
+            const createdMs = rawCreated ? Date.parse(rawCreated) : NaN;
+            const isFreshPostBoot =
+              initialSyncDone.value &&
+              Number.isFinite(createdMs) &&
+              Date.now() - createdMs <= 120_000;
+            if (fromLive || isFreshPostBoot) {
+              const data =
+                payload.data && typeof payload.data === 'object'
+                  ? (payload.data as Record<string, unknown>)
+                  : {};
+              const title =
+                typeof payload.title === 'string' && payload.title.trim()
+                  ? payload.title.trim()
+                  : 'MetroDeck Notification';
+              const body = typeof payload.body === 'string' ? payload.body.trim() : '';
+              const level = normalizeNotificationLevel(
+                data.level ??
+                  (payload.priority === 'urgent'
+                    ? 'attention'
+                    : payload.priority === 'high'
+                      ? 'warning'
+                      : 'info')
+              );
+              const playSound = data.play_sound !== false;
+              const toastKind =
+                level === 'done'
+                  ? 'success'
+                  : level === 'error'
+                    ? 'danger'
+                    : level === 'attention' || level === 'warning'
+                      ? 'warning'
+                      : 'info';
+              addToast(toastKind, title, body || undefined);
+              void deliverUserNotification({
+                title,
+                body,
+                level,
+                tag: notifId,
+                playSound,
+                preferences: {
+                  notificationsEnabled: settings.notificationsEnabled,
+                  notifyWhenFocused: settings.notifyWhenFocused,
+                  notificationChimeEnabled: settings.notificationChimeEnabled,
+                  notificationChimeSound: settings.notificationChimeSound,
+                  notificationChimeVolume: settings.notificationChimeVolume,
+                },
+              });
+            }
+          }
+          continue;
+        }
         if (
           ev.event_type === 'agent.spawned' &&
           ev.payload &&
