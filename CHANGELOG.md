@@ -1,5 +1,22 @@
 # Changelog
 
+## [v0.2.30] - 2026-12-13
+
+### Features
+
+- **ui**: Added a "New messages" divider marking where you left off in session transcripts (#165).
+- **collab**: Added live signed-in collab devices count and roster in the account dropdown (#160).
+- **git**: Added per-account SSH commit signing using the operator's own identity (#161).
+
+### Fixes
+
+- **sessions, ui**: Fixed three causes of missing prompts/replies (lost sends, vanishing prompts, guillotined turns) (#164), stopped marking delivered prompts as unacknowledged when the echo is slow (#163), and shimmered the draft text itself instead of appending a second ellipsis (#162).
+- **specflow**: Serialized state and note saves to eliminate self-inflicted `409 Conflict` races (#166).
+
+### Tests
+
+- **e2e**: Added a 2-client live collaboration draft sync Playwright E2E flow (#159).
+
 ## [v0.2.29] - 2026-12-13
 
 ### Features
