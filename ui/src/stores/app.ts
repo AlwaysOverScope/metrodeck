@@ -3320,6 +3320,30 @@ export const useAppStore = defineStore('app', () => {
     return api.putSpecFlowContext(fullReq);
   }
 
+  async function listSpecFlowTasks(projectId?: string | null, specPath?: string | null) {
+    const pid = projectId ?? activeProject.value?.id ?? null;
+    return api.listSpecFlowTasks(pid, specPath);
+  }
+
+  async function launchSpecFlowTask(
+    req: import('@/types/specflow').LaunchExplorationTaskRequest
+  ) {
+    return api.launchSpecFlowTask({
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id ?? null,
+    });
+  }
+
+  async function specFlowTaskAction(
+    taskId: string,
+    req: import('@/types/specflow').SpecFlowTaskActionRequest
+  ) {
+    return api.specFlowTaskAction(taskId, {
+      ...req,
+      project_id: req.project_id ?? activeProject.value?.id ?? null,
+    });
+  }
+
   async function promptAgent(agentId: string, request: PromptAgentRequest) {
     return queueCommand(
       { type: 'prompt_agent', agent_id: agentId, request },
@@ -7758,5 +7782,8 @@ export const useAppStore = defineStore('app', () => {
     saveSpecFlowMemory,
     getSpecFlowContext,
     putSpecFlowContext,
+    listSpecFlowTasks,
+    launchSpecFlowTask,
+    specFlowTaskAction,
   };
 });

@@ -34,6 +34,9 @@ import type {
   SpecFlowSpecMeta,
   SpecFlowState,
   SpecFlowStatus,
+  SpecFlowTask,
+  SpecFlowTaskActionRequest,
+  SpecFlowTaskWithDelta,
   SpecRouteReceipt,
 } from '@/types/specflow';
 import {
@@ -94,6 +97,8 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   const savingFile = ref(false);
   const savingContext = ref(false);
   const exploringPath = ref<string | null>(null);
+  const tasksList = ref<SpecFlowTaskWithDelta[]>([]);
+  const loadingTasks = ref(false);
   const lastRouteBySpec = ref<Record<string, SpecRouteReceipt>>({});
   const transcriptsByAgent = ref<Record<string, AgentTranscriptResponse>>({});
   const quickAskHistory = ref<QuickAskItem[]>([]);
@@ -505,7 +510,64 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           }))
         : base.domain_memory,
       specs,
+      coordinator_agent_id: obj.coordinator_agent_id ?? null,
+      tasks: Array.isArray(obj.tasks) ? obj.tasks : [],
     };
+  }
+
+  const activeProjectTask = computed<SpecFlowTaskWithDelta | null>(() => {
+    const src = tasksList.value.length > 0 ? tasksList.value : (state.value.tasks ?? []);
+    return (
+      src.find(
+        (t) => t.status === 'running' || t.status === 'waiting_for_user' || t.status === 'stalled'
+      ) ?? null
+    );
+  });
+
+  const queuedProjectTasks = computed<SpecFlowTaskWithDelta[]>(() => {
+    const src = tasksList.value.length > 0 ? tasksList.value : (state.value.tasks ?? []);
+    return src.filter((t) => t.status === 'queued');
+  });
+
+  const projectTasks = computed<SpecFlowTaskWithDelta[]>(() =>
+    tasksList.value.length > 0 ? tasksList.value : (state.value.tasks ?? [])
+  );
+
+  function getTasksForSpec(specPath: string | null | undefined): SpecFlowTaskWithDelta[] {
+    if (!specPath) return [];
+    return projectTasks.value.filter((t) => t.spec_path === specPath);
+  }
+
+  function getActiveTaskForSpec(specPath: string | null | undefined): SpecFlowTaskWithDelta | null {
+    if (!specPath) return null;
+    return (
+      projectTasks.value.find(
+        (t) =>
+          t.spec_path === specPath &&
+          (t.status === 'running' || t.status === 'waiting_for_user' || t.status === 'stalled')
+      ) ?? null
+    );
+  }
+
+  function getQueuePositionForSpec(specPath: string | null | undefined): number {
+    if (!specPath) return 0;
+    const idx = queuedProjectTasks.value.findIndex((t) => t.spec_path === specPath);
+    return idx >= 0 ? idx + 1 : 0;
+  }
+
+  async function refreshTasks(silent = true) {
+    if (isDaemonOfflineNow()) return;
+    if (!silent) loadingTasks.value = true;
+    try {
+      const res = await app.listSpecFlowTasks(projectId.value);
+      if (res?.ok && Array.isArray(res.tasks)) {
+        tasksList.value = res.tasks;
+      }
+    } catch {
+      // keep existing task snapshot if daemon temporarily unreachable
+    } finally {
+      if (!silent) loadingTasks.value = false;
+    }
   }
 
   async function drainNotesOutbox() {
@@ -711,6 +773,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       if (sfRes.status === 'fulfilled' && sfRes.value?.state) {
         state.value = normalizeSpecFlowState(sfRes.value.state);
         persistStateLocally(targetPid, state.value);
+        void refreshTasks(true);
       } else {
         const cachedStateEntry = await durableStorage.loadCachedNoteEntry(targetPid, STATE_CACHE_PATH);
         if (cachedStateEntry?.content) {
@@ -1055,6 +1118,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         contentDirty.value = false;
       } else if (activeSpecPath.value === path && contentDirty.value) {
         scheduleActiveContentSave();
+      }
+      if (getActiveTaskForSpec(path)) {
+        void refreshTasks(true);
       }
     } catch (e) {
       if (e instanceof ApiHttpError && e.status === 409) {
@@ -1720,6 +1786,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         .map((i) => i.id)
     );
     const eligible = projectAgents.value.filter((a) => {
+      if ((a.role || '').trim().toLowerCase() === 'specflow-coordinator') return false;
       if (a.infra_id && offlineInfras.has(a.infra_id)) return false;
       const meta = getAgentMeta(a.entity_id);
       if (!meta.auto_route) return false;
@@ -1883,68 +1950,104 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   }
 
   /**
-   * Automatic Explore:
-   * Computes exact diff since `last_explored_content` (including checkbox flips & deletions),
-   * dispatches ONE focused verification prompt to the best warm team agent (or spawns one on cold start),
-   * and updates `last_explored_content` + `last_explored_at` while keeping the user right on their document!
+   * Daemon-owned SpecFlow Exploration Task launch:
+   * Flushes unsaved local edits, atomically claims the spec's history diff on the daemon,
+   * places the task in the project-wide FIFO queue (or starts it immediately via the dedicated
+   * under-the-hood SpecFlow Coordinator), and syncs the updated task queue + state.
    */
-  async function runExplore(specPath: string) {
-    if (exploringPath.value === specPath) return;
+  async function runExplore(
+    specPath: string,
+    opts?: { userInstruction?: string | null; maxHeartbeats?: number }
+  ): Promise<SpecFlowTask | null> {
+    if (exploringPath.value === specPath) return null;
+    if (isDaemonOfflineNow()) {
+      app.addToast('warning', 'Daemon offline', 'Connect to a live daemon to launch a SpecFlow exploration task.');
+      return null;
+    }
     await flushActiveContent();
-    const meta = ensureSpecMeta(specPath);
-    const content = activeSpecPath.value === specPath ? activeContent.value : (await app.notesReadFile(specPath, projectId.value)).content;
-    const diff = computeSpecDiff(meta.last_explored_content || '', content);
-    const checkedClaims = diff.filter((d) => d.kind === 'checked' || d.kind === 'checked_new');
-    const isFull = !meta.last_explored_at;
-
-    const diffSummary = diff.length
-      ? diff
-          .slice(0, 20)
-          .map((d) => {
-            if (d.kind === 'checked' || d.kind === 'checked_new') return `[CLAIMED DONE] ${d.text}`;
-            if (d.kind === 'unchecked') return `[REOPENED] ${d.text}`;
-            if (d.kind === 'removed') return `[REMOVED] ${d.text}`;
-            return `[ADDED/EDITED] ${d.text}`;
-          })
-          .join('\n')
-      : '(No text delta since last check — re-verify existing claims & tests)';
-
-    const ctxPath = contextPathForSpec(specPath);
-    const prompt = [
-      `Run an automatic SpecFlow Explore sweep on "${specPath}" (${isFull ? 'initial sweep' : `${diff.length} changed line(s) since ${meta.last_explored_at}`}).`,
-      `Diff since last Explore check:\n${diffSummary}`,
-      `Instructions:`,
-      `1. Read "${specPath}" and any prior twin context via \`specflow_context_read\`, then inspect the codebase for every changed item (especially ${checkedClaims.length} claimed-done [x] item(s)).`,
-      `2. Verify claims by running existing deterministic tests or creating deterministic tests (do NOT leave failing claims checked — if a test fails, uncheck it with \`notes_check\` and open a comment card with the failure details).`,
-      `3. Keep "${specPath}" clean and easy for the user to tweak: only flip verified checkboxes (\`notes_check\`) or refine/fix actual spec requirements (\`notes_write\`). Do NOT dump progress logs, file lists, or exploration notes into "${specPath}".`,
-      `4. Write all exploration findings, code pointers, verification runs, and progress context into the twin context file "${ctxPath}" via \`specflow_context_write\` (use \`mode: "append"\` to add a new sweep entry or \`"replace"\` to keep it well-organized), and save durable cross-spec gotchas via \`specflow_memory_save\`.`,
-      `5. If anything is genuinely ambiguous or needs a user decision, open an anchored comment card via \`specflow_comment_open\` (you own the card and decide when to close it via \`specflow_comment_close\`).`,
-    ].join('\n\n');
-
     exploringPath.value = specPath;
     try {
-      const receipt = await dispatchPromptForSpec(specPath, prompt, {
-        intent: 'explore',
-        label: `Explore (${diff.length || 'full'} changes)`,
+      const res = await app.launchSpecFlowTask({
+        project_id: projectId.value,
+        spec_path: specPath,
+        user_instruction: opts?.userInstruction ?? null,
+        max_heartbeats: opts?.maxHeartbeats,
       });
-      meta.last_explored_content = content;
-      meta.last_explored_at = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      meta.last_explore_summary = receipt
-        ? `Dispatched to ${receipt.agentName} (${diff.length || 'full'} changes)`
-        : 'Explore dispatched';
-      meta.auto_updates.unshift({
-        id: `au-${Date.now()}`,
-        kind: 'doc',
-        summary: `Explore checkpoint (${diff.length || 'full'} changes)`,
-        detail: `Routed to ${receipt?.agentName || 'team'} · pre-Explore snapshot saved for undo`,
-        prev_content: content,
-        at: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      });
-      scheduleSaveState();
+      await Promise.all([
+        refreshTasks(true),
+        app
+          .getSpecFlowState(projectId.value)
+          .then((sfRes) => {
+            if (sfRes?.state) {
+              state.value = normalizeSpecFlowState(sfRes.state);
+              persistStateLocally(projectId.value, state.value);
+            }
+          })
+          .catch(() => {}),
+      ]);
+      const task = res.task;
+      if (task.status === 'queued') {
+        const pos = getQueuePositionForSpec(specPath) || queuedProjectTasks.value.length;
+        app.addToast(
+          'info',
+          `Queued Exploration (#${pos})`,
+          `${displayNameForPath(specPath)} will start automatically when the active project task finishes.`
+        );
+      } else if (res.dispatch_warning) {
+        app.addToast(
+          'info',
+          `Exploration Claimed (${task.diff_items.length} item${task.diff_items.length === 1 ? '' : 's'})`,
+          `History v${task.from_version} → v${task.claimed_version} claimed. Coordinator dispatch deferred: ${res.dispatch_warning}`
+        );
+      } else {
+        app.addToast(
+          'success',
+          'SpecFlow Exploration Started',
+          `Claimed v${task.from_version} → v${task.claimed_version} · SpecFlow Coordinator coordinating ${displayNameForPath(specPath)}`
+        );
+      }
+      return task;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      app.addToast('danger', 'Failed to launch exploration', msg);
+      return null;
     } finally {
       setTimeout(() => {
         if (exploringPath.value === specPath) exploringPath.value = null;
-      }, 1800);
+      }, 600);
+    }
+  }
+
+  async function performTaskAction(
+    taskId: string,
+    action: SpecFlowTaskActionRequest['action'],
+    opts?: { summary?: string | null; outcome?: SpecFlowTaskActionRequest['outcome'] }
+  ): Promise<SpecFlowTask | null> {
+    if (isDaemonOfflineNow()) return null;
+    try {
+      const res = await app.specFlowTaskAction(taskId, {
+        project_id: projectId.value,
+        action,
+        summary: opts?.summary ?? null,
+        outcome: opts?.outcome ?? null,
+      });
+      await Promise.all([
+        refreshTasks(true),
+        app
+          .getSpecFlowState(projectId.value)
+          .then((sfRes) => {
+            if (sfRes?.state) {
+              state.value = normalizeSpecFlowState(sfRes.state);
+              persistStateLocally(projectId.value, state.value);
+            }
+          })
+          .catch(() => {}),
+      ]);
+      return res.task;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      app.addToast('danger', `Task action '${action}' failed`, msg);
+      return null;
     }
   }
 
@@ -2261,6 +2364,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         state.value = normalizeSpecFlowState(sfRes.state);
         persistStateLocally(projectId.value, state.value);
       }
+      void refreshTasks(true);
     } catch {
       // ignore
     }
@@ -2410,6 +2514,16 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     savingFile,
     savingContext,
     exploringPath,
+    tasksList,
+    loadingTasks,
+    projectTasks,
+    activeProjectTask,
+    queuedProjectTasks,
+    getTasksForSpec,
+    getActiveTaskForSpec,
+    getQueuePositionForSpec,
+    refreshTasks,
+    performTaskAction,
     lastRouteBySpec,
     transcriptsByAgent,
     quickAskHistory,

@@ -86,12 +86,120 @@ export interface SpecFlowSpecMeta {
   verify_cmd?: string | null;
   last_verify?: string | null;
   last_explored_content: string;
+  last_explored_version?: number;
   last_explored_at?: string | null;
   last_explore_summary?: string | null;
   linked_agent_ids: string[];
   deterministic_tests: SpecFlowDeterministicTest[];
   comments: SpecFlowCommentCard[];
   auto_updates: SpecFlowAutoUpdate[];
+}
+
+export type SpecFlowTaskStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting_for_user'
+  | 'completed'
+  | 'stalled'
+  | 'cancelled';
+
+export interface SpecFlowDiffItem {
+  kind: 'unchecked' | 'checked' | 'added' | 'removed' | 'research_only';
+  text: string;
+  raw: string;
+  goal_check_box: boolean;
+}
+
+export interface SpecFlowTaskEvent {
+  id: string;
+  kind: string;
+  actor: string;
+  summary: string;
+  detail?: string | null;
+  at: string;
+}
+
+export interface SpecFlowTaskAssignment {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  summary: string;
+  diff_slice?: string | null;
+  assigned_at: string;
+}
+
+export interface SpecFlowTask {
+  id: string;
+  spec_path: string;
+  project_id?: string | null;
+  status: SpecFlowTaskStatus;
+  user_instruction?: string | null;
+  from_version: number;
+  claimed_version: number;
+  from_content: string;
+  claimed_content: string;
+  diff_items: SpecFlowDiffItem[];
+  diff_summary: string;
+  delta_claims_count: number;
+  coordinator_agent_id?: string | null;
+  coordinator_agent_name?: string | null;
+  participant_agent_ids: string[];
+  assignments: SpecFlowTaskAssignment[];
+  heartbeat_count: number;
+  max_heartbeats: number;
+  consecutive_no_progress: number;
+  last_progress_fingerprint?: string | null;
+  last_activity_at?: string | null;
+  last_heartbeat_at?: string | null;
+  stalled_reason?: string | null;
+  outcome?: 'completed' | 'partial' | 'blocked' | null;
+  completion_summary?: string | null;
+  events: SpecFlowTaskEvent[];
+  created_at: string;
+  updated_at: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface UnclaimedUserDelta {
+  task_id: string;
+  spec_path: string;
+  claimed_version: number;
+  latest_version: number;
+  unclaimed_changes_count: number;
+  unclaimed_diff_items: SpecFlowDiffItem[];
+  unclaimed_diff_summary: string;
+  hint: string;
+}
+
+export interface SpecFlowTaskWithDelta extends SpecFlowTask {
+  unclaimed_user_delta?: UnclaimedUserDelta | null;
+}
+
+export interface SpecFlowTasksResponse {
+  ok: boolean;
+  project_id?: string | null;
+  revision: number;
+  coordinator_agent_id?: string | null;
+  active_task_id?: string | null;
+  queued_count: number;
+  tasks: SpecFlowTaskWithDelta[];
+}
+
+export interface LaunchExplorationTaskRequest {
+  project_id?: string | null;
+  spec_path: string;
+  user_instruction?: string | null;
+  max_heartbeats?: number;
+  auto_dispatch?: boolean;
+}
+
+export interface SpecFlowTaskActionRequest {
+  project_id?: string | null;
+  action: 'resume' | 'heartbeat' | 'complete' | 'cancel' | 'claim_delta';
+  summary?: string | null;
+  outcome?: 'completed' | 'partial' | 'blocked' | null;
+  actor?: string | null;
 }
 
 export interface SpecFlowState {
@@ -104,6 +212,8 @@ export interface SpecFlowState {
   agent_meta: Record<string, SpecFlowAgentMeta>;
   domain_memory: SpecFlowDomainMemory[];
   specs: Record<string, SpecFlowSpecMeta>;
+  coordinator_agent_id?: string | null;
+  tasks?: SpecFlowTask[];
 }
 
 export interface SpecFlowStateResponse {

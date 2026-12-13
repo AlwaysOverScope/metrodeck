@@ -790,8 +790,27 @@ function toggleDrawer(drawer: 'inbox' | 'contracts' | 'memory' | 'routing' | 'hi
   activeDrawer.value = activeDrawer.value === drawer ? null : drawer;
 }
 
+const activeSpecTask = computed(() => sf.getActiveTaskForSpec(activeSpecPath.value));
+const activeSpecQueuePos = computed(() => sf.getQueuePositionForSpec(activeSpecPath.value));
+
+const exploreButtonLabel = computed(() => {
+  if (sf.exploringPath === activeSpecPath.value) return 'Exploring…';
+  const t = activeSpecTask.value;
+  if (t) {
+    if (t.status === 'waiting_for_user') return 'Waiting on you';
+    if (t.status === 'stalled') return 'Stalled';
+    return 'Exploring…';
+  }
+  if (activeSpecQueuePos.value > 0) return `Queued #${activeSpecQueuePos.value}`;
+  return 'Explore';
+});
+
 async function handleExplore() {
   if (!activeSpecPath.value) return;
+  if (activeSpecTask.value || activeSpecQueuePos.value > 0) {
+    activeSubView.value = 'activity';
+    return;
+  }
   await sf.runExplore(activeSpecPath.value);
 }
 
@@ -1120,7 +1139,9 @@ function openTopbarContextMenu(ev: MouseEvent) {
       id: 'sf-hdr-explore',
       label: 'Explore Spec with Agents',
       icon: 'play',
-      action: () => sf.runExplore(path),
+      action: () => {
+        void sf.runExplore(path);
+      },
     },
     {
       id: 'sf-hdr-history',
@@ -1465,8 +1486,17 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 >
                   Activity
                   <span
-                    v-if="linkedInteractivePrompts.length + linkedPendingApprovals.length > 0"
+                    v-if="
+                      linkedInteractivePrompts.length + linkedPendingApprovals.length > 0 ||
+                      sf.activeProjectTask?.status === 'stalled' ||
+                      sf.activeProjectTask?.status === 'waiting_for_user'
+                    "
                     class="sf-view-dot sf-view-dot--alert"
+                  />
+                  <span
+                    v-else-if="sf.activeProjectTask || sf.queuedProjectTasks.length > 0"
+                    class="sf-view-dot sf-view-dot--ctx"
+                    title="Active project exploration queue"
                   />
                 </button>
               </div>
@@ -1545,12 +1575,21 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 type="button"
                 class="sf-explore-btn"
                 :disabled="sf.exploringPath === activeSpecPath"
-                title="Automatically verify changes since last check via deterministic tests & update doc"
+                :title="
+                  activeSpecTask
+                    ? `Exploration ${activeSpecTask.status} (v${activeSpecTask.from_version} → v${activeSpecTask.claimed_version}) — click to view Coordinator thread`
+                    : activeSpecQueuePos > 0
+                      ? `Queued #${activeSpecQueuePos} in project exploration queue — click to view queue`
+                      : 'Claim spec history diff & run via SpecFlow Coordinator queue'
+                "
                 @click="handleExplore"
               >
                 <svg
                   class="sf-explore-ico"
-                  :class="{ 'is-spin': sf.exploringPath === activeSpecPath }"
+                  :class="{
+                    'is-spin':
+                      sf.exploringPath === activeSpecPath || activeSpecTask?.status === 'running',
+                  }"
                   width="13"
                   height="13"
                   viewBox="0 0 16 16"
@@ -1562,9 +1601,16 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     fill="currentColor"
                   />
                 </svg>
-                <span>{{ sf.exploringPath === activeSpecPath ? 'Exploring…' : 'Explore' }}</span>
+                <span>{{ exploreButtonLabel }}</span>
                 <span
-                  v-if="!activeIsBoard && sf.activeDiffEntries.length > 0"
+                  v-if="activeSpecTask?.unclaimed_user_delta"
+                  class="sf-diff-pill"
+                  title="Unclaimed user edits typed since exploration started"
+                >
+                  +{{ activeSpecTask.unclaimed_user_delta.unclaimed_changes_count }}
+                </span>
+                <span
+                  v-else-if="!activeIsBoard && !activeSpecTask && sf.activeDiffEntries.length > 0"
                   class="sf-diff-pill"
                 >
                   {{ sf.activeDiffEntries.length }}

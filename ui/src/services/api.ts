@@ -117,6 +117,7 @@ import type {
   VsCodeStatusResponse,
 } from '@/types/protocol';
 import type {
+  LaunchExplorationTaskRequest,
   SpecFlowCommentCard,
   SpecFlowCommentMutationRequest,
   SpecFlowContextResponse,
@@ -125,6 +126,9 @@ import type {
   SpecFlowMemorySaveRequest,
   SpecFlowState,
   SpecFlowStateResponse,
+  SpecFlowTask,
+  SpecFlowTaskActionRequest,
+  SpecFlowTasksResponse,
 } from '@/types/specflow';
 import { isSafeBearerEndpoint, transportAwareFetch } from './endpointRace';
 
@@ -1094,6 +1098,45 @@ export class AeApiClient {
   ): Promise<SpecFlowContextResponse> {
     return this.request<SpecFlowContextResponse>('/api/v1/specflow/context', {
       method: 'PUT',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async listSpecFlowTasks(
+    projectId?: string | null,
+    specPath?: string | null
+  ): Promise<SpecFlowTasksResponse> {
+    const params = new URLSearchParams();
+    if (projectId) params.set('project_id', projectId);
+    if (specPath) params.set('spec_path', specPath);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return this.request<SpecFlowTasksResponse>(`/api/v1/specflow/tasks${qs}`);
+  }
+
+  async launchSpecFlowTask(req: LaunchExplorationTaskRequest): Promise<{
+    ok: boolean;
+    task: SpecFlowTask;
+    dispatched: boolean;
+    dispatch_warning?: string | null;
+    revision?: number;
+  }> {
+    return this.request('/api/v1/specflow/tasks', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async specFlowTaskAction(
+    taskId: string,
+    req: SpecFlowTaskActionRequest
+  ): Promise<{
+    ok: boolean;
+    task: SpecFlowTask;
+    next_task?: SpecFlowTask | null;
+    revision?: number;
+  }> {
+    return this.request(`/api/v1/specflow/tasks/${encodeURIComponent(taskId)}/action`, {
+      method: 'POST',
       body: JSON.stringify(req),
     });
   }
