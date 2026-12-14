@@ -27,6 +27,7 @@ import {
 } from '@/utils/sessionNaming';
 import { queueTrayHint } from '@/utils/queueHint';
 import { promptBubbleStatus, sendProgress } from '@/utils/sendProgress';
+import { transcriptHasCommand } from '@/utils/promptIdentity';
 import {
   applyPendingSpawnRename,
   attachPendingSpawnCommandId,
@@ -2272,7 +2273,11 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
     });
     return shouldKeepPendingPrompt(
       pendingPromptDisposition({
-        reflected: tailUsers.some((u) => isPendingPromptReflected(item.text, u.text)),
+        // Identity first: the daemon says which message this command became, so the text match
+        // below is only a fallback for prompts it could not attribute.
+        reflected:
+          transcriptHasCommand(messages, item.commandId) ||
+          tailUsers.some((u) => isPendingPromptReflected(item.text, u.text)),
         queued: isLocalPendingRepresentedInQueue(item.text, queuedNorms),
         ageMs: now - item.sentAt,
         accepted: localPendingWasAccepted(item),
@@ -3166,7 +3171,9 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       });
       const accepted = localPendingWasAccepted(lp);
       const disposition = pendingPromptDisposition({
-        reflected: tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text)),
+        reflected:
+          transcriptHasCommand(displayMessages.value, lp.commandId) ||
+          tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text)),
         queued: isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms),
         ageMs: nowMs - lp.sentAt,
         accepted,
