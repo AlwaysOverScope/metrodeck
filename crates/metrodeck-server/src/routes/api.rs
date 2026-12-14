@@ -1550,7 +1550,7 @@ pub async fn fork_agent(
             .as_deref()
             .and_then(|pid| state.store.get_project(pid).ok())
         {
-            match crate::code_review::provision_session_worktree(&proj, &display_name, None).await {
+            match crate::code_review::provision_session_worktree(&state, &proj, &display_name, None).await {
                 Ok(Some((p, b))) => (
                     metrodeck_protocol::WorktreeMode::Isolated,
                     Some(p.to_string_lossy().into_owned()),
