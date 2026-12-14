@@ -105,12 +105,13 @@ where
 /// window cut. Annotating after the cut would reintroduce the bug this fixes — an echo outside the
 /// loaded page would go unstamped, and the client would be back to guessing from text.
 fn paginate_with_prompt_identity(
+    state: &AppState,
     agent_id: &str,
     mut all: Vec<TranscriptMessage>,
     limit: Option<usize>,
     before_index: Option<usize>,
 ) -> (Vec<TranscriptMessage>, usize, usize, bool) {
-    annotate_prompt_receipts(&mut all, &receipts_for_agent(agent_id));
+    annotate_prompt_receipts(&mut all, &receipts_for_agent(&state.store, agent_id));
     paginate_messages_recent_first(all, limit, before_index)
 }
 
@@ -212,30 +213,90 @@ fn prompt_receipts() -> &'static std::sync::Mutex<HashMap<String, Vec<PromptRece
     RECEIPTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// How long a receipt is worth keeping.
+///
+/// It answers "which transcript entry is this prompt", which stops mattering once the entry has
+/// been read — minutes, normally. A day is generously past that and bounds the table for a session
+/// whose transcript is never reloaded.
+const RECEIPT_RETENTION_HOURS: i64 = 24;
+
+/// Load an agent's receipts from the store the first time it is asked about after a restart.
+///
+/// The store is passed in rather than held in a `static`. A process can hold more than one — the
+/// daemon builds short-lived states, and tests build one each — and a global binding silently
+/// serves whichever got there first, so a lookup reads a database that never saw the write.
+fn hydrate_receipts_if_missing(store: &metrodeck_store::Store, agent_id: &str) {
+    {
+        let guard = prompt_receipts().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(agent_id) {
+            return;
+        }
+    }
+    let rows = store.list_agent_prompt_receipts(agent_id).unwrap_or_default();
+    let loaded: Vec<PromptReceipt> = rows
+        .into_iter()
+        .filter_map(|(command_id, prompt_norm, delivered_at)| {
+            Some(PromptReceipt {
+                command_id,
+                prompt_norm,
+                delivered_at: DateTime::parse_from_rfc3339(&delivered_at)
+                    .ok()?
+                    .with_timezone(&Utc),
+            })
+        })
+        .collect();
+    let mut guard = prompt_receipts().lock().unwrap_or_else(|e| e.into_inner());
+    // An empty vec is still an answer: it stops every later lookup re-reading the table.
+    guard.entry(agent_id.to_string()).or_insert(loaded);
+}
+
 /// Remember that `command_id` carried `prompt` to `agent_id`.
-pub fn record_prompt_receipt(agent_id: &str, command_id: &str, prompt: &str) {
+pub fn record_prompt_receipt(
+    store: &metrodeck_store::Store,
+    agent_id: &str,
+    command_id: &str,
+    prompt: &str,
+) {
     let prompt_norm = normalize_prompt_text(prompt);
     if prompt_norm.is_empty() || command_id.is_empty() {
         return;
     }
-    let mut guard = prompt_receipts().lock().unwrap_or_else(|e| e.into_inner());
-    let list = guard.entry(agent_id.to_string()).or_default();
-    if list.iter().any(|r| r.command_id == command_id) {
-        return;
+    hydrate_receipts_if_missing(store, agent_id);
+
+    let now = Utc::now();
+    {
+        let mut guard = prompt_receipts().lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.entry(agent_id.to_string()).or_default();
+        if list.iter().any(|r| r.command_id == command_id) {
+            return;
+        }
+        list.push(PromptReceipt {
+            command_id: command_id.to_string(),
+            prompt_norm: prompt_norm.clone(),
+            delivered_at: now,
+        });
+        // Oldest first, so trimming from the front drops the ones least likely to still be awaited.
+        if list.len() > MAX_RECEIPTS_PER_AGENT {
+            let overflow = list.len() - MAX_RECEIPTS_PER_AGENT;
+            list.drain(0..overflow);
+        }
     }
-    list.push(PromptReceipt {
-        command_id: command_id.to_string(),
-        prompt_norm,
-        delivered_at: Utc::now(),
-    });
-    // Oldest first, so trimming from the front drops the ones least likely to still be awaited.
-    if list.len() > MAX_RECEIPTS_PER_AGENT {
-        let overflow = list.len() - MAX_RECEIPTS_PER_AGENT;
-        list.drain(0..overflow);
-    }
+
+    let cutoff = (now - chrono::Duration::hours(RECEIPT_RETENTION_HOURS)).to_rfc3339();
+    let _ = store.insert_agent_prompt_receipt(
+        command_id,
+        agent_id,
+        &prompt_norm,
+        &now.to_rfc3339(),
+    );
+    let _ = store.prune_agent_prompt_receipts(agent_id, &cutoff, MAX_RECEIPTS_PER_AGENT);
 }
 
-pub(crate) fn receipts_for_agent(agent_id: &str) -> Vec<PromptReceipt> {
+pub(crate) fn receipts_for_agent(
+    store: &metrodeck_store::Store,
+    agent_id: &str,
+) -> Vec<PromptReceipt> {
+    hydrate_receipts_if_missing(store, agent_id);
     prompt_receipts()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -504,6 +565,7 @@ pub async fn api_agent_transcript(
             // Backward-compatible pagination fallback if the remote peer daemon predates `limit`/`before_index`.
             if resp.total_count == 0 && !resp.messages.is_empty() {
                 let (sliced, total_count, start_index, has_more) = paginate_with_prompt_identity(
+                    &state,
                     &id,
                     resp.messages,
                     query.limit,
@@ -612,7 +674,7 @@ pub async fn api_agent_transcript(
         let queue_seq = state.store.latest_seq().ok();
         let queued_prompts = crate::engine::list_queued_prompts(&id);
         let (messages, total_count, start_index, has_more) =
-            paginate_with_prompt_identity(&id, messages, query.limit, query.before_index);
+            paginate_with_prompt_identity(&state, &id, messages, query.limit, query.before_index);
 
         return Ok(Json(TranscriptResponse {
             ok: true,
@@ -670,7 +732,7 @@ pub async fn api_agent_transcript(
                                    conversation_id: Option<String>,
                                    all_messages: Vec<TranscriptMessage>| {
         let (messages, total_count, start_index, has_more) =
-            paginate_with_prompt_identity(&id, all_messages, query.limit, query.before_index);
+            paginate_with_prompt_identity(&state, &id, all_messages, query.limit, query.before_index);
         Ok(Json(TranscriptResponse {
             ok: true,
             source: source.into(),
@@ -3717,12 +3779,13 @@ mod prompt_identity_tests {
 
     #[test]
     fn receipts_are_bounded_per_agent() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
         // A long-lived session must not accumulate receipts forever.
         let agent = "agent-receipt-bound";
         for i in 0..(MAX_RECEIPTS_PER_AGENT + 25) {
-            record_prompt_receipt(agent, &format!("cmd-{i}"), &format!("prompt number {i}"));
+            record_prompt_receipt(&store, agent, &format!("cmd-{i}"), &format!("prompt number {i}"));
         }
-        let kept = receipts_for_agent(agent);
+        let kept = receipts_for_agent(&store, agent);
         assert!(kept.len() <= MAX_RECEIPTS_PER_AGENT, "kept {}", kept.len());
         // The newest survive, because those are the ones still awaiting an echo.
         assert!(kept.iter().any(|r| r.command_id
@@ -3731,21 +3794,172 @@ mod prompt_identity_tests {
 
     #[test]
     fn recording_the_same_command_twice_is_a_no_op() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
         // Retries replay the same `command_id`; a second receipt would let one send claim two echoes.
         let agent = "agent-receipt-replay";
-        record_prompt_receipt(agent, "cmd-x", "hello there");
-        record_prompt_receipt(agent, "cmd-x", "hello there");
+        record_prompt_receipt(&store, agent, "cmd-x", "hello there");
+        record_prompt_receipt(&store, agent, "cmd-x", "hello there");
         assert_eq!(
-            receipts_for_agent(agent).iter().filter(|r| r.command_id == "cmd-x").count(),
+            receipts_for_agent(&store, agent).iter().filter(|r| r.command_id == "cmd-x").count(),
             1
         );
     }
 
     #[test]
     fn an_empty_prompt_or_command_records_nothing() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
         let agent = "agent-receipt-empty";
-        record_prompt_receipt(agent, "cmd-y", "   ");
-        record_prompt_receipt(agent, "", "real text");
-        assert!(receipts_for_agent(agent).is_empty());
+        record_prompt_receipt(&store, agent, "cmd-y", "   ");
+        record_prompt_receipt(&store, agent, "", "real text");
+        assert!(receipts_for_agent(&store, agent).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod receipt_persistence_tests {
+    use super::*;
+
+    /// Receipts have to survive a daemon restart.
+    ///
+    /// They answer "which transcript entry is this prompt", and the window where that matters is
+    /// the seconds between sending a prompt and its echo appearing — which is exactly when a
+    /// restart is most damaging. In memory only, a restart there drops the answer and the client
+    /// falls back to matching on text, the guessing the receipt exists to replace.
+    fn fresh_agent(tag: &str) -> String {
+        format!("agent-{tag}-{}", uuid::Uuid::now_v7())
+    }
+
+    #[test]
+    fn a_receipt_outlives_the_process_that_recorded_it() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let agent = fresh_agent("persist");
+        record_prompt_receipt(&store, &agent, "cmd-persist-1", "ship the queue supervisor");
+
+        let rows = store.list_agent_prompt_receipts(&agent).unwrap();
+        assert_eq!(rows.len(), 1, "the receipt never reached the store");
+        assert_eq!(rows[0].0, "cmd-persist-1");
+        assert_eq!(rows[0].1, normalize_prompt_text("ship the queue supervisor"));
+    }
+
+    #[test]
+    fn a_restart_rebuilds_the_ledger_from_the_store() {
+        // Simulated by recording through one store, clearing the in-memory map as a restart would,
+        // and asking again.
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let agent = fresh_agent("rehydrate");
+        record_prompt_receipt(&store, &agent, "cmd-rehydrate-1", "a prompt worth finding");
+
+        prompt_receipts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&agent);
+
+        let recovered = receipts_for_agent(&store, &agent);
+        assert_eq!(recovered.len(), 1, "receipts were lost across the restart");
+        assert_eq!(recovered[0].command_id, "cmd-rehydrate-1");
+    }
+
+    #[test]
+    fn a_rehydrated_receipt_still_identifies_its_message() {
+        // The point of persisting them: the whole chain has to work after a restart, not just the
+        // row survive.
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let agent = fresh_agent("endtoend");
+        let text = "Also we have a weird issue with tmux";
+        record_prompt_receipt(&store, &agent, "cmd-e2e-1", text);
+        prompt_receipts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&agent);
+
+        let mut msgs = vec![TranscriptMessage {
+            id: "claude-1".into(),
+            role: "user".into(),
+            text: text.into(),
+            thinking: None,
+            tool_calls: vec![],
+            model: None,
+            created_at: Some(Utc::now().to_rfc3339()),
+            queued: false,
+            images: vec![],
+            command_id: None,
+        }];
+        annotate_prompt_receipts(&mut msgs, &receipts_for_agent(&store, &agent));
+        assert_eq!(msgs[0].command_id.as_deref(), Some("cmd-e2e-1"));
+    }
+
+    #[test]
+    fn replaying_a_command_does_not_add_a_second_row() {
+        // Retries replay the same `command_id`; two rows would let one send claim two echoes.
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let agent = fresh_agent("replay");
+        record_prompt_receipt(&store, &agent, "cmd-replay-1", "same words");
+        prompt_receipts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&agent);
+        record_prompt_receipt(&store, &agent, "cmd-replay-1", "same words");
+
+        assert_eq!(store.list_agent_prompt_receipts(&agent).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_stored_table_is_bounded_too() {
+        // The in-memory cap meant nothing if the table grew without limit.
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let agent = fresh_agent("bounded");
+        for i in 0..(MAX_RECEIPTS_PER_AGENT + 30) {
+            record_prompt_receipt(&store, &agent, &format!("cmd-b-{i}"), &format!("prompt {i}"));
+        }
+        let rows = store.list_agent_prompt_receipts(&agent).unwrap();
+        assert!(rows.len() <= MAX_RECEIPTS_PER_AGENT, "stored {}", rows.len());
+        // The newest survive: those are the ones still awaiting an echo.
+        assert!(rows.iter().any(|(id, _, _)| id
+            == &format!("cmd-b-{}", MAX_RECEIPTS_PER_AGENT + 29)));
+    }
+
+    #[test]
+    fn an_agent_with_no_receipts_is_cached_as_such() {
+        // Transcript reads poll, so "this agent has none" has to be an answer the map remembers.
+        // Caching only non-empty results would send every poll back to SQLite for the common case
+        // of a session nobody has prompted since the last restart.
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let agent = fresh_agent("emptycache");
+        assert!(receipts_for_agent(&store, &agent).is_empty());
+        assert!(
+            prompt_receipts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&agent),
+            "an empty result was not cached, so every later read re-queries the table"
+        );
+    }
+
+    #[test]
+    fn receipts_are_scoped_to_their_agent() {
+        // A rehydrate must not hand one session's receipts to another.
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let a = fresh_agent("scope-a");
+        let b = fresh_agent("scope-b");
+        record_prompt_receipt(&store, &a, "cmd-scope-a", "for a");
+        record_prompt_receipt(&store, &b, "cmd-scope-b", "for b");
+
+        let rows_a = store.list_agent_prompt_receipts(&a).unwrap();
+        assert_eq!(rows_a.len(), 1);
+        assert_eq!(rows_a[0].0, "cmd-scope-a");
+    }
+
+    #[test]
+    fn stale_receipts_are_pruned_by_age() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let agent = fresh_agent("stale");
+        let old = (Utc::now() - chrono::Duration::hours(RECEIPT_RETENTION_HOURS + 2)).to_rfc3339();
+        store
+            .insert_agent_prompt_receipt("cmd-ancient", &agent, "ancient prompt", &old)
+            .unwrap();
+        store
+            .prune_agent_prompt_receipts(&agent, &Utc::now().to_rfc3339(), MAX_RECEIPTS_PER_AGENT)
+            .unwrap();
+        assert!(store.list_agent_prompt_receipts(&agent).unwrap().is_empty());
     }
 }
