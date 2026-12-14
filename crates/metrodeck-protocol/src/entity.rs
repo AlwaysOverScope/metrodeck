@@ -80,6 +80,41 @@ impl Default for EntityStatus {
     }
 }
 
+impl EntityStatus {
+    /// Busy: a session in one of these must not be written to directly.
+    ///
+    /// Pasting into a session that is mid-execution loses the text — the TUI discards keystrokes
+    /// it is not accepting and `send-keys` still succeeds, so nothing downstream can detect it.
+    /// Callers queue instead and let the drain watcher deliver when the pane is ready.
+    pub fn is_busy(self) -> bool {
+        matches!(
+            self,
+            Self::Working | Self::Provisioning | Self::WaitingOnSubagents
+        )
+    }
+
+    /// A turn was in flight. Narrower than [`Self::is_busy`]: provisioning is not a turn.
+    ///
+    /// Used where the question is "was this session running something", such as honouring a
+    /// settle window after a prompt, detecting the busy -> idle transition, or resetting turns
+    /// stranded by a daemon exit.
+    pub fn is_mid_turn(self) -> bool {
+        matches!(self, Self::Working | Self::WaitingOnSubagents)
+    }
+
+    /// A status that can go stale and should be reconciled back to the truth.
+    ///
+    /// `NeedsInput` belongs here because a permission request whose child is gone can never be
+    /// answered by the operator. `Error` deliberately does not: that signal should persist until
+    /// somebody looks at it.
+    pub fn heals_when_stale(self) -> bool {
+        matches!(
+            self,
+            Self::Working | Self::WaitingOnSubagents | Self::NeedsInput
+        )
+    }
+}
+
 /// Core Entity record in the `metrodeck` graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
@@ -505,4 +540,69 @@ pub struct PromptAgentRequest {
     pub source: Option<String>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod status_predicate_tests {
+    use super::EntityStatus;
+
+    /// Every variant, so adding one forces a decision here rather than silently defaulting to
+    /// "not busy" — which is how a prompt got pasted into a session that was mid-execution.
+    const ALL: &[EntityStatus] = &[
+        EntityStatus::Unknown,
+        EntityStatus::Provisioning,
+        EntityStatus::Idle,
+        EntityStatus::Working,
+        EntityStatus::WaitingOnSubagents,
+        EntityStatus::NeedsInput,
+        EntityStatus::Stopped,
+        EntityStatus::Error,
+    ];
+
+    #[test]
+    fn busy_covers_every_state_a_session_can_be_written_into_wrongly() {
+        let busy: Vec<_> = ALL.iter().copied().filter(|s| s.is_busy()).collect();
+        assert_eq!(
+            busy,
+            vec![
+                EntityStatus::Provisioning,
+                EntityStatus::Working,
+                EntityStatus::WaitingOnSubagents
+            ]
+        );
+        // The omission that caused the original bug, stated directly.
+        assert!(EntityStatus::WaitingOnSubagents.is_busy());
+        assert!(!EntityStatus::Idle.is_busy());
+    }
+
+    #[test]
+    fn mid_turn_is_narrower_than_busy_and_excludes_provisioning() {
+        assert!(EntityStatus::Working.is_mid_turn());
+        assert!(EntityStatus::WaitingOnSubagents.is_mid_turn());
+        // Provisioning is a session being built, not a turn being run.
+        assert!(!EntityStatus::Provisioning.is_mid_turn());
+        for s in ALL {
+            assert!(
+                !s.is_mid_turn() || s.is_busy(),
+                "{s:?} is mid-turn but not busy, which cannot be true"
+            );
+        }
+    }
+
+    #[test]
+    fn error_never_heals_but_needs_input_does() {
+        // A permission request whose child is gone can never be answered, so it must heal.
+        assert!(EntityStatus::NeedsInput.heals_when_stale());
+        // A failure should persist until somebody looks at it.
+        assert!(!EntityStatus::Error.heals_when_stale());
+        assert!(!EntityStatus::Stopped.heals_when_stale());
+        assert!(!EntityStatus::Idle.heals_when_stale());
+    }
+
+    #[test]
+    fn a_terminal_state_is_never_busy() {
+        for s in [EntityStatus::Stopped, EntityStatus::Error, EntityStatus::Idle] {
+            assert!(!s.is_busy(), "{s:?} must not read as busy");
+        }
+    }
 }
