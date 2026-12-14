@@ -1509,6 +1509,17 @@ export interface AgentTranscriptMessage {
   tool_calls?: AgentTranscriptToolCall[];
   model?: string | null;
   created_at?: string | null;
+  /**
+   * The client command that delivered this prompt, resolved by the daemon.
+   *
+   * Identity, so a client can recognise its own message instead of matching the prompt text
+   * inside a time window — which failed whenever an echo arrived late, fell outside the loaded
+   * page, or repeated words that had been sent before.
+   *
+   * Absent for messages the daemon cannot attribute (anything predating the receipt, or sent
+   * before the last daemon restart), in which case the text fallback still applies.
+   */
+  command_id?: string | null;
 }
 
 export interface AgentTranscriptResponse {

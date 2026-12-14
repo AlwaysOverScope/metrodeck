@@ -80,6 +80,8 @@ pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) ->
         command_id: cmd.command_id.clone(),
         tx: Some(tx_finish),
     };
+    // Kept out of the match below, which moves `cmd.action`.
+    let command_id = cmd.command_id.clone();
 
     if let Ok(Some(existing)) = state.store.get_idempotent_ack(&cmd.command_id) {
         return existing;
@@ -135,9 +137,21 @@ pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) ->
             .map(|(s, seq)| (serde_json::to_value(s).unwrap_or(Value::Null), Some(seq))),
 
         CommandAction::PromptAgent { agent_id, request } => {
-            prompt_agent(state, &agent_id, request)
-                .await
-                .map(|(v, seq)| (v, Some(seq)))
+            // Remember which command carried this text before handing the request over. The
+            // client holds an optimistic copy of the prompt until a durable one appears, and this
+            // receipt is what lets the transcript tell it which message is its own — rather than
+            // leaving it to match on prompt text inside a sliding window, which is how a sent
+            // message ended up rendered twice, or reported as never acknowledged.
+            let prompt_for_receipt = request.prompt.clone();
+            let res = prompt_agent(state, &agent_id, request).await;
+            if res.is_ok() {
+                crate::transcript::record_prompt_receipt(
+                    &agent_id,
+                    &command_id,
+                    &prompt_for_receipt,
+                );
+            }
+            res.map(|(v, seq)| (v, Some(seq)))
         }
 
         CommandAction::DecideApproval {

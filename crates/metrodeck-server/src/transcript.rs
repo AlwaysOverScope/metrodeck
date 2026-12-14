@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use metrodeck_protocol::AgentRuntime;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
@@ -98,6 +99,21 @@ where
 /// - `limit = None`: returns `[0 .. before_index.min(total)]` (100% backward compatible).
 /// - `limit = Some(n)`: returns the newest `n` messages strictly before `before_index` (or tail
 ///   when `before_index` is `None`), preserving chronological order within the returned page.
+/// `paginate_messages_recent_first`, with prompt identity stamped on first.
+///
+/// Order matters: the receipts are matched against the *whole* transcript and only then is the
+/// window cut. Annotating after the cut would reintroduce the bug this fixes — an echo outside the
+/// loaded page would go unstamped, and the client would be back to guessing from text.
+fn paginate_with_prompt_identity(
+    agent_id: &str,
+    mut all: Vec<TranscriptMessage>,
+    limit: Option<usize>,
+    before_index: Option<usize>,
+) -> (Vec<TranscriptMessage>, usize, usize, bool) {
+    annotate_prompt_receipts(&mut all, &receipts_for_agent(agent_id));
+    paginate_messages_recent_first(all, limit, before_index)
+}
+
 pub fn paginate_messages_recent_first(
     all: Vec<TranscriptMessage>,
     limit: Option<usize>,
@@ -149,6 +165,134 @@ pub struct TranscriptMessage {
     pub queued: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// The client command that delivered this prompt, when the daemon can say which one did.
+    ///
+    /// Clients hold an optimistic copy of a prompt until a durable one shows up, and until now the
+    /// only way to recognise that durable copy was to match its *text* inside a time window. Text
+    /// is not an identity: it failed when an echo arrived late, when the window slid, when the
+    /// same words were sent twice. Every failure left the local copy on screen beside the real
+    /// message, or warned that a delivered message had been lost.
+    ///
+    /// The daemon is the only party that can answer this honestly. It knows which command it
+    /// delivered, with what text, at what time, and it reads the whole transcript rather than a
+    /// paginated window. So it resolves the question once, here, and clients stop guessing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+}
+
+/// Which client command delivered which prompt.
+///
+/// A client holds an optimistic copy of a prompt from the moment you press Enter until a durable
+/// copy appears in the transcript. Deciding when that has happened used to be the client's job,
+/// and the only tool it had was matching the prompt *text* inside a sliding time window. Text is
+/// not an identity. It failed when the echo arrived after the window moved on, when the transcript
+/// was paginated so the echo was not in the loaded page, and whenever the same words were sent
+/// twice — and each failure left a duplicate bubble on screen, or warned that a delivered message
+/// had never been acknowledged.
+///
+/// The daemon can answer the question properly. It knows exactly which command it delivered, with
+/// what text, at what moment, and it reads the whole transcript rather than a window of it. So the
+/// match happens once, here, and the answer travels with the message.
+///
+/// Receipts live in memory and are bounded per agent: they are only interesting for the few
+/// minutes between sending a prompt and seeing it echoed. A daemon restart drops them, and the
+/// client falls back to the old text match, which is no worse than before.
+const MAX_RECEIPTS_PER_AGENT: usize = 64;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PromptReceipt {
+    pub command_id: String,
+    pub prompt_norm: String,
+    pub delivered_at: DateTime<Utc>,
+}
+
+fn prompt_receipts() -> &'static std::sync::Mutex<HashMap<String, Vec<PromptReceipt>>> {
+    static RECEIPTS: OnceLock<std::sync::Mutex<HashMap<String, Vec<PromptReceipt>>>> =
+        OnceLock::new();
+    RECEIPTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Remember that `command_id` carried `prompt` to `agent_id`.
+pub fn record_prompt_receipt(agent_id: &str, command_id: &str, prompt: &str) {
+    let prompt_norm = normalize_prompt_text(prompt);
+    if prompt_norm.is_empty() || command_id.is_empty() {
+        return;
+    }
+    let mut guard = prompt_receipts().lock().unwrap_or_else(|e| e.into_inner());
+    let list = guard.entry(agent_id.to_string()).or_default();
+    if list.iter().any(|r| r.command_id == command_id) {
+        return;
+    }
+    list.push(PromptReceipt {
+        command_id: command_id.to_string(),
+        prompt_norm,
+        delivered_at: Utc::now(),
+    });
+    // Oldest first, so trimming from the front drops the ones least likely to still be awaited.
+    if list.len() > MAX_RECEIPTS_PER_AGENT {
+        let overflow = list.len() - MAX_RECEIPTS_PER_AGENT;
+        list.drain(0..overflow);
+    }
+}
+
+pub(crate) fn receipts_for_agent(agent_id: &str) -> Vec<PromptReceipt> {
+    prompt_receipts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(agent_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// How far before a receipt's delivery time a transcript entry may be stamped and still be its
+/// echo. Agent CLIs write their own timestamps, and a clock a little behind the daemon's must not
+/// cost a message its identity.
+pub(crate) const RECEIPT_CLOCK_SLACK_SECS: i64 = 30;
+
+/// Stamp `command_id` onto the transcript messages those commands produced.
+///
+/// Oldest receipt first, each claiming the earliest unclaimed user message that matches it, so two
+/// sends of identical text get the two echoes in the order they were sent rather than both
+/// landing on the first one.
+pub(crate) fn annotate_prompt_receipts(
+    messages: &mut [TranscriptMessage],
+    receipts: &[PromptReceipt],
+) {
+    if receipts.is_empty() {
+        return;
+    }
+    let mut claimed: HashSet<usize> = HashSet::new();
+    let mut ordered: Vec<&PromptReceipt> = receipts.iter().collect();
+    ordered.sort_by_key(|r| r.delivered_at);
+
+    for receipt in ordered {
+        let floor = receipt.delivered_at - chrono::Duration::seconds(RECEIPT_CLOCK_SLACK_SECS);
+        let found = messages.iter().enumerate().position(|(i, m)| {
+            if claimed.contains(&i) || m.role != "user" || m.queued {
+                return false;
+            }
+            if normalize_prompt_text(&m.text) != receipt.prompt_norm {
+                return false;
+            }
+            // An entry written before the command was even sent cannot be its echo. One with no
+            // timestamp at all is still a candidate: refusing it would hand the message back to
+            // the text matching this exists to replace.
+            match m.created_at.as_deref().and_then(parse_transcript_timestamp) {
+                Some(at) => at >= floor,
+                None => true,
+            }
+        });
+        if let Some(idx) = found {
+            claimed.insert(idx);
+            messages[idx].command_id = Some(receipt.command_id.clone());
+        }
+    }
+}
+
+fn parse_transcript_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,8 +503,12 @@ pub async fn api_agent_transcript(
             })?;
             // Backward-compatible pagination fallback if the remote peer daemon predates `limit`/`before_index`.
             if resp.total_count == 0 && !resp.messages.is_empty() {
-                let (sliced, total_count, start_index, has_more) =
-                    paginate_messages_recent_first(resp.messages, query.limit, query.before_index);
+                let (sliced, total_count, start_index, has_more) = paginate_with_prompt_identity(
+                    &id,
+                    resp.messages,
+                    query.limit,
+                    query.before_index,
+                );
                 resp.messages = sliced;
                 resp.total_count = total_count;
                 resp.start_index = start_index;
@@ -464,7 +612,7 @@ pub async fn api_agent_transcript(
         let queue_seq = state.store.latest_seq().ok();
         let queued_prompts = crate::engine::list_queued_prompts(&id);
         let (messages, total_count, start_index, has_more) =
-            paginate_messages_recent_first(messages, query.limit, query.before_index);
+            paginate_with_prompt_identity(&id, messages, query.limit, query.before_index);
 
         return Ok(Json(TranscriptResponse {
             ok: true,
@@ -522,7 +670,7 @@ pub async fn api_agent_transcript(
                                    conversation_id: Option<String>,
                                    all_messages: Vec<TranscriptMessage>| {
         let (messages, total_count, start_index, has_more) =
-            paginate_messages_recent_first(all_messages, query.limit, query.before_index);
+            paginate_with_prompt_identity(&id, all_messages, query.limit, query.before_index);
         Ok(Json(TranscriptResponse {
             ok: true,
             source: source.into(),
@@ -1535,6 +1683,7 @@ pub fn parse_agy_transcript(path: &Path, agent_id: &str) -> Result<Vec<Transcrip
                         created_at,
                         queued: false,
                         images,
+                        command_id: None,
                     });
                 }
             }
@@ -1579,6 +1728,7 @@ pub fn parse_agy_transcript(path: &Path, agent_id: &str) -> Result<Vec<Transcrip
                         created_at,
                         queued: false,
                         images: vec![],
+                        command_id: None,
                     });
                 }
             }
@@ -1691,6 +1841,7 @@ fn parse_claude_transcript_str(raw: &str) -> Result<Vec<TranscriptMessage>, Stri
                                 created_at: ts,
                                 queued: false,
                                 images: vec![],
+                                command_id: None,
                             });
                         }
                     }
@@ -1756,6 +1907,7 @@ fn parse_claude_transcript_str(raw: &str) -> Result<Vec<TranscriptMessage>, Stri
                         created_at,
                         queued: false,
                         images: user_images,
+                        command_id: None,
                     });
                 }
             }
@@ -1845,6 +1997,7 @@ fn parse_claude_transcript_str(raw: &str) -> Result<Vec<TranscriptMessage>, Stri
                         created_at,
                         queued: false,
                         images: vec![],
+                        command_id: None,
                     });
                 }
             }
@@ -1863,6 +2016,7 @@ fn parse_claude_transcript_str(raw: &str) -> Result<Vec<TranscriptMessage>, Stri
             created_at: q_ts,
             queued: true,
             images: vec![],
+            command_id: None,
         });
     }
 
@@ -1927,6 +2081,7 @@ fn parse_codex_transcript_str(raw: &str, agent_id: &str) -> Result<Vec<Transcrip
             created_at,
             queued: false,
             images,
+            command_id: None,
         });
     };
 
@@ -1969,6 +2124,7 @@ fn parse_codex_transcript_str(raw: &str, agent_id: &str) -> Result<Vec<Transcrip
             created_at,
             queued: false,
             images: vec![],
+            command_id: None,
         });
     };
 
@@ -1993,6 +2149,7 @@ fn parse_codex_transcript_str(raw: &str, agent_id: &str) -> Result<Vec<Transcrip
             created_at,
             queued: false,
             images: vec![],
+            command_id: None,
         });
     };
 
@@ -2371,6 +2528,7 @@ fn compute_unconsumed_queued_prompts(
                 created_at: Some(ev.created_at.to_rfc3339()),
                 queued: false,
                 images: vec![],
+                command_id: None,
             });
         }
     }
@@ -2468,6 +2626,7 @@ fn build_event_fallback(state: &AppState, agent_id: &str) -> Vec<TranscriptMessa
                             created_at: Some(ev.created_at.to_rfc3339()),
                             queued: false,
                             images,
+                            command_id: None,
                         });
                     }
                 }
@@ -2485,6 +2644,7 @@ fn build_event_fallback(state: &AppState, agent_id: &str) -> Vec<TranscriptMessa
                         created_at: Some(ev.created_at.to_rfc3339()),
                         queued: false,
                         images: vec![],
+                        command_id: None,
                     });
                 }
             }
@@ -2603,6 +2763,7 @@ mod tests {
             created_at: Some(ts.into()),
             queued: false,
             images: Vec::new(),
+            command_id: None,
         }
     }
 
@@ -2873,6 +3034,7 @@ mod tests {
             created_at: None,
             queued: false,
             images: vec![],
+            command_id: None,
         }];
         let queued = compute_unconsumed_queued_prompts(&mid_turn, &prompted, true, now);
         assert_eq!(queued.len(), 2);
@@ -2894,6 +3056,7 @@ mod tests {
                 created_at: None,
                 queued: false,
                 images: vec![],
+                command_id: None,
             },
         ];
         let queued_after = compute_unconsumed_queued_prompts(&after_dequeue, &prompted, true, now);
@@ -3078,6 +3241,7 @@ mod tests {
                 created_at: None,
                 queued: false,
                 images: vec!["/api/v1/agents/a1/media?path=%2Ftmp%2Fuploads%2Fscreen.png".into()],
+                command_id: None,
             },
             TranscriptMessage {
                 id: "agy-1".into(),
@@ -3089,6 +3253,7 @@ mod tests {
                 created_at: None,
                 queued: false,
                 images: vec!["/api/v1/agents/a1/media?path=%2Ftmp%2Fuploads%2Fonly.png".into()],
+                command_id: None,
             },
         ];
         let pending = compute_unconsumed_queued_prompts(&parsed_from_jsonl, &prompted, true, now);
@@ -3213,6 +3378,7 @@ mod tests {
                     created_at: None,
                     queued: false,
                     images: vec![],
+                    command_id: None,
                 })
                 .collect()
         };
@@ -3331,5 +3497,255 @@ mod tests {
         let agy_done = r#"{"type":"PLANNER_RESPONSE","status":"DONE","response":"Finished."}"#;
         let st5 = parse_agy_jsonl_turn_state_str(agy_done, 100);
         assert!(st5.active_activity.is_none());
+    }
+}
+
+#[cfg(test)]
+mod prompt_identity_tests {
+    use super::*;
+
+    /// Resolving which transcript message a client's prompt became.
+    ///
+    /// Taken from a real failure: the same 150-character message was sent at 04:28 and again at
+    /// 04:51, 22 minutes apart. Both echoes were in the transcript, byte-identical, and the client
+    /// — which could only match on text inside a window — kept the first optimistic copy on screen
+    /// for the whole 22 minutes, warned it had never been acknowledged, and so provoked the second
+    /// send that produced the duplicate.
+    fn user(id: &str, text: &str, created_at: &str) -> TranscriptMessage {
+        TranscriptMessage {
+            id: id.into(),
+            role: "user".into(),
+            text: text.into(),
+            thinking: None,
+            tool_calls: vec![],
+            model: None,
+            created_at: Some(created_at.into()),
+            queued: false,
+            images: vec![],
+            command_id: None,
+        }
+    }
+
+    fn receipt(command_id: &str, prompt: &str, delivered_at: &str) -> PromptReceipt {
+        PromptReceipt {
+            command_id: command_id.into(),
+            prompt_norm: normalize_prompt_text(prompt),
+            delivered_at: DateTime::parse_from_rfc3339(delivered_at)
+                .unwrap()
+                .with_timezone(&Utc),
+        }
+    }
+
+    const TMUX_MSG: &str = "Also we have a weird issue with tmux where sometimes the first message i send after a few minutes idle shows sent, but never ends up in the tmux chat.";
+
+    #[test]
+    fn a_prompt_is_stamped_with_the_command_that_delivered_it() {
+        let mut msgs = vec![
+            user("claude-1", "earlier thing", "2026-12-14T04:00:00Z"),
+            user("claude-13413", TMUX_MSG, "2026-12-14T04:28:36Z"),
+        ];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[receipt("cmd-a", TMUX_MSG, "2026-12-14T04:28:36Z")],
+        );
+        assert_eq!(msgs[1].command_id.as_deref(), Some("cmd-a"));
+        assert_eq!(msgs[0].command_id, None, "an unrelated message was claimed");
+    }
+
+    #[test]
+    fn two_sends_of_identical_text_claim_their_own_echoes_in_order() {
+        // THE regression. Text alone cannot tell these apart — that is why the client kept both a
+        // stale optimistic copy and the real message on screen.
+        let mut msgs = vec![
+            user("claude-13413", TMUX_MSG, "2026-12-14T04:28:36Z"),
+            user("claude-13721", TMUX_MSG, "2026-12-14T04:51:00Z"),
+        ];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[
+                receipt("cmd-second", TMUX_MSG, "2026-12-14T04:51:00Z"),
+                receipt("cmd-first", TMUX_MSG, "2026-12-14T04:28:36Z"),
+            ],
+        );
+        // Oldest receipt claims the oldest matching echo, whatever order they arrive in.
+        assert_eq!(msgs[0].command_id.as_deref(), Some("cmd-first"));
+        assert_eq!(msgs[1].command_id.as_deref(), Some("cmd-second"));
+    }
+
+    #[test]
+    fn a_receipt_never_claims_a_message_that_predates_it() {
+        // The 22-minute-old echo of an earlier send must not satisfy a prompt sent just now, or
+        // the new copy would vanish while its own message was still on its way.
+        let mut msgs = vec![user("claude-13413", TMUX_MSG, "2026-12-14T04:28:36Z")];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[receipt("cmd-late", TMUX_MSG, "2026-12-14T04:51:00Z")],
+        );
+        assert_eq!(msgs[0].command_id, None);
+    }
+
+    #[test]
+    fn a_slightly_lagging_cli_clock_does_not_cost_a_message_its_identity() {
+        // Agent CLIs stamp their own timestamps; a few seconds behind the daemon is normal and
+        // must not drop the message back to text matching.
+        let mut msgs = vec![user("claude-1", TMUX_MSG, "2026-12-14T04:28:30Z")];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[receipt("cmd-a", TMUX_MSG, "2026-12-14T04:28:36Z")],
+        );
+        assert_eq!(msgs[0].command_id.as_deref(), Some("cmd-a"));
+    }
+
+    #[test]
+    fn a_wildly_early_entry_is_still_refused() {
+        // The slack is a clock allowance, not an open door.
+        let mut msgs = vec![user("claude-1", TMUX_MSG, "2026-12-14T04:00:00Z")];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[receipt("cmd-a", TMUX_MSG, "2026-12-14T04:28:36Z")],
+        );
+        assert_eq!(msgs[0].command_id, None);
+    }
+
+    #[test]
+    fn a_message_with_no_timestamp_is_still_claimable() {
+        // Not every source stamps one. Refusing these would hand them straight back to the text
+        // matching this replaces.
+        let mut msgs = vec![TranscriptMessage {
+            created_at: None,
+            ..user("ev-7", TMUX_MSG, "2026-12-14T04:28:36Z")
+        }];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[receipt("cmd-a", TMUX_MSG, "2026-12-14T04:28:36Z")],
+        );
+        assert_eq!(msgs[0].command_id.as_deref(), Some("cmd-a"));
+    }
+
+    #[test]
+    fn queued_overlays_and_assistant_turns_are_never_claimed() {
+        // A queued overlay lives in the tray, not the conversation, and an assistant turn is not
+        // anybody's prompt. Stamping either would make the client drop a copy it still needs.
+        let mut msgs = vec![
+            TranscriptMessage { queued: true, ..user("q-1", TMUX_MSG, "2026-12-14T04:28:36Z") },
+            TranscriptMessage {
+                role: "assistant".into(),
+                ..user("a-1", TMUX_MSG, "2026-12-14T04:28:37Z")
+            },
+        ];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[receipt("cmd-a", TMUX_MSG, "2026-12-14T04:28:36Z")],
+        );
+        assert!(msgs.iter().all(|m| m.command_id.is_none()));
+    }
+
+    #[test]
+    fn no_receipts_leaves_every_message_untouched() {
+        // Receipts live in memory, so a daemon restart drops them. The transcript must come back
+        // unchanged rather than mis-stamped, leaving the client on its old text fallback.
+        let mut msgs = vec![user("claude-1", TMUX_MSG, "2026-12-14T04:28:36Z")];
+        annotate_prompt_receipts(&mut msgs, &[]);
+        assert_eq!(msgs[0].command_id, None);
+    }
+
+    #[test]
+    fn one_receipt_cannot_claim_two_messages() {
+        // Otherwise a repeated prompt would settle copies that were never sent.
+        let mut msgs = vec![
+            user("claude-1", TMUX_MSG, "2026-12-14T04:28:36Z"),
+            user("claude-2", TMUX_MSG, "2026-12-14T04:29:00Z"),
+        ];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[receipt("cmd-a", TMUX_MSG, "2026-12-14T04:28:36Z")],
+        );
+        assert_eq!(msgs[0].command_id.as_deref(), Some("cmd-a"));
+        assert_eq!(msgs[1].command_id, None);
+    }
+
+    #[test]
+    fn two_receipts_cannot_both_claim_the_one_echo() {
+        // The second send's echo has not arrived yet. Without exclusive claims both receipts land
+        // on the same message, the later one overwrites the earlier, and the first prompt's copy
+        // is settled by a message that is not its own.
+        let mut msgs = vec![user("claude-13413", TMUX_MSG, "2026-12-14T04:28:36Z")];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[
+                receipt("cmd-first", TMUX_MSG, "2026-12-14T04:28:36Z"),
+                receipt("cmd-second", TMUX_MSG, "2026-12-14T04:28:40Z"),
+            ],
+        );
+        assert_eq!(
+            msgs[0].command_id.as_deref(),
+            Some("cmd-first"),
+            "the later receipt stole the earlier prompt's echo"
+        );
+    }
+
+    #[test]
+    fn near_simultaneous_sends_are_matched_in_the_order_they_were_sent() {
+        // Two sends seconds apart, both inside each other's clock slack, so timestamps alone
+        // cannot separate them — only processing receipts oldest-first does.
+        let mut msgs = vec![
+            user("claude-1", TMUX_MSG, "2026-12-14T04:28:36Z"),
+            user("claude-2", TMUX_MSG, "2026-12-14T04:28:38Z"),
+        ];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[
+                receipt("cmd-second", TMUX_MSG, "2026-12-14T04:28:38Z"),
+                receipt("cmd-first", TMUX_MSG, "2026-12-14T04:28:36Z"),
+            ],
+        );
+        assert_eq!(msgs[0].command_id.as_deref(), Some("cmd-first"));
+        assert_eq!(msgs[1].command_id.as_deref(), Some("cmd-second"));
+    }
+
+    #[test]
+    fn a_receipt_never_claims_a_message_with_different_text() {
+        // A newer, unrelated message must not be adopted just because it falls inside the window.
+        // Settling a prompt against someone else's message loses it as surely as dropping it.
+        let mut msgs = vec![user("claude-9", "something else entirely", "2026-12-14T04:29:00Z")];
+        annotate_prompt_receipts(
+            &mut msgs,
+            &[receipt("cmd-a", TMUX_MSG, "2026-12-14T04:28:36Z")],
+        );
+        assert_eq!(msgs[0].command_id, None);
+    }
+
+    #[test]
+    fn receipts_are_bounded_per_agent() {
+        // A long-lived session must not accumulate receipts forever.
+        let agent = "agent-receipt-bound";
+        for i in 0..(MAX_RECEIPTS_PER_AGENT + 25) {
+            record_prompt_receipt(agent, &format!("cmd-{i}"), &format!("prompt number {i}"));
+        }
+        let kept = receipts_for_agent(agent);
+        assert!(kept.len() <= MAX_RECEIPTS_PER_AGENT, "kept {}", kept.len());
+        // The newest survive, because those are the ones still awaiting an echo.
+        assert!(kept.iter().any(|r| r.command_id
+            == format!("cmd-{}", MAX_RECEIPTS_PER_AGENT + 24)));
+    }
+
+    #[test]
+    fn recording_the_same_command_twice_is_a_no_op() {
+        // Retries replay the same `command_id`; a second receipt would let one send claim two echoes.
+        let agent = "agent-receipt-replay";
+        record_prompt_receipt(agent, "cmd-x", "hello there");
+        record_prompt_receipt(agent, "cmd-x", "hello there");
+        assert_eq!(
+            receipts_for_agent(agent).iter().filter(|r| r.command_id == "cmd-x").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_empty_prompt_or_command_records_nothing() {
+        let agent = "agent-receipt-empty";
+        record_prompt_receipt(agent, "cmd-y", "   ");
+        record_prompt_receipt(agent, "", "real text");
+        assert!(receipts_for_agent(agent).is_empty());
     }
 }
