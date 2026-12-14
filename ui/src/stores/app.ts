@@ -11,6 +11,12 @@ import {
   shouldApplyTranscriptQueueSnapshot,
 } from '@/utils/syncReconcile';
 import {
+  infraAttachPriority,
+  pickBestReachableAttachCandidate,
+  selectAttachableInfras,
+  selectMatchingSavedProfiles,
+} from '@/utils/endpointFailover';
+import {
   extractLocalCollabEndpoints,
   mergeSyncedDevicesList,
   mergeSyncedManagedInfrasList,
@@ -1070,9 +1076,10 @@ export const useAppStore = defineStore('app', () => {
       if (attached) return true;
     }
 
-    // Fallback: also race persisted localStorage Infra profiles (e.g., LAN IP <-> Tailscale endpoints
-    // saved from previous sessions before Drive/bundle hydration completes).
-    const profiles = loadSavedInfras();
+    // Fallback: also race persisted localStorage Infra profiles for the SAME machine
+    // (e.g., LAN IP <-> Tailscale endpoints saved from previous sessions before Drive/bundle
+    // hydration completes). Never jump from one configured remote machine onto a different one.
+    const profiles = selectMatchingSavedProfiles(loadSavedInfras(), settings.serverUrl);
     for (const profile of profiles) {
       const candidates =
         profile.endpoints && profile.endpoints.length > 0
@@ -7053,16 +7060,21 @@ export const useAppStore = defineStore('app', () => {
       }
 
       if (!infras.length) return false;
-      const ordered = [...infras].sort((a, b) => {
-        if (a.mode === 'local_hosted' && b.mode !== 'local_hosted') return -1;
-        if (b.mode === 'local_hosted' && a.mode !== 'local_hosted') return 1;
-        return 0;
-      });
+      const ordered = [...infras].sort((a, b) => infraAttachPriority(a) - infraAttachPriority(b));
+      // Only allow changing `settings.serverUrl` to alternate routes of the SAME configured
+      // remote machine (never silently hijacking homelab onto a laptop peer during a restart!).
+      // Initial bootstrap (empty/localhost on Android/cloud) may attach any reachable daemon
+      // in deterministic priority order (`control_plane` -> `local_hosted` -> `host_node`).
+      const attachable = selectAttachableInfras(ordered, settings.serverUrl);
 
-      let attachedDaemon = false;
       const preferTailscale = isAndroidNativeApp();
       const keepDesktopLocalDaemon =
         isTauriRuntime() && !isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl);
+
+      const probeResultsById = new Map<
+        string,
+        Awaited<ReturnType<typeof raceInfraEndpoints>>
+      >();
 
       await Promise.all(
         ordered.map(async (infra) => {
@@ -7072,6 +7084,7 @@ export const useAppStore = defineStore('app', () => {
             preferTailscale,
             fastFailover: preferTailscale,
           });
+          probeResultsById.set(infra.id, race);
           infraLiveEndpoints.value = {
             ...infraLiveEndpoints.value,
             [infra.id]: {
@@ -7088,27 +7101,33 @@ export const useAppStore = defineStore('app', () => {
               m.id === infra.id ? { ...m, health: 'healthy' } : m
             );
           }
-          // Only point settings.serverUrl at a core ae-daemon (/api/v1/*); never at standalone ae-infra (:8430),
-          // and never hijack Desktop Tauri away from its own bundled local daemon (127.0.0.1:8420).
-          if (!keepDesktopLocalDaemon && race.reachable && race.isDaemon && !attachedDaemon) {
-            attachedDaemon = true;
-            settings.setServerUrl(race.url);
-            // Never clobber an active 30-day rotating device session token (`mdk_ds_`) with a
-            // shorter-lived or expired Google JWT during failover / attach!
-            const activeDev = loadDeviceSession(race.url);
-            if (activeDev && activeDev.accessExpiresAt > Date.now() + 30_000) {
-              settings.authToken = activeDev.accessToken;
-            } else if (bearerToken && !settings.authToken?.startsWith('mdk_ds_')) {
-              settings.authToken = bearerToken;
-            }
-            syncEngine.start();
-            if (!deferRefresh) {
-              void refreshAll(true);
-            }
-          }
         })
       );
-      return attachedDaemon;
+
+      // Only point settings.serverUrl at a core ae-daemon (/api/v1/*); never at standalone ae-infra (:8430),
+      // never hijack Desktop Tauri away from its own bundled local daemon (127.0.0.1:8420),
+      // and never switch an already-configured remote machine onto a different machine.
+      const winner = keepDesktopLocalDaemon
+        ? null
+        : pickBestReachableAttachCandidate(attachable, probeResultsById);
+      if (winner) {
+        const { race } = winner;
+        settings.setServerUrl(race.url);
+        // Never clobber an active 30-day rotating device session token (`mdk_ds_`) with a
+        // shorter-lived or expired Google JWT during failover / attach!
+        const activeDev = loadDeviceSession(race.url);
+        if (activeDev && activeDev.accessExpiresAt > Date.now() + 30_000) {
+          settings.authToken = activeDev.accessToken;
+        } else if (bearerToken && !settings.authToken?.startsWith('mdk_ds_')) {
+          settings.authToken = bearerToken;
+        }
+        syncEngine.start();
+        if (!deferRefresh) {
+          void refreshAll(true);
+        }
+        return true;
+      }
+      return false;
     } finally {
       attachingInfra.value = false;
     }
