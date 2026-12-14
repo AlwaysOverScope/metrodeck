@@ -26,7 +26,8 @@ use crate::notes::{
 };
 use crate::orchestrator::{
     list_project_orchestrator_sessions, orchestrator_peek_session, orchestrator_send_to_session,
-    orchestrator_spawn_worker, OrchestratorSendRequest, OrchestratorSpawnWorkerRequest,
+    orchestrator_spawn_worker, MessageDeliveryMode, OrchestratorSendRequest,
+    OrchestratorSpawnWorkerRequest,
 };
 use crate::state::AppState;
 
@@ -302,7 +303,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a message or prompt directly into another MetroDeck session's live terminal (Clawtree-style direct typing). Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Incoming messages include the sender's canonical `id=<agent_id>` — pass that `agent_id` as `target` to reply reliably even if a session is renamed.",
+            "description": "Send a message or prompt to another MetroDeck session. Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Choose `mode`: `'queue'` (default) delivers immediately if the target is idle, or waits in its daemon-owned FIFO prompt queue until idle without interrupting active work; `'steer'` force-sends immediately, interrupting any in-flight turn so the target pivots right away. Incoming messages include the sender's canonical `id=<agent_id>` — pass that `agent_id` as `target` to reply reliably even if a session is renamed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -313,6 +314,11 @@ pub fn mcp_tool_definitions() -> Value {
                     "message": {
                         "type": "string",
                         "description": "The message or prompt to deliver into the target session."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["queue", "steer"],
+                        "description": "Delivery mode (default 'queue'). 'queue' sends right away if idle, or appends to the target's daemon prompt queue to wait until idle (never interrupts active work or input prompts). 'steer' force-sends immediately, interrupting/cancelling any in-flight turn to redirect the target session."
                     },
                     "project_id": {
                         "type": "string",
@@ -1682,6 +1688,18 @@ async fn execute_mcp_tool_direct(
                 let target = extract_target_arg(args);
                 let raw_msg = extract_message_arg(args);
                 let raw_flag = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mode_arg = args
+                    .get("mode")
+                    .or_else(|| args.get("delivery_mode"))
+                    .or_else(|| args.get("delivery"))
+                    .and_then(|v| v.as_str());
+                let mode = match mode_arg {
+                    Some(raw_mode) => match MessageDeliveryMode::parse(raw_mode) {
+                        Ok(m) => m,
+                        Err(err) => return mcp_tool_err(err),
+                    },
+                    None => MessageDeliveryMode::Queue,
+                };
                 // Resolve sender's live metadata from SQLite so renamed sessions never send a stale
                 // spawn-time name and always include their canonical `entity_id` for replies.
                 let live_sender = ctx
@@ -1720,6 +1738,7 @@ async fn execute_mcp_tool_direct(
                     // Distinct sessions (including peer workers and other orchestrators/coordinators)
                     // can always message/reply to each other; self-loops remain blocked by default.
                     allow_orchestrator_target: true,
+                    mode,
                 };
                 match orchestrator_send_to_session(state, &pid, req).await {
                     Ok((val, _)) => mcp_tool_ok(val),
@@ -5426,5 +5445,266 @@ mod tests {
             "agt-789"
         );
         assert_eq!(extract_message_arg(&json!({ "text": "hello back" })), "hello back");
+    }
+
+    #[tokio::test]
+    async fn send_message_supports_queue_and_steer_delivery_modes() {
+        // 1. Schema advertises `mode` with ["queue", "steer"]
+        let tools = mcp_tool_definitions();
+        let send_tool = tools
+            .as_array()
+            .expect("mcp_tool_definitions returns JSON array")
+            .iter()
+            .find(|t| t["name"] == "send_message")
+            .expect("send_message tool definition");
+        assert_eq!(
+            send_tool["inputSchema"]["properties"]["mode"]["enum"],
+            json!(["queue", "steer"])
+        );
+
+        let tmp = std::env::temp_dir().join(format!("ae-mcp-send-mode-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: true,
+            ..crate::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+        let now = chrono::Utc::now();
+
+        let (proj, _) = state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: "proj-send-mode".into(),
+                name: "Send Mode".into(),
+                description: String::new(),
+                category: Default::default(),
+                status: Default::default(),
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: vec![],
+                workspace_seed: None,
+                resources: vec![],
+                allowed_capabilities: vec![],
+                metadata: Default::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let make_session = |id: &str, name: &str, status: metrodeck_protocol::EntityStatus| {
+            metrodeck_protocol::AgentSessionSpec {
+                entity_id: id.into(),
+                name: name.into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Acp,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some(proj.id.clone()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some(id.into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status,
+                updated_at: now,
+                created_at: Some(now),
+            }
+        };
+
+        let sender_id = format!("agt_sender_{}", uuid::Uuid::now_v7().simple());
+        let busy_id = format!("agt_busy_{}", uuid::Uuid::now_v7().simple());
+        let needs_input_id = format!("agt_input_{}", uuid::Uuid::now_v7().simple());
+        let idle_id = format!("agt_idle_{}", uuid::Uuid::now_v7().simple());
+
+        state
+            .store
+            .upsert_agent_session(make_session(
+                &sender_id,
+                "Sender",
+                metrodeck_protocol::EntityStatus::Working,
+            ))
+            .unwrap();
+        state
+            .store
+            .upsert_agent_session(make_session(
+                &busy_id,
+                "Busy Worker",
+                metrodeck_protocol::EntityStatus::Working,
+            ))
+            .unwrap();
+        state
+            .store
+            .upsert_agent_session(make_session(
+                &needs_input_id,
+                "Input Worker",
+                metrodeck_protocol::EntityStatus::NeedsInput,
+            ))
+            .unwrap();
+        state
+            .store
+            .upsert_agent_session(make_session(
+                &idle_id,
+                "Idle Worker",
+                metrodeck_protocol::EntityStatus::Idle,
+            ))
+            .unwrap();
+
+        let ctx = McpHttpQuery {
+            project_id: Some(proj.id.clone()),
+            agent_id: Some(sender_id.clone()),
+            agent_name: Some("Sender".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 2. Invalid mode returns clear MCP tool error
+        let bad_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "send_message",
+            &json!({
+                "target": busy_id,
+                "message": "hello",
+                "mode": "teleport"
+            }),
+        )
+        .await;
+        assert_eq!(bad_res["isError"], true);
+
+        // 3. Default / `queue` mode against a Working session queues cleanly without interrupting
+        let queued_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "send_message",
+            &json!({
+                "target": busy_id,
+                "message": "Follow up after your current edit",
+                "mode": "queue"
+            }),
+        )
+        .await;
+        assert_ne!(queued_res["isError"], true);
+        let queued_payload: Value =
+            serde_json::from_str(queued_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(queued_payload["mode"], json!("queue"));
+        assert_eq!(queued_payload["delivery_outcome"], json!("queued"));
+        assert_eq!(queued_payload["delivery"]["queued"], json!(true));
+        assert_eq!(queued_payload["delivery"]["queue_reason"], json!("agent_busy"));
+        assert_eq!(crate::engine::list_queued_prompts(&busy_id).len(), 1);
+
+        // 4. `queue` mode against a NeedsInput session waits instead of clobbering the dialog
+        let input_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "send_message",
+            &json!({
+                "target": needs_input_id,
+                "message": "Next task once you finish your question"
+            }),
+        )
+        .await;
+        assert_ne!(input_res["isError"], true);
+        let input_payload: Value =
+            serde_json::from_str(input_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(input_payload["mode"], json!("queue"));
+        assert_eq!(input_payload["delivery_outcome"], json!("queued"));
+        assert_eq!(
+            input_payload["delivery"]["queue_reason"],
+            json!("waiting_for_input")
+        );
+        assert_eq!(crate::engine::list_queued_prompts(&needs_input_id).len(), 1);
+
+        // 5. `queue` mode against an Idle session that ALREADY has a queued item appends FIFO
+        let mut flipped_idle = state.store.get_agent_session(&needs_input_id).unwrap();
+        flipped_idle.status = metrodeck_protocol::EntityStatus::Idle;
+        state.store.upsert_agent_session(flipped_idle).unwrap();
+        let fifo_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "send_message",
+            &json!({
+                "target": needs_input_id,
+                "message": "Second task in FIFO order",
+                "mode": "queue"
+            }),
+        )
+        .await;
+        assert_ne!(fifo_res["isError"], true);
+        let fifo_payload: Value =
+            serde_json::from_str(fifo_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(fifo_payload["delivery_outcome"], json!("queued"));
+        assert_eq!(
+            fifo_payload["delivery"]["queue_reason"],
+            json!("queued_behind_pending")
+        );
+        assert_eq!(crate::engine::list_queued_prompts(&needs_input_id).len(), 2);
+
+        // 6. `steer` mode against a Working session force-sends immediately and interrupts active turn
+        let steer_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "send_message",
+            &json!({
+                "target": busy_id,
+                "message": "Stop that approach — pivot to the new schema now",
+                "mode": "steer"
+            }),
+        )
+        .await;
+        assert_ne!(steer_res["isError"], true);
+        let steer_payload: Value =
+            serde_json::from_str(steer_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(steer_payload["mode"], json!("steer"));
+        assert_eq!(steer_payload["delivery_outcome"], json!("steered"));
+        assert_eq!(steer_payload["delivery"]["queued"], json!(false));
+        assert_eq!(steer_payload["delivery"]["immediate"], json!(true));
+        assert_eq!(
+            steer_payload["delivery"]["interrupted_active_turn"],
+            json!(true)
+        );
+
+        // 7. `steer` mode against an Idle session sends immediately without a spurious interrupt
+        let idle_steer_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "send_message",
+            &json!({
+                "target": idle_id,
+                "message": "Start immediately",
+                "mode": "steer"
+            }),
+        )
+        .await;
+        assert_ne!(idle_steer_res["isError"], true);
+        let idle_steer_payload: Value =
+            serde_json::from_str(idle_steer_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(idle_steer_payload["mode"], json!("steer"));
+        assert_eq!(idle_steer_payload["delivery_outcome"], json!("sent"));
+        assert_eq!(idle_steer_payload["delivery"]["queued"], json!(false));
+        assert_eq!(
+            idle_steer_payload["delivery"]["interrupted_active_turn"],
+            json!(false)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
