@@ -12775,9 +12775,9 @@ async function quickApproveSessionReview(approvalId: string) {
             v-if="sessionCtxMenu.session.entityId"
             type="button"
             class="ctx-item"
-            @click="ctxCopyText('Session ID', sessionCtxMenu.session.entityId)"
+            @click="ctxCopyText('Agent ID', sessionCtxMenu.session.entityId)"
           >
-            <span>Copy Session ID</span>
+            <span>Copy Agent ID</span>
           </button>
           <button
             v-if="sessionCtxMenu.session.entityId"

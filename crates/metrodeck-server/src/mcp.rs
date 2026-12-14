@@ -289,7 +289,7 @@ pub fn mcp_tool_definitions() -> Value {
     let mut tools = json!([
         {
             "name": "list_sessions",
-            "description": "List all MetroDeck sessions in the current project (or all projects), including each session's entity_id, name, role, runtime, status, tmux_session, and recent terminal preview. Use this to see what other sessions are running and what they are working on before sending messages.",
+            "description": "List all MetroDeck sessions in the current project (or all projects), including each session's agent_id, name, role, runtime, status, tmux_session, and recent terminal preview. This is the only listing that spans every runtime (claude, agy, codex) and, with project_id, every project — a runtime's own peer list contains only sessions of that same runtime, so a session of another runtime is absent from it and looks like it does not exist. Start here before sending a message.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -302,13 +302,13 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a message or prompt directly into another MetroDeck session's live terminal (Clawtree-style direct typing). Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Incoming messages include the sender's canonical `id=<entity_id>` — pass that `entity_id` as `target` to reply reliably even if a session is renamed.",
+            "description": "Send a message or prompt directly into another MetroDeck session's live terminal (Clawtree-style direct typing). Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Incoming messages include the sender's canonical `id=<agent_id>` — pass that `agent_id` as `target` to reply reliably even if a session is renamed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Target session `entity_id` (preferred — shown as `id=<entity_id>` in `[From ...]` headers and `list_sessions`), session name, or unique substring."
+                        "description": "Target session `agent_id` (preferred — shown as `id=<agent_id>` in `[From ...]` headers and `list_sessions`, and copied by 'Copy Agent ID' in the UI), session name, or unique substring."
                     },
                     "message": {
                         "type": "string",
@@ -338,7 +338,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Target session name, entity_id, or unique substring."
+                        "description": "Target session name, agent_id (as shown by list_sessions), or unique substring."
                     },
                     "lines": {
                         "type": "integer",
@@ -382,7 +382,7 @@ pub fn mcp_tool_definitions() -> Value {
                     },
                     "shared_worktree_agent_id": {
                         "type": "string",
-                        "description": "Optional teammate agent entity_id whose worktree this worker should share (implies worktree_mode='shared')."
+                        "description": "Optional teammate agent_id whose worktree this worker should share (implies worktree_mode='shared')."
                     },
                     "project_id": {
                         "type": "string",
