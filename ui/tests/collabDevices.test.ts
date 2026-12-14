@@ -97,19 +97,19 @@ test('detectClientDeviceName uses Tailscale short host only for localhost daemon
   assert.equal(
     detectClientDeviceName({
       isLocalDaemon: true,
-      tailscaleDnsName: 'sorrer-pc.tail1234.ts.net',
+      tailscaleDnsName: 'devuser-pc.tail1234.ts.net',
       userAgent: 'Mozilla/5.0 (Windows NT 10.0)',
       isAndroid: false,
       isTauri: true,
     }),
-    'sorrer-pc'
+    'devuser-pc'
   );
 
   // Remote Homelab daemon must NOT stamp its own hostname onto a Mac or Windows PC client
   assert.equal(
     detectClientDeviceName({
       isLocalDaemon: false,
-      tailscaleDnsName: 'sorrerserver.tail1234.ts.net',
+      tailscaleDnsName: 'labhost.tail1234.ts.net',
       userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
       isAndroid: false,
       isTauri: true,
@@ -120,7 +120,7 @@ test('detectClientDeviceName uses Tailscale short host only for localhost daemon
   assert.equal(
     detectClientDeviceName({
       isLocalDaemon: false,
-      tailscaleDnsName: 'sorrerserver.tail1234.ts.net',
+      tailscaleDnsName: 'labhost.tail1234.ts.net',
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
       isAndroid: false,
       isTauri: true,

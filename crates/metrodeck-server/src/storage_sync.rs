@@ -3667,10 +3667,10 @@ mod tests {
             id: "homelab-local-health".into(),
             name: "homelab".into(),
             mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
-            endpoint: "http://192.168.50.95:8430".into(),
+            endpoint: "http://192.168.77.95:8430".into(),
             endpoints: vec![metrodeck_protocol::InfraEndpointCandidate {
                 kind: metrodeck_protocol::InfraEndpointKind::Lan,
-                url: "http://192.168.50.95:8430".into(),
+                url: "http://192.168.77.95:8430".into(),
                 priority: 10,
             }],
             connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
@@ -3711,7 +3711,7 @@ mod tests {
         });
         remote_infra.endpoints.push(metrodeck_protocol::InfraEndpointCandidate {
             kind: metrodeck_protocol::InfraEndpointKind::Tailscale,
-            url: "http://100.70.189.55:8430".into(),
+            url: "http://100.86.10.5:8430".into(),
             priority: 20,
         });
 
@@ -3744,7 +3744,7 @@ mod tests {
             "virtual bridge IP must be pruned on bundle merge"
         );
         assert!(
-            merged.endpoints.iter().any(|e| e.url.contains("100.70.189.55")),
+            merged.endpoints.iter().any(|e| e.url.contains("100.86.10.5")),
             "legitimate Tailscale endpoint must still be merged"
         );
 

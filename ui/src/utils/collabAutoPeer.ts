@@ -273,7 +273,7 @@ export function buildAutoCollabCandidates(opts: {
     const isAutoDesktopPeer =
       infra.mode === 'local_hosted' || infra.metadata?.auto_hosted_peer === 'true';
     // Skip redundant auto-hosted peer entries whose reachable origins are already completely
-    // covered by an explicit Tier-0 control_plane hub (e.g. stale `host-sorrerserver-*` next to
+    // covered by an explicit Tier-0 control_plane hub (e.g. stale `host-labhost-*` next to
     // `"Homelab"`).
     if (isAutoDesktopPeer && urls.every((u) => coveredOrigins.has(normalizeUrlOrigin(u)))) {
       continue;

@@ -1097,7 +1097,7 @@ mod tests {
         // Resolves via public DNS to non-Tailscale (or nothing): must not be trusted.
         assert!(!is_secure_oidc_peer_transport("http://not-a-real-node.example.ts.net:8430").await);
         assert!(!is_secure_oidc_peer_transport("http://evil.ts.net.example.com:8430").await);
-        assert!(!is_secure_oidc_peer_transport("http://192.168.50.95:8430").await);
+        assert!(!is_secure_oidc_peer_transport("http://192.168.77.95:8430").await);
         assert!(is_secure_oidc_peer_transport("https://homelab.example.com").await);
         // Cloud metadata inside 100.64/10 is never trusted, mesh or not.
         assert!(!is_secure_oidc_peer_transport("http://100.100.100.200:8430").await);
@@ -1106,24 +1106,24 @@ mod tests {
     #[test]
     fn oidc_peers_prefer_an_endpoint_the_token_may_be_sent_to() {
         let reachable = vec![
-            (0, "http://192.168.50.95:8430".to_string(), InfraAuthMode::Oidc, false),
-            (9, "http://sorrerserver.tail.ts.net:8430".to_string(), InfraAuthMode::Oidc, true),
-            (10, "http://100.70.189.55:8430".to_string(), InfraAuthMode::Oidc, true),
+            (0, "http://192.168.77.95:8430".to_string(), InfraAuthMode::Oidc, false),
+            (9, "http://labhost.tail.ts.net:8430".to_string(), InfraAuthMode::Oidc, true),
+            (10, "http://100.86.10.5:8430".to_string(), InfraAuthMode::Oidc, true),
         ];
         assert_eq!(
             pick_peer_endpoint(reachable.clone(), InfraAuthMode::Oidc).map(|(u, _)| u).as_deref(),
-            Some("http://100.70.189.55:8430"),
+            Some("http://100.86.10.5:8430"),
             "OIDC skips plaintext LAN, then takes the mesh IP: macOS blocks the app's ws:// to names"
         );
         assert_eq!(
             pick_peer_endpoint(reachable, InfraAuthMode::PairingToken).map(|(u, _)| u).as_deref(),
-            Some("http://192.168.50.95:8430"),
+            Some("http://192.168.77.95:8430"),
             "other auth modes keep the closest address"
         );
-        let lan_only = vec![(0, "http://192.168.50.95:8430".to_string(), InfraAuthMode::Oidc, false)];
+        let lan_only = vec![(0, "http://192.168.77.95:8430".to_string(), InfraAuthMode::Oidc, false)];
         assert_eq!(
             pick_peer_endpoint(lan_only, InfraAuthMode::Oidc).map(|(u, _)| u).as_deref(),
-            Some("http://192.168.50.95:8430"),
+            Some("http://192.168.77.95:8430"),
             "still reported (token then refused) rather than hiding the peer"
         );
     }

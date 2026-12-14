@@ -259,9 +259,9 @@ test('COL-R6-M1/M2: buildCollabWsUrl prefers wsTicket, blocks metadata/credentia
     buildCollabWsUrl({
       mode: 'relay',
       serverUrl: '',
-      customRelayUrl: 'ws://100.70.189.55:8420',
+      customRelayUrl: 'ws://100.86.10.5:8420',
     }),
-    'ws://100.70.189.55:8420/api/v1/collab/ws'
+    'ws://100.86.10.5:8420/api/v1/collab/ws'
   );
   assert.equal(
     buildCollabWsUrl({

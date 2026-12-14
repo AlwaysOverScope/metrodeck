@@ -38,7 +38,7 @@ export function isAutoHostedPeerInfra(
 
 /**
  * Ranks managed infras so explicit / `control_plane` servers (e.g. `"Homelab"`) ALWAYS take
- * precedence over auto-generated desktop `auto_hosted_peer` records (e.g. `host-sorrerserver-*`)
+ * precedence over auto-generated desktop `auto_hosted_peer` records (e.g. `host-labhost-*`)
  * whenever both share a LAN, Tailscale, or public IP/hostname.
  */
 export function rankManagedInfrasForMatching(

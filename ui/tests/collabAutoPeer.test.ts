@@ -200,8 +200,8 @@ test('buildCollabWsUrl supports auto mode with resolved peer URL and safe token 
 test('Tier-0 Homelab control_plane derives companion :8420 daemon URLs from :8430 endpoints and deduplicates auto_hosted_peer', async () => {
   const infras: AutoCollabInfraLike[] = [
     {
-      id: 'host-sorrerserver-deadbeef',
-      name: 'sorrerserver',
+      id: 'host-labhost-deadbeef',
+      name: 'labhost',
       mode: 'host_node',
       endpoint: 'http://100.64.0.10:8420',
       endpoints: [
@@ -231,7 +231,7 @@ test('Tier-0 Homelab control_plane derives companion :8420 daemon URLs from :843
     selfClientId: 'mac-1',
   });
 
-  // Homelab is Tier 0 with derived :8420 URLs ahead of :8430, and duplicate sorrerserver is deduplicated!
+  // Homelab is Tier 0 with derived :8420 URLs ahead of :8430, and duplicate labhost is deduplicated!
   assert.equal(cands.length, 1);
   assert.equal(cands[0].id, 'infra:homelab-5ee2ef81');
   assert.equal(cands[0].tier, 0);

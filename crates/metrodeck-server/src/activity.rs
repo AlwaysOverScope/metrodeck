@@ -1083,7 +1083,7 @@ esc to cancel                        auto · Gemini 4 Neon · high";
 
         let edit = activity_from_tool_call(
             "default_api:edit_file",
-            Some(&json!({ "Path": "/storage3/sorrer/auto-entity/workspaces/metrodeck/main/ui/src/views/WorkView.vue" })),
+            Some(&json!({ "Path": "/storage3/devuser/auto-entity/workspaces/metrodeck/main/ui/src/views/WorkView.vue" })),
             None,
         );
         assert_eq!(edit.kind, "edit");

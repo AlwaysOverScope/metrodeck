@@ -777,12 +777,12 @@ mod tests {
         assert!(a("https://homelab.example.com").credential_safe);
         assert!(a("http://127.0.0.1:8420").credential_safe);
         assert!(a("http://localhost:8420").credential_safe);
-        let ts = a("http://100.70.189.55:8420");
+        let ts = a("http://100.86.10.5:8420");
         assert!(ts.credential_safe && ts.mesh == Some(MeshProduct::Tailscale) && ts.rank == 1, "{ts:?}");
         let zt = a("http://10.147.17.9:8420");
         assert!(zt.credential_safe && zt.mesh == Some(MeshProduct::Zerotier), "{zt:?}");
         // Plaintext LAN: never.
-        let lan = a("http://192.168.50.95:8420");
+        let lan = a("http://192.168.77.95:8420");
         assert!(!lan.credential_safe && lan.kind == RouteKind::Lan && lan.rank == 4);
         // Cloud metadata inside CGNAT: never.
         assert!(!a("http://100.100.100.200:8430").credential_safe);
@@ -790,7 +790,7 @@ mod tests {
         assert!(!a("http://100.63.255.255:8430").credential_safe);
         assert!(!a("http://100.128.0.1:8430").credential_safe);
         // A mesh name without DNS is a hint only.
-        let name = a("http://sorrerserver.tail1234.ts.net:8420");
+        let name = a("http://labhost.tail1234.ts.net:8420");
         assert!(!name.credential_safe && name.mesh == Some(MeshProduct::Tailscale) && name.rank == 3);
         assert!(!a("http://localhost.evil.com:8420").credential_safe);
     }
@@ -800,21 +800,21 @@ mod tests {
         let t = tunnels();
         // In range, but the OS would send it out en0 (CGNAT ISP, or Tailscale not routing it).
         let via_en0 = |_: Ipv4Addr| Some(Ipv4Addr::new(192, 168, 50, 189));
-        assert!(!assess_sync_with("http://100.70.189.55:8420", &t, &via_en0).credential_safe);
+        assert!(!assess_sync_with("http://100.86.10.5:8420", &t, &via_en0).credential_safe);
         // Exit node: a public IP routed through the tunnel is outside the mesh range.
         let via_tunnel = |_: Ipv4Addr| Some(Ipv4Addr::new(100, 101, 132, 27));
         assert!(!assess_sync_with("http://93.184.216.34", &t, &via_tunnel).credential_safe);
         // No connected mesh at all.
-        assert!(!assess_sync_with("http://100.70.189.55:8420", &[], &routes).credential_safe);
+        assert!(!assess_sync_with("http://100.86.10.5:8420", &[], &routes).credential_safe);
     }
 
     #[test]
     fn ranking_prefers_https_then_mesh_then_lan() {
         let t = tunnels();
         let mut v: Vec<RouteAssessment> = [
-            "http://192.168.50.95:8420",
+            "http://192.168.77.95:8420",
             "http://203.0.113.5:8420",
-            "http://100.70.189.55:8420",
+            "http://100.86.10.5:8420",
             "https://homelab.example.com",
         ]
         .iter()
@@ -828,15 +828,15 @@ mod tests {
     #[test]
     fn equal_routes_prefer_what_the_app_web_view_can_open() {
         // macOS ATS blocks plaintext WebSockets to host names but not to IP literals.
-        assert!(webview_blocks_plaintext("http://sorrerserver.tail.ts.net:8420"));
+        assert!(webview_blocks_plaintext("http://labhost.tail.ts.net:8420"));
         assert!(webview_blocks_plaintext("ws://homelab.lan:8420"));
-        assert!(!webview_blocks_plaintext("http://100.70.189.55:8420"));
+        assert!(!webview_blocks_plaintext("http://100.86.10.5:8420"));
         assert!(!webview_blocks_plaintext("http://[fd7a:115c:a1e0::1]:8420"));
         assert!(!webview_blocks_plaintext("http://localhost:8420"));
-        assert!(!webview_blocks_plaintext("https://sorrerserver.tail.ts.net"));
+        assert!(!webview_blocks_plaintext("https://labhost.tail.ts.net"));
 
         let t = tunnels();
-        let mut v: Vec<RouteAssessment> = ["http://sorrerserver.tail.ts.net:8420", "http://100.70.189.55:8420"]
+        let mut v: Vec<RouteAssessment> = ["http://labhost.tail.ts.net:8420", "http://100.86.10.5:8420"]
             .iter()
             .map(|u| {
                 let a = assess_sync_with(u, &t, &routes);
@@ -849,7 +849,7 @@ mod tests {
             .collect();
         assert_eq!(v[0].rank, v[1].rank);
         v.sort_by_key(order_key);
-        assert_eq!(v[0].url, "http://100.70.189.55:8420");
+        assert_eq!(v[0].url, "http://100.86.10.5:8420");
     }
 
     /// Opt-in live check on a machine on a mesh: `MD_EXPECT_MESH_URL=http://<peer>:8420`.

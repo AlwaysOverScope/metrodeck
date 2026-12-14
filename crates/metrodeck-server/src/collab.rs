@@ -3290,7 +3290,7 @@ mod tests {
             id: "homelab".into(),
             name: "homelab".into(),
             mode: ManagedInfraMode::ControlPlane,
-            endpoint: "http://192.168.50.95:8430".into(),
+            endpoint: "http://192.168.77.95:8430".into(),
             endpoints: vec![],
             connectivity: InfraConnectivityMode::Tailscale,
             auth_mode: InfraAuthMode::Oidc,
@@ -3317,14 +3317,14 @@ mod tests {
         };
         infra.metadata.insert(
             "daemon_endpoints".into(),
-            "http://192.168.50.95:8420,http://100.70.189.55:8420,http://sorrerserver.tailaec756.ts.net:8420".into(),
+            "http://192.168.77.95:8420,http://100.86.10.5:8420,http://labhost.tailabc123.ts.net:8420".into(),
         );
         let c = secure_daemon_url_candidates(&infra);
         // Mesh routes (connected here or not) always rank ahead of plaintext LAN.
         assert_eq!(c.len(), 3, ":8430 mapped to :8420 and deduplicated: {c:?}");
-        assert_eq!(c.last().unwrap(), "http://192.168.50.95:8420", "LAN last: {c:?}");
-        assert!(c[..2].contains(&"http://sorrerserver.tailaec756.ts.net:8420".to_string()));
-        assert!(c[..2].contains(&"http://100.70.189.55:8420".to_string()));
+        assert_eq!(c.last().unwrap(), "http://192.168.77.95:8420", "LAN last: {c:?}");
+        assert!(c[..2].contains(&"http://labhost.tailabc123.ts.net:8420".to_string()));
+        assert!(c[..2].contains(&"http://100.86.10.5:8420".to_string()));
     }
 
     use super::*;
@@ -4580,7 +4580,7 @@ mod tests {
             id: "homelab-5ee2ef81".into(),
             name: "Homelab".into(),
             mode: metrodeck_protocol::ManagedInfraMode::HostNode,
-            endpoint: "http://100.70.189.55:8430".into(),
+            endpoint: "http://100.86.10.5:8430".into(),
             endpoints: vec![],
             connectivity: metrodeck_protocol::InfraConnectivityMode::default(),
             auth_mode: InfraAuthMode::Oidc,
@@ -4610,7 +4610,7 @@ mod tests {
         // Both registered :8430 and companion daemon :8420 on Homelab must be authorized
         let matched = find_authorized_collab_peer_target(
             &state,
-            "http://100.70.189.55:8420",
+            "http://100.86.10.5:8420",
             Some("homelab-5ee2ef81"),
         )
         .expect("derived :8420 Homelab companion must be authorized");
@@ -4622,7 +4622,7 @@ mod tests {
             find_authorized_collab_peer_target(&state, "https://evil.example.com", None).is_none()
         );
         assert!(
-            find_authorized_collab_peer_target(&state, "http://100.70.189.99:8420", None).is_none()
+            find_authorized_collab_peer_target(&state, "http://100.86.10.99:8420", None).is_none()
         );
     }
 
@@ -4745,15 +4745,15 @@ mod tests {
 
     #[test]
     fn missing_peer_token_error_explains_plaintext_lan_vs_missing_google_signin() {
-        let lan_msg = format_missing_peer_token_error(false, true, true, "192.168.50.95", "homelab");
-        assert!(lan_msg.contains("plaintext LAN (192.168.50.95)"));
+        let lan_msg = format_missing_peer_token_error(false, true, true, "192.168.77.95", "homelab");
+        assert!(lan_msg.contains("plaintext LAN (192.168.77.95)"));
         assert!(lan_msg.contains("Tailscale"));
 
-        let no_jwt_msg = format_missing_peer_token_error(true, true, false, "100.70.189.55", "homelab");
+        let no_jwt_msg = format_missing_peer_token_error(true, true, false, "100.86.10.5", "homelab");
         assert!(no_jwt_msg.contains("no OIDC ID token"));
 
         let signed_out_msg =
-            format_missing_peer_token_error(true, false, false, "100.70.189.55", "homelab");
+            format_missing_peer_token_error(true, false, false, "100.86.10.5", "homelab");
         assert!(signed_out_msg.contains("Sign in with Google"));
     }
 }

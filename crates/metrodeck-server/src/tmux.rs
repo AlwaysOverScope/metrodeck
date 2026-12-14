@@ -5965,7 +5965,7 @@ mod background_process_filter_tests {
             "agy",
             "codex",
             "tmux new-session -d",
-            "/storage3/sorrer/auto-entity/bin/ae-daemon --mcp",
+            "/storage3/devuser/auto-entity/bin/ae-daemon --mcp",
             "node /opt/node/lib/node_modules/@anthropic-ai/claude-code/cli.js",
             "node /home/u/.local/share/claude-code/bin/x",
         ] {
@@ -6509,14 +6509,14 @@ mod prompt_delivery_tests {
     const BARE_SHELL_PANE: &str = "\
 [metrodeck tmux] No signed-in provider for `claude`. Log in under Configuration -> Integrations.
 Connect claude under Configuration -> Integrations, or use this interactive shell directly.
-sorrer@sorrerserver:/storage3/sorrer/auto-entity/tmp/wt-backend-worker-c9716e$";
+devuser@labhost:/storage3/devuser/auto-entity/tmp/wt-backend-worker-c9716e$";
 
     /// The same pane after a prompt was pasted into it and Enter pressed: bash ran it, complained,
     /// and drew a new prompt. No draft, no error, nothing resembling the message.
     const SHELL_ATE_THE_PROMPT: &str = "\
-sorrer@sorrerserver:/storage3/sorrer/auto-entity$ can you refactor the queue supervisor
+devuser@labhost:/storage3/devuser/auto-entity$ can you refactor the queue supervisor
 bash: can: command not found
-sorrer@sorrerserver:/storage3/sorrer/auto-entity$";
+devuser@labhost:/storage3/devuser/auto-entity$";
 
     const CLAUDE_IDLE_PANE: &str = "\
 Previous assistant reply
@@ -6788,7 +6788,7 @@ mod background_job_root_tests {
     fn tree() -> Vec<(u32, u32, String)> {
         vec![
             // The MCP sidecar: a permanent child of every session, never a job.
-            (106385, AGENT, "/storage3/sorrer/auto-entity/bin/ae-daemon --mcp".into()),
+            (106385, AGENT, "/storage3/devuser/auto-entity/bin/ae-daemon --mcp".into()),
             // One CI watcher…
             (3057168, AGENT, "/bin/bash -c gh pr view 195 ...".into()),
             // …and the sleep it is parked on between polls.

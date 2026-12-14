@@ -26,27 +26,27 @@ function mkEntry(
 }
 
 test('isOutboxEntryStranded detects origin mismatch without ever re-homing', () => {
-  const lanEntry = mkEntry('cmd-1', 'ambiguous_retry', 'http://192.168.50.95:8420/');
-  assert.equal(isOutboxEntryStranded(lanEntry, 'http://192.168.50.95:8420'), false);
-  assert.equal(isOutboxEntryStranded(lanEntry, 'HTTP://192.168.50.95:8420///'), false);
-  assert.equal(isOutboxEntryStranded(lanEntry, 'http://100.70.189.55:8420'), true);
+  const lanEntry = mkEntry('cmd-1', 'ambiguous_retry', 'http://192.168.77.95:8420/');
+  assert.equal(isOutboxEntryStranded(lanEntry, 'http://192.168.77.95:8420'), false);
+  assert.equal(isOutboxEntryStranded(lanEntry, 'HTTP://192.168.77.95:8420///'), false);
+  assert.equal(isOutboxEntryStranded(lanEntry, 'http://100.86.10.5:8420'), true);
   assert.equal(isOutboxEntryStranded(lanEntry, 'http://127.0.0.1:8420'), true);
 
   // Legacy entries without serverOrigin are not treated as stranded
   const legacyEntry = mkEntry('cmd-2', 'ambiguous_retry');
-  assert.equal(isOutboxEntryStranded(legacyEntry, 'http://100.70.189.55:8420'), false);
-  assert.equal(formatOutboxOriginHost('http://192.168.50.95:8420/'), '192.168.50.95:8420');
+  assert.equal(isOutboxEntryStranded(legacyEntry, 'http://100.86.10.5:8420'), false);
+  assert.equal(formatOutboxOriginHost('http://192.168.77.95:8420/'), '192.168.77.95:8420');
 });
 
 test('filterDeliverableOutboxEntries excludes stranded entries instead of auto-re-homing them', () => {
-  const active = 'http://100.70.189.55:8420';
+  const active = 'http://100.86.10.5:8420';
   const outbox = [
-    mkEntry('cmd-stranded-ambig', 'ambiguous_retry', 'http://192.168.50.95:8420'),
+    mkEntry('cmd-stranded-ambig', 'ambiguous_retry', 'http://192.168.77.95:8420'),
     mkEntry('cmd-stranded-queued', 'queued', 'http://127.0.0.1:8420'),
-    mkEntry('cmd-active-ambig', 'ambiguous_retry', 'http://100.70.189.55:8420/'),
-    mkEntry('cmd-active-queued', 'queued', 'http://100.70.189.55:8420'),
-    mkEntry('cmd-failed', 'failed', 'http://100.70.189.55:8420'),
-    mkEntry('cmd-inflight', 'in_flight', 'http://100.70.189.55:8420'),
+    mkEntry('cmd-active-ambig', 'ambiguous_retry', 'http://100.86.10.5:8420/'),
+    mkEntry('cmd-active-queued', 'queued', 'http://100.86.10.5:8420'),
+    mkEntry('cmd-failed', 'failed', 'http://100.86.10.5:8420'),
+    mkEntry('cmd-inflight', 'in_flight', 'http://100.86.10.5:8420'),
   ];
 
   const deliverable = filterDeliverableOutboxEntries(outbox, active);
@@ -58,17 +58,17 @@ test('filterDeliverableOutboxEntries excludes stranded entries instead of auto-r
 
 test('hasActiveServerAmbiguousOutbox ignores stranded entries from another server', () => {
   const outbox = [
-    mkEntry('cmd-stranded', 'ambiguous_retry', 'http://192.168.50.95:8420'),
+    mkEntry('cmd-stranded', 'ambiguous_retry', 'http://192.168.77.95:8420'),
   ];
-  assert.equal(hasActiveServerAmbiguousOutbox(outbox, 'http://100.70.189.55:8420'), false);
-  assert.equal(hasActiveServerAmbiguousOutbox(outbox, 'http://192.168.50.95:8420'), true);
+  assert.equal(hasActiveServerAmbiguousOutbox(outbox, 'http://100.86.10.5:8420'), false);
+  assert.equal(hasActiveServerAmbiguousOutbox(outbox, 'http://192.168.77.95:8420'), true);
 });
 
 test('demoteInFlightToAmbiguous recovers entries aborted by forceReconnectNow', () => {
   const outbox = [
-    mkEntry('cmd-1', 'in_flight', 'http://192.168.50.95:8420'),
-    mkEntry('cmd-2', 'queued', 'http://192.168.50.95:8420'),
-    mkEntry('cmd-3', 'failed', 'http://192.168.50.95:8420'),
+    mkEntry('cmd-1', 'in_flight', 'http://192.168.77.95:8420'),
+    mkEntry('cmd-2', 'queued', 'http://192.168.77.95:8420'),
+    mkEntry('cmd-3', 'failed', 'http://192.168.77.95:8420'),
   ];
   const demoted = demoteInFlightToAmbiguous(outbox);
   assert.deepEqual(
@@ -80,7 +80,7 @@ test('demoteInFlightToAmbiguous recovers entries aborted by forceReconnectNow', 
   assert.equal(outbox[2].status, 'failed');
 
   // After demotion, the entry is immediately eligible for the next flush on the same server
-  const nextFlush = filterDeliverableOutboxEntries(outbox, 'http://192.168.50.95:8420');
+  const nextFlush = filterDeliverableOutboxEntries(outbox, 'http://192.168.77.95:8420');
   assert.deepEqual(
     nextFlush.map((e) => e.command.command_id),
     ['cmd-1', 'cmd-2']
@@ -89,8 +89,8 @@ test('demoteInFlightToAmbiguous recovers entries aborted by forceReconnectNow', 
 
 test('reconcileUnacknowledgedInFlight demotes sent commands omitted from server acks', () => {
   const outbox = [
-    mkEntry('cmd-unacked', 'in_flight', 'http://192.168.50.95:8420'),
-    mkEntry('cmd-other-inflight', 'in_flight', 'http://192.168.50.95:8420'),
+    mkEntry('cmd-unacked', 'in_flight', 'http://192.168.77.95:8420'),
+    mkEntry('cmd-other-inflight', 'in_flight', 'http://192.168.77.95:8420'),
   ];
   const unacked = reconcileUnacknowledgedInFlight(outbox, new Set(['cmd-unacked']));
   assert.deepEqual(

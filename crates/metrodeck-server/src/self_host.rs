@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn extracts_host_from_every_endpoint_shape() {
-        assert_eq!(host_of_url("http://192.168.50.95:8430").as_deref(), Some("192.168.50.95"));
+        assert_eq!(host_of_url("http://192.168.77.95:8430").as_deref(), Some("192.168.77.95"));
         assert_eq!(host_of_url("https://box.local/api").as_deref(), Some("box.local"));
         assert_eq!(host_of_url("http://[::1]:8420").as_deref(), Some("::1"));
         assert_eq!(host_of_url("192.168.1.9:8420").as_deref(), Some("192.168.1.9"));
@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn identifies_this_machine_without_guessing_when_ambiguous() {
-        let homelab = infra("homelab-5ee2ef81", ManagedInfraMode::ControlPlane, "http://192.168.50.95:8430");
+        let homelab = infra("homelab-5ee2ef81", ManagedInfraMode::ControlPlane, "http://192.168.77.95:8430");
         let embedded = infra("local-pc", ManagedInfraMode::LocalHosted, "http://172.19.0.1:8420");
         let remote = infra("other-box", ManagedInfraMode::HostNode, "http://10.0.0.7:8430");
 
@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(
             select_self_infra(
                 &[homelab.clone(), embedded.clone(), remote.clone()],
-                &locals(&["192.168.50.95"])
+                &locals(&["192.168.77.95"])
             )
             .as_deref(),
             Some("homelab-5ee2ef81")
@@ -248,15 +248,15 @@ mod tests {
         );
 
         // Two equally plausible matches and no single control plane: refuse to guess.
-        let second_node = infra("spare-node", ManagedInfraMode::HostNode, "http://192.168.50.95:8431");
+        let second_node = infra("spare-node", ManagedInfraMode::HostNode, "http://192.168.77.95:8431");
         assert_eq!(
-            select_self_infra(&[remote, second_node.clone()], &locals(&["192.168.50.95"])).as_deref(),
+            select_self_infra(&[remote, second_node.clone()], &locals(&["192.168.77.95"])).as_deref(),
             Some("spare-node"),
             "a single match is still unambiguous"
         );
-        let third = infra("another-node", ManagedInfraMode::HostNode, "http://192.168.50.95:8432");
+        let third = infra("another-node", ManagedInfraMode::HostNode, "http://192.168.77.95:8432");
         assert_eq!(
-            select_self_infra(&[second_node, third], &locals(&["192.168.50.95"])),
+            select_self_infra(&[second_node, third], &locals(&["192.168.77.95"])),
             None,
             "two host nodes on this address is ambiguous; do not pick one"
         );
