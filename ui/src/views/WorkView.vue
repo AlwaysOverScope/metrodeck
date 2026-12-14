@@ -26,6 +26,7 @@ import {
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
 import { queueTrayHint } from '@/utils/queueHint';
+import { promptBubbleStatus, sendProgress } from '@/utils/sendProgress';
 import {
   applyPendingSpawnRename,
   attachPendingSpawnCommandId,
@@ -3101,6 +3102,8 @@ interface CorrelatedTurnItem {
   interruptedKind?: InterruptKind;
   /** A sent prompt the agent has still not acknowledged. Work view only. */
   unconfirmed?: boolean;
+  /** A prompt still on its way: awaiting the daemon's ack, or acked and awaiting the agent. */
+  sendStatus?: 'sending' | 'sent';
   /** The "new messages" line, spliced in for rendering only. */
   unreadDivider?: boolean;
   specialMessage?: SpecialChatMessage;
@@ -3148,13 +3151,15 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       const tailUsers = echoCandidatesForPendingPrompt(displayMessages.value, {
         afterServerTs: lp.afterServerTs,
       });
+      const accepted = localPendingWasAccepted(lp);
       const disposition = pendingPromptDisposition({
         reflected: tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text)),
         queued: isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms),
         ageMs: nowMs - lp.sentAt,
-        accepted: localPendingWasAccepted(lp),
+        accepted,
         inOutbox: localPendingIsInOutbox(lp),
       });
+      const sendStatus = promptBubbleStatus({ disposition, accepted });
       if (disposition !== 'settled') {
         const attachedInterrupt = pendingInterrupt?.kind;
         pendingInterrupt = null;
@@ -3171,6 +3176,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           // Kept on screen rather than swept, so the marker is what tells the reader the agent
           // never acknowledged it — and that the text is still theirs to resend.
           unconfirmed: disposition === 'unconfirmed',
+          // And while it is simply on its way, say that instead of nothing.
+          sendStatus: sendStatus === 'unconfirmed' ? undefined : (sendStatus ?? undefined),
         });
       }
     }
@@ -7204,16 +7211,32 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
   }, 450);
 }
 
-let sendingPrompt = false;
+/**
+ * A send in flight.
+ *
+ * A `ref` rather than a `let` because the composer has to show it: the send path waits on the
+ * daemon's ack (up to 8s, and the server's answer only exists there), and with no visible state
+ * that wait looked like the app having stalled.
+ */
+const sendingPrompt = ref(false);
+
+/** What the composer's buttons should say and whether they should refuse input. */
+const composerSendProgress = computed(() =>
+  sendProgress({
+    uploading: uploadingImages.value,
+    sending: sendingPrompt.value,
+    willQueue: isSessionActivelyWorking.value,
+  })
+);
 
 async function sendPrompt(immediate = false) {
   const s = activeSession.value;
   const rawText = promptText.value.trim();
   const imagesToUpload = [...pastedImages.value];
-  if (!s || (!rawText && imagesToUpload.length === 0) || uploadingImages.value || sendingPrompt) {
+  if (!s || (!rawText && imagesToUpload.length === 0) || uploadingImages.value || sendingPrompt.value) {
     return;
   }
-  sendingPrompt = true;
+  sendingPrompt.value = true;
   try {
   // If the user sends a prompt while a brand-new session placeholder is still spinning up,
   // queue it on the pending spawn entry so it dispatches automatically the instant the daemon
@@ -7399,7 +7422,7 @@ async function sendPrompt(immediate = false) {
     await app.clawtreeSend({ to: s.clawtreeName, message: text });
   }
   } finally {
-    sendingPrompt = false;
+    sendingPrompt.value = false;
   }
 }
 
@@ -12390,15 +12413,25 @@ async function quickApproveSessionReview(approvalId: string) {
                   "
                   type="button"
                   class="t3-quick-send-btn"
-                  :disabled="uploadingImages"
+                  :disabled="composerSendProgress.busy"
+                  :aria-busy="composerSendProgress.busy"
                   title="Interrupt current turn & send immediately (Ctrl+Enter)"
                   @click="sendPrompt(true)"
                 >
-                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                  <span
+                    v-if="composerSendProgress.busy"
+                    class="stream-loading__spinner stream-loading__spinner--xs"
+                    aria-hidden="true"
+                  />
+                  <svg v-else viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
                     <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
                   </svg>
-                  <span class="t3-quick-send-label">{{ uploadingImages ? 'Uploading…' : 'Send now' }}</span>
-                  <span class="t3-quick-send-short">{{ uploadingImages ? '…' : 'Now' }}</span>
+                  <span class="t3-quick-send-label">{{
+                    composerSendProgress.busy ? composerSendProgress.label : 'Send now'
+                  }}</span>
+                  <span class="t3-quick-send-short">{{
+                    composerSendProgress.busy ? composerSendProgress.shortLabel : 'Now'
+                  }}</span>
                 </button>
 
                 <button
@@ -12406,10 +12439,19 @@ async function quickApproveSessionReview(approvalId: string) {
                   type="submit"
                   class="t3-send-btn"
                   :class="{ 't3-send-btn--queue': isSessionActivelyWorking }"
-                  :disabled="(!promptText.trim() && pastedImages.length === 0) || uploadingImages"
-                  :title="isSessionActivelyWorking ? 'Queue follow-up (Enter)' : 'Send message (Enter)'"
+                  :disabled="
+                    (!promptText.trim() && pastedImages.length === 0) || composerSendProgress.busy
+                  "
+                  :aria-busy="composerSendProgress.busy"
+                  :aria-label="composerSendProgress.label"
+                  :title="composerSendProgress.title"
                 >
-                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+                  <span
+                    v-if="composerSendProgress.busy"
+                    class="stream-loading__spinner"
+                    aria-hidden="true"
+                  />
+                  <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
                     <path
                       d="M8 12.5V3.5M8 3.5L4.2 7.3M8 3.5L11.8 7.3"
                       stroke="currentColor"
@@ -16147,6 +16189,13 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-shrink: 0;
 }
 
+/* Matches the 12px glyph in the quick-send chip, so the chip keeps its width while sending. */
+.stream-loading__spinner--xs {
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+}
+
 .stream-loading__spinner--lg {
   width: 24px;
   height: 24px;
@@ -16963,6 +17012,20 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-bg-elevated);
   color: var(--ae-text-muted);
   cursor: default;
+}
+
+/*
+ * A send in flight. The button is disabled while sending so a second Enter cannot double-fire it,
+ * but the disabled styling above reads as "unavailable" — this says "working on it" instead.
+ */
+.t3-send-btn[aria-busy='true'],
+.t3-quick-send-btn[aria-busy='true'] {
+  cursor: progress;
+}
+
+.t3-send-btn[aria-busy='true'] {
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-default);
 }
 
 .msg-line {
