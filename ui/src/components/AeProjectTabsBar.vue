@@ -230,6 +230,32 @@ function projectSessionCount(projectId: string): number {
   return app.agents.filter((a) => a.project_id === projectId).length;
 }
 
+function projectNotification(projectId: string) {
+  return app.getProjectNotificationSummary(projectId);
+}
+
+const totalNotifiedCount = computed(() => app.sessionNotificationAlerts.length);
+
+function projectTabTitle(p: Project): string {
+  const notif = projectNotification(p.id);
+  const base = isTemporaryTab(p.id)
+    ? `${p.name} (not favorited — click star or drag into tabs to pin)`
+    : `${p.name} — drag to reorder, double-click to rename, right-click for actions`;
+  return notif ? `${notif.tooltip}\n${base}` : base;
+}
+
+function jumpToProjectNotification(projectId: string) {
+  const notif = projectNotification(projectId);
+  if (notif?.jumpAgentId) {
+    app.requestJumpToSession(projectId, notif.jumpAgentId);
+    if (router.currentRoute.value.path !== '/') {
+      void router.push('/');
+    }
+    return;
+  }
+  selectProjectTab(projectId);
+}
+
 function dotClass(status: ClawtreeStatus): string {
   if (status === 'needs_input') return 'sdot--amber';
   if (status === 'working') return 'sdot--blue';
@@ -892,6 +918,23 @@ async function submitProject() {
         class="sdot"
         :class="dotClass(projectTabStatus(activeProject.id)!)"
       />
+      <span
+        v-if="totalNotifiedCount > 0"
+        class="plist-trigger__notified mono"
+        :title="`${totalNotifiedCount} unacknowledged session notification(s)`"
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+          <path
+            d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+            stroke="currentColor"
+            stroke-width="1.35"
+            stroke-linejoin="round"
+          />
+          <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+        </svg>
+        <span>{{ totalNotifiedCount }}</span>
+      </span>
       <svg viewBox="0 0 12 12" width="10" height="10" fill="none" class="plist-trigger__chev" aria-hidden="true">
         <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
@@ -920,6 +963,23 @@ async function submitProject() {
         <template v-if="hasFavoriteFilter">{{ favoriteSet.size }}/{{ app.projects.length }}</template>
         <template v-else>{{ app.projects.length }}</template>
       </span>
+      <span
+        v-if="totalNotifiedCount > 0"
+        class="plist-trigger__notified mono"
+        :title="`${totalNotifiedCount} unacknowledged session notification(s)`"
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+          <path
+            d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+            stroke="currentColor"
+            stroke-width="1.35"
+            stroke-linejoin="round"
+          />
+          <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+        </svg>
+        <span>{{ totalNotifiedCount }}</span>
+      </span>
       <svg viewBox="0 0 12 12" width="10" height="10" fill="none" class="plist-trigger__chev" aria-hidden="true">
         <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
@@ -936,20 +996,20 @@ async function submitProject() {
         type="button"
         role="tab"
         class="chrome-tab"
-        :class="{
-          'chrome-tab--active': activeProject?.id === p.id,
-          'chrome-tab--temp': isTemporaryTab(p.id),
-          'chrome-tab--dragging': draggingProjectId === p.id,
-          'chrome-tab--drop-left': dragOverProjectId === p.id && dragOverSide === 'left',
-          'chrome-tab--drop-right': dragOverProjectId === p.id && dragOverSide === 'right',
-        }"
+        :class="[
+          {
+            'chrome-tab--active': activeProject?.id === p.id,
+            'chrome-tab--temp': isTemporaryTab(p.id),
+            'chrome-tab--dragging': draggingProjectId === p.id,
+            'chrome-tab--drop-left': dragOverProjectId === p.id && dragOverSide === 'left',
+            'chrome-tab--drop-right': dragOverProjectId === p.id && dragOverSide === 'right',
+            'chrome-tab--notified': Boolean(projectNotification(p.id)),
+          },
+          projectNotification(p.id) ? `chrome-tab--notified-${projectNotification(p.id)!.tone}` : '',
+        ]"
         :data-tab-project-id="p.id"
         :aria-selected="activeProject?.id === p.id"
-        :title="
-          isTemporaryTab(p.id)
-            ? `${p.name} (not favorited — click star or drag into tabs to pin)`
-            : `${p.name} — drag to reorder, double-click to rename, right-click for actions`
-        "
+        :title="projectTabTitle(p)"
         @click="selectProjectTab(p.id)"
         @dblclick.stop="startInlineRename(p)"
         @contextmenu.prevent.stop="openTabContextMenu($event, p)"
@@ -974,6 +1034,29 @@ async function submitProject() {
           @blur="commitInlineRename(p)"
         />
         <span v-else class="chrome-tab__name">{{ p.name }}</span>
+        <span
+          v-if="renamingProjectId !== p.id && projectNotification(p.id)"
+          class="chrome-tab__notified mono"
+          :class="`chrome-tab__notified--${projectNotification(p.id)!.tone}`"
+          role="button"
+          tabindex="0"
+          :title="`${projectNotification(p.id)!.tooltip} — click to open notifying session`"
+          :aria-label="`Open notified session in ${p.name}`"
+          @pointerdown.stop
+          @click.stop="jumpToProjectNotification(p.id)"
+          @keydown.enter.stop.prevent="jumpToProjectNotification(p.id)"
+        >
+          <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+            <path
+              d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linejoin="round"
+            />
+            <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+          <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
+        </span>
         <span
           v-if="renamingProjectId !== p.id && isTemporaryTab(p.id)"
           class="chrome-tab__pin"
@@ -1114,6 +1197,23 @@ async function submitProject() {
                 :class="dotClass(projectTabStatus(p.id)!)"
               />
               <span class="plist-row__name">{{ p.name }}</span>
+              <span
+                v-if="projectNotification(p.id)"
+                class="plist-row__notified mono"
+                :class="`plist-row__notified--${projectNotification(p.id)!.tone}`"
+                :title="projectNotification(p.id)!.tooltip"
+              >
+                <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+                  <path
+                    d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linejoin="round"
+                  />
+                  <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+                <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
+              </span>
               <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
                 {{ projectSessionCount(p.id) }}
               </span>
@@ -1170,6 +1270,23 @@ async function submitProject() {
                 :class="dotClass(projectTabStatus(p.id)!)"
               />
               <span class="plist-row__name">{{ p.name }}</span>
+              <span
+                v-if="projectNotification(p.id)"
+                class="plist-row__notified mono"
+                :class="`plist-row__notified--${projectNotification(p.id)!.tone}`"
+                :title="projectNotification(p.id)!.tooltip"
+              >
+                <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+                  <path
+                    d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linejoin="round"
+                  />
+                  <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+                <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
+              </span>
               <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
                 {{ projectSessionCount(p.id) }}
               </span>
@@ -1226,6 +1343,23 @@ async function submitProject() {
                 :class="dotClass(projectTabStatus(p.id)!)"
               />
               <span class="plist-row__name">{{ p.name }}</span>
+              <span
+                v-if="projectNotification(p.id)"
+                class="plist-row__notified mono"
+                :class="`plist-row__notified--${projectNotification(p.id)!.tone}`"
+                :title="projectNotification(p.id)!.tooltip"
+              >
+                <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+                  <path
+                    d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linejoin="round"
+                  />
+                  <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+                <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
+              </span>
               <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
                 {{ projectSessionCount(p.id) }}
               </span>
@@ -1651,6 +1785,69 @@ async function submitProject() {
   border-radius: 99px;
   background: var(--ae-bg-sunken);
   color: var(--ae-text-muted);
+}
+
+.chrome-tab--notified {
+  color: var(--ae-text-primary);
+}
+
+.chrome-tab--notified-emerald {
+  box-shadow: inset 0 2px 0 var(--ae-emerald-fg);
+}
+
+.chrome-tab--notified-amber {
+  box-shadow: inset 0 2px 0 var(--ae-amber-fg);
+}
+
+.chrome-tab--notified-rose {
+  box-shadow: inset 0 2px 0 var(--ae-rose-fg);
+}
+
+.chrome-tab--notified-cyan {
+  box-shadow: inset 0 2px 0 var(--ae-cyan-fg);
+}
+
+.chrome-tab__notified,
+.plist-trigger__notified,
+.plist-row__notified {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  flex-shrink: 0;
+  border: 1px solid var(--ae-emerald-border);
+  background: var(--ae-emerald-bg);
+  color: var(--ae-emerald-fg);
+}
+
+.chrome-tab__notified {
+  cursor: pointer;
+  animation: ae-pulse 1.8s ease-in-out infinite;
+}
+
+.chrome-tab__notified--amber,
+.plist-row__notified--amber {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+}
+
+.chrome-tab__notified--rose,
+.plist-row__notified--rose {
+  border-color: var(--ae-rose-border);
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.chrome-tab__notified--cyan,
+.plist-row__notified--cyan {
+  border-color: var(--ae-cyan-border);
+  background: var(--ae-cyan-bg);
+  color: var(--ae-cyan-fg);
 }
 
 .chrome-tab-add {

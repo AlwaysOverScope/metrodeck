@@ -59,6 +59,13 @@ import {
 } from '@/utils/chatDraftGate';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import { describeAgentIdRefs } from '@/utils/agentIdRefs';
+import {
+  formatSessionNotificationTooltip,
+  notificationLevelTone,
+  sessionNotificationBadgeLabel,
+  type SessionNotificationAlert,
+  type SessionNotificationTone,
+} from '@/utils/sessionNotifications';
 import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
 import { resolveSendNowTarget } from '@/utils/sendNowTarget';
@@ -758,6 +765,10 @@ function selectSession(key: string, opts?: { focusComposer?: boolean }) {
     next.delete(key);
     completedKeys.value = next;
   }
+  const selectedSessionObj = sessions.value.find((s) => s.key === key);
+  if (selectedSessionObj?.entityId) {
+    app.acknowledgeSessionNotification(selectedSessionObj.entityId);
+  }
   if (typeof window !== 'undefined' && window.innerWidth <= 820) {
     railOpen.value = false;
   }
@@ -1118,6 +1129,9 @@ function focusComposerInput() {
 }
 
 function onComposerFocus() {
+  if (activeSession.value?.entityId) {
+    app.acknowledgeSessionNotification(activeSession.value.entityId);
+  }
   if (!isUserNearBottom.value || isStreamTouching) return;
   const focusedAt = Date.now();
   setTimeout(() => {
@@ -1764,6 +1778,7 @@ function applyWorkspaceQueryDeepLink() {
   const mode = qMode === 'tmux' || qMode === 'chat' ? qMode : null;
   const hasQuickSpawnIntent = Boolean(app.pendingQuickSpawnIntent);
   const hasVmTerminalIntent = Boolean(app.pendingVmTerminalHostId);
+  const hasJumpSessionIntent = Boolean(app.pendingJumpToSession);
 
   if (
     !projId &&
@@ -1773,6 +1788,7 @@ function applyWorkspaceQueryDeepLink() {
     !termId &&
     !hasQuickSpawnIntent &&
     !hasVmTerminalIntent &&
+    !hasJumpSessionIntent &&
     !hasIgnoredPrivilegedQuery
   ) {
     return;
@@ -1821,6 +1837,23 @@ function applyWorkspaceQueryDeepLink() {
     return;
   }
 
+  // Consume in-memory jump-to-session intent (e.g. clicking a notified project tab bell badge).
+  const jumpAgentId = app.consumePendingJumpToSession(activeProject.value?.id);
+  if (jumpAgentId) {
+    const target = list.find(
+      (s) => s.entityId === jumpAgentId || s.key === jumpAgentId || s.clawtreeName === jumpAgentId
+    );
+    if (target) {
+      selectSession(target.key, { focusComposer: true });
+      return;
+    }
+    // Session list for the newly activated project may still be hydrating; re-queue once if pending.
+    if (app.agents.some((a) => a.entity_id === jumpAgentId)) {
+      app.requestJumpToSession(activeProject.value?.id ?? null, jumpAgentId);
+    }
+    return;
+  }
+
   if (agentId) {
     const target = list.find(
       (s) => s.entityId === agentId || s.key === agentId || s.clawtreeName === agentId
@@ -1847,6 +1880,7 @@ watch(
       route.query.openVmTerminal,
       app.pendingQuickSpawnIntent,
       app.pendingVmTerminalHostId,
+      app.pendingJumpToSession,
       sessions.value,
     ] as const,
   () => applyWorkspaceQueryDeepLink()
@@ -1859,6 +1893,19 @@ onMounted(() => {
 const activeSession = computed(
   () => sessions.value.find((s) => s.key === selectedKey.value) ?? null
 );
+
+const activeSessionNotification = computed(() => {
+  const s = activeSession.value;
+  if (!s?.entityId) return null;
+  const alert = app.getSessionNotification(s.entityId);
+  if (!alert) return null;
+  return {
+    alert,
+    tone: notificationLevelTone(alert.level),
+    badgeLabel: sessionNotificationBadgeLabel(alert.level),
+    tooltip: formatSessionNotificationTooltip(alert, s.label),
+  };
+});
 
 const activeSessionHostLabel = computed(() => {
   const s = activeSession.value;
@@ -2474,9 +2521,18 @@ function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | n
 }
 
 /** Takes the already-computed timing: deriving it again here doubled the rail's work per row. */
-function sessionRowTooltip(s: UnifiedSession, timing: SessionResponseTiming | null): string {
+function sessionRowTooltip(
+  s: UnifiedSession,
+  timing: SessionResponseTiming | null,
+  notification: SessionNotificationAlert | null
+): string {
   const base = `${s.label}${app.isOrchestratorRole(s.role) ? ' (Project Orchestrator)' : ''} — ${statusLabel(s.status, isCompleted(s))}`;
-  return timing ? `${base}\n${timing.tooltipDetail}` : `${base}\nNo responses yet`;
+  const notifLine = notification
+    ? `\n${formatSessionNotificationTooltip(notification, s.label)}`
+    : '';
+  return timing
+    ? `${base}${notifLine}\n${timing.tooltipDetail}`
+    : `${base}${notifLine}\nNo responses yet`;
 }
 
 const SESSION_SKELETON_WIDTHS = ['58%', '72%', '64%', '78%', '52%', '68%'];
@@ -2512,6 +2568,12 @@ function isSessionPreviewLoading(s: UnifiedSession): boolean {
  */
 interface SessionRowView {
   completed: boolean;
+  notification: {
+    alert: SessionNotificationAlert;
+    tone: SessionNotificationTone;
+    badgeLabel: string;
+    tooltip: string;
+  } | null;
   dotClass: string;
   stateLabel: string;
   stateClass: string;
@@ -2556,14 +2618,24 @@ const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
   const out = new Map<string, SessionRowView>();
   for (const s of sessions.value) {
     const completed = isCompleted(s);
+    const notifAlert = s.entityId ? app.getSessionNotification(s.entityId) : null;
+    const notification = notifAlert
+      ? {
+          alert: notifAlert,
+          tone: notificationLevelTone(notifAlert.level),
+          badgeLabel: sessionNotificationBadgeLabel(notifAlert.level),
+          tooltip: formatSessionNotificationTooltip(notifAlert, s.label),
+        }
+      : null;
     const timing = sessionLastResponseTiming(s);
     const liveActivity = liveActivityForSession(s);
     out.set(s.key, {
       completed,
+      notification,
       dotClass: statusDotClass(s.status, completed),
       stateLabel: sessionRowStateLabel(s, completed),
       stateClass: completed ? 'state-text--completed' : `state-text--${s.status}`,
-      tooltip: sessionRowTooltip(s, timing),
+      tooltip: sessionRowTooltip(s, timing, notifAlert),
       isOrchestrator: app.isOrchestratorRole(s.role),
       isDefaultTarget: Boolean(s.entityId && s.entityId === defaultTargetId),
       envBadge: sessionEnvBadge(s),
@@ -2581,6 +2653,7 @@ const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
 
 const FALLBACK_ROW_VIEW: SessionRowView = {
   completed: false,
+  notification: null,
   dotClass: 'sdot--idle',
   stateLabel: '',
   stateClass: 'state-text--idle',
@@ -7258,6 +7331,9 @@ async function sendPrompt(immediate = false) {
   if (!s || (!rawText && imagesToUpload.length === 0) || uploadingImages.value || sendingPrompt.value) {
     return;
   }
+  if (s.entityId) {
+    app.acknowledgeSessionNotification(s.entityId);
+  }
   sendingPrompt.value = true;
   try {
   // If the user sends a prompt while a brand-new session placeholder is still spinning up,
@@ -10439,11 +10515,17 @@ async function quickApproveSessionReview(approvalId: string) {
                   :key="s.key"
                   type="button"
                   class="session-row"
-                  :class="{
-                    'session-row--active': !activeVmTerminal && !activeBrowserTab && selectedKey === s.key,
-                    'session-row--completed': rowView(s.key).completed,
-                    'session-row--orchestrator': rowView(s.key).isOrchestrator,
-                  }"
+                  :class="[
+                    {
+                      'session-row--active': !activeVmTerminal && !activeBrowserTab && selectedKey === s.key,
+                      'session-row--completed': rowView(s.key).completed && !rowView(s.key).notification,
+                      'session-row--notified': Boolean(rowView(s.key).notification),
+                      'session-row--orchestrator': rowView(s.key).isOrchestrator,
+                    },
+                    rowView(s.key).notification
+                      ? `session-row--notified-${rowView(s.key).notification!.tone}`
+                      : '',
+                  ]"
                   :title="rowView(s.key).tooltip"
                   @click="selectSession(s.key, { focusComposer: true })"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
@@ -10496,6 +10578,23 @@ async function quickApproveSessionReview(approvalId: string) {
                     >
                       PR {{ rowView(s.key).reviewCount }}
                     </span>
+                    <span
+                      v-if="rowView(s.key).notification"
+                      class="notified-pill-mini mono"
+                      :class="`notified-pill-mini--${rowView(s.key).notification!.tone}`"
+                      :title="rowView(s.key).notification!.tooltip"
+                    >
+                      <svg viewBox="0 0 14 14" width="9" height="9" fill="none" aria-hidden="true">
+                        <path
+                          d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+                          stroke="currentColor"
+                          stroke-width="1.45"
+                          stroke-linejoin="round"
+                        />
+                        <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+                      </svg>
+                      <span>{{ rowView(s.key).notification!.badgeLabel }}</span>
+                    </span>
                     <span class="session-row__state mono" :class="rowView(s.key).stateClass">
                       {{ rowView(s.key).stateLabel }}
                     </span>
@@ -10520,6 +10619,17 @@ async function quickApproveSessionReview(approvalId: string) {
                     >
                       {{ rowView(s.key).activityLabel }}
                     </span>
+                    <template v-else-if="rowView(s.key).notification">
+                      <span
+                        class="preview-notified"
+                        :class="`preview-notified--${rowView(s.key).notification!.tone}`"
+                      >
+                        Notified:
+                      </span>
+                      <span class="session-row__preview-text">
+                        {{ rowView(s.key).notification!.alert.title }}
+                      </span>
+                    </template>
                     <template v-else-if="rowView(s.key).preview">
                       <span
                         v-if="rowView(s.key).preview?.role === 'special' && rowView(s.key).preview?.prefix"
@@ -10777,6 +10887,26 @@ async function quickApproveSessionReview(approvalId: string) {
             >
               {{ statusLabel(activeSession.status, isCompleted(activeSession)) }}
             </span>
+            <button
+              v-if="activeSessionNotification"
+              type="button"
+              class="stage-notified-pill mono"
+              :class="`stage-notified-pill--${activeSessionNotification.tone}`"
+              :title="`${activeSessionNotification.tooltip} — click to dismiss`"
+              @click="app.acknowledgeSessionNotification(activeSession.entityId)"
+            >
+              <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+                <path
+                  d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linejoin="round"
+                />
+                <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+              <span class="stage-notified-pill__text">{{ activeSessionNotification.alert.title }}</span>
+              <span class="stage-notified-pill__close" aria-hidden="true">×</span>
+            </button>
           </template>
           <button
             v-else
@@ -15544,6 +15674,90 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-primary);
 }
 
+.session-row--notified {
+  color: var(--ae-text-primary);
+}
+
+.session-row--notified-emerald {
+  background: var(--ae-emerald-bg);
+  border-left: 2px solid var(--ae-emerald-fg);
+}
+
+.session-row--notified-amber {
+  background: var(--ae-amber-bg);
+  border-left: 2px solid var(--ae-amber-fg);
+}
+
+.session-row--notified-rose {
+  background: var(--ae-rose-bg);
+  border-left: 2px solid var(--ae-rose-fg);
+}
+
+.session-row--notified-cyan {
+  background: var(--ae-cyan-bg);
+  border-left: 2px solid var(--ae-cyan-fg);
+}
+
+.preview-notified {
+  font-weight: 650;
+  flex-shrink: 0;
+}
+
+.preview-notified--emerald { color: var(--ae-emerald-fg); }
+.preview-notified--amber { color: var(--ae-amber-fg); }
+.preview-notified--rose { color: var(--ae-rose-fg); }
+.preview-notified--cyan { color: var(--ae-cyan-fg); }
+
+.stage-notified-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 260px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--ae-emerald-border);
+  background: var(--ae-emerald-bg);
+  color: var(--ae-emerald-fg);
+  transition: opacity var(--ae-duration-fast) ease;
+}
+
+.stage-notified-pill:hover {
+  opacity: 0.85;
+}
+
+.stage-notified-pill--amber {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+}
+
+.stage-notified-pill--rose {
+  border-color: var(--ae-rose-border);
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.stage-notified-pill--cyan {
+  border-color: var(--ae-cyan-border);
+  background: var(--ae-cyan-bg);
+  color: var(--ae-cyan-fg);
+}
+
+.stage-notified-pill__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-notified-pill__close {
+  opacity: 0.72;
+  font-size: 12px;
+  line-height: 1;
+}
+
 .unauth-banner {
   padding: 8px 16px;
   background: var(--ae-amber-bg);
@@ -19876,6 +20090,40 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 9.5px;
   font-weight: 700;
   flex-shrink: 0;
+}
+
+.notified-pill-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  flex-shrink: 0;
+  border: 1px solid var(--ae-emerald-border);
+  background: var(--ae-emerald-bg);
+  color: var(--ae-emerald-fg);
+  animation: ae-pulse 1.8s ease-in-out infinite;
+}
+
+.notified-pill-mini--amber {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+}
+
+.notified-pill-mini--rose {
+  border-color: var(--ae-rose-border);
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.notified-pill-mini--cyan {
+  border-color: var(--ae-cyan-border);
+  background: var(--ae-cyan-bg);
+  color: var(--ae-cyan-fg);
 }
 
 .session-review-strip {
