@@ -15,7 +15,9 @@
     "tauri:build": "tauri build",
     "android:build": "bash scripts/android-build.sh",
     "android:build:all": "bash scripts/android-build.sh --all-abis",
-    "android:release": "bash scripts/android-build.sh --release"
+    "android:release": "bash scripts/android-build.sh --release",
+    "design": "vite --config design/vite.config.ts",
+    "design:build": "vite build --config design/vite.config.ts"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",
