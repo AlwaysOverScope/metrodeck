@@ -383,10 +383,10 @@ test('isSafeBearerEndpoint allows HTTPS, loopback, WireGuard mesh, and RFC1918 L
     'http://127.0.0.1:8420',
     'http://[::1]:8420',
     'http://homelab.tail1234.ts.net:8420',
-    'http://100.70.189.55:8420',
+    'http://100.86.10.5:8420',
     'http://[fd7a:115c:a1e0::1]:8420',
     'http://node.netbird.cloud:8420',
-    'http://192.168.50.95:8420',
+    'http://192.168.77.95:8420',
     'http://10.0.0.12:8420',
     'http://172.16.5.2:8420',
     'http://homelab.local:8420',
@@ -438,14 +438,14 @@ test('authBroker PKCE and daemon OAuth state survive sessionStorage wipe (Androi
 
   try {
     const { state } = await createBrokerOAuthStartUrl('google', {
-      targetServerUrl: 'http://192.168.50.95:8420',
+      targetServerUrl: 'http://192.168.77.95:8420',
     });
     // Simulate Android killing/reloading WebView during Chrome Custom Tab round-trip
     sess.clear();
     const restored = loadPendingPkce();
     assert.ok(restored, 'PKCE session should survive sessionStorage wipe via localStorage fallback');
     assert.equal(restored?.state, state);
-    assert.equal(restored?.targetServerUrl, 'http://192.168.50.95:8420');
+    assert.equal(restored?.targetServerUrl, 'http://192.168.77.95:8420');
     clearPendingPkce();
     assert.equal(loadPendingPkce(), null);
     assert.equal(loc.length, 0);
@@ -629,7 +629,7 @@ test('UI-R4-H1: buildTmuxWsUrl never leaks defaultAuthToken to cross-origin base
     rows: 36,
     defaultServerUrl: 'https://deck.example.com',
     defaultAuthToken: jwt,
-    baseOverride: 'http://100.70.189.55:8420',
+    baseOverride: 'http://100.86.10.5:8420',
     tokenOverride: '',
     isSafeEndpoint: isSafeBearerEndpoint,
   });
@@ -642,7 +642,7 @@ test('UI-R4-H1: buildTmuxWsUrl never leaks defaultAuthToken to cross-origin base
     rows: 36,
     defaultServerUrl: 'https://deck.example.com',
     defaultAuthToken: jwt,
-    baseOverride: 'http://100.70.189.55:8420',
+    baseOverride: 'http://100.86.10.5:8420',
     tokenOverride: 'peer-scoped-tok',
     isSafeEndpoint: isSafeBearerEndpoint,
   });
@@ -699,19 +699,19 @@ test('UI-R4-M6: iframe URL safety blocks full 127/8, IPv4-mapped loopback, *.loc
   // Dynamic active daemon origin blocking (non-loopback homelab daemon on custom port)
   assert.equal(
     safePreviewIframeUrl(
-      'http://192.168.50.95:9420/api/v1/projects',
+      'http://192.168.77.95:9420/api/v1/projects',
       'https://tauri.localhost',
-      'http://192.168.50.95:9420'
+      'http://192.168.77.95:9420'
     ),
     null
   );
   assert.equal(
     safePreviewIframeUrl(
-      'http://192.168.50.95:5173/preview',
+      'http://192.168.77.95:5173/preview',
       'https://tauri.localhost',
-      'http://192.168.50.95:9420'
+      'http://192.168.77.95:9420'
     ),
-    'http://192.168.50.95:5173/preview'
+    'http://192.168.77.95:5173/preview'
   );
 
   // tauri.conf.json must not disable msSmartScreenProtection
@@ -812,29 +812,29 @@ test('collectInfraCandidates prunes Docker and libvirt virtual bridge gateways w
   assert.equal(isLikelyVirtualBridgeUrl('http://172.17.0.1:8420'), true);
   assert.equal(isLikelyVirtualBridgeUrl('http://172.24.0.1:8430'), true);
   assert.equal(isLikelyVirtualBridgeUrl('http://192.168.122.1:8430'), true);
-  assert.equal(isLikelyVirtualBridgeUrl('http://192.168.50.95:8420'), false);
-  assert.equal(isLikelyVirtualBridgeUrl('http://100.70.189.55:8420'), false);
+  assert.equal(isLikelyVirtualBridgeUrl('http://192.168.77.95:8420'), false);
+  assert.equal(isLikelyVirtualBridgeUrl('http://100.86.10.5:8420'), false);
 
   const candidates = collectInfraCandidates({
     id: 'homelab-1',
     name: 'homelab',
     mode: 'control_plane',
-    endpoint: 'http://192.168.50.95:8430',
+    endpoint: 'http://192.168.77.95:8430',
     endpoints: [
-      { kind: 'lan', url: 'http://192.168.50.95:8430', priority: 10 },
+      { kind: 'lan', url: 'http://192.168.77.95:8430', priority: 10 },
       { kind: 'lan', url: 'http://192.168.122.1:8430', priority: 10 },
       { kind: 'lan', url: 'http://172.17.0.1:8430', priority: 10 },
       { kind: 'lan', url: 'http://172.22.0.1:8430', priority: 10 },
-      { kind: 'tailscale', url: 'http://100.70.189.55:8430', priority: 20 },
+      { kind: 'tailscale', url: 'http://100.86.10.5:8430', priority: 20 },
     ],
     metadata: {
       daemon_endpoints:
-        'http://192.168.50.95:8420,http://172.18.0.1:8420,http://172.29.0.1:8420,http://100.70.189.55:8420',
+        'http://192.168.77.95:8420,http://172.18.0.1:8420,http://172.29.0.1:8420,http://100.86.10.5:8420',
     },
   } as any);
 
   const urls = candidates.map((c) => c.url);
-  assert.ok(urls.includes('http://192.168.50.95:8420'));
-  assert.ok(urls.includes('http://100.70.189.55:8420'));
+  assert.ok(urls.includes('http://192.168.77.95:8420'));
+  assert.ok(urls.includes('http://100.86.10.5:8420'));
   assert.ok(!urls.some((u) => u.includes('172.') || u.includes('192.168.122.1')));
 });

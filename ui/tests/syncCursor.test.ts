@@ -8,22 +8,22 @@ import {
 } from '../src/utils/syncCursor.ts';
 
 test('normalizeSyncServerKey trims trailing slashes and case-folds', () => {
-  assert.equal(normalizeSyncServerKey('  HTTP://192.168.50.95:8420/// '), 'http://192.168.50.95:8420');
+  assert.equal(normalizeSyncServerKey('  HTTP://192.168.77.95:8420/// '), 'http://192.168.77.95:8420');
 });
 
 test('switching from high-seq homelab to low-seq local daemon isolates cursors per server', () => {
   const initial = resolveInitialCursor(
     { lastSeenSeq: 3708 },
-    'http://192.168.50.95:8420/'
+    'http://192.168.77.95:8420/'
   );
   assert.equal(initial.lastSeenSeq, 3708);
-  assert.equal(initial.seqByServer['http://192.168.50.95:8420'], 3708);
+  assert.equal(initial.seqByServer['http://192.168.77.95:8420'], 3708);
 
   // Switch to local daemon (never seen before) -> starts at 0 instead of 3708
   const onLocal = switchServerCursor(initial, 'http://127.0.0.1:8420');
   assert.equal(onLocal.changed, true);
   assert.equal(onLocal.lastSeenSeq, 0);
-  assert.equal(onLocal.seqByServer['http://192.168.50.95:8420'], 3708);
+  assert.equal(onLocal.seqByServer['http://192.168.77.95:8420'], 3708);
 
   // Advance local daemon cursor to 28
   const afterLocalSync = {
@@ -33,7 +33,7 @@ test('switching from high-seq homelab to low-seq local daemon isolates cursors p
   };
 
   // Switch back to homelab -> restores 3708 cleanly
-  const backToHomelab = switchServerCursor(afterLocalSync, 'http://192.168.50.95:8420');
+  const backToHomelab = switchServerCursor(afterLocalSync, 'http://192.168.77.95:8420');
   assert.equal(backToHomelab.changed, true);
   assert.equal(backToHomelab.lastSeenSeq, 3708);
   assert.equal(backToHomelab.seqByServer['http://127.0.0.1:8420'], 28);

@@ -2652,7 +2652,7 @@ mod tests {
                 .method(method)
                 .uri(uri)
                 .header(header::HOST, "127.0.0.1:8420")
-                .header("x-forwarded-for", "100.70.189.55")
+                .header("x-forwarded-for", "100.86.10.5")
                 .body(Body::empty())
                 .unwrap();
             proxied_req
@@ -2804,7 +2804,7 @@ mod tests {
         let google_default_aud =
             resolve_expected_oidc_audiences("https://accounts.google.com", &[], &[]);
         let metrodeck_google_claims = JwtClaims {
-            sub: "111711769917431407201".into(),
+            sub: "100000000000000000042".into(),
             iss: Some("https://accounts.google.com".into()),
             aud: Some(JwtAudience::Single(DEFAULT_METRODECK_GOOGLE_CLIENT_ID.into())),
             exp: Some(future_exp),
@@ -2815,7 +2815,7 @@ mod tests {
         assert!(validate_jwt_claims(
             &metrodeck_google_claims,
             "https://accounts.google.com",
-            &["111711769917431407201".into()],
+            &["100000000000000000042".into()],
             &[],
             &google_default_aud,
         )
@@ -2829,7 +2829,7 @@ mod tests {
             validate_jwt_claims(
                 &third_party_google_claims,
                 "https://accounts.google.com",
-                &["111711769917431407201".into()],
+                &["100000000000000000042".into()],
                 &[],
                 &google_default_aud,
             )
@@ -2848,7 +2848,7 @@ mod tests {
             db_path: tmp.join("google.db"),
             auth_mode: InfraAuthMode::Oidc,
             oidc_issuer: Some("https://accounts.google.com".into()),
-            oidc_allowed_subs: vec!["111711769917431407201".into()],
+            oidc_allowed_subs: vec!["100000000000000000042".into()],
             ..AppConfig::default()
         };
         let app = build_router(AppState::new(google_cfg, Store::open_in_memory().unwrap()));

@@ -93,26 +93,26 @@ test('buildEditorFileUri generates local URIs with percent-encoded paths and lin
 test('buildEditorFileUri uses Remote-SSH URIs when connected to a remote daemon', () => {
   assert.equal(
     buildEditorFileUri('vscode', '/storage3/repo/src/lib.rs:88', {
-      remoteSshHost: 'sorrer@homelab',
+      remoteSshHost: 'devuser@homelab',
     }),
-    'vscode://vscode-remote/ssh-remote+sorrer%40homelab/storage3/repo/src/lib.rs:88'
+    'vscode://vscode-remote/ssh-remote+devuser%40homelab/storage3/repo/src/lib.rs:88'
   );
   assert.equal(
     buildEditorFileUri('cursor', '/storage3/repo/src/lib.rs:88', {
-      remoteSshHost: 'sorrer@homelab',
+      remoteSshHost: 'devuser@homelab',
     }),
-    'cursor://vscode-remote/ssh-remote+sorrer%40homelab/storage3/repo/src/lib.rs:88'
+    'cursor://vscode-remote/ssh-remote+devuser%40homelab/storage3/repo/src/lib.rs:88'
   );
   assert.equal(
     buildEditorFileUri('zed', '/storage3/repo/src/lib.rs:88', {
-      remoteSshHost: 'sorrer@homelab',
+      remoteSshHost: 'devuser@homelab',
     }),
-    'zed://ssh/sorrer%40homelab/storage3/repo/src/lib.rs:88'
+    'zed://ssh/devuser%40homelab/storage3/repo/src/lib.rs:88'
   );
   // Windows local paths must never be prefixed with remote SSH authority
   assert.equal(
     buildEditorFileUri('vscode', 'C:\\repo\\main.ts:4', {
-      remoteSshHost: 'sorrer@homelab',
+      remoteSshHost: 'devuser@homelab',
     }),
     'vscode://file/C:/repo/main.ts:4'
   );
@@ -218,7 +218,7 @@ test('buildEditorFileUri rejects UNC paths, traversal segments, and unsafe SSH h
     );
   }
 
-  assert.equal(isSafeRemoteSshHost('sorrer@homelab'), true);
+  assert.equal(isSafeRemoteSshHost('devuser@homelab'), true);
   assert.equal(isSafeRemoteSshHost('dev_1@100.64.0.10:2222'), true);
 });
 
@@ -227,7 +227,7 @@ test('resolveRemoteSshTargetForServer returns ssh_target only for matching non-l
     {
       endpoint: 'http://100.64.0.10:8420',
       endpoints: [{ url: 'http://192.168.1.50:8420' }],
-      ssh_target: 'sorrer@homelab',
+      ssh_target: 'devuser@homelab',
     },
     {
       endpoint: 'http://100.64.0.20:8420',
@@ -237,7 +237,7 @@ test('resolveRemoteSshTargetForServer returns ssh_target only for matching non-l
 
   assert.equal(resolveRemoteSshTargetForServer('http://127.0.0.1:8420', infras), null);
   assert.equal(resolveRemoteSshTargetForServer('http://localhost:8420', infras), null);
-  assert.equal(resolveRemoteSshTargetForServer('http://192.168.1.50:8420', infras), 'sorrer@homelab');
+  assert.equal(resolveRemoteSshTargetForServer('http://192.168.1.50:8420', infras), 'devuser@homelab');
   assert.equal(resolveRemoteSshTargetForServer('http://100.64.0.20:8420', infras), 'admin@prod-box');
   assert.equal(resolveRemoteSshTargetForServer('http://10.0.0.99:8420', infras), null);
   assert.equal(

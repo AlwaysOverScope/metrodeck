@@ -353,7 +353,7 @@ mod tests {
             "http://192.168.1.50:8420/health",
             "http://10.0.0.12:8420/api/v1/sync",
             "http://172.16.5.2:8420/health",
-            "http://100.70.189.55:8420/health",
+            "http://100.86.10.5:8420/health",
             "http://[fd7a:115c:a1e0::1]:8420/health",
             "http://127.0.0.1:8420/health",
             "http://homelab.tail1234.ts.net:8420/health",

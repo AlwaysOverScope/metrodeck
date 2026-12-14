@@ -7,18 +7,18 @@ const homelab = {
   name: 'homelab',
   tier: 0 as const,
   isSelf: false,
-  urls: ['http://192.168.50.95:8420', 'http://100.70.189.55:8420', 'http://sorrerserver.tail.ts.net:8420'],
+  urls: ['http://192.168.77.95:8420', 'http://100.86.10.5:8420', 'http://labhost.tail.ts.net:8420'],
 };
 const ranked = [
-  { url: 'http://sorrerserver.tail.ts.net:8420', rank: 1, label: 'Tailscale', credential_safe: true },
-  { url: 'http://100.70.189.55:8420', rank: 1, label: 'Tailscale', credential_safe: true },
-  { url: 'http://192.168.50.95:8420', rank: 4, label: 'LAN', credential_safe: false },
+  { url: 'http://labhost.tail.ts.net:8420', rank: 1, label: 'Tailscale', credential_safe: true },
+  { url: 'http://100.86.10.5:8420', rank: 1, label: 'Tailscale', credential_safe: true },
+  { url: 'http://192.168.77.95:8420', rank: 4, label: 'LAN', credential_safe: false },
 ];
 
 test("Core's ranking decides the route order", () => {
   const [c] = applyCoreRouteRanking([homelab], ranked);
-  assert.equal(c.urls.at(-1), 'http://192.168.50.95:8420', 'plaintext LAN last');
-  assert.equal(c.urls[0], 'http://100.70.189.55:8420', 'equal ranks keep their original order');
+  assert.equal(c.urls.at(-1), 'http://192.168.77.95:8420', 'plaintext LAN last');
+  assert.equal(c.urls[0], 'http://100.86.10.5:8420', 'equal ranks keep their original order');
 });
 
 test('election picks the mesh route even when LAN answers too, and says which network', async () => {
@@ -28,7 +28,7 @@ test('election picks the mesh route even when LAN answers too, and says which ne
     probeDaemonUrl: async () => true,
     rankRoutes: async () => ranked,
   });
-  assert.equal(res.targetUrl, 'http://100.70.189.55:8420');
+  assert.equal(res.targetUrl, 'http://100.86.10.5:8420');
   assert.equal(res.routeLabel, 'Tailscale');
 });
 

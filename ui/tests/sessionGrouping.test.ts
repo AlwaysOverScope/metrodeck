@@ -15,9 +15,9 @@ function makeInfra(overrides: Partial<ManagedInfraSpec> = {}): ManagedInfraSpec 
     id: 'homelab-5ee2ef81',
     name: 'homelab',
     mode: 'host_node',
-    endpoint: 'https://sorrerserver.tailaec756.ts.net:8420',
+    endpoint: 'https://labhost.tailabc123.ts.net:8420',
     endpoints: [
-      { kind: 'tailscale', url: 'https://sorrerserver.tailaec756.ts.net:8420', priority: 10 },
+      { kind: 'tailscale', url: 'https://labhost.tailabc123.ts.net:8420', priority: 10 },
       { kind: 'lan', url: 'http://192.168.1.50:8420', priority: 20 },
     ],
     connectivity: 'direct',
@@ -35,7 +35,7 @@ test('resolveConnectedRemoteInfra matches offline using lastConnectedInfraId and
   // Even when live endpoints map is empty and serverUrl fell back to localhost, lastConnectedServerUrl matches!
   const matchedByLastUrl = resolveConnectedRemoteInfra({
     serverUrl: 'http://127.0.0.1:8420',
-    lastConnectedServerUrl: 'https://sorrerserver.tailaec756.ts.net:8420',
+    lastConnectedServerUrl: 'https://labhost.tailabc123.ts.net:8420',
     lastConnectedInfraId: null,
     localInfraNodeName: null,
     managedInfras: [homelab],
@@ -78,7 +78,7 @@ test('resolveConnectedRemoteInfra does not hijack a live localhost daemon with s
   // collapse local PC sessions into the homelab folder!
   const matchedOnlineLocalhost = resolveConnectedRemoteInfra({
     serverUrl: 'http://127.0.0.1:8420',
-    lastConnectedServerUrl: 'https://sorrerserver.tailaec756.ts.net:8420',
+    lastConnectedServerUrl: 'https://labhost.tailabc123.ts.net:8420',
     lastConnectedInfraId: 'homelab-5ee2ef81',
     localInfraNodeName: 'home-pc',
     managedInfras: [homelab],
@@ -90,7 +90,7 @@ test('resolveConnectedRemoteInfra does not hijack a live localhost daemon with s
 
   // When online on a remote server URL (homelab), it still matches homelab cleanly
   const matchedOnlineRemote = resolveConnectedRemoteInfra({
-    serverUrl: 'https://sorrerserver.tailaec756.ts.net:8420',
+    serverUrl: 'https://labhost.tailabc123.ts.net:8420',
     lastConnectedServerUrl: 'http://127.0.0.1:8420',
     lastConnectedInfraId: null,
     localInfraNodeName: null,
@@ -140,14 +140,14 @@ test('resolveFallbackVmFolderId keeps offline and mobile agents inside their VM 
   );
 });
 
-test('resolveConnectedRemoteInfra prefers explicit Homelab over duplicate auto_hosted_peer sorrerserver', () => {
+test('resolveConnectedRemoteInfra prefers explicit Homelab over duplicate auto_hosted_peer labhost', () => {
   const duplicateAutoPeer = makeInfra({
-    id: 'host-sorrerserver-deadbeef',
-    name: 'sorrerserver',
+    id: 'host-labhost-deadbeef',
+    name: 'labhost',
     mode: 'host_node',
-    endpoint: 'http://sorrerserver.tailaec756.ts.net:8420',
+    endpoint: 'http://labhost.tailabc123.ts.net:8420',
     endpoints: [
-      { kind: 'tailscale', url: 'http://sorrerserver.tailaec756.ts.net:8420', priority: 10 },
+      { kind: 'tailscale', url: 'http://labhost.tailabc123.ts.net:8420', priority: 10 },
       { kind: 'lan', url: 'http://192.168.1.50:8420', priority: 20 },
     ],
     tags: ['desktop', 'auto_peer', 'linux'],
@@ -161,15 +161,15 @@ test('resolveConnectedRemoteInfra prefers explicit Homelab over duplicate auto_h
     endpoints: [{ kind: 'lan', url: 'http://192.168.1.50:8430', priority: 20 }],
   });
 
-  // Even when `host-sorrerserver-*` appears first AND matches the exact Tailscale URL while
+  // Even when `host-labhost-*` appears first AND matches the exact Tailscale URL while
   // `Homelab` only stores the LAN IP on :8430, `Homelab` wins via host overlap / localInfraUrls!
   const matched = resolveConnectedRemoteInfra({
-    serverUrl: 'http://sorrerserver.tailaec756.ts.net:8420',
+    serverUrl: 'http://labhost.tailabc123.ts.net:8420',
     lastConnectedServerUrl: '',
-    lastConnectedInfraId: 'host-sorrerserver-deadbeef',
-    localInfraNodeName: 'sorrerserver',
+    lastConnectedInfraId: 'host-labhost-deadbeef',
+    localInfraNodeName: 'labhost',
     localInfraUrls: [
-      'http://sorrerserver.tailaec756.ts.net:8420',
+      'http://labhost.tailabc123.ts.net:8420',
       'http://192.168.1.50:8420',
     ],
     managedInfras: [duplicateAutoPeer, homelab],
@@ -180,12 +180,12 @@ test('resolveConnectedRemoteInfra prefers explicit Homelab over duplicate auto_h
   assert.equal(matched?.id, 'homelab-5ee2ef81');
   assert.equal(matched?.name, 'Homelab');
 
-  // Even offline with stale `lastConnectedInfraId` pointing to `host-sorrerserver-*`, upgrades to Homelab!
+  // Even offline with stale `lastConnectedInfraId` pointing to `host-labhost-*`, upgrades to Homelab!
   const matchedOffline = resolveConnectedRemoteInfra({
     serverUrl: 'http://127.0.0.1:8420',
     lastConnectedServerUrl: '',
-    lastConnectedInfraId: 'host-sorrerserver-deadbeef',
-    localInfraNodeName: 'sorrerserver',
+    lastConnectedInfraId: 'host-labhost-deadbeef',
+    localInfraNodeName: 'labhost',
     managedInfras: [duplicateAutoPeer, homelab],
     infraLiveEndpoints: {},
     isLocalhost,

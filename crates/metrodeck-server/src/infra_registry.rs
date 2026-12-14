@@ -1341,7 +1341,7 @@ fn merge_explicit_self_daemon_endpoints(
     let mut changed = false;
 
     // 1. Keep `metadata.daemon_endpoint` populated — and automatically upgrade a plaintext LAN URL
-    //    (e.g. `http://192.168.50.95:8420`) to a Tailscale/HTTPS primary URL when available so
+    //    (e.g. `http://192.168.77.95:8420`) to a Tailscale/HTTPS primary URL when available so
     //    remote OIDC clients (Mac/PC) can authenticate without hitting plaintext LAN refusal.
     let current_primary = explicit_self
         .metadata
@@ -7560,7 +7560,7 @@ mod tests {
         assert!(shell_single_quote("a\rb").is_err());
         assert!(shell_single_quote("a\0b").is_err());
 
-        assert!(validate_ssh_target("sorrer@192.168.1.50").is_ok());
+        assert!(validate_ssh_target("devuser@192.168.1.50").is_ok());
         assert!(validate_ssh_target("root@node01.tail.ts.net").is_ok());
         assert!(validate_ssh_target("user@[::1]").is_ok());
         assert!(validate_ssh_target("-oProxyCommand=id").is_err());
@@ -7754,7 +7754,7 @@ mod tests {
 
         // Security (SRV-R6-H1): Plaintext public/LAN HTTP OIDC endpoint MUST NOT receive OIDC tokens
         let mut plaintext_oidc_infra = oidc_infra.clone();
-        plaintext_oidc_infra.endpoint = "http://192.168.50.95:8430".into();
+        plaintext_oidc_infra.endpoint = "http://192.168.77.95:8430".into();
         assert!(
             resolve_infra_auth_token(&state, &plaintext_oidc_infra).is_none(),
             "sync OIDC token resolver must refuse plaintext LAN http:// endpoint"
@@ -7812,15 +7812,15 @@ mod tests {
     fn lan_endpoint_discovery_excludes_docker_and_libvirt_virtual_bridges_and_honors_tls() {
         let sample = "\
 1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
-2: enp5s0    inet 192.168.50.95/24 brd 192.168.50.255 scope global dynamic enp5s0\\       valid_lft 80000sec preferred_lft 80000sec
+2: enp5s0    inet 192.168.77.95/24 brd 192.168.77.255 scope global dynamic enp5s0\\       valid_lft 80000sec preferred_lft 80000sec
 3: virbr0    inet 192.168.122.1/24 brd 192.168.122.255 scope global virbr0\\       valid_lft forever preferred_lft forever
 4: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever preferred_lft forever
 5: br-92a7bc10    inet 172.21.0.1/16 brd 172.21.255.255 scope global br-92a7bc10\\       valid_lft forever preferred_lft forever
-6: tailscale0    inet 100.70.189.55/32 scope global tailscale0\\       valid_lft forever preferred_lft forever
+6: tailscale0    inet 100.86.10.5/32 scope global tailscale0\\       valid_lft forever preferred_lft forever
 7: veth8f3a1c@if12    inet 169.254.12.34/16 scope link veth8f3a1c\\       valid_lft forever preferred_lft forever
 ";
         let ips = parse_non_virtual_lan_ipv4s(sample);
-        assert_eq!(ips, vec!["192.168.50.95".to_string(), "100.70.189.55".to_string()]);
+        assert_eq!(ips, vec!["192.168.77.95".to_string(), "100.86.10.5".to_string()]);
         assert!(is_virtual_bridge_interface("docker0"));
         assert!(is_virtual_bridge_interface("br-ab12cd34"));
         assert!(is_virtual_bridge_interface("virbr0"));
@@ -7830,7 +7830,7 @@ mod tests {
         assert!(is_likely_virtual_bridge_ip("172.17.0.1"));
         assert!(is_likely_virtual_bridge_ip("172.28.0.1"));
         assert!(is_likely_virtual_bridge_ip("192.168.122.1"));
-        assert!(!is_likely_virtual_bridge_ip("192.168.50.95"));
+        assert!(!is_likely_virtual_bridge_ip("192.168.77.95"));
 
         let https_eps = detect_local_endpoints_with_tls("0.0.0.0:8420", None, true);
         assert!(https_eps.iter().all(|e| e.url.starts_with("https://")));
@@ -7961,7 +7961,7 @@ mod tests {
                             "drivers": ["local", "tmux"],
                             "auth_mode": "disabled",
                             "endpoints": [
-                                { "kind": "lan", "url": "http://192.168.50.95:8430", "priority": 10 },
+                                { "kind": "lan", "url": "http://192.168.77.95:8430", "priority": 10 },
                                 { "kind": "lan", "url": "http://192.168.122.1:8430", "priority": 10 },
                                 { "kind": "lan", "url": "http://172.17.0.1:8430", "priority": 10 },
                                 { "kind": "lan", "url": "http://172.23.0.1:8430", "priority": 10 },
@@ -8359,12 +8359,12 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
         };
         state.store.upsert_managed_infra(homelab).unwrap();
 
-        // 2. Seed a pre-existing stale duplicate auto-hosted peer record (`host-sorrerserver-...`)
+        // 2. Seed a pre-existing stale duplicate auto-hosted peer record (`host-labhost-...`)
         let mut stale_meta = std::collections::BTreeMap::new();
         stale_meta.insert("auto_hosted_peer".into(), "true".into());
         let stale_dup = ManagedInfraSpec {
             id: machine_id.clone(),
-            name: "sorrerserver".into(),
+            name: "labhost".into(),
             mode: ManagedInfraMode::HostNode,
             endpoint: "https://homelab.example.com:8420".into(),
             endpoints: vec![InfraEndpointCandidate {
@@ -8446,10 +8446,10 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
             id: "homelab-5ee2ef81".into(),
             name: "homelab".into(),
             mode: ManagedInfraMode::HostNode,
-            endpoint: "http://192.168.50.95:8430".into(),
+            endpoint: "http://192.168.77.95:8430".into(),
             endpoints: vec![InfraEndpointCandidate {
                 kind: InfraEndpointKind::Lan,
-                url: "http://192.168.50.95:8430".into(),
+                url: "http://192.168.77.95:8430".into(),
                 priority: 10,
             }],
             connectivity: InfraConnectivityMode::default(),
@@ -8473,7 +8473,7 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
             tags: vec![],
             metadata: std::collections::BTreeMap::from([(
                 "daemon_endpoint".into(),
-                "http://192.168.50.95:8420".into(),
+                "http://192.168.77.95:8420".into(),
             )]),
             created_at: now,
             updated_at: now,
@@ -8482,17 +8482,17 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
         let shareable = vec![
             InfraEndpointCandidate {
                 kind: InfraEndpointKind::Lan,
-                url: "http://192.168.50.95:8420".into(),
+                url: "http://192.168.77.95:8420".into(),
                 priority: 10,
             },
             InfraEndpointCandidate {
                 kind: InfraEndpointKind::Tailscale,
-                url: "http://sorrerserver.tailaec756.ts.net:8420".into(),
+                url: "http://labhost.tailabc123.ts.net:8420".into(),
                 priority: 20,
             },
             InfraEndpointCandidate {
                 kind: InfraEndpointKind::Tailscale,
-                url: "http://100.70.189.55:8420".into(),
+                url: "http://100.86.10.5:8420".into(),
                 priority: 22,
             },
         ];
@@ -8500,23 +8500,23 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
         assert!(merge_explicit_self_daemon_endpoints(
             &mut homelab,
             &shareable,
-            "http://sorrerserver.tailaec756.ts.net:8420",
+            "http://labhost.tailabc123.ts.net:8420",
         ));
         assert_eq!(
             homelab.metadata.get("daemon_endpoint").map(String::as_str),
-            Some("http://sorrerserver.tailaec756.ts.net:8420")
+            Some("http://labhost.tailabc123.ts.net:8420")
         );
         assert_eq!(
             homelab.metadata.get("daemon_endpoints").map(String::as_str),
             Some(
-                "http://sorrerserver.tailaec756.ts.net:8420,http://100.70.189.55:8420,http://192.168.50.95:8420"
+                "http://labhost.tailabc123.ts.net:8420,http://100.86.10.5:8420,http://192.168.77.95:8420"
             )
         );
         // Second call is idempotent
         assert!(!merge_explicit_self_daemon_endpoints(
             &mut homelab,
             &shareable,
-            "http://sorrerserver.tailaec756.ts.net:8420",
+            "http://labhost.tailabc123.ts.net:8420",
         ));
     }
 }

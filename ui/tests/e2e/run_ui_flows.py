@@ -1244,7 +1244,7 @@ def test_19_oidc_startup_connect_401_recovery_and_sign_out(page: Page, h: FlowHa
             "--oidc-issuer",
             "https://accounts.google.com",
             "--oidc-allowed-sub",
-            "111711769917431407201",
+            "100000000000000000042",
         ],
         env=clean_env,
         stdout=subprocess.DEVNULL,

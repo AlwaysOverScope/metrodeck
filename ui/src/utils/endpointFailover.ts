@@ -3,7 +3,7 @@
  *
  * Critical invariant:
  * When a client is already configured for a specific remote daemon (e.g. homelab on
- * `http://192.168.50.95:8420`), endpoint failover may ONLY switch between alternate routes
+ * `http://192.168.77.95:8420`), endpoint failover may ONLY switch between alternate routes
  * of THAT SAME machine (LAN <-> Tailscale <-> Public). It must NEVER silently hijack the
  * client onto a completely different machine (e.g. a MacBook Direct Machine peer on LAN)
  * during a brief update/restart — because each daemon holds its own isolated CLI OAuth

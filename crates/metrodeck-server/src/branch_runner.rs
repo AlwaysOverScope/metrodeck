@@ -1556,8 +1556,8 @@ mod tests {
             Some("https://homelab.tail1234.ts.net:8420")
         );
         assert_eq!(
-            validate_caller_origin("http://100.70.189.55:8420", &existing).as_deref(),
-            Some("http://100.70.189.55:8420")
+            validate_caller_origin("http://100.86.10.5:8420", &existing).as_deref(),
+            Some("http://100.86.10.5:8420")
         );
         assert_eq!(
             validate_caller_origin("https://metrodeck.internal:8443", &existing).as_deref(),
