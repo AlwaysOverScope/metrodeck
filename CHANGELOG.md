@@ -1,5 +1,20 @@
 # Changelog
 
+## [v0.2.33] - 2026-12-14
+
+### Features
+
+- **ui**: Rebuilt Machines as a faceted fleet console, added second-layer notified status for sessions and project tabs (#194), and surfaced which session an `agent_id` refers to (#191).
+- **mcp, orchestrator**: Added `steer` vs `queue` delivery modes to `send_message` (#188), renamed compute tools to MetroDeck Operator Fleet with explicit scope metadata (#182), and standardized session identity naming as `agent_id` (#181).
+- **queue**: Activated the daemon-owned prompt queue so queued prompts drain and execute automatically (#180).
+- **net**: Unified networking policy for route selection and credential safety.
+
+### Fixes
+
+- **sessions, chat, transcript**: Persisted prompt receipts and stopped advertising nonexistent tmux sessions (#197), identified delivered prompts directly instead of guessing text (#193), stopped flagging answered prompts as unacknowledged (#187), showed sending progress instead of a dead pause (#184), stopped reporting tmux prompts as sent when nothing received them (#186), and prevented sessions from spawning in the daemon's own directory (#178).
+- **ui**: Counted background jobs instead of individual child processes (#196), and counted only subagents a session is still waiting on (#195).
+- **acp, approvals, collab, code-review**: Timed out silent ACP child processes rather than long active turns, healed stale `WaitingOnSubagents` sessions before delivering approvals (#185), routed to the homelab collab hub over Tailscale when elected on LAN, and unified project repo resolution in code-review (#192).
+
 ## [v0.2.32] - 2026-12-13
 
 ### Fixes
