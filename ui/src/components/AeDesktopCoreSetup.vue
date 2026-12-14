@@ -7,6 +7,9 @@
 import { computed, onMounted, ref } from 'vue';
 import AeBrandLogo from './AeBrandLogo.vue';
 import { useAppStore } from '@/stores/app';
+import { useSettingsStore } from '@/stores/settings';
+import { loadDeviceSession } from '@/services/driveSync';
+import { DEFAULT_LOCAL_DAEMON_URL, resolveAuthTokenForServerSwitch } from '@/utils/serverUrl';
 import {
   ensureLocalDaemon,
   getDaemonSupervisorStatus,
@@ -20,6 +23,7 @@ const emit = defineEmits<{
 }>();
 
 const app = useAppStore();
+const settings = useSettingsStore();
 
 type StepId = 'install' | 'start' | 'connect';
 type StepState = 'pending' | 'active' | 'done' | 'error';
@@ -108,6 +112,25 @@ async function run() {
     }
 
     // 3. Load the workspace and account so the sign-in picker can open next.
+    // Ensure serverUrl has a valid http:// scheme (never bare `127.0.0.1:8420`) and
+    // drop any foreign daemon's `mdk_ds_` device session before probing local Core.
+    const prevUrl = settings.serverUrl;
+    const prevToken = settings.authToken;
+    settings.setServerUrl(DEFAULT_LOCAL_DAEMON_URL);
+    const localDev = loadDeviceSession(DEFAULT_LOCAL_DAEMON_URL);
+    const usableLocalDevToken =
+      localDev && localDev.accessExpiresAt > Date.now() + 30_000 ? localDev.accessToken : null;
+    if (prevToken.trim().startsWith('mdk_ds_') && prevToken.trim() !== usableLocalDevToken) {
+      settings.authToken = resolveAuthTokenForServerSwitch({
+        previousUrl: prevUrl === DEFAULT_LOCAL_DAEMON_URL ? '' : prevUrl,
+        nextUrl: DEFAULT_LOCAL_DAEMON_URL,
+        inputToken: prevToken,
+        currentToken: prevToken,
+        targetDeviceAccessToken: usableLocalDevToken,
+        fallbackCloudIdToken: app.cloudSession?.idToken ?? null,
+      });
+    }
+
     state.value.connect = 'active';
     detail.value.connect = 'Loading workspace…';
     for (let i = 0; i < 20; i += 1) {
@@ -186,11 +209,14 @@ onMounted(() => {
             Try Again
           </button>
           <button type="button" class="ae-btn" @click="openLogs">Open Logs</button>
-          <button type="button" class="core-setup__link" @click="emit('use-remote')">
-            Connect to another machine instead
-          </button>
         </div>
       </div>
+
+      <footer class="core-setup__footer">
+        <button type="button" class="core-setup__link" @click="emit('use-remote')">
+          Connect to another machine instead
+        </button>
+      </footer>
     </section>
   </div>
 </template>
@@ -387,6 +413,14 @@ onMounted(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.core-setup__footer {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ae-border-subtle);
+  display: flex;
+  justify-content: flex-end;
 }
 
 .core-setup__link {
