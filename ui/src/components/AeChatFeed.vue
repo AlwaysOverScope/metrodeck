@@ -173,6 +173,24 @@ defineExpose({
           }"
         >
           <div
+            v-if="item.sendStatus && !item.unconfirmed"
+            class="t3-bubble-sending-tag mono"
+            role="status"
+            aria-live="polite"
+            :title="
+              item.sendStatus === 'sending'
+                ? 'Waiting for the daemon to acknowledge this prompt'
+                : 'The daemon has this prompt; waiting for the agent to pick it up'
+            "
+          >
+            <span
+              class="sdot"
+              :class="item.sendStatus === 'sending' ? 'sdot--blue sdot--working' : 'sdot--emerald'"
+              aria-hidden="true"
+            />
+            <span>{{ item.sendStatus === 'sending' ? 'sending…' : 'sent' }}</span>
+          </div>
+          <div
             v-if="item.unconfirmed"
             class="t3-bubble-unconfirmed-tag mono"
             role="status"
@@ -453,6 +471,20 @@ defineExpose({
  */
 .t3-user-bubble--unconfirmed {
   border-color: var(--ae-amber-fg, #d8a657);
+}
+
+/**
+ * A prompt still in flight. Quieter than the unconfirmed tag on purpose — this is the ordinary
+ * case and appears on every send, so it has to read as reassurance rather than as a warning.
+ */
+.t3-bubble-sending-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--ae-text-dim, #9aa0a6);
 }
 
 .t3-bubble-unconfirmed-tag {
