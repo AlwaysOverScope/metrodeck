@@ -428,6 +428,18 @@ fn migrate_v1_baseline(conn: &Connection) -> StoreResult<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_agent_prompt_queue_agent ON agent_prompt_queue(agent_id, position, created_at);
 
+        -- Which client command delivered which prompt, so the transcript can say whose message a
+        -- given entry is instead of leaving clients to match on text. Persisted because a daemon
+        -- restart in the seconds between sending a prompt and seeing it echoed would otherwise
+        -- drop the answer and fall back to that guessing.
+        CREATE TABLE IF NOT EXISTS agent_prompt_receipts (
+            command_id   TEXT PRIMARY KEY,
+            agent_id     TEXT NOT NULL,
+            prompt_norm  TEXT NOT NULL,
+            delivered_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_prompt_receipts_agent ON agent_prompt_receipts(agent_id, delivered_at);
+
         CREATE TABLE IF NOT EXISTS extensions (
             id           TEXT PRIMARY KEY,
             payload_json TEXT NOT NULL,
