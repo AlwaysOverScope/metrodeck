@@ -95,41 +95,41 @@ fn git_signing_mcp_tool_definitions() -> Vec<Value> {
 fn compute_mcp_tool_definitions() -> Vec<Value> {
     vec![
         json!({
-            "name": "compute_catalog",
-            "description": "Inspect the permission-gated MetroDeck Compute Infrastructure Catalog: available remote VMs, homelab servers, shared hosts, live CPU/RAM/disk headroom, detected build toolchains (rust, node, docker, android-sdk, etc.), host availability mode (active / idle_only / draining / paused), emergency kill switch state, supported isolation tiers (isolated_vm, container, sandbox_dir, direct_ssh), and your current authorization level. Use this before offloading heavy compiles, tests, or builds to choose the best host.",
+            "name": "operator_fleet_catalog",
+            "description": "Inspect the permission-gated MetroDeck Operator Fleet catalog: the user's operator-managed machines (personal PCs/laptops, homelab servers, remote VMs, and shared hosts) registered in MetroDeck, with live CPU/RAM/disk headroom, detected toolchains (rust, node, docker, android-sdk, etc.), host availability mode (active / idle_only / draining / paused), emergency kill switch state, supported isolation tiers (isolated_vm, container, sandbox_dir, direct_ssh), and your current authorization level. IMPORTANT: This lists MetroDeck's Operator Fleet (the user's own brokered machines), NOT a project's internal application, staging/prod, or data-center compute catalog, and NOT necessarily the environment your current session runs in.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "toolchain": {
                         "type": "string",
-                        "description": "Optional preferred build toolchain filter (e.g. 'rust', 'node', 'docker', 'android-sdk', 'python3', 'go')."
+                        "description": "Optional preferred toolchain filter (e.g. 'rust', 'node', 'docker', 'android-sdk', 'python3', 'go')."
                     },
                     "min_memory_mb": {
                         "type": "integer",
-                        "description": "Optional minimum free RAM in MiB needed for the compile/workload."
+                        "description": "Optional minimum free RAM in MiB needed for the workload."
                     },
                     "include_paused": {
                         "type": "boolean",
-                        "description": "Include hosts currently paused, draining, or in owner-present mode (default true)."
+                        "description": "Include Operator Fleet hosts currently paused, draining, or in owner-present mode (default true)."
                     },
                     "project_id": { "type": "string" }
                 }
             }
         }),
         json!({
-            "name": "compute_request_access",
-            "description": "Prompt the operator via MetroDeck Inbox for permission to access compute infrastructure. Supports three least-privilege tiers: 'catalog' (browse gated hosts & specs), 'isolated_build' (offload compiles/tests into an isolated VM, hardened container, or resource-capped sandbox — recommended default), or 'direct_ssh' (ELEVATED: direct brokered SSH into a host box, strictly time-bounded TTL, requires explicit justification and host opt-in). Poll get_approval_status after calling.",
+            "name": "operator_fleet_request_access",
+            "description": "Prompt the operator via MetroDeck Inbox for permission to access the MetroDeck Operator Fleet (the user's own MetroDeck-managed machines — distinct from any project-specific infrastructure). Supports three least-privilege tiers: 'catalog' (browse gated Operator Fleet hosts & specs), 'isolated_build' (run commands/workloads in an isolated VM, hardened container, or resource-capped sandbox — recommended default), or 'direct_ssh' (ELEVATED: direct brokered SSH into an operator host, strictly time-bounded TTL, requires explicit justification and host opt-in). Poll get_approval_status after calling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "access_tier": {
                         "type": "string",
                         "enum": ["catalog", "isolated_build", "direct_ssh"],
-                        "description": "Requested compute access tier ('isolated_build' recommended for compiles; 'direct_ssh' only when direct box shell is truly required)."
+                        "description": "Requested Operator Fleet access tier ('isolated_build' recommended for isolated workloads; 'direct_ssh' only when direct host shell access is truly required)."
                     },
                     "infra_id": {
                         "type": "string",
-                        "description": "Target station/host ID (from compute_catalog). Optional when access_tier='catalog' to request full catalog browsing."
+                        "description": "Target Operator Fleet host ID (from operator_fleet_catalog). Optional when access_tier='catalog' to request full Operator Fleet catalog browsing."
                     },
                     "isolation": {
                         "type": "string",
@@ -138,7 +138,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "reason": {
                         "type": "string",
-                        "description": "Clear justification explaining what workload/compile you need to run and why this host/tier is needed."
+                        "description": "Clear justification explaining what workload/task you need to run on the Operator Fleet and why this host/tier is needed."
                     },
                     "ttl_seconds": {
                         "type": "integer",
@@ -150,18 +150,18 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "compute_run",
-            "description": "Run a compile, build, test suite, or authorized command on a remote VM, homelab server, shared host, or isolated local sandbox via MetroDeck's hardened compute broker. Enforces least-privilege authorization, host availability mode (Away/Idle/Active), emergency Kill Switch, resource caps, env scrubbing, and host-brokered Vault SSH (you never see raw SSH keys). If denied with permission_required, call compute_request_access first; if denied with host_paused_or_cut_off, respect the owner's kill switch and pick another host or stop.",
+            "name": "operator_fleet_run",
+            "description": "Run an authorized command or workload (builds, tests, cross-arch tasks, or other operator-approved work) on a machine in the MetroDeck Operator Fleet (remote VM, homelab server, shared host, or isolated local sandbox) via MetroDeck's hardened broker. Enforces least-privilege authorization, host availability mode (Away/Idle/Active), emergency Kill Switch, resource caps, env scrubbing, and host-brokered Vault SSH (you never see raw SSH keys). Only target MetroDeck Operator Fleet hosts — do not confuse these with a project's own runtime/data-center compute environment. If denied with permission_required, call operator_fleet_request_access first; if denied with host_paused_or_cut_off, respect the owner's kill switch and pick another host or stop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "infra_id": {
                         "type": "string",
-                        "description": "Target compute host ID from compute_catalog (e.g. 'homelab-1' or 'local-pc')."
+                        "description": "Target MetroDeck Operator Fleet host ID from operator_fleet_catalog (e.g. 'homelab-1' or 'local-pc')."
                     },
                     "command": {
                         "type": "string",
-                        "description": "Build, test, or shell command to execute (e.g. 'cargo test --workspace')."
+                        "description": "Command or workload to execute on the Operator Fleet host (e.g. 'cargo test --workspace')."
                     },
                     "access_tier": {
                         "type": "string",
@@ -193,16 +193,16 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     "env": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional non-secret build environment variables (dangerous/secret vars are automatically stripped)."
+                        "description": "Optional non-secret environment variables (dangerous/secret vars are automatically stripped)."
                     },
                     "fetch_artifacts": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional relative build artifact paths to copy back to .metrodeck/artifacts/<job_id>/ on success."
+                        "description": "Optional relative artifact paths to copy back to .metrodeck/artifacts/<job_id>/ on success."
                     },
                     "wait": {
                         "type": "boolean",
-                        "description": "Wait for job completion before returning (default true; set false to run asynchronously and poll compute_job_status)."
+                        "description": "Wait for job completion before returning (default true; set false to run asynchronously and poll operator_fleet_job_status)."
                     },
                     "project_id": { "type": "string" }
                 },
@@ -210,14 +210,14 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "compute_job_status",
-            "description": "Inspect the status, exit code, stdout/stderr tail, artifacts, or kill-switch reason of an offloaded compute job (or list recent compute jobs for this project).",
+            "name": "operator_fleet_job_status",
+            "description": "Inspect the status, exit code, stdout/stderr tail, artifacts, or kill-switch reason of a MetroDeck Operator Fleet job (or list recent Operator Fleet jobs for this project).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "job_id": {
                         "type": "string",
-                        "description": "Specific compute job ID returned by compute_run. Omit to list recent jobs."
+                        "description": "Specific Operator Fleet job ID returned by operator_fleet_run. Omit to list recent jobs."
                     },
                     "infra_id": {
                         "type": "string",
@@ -228,14 +228,14 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "compute_cancel_job",
-            "description": "Immediately cancel and kill an active offloaded compute job started by this session.",
+            "name": "operator_fleet_cancel_job",
+            "description": "Immediately cancel and kill an active MetroDeck Operator Fleet job started by this session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "job_id": {
                         "type": "string",
-                        "description": "Active compute job ID to terminate."
+                        "description": "Active Operator Fleet job ID to terminate."
                     }
                 },
                 "required": ["job_id"]
@@ -831,13 +831,13 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "get_stack_topology",
-            "description": "Inspect the full MetroDeck compute topology: local machine CPU/RAM/disk telemetry, all Managed Machines, drivers, connectivity, active agent counts, HostSpecs, and free/available VMs so you can spot hardware headroom or OOM relief.",
+            "description": "Inspect the MetroDeck Operator Fleet topology: local machine CPU/RAM/disk telemetry, all MetroDeck-managed Operator Fleet machines, drivers, connectivity, active agent counts, HostSpecs, and free/available VMs. Note: this reflects MetroDeck's Operator Fleet (the user's registered machines), not a project's internal application or data-center compute catalog.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "include_live_envs": {
                         "type": "boolean",
-                        "description": "Whether to query online stations for live VM/container environments (default true)."
+                        "description": "Whether to query online Operator Fleet stations for live VM/container environments (default true)."
                     },
                     "project_id": { "type": "string" }
                 }
@@ -845,7 +845,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "list_stations",
-            "description": "List local and Managed Stations with live CPU/RAM/disk telemetry, active agent counts, drivers, connectivity, and free VMs.",
+            "description": "List local and MetroDeck-managed Operator Fleet stations with live CPU/RAM/disk telemetry, active agent counts, drivers, connectivity, and free VMs. Note: these are MetroDeck Operator Fleet machines, distinct from any project-specific infrastructure or data-center compute catalog.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1269,7 +1269,7 @@ fn initialize_result(pipeline_mode: Option<&str>) -> Value {
         "Git delivery policy: THIS PROJECT IS CURRENTLY IN PR (APPROVAL) MODE (AE_GIT_PIPELINE_MODE=branch_approval). NEVER commit or run `git push` directly on protected branches (main/master) and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on an isolated feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View."
     };
     let instructions = format!(
-        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, Compute Infrastructure Offload, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} Compute offload policy: for heavy compiles, builds, tests, or OOM-prone tasks, call `compute_catalog` to discover available remote VMs/homelab/shared hosts, request least-privilege access via `compute_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `compute_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
+        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, MetroDeck Operator Fleet, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} MetroDeck Operator Fleet policy: the Operator Fleet (`operator_fleet_*` tools) is the user's permission-gated catalog of MetroDeck-managed personal machines, homelab servers, remote VMs, and shared hosts — do NOT confuse it with a project's own runtime, deployment, or data-center compute catalog or assume it matches your current session's environment unless the operator specifies so. When running authorized workloads on the Operator Fleet, call `operator_fleet_catalog` to discover authorized hosts, request least-privilege access via `operator_fleet_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `operator_fleet_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
     );
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -3060,7 +3060,7 @@ async fn execute_mcp_tool_direct(
                 return mcp_tool_err("target and reason are required");
             }
             // Security (SRV-R4-H3): Reject wildcard targets (`*`, `**`, `.*`) and `compute.*`
-            // via generic `request_access` (compute requests MUST go through `compute_request_access`).
+            // via generic `request_access` (Operator Fleet requests MUST go through `operator_fleet_request_access`).
             let target_lower = target.to_ascii_lowercase();
             if target == "*"
                 || target == "**"
@@ -3070,7 +3070,7 @@ async fn execute_mcp_tool_direct(
                 || target_lower.starts_with("compute.")
             {
                 return mcp_tool_err(
-                    "wildcard or compute.* targets are forbidden in request_access; use compute_request_access for compute access",
+                    "wildcard or compute.* targets are forbidden in request_access; use operator_fleet_request_access for MetroDeck Operator Fleet access",
                 );
             }
             let matched_mcp = if resource_kind == "mcp" {
@@ -3637,7 +3637,7 @@ async fn execute_mcp_tool_direct(
 
             mcp_tool_ok(topology)
         }
-        "compute_catalog" => {
+        "operator_fleet_catalog" | "compute_catalog" => {
             let pid = resolve_pid().ok();
             let toolchain = args
                 .get("toolchain")
@@ -3664,7 +3664,7 @@ async fn execute_mcp_tool_direct(
             .await;
             mcp_tool_ok(serde_json::to_value(catalog).unwrap_or_else(|_| json!({ "ok": true })))
         }
-        "compute_request_access" => {
+        "operator_fleet_request_access" | "compute_request_access" => {
             let tier_str = args
                 .get("access_tier")
                 .and_then(|v| v.as_str())
@@ -3776,7 +3776,7 @@ async fn execute_mcp_tool_direct(
                     } else if access_tier == metrodeck_protocol::ComputeAccessTier::IsolatedBuild {
                         "Command runs inside an isolated VM/container/sandbox with scrubbed credentials and resource caps. Host Kill Switch can abort immediately."
                     } else {
-                        "Read-only discovery of compute host specs, toolchains, and availability modes (no credentials exposed)."
+                        "Read-only discovery of MetroDeck Operator Fleet host specs, toolchains, and availability modes (no credentials exposed)."
                     },
                 }),
                 on_approve_action: Some(
@@ -3803,12 +3803,12 @@ async fn execute_mcp_tool_direct(
                     "access_tier": access_tier,
                     "risk_level": risk_level,
                     "seq": seq,
-                    "note": "Compute access request sent to operator Inbox; poll get_approval_status to check approval.",
+                    "note": "MetroDeck Operator Fleet access request sent to operator Inbox; poll get_approval_status to check approval.",
                 })),
-                Err(e) => mcp_tool_err(format!("failed to create compute access approval: {e}")),
+                Err(e) => mcp_tool_err(format!("failed to create operator fleet access approval: {e}")),
             }
         }
-        "compute_run" => {
+        "operator_fleet_run" | "compute_run" => {
             let infra_id = args
                 .get("infra_id")
                 .and_then(|v| v.as_str())
@@ -3918,7 +3918,7 @@ async fn execute_mcp_tool_direct(
                 })),
             }
         }
-        "compute_job_status" => {
+        "operator_fleet_job_status" | "compute_job_status" => {
             if let Some(jid) = args
                 .get("job_id")
                 .and_then(|v| v.as_str())
@@ -3973,7 +3973,7 @@ async fn execute_mcp_tool_direct(
                 }))
             }
         }
-        "compute_cancel_job" => {
+        "operator_fleet_cancel_job" | "compute_cancel_job" => {
             let jid = args
                 .get("job_id")
                 .and_then(|v| v.as_str())
@@ -5093,11 +5093,19 @@ mod tests {
         let res_job = execute_mcp_tool_direct(
             &state,
             &worker_ctx,
-            "compute_job_status",
+            "operator_fleet_job_status",
             &json!({ "job_id": "cjob_proj_b" }),
         )
         .await;
         assert_eq!(res_job["isError"], true);
+        let res_job_legacy = execute_mcp_tool_direct(
+            &state,
+            &worker_ctx,
+            "compute_job_status",
+            &json!({ "job_id": "cjob_proj_b" }),
+        )
+        .await;
+        assert_eq!(res_job_legacy["isError"], true);
 
         // 4. get_stack_topology filters hidden (`catalog_visible=false`) stations and scrubs ssh_target
         let mut hidden_pol = metrodeck_protocol::ComputeHostPolicy::default();

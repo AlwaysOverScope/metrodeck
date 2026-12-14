@@ -1323,23 +1323,25 @@ pub async fn build_compute_catalog(
         || !entries.is_empty();
 
     let catalog_policy_reason = if opts.operator_mode {
-        "Operator view: all compute hosts visible".into()
+        "Operator view: all MetroDeck Operator Fleet hosts visible".into()
     } else if gated_station_count > 0 && entries.is_empty() {
         format!(
-            "Permission required: {gated_station_count} compute host(s) are gated. Call compute_request_access(access_tier='catalog', reason='...') to prompt the operator for catalog access."
+            "Permission required: {gated_station_count} MetroDeck Operator Fleet host(s) are gated. Call operator_fleet_request_access(access_tier='catalog', reason='...') to prompt the operator for fleet catalog access."
         )
     } else if gated_station_count > 0 {
         format!(
-            "Showing {} visible host(s); {} additional host(s) require catalog approval.",
+            "Showing {} visible MetroDeck Operator Fleet host(s); {} additional host(s) require catalog approval.",
             entries.len(),
             gated_station_count
         )
     } else {
-        "Catalog access authorized".into()
+        "MetroDeck Operator Fleet catalog access authorized".into()
     };
 
     ComputeCatalogResponse {
         ok: true,
+        catalog_kind: "metrodeck_operator_fleet".into(),
+        scope_note: "MetroDeck Operator Fleet: operator-managed personal, homelab, and shared machines registered in MetroDeck. This is NOT a project's own application, deployment, or data-center compute catalog, and does not represent resources inside your current session's target environment unless the operator explicitly says so.".into(),
         catalog_authorized,
         catalog_policy_reason,
         entries,
@@ -1760,7 +1762,7 @@ pub async fn start_compute_job(
             return Err((
                 StatusCode::FORBIDDEN,
                 format!(
-                    "permission_required: {} — call compute_request_access(access_tier='{}', infra_id='{}', reason='...') to request operator approval",
+                    "permission_required: {} — call operator_fleet_request_access(access_tier='{}', infra_id='{}', reason='...') to request operator approval",
                     dec.reason,
                     req.access_tier.as_str(),
                     infra_id

@@ -205,9 +205,9 @@ function parseSpecialOnly(trimmed: string): SpecialChatMessage | null {
     };
   }
 
-  // 6. Access / Compute / Suggestion / Extension Approvals
+  // 6. Access / Operator Fleet / Compute / Suggestion / Extension Approvals
   const accessGranted = trimmed.match(
-    /^\[MetroDeck (Access Granted|Compute Access Granted|Suggestion Approved|Extension Installed)\]\s*([\s\S]+)$/
+    /^\[MetroDeck (Access Granted|Operator Fleet Access Granted|Compute Access Granted|Suggestion Approved|Extension Installed)\]\s*([\s\S]+)$/
   );
   if (accessGranted) {
     const [, label, body] = accessGranted;
@@ -216,7 +216,12 @@ function parseSpecialOnly(trimmed: string): SpecialChatMessage | null {
       tone: 'emerald',
       badge: label,
       body: body.trim(),
-      previewPrefix: label === 'Compute Access Granted' ? 'Compute' : 'Approved',
+      previewPrefix:
+        label === 'Operator Fleet Access Granted'
+          ? 'Fleet'
+          : label === 'Compute Access Granted'
+            ? 'Compute'
+            : 'Approved',
     };
   }
 

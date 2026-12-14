@@ -5423,7 +5423,7 @@ pub async fn decide_approval(
                     item.status = ApprovalStatus::Denied;
                     item.execution_result = Some(json!({
                         "ok": false,
-                        "error": "wildcard or compute.* targets are forbidden in generic GrantResourceAccess; use compute_request_access for compute infrastructure"
+                        "error": "wildcard or compute.* targets are forbidden in generic GrantResourceAccess; use operator_fleet_request_access for MetroDeck Operator Fleet access"
                     }));
                 } else {
                 const MAX_GENERIC_GRANT_TTL_SECS: u64 = 86_400;
@@ -5726,9 +5726,9 @@ pub async fn decide_approval(
                     let ttl_desc = effective_ttl
                         .map(|s| format!(" for {}s", s))
                         .unwrap_or_else(|| " (session)".into());
-                    let target_desc = target_id.unwrap_or("compute catalog");
+                    let target_desc = target_id.unwrap_or("MetroDeck Operator Fleet catalog");
                     let msg = format!(
-                        "[MetroDeck Compute Access Granted] Your request for {} access to '{}' (capability: {}){} was APPROVED.{note_suffix} You may now proceed with compute_catalog / compute_run.",
+                        "[MetroDeck Operator Fleet Access Granted] Your request for {} access to '{}' (capability: {}){} was APPROVED.{note_suffix} You may now proceed with operator_fleet_catalog / operator_fleet_run.",
                         access_tier.as_str(),
                         target_desc,
                         capability,
