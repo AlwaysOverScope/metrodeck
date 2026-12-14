@@ -1273,8 +1273,7 @@ fn validate_github_repo_slug(raw: &str) -> Result<&str, String> {
 }
 
 fn is_disallowed_manifest_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    let o = v4.octets();
-    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    let is_cgnat = crate::net_routes::in_cgnat(v4);
     v4.is_private()
         || v4.is_loopback()
         || v4.is_link_local()
