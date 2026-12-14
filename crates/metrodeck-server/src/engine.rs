@@ -2076,10 +2076,7 @@ pub async fn prompt_agent(
     // instead and let the drain watcher deliver it once the pane is genuinely ready. A session
     // left *stale* in this status does not deadlock: the idle re-check below clears `is_busy`
     // when the pane actually looks idle.
-    let mut is_busy = matches!(
-        spec.status,
-        EntityStatus::Working | EntityStatus::Provisioning | EntityStatus::WaitingOnSubagents
-    );
+    let mut is_busy = spec.status.is_busy();
     if !forwarded && state.config.enable_local_agent_exec && is_busy && !immediate {
         let trimmed = req.prompt.trim();
         // If this exact prompt was JUST dispatched to this agent within the last 8s
@@ -2979,10 +2976,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             // during the same settle window the prompt path uses. Without this the sidebar
             // flickers Working -> Idle -> Working on every poll right after a prompt.
             let settling = age_secs < 5
-                && matches!(
-                    spec.status,
-                    EntityStatus::Working | EntityStatus::WaitingOnSubagents
-                )
+                && spec.status.is_mid_turn()
                 && live_status == EntityStatus::Idle;
             if settling {
                 return (spec.status, snap.interactive_prompt);
@@ -2995,10 +2989,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             // and both of those sources are transport-independent, so consult them before
             // accepting `Idle`. Scoped to the busy -> idle transition (and to polling an
             // already-awaiting session) so a genuinely idle ACP session stays cheap.
-            let was_busy = matches!(
-                spec.status,
-                EntityStatus::Working | EntityStatus::WaitingOnSubagents
-            );
+            let was_busy = spec.status.is_mid_turn();
             if live_status == EntityStatus::Idle
                 && was_busy
                 && snap.interactive_prompt.is_none()
@@ -3039,10 +3030,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         // it can never be cleared by the operator and must heal. Failures are reported as
         // `Error`, which is deliberately NOT healed — that signal should persist until someone
         // looks at it.
-        if matches!(
-            spec.status,
-            EntityStatus::Working | EntityStatus::WaitingOnSubagents | EntityStatus::NeedsInput
-        ) && age_secs >= 15
+        if spec.status.heals_when_stale() && age_secs >= 15
         {
             cancel_watcher(&spec.entity_id);
             let mut updated = spec.clone();
@@ -5881,10 +5869,7 @@ fn heal_stale_busy_status_before_delivery(state: &AppState, agent_id: &str) -> b
         // It matters more since prompts waiting on subagents started queueing: an operator question
         // to such a session is now held behind the background work it was meant to interrupt,
         // which is exactly the stranding the caller's comment set out to prevent.
-        if matches!(
-            spec.status,
-            EntityStatus::Working | EntityStatus::Provisioning | EntityStatus::WaitingOnSubagents
-        ) && !is_turn_watcher_active(agent_id)
+        if spec.status.is_busy() && !is_turn_watcher_active(agent_id)
         {
             spec.status = EntityStatus::NeedsInput;
             spec.updated_at = Utc::now();
