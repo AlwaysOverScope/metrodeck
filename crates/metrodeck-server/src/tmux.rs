@@ -454,6 +454,148 @@ fn extract_active_input_box_lines(pane: &str) -> Vec<&str> {
     filtered[keep..].to_vec()
 }
 
+/// Whether the CLI is visibly mid-turn, which means it accepted whatever was last submitted.
+fn pane_shows_active_turn_lines(lines: &[&str]) -> bool {
+    lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("esc to interrupt")
+            || lower.contains("esc to cancel")
+            || lower.contains("ctrl+c to interrupt")
+            || lower.contains("thinking")
+            || lower.contains("working")
+            || lower.contains("running")
+    })
+}
+
+fn pane_shows_active_turn(pane: &str) -> bool {
+    let non_empty: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail_start = non_empty.len().saturating_sub(14);
+    pane_shows_active_turn_lines(&non_empty[tail_start..])
+}
+
+/// Whether an agent TUI appears to be drawn in this pane at all.
+///
+/// The distinguishing feature of every agent TUI we drive is its box: a rule line above the input
+/// area and another below it. A pane that has dropped back to a bare shell has no rules, no
+/// affordances, and is not busy — which is exactly the state where a paste goes into the shell
+/// instead of into a conversation.
+fn pane_has_agent_tui(pane: &str) -> bool {
+    pane.lines().any(is_tui_rule_line)
+        || pane_looks_ready_for_input_for_runtime(pane, &AgentRuntime::Claude)
+        || crate::engine::pane_looks_busy(pane)
+}
+
+/// Re-probe a pane's foreground command and pid.
+///
+/// `ensure_tmux_session` probes this too, but its verdict can be stale by the time a prompt is
+/// about to be pasted — and on the unauthenticated branch it never looks at all.
+async fn probe_pane_state(
+    sess_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> Option<(bool, u32, String)> {
+    let out = tmux_command_for(target, distro)
+        .args([
+            "list-panes",
+            "-t",
+            &exact_tmux_pane_target(sess_name),
+            "-F",
+            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
+        ])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())?;
+    parse_tmux_pane_probe(&String::from_utf8_lossy(&out.stdout), sess_name)
+}
+
+/// Whether this pane can accept an agent prompt at all.
+///
+/// The authoritative version of the same question `pane_has_agent_tui` answers by appearance.
+/// `ensure_tmux_session` already rebuilds a session whose CLI exited to a bare shell, but only on
+/// the branch where the provider's isolated env resolves — a session with no signed-in provider
+/// skips that check entirely and comes back reported as "live". The prompt then goes to `bash`,
+/// which *runs the user's message as a shell command* and leaves nothing behind to detect.
+///
+/// Checked before the paste rather than after it, because by then the damage is done.
+pub(crate) fn pane_can_accept_agent_prompt(
+    runtime: &AgentRuntime,
+    pane_cmd: &str,
+    has_agent_descendant: bool,
+) -> bool {
+    // A `Custom` session is a shell on purpose; its pane command is supposed to be a shell.
+    if matches!(runtime, AgentRuntime::Custom(_)) {
+        return true;
+    }
+    if !crate::recovery::is_bare_shell_command(pane_cmd) {
+        return true;
+    }
+    // A shell is the pane's foreground command while the agent runs as its child, so a live
+    // descendant means the CLI is there and simply not in the foreground.
+    has_agent_descendant
+}
+
+/// What became of a prompt after it was pasted and Enter was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptDelivery {
+    /// The CLI took it: visibly mid-turn, or the draft left the input box.
+    Submitted,
+    /// Pasted but still sitting unsubmitted. Press Enter again.
+    DraftUnsent,
+    /// Nothing took it. Must never be reported as sent.
+    NeverArrived,
+}
+
+/// Classify what happened to a prompt after Enter.
+///
+/// The check this replaces asked one question — "is the draft still in the input box?" — and
+/// answered `false` in two opposite situations: when the CLI had submitted the prompt, and when
+/// the pane had never received it at all. Both reported success.
+///
+/// The second case is not hypothetical. An agent CLI that exits leaves its tmux session alive at a
+/// bare shell; on this host 95 of 108 live panes were sitting at one. A shell consumes the pasted
+/// text and the trailing newline and prints a fresh prompt, so the resulting tail looks exactly
+/// like a clean submit — no draft, no error. The prompt was executed as a shell command and the
+/// daemon reported it delivered, which is how a message could show as sent and never appear in the
+/// conversation.
+///
+/// `agent_tui_expected` is false for `Custom` shell sessions, where a shell *is* the destination.
+pub(crate) fn classify_prompt_delivery(
+    pane: &str,
+    prompt: &str,
+    agent_tui_expected: bool,
+) -> PromptDelivery {
+    // Mid-turn is the strongest possible evidence of acceptance, and it outranks everything else:
+    // a long prompt can still be echoed in scrollback while the agent works on it.
+    //
+    // Currently redundant — `pane_still_has_unsent_draft` short-circuits on the same signals, and
+    // `pane_has_agent_tui` folds in `pane_looks_busy` — so no test can distinguish removing it.
+    // Kept deliberately: it states the precedence that the two checks below depend on, and if
+    // either of them stops recognising an active turn this is what keeps a working agent from
+    // being reported as a delivery failure.
+    if pane_shows_active_turn(pane) {
+        return PromptDelivery::Submitted;
+    }
+    // Before the draft check, not after it. With no agent TUI on screen there is no input box for
+    // a draft to sit in, so a "draft" match is really the shell echoing back the command it just
+    // ran — and treating that as unsent makes the retry loop press Enter into bash a second time,
+    // running the prompt again, before still reporting success.
+    if agent_tui_expected && !pane_has_agent_tui(pane) {
+        return PromptDelivery::NeverArrived;
+    }
+    if pane_still_has_unsent_draft(pane, prompt) {
+        return PromptDelivery::DraftUnsent;
+    }
+    // An agent TUI is present and holds no draft, so it took the prompt. Staying conservative
+    // here matters: reporting a delivered prompt as lost would strand it in the queue and invite a
+    // duplicate send, which is the opposite failure and just as bad.
+    PromptDelivery::Submitted
+}
+
 /// Detect when a freshly pasted prompt is still sitting unsubmitted in the TUI input box
 /// (e.g. Claude Code's `[Pasted text #1 +22 lines]` or prompt text still after `❯`/`›`/`>`).
 fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
@@ -469,17 +611,8 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
     let tail = &non_empty[tail_start..];
 
     // If the CLI already transitioned into an active working/thinking state, it was submitted!
-    for line in tail {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("esc to interrupt")
-            || lower.contains("esc to cancel")
-            || lower.contains("ctrl+c to interrupt")
-            || lower.contains("thinking")
-            || lower.contains("working")
-            || lower.contains("running")
-        {
-            return false;
-        }
+    if pane_shows_active_turn_lines(tail) {
+        return false;
     }
 
     let input_box = extract_active_input_box_lines(pane);
@@ -799,6 +932,31 @@ pub async fn send_prompt_to_tmux(
     let exact_target = exact_tmux_pane_target(&session_name);
     let session_age = tmux_session_age(&session_name);
 
+    // Refuse to type a prompt into a shell. `ensure_tmux_session` can hand back a session it
+    // called "live" whose agent CLI has exited, and pasting there runs the message as a shell
+    // command and reports success.
+    // `has_live_agent_descendant` reads the local `/proc`, so it can only speak for local panes.
+    let local_pane = !crate::interop::is_cross_to_windows(exec_target)
+        && !crate::interop::is_cross_to_wsl(exec_target);
+    if !created && local_pane {
+        if let Some((_, pane_pid, pane_cmd)) =
+            probe_pane_state(&session_name, exec_target, exec_distro.as_deref()).await
+        {
+            let has_descendant = crate::recovery::has_live_agent_descendant(pane_pid, &runtime);
+            if !pane_can_accept_agent_prompt(&runtime, &pane_cmd, has_descendant) {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    tmux_session = %session_name,
+                    pane_cmd = %pane_cmd,
+                    "refusing to paste a prompt into a bare shell; agent CLI is not running"
+                );
+                return Err(format!(
+                    "prompt was not delivered: the agent CLI is not running in tmux session `{session_name}` (pane is at `{pane_cmd}`)"
+                ));
+            }
+        }
+    }
+
     let initial_pane = if created {
         String::new()
     } else {
@@ -967,17 +1125,38 @@ pub async fn send_prompt_to_tmux(
     // Verify submission: if the pasted draft is still sitting in the active input box (common on
     // cold-start Claude/AGY turns with large prompts), press Enter again cleanly.
     // Pass stripped `caption` when `image_paths` is non-empty so AGY doesn't fire extra duplicate Enters!
+    // `Custom` is a plain shell session, where a shell prompt is the intended destination.
+    let agent_tui_expected = !matches!(runtime, AgentRuntime::Custom(_));
+    let mut delivery = PromptDelivery::DraftUnsent;
     for _ in 0..2 {
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
         let Ok(after) =
             capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
         else {
+            // Could not look. Assume the Enter landed rather than re-sending blind, which is the
+            // pre-existing behaviour and the safer of the two guesses.
+            delivery = PromptDelivery::Submitted;
             break;
         };
-        if !pane_still_has_unsent_draft(&after, check_prompt) {
+        delivery = classify_prompt_delivery(&after, check_prompt, agent_tui_expected);
+        if delivery != PromptDelivery::DraftUnsent {
             break;
         }
         let _ = send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await;
+    }
+
+    if delivery == PromptDelivery::NeverArrived {
+        // Nothing in this pane took the prompt — the agent CLI is gone and a bare shell ate it.
+        // Returning `Err` routes into the caller's retry-then-surface path, which recreates the
+        // session and shows the failure, instead of acking a prompt that does not exist anywhere.
+        tracing::warn!(
+            agent_id = %agent_id,
+            tmux_session = %session_name,
+            "prompt left no trace in the pane; agent CLI is not running"
+        );
+        return Err(format!(
+            "prompt was not delivered: no agent CLI is running in tmux session `{session_name}`"
+        ));
     }
 
     Ok((session_name, before, created))
@@ -6166,6 +6345,231 @@ mod agy_workspace_trust_tests {
         assert_eq!(
             agy_workspace_dirs(Some(" /ws/project "), None),
             vec!["/ws/project".to_string()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod pane_acceptance_tests {
+    use super::pane_can_accept_agent_prompt;
+    use metrodeck_protocol::AgentRuntime;
+
+    /// Whether a pane is allowed to receive an agent prompt at all.
+    ///
+    /// `ensure_tmux_session` only runs its crashed-to-shell rebuild on the branch where the
+    /// provider's isolated env resolves; a session with no signed-in provider skips the check and
+    /// is reported "live". Pasting there runs the user's message as a shell command — on this host
+    /// 95 of 108 live panes were sitting at a bare shell, so this is the common state, not an edge.
+    #[test]
+    fn a_bare_shell_with_no_agent_process_cannot_accept_a_prompt() {
+        for shell in ["bash", "sh", "zsh", "-bash", "/bin/bash"] {
+            assert!(
+                !pane_can_accept_agent_prompt(&AgentRuntime::Claude, shell, false),
+                "pasted into `{shell}`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shell_with_the_agent_running_underneath_is_fine() {
+        // The CLI is a child of the pane's shell, so a shell foreground command on its own proves
+        // nothing. Refusing here would break every healthy session.
+        assert!(pane_can_accept_agent_prompt(&AgentRuntime::Claude, "bash", true));
+    }
+
+    #[test]
+    fn a_pane_running_the_agent_in_the_foreground_is_fine() {
+        for cmd in ["claude", "agy", "node", "codex"] {
+            assert!(
+                pane_can_accept_agent_prompt(&AgentRuntime::Claude, cmd, false),
+                "rejected `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_sessions_are_always_allowed() {
+        // A `Custom` session is a shell on purpose; its pane command is supposed to be a shell.
+        assert!(pane_can_accept_agent_prompt(
+            &AgentRuntime::Custom("shell".into()),
+            "bash",
+            false
+        ));
+    }
+
+    #[test]
+    fn every_agent_runtime_is_guarded() {
+        // Adding a runtime must not quietly opt out of the check.
+        for runtime in [AgentRuntime::Claude, AgentRuntime::Agy, AgentRuntime::Codex] {
+            assert!(
+                !pane_can_accept_agent_prompt(&runtime, "bash", false),
+                "{runtime:?} was allowed to paste into a bare shell"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod prompt_delivery_tests {
+    use super::{classify_prompt_delivery, PromptDelivery};
+
+    /// The reported bug: "the first message after a few minutes idle shows sent, but never ends up
+    /// in the tmux chat."
+    ///
+    /// Its cause is a pane whose agent CLI has exited, leaving the tmux session alive at a bare
+    /// shell. Sampled live on this host: 95 of 108 panes were sitting at one, every single sampled
+    /// tail ending in a shell prompt. A shell swallows the pasted text and the trailing newline and
+    /// prints a fresh prompt, so the resulting pane looks exactly like a clean submit — which is
+    /// why the old "is the draft still in the input box?" check called it delivered.
+    ///
+    /// Real captures, trimmed from `tmux capture-pane -p` on this machine.
+    const BARE_SHELL_PANE: &str = "\
+[metrodeck tmux] No signed-in provider for `claude`. Log in under Configuration -> Integrations.
+Connect claude under Configuration -> Integrations, or use this interactive shell directly.
+devuser@labhost:/storage3/devuser/auto-entity/tmp/wt-backend-worker-c9716e$";
+
+    /// The same pane after a prompt was pasted into it and Enter pressed: bash ran it, complained,
+    /// and drew a new prompt. No draft, no error, nothing resembling the message.
+    const SHELL_ATE_THE_PROMPT: &str = "\
+devuser@labhost:/storage3/devuser/auto-entity$ can you refactor the queue supervisor
+bash: can: command not found
+devuser@labhost:/storage3/devuser/auto-entity$";
+
+    const CLAUDE_IDLE_PANE: &str = "\
+Previous assistant reply
+────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────
+? for shortcuts";
+
+    const CLAUDE_WORKING_PANE: &str = "\
+✳ Thinking…
+────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────
+esc to interrupt";
+
+    const CLAUDE_DRAFT_PANE: &str = "\
+Previous assistant reply
+────────────────────────────────────────────────────
+❯ [Pasted text #1 +240 lines]
+────────────────────────────────────────────────────
+? for shortcuts";
+
+    #[test]
+    fn a_bare_shell_that_ate_the_prompt_is_never_reported_as_sent() {
+        // THE regression. This pane previously classified as "submitted" because no draft remained,
+        // and the daemon acked a prompt that had been run as a shell command.
+        assert_eq!(
+            classify_prompt_delivery(SHELL_ATE_THE_PROMPT, "can you refactor the queue supervisor", true),
+            PromptDelivery::NeverArrived
+        );
+    }
+
+    #[test]
+    fn an_idle_bare_shell_is_never_reported_as_sent() {
+        // The state a session sits in for minutes before the first prompt arrives.
+        assert_eq!(
+            classify_prompt_delivery(BARE_SHELL_PANE, "hello", true),
+            PromptDelivery::NeverArrived
+        );
+    }
+
+    #[test]
+    fn a_live_agent_tui_with_no_draft_counts_as_submitted() {
+        // The ordinary success path, which must not regress into a false failure: reporting a
+        // delivered prompt as lost would strand it and invite a duplicate send.
+        assert_eq!(
+            classify_prompt_delivery(CLAUDE_IDLE_PANE, "ship it", true),
+            PromptDelivery::Submitted
+        );
+    }
+
+    #[test]
+    fn a_working_agent_counts_as_submitted() {
+        assert_eq!(
+            classify_prompt_delivery(CLAUDE_WORKING_PANE, "ship it", true),
+            PromptDelivery::Submitted
+        );
+    }
+
+    #[test]
+    fn a_draft_still_in_the_input_box_asks_for_another_enter() {
+        // The case the retry loop exists for, unchanged.
+        assert_eq!(
+            classify_prompt_delivery(CLAUDE_DRAFT_PANE, "Line 1\nLine 2\nLine 3", true),
+            PromptDelivery::DraftUnsent
+        );
+    }
+
+    #[test]
+    fn mid_turn_outranks_an_echo_of_the_prompt_in_scrollback() {
+        // A long prompt stays visible in scrollback while the agent works on it; that is acceptance,
+        // not an unsent draft, and it must not trigger a second Enter mid-turn.
+        let pane = "\
+❯ refactor the queue supervisor
+────────────────────────────────────────────────────
+❯ refactor the queue supervisor
+────────────────────────────────────────────────────
+esc to interrupt";
+        assert_eq!(
+            classify_prompt_delivery(pane, "refactor the queue supervisor", true),
+            PromptDelivery::Submitted
+        );
+    }
+
+    #[test]
+    fn a_shell_session_is_allowed_to_be_a_shell() {
+        // `Custom` runtime sessions are plain shells on purpose — a shell prompt is the intended
+        // destination there, so the same pane must not be called a delivery failure.
+        for pane in [BARE_SHELL_PANE, SHELL_ATE_THE_PROMPT] {
+            assert_ne!(
+                classify_prompt_delivery(pane, "ls -la", false),
+                PromptDelivery::NeverArrived,
+                "a shell session's own pane must never be called a delivery failure"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_pane_is_not_a_delivery() {
+        // A pane captured before the CLI has drawn anything has no TUI and no draft. Claiming
+        // delivery here is the same silent loss by a different route.
+        assert_eq!(
+            classify_prompt_delivery("", "hello", true),
+            PromptDelivery::NeverArrived
+        );
+        assert_eq!(
+            classify_prompt_delivery("   \n  \n", "hello", true),
+            PromptDelivery::NeverArrived
+        );
+    }
+
+    #[test]
+    fn a_tui_without_visible_rules_still_counts_as_one() {
+        // The guard must not rest on box-drawing rules alone. A pane captured mid-redraw, or one
+        // too narrow to draw its box, still shows its affordances — and calling that "no TUI"
+        // would report a perfectly delivered prompt as lost, strand it, and invite a duplicate.
+        let no_rules = "Here is the previous reply\n? for shortcuts";
+        assert_eq!(
+            classify_prompt_delivery(no_rules, "ship it", true),
+            PromptDelivery::Submitted
+        );
+    }
+
+    #[test]
+    fn agy_panes_are_recognised_as_agent_tuis() {
+        // AGY draws `>` rather than `❯`, and 8 live panes on this host run it. Treating its idle
+        // pane as "no TUI" would turn every successful AGY send into a reported failure.
+        let agy_idle = "\
+Previous reply
+────────────────────────────────────────────────────
+> 
+────────────────────────────────────────────────────
+esc to cancel            auto · Gemini";
+        assert_eq!(
+            classify_prompt_delivery(agy_idle, "ship it", true),
+            PromptDelivery::Submitted
         );
     }
 }
