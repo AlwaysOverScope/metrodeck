@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.2.34] - 2026-12-14
+
+### Performance
+
+- **chat**: Stopped re-measuring every turn on every scroll event for smoother transcript scrolling (#198).
+
+### Fixes
+
+- **ui**: Normalized bare daemon URLs, prevented the Core setup trap, swapped device sessions cleanly when switching servers (#202), and prevented endpoint failover from hijacking `serverUrl` onto a different peer machine (#199).
+- **collab, net**: Fixed collaboration hanging on "reconnecting" over Tailscale MagicDNS (#200).
+
 ## [v0.2.33] - 2026-12-14
 
 ### Features
