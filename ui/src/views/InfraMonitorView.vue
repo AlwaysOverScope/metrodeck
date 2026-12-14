@@ -5,6 +5,10 @@ import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import {
   formatKind,
+  type ComputeCatalogEntry,
+  type ComputeHostPolicy,
+  type ComputeTelemetry,
+  type HealthState,
   type HostProviderKind,
   type HostSpec,
   type InfraAuthMode,
@@ -16,6 +20,7 @@ import {
   type SessionAllocationMode,
   type SetupNetbirdResponse,
   type SetupTailscaleResponse,
+  type UpsTelemetry,
 } from '@/types/protocol';
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
 import AeUpsGaugeCard from '@/components/AeUpsGaugeCard.vue';
@@ -381,7 +386,6 @@ function openExternalLink(url?: string | null, ev?: Event) {
   }
 }
 
-const filterTab = ref<'all' | 'hosts' | 'telemetry' | 'ups'>('all');
 const showAddHost = ref(false);
 const showAddInfra = ref(false);
 const addInfraTab = ref<'ssh' | 'provider' | 'connect'>('ssh');
@@ -2153,16 +2157,592 @@ const inspectingHost = computed(
   () => app.hosts.find((h) => h.id === inspectingHostId.value) ?? null
 );
 
-const upsNodes = computed(() => app.infraNodes.filter((n) => Boolean(n.ups)));
-const computeNodes = computed(() => app.infraNodes.filter((n) => !n.ups));
+// ----------------------------------------------------------------------------
+// Fleet Console — one row model for every machine
+//
+// This page used to stack four sections (This Machine / Direct Machines / VM
+// Orchestrators / Monitored Nodes) that each re-implemented the same card, so a
+// host could carry nine competing pills and still not answer the only question
+// that matters before an offload: does it have room right now? Everything is
+// collapsed into one row model with `role` as a facet — one list, the same five
+// facts on every machine (identity, state, CPU, free memory, running work), and
+// the long tail moved into the detail pane.
+// ----------------------------------------------------------------------------
 
-const showHosts = computed(() => filterTab.value === 'all' || filterTab.value === 'hosts');
-const visibleNodes = computed(() => {
-  if (filterTab.value === 'hosts') return [];
-  if (filterTab.value === 'ups') return upsNodes.value;
-  if (filterTab.value === 'telemetry') return computeNodes.value;
-  return app.infraNodes;
+type FleetRole = 'self' | 'host' | 'orchestrator' | 'node' | 'power';
+type FleetFacet = 'all' | FleetRole | 'attention';
+type StateTone = 'emerald' | 'amber' | 'rose' | 'cyan' | 'muted';
+
+interface FleetCapacity {
+  cpuPct: number | null;
+  cores: number | null;
+  ramUsedMb: number | null;
+  ramTotalMb: number | null;
+  diskUsedGb: number | null;
+  diskTotalGb: number | null;
+}
+
+interface FleetRow {
+  key: string;
+  role: FleetRole;
+  name: string;
+  address: string;
+  stateLabel: string;
+  stateTone: StateTone;
+  live: boolean;
+  availability: string | null;
+  availabilityTone: StateTone;
+  capacity: FleetCapacity | null;
+  battery: UpsTelemetry | null;
+  history: number[];
+  agents: number;
+  jobs: number;
+  note: string | null;
+  attention: boolean;
+  dim: boolean;
+  isSelf: boolean;
+  infra: ManagedInfraSpec | null;
+  host: HostSpec | null;
+  node: InfraSnapshot | null;
+  arch: string | null;
+  gpu: string | null;
+  toolchains: string[];
+  version: string | null;
+  lastSeen: string | null;
+  auth: InfraAuthMode | null;
+  allocation: SessionAllocationMode | null;
+  network: string | null;
+  strictMode: boolean;
+  directSsh: boolean;
+}
+
+const ROLE_LABELS: Record<FleetRole, string> = {
+  self: 'This machine',
+  host: 'Hosts',
+  orchestrator: 'VM orchestrators',
+  node: 'Monitored nodes',
+  power: 'Power protection',
+};
+
+const ROLE_ORDER: FleetRole[] = ['self', 'host', 'orchestrator', 'node', 'power'];
+
+const fleetFacet = ref<FleetFacet>('all');
+const fleetQuery = ref('');
+const selectedRowKey = ref<string | null>(null);
+
+/**
+ * Live per-host capacity comes from the compute catalog — the same source the
+ * `compute_catalog` MCP tool reads — because `ManagedInfraSpec` carries no
+ * telemetry of its own.
+ */
+const computeCatalog = ref<Record<string, ComputeCatalogEntry>>({});
+/** Rolling CPU samples per row, newest last, so rows can show a trend not just a number. */
+const cpuHistory = ref<Record<string, number[]>>({});
+const CPU_HISTORY_MAX = 24;
+let catalogTimer: ReturnType<typeof setInterval> | null = null;
+
+function recordCpuSample(key: string, pct: number | null | undefined) {
+  if (pct == null || !Number.isFinite(pct)) return;
+  const prev = cpuHistory.value[key] ?? [];
+  const next = [...prev, Math.max(0, Math.min(100, pct))];
+  cpuHistory.value[key] = next.length > CPU_HISTORY_MAX ? next.slice(-CPU_HISTORY_MAX) : next;
+}
+
+async function refreshComputeCatalog() {
+  try {
+    const resp = await fetch(`${stationApiBase()}/api/v1/compute/catalog?include_paused=true`, {
+      headers: stationAuthHeaders(),
+    });
+    if (!resp.ok) return;
+    const data = (await resp.json()) as { entries?: ComputeCatalogEntry[] };
+    const next: Record<string, ComputeCatalogEntry> = {};
+    for (const entry of data.entries ?? []) {
+      next[entry.infra_id] = entry;
+      recordCpuSample(`infra:${entry.infra_id}`, entry.compute_telemetry?.cpu_usage_pct);
+    }
+    computeCatalog.value = next;
+  } catch {
+    // Non-fatal: rows fall back to "no telemetry" rather than blocking the page.
+  }
+}
+
+function capacityFromTelemetry(
+  telemetry: ComputeTelemetry | null | undefined,
+  cores: number | null
+): FleetCapacity | null {
+  if (!telemetry && cores == null) return null;
+  return {
+    cpuPct: telemetry?.cpu_usage_pct ?? null,
+    cores,
+    ramUsedMb: telemetry?.memory_used_mb ?? null,
+    ramTotalMb: telemetry?.memory_total_mb ?? null,
+    diskUsedGb: telemetry?.disk_used_gb ?? null,
+    diskTotalGb: telemetry?.disk_total_gb ?? null,
+  };
+}
+
+/** Availability is the compute-offload state, kept distinct from reachability. */
+function describeAvailability(
+  policy: ComputeHostPolicy | null | undefined
+): { label: string; tone: StateTone } | null {
+  if (!policy) return null;
+  if (policy.kill_switch_engaged || policy.compute_mode === 'paused') {
+    return { label: 'Agents cut off', tone: 'rose' };
+  }
+  if (policy.compute_mode === 'draining') return { label: 'Finishing builds', tone: 'amber' };
+  if (policy.compute_mode === 'idle_only') {
+    return policy.owner_present
+      ? { label: 'Waiting — owner active', tone: 'amber' }
+      : { label: 'Runs when away', tone: 'amber' };
+  }
+  if (policy.compute_mode === 'active') return { label: 'Accepting work', tone: 'emerald' };
+  return null;
+}
+
+function healthTone(health: HealthState): StateTone {
+  if (health === 'healthy') return 'emerald';
+  if (health === 'warning') return 'amber';
+  if (health === 'critical') return 'rose';
+  return 'muted';
+}
+
+function healthLabel(health: HealthState): string {
+  switch (health) {
+    case 'healthy':
+      return 'Online';
+    case 'warning':
+      return 'Degraded';
+    case 'critical':
+      return 'Critical';
+    case 'offline':
+      return 'Offline';
+    default:
+      return 'Unknown';
+  }
+}
+
+function agentCountForInfra(infraId: string): number {
+  return app.agents.filter((a) => (a as { infra_id?: string | null }).infra_id === infraId).length;
+}
+
+function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
+  const setupState = getStationSetupState(inf);
+  const entry = computeCatalog.value[inf.id];
+  const live = app.infraLiveEndpoints[inf.id];
+  const unopened = isUnopenedPcStation(inf);
+
+  let stateLabel = healthLabel(inf.health);
+  let stateTone = healthTone(inf.health);
+  let note: string | null = null;
+
+  if (setupState === 'installing') {
+    stateLabel = 'Installing';
+    stateTone = 'cyan';
+    const steps = getStationSetupSteps(inf);
+    note = steps.length ? steps[steps.length - 1] : 'Provisioning this machine…';
+  } else if (setupState === 'failed') {
+    stateLabel = 'Setup failed';
+    stateTone = 'rose';
+    note = getStationSetupError(inf) ?? 'Setup did not complete.';
+  } else if (unopened) {
+    stateLabel = 'Not hosted';
+    stateTone = 'muted';
+    note = 'Open MetroDeck on this machine and start hosting to make it reachable.';
+  }
+
+  const availability = describeAvailability(inf.compute_policy);
+
+  return {
+    key: `infra:${inf.id}`,
+    role,
+    name: inf.name,
+    address: live?.online ? live.url : inf.endpoint,
+    stateLabel,
+    stateTone,
+    live: inf.health === 'healthy' || setupState === 'installing',
+    availability: availability?.label ?? null,
+    availabilityTone: availability?.tone ?? 'muted',
+    capacity: capacityFromTelemetry(entry?.compute_telemetry, entry?.capabilities?.cpu_cores ?? null),
+    battery: null,
+    history: cpuHistory.value[`infra:${inf.id}`] ?? [],
+    agents: agentCountForInfra(inf.id),
+    jobs: entry?.active_jobs ?? 0,
+    note,
+    attention:
+      setupState === 'failed' ||
+      unopened ||
+      inf.health === 'warning' ||
+      inf.health === 'critical' ||
+      inf.health === 'offline',
+    dim: inf.health === 'offline' || unopened,
+    isSelf: false,
+    infra: inf,
+    host: null,
+    node: null,
+    arch: entry?.capabilities?.arch ?? null,
+    gpu: entry?.capabilities?.gpu_name ?? null,
+    toolchains: entry?.capabilities?.toolchains ?? inf.drivers ?? [],
+    version: inf.version ?? null,
+    lastSeen: inf.last_seen_at ?? null,
+    auth: inf.auth_mode,
+    allocation: inf.allocation_mode,
+    network: inf.connectivity ?? null,
+    strictMode: getStationStrictMode(inf),
+    directSsh: Boolean(inf.compute_policy?.allow_direct_ssh),
+  };
+}
+
+function buildSelfRow(): FleetRow {
+  const inf = localPcInfra.value;
+  const entry = computeCatalog.value['local-pc'];
+  const policy = (app.localInfra?.config?.compute_policy ?? inf?.compute_policy) || null;
+  const availability = describeAvailability(policy);
+  const hosted = isLocalMachineHosted.value;
+
+  return {
+    key: 'infra:local-pc',
+    role: 'self',
+    name: inf?.name || app.localInfra?.config?.public_url || 'This machine',
+    address: app.localInfra?.config?.bind_addr || inf?.endpoint || stationApiBase(),
+    // The daemon answering this request *is* this machine, so reachability is not in question.
+    stateLabel: hosted ? 'Hosting' : 'Local only',
+    stateTone: hosted ? 'emerald' : 'muted',
+    live: true,
+    availability: availability?.label ?? null,
+    availabilityTone: availability?.tone ?? 'muted',
+    capacity: capacityFromTelemetry(entry?.compute_telemetry, entry?.capabilities?.cpu_cores ?? null),
+    battery: null,
+    history: cpuHistory.value['infra:local-pc'] ?? [],
+    agents: inf ? agentCountForInfra(inf.id) : 0,
+    jobs: entry?.active_jobs ?? 0,
+    note: hosted
+      ? null
+      : 'Not reachable from your phone or other machines yet — start hosting to share it.',
+    attention: false,
+    dim: false,
+    isSelf: true,
+    infra: inf,
+    host: null,
+    node: null,
+    arch: entry?.capabilities?.arch ?? null,
+    gpu: entry?.capabilities?.gpu_name ?? null,
+    toolchains: entry?.capabilities?.toolchains ?? [],
+    version: inf?.version ?? null,
+    lastSeen: null,
+    auth: app.localInfra?.config?.auth_mode ?? inf?.auth_mode ?? null,
+    allocation: inf?.allocation_mode ?? null,
+    network: app.localInfra?.config?.connectivity ?? null,
+    strictMode: inf ? getStationStrictMode(inf) : false,
+    directSsh: Boolean(policy?.allow_direct_ssh),
+  };
+}
+
+function buildHostRow(h: HostSpec): FleetRow {
+  const status = app.hostStatuses[h.id];
+  const healthy = status?.lockai_healthy;
+  return {
+    key: `host:${h.id}`,
+    role: 'orchestrator',
+    name: h.name,
+    address: h.lockai_endpoint.replace(/^https?:\/\//, ''),
+    stateLabel: healthy === true ? 'Online' : healthy === false ? 'Offline' : 'Unknown',
+    stateTone: healthy === true ? 'emerald' : healthy === false ? 'muted' : 'muted',
+    live: healthy === true,
+    availability: providerLabel(h.provider),
+    availabilityTone: 'muted',
+    capacity: null,
+    battery: null,
+    history: [],
+    agents: agentCountForHost(h.id),
+    jobs: 0,
+    note: null,
+    attention: healthy === false,
+    dim: healthy === false,
+    isSelf: false,
+    infra: null,
+    host: h,
+    node: null,
+    arch: null,
+    gpu: null,
+    toolchains: [h.default_driver],
+    version: null,
+    lastSeen: null,
+    auth: null,
+    allocation: null,
+    network: null,
+    strictMode: false,
+    directSsh: false,
+  };
+}
+
+function buildNodeRow(n: InfraSnapshot): FleetRow {
+  const isPower = Boolean(n.ups);
+  return {
+    key: `node:${n.node_id}`,
+    role: isPower ? 'power' : 'node',
+    name: n.name,
+    address: formatKind(n.kind).replace(/_/g, ' '),
+    stateLabel: healthLabel(n.health),
+    stateTone: healthTone(n.health),
+    live: n.health === 'healthy',
+    availability: isPower
+      ? n.ups?.status.toUpperCase().includes('OB')
+        ? 'On battery'
+        : 'AC power'
+      : 'Telemetry only',
+    availabilityTone: isPower && n.ups?.status.toUpperCase().includes('OB') ? 'rose' : 'muted',
+    capacity: n.compute ? capacityFromTelemetry(n.compute, null) : null,
+    battery: n.ups ?? null,
+    history: cpuHistory.value[`node:${n.node_id}`] ?? [],
+    agents: 0,
+    jobs: n.compute?.active_vms ?? 0,
+    note: n.alerts.length > 0 ? n.alerts[0] : null,
+    attention: n.health === 'warning' || n.health === 'critical' || n.health === 'offline',
+    dim: n.health === 'offline',
+    isSelf: false,
+    infra: null,
+    host: null,
+    node: n,
+    arch: null,
+    gpu: null,
+    toolchains: [],
+    version: null,
+    lastSeen: n.observed_at,
+    auth: null,
+    allocation: null,
+    network: null,
+    strictMode: false,
+    directSsh: false,
+  };
+}
+
+const fleetRows = computed<FleetRow[]>(() => {
+  const rows: FleetRow[] = [];
+  if (!isAndroid) rows.push(buildSelfRow());
+  for (const inf of directMachineInfras.value) rows.push(buildInfraRow(inf, 'host'));
+  for (const inf of vmOrchestratorInfras.value) rows.push(buildInfraRow(inf, 'orchestrator'));
+  for (const h of app.hosts) rows.push(buildHostRow(h));
+  for (const n of app.infraNodes) rows.push(buildNodeRow(n));
+  return rows;
 });
+
+const filteredFleetRows = computed(() => {
+  const q = fleetQuery.value.trim().toLowerCase();
+  return fleetRows.value.filter((row) => {
+    if (fleetFacet.value === 'attention' && !row.attention) return false;
+    if (fleetFacet.value !== 'all' && fleetFacet.value !== 'attention' && row.role !== fleetFacet.value) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      row.name.toLowerCase().includes(q) ||
+      row.address.toLowerCase().includes(q) ||
+      row.toolchains.some((t) => t.toLowerCase().includes(q)) ||
+      (row.infra?.tags ?? []).some((t) => t.toLowerCase().includes(q))
+    );
+  });
+});
+
+const fleetGroups = computed(() =>
+  ROLE_ORDER.map((role) => ({
+    role,
+    label: ROLE_LABELS[role],
+    items: filteredFleetRows.value.filter((r) => r.role === role),
+  })).filter((g) => g.items.length > 0)
+);
+
+interface FleetFacetOption {
+  key: FleetFacet;
+  label: string;
+  count: number;
+}
+
+const fleetFacets = computed<FleetFacetOption[]>(() => {
+  const byRole = (role: FleetRole) => fleetRows.value.filter((r) => r.role === role).length;
+  const options: FleetFacetOption[] = [
+    { key: 'all', label: 'All machines', count: fleetRows.value.length },
+    ...ROLE_ORDER.map((role) => ({
+      key: role,
+      label: ROLE_LABELS[role],
+      count: byRole(role),
+    })),
+    {
+      key: 'attention',
+      label: 'Needs attention',
+      count: fleetRows.value.filter((r) => r.attention).length,
+    },
+  ];
+  return options.filter((f) => f.count > 0 || f.key === 'all');
+});
+
+/** Fleet headroom — the answer to "can I offload right now?", above the fold. */
+const fleetStats = computed(() => {
+  const computeRows = fleetRows.value.filter((r) => r.role !== 'node' && r.role !== 'power');
+  // This machine is always reachable — the daemon answering us runs on it. Its
+  // "Local only" state describes whether it is *shared*, not whether it is up.
+  const reachable = computeRows.filter((r) => r.isSelf || r.stateTone === 'emerald');
+  let freeCores = 0;
+  let freeRamMb = 0;
+  for (const row of reachable) {
+    const cap = row.capacity;
+    if (!cap) continue;
+    if (cap.cores != null && cap.cpuPct != null) {
+      freeCores += cap.cores * (1 - Math.min(100, cap.cpuPct) / 100);
+    }
+    if (cap.ramTotalMb != null && cap.ramUsedMb != null) {
+      freeRamMb += Math.max(0, cap.ramTotalMb - cap.ramUsedMb);
+    }
+  }
+  return {
+    onlineLabel: `${reachable.length}/${computeRows.length}`,
+    freeCores: Math.round(freeCores),
+    freeRamGb: Math.round(freeRamMb / 1024),
+    agents: fleetRows.value.reduce((n, r) => n + r.agents, 0),
+    jobs: fleetRows.value.reduce((n, r) => n + r.jobs, 0),
+    attention: fleetRows.value.filter((r) => r.attention).length,
+  };
+});
+
+const selectedRow = computed<FleetRow | null>(() => {
+  const rows = filteredFleetRows.value;
+  if (rows.length === 0) return null;
+  return rows.find((r) => r.key === selectedRowKey.value) ?? rows[0];
+});
+
+/** Drop the role line when a machine has no name of its own to distinguish it from. */
+const detailRoleLine = computed(() => {
+  const row = selectedRow.value;
+  if (!row) return '';
+  const role = ROLE_LABELS[row.role];
+  const parts = row.name === role ? [] : [role];
+  if (row.arch) parts.push(row.arch);
+  return parts.join(' · ');
+});
+
+function rowRamPct(row: FleetRow): number {
+  const cap = row.capacity;
+  if (!cap?.ramUsedMb || !cap?.ramTotalMb) return 0;
+  return Math.min(100, Math.round((cap.ramUsedMb / cap.ramTotalMb) * 100));
+}
+
+function rowDiskPct(row: FleetRow): number {
+  const cap = row.capacity;
+  if (!cap?.diskUsedGb || !cap?.diskTotalGb) return 0;
+  return Math.min(100, Math.round((cap.diskUsedGb / cap.diskTotalGb) * 100));
+}
+
+function rowFreeRamLabel(row: FleetRow): string {
+  const cap = row.capacity;
+  if (cap?.ramUsedMb == null || cap?.ramTotalMb == null) return '—';
+  return `${Math.max(0, Math.round((cap.ramTotalMb - cap.ramUsedMb) / 1024))} GB free`;
+}
+
+/** Load tone doubles as the only colour on a meter, so it must track severity. */
+function loadTone(pct: number): StateTone {
+  if (pct >= 90) return 'rose';
+  if (pct >= 70) return 'amber';
+  return 'emerald';
+}
+
+/** Trend needs at least a couple of samples before a line means anything. */
+function sparkPath(points: number[], width: number, height: number): string {
+  if (points.length < 3) return '';
+  const step = width / (points.length - 1);
+  return points
+    .map(
+      (p, i) =>
+        `${i === 0 ? 'M' : 'L'}${(i * step).toFixed(1)},${(height - (p / 100) * (height - 2) - 1).toFixed(1)}`
+    )
+    .join(' ');
+}
+
+/** Open the right surface for whichever kind of machine the row represents. */
+function openFleetRow(row: FleetRow) {
+  selectedRowKey.value = row.key;
+}
+
+function inspectFleetRow(row: FleetRow) {
+  if (row.isSelf) {
+    if (row.infra) void openInfraInspector(row.infra);
+    else showHostMachineModal.value = true;
+    return;
+  }
+  if (row.infra) {
+    void openInfraInspector(row.infra);
+    return;
+  }
+  if (row.host) {
+    inspectingHostId.value = row.host.id;
+    return;
+  }
+  if (row.node) inspectingNodeId.value = row.node.node_id;
+}
+
+function onFleetRowContextMenu(ev: MouseEvent, row: FleetRow) {
+  if (row.infra) {
+    openInfraCardContextMenu(ev, row.infra);
+    return;
+  }
+  openContextMenu(ev, {
+    title: row.name,
+    items: [
+      { id: 'open', label: 'Open details', icon: 'settings', action: () => inspectFleetRow(row) },
+      {
+        id: 'copy',
+        label: 'Copy address',
+        icon: 'copy',
+        action: () => void copyTextWithToast(row.address, 'Address', app.addToast),
+      },
+    ],
+  });
+}
+
+function openFleetOverflowMenu(ev: MouseEvent) {
+  const items: ContextMenuItem[] = [];
+  if (!isAndroid) {
+    items.push({
+      id: 'host-this',
+      label: isLocalMachineHosted.value ? 'Hosting settings' : 'Host this machine',
+      icon: 'settings',
+      action: () => {
+        showHostMachineModal.value = true;
+      },
+    });
+  }
+  items.push({
+    id: 'add-orchestrator',
+    label: 'Add VM orchestrator',
+    icon: 'plus',
+    action: () => openAddOrchestratorWizard(),
+  });
+  if (app.cloudSession) {
+    items.push({
+      id: 'sync',
+      label: syncingDirectMachines.value ? 'Syncing machines…' : 'Sync machines across devices',
+      icon: 'refresh',
+      disabled: syncingDirectMachines.value,
+      action: () => void syncDirectMachinesNow(),
+    });
+  }
+  items.push({
+    id: 'legacy-host',
+    label: 'Add legacy lock-ai host',
+    icon: 'plus',
+    separatorBefore: true,
+    action: () => {
+      showAddHost.value = true;
+    },
+  });
+  items.push({
+    id: 'sim',
+    label: showSimTools.value ? 'Hide telemetry simulator' : 'Telemetry simulator',
+    icon: 'terminal',
+    action: () => {
+      showSimTools.value = !showSimTools.value;
+    },
+  });
+  openContextMenu(ev, { title: 'Machines', items });
+}
 
 function providerLabel(p: HostProviderKind): string {
   switch (p) {
@@ -2380,83 +2960,60 @@ watch(
   }
 );
 
+watch(
+  () => app.infraNodes.map((n) => `${n.node_id}:${n.observed_at}:${n.compute?.cpu_usage_pct ?? ''}`).join('|'),
+  () => {
+    for (const n of app.infraNodes) {
+      recordCpuSample(`node:${n.node_id}`, n.compute?.cpu_usage_pct);
+    }
+  },
+  { immediate: true }
+);
+
 onMounted(() => {
   window.addEventListener('keydown', handleInfraKeydown);
   void app.refreshHostEnvironments().catch(() => {});
+  void refreshComputeCatalog();
+  // Each poll appends one CPU sample per host, which is what turns the row
+  // readouts into a trend rather than a single instantaneous number.
+  catalogTimer = setInterval(() => void refreshComputeCatalog(), 15_000);
   applyInfraRouteAction();
 });
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleInfraKeydown);
+  if (catalogTimer !== null) {
+    clearInterval(catalogTimer);
+    catalogTimer = null;
+  }
 });
 </script>
 
 <template>
   <div class="infra-view">
-    <header class="view-head">
-      <h1 class="ae-page-title">Machines</h1>
-      <div class="head-controls">
-        <div class="ae-segmented">
-          <button
-            type="button"
-            class="ae-segmented__btn"
-            :class="{ 'ae-segmented__btn--active': filterTab === 'all' }"
-            @click="filterTab = 'all'"
-          >
-            All
-          </button>
-          <button
-            type="button"
-            class="ae-segmented__btn"
-            :class="{ 'ae-segmented__btn--active': filterTab === 'hosts' }"
-            @click="filterTab = 'hosts'"
-          >
-            Hosts &amp; VMs
-          </button>
-          <button
-            type="button"
-            class="ae-segmented__btn"
-            :class="{ 'ae-segmented__btn--active': filterTab === 'telemetry' }"
-            @click="filterTab = 'telemetry'"
-          >
-            Nodes
-          </button>
-          <button
-            type="button"
-            class="ae-segmented__btn"
-            :class="{ 'ae-segmented__btn--active': filterTab === 'ups' }"
-            @click="filterTab = 'ups'"
-          >
-            UPS
-          </button>
-        </div>
+    <header class="fleet-head">
+      <div class="fleet-head__title">
+        <h1 class="ae-page-title">Machines</h1>
+        <p class="fleet-head__sub">
+          {{ fleetStats.onlineLabel }} reachable · {{ fleetStats.freeCores }} cores and
+          {{ fleetStats.freeRamGb }} GB free for offload · {{ fleetStats.agents }} agents,
+          {{ fleetStats.jobs }} jobs running
+        </p>
+      </div>
 
-        <button
-          type="button"
-          class="ae-btn ae-btn--ghost infra-desktop-only"
-          @click="showSimTools = !showSimTools"
-        >
-          {{ showSimTools ? 'Hide Test' : 'Test ▾' }}
-        </button>
-
-        <button type="button" class="ae-btn ae-btn--ghost infra-desktop-only" @click="showAddHost = true">
-          + Legacy Host
-        </button>
-
-        <button
-          v-if="!isAndroid"
-          type="button"
-          class="ae-btn"
-          :class="isLocalMachineHosted ? 'ae-btn--ghost' : ''"
-          @click="showHostMachineModal = true"
-        >
-          <span
-            v-if="isLocalMachineHosted"
-            class="host-status-dot host-status-dot--on"
-            aria-hidden="true"
+      <div class="fleet-head__actions">
+        <label class="fleet-search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="11" cy="11" r="6.5" />
+            <path d="M16 16l4.5 4.5" stroke-linecap="round" />
+          </svg>
+          <input
+            v-model="fleetQuery"
+            type="search"
+            placeholder="Search name, address, toolchain"
+            aria-label="Search machines"
           />
-          {{ isLocalMachineHosted ? 'Hosting Active' : 'Host This Machine' }}
-        </button>
+        </label>
 
         <button
           type="button"
@@ -2466,144 +3023,394 @@ onUnmounted(() => {
             openAddInfraWizard();
           "
         >
-          + Add Machine
+          Add machine
+        </button>
+
+        <button
+          type="button"
+          class="ae-icon-btn"
+          aria-label="More machine actions"
+          @click="openFleetOverflowMenu($event)"
+        >
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="5" cy="12" r="1.4" fill="currentColor" />
+            <circle cx="12" cy="12" r="1.4" fill="currentColor" />
+            <circle cx="19" cy="12" r="1.4" fill="currentColor" />
+          </svg>
         </button>
       </div>
     </header>
 
-    <!-- This Machine Group (Desktop only): accurately shows Local Only vs Hosted + OS/WSL sub-hosts -->
-    <section v-if="!isAndroid" class="infra-section">
-      <div class="this-machine-head">
-        <div class="this-machine-head__left">
-          <span class="section-label" style="margin: 0">This Machine</span>
-          <span
-            class="ae-pill"
-            :class="isLocalMachineHosted ? 'ae-pill--emerald' : ''"
-            style="font-size: 10.5px"
-          >
-            {{ isLocalMachineHosted ? 'Hosted' : 'Not Hosted · Local Only' }}
-          </span>
-          <span
-            v-if="isLocalMachineHosted && app.localInfra?.config.auth_mode"
-            class="ae-pill ae-pill--cyan"
-            style="font-size: 10.5px"
-          >
-            {{ authLabel(app.localInfra.config.auth_mode) }}
+    <!-- Fleet headroom, above the fold: the page answers "can I offload now?"
+         before you read a single row. -->
+    <div class="fleet-stats">
+      <div class="fleet-stat">
+        <span class="fleet-stat__label">Reachable</span>
+        <span class="fleet-stat__value mono tabular">{{ fleetStats.onlineLabel }}</span>
+        <span class="fleet-stat__hint">compute hosts</span>
+      </div>
+      <div class="fleet-stat">
+        <span class="fleet-stat__label">Free cores</span>
+        <span class="fleet-stat__value fleet-stat__value--emerald mono tabular">
+          {{ fleetStats.freeCores }}
+        </span>
+        <span class="fleet-stat__hint">across online hosts</span>
+      </div>
+      <div class="fleet-stat">
+        <span class="fleet-stat__label">Free memory</span>
+        <span class="fleet-stat__value mono tabular">
+          {{ fleetStats.freeRamGb }}<span class="fleet-stat__unit">GB</span>
+        </span>
+        <span class="fleet-stat__hint">aggregate headroom</span>
+      </div>
+      <div class="fleet-stat">
+        <span class="fleet-stat__label">Running</span>
+        <span class="fleet-stat__value mono tabular">{{ fleetStats.agents }}</span>
+        <span class="fleet-stat__hint">agents · {{ fleetStats.jobs }} offload jobs</span>
+      </div>
+      <button
+        type="button"
+        class="fleet-stat fleet-stat--button"
+        :class="{ 'fleet-stat--active': fleetFacet === 'attention' }"
+        @click="fleetFacet = fleetFacet === 'attention' ? 'all' : 'attention'"
+      >
+        <span class="fleet-stat__label">Needs attention</span>
+        <span
+          class="fleet-stat__value mono tabular"
+          :class="fleetStats.attention > 0 ? 'fleet-stat__value--amber' : ''"
+        >
+          {{ fleetStats.attention }}
+        </span>
+        <span class="fleet-stat__hint">degraded, offline or failed</span>
+      </button>
+    </div>
+
+    <div v-if="showSimTools" class="sim-bar">
+      <span class="muted" style="font-size: 12px">Simulate:</span>
+      <button type="button" class="ae-btn ae-btn--sm" :disabled="busySample" @click="seedSampleCloudNode">
+        + Cloud VM (DO)
+      </button>
+      <button type="button" class="ae-btn ae-btn--sm ae-btn--warning" :disabled="busySample" @click="triggerUps('ob')">
+        UPS On-Battery
+      </button>
+      <button type="button" class="ae-btn ae-btn--sm ae-btn--danger" :disabled="busySample" @click="triggerUps('ob_lb')">
+        UPS Low Battery
+      </button>
+      <button type="button" class="ae-btn ae-btn--sm ae-btn--success" :disabled="busySample" @click="triggerUps('ol')">
+        UPS Online
+      </button>
+    </div>
+
+    <div class="fleet-body">
+      <nav class="fleet-rail" aria-label="Filter machines">
+        <button
+          v-for="f in fleetFacets"
+          :key="f.key"
+          type="button"
+          class="fleet-rail__item"
+          :class="{ 'fleet-rail__item--active': fleetFacet === f.key }"
+          @click="fleetFacet = f.key"
+        >
+          <span class="fleet-rail__label">{{ f.label }}</span>
+          <span class="fleet-rail__count mono tabular">{{ f.count }}</span>
+        </button>
+      </nav>
+
+      <div class="fleet-list">
+        <div v-if="fleetRows.length === 0" class="ae-card empty-infra-hint">
+          <div class="muted" style="font-size: 12.5px">
+            No machines yet. Click <strong>Add machine</strong> to pair a Linux server, workstation,
+            or VPS over SSH — or use <strong>Host this machine</strong> to share this one.
+          </div>
+        </div>
+        <div v-else-if="fleetGroups.length === 0" class="ae-empty">
+          No machines match this filter.
+        </div>
+
+        <section v-for="g in fleetGroups" :key="g.role" class="fleet-group">
+          <h2 class="fleet-group__label">
+            {{ g.label }}<span class="mono tabular">{{ g.items.length }}</span>
+          </h2>
+
+          <ul class="fleet-rows">
+            <li v-for="row in g.items" :key="row.key">
+              <button
+                type="button"
+                class="fleet-row"
+                :class="{
+                  'fleet-row--selected': selectedRow?.key === row.key,
+                  'fleet-row--dim': row.dim,
+                }"
+                @click="openFleetRow(row)"
+                @dblclick="inspectFleetRow(row)"
+                @contextmenu="onFleetRowContextMenu($event, row)"
+              >
+                <span class="fleet-row__identity">
+                  <span class="fleet-row__name">{{ row.name }}</span>
+                  <span class="fleet-row__address mono">{{ row.address }}</span>
+                </span>
+
+                <span class="fleet-row__state">
+                  <span class="fleet-chip" :class="`fleet-chip--${row.stateTone}`">
+                    <span
+                      class="fleet-dot"
+                      :class="{ 'fleet-dot--live': row.live }"
+                      aria-hidden="true"
+                    />
+                    {{ row.stateLabel }}
+                  </span>
+                  <span
+                    v-if="row.availability"
+                    class="fleet-row__availability"
+                    :class="`fleet-row__availability--${row.availabilityTone}`"
+                  >
+                    {{ row.availability }}
+                  </span>
+                </span>
+
+                <span class="fleet-row__cpu">
+                  <template v-if="row.capacity?.cpuPct != null">
+                    <svg
+                      v-if="sparkPath(row.history, 72, 20)"
+                      class="fleet-spark"
+                      :class="`fleet-spark--${loadTone(row.capacity.cpuPct)}`"
+                      width="72"
+                      height="20"
+                      viewBox="0 0 72 20"
+                      aria-hidden="true"
+                    >
+                      <path
+                        :d="sparkPath(row.history, 72, 20)"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.75"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <span v-else class="ae-meter fleet-row__bar">
+                      <span
+                        class="ae-meter__fill"
+                        :class="`ae-meter__fill--${loadTone(row.capacity.cpuPct)}`"
+                        :style="{ width: `${Math.min(100, row.capacity.cpuPct)}%` }"
+                      />
+                    </span>
+                    <span class="fleet-row__readout mono tabular">
+                      {{ Math.round(row.capacity.cpuPct) }}%
+                    </span>
+                  </template>
+                  <span v-else class="fleet-row__readout mono">—</span>
+                </span>
+
+                <span class="fleet-row__mem">
+                  <template v-if="row.capacity?.ramTotalMb != null">
+                    <span class="fleet-row__readout mono tabular">{{ rowFreeRamLabel(row) }}</span>
+                    <span class="ae-meter fleet-row__bar">
+                      <span
+                        class="ae-meter__fill"
+                        :class="`ae-meter__fill--${loadTone(rowRamPct(row))}`"
+                        :style="{ width: `${rowRamPct(row)}%` }"
+                      />
+                    </span>
+                  </template>
+                  <span v-else-if="row.battery" class="fleet-row__readout mono tabular">
+                    {{ row.battery.battery_charge_pct?.toFixed(0) ?? '—' }}% ·
+                    {{ formatRuntime(row.battery.battery_runtime_sec) }}
+                  </span>
+                  <span v-else class="fleet-row__readout mono">—</span>
+                </span>
+
+                <span class="fleet-row__work mono tabular">{{ row.agents || '·' }}</span>
+
+                <svg
+                  class="fleet-row__chevron"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  aria-hidden="true"
+                >
+                  <path d="M9.5 5.5l6.5 6.5-6.5 6.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+
+              <p v-if="row.note && row.attention" class="fleet-row__note">{{ row.note }}</p>
+            </li>
+          </ul>
+        </section>
+      </div>
+
+      <aside v-if="selectedRow" class="fleet-detail" aria-label="Machine details">
+        <div class="fleet-detail__head">
+          <div class="fleet-detail__id">
+            <h2 class="fleet-detail__name">{{ selectedRow.name }}</h2>
+            <span v-if="detailRoleLine" class="fleet-detail__role">{{ detailRoleLine }}</span>
+          </div>
+          <span class="fleet-chip" :class="`fleet-chip--${selectedRow.stateTone}`">
+            <span class="fleet-dot" :class="{ 'fleet-dot--live': selectedRow.live }" aria-hidden="true" />
+            {{ selectedRow.stateLabel }}
           </span>
         </div>
-        <div class="this-machine-head__right">
+
+        <p v-if="selectedRow.note" class="fleet-detail__note">{{ selectedRow.note }}</p>
+
+        <div v-if="selectedRow.capacity || selectedRow.battery" class="fleet-detail__meters">
+          <div v-if="selectedRow.capacity?.cpuPct != null" class="fleet-meter">
+            <div class="fleet-meter__head">
+              <span class="fleet-meter__label">CPU</span>
+              <span class="fleet-meter__readout mono tabular">
+                {{ Math.round(selectedRow.capacity.cpuPct) }}%<template v-if="selectedRow.capacity.cores">
+                  of {{ selectedRow.capacity.cores }} cores</template>
+              </span>
+            </div>
+            <div class="ae-meter">
+              <div
+                class="ae-meter__fill"
+                :class="`ae-meter__fill--${loadTone(selectedRow.capacity.cpuPct)}`"
+                :style="{ width: `${Math.min(100, selectedRow.capacity.cpuPct)}%` }"
+              />
+            </div>
+          </div>
+
+          <div v-if="selectedRow.capacity?.ramTotalMb != null" class="fleet-meter">
+            <div class="fleet-meter__head">
+              <span class="fleet-meter__label">Memory</span>
+              <span class="fleet-meter__readout mono tabular">
+                {{ ((selectedRow.capacity.ramUsedMb ?? 0) / 1024).toFixed(1) }} /
+                {{ (selectedRow.capacity.ramTotalMb / 1024).toFixed(0) }} GB
+              </span>
+            </div>
+            <div class="ae-meter">
+              <div
+                class="ae-meter__fill"
+                :class="`ae-meter__fill--${loadTone(rowRamPct(selectedRow))}`"
+                :style="{ width: `${rowRamPct(selectedRow)}%` }"
+              />
+            </div>
+          </div>
+
+          <div v-if="selectedRow.capacity?.diskTotalGb != null" class="fleet-meter">
+            <div class="fleet-meter__head">
+              <span class="fleet-meter__label">Disk</span>
+              <span class="fleet-meter__readout mono tabular">
+                {{ selectedRow.capacity.diskUsedGb?.toFixed(0) ?? '—' }} /
+                {{ selectedRow.capacity.diskTotalGb.toFixed(0) }} GB
+              </span>
+            </div>
+            <div class="ae-meter">
+              <div
+                class="ae-meter__fill"
+                :class="`ae-meter__fill--${loadTone(rowDiskPct(selectedRow))}`"
+                :style="{ width: `${rowDiskPct(selectedRow)}%` }"
+              />
+            </div>
+          </div>
+
+          <div v-if="selectedRow.battery" class="fleet-meter">
+            <div class="fleet-meter__head">
+              <span class="fleet-meter__label">Battery</span>
+              <span class="fleet-meter__readout mono tabular">
+                {{ selectedRow.battery.battery_charge_pct?.toFixed(0) ?? '—' }}% ·
+                {{ formatRuntime(selectedRow.battery.battery_runtime_sec) }} left
+              </span>
+            </div>
+            <div class="ae-meter">
+              <div
+                class="ae-meter__fill ae-meter__fill--rose"
+                :style="{ width: `${Math.min(100, selectedRow.battery.battery_charge_pct ?? 0)}%` }"
+              />
+            </div>
+          </div>
+        </div>
+
+        <dl class="fleet-detail__facts">
+          <div v-if="selectedRow.availability">
+            <dt>Availability</dt>
+            <dd>{{ selectedRow.availability }}</dd>
+          </div>
+          <div>
+            <dt>Address</dt>
+            <dd class="mono">{{ selectedRow.address }}</dd>
+          </div>
+          <div v-if="selectedRow.network">
+            <dt>Network</dt>
+            <dd>{{ selectedRow.network }}</dd>
+          </div>
+          <div v-if="selectedRow.auth">
+            <dt>Auth</dt>
+            <dd>{{ authLabel(selectedRow.auth) }}</dd>
+          </div>
+          <div v-if="selectedRow.allocation">
+            <dt>Sessions</dt>
+            <dd :title="describeAllocationMode(selectedRow.allocation)">
+              {{ selectedRow.allocation.replace(/_/g, ' ') }}
+            </dd>
+          </div>
+          <div>
+            <dt>Work</dt>
+            <dd>{{ selectedRow.agents }} agents · {{ selectedRow.jobs }} jobs</dd>
+          </div>
+          <div v-if="selectedRow.gpu">
+            <dt>GPU</dt>
+            <dd>{{ selectedRow.gpu }}</dd>
+          </div>
+          <div v-if="selectedRow.version">
+            <dt>Version</dt>
+            <dd class="mono">v{{ selectedRow.version }}</dd>
+          </div>
+        </dl>
+
+        <div v-if="selectedRow.toolchains.length > 0" class="fleet-detail__chips">
+          <span class="fleet-detail__chips-label">Toolchains</span>
+          <div>
+            <span v-for="t in selectedRow.toolchains" :key="t" class="ae-pill mono">{{ t }}</span>
+          </div>
+        </div>
+
+        <div v-if="selectedRow.strictMode || selectedRow.directSsh" class="fleet-detail__flags">
+          <span v-if="selectedRow.strictMode" class="ae-pill ae-pill--amber">Strict mode</span>
+          <span v-if="selectedRow.directSsh" class="ae-pill ae-pill--rose">Direct SSH opt-in</span>
+        </div>
+
+        <div class="fleet-detail__actions">
+          <button type="button" class="ae-btn ae-btn--primary ae-btn--sm" @click="inspectFleetRow(selectedRow)">
+            {{ selectedRow.infra && getStationSetupState(selectedRow.infra) === 'failed' ? 'Fix & retry' : 'Settings' }}
+          </button>
           <button
-            v-if="localPcInfra"
+            v-if="selectedRow.infra"
             type="button"
             class="ae-btn ae-btn--ghost ae-btn--sm"
-            @click="openInfraInspector(localPcInfra)"
+            :disabled="busyInfraId === selectedRow.infra.id"
+            @click="probeInfra(selectedRow.infra.id)"
           >
-            Inspect
+            {{ busyInfraId === selectedRow.infra.id ? '…' : 'Probe' }}
           </button>
           <button
+            v-if="selectedRow.isSelf && !isAndroid"
             type="button"
-            class="ae-btn ae-btn--sm"
-            :class="isLocalMachineHosted ? 'ae-btn--ghost' : 'ae-btn--primary'"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
             @click="showHostMachineModal = true"
           >
-            {{ isLocalMachineHosted ? 'Hosting Settings' : 'Host This Machine' }}
+            {{ isLocalMachineHosted ? 'Hosting' : 'Start hosting' }}
           </button>
         </div>
-      </div>
 
-      <div class="device-grid">
-        <div
-          v-for="sub in localMachineSubHosts"
-          :key="sub.id"
-          class="ae-card device-card local-subhost-card"
-          @click="localPcInfra ? openInfraInspector(localPcInfra) : (showHostMachineModal = true)"
-        >
-          <div class="device-top">
-            <div class="local-subhost-title">
-              <svg
-                v-if="sub.osKind === 'wsl' || sub.osKind === 'linux'"
-                class="local-subhost-icon"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                aria-hidden="true"
-              >
-                <rect x="3" y="4" width="18" height="16" rx="2.5" />
-                <path d="M7 9l3 3-3 3" stroke-linecap="round" stroke-linejoin="round" />
-                <path d="M13 15h4" stroke-linecap="round" />
-              </svg>
-              <svg
-                v-else-if="sub.osKind === 'windows'"
-                class="local-subhost-icon"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                aria-hidden="true"
-              >
-                <rect x="3.5" y="3.5" width="7.5" height="7.5" rx="1" />
-                <rect x="13" y="3.5" width="7.5" height="7.5" rx="1" />
-                <rect x="3.5" y="13" width="7.5" height="7.5" rx="1" />
-                <rect x="13" y="13" width="7.5" height="7.5" rx="1" />
-              </svg>
-              <svg
-                v-else
-                class="local-subhost-icon"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                aria-hidden="true"
-              >
-                <rect x="3" y="4" width="18" height="12" rx="2" />
-                <path d="M8 20h8M12 16v4" stroke-linecap="round" />
-              </svg>
-              <div>
-                <div class="device-name">{{ sub.name }}</div>
-                <div class="muted" style="font-size: 11px">{{ sub.subtitle }}</div>
-              </div>
-            </div>
-            <span class="ae-pill" :class="sub.badgeClass" style="font-size: 10.5px">
-              {{ sub.badge }}
-            </span>
-          </div>
-
-          <div style="display: flex; flex-wrap: wrap; gap: 5px">
-            <span v-for="t in sub.tags" :key="t" class="ae-pill mono" style="font-size: 10.5px">
-              {{ t }}
-            </span>
-          </div>
-
-          <div class="muted" style="font-size: 11.5px">{{ sub.detail }}</div>
-        </div>
-      </div>
-
-      <div style="margin-top: 10px">
+        <!-- Offload policy lives on the machine it governs, not in a page-level panel. -->
         <AeComputePolicyPanel
-          infra-id="local-pc"
-          infra-name="This Machine"
-          :is-local="true"
-          :initial-policy="app.localInfra?.config?.compute_policy ?? null"
+          v-if="selectedRow.infra || selectedRow.isSelf"
+          :key="selectedRow.key"
+          :infra-id="selectedRow.isSelf ? 'local-pc' : (selectedRow.infra?.id ?? '')"
+          :infra-name="selectedRow.name"
+          :is-local="selectedRow.isSelf"
+          :initial-policy="
+            selectedRow.isSelf
+              ? (app.localInfra?.config?.compute_policy ?? null)
+              : (selectedRow.infra?.compute_policy ?? null)
+          "
           @updated="onLocalComputePolicyUpdated"
         />
-      </div>
-
-      <div
-        v-if="isLocalMachineHosted && (app.localInfra?.endpoints?.length ?? 0) > 0"
-        class="local-infra-endpoints"
-        style="margin-top: 8px"
-      >
-        <span
-          v-for="ep in (app.localInfra?.endpoints ?? []).slice(0, 4)"
-          :key="ep.url"
-          class="ae-pill mono"
-          style="font-size: 11px"
-        >
-          {{ ep.kind }}: {{ ep.url }}
-        </span>
-      </div>
-    </section>
+      </aside>
+    </div>
 
     <!-- Host This Machine Modal (Desktop only — teleported real modal overlay, simplified) -->
     <Teleport to="body">
@@ -3177,437 +3984,6 @@ onUnmounted(() => {
         </div>
       </div>
     </Teleport>
-
-    <!-- Direct Machines (Static OS Hosts) -->
-    <section class="infra-section">
-      <div class="section-head-row">
-        <div>
-          <div class="section-label" style="margin-bottom: 2px">
-            Direct Machines ({{ directMachineInfras.length }})
-          </div>
-          <div class="section-sublabel">
-            Static OS hosts — agents run directly on the machine filesystem
-            <template v-if="app.localInfra?.peer_listener_active">
-              · Sharing this machine on {{ app.localInfra.peer_listener_urls?.length ?? 1 }} route(s)
-            </template>
-          </div>
-        </div>
-        <button
-          v-if="app.cloudSession"
-          type="button"
-          class="ae-btn ae-btn--ghost ae-btn--sm"
-          :disabled="syncingDirectMachines"
-          title="Sync Direct Machines across your signed-in Mac & PC devices"
-          @click="syncDirectMachinesNow"
-        >
-          {{ syncingDirectMachines ? 'Syncing…' : 'Sync Machines' }}
-        </button>
-      </div>
-      <div v-if="directMachineInfras.length === 0" class="ae-card empty-infra-hint">
-        <div class="muted" style="font-size: 12.5px">
-          No remote Direct Machines connected yet. Click
-          <strong>+ Add Machine</strong> to pair a Linux server, workstation, or VPS over SSH.
-        </div>
-      </div>
-      <div v-else class="device-grid">
-        <div
-          v-for="inf in directMachineInfras"
-          :key="inf.id"
-          class="ae-card device-card"
-          @click="openInfraInspector(inf)"
-          @contextmenu="openInfraCardContextMenu($event, inf)"
-        >
-          <div class="device-top">
-            <div class="device-name">{{ inf.name }}</div>
-            <span
-              v-if="getStationSetupState(inf) === 'installing'"
-              class="ae-pill ae-pill--cyan station-pill--installing"
-            >
-              <span class="station-pulse-dot" />
-              Installing…
-            </span>
-            <span
-              v-else-if="getStationSetupState(inf) === 'failed'"
-              class="ae-pill ae-pill--rose"
-            >
-              Setup Failed
-            </span>
-            <span
-              v-else-if="isUnopenedPcStation(inf)"
-              class="ae-pill station-pill--muted"
-            >
-              Not hosted / Offline
-            </span>
-            <AeStatusBadge v-else :value="inf.health" variant="health" />
-          </div>
-          <div style="display: flex; flex-wrap: wrap; gap: 5px">
-            <span class="ae-pill ae-pill--cyan">{{ modeLabel(inf) }}</span>
-            <span
-              v-if="getDaemonEndpoints(inf).length > 0"
-              class="ae-pill ae-pill--emerald"
-            >
-              Core Daemon
-            </span>
-            <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
-              Strict Mode
-            </span>
-            <span
-              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
-              class="ae-pill ae-pill--rose"
-            >
-              Agents Cut Off
-            </span>
-            <span
-              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
-              class="ae-pill ae-pill--cyan"
-            >
-              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
-            </span>
-            <span
-              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
-              class="ae-pill ae-pill--amber"
-            >
-              Finishing Builds
-            </span>
-            <span
-              v-if="inf.compute_policy?.allow_direct_ssh"
-              class="ae-pill ae-pill--rose"
-            >
-              Direct SSH Opt-In
-            </span>
-            <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
-            <span
-              v-for="drv in inf.drivers"
-              :key="drv"
-              class="ae-pill mono"
-            >
-              {{ drv }}
-            </span>
-          </div>
-          <div
-            v-if="isUnopenedPcStation(inf)"
-            class="unopened-station-hint"
-          >
-            Open MetroDeck on this PC and click <strong>Host This Machine</strong> to make it reachable.
-          </div>
-          <div
-            v-else-if="getStationSetupState(inf) === 'failed' && getStationSetupError(inf)"
-            class="setup-failed-hint mono"
-          >
-            {{ getStationSetupError(inf) }}
-          </div>
-          <div class="muted mono" style="font-size: 11.5px; word-break: break-all">
-            {{ app.infraLiveEndpoints[inf.id]?.online ? app.infraLiveEndpoints[inf.id].url : inf.endpoint }}
-          </div>
-          <div class="device-foot" @click.stop>
-            <span
-              class="mono"
-              :title="describeAllocationMode(inf.allocation_mode)"
-              style="cursor: help"
-            >
-              {{ inf.version ? `v${inf.version}` : inf.allocation_mode }}
-            </span>
-            <div style="display: flex; gap: 6px">
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                :disabled="busyInfraId === inf.id"
-                @click="probeInfra(inf.id)"
-              >
-                {{ busyInfraId === inf.id ? '…' : 'Probe' }}
-              </button>
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="openInfraInspector(inf)"
-              >
-                {{ getStationSetupState(inf) === 'failed' ? 'Fix & Retry' : 'Configure' }}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- VM Orchestrators (Hypervisors & Cloud Provisioners) -->
-    <section class="infra-section">
-      <div class="section-head-row">
-        <div>
-          <div class="section-label" style="margin-bottom: 2px">
-            VM Orchestrators ({{ vmOrchestratorInfras.length }})
-          </div>
-          <div class="section-sublabel">
-            Hypervisors &amp; provisioners — negotiate isolated VMs per project or session
-          </div>
-        </div>
-        <button
-          type="button"
-          class="ae-btn ae-btn--ghost ae-btn--sm"
-          @click="openAddOrchestratorWizard"
-        >
-          + Add Orchestrator
-        </button>
-      </div>
-      <div v-if="vmOrchestratorInfras.length === 0" class="ae-card empty-infra-hint">
-        <div class="muted" style="font-size: 12.5px">
-          No VM orchestrators configured yet. Connect <strong>Proxmox VE</strong>, <strong>Docker / Podman</strong>, or a <strong>Cloud VM</strong> provider to negotiate dedicated isolated VMs when spawning agents.
-        </div>
-      </div>
-      <div v-else class="device-grid">
-        <div
-          v-for="inf in vmOrchestratorInfras"
-          :key="inf.id"
-          class="ae-card device-card"
-          @click="openInfraInspector(inf)"
-          @contextmenu="openInfraCardContextMenu($event, inf)"
-        >
-          <div class="device-top">
-            <div class="device-name">{{ inf.name }}</div>
-            <span
-              v-if="getStationSetupState(inf) === 'installing'"
-              class="ae-pill ae-pill--cyan station-pill--installing"
-            >
-              <span class="station-pulse-dot" />
-              Installing…
-            </span>
-            <span
-              v-else-if="getStationSetupState(inf) === 'failed'"
-              class="ae-pill ae-pill--rose"
-            >
-              Setup Failed
-            </span>
-            <AeStatusBadge v-else :value="inf.health" variant="health" />
-          </div>
-          <div style="display: flex; flex-wrap: wrap; gap: 5px">
-            <span class="ae-pill ae-pill--amber">{{ modeLabel(inf) }}</span>
-            <span
-              v-if="getDaemonEndpoints(inf).length > 0"
-              class="ae-pill ae-pill--emerald"
-            >
-              Core Daemon
-            </span>
-            <span v-if="getStationStrictMode(inf)" class="ae-pill ae-pill--amber">
-              Strict Mode
-            </span>
-            <span
-              v-if="inf.compute_policy?.kill_switch_engaged || inf.compute_policy?.compute_mode === 'paused'"
-              class="ae-pill ae-pill--rose"
-            >
-              Agents Cut Off
-            </span>
-            <span
-              v-else-if="inf.compute_policy?.compute_mode === 'idle_only'"
-              class="ae-pill ae-pill--cyan"
-            >
-              {{ inf.compute_policy.owner_present ? 'Owner Active' : 'When Away' }}
-            </span>
-            <span
-              v-else-if="inf.compute_policy?.compute_mode === 'draining'"
-              class="ae-pill ae-pill--amber"
-            >
-              Finishing Builds
-            </span>
-            <span
-              v-if="inf.compute_policy?.allow_direct_ssh"
-              class="ae-pill ae-pill--rose"
-            >
-              Direct SSH Opt-In
-            </span>
-            <span class="ae-pill">{{ authLabel(inf.auth_mode) }}</span>
-            <span
-              v-for="drv in inf.drivers"
-              :key="drv"
-              class="ae-pill mono"
-            >
-              {{ drv }}
-            </span>
-          </div>
-          <div
-            v-if="getStationSetupState(inf) === 'failed' && getStationSetupError(inf)"
-            class="setup-failed-hint mono"
-          >
-            {{ getStationSetupError(inf) }}
-          </div>
-          <div class="muted mono" style="font-size: 11.5px; word-break: break-all">
-            {{ app.infraLiveEndpoints[inf.id]?.online ? app.infraLiveEndpoints[inf.id].url : inf.endpoint }}
-          </div>
-          <div class="device-foot" @click.stop>
-            <span
-              class="mono"
-              :title="describeAllocationMode(inf.allocation_mode)"
-              style="cursor: help"
-            >
-              {{ inf.version ? `v${inf.version} · ${inf.allocation_mode}` : inf.allocation_mode }}
-            </span>
-            <div style="display: flex; gap: 6px">
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                :disabled="busyInfraId === inf.id"
-                @click="probeInfra(inf.id)"
-              >
-                {{ busyInfraId === inf.id ? '…' : 'Probe' }}
-              </button>
-              <button
-                type="button"
-                class="ae-btn ae-btn--ghost ae-btn--sm"
-                @click="openInfraInspector(inf)"
-              >
-                {{ getStationSetupState(inf) === 'failed' ? 'Fix & Retry' : 'Configure' }}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Optional test telemetry tools (hidden by default) -->
-    <div v-if="showSimTools" class="sim-bar">
-      <span class="muted" style="font-size: 12px">Simulate:</span>
-      <button type="button" class="ae-btn ae-btn--sm" :disabled="busySample" @click="seedSampleCloudNode">
-        + Cloud VM (DO)
-      </button>
-      <button type="button" class="ae-btn ae-btn--sm ae-btn--warning" :disabled="busySample" @click="triggerUps('ob')">
-        UPS On-Battery
-      </button>
-      <button type="button" class="ae-btn ae-btn--sm ae-btn--danger" :disabled="busySample" @click="triggerUps('ob_lb')">
-        UPS Low Battery
-      </button>
-      <button type="button" class="ae-btn ae-btn--sm ae-btn--success" :disabled="busySample" @click="triggerUps('ol')">
-        UPS Online
-      </button>
-    </div>
-
-    <!-- Compute Hosts & Cloud VMs running lock-ai -->
-    <section v-if="showHosts && app.hosts.length > 0" class="infra-section">
-      <div class="section-label">Compute Hosts &amp; Cloud VMs</div>
-      <div class="device-grid">
-        <button
-          v-for="h in app.hosts"
-          :key="h.id"
-          type="button"
-          class="ae-card device-card"
-          @click="inspectingHostId = h.id"
-        >
-          <div class="device-top">
-            <div class="device-name">{{ h.name }}</div>
-            <span
-              class="ae-pill"
-              :class="
-                app.hostStatuses[h.id]?.lockai_healthy === true
-                  ? 'ae-pill--emerald'
-                  : app.hostStatuses[h.id]?.lockai_healthy === false
-                    ? 'ae-pill--amber'
-                    : 'ae-pill--cyan'
-              "
-            >
-              {{
-                app.hostStatuses[h.id]?.lockai_healthy === true
-                  ? 'Healthy'
-                  : app.hostStatuses[h.id]?.lockai_healthy === false
-                    ? 'Offline'
-                    : providerLabel(h.provider)
-              }}
-            </span>
-          </div>
-
-          <div class="muted" style="font-size: 12px">
-            {{ providerLabel(h.provider) }} · <span class="mono">{{ h.default_driver }}</span> ·
-            {{ agentCountForHost(h.id) }} agents
-          </div>
-
-          <div class="device-foot">
-            <span class="mono" style="text-transform: none">{{ h.lockai_endpoint.replace(/^https?:\/\//, '') }}</span>
-            <span class="details-cue">Manage →</span>
-          </div>
-        </button>
-      </div>
-    </section>
-
-    <!-- Monitored Nodes & Power Protection -->
-    <section v-if="visibleNodes.length > 0" class="infra-section">
-      <div class="section-label">Monitored Nodes &amp; Power</div>
-      <div class="device-grid">
-        <button
-          v-for="node in visibleNodes"
-          :key="node.node_id"
-          type="button"
-          class="ae-card device-card"
-          :class="{
-            'ae-card--rail-warning': node.health === 'warning',
-            'ae-card--rail-critical': node.health === 'critical',
-          }"
-          @click="inspectingNodeId = node.node_id"
-        >
-          <div class="device-top">
-            <div class="device-name">{{ node.name }}</div>
-            <AeStatusBadge :value="node.health" variant="health" />
-          </div>
-
-          <template v-if="node.ups">
-            <div class="device-metrics">
-              <div class="metric-row">
-                <span class="muted">Battery</span>
-                <span class="mono">{{ node.ups.battery_charge_pct?.toFixed(0) ?? '—' }}% · {{ formatRuntime(node.ups.battery_runtime_sec) }}</span>
-              </div>
-              <div class="ae-meter">
-                <div
-                  class="ae-meter__fill"
-                  :class="
-                    (node.ups.battery_charge_pct ?? 100) <= 25
-                      ? 'ae-meter__fill--rose'
-                      : node.ups.status.toUpperCase().includes('OB')
-                        ? 'ae-meter__fill--amber'
-                        : 'ae-meter__fill--emerald'
-                  "
-                  :style="{ width: `${Math.min(100, node.ups.battery_charge_pct ?? 0)}%` }"
-                />
-              </div>
-            </div>
-            <div class="device-foot">
-              <span>{{ node.ups.status.toUpperCase().includes('OB') ? 'On Battery' : 'AC Power' }}</span>
-              <span class="details-cue">Details →</span>
-            </div>
-          </template>
-
-          <template v-else-if="node.compute">
-            <div class="device-metrics">
-              <div class="metric-row">
-                <span class="muted">CPU</span>
-                <span class="mono">{{ node.compute.cpu_usage_pct?.toFixed(0) ?? '—' }}%</span>
-              </div>
-              <div class="ae-meter">
-                <div
-                  class="ae-meter__fill"
-                  :style="{ width: `${Math.min(100, node.compute.cpu_usage_pct ?? 0)}%` }"
-                />
-              </div>
-              <div class="metric-row" style="margin-top: 4px">
-                <span class="muted">Memory</span>
-                <span class="mono">{{ ramPct(node) }}%</span>
-              </div>
-              <div class="ae-meter">
-                <div class="ae-meter__fill ae-meter__fill--emerald" :style="{ width: `${ramPct(node)}%` }" />
-              </div>
-            </div>
-            <div class="device-foot">
-              <span>{{ formatKind(node.kind).replace(/_/g, ' ') }}</span>
-              <span class="details-cue">Details →</span>
-            </div>
-          </template>
-        </button>
-      </div>
-    </section>
-
-    <div v-if="app.hosts.length === 0 && app.infraNodes.length === 0" class="ae-empty">
-      Connect a cloud VM (DigitalOcean, Hetzner, AWS), Proxmox server, or local machine to host
-      <span class="mono">lock-ai</span> and monitor telemetry.
-      <div style="margin-top: 12px">
-        <button type="button" class="ae-btn ae-btn--primary" @click="showAddHost = true">
-          + Add Host / VM
-        </button>
-      </div>
-    </div>
 
     <!-- Host Management Drawer (Click any Compute Host / Cloud VM) -->
     <Teleport to="body">
@@ -6221,53 +6597,677 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/* ---------------------------------------------------------------------------
+ * Fleet Console
+ * One faceted list + sticky detail pane. Status is never carried by colour
+ * alone — every state chip pairs a dot with its label, because the accent
+ * indigo and the cyan in the token set sit only ~14 ΔE apart to normal vision.
+ * ------------------------------------------------------------------------ */
+
+.infra-view {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.fleet-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.fleet-head__title {
+  min-width: 0;
+}
+
+.fleet-head__sub {
+  margin: 4px 0 0;
+  font-size: var(--ae-text-sm);
+  color: var(--ae-text-muted);
+  line-height: 1.45;
+}
+
+.fleet-head__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fleet-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  min-width: 250px;
+  padding: 0 10px;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-surface);
+  color: var(--ae-text-muted);
+}
+
+.fleet-search:focus-within {
+  border-color: var(--ae-border-focus);
+}
+
+.fleet-search svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.fleet-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: none;
+  outline: none;
+  font: inherit;
+  font-size: var(--ae-text-sm);
+  color: var(--ae-text-primary);
+}
+
+.fleet-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  gap: 10px;
+}
+
+.fleet-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 11px 13px;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-md);
+  background: var(--ae-bg-surface);
+  box-shadow: var(--ae-shadow-card);
+  text-align: left;
+  font: inherit;
+  color: inherit;
+}
+
+.fleet-stat--button {
+  cursor: pointer;
+  transition:
+    border-color var(--ae-duration-fast) var(--ae-ease-standard),
+    background-color var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.fleet-stat--button:hover {
+  background: var(--ae-bg-surface-hover);
+  border-color: var(--ae-border-strong);
+}
+
+.fleet-stat--active {
+  border-color: var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+}
+
+.fleet-stat__label {
+  font-size: var(--ae-text-2xs);
+  font-weight: 550;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ae-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fleet-stat__value {
+  font-size: 1.3125rem;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  color: var(--ae-text-primary);
+}
+
+.fleet-stat__value--emerald {
+  color: var(--ae-emerald-fg);
+}
+
+.fleet-stat__value--amber {
+  color: var(--ae-amber-fg);
+}
+
+.fleet-stat__unit {
+  margin-left: 3px;
+  font-size: var(--ae-text-sm);
+  font-weight: 500;
+  color: var(--ae-text-muted);
+}
+
+.fleet-stat__hint {
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-muted);
+  line-height: 1.35;
+}
+
+.fleet-body {
+  display: grid;
+  grid-template-columns: 186px minmax(0, 1fr) 328px;
+  gap: 18px;
+  align-items: start;
+}
+
+.fleet-rail {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fleet-rail__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--ae-radius-sm);
+  background: none;
+  font: inherit;
+  font-size: var(--ae-text-sm);
+  color: var(--ae-text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.fleet-rail__item:hover {
+  background: var(--ae-bg-hover);
+  color: var(--ae-text-primary);
+}
+
+.fleet-rail__item--active {
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-text-primary);
+  font-weight: 600;
+}
+
+.fleet-rail__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fleet-rail__count {
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-muted);
+}
+
+.fleet-rail__item--active .fleet-rail__count {
+  color: var(--ae-accent-primary);
+}
+
+.fleet-list {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+.fleet-group__label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: var(--ae-text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ae-text-muted);
+}
+
+.fleet-group__label span {
+  padding: 1px 6px;
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-bg-sunken);
+  letter-spacing: 0;
+}
+
+.fleet-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-md);
+  background: var(--ae-bg-surface);
+  overflow: hidden;
+}
+
+.fleet-rows > li + li {
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.fleet-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 152px) 118px minmax(0, 116px) 26px 16px;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.fleet-row:hover {
+  background: var(--ae-bg-hover);
+}
+
+.fleet-row--selected {
+  background: var(--ae-accent-primary-soft);
+  box-shadow: inset 2px 0 0 var(--ae-accent-primary);
+}
+
+.fleet-row--dim .fleet-row__identity {
+  opacity: 0.62;
+}
+
+.fleet-row__identity {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.fleet-row__name {
+  font-size: var(--ae-text-sm);
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fleet-row__address {
+  font-size: var(--ae-text-2xs);
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fleet-row__state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.fleet-row__availability {
+  font-size: var(--ae-text-2xs);
+  color: var(--ae-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.fleet-row__availability--emerald { color: var(--ae-emerald-fg); }
+.fleet-row__availability--amber { color: var(--ae-amber-fg); }
+.fleet-row__availability--rose { color: var(--ae-rose-fg); }
+
+.fleet-row__cpu {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fleet-row__mem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.fleet-row__readout {
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-secondary);
+  white-space: nowrap;
+}
+
+.fleet-row__bar {
+  display: block;
+  height: 4px;
+  flex: 1;
+  min-width: 36px;
+}
+
+.fleet-row__bar .ae-meter__fill {
+  display: block;
+}
+
+.fleet-row__work {
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-secondary);
+  text-align: right;
+}
+
+.fleet-row__chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--ae-text-muted);
+  opacity: 0;
+  transition: opacity var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.fleet-row:hover .fleet-row__chevron,
+.fleet-row--selected .fleet-row__chevron {
+  opacity: 1;
+}
+
+.fleet-row__note {
+  margin: 0;
+  padding: 0 14px 10px;
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-muted);
+  line-height: 1.45;
+}
+
+.fleet-spark {
+  flex: none;
+  overflow: visible;
+  color: var(--ae-emerald-fg);
+}
+
+.fleet-spark--emerald { color: var(--ae-emerald-fg); }
+.fleet-spark--amber { color: var(--ae-amber-fg); }
+.fleet-spark--rose { color: var(--ae-rose-fg); }
+
+.fleet-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px 2px 7px;
+  border: 1px solid var(--ae-slate-border);
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-slate-bg);
+  color: var(--ae-slate-fg);
+  font-size: var(--ae-text-2xs);
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.fleet-chip--emerald {
+  color: var(--ae-emerald-fg);
+  background: var(--ae-emerald-bg);
+  border-color: var(--ae-emerald-border);
+}
+
+.fleet-chip--amber {
+  color: var(--ae-amber-fg);
+  background: var(--ae-amber-bg);
+  border-color: var(--ae-amber-border);
+}
+
+.fleet-chip--rose {
+  color: var(--ae-rose-fg);
+  background: var(--ae-rose-bg);
+  border-color: var(--ae-rose-border);
+}
+
+.fleet-chip--cyan {
+  color: var(--ae-cyan-fg);
+  background: var(--ae-cyan-bg);
+  border-color: var(--ae-cyan-border);
+}
+
+.fleet-chip--muted {
+  color: var(--ae-text-muted);
+  background: var(--ae-bg-sunken);
+  border-color: var(--ae-border-subtle);
+}
+
+.fleet-dot {
+  position: relative;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--ae-radius-full);
+  background: currentColor;
+}
+
+.fleet-dot--live::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: var(--ae-radius-full);
+  border: 1px solid currentColor;
+  opacity: 0.45;
+  animation: fleet-dot-ring 2.4s var(--ae-ease-out-expo) infinite;
+}
+
+@keyframes fleet-dot-ring {
+  0% { transform: scale(0.6); opacity: 0.5; }
+  70% { transform: scale(1.25); opacity: 0; }
+  100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fleet-dot--live::after {
+    animation: none;
+    opacity: 0.3;
+  }
+}
+
+.fleet-detail {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 15px;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-md);
+  background: var(--ae-bg-surface);
+  box-shadow: var(--ae-shadow-card);
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+}
+
+.fleet-detail__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.fleet-detail__id {
+  flex: 1;
+  min-width: 0;
+}
+
+.fleet-detail__name {
+  margin: 0;
+  font-size: var(--ae-text-base);
+  font-weight: 650;
+  color: var(--ae-text-primary);
+  word-break: break-word;
+}
+
+.fleet-detail__role {
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-muted);
+}
+
+.fleet-detail__note {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-secondary);
+  line-height: 1.5;
+}
+
+.fleet-detail__meters {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.fleet-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.fleet-meter__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fleet-meter__label {
+  font-size: var(--ae-text-2xs);
+  font-weight: 550;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ae-text-muted);
+}
+
+.fleet-meter__readout {
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-secondary);
+}
+
+.fleet-detail__facts {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.fleet-detail__facts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--ae-border-subtle);
+}
+
+.fleet-detail__facts dt {
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-muted);
+  white-space: nowrap;
+}
+
+.fleet-detail__facts dd {
+  margin: 0;
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-primary);
+  text-align: right;
+  word-break: break-all;
+  text-transform: capitalize;
+}
+
+.fleet-detail__facts dd.mono {
+  text-transform: none;
+}
+
+.fleet-detail__chips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fleet-detail__chips-label {
+  font-size: var(--ae-text-2xs);
+  font-weight: 550;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ae-text-muted);
+}
+
+.fleet-detail__chips > div,
+.fleet-detail__flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.fleet-detail__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 1280px) {
+  .fleet-body {
+    grid-template-columns: 172px minmax(0, 1fr);
+  }
+
+  .fleet-detail {
+    grid-column: 1 / -1;
+    position: static;
+    max-height: none;
+  }
+}
+
+@media (max-width: 820px) {
+  .fleet-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fleet-head__actions {
+    width: 100%;
+  }
+
+  .fleet-search {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .fleet-rail {
+    position: static;
+    flex-direction: row;
+    gap: 4px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
+  .fleet-rail__item {
+    white-space: nowrap;
+  }
+
+  .fleet-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'identity state'
+      'cpu mem';
+    row-gap: 9px;
+  }
+
+  .fleet-row__identity { grid-area: identity; }
+  .fleet-row__state { grid-area: state; align-items: flex-end; }
+  .fleet-row__cpu { grid-area: cpu; }
+  .fleet-row__mem { grid-area: mem; }
+
+  .fleet-row__work,
+  .fleet-row__chevron {
+    display: none;
+  }
+}
+
 .infra-view {
   display: flex;
   flex-direction: column;
   gap: 18px;
-}
-
-.view-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.head-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.infra-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.section-head-row {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.section-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ae-text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-
-.section-sublabel {
-  font-size: 12px;
-  color: var(--ae-text-muted);
-  line-height: 1.35;
 }
 
 .sim-bar {
@@ -6279,67 +7279,6 @@ onUnmounted(() => {
   border-radius: 6px;
   background: var(--ae-bg-surface);
   border: 1px solid var(--ae-border-subtle);
-}
-
-.device-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr));
-  gap: 14px;
-}
-
-.device-card {
-  text-align: left;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.device-card:hover {
-  border-color: var(--ae-accent-border);
-  background: var(--ae-bg-elevated);
-}
-
-.device-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.device-name {
-  font-size: 14.5px;
-  font-weight: 600;
-  color: var(--ae-text-primary);
-}
-
-.device-metrics {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.metric-row {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-}
-
-.device-foot {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding-top: 8px;
-  border-top: 1px solid var(--ae-border-subtle);
-  font-size: 11.5px;
-  color: var(--ae-text-muted);
-  text-transform: capitalize;
-}
-
-.details-cue {
-  color: var(--ae-accent-primary);
-  font-weight: 600;
-  text-transform: none;
 }
 
 .drawer-scrim {
@@ -6364,19 +7303,6 @@ onUnmounted(() => {
 }
 
 @media (max-width: 820px) {
-  .infra-desktop-only {
-    display: none !important;
-  }
-
-  .view-head {
-    gap: 8px;
-  }
-
-  .head-controls {
-    width: 100%;
-    justify-content: space-between;
-    gap: 6px;
-  }
 
   .drawer-head {
     padding: 12px 14px;
@@ -6384,8 +7310,7 @@ onUnmounted(() => {
 
   .drawer-body {
     padding: 12px 14px;
-  }
-}
+  }}
 
 .drawer-head {
   padding: 16px 18px;
@@ -6462,8 +7387,7 @@ onUnmounted(() => {
 @media (max-width: 560px) {
   .detail-grid {
     grid-template-columns: 1fr;
-  }
-}
+  }}
 
 .detail-stat {
   display: flex;
@@ -6515,13 +7439,6 @@ onUnmounted(() => {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
-}
-
-.local-infra-endpoints {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 4px;
 }
 
 .endpoint-chip {
@@ -6806,8 +7723,7 @@ onUnmounted(() => {
   .ae-segmented {
     flex-wrap: wrap;
     max-width: 100%;
-  }
-}
+  }}
 
 .cred-alt-btn {
   display: flex;
@@ -7206,17 +8122,6 @@ onUnmounted(() => {
   color: var(--ae-text-secondary);
 }
 
-.setup-failed-hint {
-  padding: 6px 9px;
-  border-radius: var(--ae-radius-xs, 6px);
-  background: var(--ae-rose-bg);
-  border: 1px solid var(--ae-rose-border);
-  color: var(--ae-rose-fg);
-  font-size: 11px;
-  line-height: 1.35;
-  word-break: break-word;
-}
-
 .setup-state-card {
   padding: 11px 12px;
   border-radius: var(--ae-radius-sm, 8px);
@@ -7394,8 +8299,7 @@ onUnmounted(() => {
 @media (max-width: 560px) {
   .simple-choice-grid {
     grid-template-columns: 1fr;
-  }
-}
+  }}
 
 .simple-choice-btn {
   display: flex;
@@ -7461,56 +8365,6 @@ onUnmounted(() => {
   overflow-x: auto;
   white-space: nowrap;
   color: var(--ae-text-primary);
-}
-
-.this-machine-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
-}
-
-.this-machine-head__left,
-.this-machine-head__right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.local-subhost-card {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.local-subhost-title {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-
-.local-subhost-icon {
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  color: var(--ae-accent-primary);
-}
-
-.host-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  display: inline-block;
-  margin-right: 6px;
-}
-
-.host-status-dot--on {
-  background: #10b981;
-  box-shadow: 0 0 6px rgba(16, 185, 129, 0.7);
 }
 
 .local-host-modal {
@@ -7651,5 +8505,4 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-</style>
+}</style>
