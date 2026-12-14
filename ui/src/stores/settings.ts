@@ -10,6 +10,7 @@ import {
   type FileOpenEditorId,
 } from '@/utils/editorLinks';
 import { resolvePersistedCollabEndpointMode } from '@/utils/collabReconcile';
+import { normalizeServerUrl } from '@/utils/serverUrl';
 import {
   clampNotificationVolume,
   DEFAULT_NOTIFICATION_CHIME,
@@ -462,7 +463,7 @@ function loadInitialSettings(): PersistedSettings {
       ...defaults,
       ...parsed,
       schemaVersion: SETTINGS_SCHEMA_VERSION,
-      serverUrl: parsed.serverUrl?.trim() || defaults.serverUrl,
+      serverUrl: normalizeServerUrl(parsed.serverUrl, defaults.serverUrl),
       clientId: parsed.clientId?.trim() || defaults.clientId,
       theme: resolvedTheme,
       themePreference: pref,
@@ -933,7 +934,7 @@ export const useSettingsStore = defineStore('settings', () => {
   }
 
   function setServerUrl(url: string) {
-    serverUrl.value = url.trim().replace(/\/+$/, '') || 'http://127.0.0.1:8420';
+    serverUrl.value = normalizeServerUrl(url);
   }
 
   function arraysEqual(a: string[], b: string[]): boolean {
