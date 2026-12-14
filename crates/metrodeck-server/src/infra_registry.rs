@@ -530,11 +530,9 @@ fn state_tls_enabled(state: &AppState) -> bool {
 }
 
 pub(crate) fn is_tailscale_cgnat_ipv4(ip: &str) -> bool {
-    let Ok(v4) = ip.trim().parse::<std::net::Ipv4Addr>() else {
-        return false;
-    };
-    let [a, b, _, _] = v4.octets();
-    a == 100 && (64..=127).contains(&b) && ip.trim() != "100.100.100.200"
+    ip.trim().parse::<std::net::Ipv4Addr>().is_ok_and(|v4| {
+        crate::net_routes::in_cgnat(v4) && !crate::net_security::is_metadata_or_special_v4(v4)
+    })
 }
 
 fn is_macos_ignored_interface(iface: &str) -> bool {
@@ -1330,28 +1328,9 @@ fn is_loopback_bind_addr_str(bind_addr: &str) -> bool {
     is_loopback_host_str(&host.to_ascii_lowercase())
 }
 
+/// Encrypted kind of route (HTTPS / mesh), for choosing which own address to advertise first.
 fn is_oidc_safe_endpoint_url(raw: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
-        return false;
-    };
-    if parsed.scheme() == "https" {
-        return true;
-    }
-    if parsed.scheme() != "http" {
-        return false;
-    }
-    let host = parsed
-        .host_str()
-        .unwrap_or("")
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host.ends_with(".ts.net") {
-        return true;
-    }
-    host.parse::<std::net::Ipv4Addr>()
-        .is_ok_and(|ip| is_tailscale_cgnat_ipv4(&ip.to_string()))
+    crate::net_routes::is_encrypted_route_hint(raw)
 }
 
 fn merge_explicit_self_daemon_endpoints(
@@ -2256,16 +2235,7 @@ fn is_loopback_host_str(host_lower: &str) -> bool {
 }
 
 fn is_tailscale_or_netbird_host_str(host_lower: &str) -> bool {
-    if host_lower.ends_with(".ts.net") || host_lower.contains(".netbird.") {
-        return true;
-    }
-    if let Ok(std::net::IpAddr::V4(v4)) = host_lower.parse::<std::net::IpAddr>() {
-        if !crate::net_security::is_metadata_or_special_v4(v4) {
-            let [a, b, ..] = v4.octets();
-            return a == 100 && (64..=127).contains(&b);
-        }
-    }
-    false
+    crate::net_routes::looks_like_mesh_host(host_lower)
 }
 
 fn is_private_lan_or_mesh_host_str(host_lower: &str) -> bool {

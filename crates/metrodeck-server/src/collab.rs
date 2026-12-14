@@ -308,7 +308,7 @@ fn validate_collab_relay_url(raw: &str) -> Result<String, String> {
     }
     let is_local_private_or_tailscale = bare_host == "localhost"
         || bare_host.ends_with(".localhost")
-        || bare_host.ends_with(".ts.net")
+        || crate::net_routes::looks_like_mesh_host(&bare_host)
         || bare_host.ends_with(".local")
         || parsed_ip.is_some_and(crate::net_security::is_private_or_loopback_ip);
     if !is_local_private_or_tailscale && matches!(parsed.scheme(), "ws" | "http") {
@@ -2402,22 +2402,6 @@ fn secure_daemon_url_candidates(infra: &metrodeck_protocol::ManagedInfraSpec) ->
             }
         }
     }
-    let rank = |u: &str| -> u8 {
-        let Ok(p) = reqwest::Url::parse(u) else { return 9 };
-        let host = p.host_str().unwrap_or_default().to_ascii_lowercase();
-        if p.scheme() == "https" {
-            0
-        } else if host.ends_with(".ts.net") {
-            1
-        } else if host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
-        {
-            2
-        } else {
-            5
-        }
-    };
     let mut out: Vec<String> = Vec::new();
     for u in raw {
         let clean = u.trim().trim_end_matches('/').to_string();
@@ -2425,8 +2409,8 @@ fn secure_daemon_url_candidates(infra: &metrodeck_protocol::ManagedInfraSpec) ->
             out.push(clean);
         }
     }
-    out.sort_by_key(|u| rank(u));
-    out
+    // One ranking for all of Core: HTTPS, connected mesh, ..., plaintext LAN last.
+    crate::net_routes::rank_sync(&out).into_iter().map(|a| a.url).collect()
 }
 
 fn format_missing_peer_token_error(
@@ -2509,7 +2493,6 @@ pub async fn api_collab_peer_ws_ticket(
         ));
     };
 
-    let mut clean_base = clean_base;
     let mut ticket_url = ticket_url;
     let mut oidc_transport =
         crate::peer_federation::resolve_secure_oidc_peer_transport(&ticket_url).await;
@@ -2535,7 +2518,6 @@ pub async fn api_collab_peer_ws_ticket(
                     crate::peer_federation::resolve_secure_oidc_peer_transport(&alt_ticket).await
                 {
                     oidc_transport = Some(tr);
-                    clean_base = candidate.clone();
                     ticket_url = alt_ticket;
                     hub_url = Some(candidate);
                     break;
@@ -3329,10 +3311,11 @@ mod tests {
             "http://192.168.77.95:8420,http://100.86.10.5:8420,http://labhost.tailabc123.ts.net:8420".into(),
         );
         let c = secure_daemon_url_candidates(&infra);
-        assert_eq!(c[0], "http://labhost.tailabc123.ts.net:8420");
-        assert_eq!(c[1], "http://100.86.10.5:8420");
-        assert_eq!(c.last().unwrap(), "http://192.168.77.95:8420", "LAN last; :8430 mapped to :8420 and deduplicated: {c:?}");
-        assert_eq!(c.len(), 3);
+        // Mesh routes (connected here or not) always rank ahead of plaintext LAN.
+        assert_eq!(c.len(), 3, ":8430 mapped to :8420 and deduplicated: {c:?}");
+        assert_eq!(c.last().unwrap(), "http://192.168.77.95:8420", "LAN last: {c:?}");
+        assert!(c[..2].contains(&"http://labhost.tailabc123.ts.net:8420".to_string()));
+        assert!(c[..2].contains(&"http://100.86.10.5:8420".to_string()));
     }
 
     use super::*;
