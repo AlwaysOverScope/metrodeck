@@ -1489,6 +1489,55 @@ fn pop_next_runnable_queued_prompt(
     Some((next, remaining))
 }
 
+/// Take the next runnable queued prompt for `spec` and start a turn for it.
+///
+/// Returns `false` when there was nothing runnable to take, or when another turn held the claim.
+///
+/// The claim is taken *before* the pop and handed to the spawned turn, because popping is
+/// destructive: losing the race afterwards would leave the prompt removed from the queue with
+/// nothing running it, which is the disappearing-message failure this whole area exists to fix —
+/// only worse, because the queue would look correctly empty.
+pub(crate) fn dispatch_next_queued_prompt(state: &AppState, spec: &AgentSessionSpec) -> bool {
+    let Some(turn_claim) = ActiveWatcherGuard::try_enter_exclusive(&spec.entity_id) else {
+        return false;
+    };
+    let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(state, &spec.entity_id)
+    else {
+        return false;
+    };
+    let _ = emit_queue_updated(state, &spec.entity_id, spec.project_id.clone(), &remaining);
+    record_recent_dispatched_prompt(&spec.entity_id, &next_item.prompt);
+    let mut updated = spec.clone();
+    updated.status = EntityStatus::Working;
+    updated.updated_at = Utc::now();
+    let _ = state.store.upsert_agent_session(updated);
+    let _ = state.store.append_event(
+        "agent.prompted",
+        Some(spec.entity_id.clone()),
+        spec.project_id.clone(),
+        json!({
+            "agent_id": spec.entity_id,
+            "sandbox_id": spec.sandbox_id,
+            "prompt": next_item.prompt,
+            "source": next_item.source,
+            "forwarded_to_lockai": false,
+            "local_exec_spawned": true,
+            "dequeued_id": next_item.id,
+        }),
+    );
+    let state_bg = state.clone();
+    let aid_bg = spec.entity_id.clone();
+    let next_prompt = next_item.prompt;
+    tokio::spawn(async move {
+        // Held for the whole turn, so no other driver can claim this agent until it finishes.
+        // `run_unified_agent_turn` takes its own guard on top; the count simply reads 2 for the
+        // duration and unwinds to 0 when both drop.
+        let _turn_claim = turn_claim;
+        run_unified_agent_turn(state_bg, aid_bg, next_prompt).await;
+    });
+    true
+}
+
 fn pop_next_queued_prompt(
     state: &AppState,
     agent_id: &str,
@@ -2448,6 +2497,29 @@ impl ActiveWatcherGuard {
             agent_id: agent_id.to_string(),
         }
     }
+
+    /// Claim the agent's turn slot, or decline if a turn is already running.
+    ///
+    /// `is_turn_watcher_active()` followed by `enter()` takes the lock twice, and the gap between
+    /// them is wide: a drain site decides to dispatch, pops the prompt, spawns a task, and the
+    /// guard is only taken once that task is scheduled. One reactive driver could live with that,
+    /// because the thing that called it was already serialised. A supervisor ticking in parallel
+    /// cannot: both can read "idle", both can pop a different item, and the agent gets two
+    /// concurrent turns writing into one transcript.
+    ///
+    /// Checking and incrementing under a single lock makes the claim a decision instead of a hope.
+    fn try_enter_exclusive(agent_id: &str) -> Option<Self> {
+        let mut guard = active_watcher_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(agent_id).copied().unwrap_or(0) > 0 {
+            return None;
+        }
+        guard.insert(agent_id.to_string(), 1);
+        Some(Self {
+            agent_id: agent_id.to_string(),
+        })
+    }
 }
 
 impl Drop for ActiveWatcherGuard {
@@ -3331,43 +3403,12 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         if jsonl_quiet {
             // If runnable queued prompts were stranded without an active watcher (e.g. after a
             // daemon restart or tmux-promoted Working state), pop and dispatch the next one now!
-            if has_runnable_queued && !watcher_active && state.config.enable_local_agent_exec {
-                if let Some((next_item, remaining)) =
-                    pop_next_runnable_queued_prompt(state, &spec.entity_id)
-                {
-                    let _ = emit_queue_updated(
-                        state,
-                        &spec.entity_id,
-                        spec.project_id.clone(),
-                        &remaining,
-                    );
-                    record_recent_dispatched_prompt(&spec.entity_id, &next_item.prompt);
-                    let mut updated = spec.clone();
-                    updated.status = EntityStatus::Working;
-                    updated.updated_at = Utc::now();
-                    let _ = state.store.upsert_agent_session(updated);
-                    let _ = state.store.append_event(
-                        "agent.prompted",
-                        Some(spec.entity_id.clone()),
-                        spec.project_id.clone(),
-                        json!({
-                            "agent_id": spec.entity_id,
-                            "sandbox_id": spec.sandbox_id,
-                            "prompt": next_item.prompt,
-                            "source": next_item.source,
-                            "forwarded_to_lockai": false,
-                            "local_exec_spawned": true,
-                            "dequeued_id": next_item.id,
-                        }),
-                    );
-                    let state_bg = state.clone();
-                    let aid_bg = spec.entity_id.clone();
-                    let next_prompt = next_item.prompt;
-                    tokio::spawn(async move {
-                        run_unified_agent_turn(state_bg, aid_bg, next_prompt).await;
-                    });
-                    return (EntityStatus::Working, None);
-                }
+            if has_runnable_queued
+                && !watcher_active
+                && state.config.enable_local_agent_exec
+                && dispatch_next_queued_prompt(state, spec)
+            {
+                return (EntityStatus::Working, None);
             }
             let has_dock_bg = matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
                 && (crate::tmux::parse_tui_background_dock(&pane).2 > 0
@@ -8425,5 +8466,316 @@ mod duplicate_prompt_window_tests {
         // that as "within the window" would merge two prompts minutes apart.
         let now = Utc::now();
         assert!(!is_accidental_duplicate_prompt("go", now + Duration::seconds(300), "go", now));
+    }
+}
+
+#[cfg(test)]
+mod turn_claim_tests {
+    use super::{is_turn_watcher_active, ActiveWatcherGuard};
+
+    /// The queue supervisor made the agent's turn slot genuinely contended for the first time.
+    ///
+    /// Before it, every drain site ran inside something already serialised, so `is_turn_watcher_
+    /// active()` followed later by `enter()` was a safe-enough pair. A supervisor ticking on its
+    /// own timer can interleave with a reconcile pass between those two calls, and the result is
+    /// not a dropped dispatch but two live turns on one transcript. These pin the property the
+    /// supervisor depends on: the claim is exclusive, and it is released.
+    #[test]
+    fn only_one_claimant_wins() {
+        let agent = "turn-claim-exclusive";
+        let first = ActiveWatcherGuard::try_enter_exclusive(agent).expect("first claim");
+        assert!(is_turn_watcher_active(agent));
+        assert!(
+            ActiveWatcherGuard::try_enter_exclusive(agent).is_none(),
+            "a second driver claimed an agent that already had a turn"
+        );
+        drop(first);
+        assert!(!is_turn_watcher_active(agent));
+    }
+
+    #[test]
+    fn the_slot_is_reusable_once_the_turn_ends() {
+        // Otherwise the first queued prompt would be the last one this agent ever ran.
+        let agent = "turn-claim-reusable";
+        drop(ActiveWatcherGuard::try_enter_exclusive(agent).expect("first claim"));
+        assert!(
+            ActiveWatcherGuard::try_enter_exclusive(agent).is_some(),
+            "the slot stayed held after the turn finished"
+        );
+    }
+
+    #[test]
+    fn a_declined_claim_leaves_no_trace() {
+        // A failed `try_enter_exclusive` must not insert a zero entry that outlives the real
+        // guard, or the count would drift and eventually wedge the agent shut.
+        let agent = "turn-claim-no-trace";
+        let held = ActiveWatcherGuard::try_enter_exclusive(agent).expect("first claim");
+        assert!(ActiveWatcherGuard::try_enter_exclusive(agent).is_none());
+        assert!(ActiveWatcherGuard::try_enter_exclusive(agent).is_none());
+        drop(held);
+        assert!(!is_turn_watcher_active(agent), "count drifted above zero");
+    }
+
+    #[test]
+    fn claims_do_not_collide_across_agents() {
+        // Each agent has its own slot; one busy session must not block every other queue.
+        let a = ActiveWatcherGuard::try_enter_exclusive("turn-claim-a").expect("a");
+        let b = ActiveWatcherGuard::try_enter_exclusive("turn-claim-b");
+        assert!(b.is_some(), "an unrelated agent was blocked by a live turn");
+        drop(a);
+    }
+
+    #[test]
+    fn the_turn_loops_own_guard_still_nests() {
+        // `dispatch_next_queued_prompt` hands its claim to the spawned turn, which takes a second
+        // guard of its own. The count must survive that and only free the slot when both drop.
+        let agent = "turn-claim-nested";
+        let outer = ActiveWatcherGuard::try_enter_exclusive(agent).expect("claim");
+        let inner = ActiveWatcherGuard::enter(agent);
+        drop(outer);
+        assert!(
+            is_turn_watcher_active(agent),
+            "the slot was freed while the turn was still running"
+        );
+        drop(inner);
+        assert!(!is_turn_watcher_active(agent));
+    }
+}
+
+#[cfg(test)]
+mod queue_drain_integration_tests {
+    use super::*;
+    use crate::queue_supervisor::{run_queue_drain_pass, QUEUE_DRAIN_IDLE_PASSES};
+    use crate::state::AppState;
+    use metrodeck_protocol::{AgentRuntime, AgentSessionSpec};
+    use uuid::Uuid;
+
+    /// End-to-end over the real queue: a store, a session, the daemon's own queue map, and the
+    /// supervisor pass that is supposed to drain it.
+    ///
+    /// The unit tests above cover whether the decision is right. This covers whether anything acts
+    /// on it, which is the half that was missing: the queue was persisted and broadcast correctly
+    /// and simply never ran.
+    ///
+    /// These assert the *synchronous* effects of a dispatch — the item leaving the queue, the
+    /// status flip, the `agent.prompted` event. The turn itself is a detached `tokio::spawn`, and
+    /// on the current-thread test runtime it is never polled, so nothing here launches a CLI.
+    fn test_state(tag: &str) -> (AppState, std::path::PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("ae-queue-drain-{tag}-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            enable_local_agent_exec: true,
+            ..crate::state::AppConfig::default()
+        };
+        (AppState::new(cfg, store), tmp)
+    }
+
+    fn seed_agent(state: &AppState, agent_id: &str, status: EntityStatus) -> AgentSessionSpec {
+        let spec = AgentSessionSpec {
+            entity_id: agent_id.to_string(),
+            name: "Queue Agent".into(),
+            project_id: None,
+            host_id: "local-pc".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            runtime: AgentRuntime::Claude,
+            transport: Default::default(),
+            model: None,
+            effort: None,
+            role: "worker".into(),
+            status,
+            conversation_id: None,
+            clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            lockai_session_id: None,
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            created_at: None,
+            updated_at: Utc::now(),
+        };
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+        spec
+    }
+
+    /// Run enough passes for an idle agent to clear the settle window.
+    async fn settle_and_drain(state: &AppState) {
+        for _ in 0..QUEUE_DRAIN_IDLE_PASSES {
+            run_queue_drain_pass(state).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_agent_queue_drains_with_nobody_pressing_send_now() {
+        // The reported behaviour: a prompt queued from one client sat against an idle agent and
+        // never entered. No reconcile, no tmux pane, no human — just the supervisor.
+        let (state, tmp) = test_state("idle");
+        let agent_id = "agent-queue-idle";
+        seed_agent(&state, agent_id, EntityStatus::Idle);
+        push_queued_prompt(
+            &state,
+            agent_id,
+            "ship it".into(),
+            "user".into(),
+            None,
+        );
+        assert_eq!(list_queued_prompts(agent_id).len(), 1);
+
+        settle_and_drain(&state).await;
+
+        assert!(
+            list_queued_prompts(agent_id).is_empty(),
+            "the queued prompt was never dispatched"
+        );
+        let spec = state.store.get_agent_session(agent_id).unwrap();
+        assert_eq!(spec.status, EntityStatus::Working);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_single_pass_does_not_dispatch() {
+        // The settle window has to be observable from outside, or end-of-turn flap would let a
+        // prompt into a session that is still finishing.
+        let (state, tmp) = test_state("settle");
+        let agent_id = "agent-queue-settle";
+        seed_agent(&state, agent_id, EntityStatus::Idle);
+        push_queued_prompt(&state, agent_id, "too soon".into(), "user".into(), None);
+
+        run_queue_drain_pass(&state).await;
+
+        assert_eq!(
+            list_queued_prompts(agent_id).len(),
+            1,
+            "dispatched on the first sighting of idle"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_deep_queue_drains_one_turn_at_a_time() {
+        // Draining the whole queue at once would start several turns on one transcript. After the
+        // first dispatch the agent is `Working`, and the next item must wait for it.
+        let (state, tmp) = test_state("deep");
+        let agent_id = "agent-queue-deep";
+        seed_agent(&state, agent_id, EntityStatus::Idle);
+        for prompt in ["first", "second", "third"] {
+            push_queued_prompt(&state, agent_id, prompt.into(), "user".into(), None);
+        }
+
+        settle_and_drain(&state).await;
+        assert_eq!(list_queued_prompts(agent_id).len(), 2, "first dispatch");
+
+        // More passes change nothing while the agent is busy.
+        for _ in 0..4 {
+            run_queue_drain_pass(&state).await;
+        }
+        assert_eq!(
+            list_queued_prompts(agent_id).len(),
+            2,
+            "a second turn was started on a busy agent"
+        );
+
+        // FIFO: the item that left is the one that was queued first.
+        assert_eq!(list_queued_prompts(agent_id)[0].prompt, "second");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn an_agent_holding_a_question_is_left_alone() {
+        // `needs_input` is often a trust or permission dialog expecting `y`; answering it with the
+        // next queued prompt would both lose the prompt and approve something nobody read.
+        let (state, tmp) = test_state("needsinput");
+        let agent_id = "agent-queue-needsinput";
+        seed_agent(&state, agent_id, EntityStatus::NeedsInput);
+        push_queued_prompt(&state, agent_id, "unrelated".into(), "user".into(), None);
+
+        settle_and_drain(&state).await;
+
+        assert_eq!(
+            list_queued_prompts(agent_id).len(),
+            1,
+            "a queued prompt was fed into an open prompt dialog"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn an_infra_parked_item_waits_for_its_host() {
+        // These were queued because the machine was unreachable. Starting one now fails the same
+        // way, and the retry would burn the prompt.
+        let (state, tmp) = test_state("infra");
+        let agent_id = "agent-queue-infra";
+        seed_agent(&state, agent_id, EntityStatus::Idle);
+        push_queued_prompt(
+            &state,
+            agent_id,
+            "needs the box".into(),
+            "user".into(),
+            Some("infra-homelab".into()),
+        );
+
+        settle_and_drain(&state).await;
+
+        assert_eq!(
+            list_queued_prompts(agent_id).len(),
+            1,
+            "dispatched a prompt that is waiting on an offline machine"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_live_turn_blocks_the_supervisor() {
+        // The claim and the supervisor have to agree, or the supervisor would start a second turn
+        // alongside one already running.
+        let (state, tmp) = test_state("busy");
+        let agent_id = "agent-queue-busy";
+        seed_agent(&state, agent_id, EntityStatus::Idle);
+        push_queued_prompt(&state, agent_id, "queued".into(), "user".into(), None);
+
+        let claim = ActiveWatcherGuard::enter(agent_id);
+        settle_and_drain(&state).await;
+        assert_eq!(
+            list_queued_prompts(agent_id).len(),
+            1,
+            "dispatched into an agent that already had a turn"
+        );
+
+        // And it goes out once the turn ends.
+        drop(claim);
+        settle_and_drain(&state).await;
+        assert!(list_queued_prompts(agent_id).is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_does_not_run_agents_leaves_the_queue_alone() {
+        // Draining here would spawn a child competing with whatever actually owns the agent.
+        let (state, tmp) = test_state("noexec");
+        let agent_id = "agent-queue-noexec";
+        seed_agent(&state, agent_id, EntityStatus::Idle);
+        push_queued_prompt(&state, agent_id, "not mine to run".into(), "user".into(), None);
+
+        let mut cfg = state.config.clone();
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, state.store.clone());
+
+        settle_and_drain(&state).await;
+
+        assert_eq!(list_queued_prompts(agent_id).len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -25,6 +25,7 @@ import {
   deduplicateSessionName,
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
+import { queueTrayHint } from '@/utils/queueHint';
 import {
   applyPendingSpawnRename,
   attachPendingSpawnCommandId,
@@ -12024,15 +12025,12 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
               <span class="t3-queue-tray__hint">
                 {{
-                  activeSession.pending
-                    ? 'Starting session — sends automatically as soon as ready'
-                    : showOfflineBanner
-                      ? 'Queued offline — sends automatically when reconnected'
-                      : activeSessionOfflineInfra
-                        ? 'Waiting for Machine to reconnect — drains automatically'
-                        : activeSession.status === 'working'
-                          ? 'Runs automatically when turn finishes · Ctrl+Enter to jump the queue'
-                          : 'Paused — click Send now to run'
+                  queueTrayHint({
+                    pending: activeSession.pending,
+                    offline: showOfflineBanner,
+                    infraOffline: !!activeSessionOfflineInfra,
+                    status: activeSession.status,
+                  })
                 }}
               </span>
             </div>

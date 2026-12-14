@@ -20,6 +20,7 @@ pub mod activity;
 pub mod engine;
 pub mod mcp;
 pub mod orchestrator;
+pub mod queue_supervisor;
 pub mod recovery;
 pub mod tmux;
 pub mod transcript;
