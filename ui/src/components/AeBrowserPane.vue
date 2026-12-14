@@ -238,7 +238,17 @@ function openExternal() {
     <!-- Subtle loading bar -->
     <div v-if="isLoading" class="browser-loading-bar" aria-hidden="true" />
 
-    <!-- Live Browser Viewport -->
+    <!--
+      Live Browser Viewport.
+
+      `allow-same-origin` is required, not optional: without it the framed document gets an
+      opaque ("null") origin, and because ES module scripts are always fetched in CORS mode,
+      every `<script type="module">` is blocked with "No 'Access-Control-Allow-Origin' header"
+      — which renders any Vite/webpack dev server as a blank white page. It is safe here
+      because `safePreviewIframeUrl` guarantees the target is cross-origin (it rejects the
+      current origin, the active server origin, and the daemon's loopback ports), so the frame
+      can never reach the embedder's DOM, storage, or tokens.
+    -->
     <div class="browser-canvas" :class="`browser-canvas--${viewport}`">
       <div class="browser-frame-wrap" :class="`browser-frame-wrap--${viewport}`">
         <iframe
@@ -246,7 +256,7 @@ function openExternal() {
           :src="safeIframeSrc"
           class="browser-iframe"
           :title="tab.title || safeIframeSrc"
-          sandbox="allow-scripts allow-forms allow-popups"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
           allow="fullscreen; autoplay"
           referrerpolicy="no-referrer"
           @load="isLoading = false"
