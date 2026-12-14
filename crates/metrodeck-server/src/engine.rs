@@ -146,6 +146,7 @@ pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) ->
             let res = prompt_agent(state, &agent_id, request).await;
             if res.is_ok() {
                 crate::transcript::record_prompt_receipt(
+                    &state.store,
                     &agent_id,
                     &command_id,
                     &prompt_for_receipt,

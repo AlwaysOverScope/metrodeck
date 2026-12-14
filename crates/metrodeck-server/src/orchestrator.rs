@@ -2,7 +2,7 @@
 //! project sessions and feeds prompts directly into the right target session's
 //! live tmux terminal (Clawtree-style direct typing).
 
-use metrodeck_protocol::{AgentRuntime, AgentSessionSpec, EntityStatus, Project, PromptAgentRequest, SpawnAgentRequest};
+use metrodeck_protocol::{AgentRuntime, AgentSessionSpec, AgentTransport, EntityStatus, Project, PromptAgentRequest, SpawnAgentRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -26,6 +26,31 @@ pub struct SpawnOrchestratorRequest {
     pub extra_instructions: Option<String>,
 }
 
+
+/// The tmux session an agent can actually attach to, if there is one.
+///
+/// An ACP session is a child of the daemon speaking JSON-RPC over its stdio. It has no pane, and
+/// `reap_acp_tmux_pane` kills one if it ever appears, because a second CLI on the same
+/// conversation corrupts the transcript. Deriving the name it *would* have had and publishing it
+/// anyway pointed agents and operators at a session that does not exist.
+pub(crate) fn attachable_tmux_session(
+    transport: AgentTransport,
+    agent_id: &str,
+) -> Option<String> {
+    match transport {
+        AgentTransport::Acp => None,
+        _ => Some(tmux_session_name(agent_id, None)),
+    }
+}
+
+/// How a session is driven, as a word an agent can read.
+pub(crate) fn transport_label(transport: AgentTransport) -> String {
+    match transport {
+        AgentTransport::Acp => "acp".into(),
+        _ => "tmux".into(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestratorSessionSummary {
     /// Serialised as `agent_id`: the one name for a session, matching `AE_AGENT_ID`, the
@@ -38,7 +63,17 @@ pub struct OrchestratorSessionSummary {
     pub runtime: String,
     pub status: EntityStatus,
     pub is_orchestrator: bool,
-    pub tmux_session: String,
+    /// How this session is driven: `"acp"` or `"tmux"`.
+    pub transport: String,
+    /// The tmux session an agent can attach to — absent when there is nothing to attach to.
+    ///
+    /// This used to be the derived name, always, for every session. An ACP session is a child of
+    /// the daemon speaking JSON-RPC over stdio: it has no pane, and one is reaped if it appears.
+    /// Publishing the name it *would* have had sent agents and operators to a session that does
+    /// not exist, and made "my messages never reach the tmux chat" a true statement about a
+    /// session whose conversation was never in tmux to begin with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clawtree_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -556,8 +591,12 @@ pub async fn list_project_orchestrator_sessions(
 
     let mut out = Vec::with_capacity(sessions.len());
     for s in sessions {
-        let tmux_name = tmux_session_name(&s.entity_id, None);
-        let preview = match capture_pane_plain(&tmux_name).await {
+        let tmux_name = attachable_tmux_session(s.transport, &s.entity_id);
+        // No pane means nothing to capture; skipping also spares a subprocess per ACP session on
+        // every listing, which is the common case on a fleet of them.
+        let preview = match &tmux_name {
+            None => None,
+            Some(name) => match capture_pane_plain(name).await {
             Ok(raw) => {
                 let tail: Vec<&str> = raw
                     .lines()
@@ -576,7 +615,8 @@ pub async fn list_project_orchestrator_sessions(
                     Some(joined.chars().take(240).collect())
                 }
             }
-            Err(_) => None,
+                Err(_) => None,
+            },
         };
 
         out.push(OrchestratorSessionSummary {
@@ -586,6 +626,7 @@ pub async fn list_project_orchestrator_sessions(
             role: s.role,
             runtime: runtime_label(&s.runtime),
             status: s.status,
+            transport: transport_label(s.transport),
             tmux_session: tmux_name,
             clawtree_session: s.clawtree_session,
             recent_preview: preview,
@@ -613,15 +654,20 @@ pub async fn orchestrator_peek_session(
         .collect();
 
     let resolved = resolve_target_session(&sessions, target)?;
-    let tmux_name = tmux_session_name(&resolved.entity_id, None);
+    let tmux_name = attachable_tmux_session(resolved.transport, &resolved.entity_id);
     let max_lines = lines.clamp(5, 200);
-    let output = match capture_pane_plain(&tmux_name).await {
-        Ok(raw) => {
-            let all: Vec<&str> = raw.lines().collect();
-            let start = all.len().saturating_sub(max_lines);
-            all[start..].join("\n")
-        }
-        Err(_) => String::new(),
+    // An ACP session has no pane, and an empty `output` reads as "it is sitting there quietly"
+    // rather than "you are looking at the wrong place".
+    let output = match &tmux_name {
+        None => String::new(),
+        Some(name) => match capture_pane_plain(name).await {
+            Ok(raw) => {
+                let all: Vec<&str> = raw.lines().collect();
+                let start = all.len().saturating_sub(max_lines);
+                all[start..].join("\n")
+            }
+            Err(_) => String::new(),
+        },
     };
 
     Ok(json!({
@@ -630,8 +676,13 @@ pub async fn orchestrator_peek_session(
         "role": resolved.role,
         "runtime": runtime_label(&resolved.runtime),
         "status": resolved.status,
+        "transport": transport_label(resolved.transport),
         "tmux_session": tmux_name,
         "output": output,
+        "note": tmux_name.is_none().then(|| {
+            "This session runs over ACP and has no terminal. Its conversation is not in tmux; \
+             read it with the transcript API instead."
+        }),
     }))
 }
 
@@ -1105,5 +1156,57 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod attachable_tmux_tests {
+    use super::{attachable_tmux_session, transport_label};
+    use metrodeck_protocol::AgentTransport;
+
+    /// Every session advertised a tmux session, including the ones that have none.
+    ///
+    /// An ACP session is a child of the daemon speaking JSON-RPC over stdio. Checked on a live
+    /// fleet: three such sessions each published a `tmux_session` name, and `tmux has-session`
+    /// said MISSING for all three. The name was derived, never verified. Agents and operators sent
+    /// to look there found nothing, which made "my messages never reach the tmux chat" a true
+    /// statement about a conversation that was never in tmux.
+    #[test]
+    fn an_acp_session_advertises_no_tmux_session() {
+        assert_eq!(
+            attachable_tmux_session(AgentTransport::Acp, "metrodeck-7-ec209cd4"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_tmux_session_still_advertises_its_pane() {
+        // The fix must not hide real panes; this is how an agent attaches to a sibling.
+        let name = attachable_tmux_session(AgentTransport::default(), "metrodeck-lockai-7406fa3b");
+        assert!(name.is_some());
+        assert!(
+            name.as_deref().unwrap().contains("metrodeck-lockai-7406fa3b"),
+            "{name:?}"
+        );
+    }
+
+    #[test]
+    fn the_transport_is_named_so_the_absence_is_explainable() {
+        // Without this an agent sees a missing field and cannot tell "no pane" from "old daemon".
+        assert_eq!(transport_label(AgentTransport::Acp), "acp");
+        assert_eq!(transport_label(AgentTransport::default()), "tmux");
+    }
+
+    #[test]
+    fn transport_and_tmux_session_always_agree() {
+        // The two fields answer the same question twice; disagreeing would be worse than either.
+        for transport in [AgentTransport::Acp, AgentTransport::default()] {
+            let has_pane = attachable_tmux_session(transport, "agent-1").is_some();
+            assert_eq!(
+                has_pane,
+                transport_label(transport) != "acp",
+                "{transport:?} disagrees with itself"
+            );
+        }
     }
 }
