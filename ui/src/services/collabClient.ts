@@ -25,7 +25,7 @@ import { isSafeBearerEndpoint } from './endpointRace';
 export type CollabConnectionState = 'disabled' | 'offline' | 'connecting' | 'connected' | 'unavailable';
 
 export type CollabWsTicketResult =
-  | { status: 'ok'; ticket: string }
+  | { status: 'ok'; ticket: string; hubUrl?: string }
   | { status: 'unsupported' }
   | { status: 'unauthorized'; error?: string }
   | { status: 'error'; error?: string };
@@ -342,7 +342,8 @@ export class RealtimeCollabClient {
             const ticketUrl = buildCollabWsUrl({
               mode,
               serverUrl,
-              resolvedAutoUrl,
+              // The ticket is only valid on the hub that minted it: connect where Core minted it.
+              resolvedAutoUrl: ticketRes.hubUrl || resolvedAutoUrl,
               wsTicket: ticketRes.ticket.trim(),
               attachToken: false,
             });

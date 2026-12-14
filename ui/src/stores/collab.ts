@@ -394,7 +394,15 @@ export const useCollabStore = defineStore('collab', () => {
             infra_id: electedHub.value?.infraId ?? null,
           });
           if (res && typeof res.ticket === 'string' && res.ticket.trim()) {
-            return { status: 'ok', ticket: res.ticket.trim() };
+            const hubUrl = typeof res.hub_url === 'string' ? res.hub_url.trim() : '';
+            if (hubUrl && electedHub.value && electedHub.value.targetUrl !== hubUrl) {
+              // Core reached the same hub over a secure route (e.g. Tailscale instead of LAN):
+              // remember it so the label and later reconnects use it too.
+              electedHub.value = { ...electedHub.value, targetUrl: hubUrl };
+            }
+            return hubUrl
+              ? { status: 'ok', ticket: res.ticket.trim(), hubUrl }
+              : { status: 'ok', ticket: res.ticket.trim() };
           }
           return { status: 'error', error: 'Invalid brokered collab WS ticket response' };
         } catch (brokerErr) {

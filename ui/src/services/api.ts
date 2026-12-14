@@ -2689,6 +2689,8 @@ export class AeApiClient {
     ticket: string;
     expires_in_secs?: number;
     unsupported?: boolean;
+    /** Set when Core switched to a secure address for the same hub (e.g. Tailscale over LAN). */
+    hub_url?: string | null;
   }> {
     return this.request(
       '/api/v1/collab/peer-ws-ticket',
