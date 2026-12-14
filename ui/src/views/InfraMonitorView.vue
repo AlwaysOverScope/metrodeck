@@ -2526,7 +2526,7 @@ function buildSelfRow(): FleetRow {
     arch: entry?.capabilities?.arch ?? null,
     gpu: entry?.capabilities?.gpu_name ?? null,
     toolchains: entry?.capabilities?.toolchains ?? [],
-    version: inf?.version ?? null,
+    version: (app.daemonVersion || inf?.version || '').replace(/^v/i, '') || null,
     lastSeen: null,
     auth: app.localInfra?.config?.auth_mode ?? inf?.auth_mode ?? null,
     allocation: inf?.allocation_mode ?? null,
