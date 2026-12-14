@@ -272,7 +272,11 @@ fn pick_peer_endpoint(
     configured: InfraAuthMode,
 ) -> Option<(String, InfraAuthMode)> {
     let needs_secure = configured == InfraAuthMode::Oidc;
-    reachable.sort_by_key(|(idx, _, _, secure)| (needs_secure && !*secure, *idx));
+    // The app opens terminal WebSockets straight to this URL, so after credential safety prefer an
+    // address its web view can open over plaintext (an IP literal rather than a MagicDNS name).
+    reachable.sort_by_key(|(idx, url, _, secure)| {
+        (needs_secure && !*secure, crate::net_routes::webview_blocks_plaintext(url), *idx)
+    });
     reachable.into_iter().next().map(|(_, url, auth, _)| (url, auth))
 }
 
@@ -1108,8 +1112,8 @@ mod tests {
         ];
         assert_eq!(
             pick_peer_endpoint(reachable.clone(), InfraAuthMode::Oidc).map(|(u, _)| u).as_deref(),
-            Some("http://sorrerserver.tail.ts.net:8430"),
-            "OIDC must skip the plaintext LAN address for the first secure one"
+            Some("http://100.70.189.55:8430"),
+            "OIDC skips plaintext LAN, then takes the mesh IP: macOS blocks the app's ws:// to names"
         );
         assert_eq!(
             pick_peer_endpoint(reachable, InfraAuthMode::PairingToken).map(|(u, _)| u).as_deref(),
