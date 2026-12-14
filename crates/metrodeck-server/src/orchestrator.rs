@@ -28,6 +28,10 @@ pub struct SpawnOrchestratorRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestratorSessionSummary {
+    /// Serialised as `agent_id`: the one name for a session, matching `AE_AGENT_ID`, the
+    /// `agent_id` on every event, the `/agents/{id}` routes, and "Copy Agent ID" in the UI.
+    /// Only agents read this struct, so the key could be renamed without breaking a consumer.
+    #[serde(rename = "agent_id")]
     pub entity_id: String,
     pub name: String,
     pub role: String,
