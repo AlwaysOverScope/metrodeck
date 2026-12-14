@@ -66,6 +66,21 @@ export interface PendingPromptInput {
    * not been lost by definition, whatever the clock says.
    */
   inOutbox?: boolean;
+  /**
+   * A turn is in flight for this agent right now.
+   *
+   * The third and last thing this badge got wrong, and the one that showed the window itself was
+   * the wrong instrument. An ACP turn appends no user echo until it *finishes* —
+   * `run_acp_agent_turn_inner` awaits the whole prompt — so a turn that spends four minutes
+   * running shell commands has an accepted prompt, no echo, and an expired 120s grace. The reader
+   * is told their message was never acknowledged while they watch the agent answer it.
+   *
+   * No fixed window can fix that, because turn duration has no upper bound. Activity can: an agent
+   * mid-turn is working on something, and for an accepted prompt the only candidate is this one.
+   * So while a turn runs, age gets no vote — and when the turn ends with still no echo, that is
+   * real evidence of loss and the badge fires on the next pass.
+   */
+  turnActive?: boolean;
   graceMs?: number;
 }
 
@@ -77,6 +92,11 @@ export function pendingPromptDisposition(input: PendingPromptInput): PendingProm
   // Still in the engine's hands. Not settled — there is no durable copy to show yet — but there
   // is nothing to warn about either, so age does not get a vote.
   if (input.inOutbox) return 'pending';
+
+  // The agent is visibly mid-turn. Whatever the echo says, something is being worked on, and an
+  // accepted prompt is the only thing it can be. Waiting out the turn costs nothing; crying wolf
+  // over a message that is being answered right now is the complaint this exists to avoid.
+  if (input.turnActive && input.accepted) return 'pending';
 
   const grace =
     input.graceMs ?? (input.accepted ? ACCEPTED_PROMPT_GRACE_MS : PENDING_PROMPT_GRACE_MS);
