@@ -733,6 +733,7 @@ impl AcpManager {
                 created_at: Some(Utc::now().to_rfc3339()),
                 queued: false,
                 images: parsed.image_paths.clone(),
+                command_id: None,
             });
         }
 
@@ -754,6 +755,7 @@ impl AcpManager {
                 created_at: Some(now_iso),
                 queued: false,
                 images: Vec::new(),
+                command_id: None,
             });
             live.active_assistant_idx = Some(a_idx);
             live.tool_call_indices.clear();
@@ -968,6 +970,7 @@ impl AcpManager {
                             created_at: Some(now_iso),
                             queued: false,
                             images: Vec::new(),
+                            command_id: None,
                         });
                     }
                     if let Some(msg) = live.messages.get_mut(assistant_idx) {
@@ -2667,6 +2670,7 @@ fn ensure_assistant_idx_locked(state: &mut AcpLiveState) -> usize {
         created_at: Some(Utc::now().to_rfc3339()),
         queued: false,
         images: Vec::new(),
+        command_id: None,
     });
     state.active_assistant_idx = Some(idx);
     idx
