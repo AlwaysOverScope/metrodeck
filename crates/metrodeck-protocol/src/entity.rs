@@ -303,6 +303,15 @@ pub struct AgentSubagentInfo {
     /// tool-use keeps `tool_use` here forever, so recency alone cannot tell the two apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_stop_reason: Option<String>,
+    /// Whether the session is still waiting on this subagent.
+    ///
+    /// `status` cannot answer this. For a transcript-derived subagent it means "written to
+    /// recently", which stays `running` for one that finished moments ago — useful for a
+    /// disclosure panel, wrong for a count. Deciding properly needs the `end_turn` marker and a
+    /// silence bound, so the daemon decides once and says so here rather than leaving every
+    /// caller to re-derive it from `status` and get it wrong.
+    #[serde(default)]
+    pub outstanding: bool,
 }
 
 /// Combined background shells & subagents snapshot for an agent session.
