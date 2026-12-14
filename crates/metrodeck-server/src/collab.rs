@@ -2499,15 +2499,24 @@ pub async fn api_collab_peer_ws_ticket(
     // The hub may have been elected over plaintext LAN (e.g. while Tailscale was still
     // reconnecting after wake). A Google ID token can't go there, but the same machine is usually
     // reachable over Tailscale/HTTPS too: switch to that address and tell the client (`hub_url`).
+    // Likewise a plaintext MagicDNS name: macOS blocks the app's `ws://` to host names, so hand it
+    // the same machine's mesh IP instead (`net_routes::webview_blocks_plaintext`).
     let mut hub_url: Option<String> = None;
-    if oidc_transport.is_none() && target.auth_mode == InfraAuthMode::Oidc {
+    let base_blocked_in_webview = crate::net_routes::webview_blocks_plaintext(&clean_base);
+    if (oidc_transport.is_none() && target.auth_mode == InfraAuthMode::Oidc)
+        || base_blocked_in_webview
+    {
         if let Some(infra) = target
             .infra_id
             .as_deref()
             .and_then(|id| state.store.get_managed_infra(id).ok())
         {
             for candidate in secure_daemon_url_candidates(&infra) {
-                if candidate.eq_ignore_ascii_case(&clean_base) {
+                // Candidates come ranked, IP forms first; only a name-for-name swap is pointless.
+                if candidate.eq_ignore_ascii_case(&clean_base)
+                    || (base_blocked_in_webview
+                        && crate::net_routes::webview_blocks_plaintext(&candidate))
+                {
                     continue;
                 }
                 let alt_ticket = format!("{candidate}/api/v1/collab/ws-ticket");

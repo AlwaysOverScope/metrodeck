@@ -25,7 +25,7 @@ const homelab: FailoverInfraLike = {
 };
 
 const macbook: FailoverInfraLike = {
-  id: 'host-alexanders-mbp-01a267f3',
+  id: 'host-devuser-mbp-01a267f3',
   mode: 'host_node',
   endpoint: 'http://100.86.10.7:8420',
   endpoints: [
@@ -90,7 +90,7 @@ test('initial bootstrap from localhost/empty prefers control_plane deterministic
   const attachable = selectAttachableInfras([macbook, homelab], 'http://127.0.0.1:8420');
   assert.deepEqual(
     attachable.map((i) => i.id),
-    ['homelab-5ee2ef81', 'host-alexanders-mbp-01a267f3']
+    ['homelab-5ee2ef81', 'host-devuser-mbp-01a267f3']
   );
 
   // Both reachable: control_plane wins deterministically regardless of probe completion order
