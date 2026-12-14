@@ -548,7 +548,24 @@ pub async fn assess(url: &str) -> RouteAssessment {
     }
 }
 
-/// Ranks routes best-first (stable: equal ranks keep their given order), dropping duplicates.
+/// Whether the desktop app's web view would refuse this URL: plaintext (`http`/`ws`) to a host
+/// *name*. macOS App Transport Security blocks cleartext WebKit loads and WebSockets to names
+/// such as `node.tailnet.ts.net`, but lets IP literals through. A mesh tunnel already encrypts
+/// the traffic, so among otherwise equal routes the app should be handed the IP form.
+pub fn webview_blocks_plaintext(url: &str) -> bool {
+    let Some(p) = parse(url) else { return false };
+    matches!(p.scheme.as_str(), "http" | "ws")
+        && p.host.parse::<IpAddr>().is_err()
+        && p.host != "localhost"
+}
+
+/// Sort key shared by every ranking: route rank, then routes the app's web view can open.
+fn order_key(a: &RouteAssessment) -> (u8, bool) {
+    (a.rank, webview_blocks_plaintext(&a.url))
+}
+
+/// Ranks routes best-first, dropping duplicates. Within a rank, routes the web view can open come
+/// first ([`webview_blocks_plaintext`]); otherwise the given order is kept.
 pub async fn rank(urls: &[String]) -> Vec<RouteAssessment> {
     let mut seen = std::collections::HashSet::new();
     let unique: Vec<String> = urls
@@ -557,7 +574,7 @@ pub async fn rank(urls: &[String]) -> Vec<RouteAssessment> {
         .filter(|u| !u.is_empty() && seen.insert(u.to_ascii_lowercase()))
         .collect();
     let mut out = futures_util::future::join_all(unique.iter().map(|u| assess(u))).await;
-    out.sort_by_key(|a| a.rank);
+    out.sort_by_key(order_key);
     out
 }
 
@@ -570,7 +587,7 @@ pub fn rank_sync(urls: &[String]) -> Vec<RouteAssessment> {
         .filter(|u| !u.is_empty() && seen.insert(u.to_ascii_lowercase()))
         .map(|u| assess_sync(&u))
         .collect();
-    out.sort_by_key(|a| a.rank);
+    out.sort_by_key(order_key);
     out
 }
 
@@ -806,6 +823,33 @@ mod tests {
         v.sort_by_key(|a| a.rank);
         let order: Vec<&str> = v.iter().map(|a| a.label.as_str()).collect();
         assert_eq!(order, ["HTTPS", "Tailscale", "LAN", "Public HTTP"]);
+    }
+
+    #[test]
+    fn equal_routes_prefer_what_the_app_web_view_can_open() {
+        // macOS ATS blocks plaintext WebSockets to host names but not to IP literals.
+        assert!(webview_blocks_plaintext("http://labhost.tail.ts.net:8420"));
+        assert!(webview_blocks_plaintext("ws://homelab.lan:8420"));
+        assert!(!webview_blocks_plaintext("http://100.86.10.5:8420"));
+        assert!(!webview_blocks_plaintext("http://[fd7a:115c:a1e0::1]:8420"));
+        assert!(!webview_blocks_plaintext("http://localhost:8420"));
+        assert!(!webview_blocks_plaintext("https://labhost.tail.ts.net"));
+
+        let t = tunnels();
+        let mut v: Vec<RouteAssessment> = ["http://labhost.tail.ts.net:8420", "http://100.86.10.5:8420"]
+            .iter()
+            .map(|u| {
+                let a = assess_sync_with(u, &t, &routes);
+                // Stand in for the DNS-pinned assessment of the MagicDNS name.
+                if a.url.contains("ts.net") {
+                    return assessment(&a.url, RouteKind::Mesh, Some(MeshProduct::Tailscale), true, None);
+                }
+                a
+            })
+            .collect();
+        assert_eq!(v[0].rank, v[1].rank);
+        v.sort_by_key(order_key);
+        assert_eq!(v[0].url, "http://100.86.10.5:8420");
     }
 
     /// Opt-in live check on a machine on a mesh: `MD_EXPECT_MESH_URL=http://<peer>:8420`.
