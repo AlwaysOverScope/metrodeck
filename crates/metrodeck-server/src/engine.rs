@@ -5873,8 +5873,18 @@ fn has_pending_agent_question_or_access(state: &AppState, agent_id: &str) -> boo
 
 fn heal_stale_busy_status_before_delivery(state: &AppState, agent_id: &str) -> bool {
     if let Ok(mut spec) = state.store.get_agent_session(agent_id) {
-        if matches!(spec.status, EntityStatus::Working | EntityStatus::Provisioning)
-            && !is_turn_watcher_active(agent_id)
+        // `WaitingOnSubagents` belongs here for the same reason as the other two: it is a busy
+        // status that outlives the watcher. Turn watchers live in memory, so every daemon restart
+        // strands whatever was in this state — and it is a common state, entered 657 times on this
+        // host with 5 restarts in a day.
+        //
+        // It matters more since prompts waiting on subagents started queueing: an operator question
+        // to such a session is now held behind the background work it was meant to interrupt,
+        // which is exactly the stranding the caller's comment set out to prevent.
+        if matches!(
+            spec.status,
+            EntityStatus::Working | EntityStatus::Provisioning | EntityStatus::WaitingOnSubagents
+        ) && !is_turn_watcher_active(agent_id)
         {
             spec.status = EntityStatus::NeedsInput;
             spec.updated_at = Utc::now();
@@ -7072,6 +7082,39 @@ All steps complete.
             );
         }
         assert!(!is_turn_watcher_active(&agent_id));
+
+        // A session waiting on subagents is busy in exactly the same way, and that status survives
+        // a daemon restart just as `Working` does — so it must heal too. Without this, an operator
+        // question to such a session is queued behind the background work it was meant to
+        // interrupt, which is the stranding this whole path exists to prevent.
+        {
+            let mut s = state.store.get_agent_session(&agent_id).unwrap();
+            s.status = EntityStatus::WaitingOnSubagents;
+            state.store.upsert_agent_session(s).unwrap();
+            assert!(
+                heal_stale_busy_status_before_delivery(&state, &agent_id),
+                "a stale WaitingOnSubagents session with no watcher must heal"
+            );
+            assert_eq!(
+                state.store.get_agent_session(&agent_id).unwrap().status,
+                EntityStatus::NeedsInput
+            );
+        }
+        // ...but a live one is left alone, same as Working.
+        {
+            let mut s = state.store.get_agent_session(&agent_id).unwrap();
+            s.status = EntityStatus::WaitingOnSubagents;
+            state.store.upsert_agent_session(s).unwrap();
+            let _guard = ActiveWatcherGuard::enter(&agent_id);
+            assert!(
+                !heal_stale_busy_status_before_delivery(&state, &agent_id),
+                "a WaitingOnSubagents session with a live watcher is genuinely busy"
+            );
+            assert_eq!(
+                state.store.get_agent_session(&agent_id).unwrap().status,
+                EntityStatus::WaitingOnSubagents
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
