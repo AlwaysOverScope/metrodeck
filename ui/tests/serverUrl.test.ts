@@ -10,25 +10,25 @@ import {
 test('normalizeServerUrl prepends http:// to bare host:port inputs and strips trailing slashes', () => {
   assert.equal(normalizeServerUrl('127.0.0.1:8420'), 'http://127.0.0.1:8420');
   assert.equal(normalizeServerUrl('localhost:8420/'), 'http://localhost:8420');
-  assert.equal(normalizeServerUrl(' 192.168.50.95:8420/// '), 'http://192.168.50.95:8420');
+  assert.equal(normalizeServerUrl(' 192.168.77.95:8420/// '), 'http://192.168.77.95:8420');
   assert.equal(normalizeServerUrl('[::1]:8420'), 'http://[::1]:8420');
   assert.equal(normalizeServerUrl('homelab.tailnet.ts.net:8420'), 'http://homelab.tailnet.ts.net:8420');
-  assert.equal(normalizeServerUrl('//192.168.50.95:8420'), 'http://192.168.50.95:8420');
+  assert.equal(normalizeServerUrl('//192.168.77.95:8420'), 'http://192.168.77.95:8420');
 });
 
 test('normalizeServerUrl preserves valid http/https schemes and rejects unsafe schemes', () => {
-  assert.equal(normalizeServerUrl('HTTP://192.168.50.95:8420/'), 'http://192.168.50.95:8420');
+  assert.equal(normalizeServerUrl('HTTP://192.168.77.95:8420/'), 'http://192.168.77.95:8420');
   assert.equal(normalizeServerUrl('HTTPS://deck.example.com/'), 'https://deck.example.com');
   assert.equal(normalizeServerUrl(''), DEFAULT_LOCAL_DAEMON_URL);
   assert.equal(normalizeServerUrl('   '), DEFAULT_LOCAL_DAEMON_URL);
   assert.equal(normalizeServerUrl('javascript:alert(1)'), DEFAULT_LOCAL_DAEMON_URL);
-  assert.equal(normalizeServerUrl('ftp://192.168.50.95:8420'), DEFAULT_LOCAL_DAEMON_URL);
+  assert.equal(normalizeServerUrl('ftp://192.168.77.95:8420'), DEFAULT_LOCAL_DAEMON_URL);
   assert.equal(normalizeServerUrl('file:///etc/passwd'), DEFAULT_LOCAL_DAEMON_URL);
 });
 
 test('serverOriginOf normalizes equivalent bare and schemed URLs to identical origins', () => {
-  assert.equal(serverOriginOf('192.168.50.95:8420'), 'http://192.168.50.95:8420');
-  assert.equal(serverOriginOf('http://192.168.50.95:8420/'), 'http://192.168.50.95:8420');
+  assert.equal(serverOriginOf('192.168.77.95:8420'), 'http://192.168.77.95:8420');
+  assert.equal(serverOriginOf('http://192.168.77.95:8420/'), 'http://192.168.77.95:8420');
   assert.equal(serverOriginOf('https://Deck.Example.com/api'), 'https://deck.example.com');
 });
 
@@ -36,8 +36,8 @@ test('resolveAuthTokenForServerSwitch swaps to target daemon device session and 
   // Switching from MacBook to homelab when homelab has a saved device session
   assert.equal(
     resolveAuthTokenForServerSwitch({
-      previousUrl: 'http://192.168.50.189:8420',
-      nextUrl: 'http://192.168.50.95:8420',
+      previousUrl: 'http://192.168.77.189:8420',
+      nextUrl: 'http://192.168.77.95:8420',
       inputToken: 'mdk_ds_macbook_token',
       currentToken: 'mdk_ds_macbook_token',
       targetDeviceAccessToken: 'mdk_ds_homelab_token',
@@ -49,8 +49,8 @@ test('resolveAuthTokenForServerSwitch swaps to target daemon device session and 
   // Switching to a daemon without a stored device session falls back to cloud ID token, not foreign mdk_ds_
   assert.equal(
     resolveAuthTokenForServerSwitch({
-      previousUrl: 'http://192.168.50.189:8420',
-      nextUrl: 'http://192.168.50.95:8420',
+      previousUrl: 'http://192.168.77.189:8420',
+      nextUrl: 'http://192.168.77.95:8420',
       inputToken: 'mdk_ds_macbook_token',
       currentToken: 'mdk_ds_macbook_token',
       targetDeviceAccessToken: null,
@@ -62,7 +62,7 @@ test('resolveAuthTokenForServerSwitch swaps to target daemon device session and 
   // Switching to localhost with no saved device session or cloud token drops foreign mdk_ds_ completely
   assert.equal(
     resolveAuthTokenForServerSwitch({
-      previousUrl: 'http://192.168.50.189:8420',
+      previousUrl: 'http://192.168.77.189:8420',
       nextUrl: '127.0.0.1:8420',
       inputToken: 'mdk_ds_macbook_token',
       currentToken: 'mdk_ds_macbook_token',
@@ -77,8 +77,8 @@ test('resolveAuthTokenForServerSwitch respects explicit manual token edits and c
   // Manually pasting a new static token while switching servers
   assert.equal(
     resolveAuthTokenForServerSwitch({
-      previousUrl: 'http://192.168.50.189:8420',
-      nextUrl: 'http://192.168.50.95:8420',
+      previousUrl: 'http://192.168.77.189:8420',
+      nextUrl: 'http://192.168.77.95:8420',
       inputToken: 'custom-static-bearer',
       currentToken: 'mdk_ds_macbook_token',
       targetDeviceAccessToken: 'mdk_ds_homelab_token',
@@ -90,8 +90,8 @@ test('resolveAuthTokenForServerSwitch respects explicit manual token edits and c
   // Staying on the same server and clearing the token field respects the clear
   assert.equal(
     resolveAuthTokenForServerSwitch({
-      previousUrl: 'http://192.168.50.95:8420',
-      nextUrl: '192.168.50.95:8420',
+      previousUrl: 'http://192.168.77.95:8420',
+      nextUrl: '192.168.77.95:8420',
       inputToken: '',
       currentToken: 'old-static-token',
       targetDeviceAccessToken: 'mdk_ds_homelab_token',

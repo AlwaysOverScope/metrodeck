@@ -4,7 +4,7 @@ const DISALLOWED_SCHEMES = /^(?:javascript|data|vbscript|file):/i;
 
 /**
  * Normalizes a daemon/server URL entered by a user or loaded from persisted storage.
- * - Bare host[:port] inputs like `127.0.0.1:8420`, `localhost:8420`, `192.168.50.95:8420`,
+ * - Bare host[:port] inputs like `127.0.0.1:8420`, `localhost:8420`, `192.168.77.95:8420`,
  *   or `[::1]:8420` automatically get `http://` prepended so `fetch()` / `new URL()` never fail.
  * - Trailing slashes are stripped.
  * - Non-HTTP(S) schemes (e.g. `javascript:`, `ftp://`) or unparseable values fall back safely.
