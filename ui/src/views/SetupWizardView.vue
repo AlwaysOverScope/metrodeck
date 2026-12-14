@@ -28,7 +28,9 @@ import type {
 import AeFirstRunSyncModal from '@/components/AeFirstRunSyncModal.vue';
 import AePairPhoneModal from '@/components/AePairPhoneModal.vue';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
+import { loadDeviceSession } from '@/services/driveSync';
 import { isLocalhostUrl } from '@/services/endpointRace';
+import { resolveAuthTokenForServerSwitch } from '@/utils/serverUrl';
 
 type ChecklistSectionId = 'daemon' | 'sync' | 'providers' | 'hosting';
 
@@ -203,6 +205,18 @@ const daemonUrlInput = ref(
   isAndroid && isLocalhostUrl(settings.serverUrl) ? '' : settings.serverUrl
 );
 const authTokenInput = ref(settings.authToken);
+watch(
+  () => settings.serverUrl,
+  (nextUrl) => {
+    daemonUrlInput.value = isAndroid && isLocalhostUrl(nextUrl) ? '' : nextUrl;
+  }
+);
+watch(
+  () => settings.authToken,
+  (nextToken) => {
+    authTokenInput.value = nextToken;
+  }
+);
 const testingHealth = ref(false);
 const healthResult = ref<{ ok: boolean; detail: string; latencyMs: number; seq?: number } | null>(
   null
@@ -327,8 +341,24 @@ async function handleRestartDaemon() {
 
 async function testDaemonConnection() {
   testingHealth.value = true;
+  const previousUrl = settings.serverUrl;
+  const previousToken = settings.authToken;
   settings.setServerUrl(daemonUrlInput.value);
-  settings.authToken = authTokenInput.value;
+  daemonUrlInput.value = settings.serverUrl;
+
+  const targetDev = loadDeviceSession(settings.serverUrl);
+  const usableTargetDevToken =
+    targetDev && targetDev.accessExpiresAt > Date.now() + 30_000 ? targetDev.accessToken : null;
+  const nextToken = resolveAuthTokenForServerSwitch({
+    previousUrl,
+    nextUrl: settings.serverUrl,
+    inputToken: authTokenInput.value,
+    currentToken: previousToken,
+    targetDeviceAccessToken: usableTargetDevToken,
+    fallbackCloudIdToken: app.cloudSession?.idToken ?? null,
+  });
+  settings.authToken = nextToken;
+  authTokenInput.value = nextToken;
 
   const [httpRes, tcpRes] = await Promise.all([
     app.checkDaemonHealth(settings.serverUrl),
