@@ -37,6 +37,14 @@ export interface ChatFeedItem<InterruptKindT extends string = string, SpecialT =
    */
   unconfirmed?: boolean;
   /**
+   * A prompt still on its way: `'sending'` before the daemon acks the command carrying it,
+   * `'sent'` once it has but before the agent echoes it back.
+   *
+   * Without this an in-flight prompt looked exactly like a delivered one, so the wait after it
+   * read as the app having stalled rather than as the send still happening.
+   */
+  sendStatus?: 'sending' | 'sent';
+  /**
    * The "new messages" divider. Rendered rather than stored: the Work view splices it into a
    * copy of the feed so the real item count keeps driving the unseen pill and the empty state.
    */
