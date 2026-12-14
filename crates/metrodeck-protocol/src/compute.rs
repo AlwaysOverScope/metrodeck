@@ -304,10 +304,22 @@ pub struct ComputeCatalogEntry {
     pub ssh_configured: bool,
 }
 
-/// Full Compute Catalog response returned to agents (via MCP) and operators (via REST).
+fn default_catalog_kind() -> String {
+    "metrodeck_operator_fleet".to_string()
+}
+
+/// Full MetroDeck Operator Fleet catalog response returned to agents (via MCP) and operators (via REST).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeCatalogResponse {
     pub ok: bool,
+    /// Identifies this catalog as MetroDeck's Operator Fleet (the user's brokered machines),
+    /// distinct from any project-specific runtime, deployment, or data-center compute catalog.
+    #[serde(default = "default_catalog_kind")]
+    pub catalog_kind: String,
+    /// Explicit boundary note clarifying that these entries are MetroDeck Operator Fleet machines,
+    /// not a project's internal infrastructure or necessarily the session's local environment.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope_note: String,
     pub catalog_authorized: bool,
     pub catalog_policy_reason: String,
     #[serde(default)]
