@@ -330,6 +330,7 @@ async fn main() -> anyhow::Result<()> {
     metrodeck_server::self_host::backfill_local_default_sessions(&state);
     metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
     metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
+    metrodeck_server::queue_supervisor::spawn_prompt_queue_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());
     metrodeck_server::infra_leases::spawn_hub_lease_refresher(state.clone());
