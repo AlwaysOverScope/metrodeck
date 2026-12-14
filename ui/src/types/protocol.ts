@@ -108,6 +108,15 @@ export interface AgentSubagentInfo {
   status: string;
   summary?: string | null;
   updated_at?: string | null;
+  /**
+   * Whether the session is still waiting on this subagent.
+   *
+   * `status` cannot answer that: for a transcript-derived subagent it means "written to
+   * recently", so one that finished a second ago still reads `running`. The daemon applies the
+   * `end_turn` marker and a silence bound and reports the verdict here. Absent on older daemons,
+   * where callers fall back to `status`.
+   */
+  outstanding?: boolean;
 }
 
 export interface AgentBackgroundActivity {
