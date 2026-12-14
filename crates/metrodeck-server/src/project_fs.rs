@@ -252,6 +252,85 @@ pub fn resolve_project_local_root_for_state(
     (is_local, root_opt)
 }
 
+/// Where a session's process should start.
+///
+/// Never the daemon's own working directory. That was the silent fallback, and it put every
+/// session belonging to a project without a usable `workspace_seed` into the daemon's cwd — the
+/// fleet root, alongside `credentials/` and the live database. Measured on a live host: 14
+/// sessions across five projects, all running there, with their relative paths, searches and git
+/// commands rooted at the top of everything.
+///
+/// It also broke session identity. A runtime names its peer entries after the working directory,
+/// so every one of those sessions appeared as `<fleet-root-basename>-<hash>` and collapsed onto a
+/// single prefix, leaving agents unable to tell each other apart. Giving each session a
+/// project-specific directory fixes that as a side effect, with nothing renamed.
+///
+/// Order: the session's own worktree, then the project's resolved local root (which already
+/// handles `git_local_path`, a valid `workspace_seed`, and this host's clone of a seed that points
+/// at another machine), then the entity's own recorded seed, and finally a directory named for the
+/// project under `workspaces_dir`, created if absent. `None` only when no project is linked at
+/// all — there is nothing to name a directory after, and the caller must decide.
+pub fn resolve_session_cwd(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+) -> Option<String> {
+    if let Some(wt) = spec
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && Path::new(p).is_dir())
+    {
+        return Some(wt.to_string());
+    }
+
+    let linked_project = spec
+        .project_id
+        .as_deref()
+        .and_then(|pid| state.store.get_project(pid).ok());
+
+    if let Some(project) = linked_project.as_ref() {
+        if let (_, Some(root)) = resolve_project_local_root_for_state(state, project) {
+            if root.is_dir() {
+                return Some(root.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    if let Some(seed) = state
+        .store
+        .get_entity(&spec.entity_id)
+        .ok()
+        .and_then(|e| {
+            e.attributes
+                .get("workspace_seed")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
+        .filter(|p| Path::new(p).is_dir())
+    {
+        return Some(seed);
+    }
+
+    // Last resort: a directory of this project's own, rather than the daemon's. An empty folder is
+    // a worse starting point than a checkout but a far better one than the fleet root, and it
+    // keeps the session's identity its own.
+    let project = linked_project?;
+    let slug = metrodeck_protocol::slugify_name(&project.name, "project");
+    let dir = state.config.workspaces_dir.join(&slug);
+    if !dir.is_dir() {
+        if let Err(e) = fs::create_dir_all(&dir) {
+            tracing::warn!(
+                project_id = %project.id,
+                dir = %dir.display(),
+                error = %e,
+                "could not create a project working directory for this session"
+            );
+            return None;
+        }
+    }
+    Some(dir.to_string_lossy().into_owned())
+}
+
 /// Resolve a relative subpath strictly inside `canonical_root`.
 fn resolve_sandboxed_subpath(canonical_root: &Path, raw_subpath: &str) -> Result<(String, PathBuf), String> {
     let cleaned = raw_subpath.trim().trim_start_matches('/').trim_end_matches('/');
@@ -1427,6 +1506,175 @@ mod tests {
     use super::*;
     use crate::state::AppConfig;
     use metrodeck_store::Store;
+
+    fn session_cwd_test_spec(
+        entity_id: &str,
+        project_id: Option<&str>,
+    ) -> metrodeck_protocol::AgentSessionSpec {
+        metrodeck_protocol::AgentSessionSpec {
+            entity_id: entity_id.into(),
+            name: "cwd-test".into(),
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: Default::default(),
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: project_id.map(String::from),
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: metrodeck_protocol::EntityStatus::Idle,
+            created_at: Some(Utc::now()),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_session_never_starts_in_the_daemons_own_directory() {
+        // Measured on a live host: five projects had no usable `workspace_seed`, so 14 sessions
+        // inherited the daemon's cwd — the fleet root, next to `credentials/` and the live
+        // database. Their file searches and git commands all started from the top of everything,
+        // and because a runtime names peers after the working directory, every one of them
+        // collapsed onto the same `<fleet-root>-<hash>` prefix.
+        let tmp = std::env::temp_dir().join(format!("ae-cwd-{}", uuid::Uuid::now_v7().simple()));
+        let workspaces = tmp.join("workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let cfg = AppConfig {
+            workspaces_dir: workspaces.clone(),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        // The shape that caused it: a real project carrying no seed at all.
+        store
+            .create_project(Project {
+                id: "prj-seedless".into(),
+                name: "Seedless Project".into(),
+                description: String::new(),
+                category: String::new(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: None,
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: vec![],
+                allowed_capabilities: vec![],
+                resources: vec![],
+                metadata: Default::default(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+        let state = AppState::new(cfg, store);
+
+        let spec = session_cwd_test_spec("agt-seedless", Some("prj-seedless"));
+        let cwd = resolve_session_cwd(&state, &spec).expect("a linked project must yield a cwd");
+
+        let daemon_cwd = std::env::current_dir().unwrap();
+        assert_ne!(
+            Path::new(&cwd),
+            daemon_cwd.as_path(),
+            "a session must never be handed the daemon's own directory"
+        );
+        assert!(
+            Path::new(&cwd).starts_with(&workspaces),
+            "the fallback must live under workspaces_dir, got {cwd}"
+        );
+        assert!(Path::new(&cwd).is_dir(), "the fallback directory must exist");
+        // Named for the project, which is what makes the session's identity its own again.
+        assert!(
+            cwd.contains("seedless-project"),
+            "the directory should be named for the project, got {cwd}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_sessions_own_worktree_wins_over_everything_else() {
+        // Isolated sessions get their own checkout; nothing below should override it.
+        let tmp = std::env::temp_dir().join(format!("ae-cwd-wt-{}", uuid::Uuid::now_v7().simple()));
+        let workspaces = tmp.join("workspaces");
+        let seed = tmp.join("project-seed");
+        let worktree = tmp.join("session-worktree");
+        for d in [&workspaces, &seed, &worktree] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let cfg = AppConfig {
+            workspaces_dir: workspaces,
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_project(Project {
+                id: "prj-wt".into(),
+                name: "Worktree Project".into(),
+                description: String::new(),
+                category: String::new(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: Some(seed.to_string_lossy().into_owned()),
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: vec![],
+                allowed_capabilities: vec![],
+                resources: vec![],
+                metadata: Default::default(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+        let state = AppState::new(cfg, store);
+
+        let mut spec = session_cwd_test_spec("agt-wt", Some("prj-wt"));
+        spec.worktree_path = Some(worktree.to_string_lossy().into_owned());
+        assert_eq!(
+            resolve_session_cwd(&state, &spec).map(PathBuf::from),
+            Some(worktree.clone()),
+            "the session's own worktree must win"
+        );
+
+        // A worktree path that no longer exists must fall through, not strand the session.
+        spec.worktree_path = Some(tmp.join("deleted-worktree").to_string_lossy().into_owned());
+        assert_eq!(
+            resolve_session_cwd(&state, &spec).map(PathBuf::from),
+            Some(seed.clone()),
+            "a stale worktree path must fall through to the project root"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_session_with_no_project_at_all_resolves_to_nothing() {
+        // There is no project to name a directory after, so the caller decides rather than this
+        // function inventing a location.
+        let tmp = std::env::temp_dir().join(format!("ae-cwd-np-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(tmp.join("workspaces")).unwrap();
+        let cfg = AppConfig {
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let spec = session_cwd_test_spec("agt-orphan", None);
+        assert_eq!(resolve_session_cwd(&state, &spec), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn readme_symlink_escape_is_blocked_and_read_is_bounded() {
