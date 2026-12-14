@@ -631,7 +631,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "ask_user",
-            "description": "Ask the user a structured question surfaced directly in MetroDeck chat & mobile/desktop Inbox. Supports quick-pick options and optional free-text answers. Wait or poll get_approval_status after calling.",
+            "description": "Ask the user a structured question surfaced directly in MetroDeck chat & mobile/desktop Inbox. Supports single-select or multi-select (checkbox) quick-pick options and optional free-text answers. Wait or poll get_approval_status after calling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -643,6 +643,10 @@ pub fn mcp_tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional quick-pick answer choices. The UI automatically numbers choices (1, 2, 3...) in order, so provide concise labels in natural order (or numbered 1, 2, 3 — never A/B/C out of order) and mark a recommended choice with '(recommended)'."
+                    },
+                    "multi_select": {
+                        "type": "boolean",
+                        "description": "When true, allow the user to pick multiple options at once (checkboxes) instead of a single option (default false)."
                     },
                     "context": {
                         "type": "string",
@@ -2777,6 +2781,22 @@ async fn execute_mcp_tool_direct(
                 .get("allow_free_text")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let multi_select = args
+                .get("multi_select")
+                .or_else(|| args.get("is_multi_select"))
+                .or_else(|| args.get("allow_multiple"))
+                .and_then(|v| v.as_bool())
+                .or_else(|| {
+                    args.get("response_type")
+                        .and_then(|v| v.as_str())
+                        .map(|s| {
+                            matches!(
+                                s.trim().to_ascii_lowercase().as_str(),
+                                "multi" | "multi_select" | "multiple" | "checkbox"
+                            )
+                        })
+                })
+                .unwrap_or(false);
             let agent_id = ctx
                 .agent_id
                 .clone()
@@ -2797,6 +2817,7 @@ async fn execute_mcp_tool_direct(
                     "options": options,
                     "context": context,
                     "allow_free_text": allow_free_text,
+                    "multi_select": multi_select,
                     "requester_name": sender_label,
                 }),
                 on_approve_action: Some(metrodeck_protocol::ApprovalContinuation::AnswerUserQuestion {
@@ -5715,6 +5736,106 @@ mod tests {
             idle_steer_payload["delivery"]["interrupted_active_turn"],
             json!(false)
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_ask_user_multi_select_persists_and_fulfills_selected_options() {
+        let tmp = std::env::temp_dir()
+            .join(format!("md-mcp-ask-multi-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = crate::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::AppConfig::default()
+        };
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let ctx = McpHttpQuery {
+            project_id: None,
+            agent_id: Some("agt-qa".into()),
+            agent_name: Some("QA Agent".into()),
+            agent_role: Some("worker".into()),
+            token: None,
+        };
+
+        // 1. Multi-select question stores preview.multi_select = true
+        let created = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "ask_user",
+            &json!({
+                "question": "Which checks should run?",
+                "options": ["Unit tests", "Typecheck", "Build"],
+                "multi_select": true,
+                "allow_free_text": true
+            }),
+        )
+        .await;
+        assert_ne!(created["isError"], true, "unexpected error: {created:?}");
+        let parsed: Value =
+            serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
+        let aid = parsed["approval_id"].as_str().unwrap().to_string();
+        let saved = state.store.get_approval(&aid).unwrap();
+        assert_eq!(saved.preview["multi_select"], true);
+        assert_eq!(saved.preview["options"], json!(["Unit tests", "Typecheck", "Build"]));
+
+        // 2. Answering with selected_options (no explicit answer) synthesizes answer & preserves selected_options
+        let (decided, _seq) = crate::engine::decide_approval(
+            &state,
+            &aid,
+            metrodeck_protocol::DecideApprovalRequest {
+                approve: true,
+                note: None,
+                decided_by: Some("tester".into()),
+                override_args: Some(json!({
+                    "selected_options": ["Unit tests", "Build"]
+                })),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(decided.status, metrodeck_protocol::ApprovalStatus::Fulfilled);
+        assert_eq!(decided.decision_note.as_deref(), Some("Unit tests, Build"));
+        let exec = decided.execution_result.unwrap();
+        assert_eq!(exec["answer"], "Unit tests, Build");
+        assert_eq!(exec["selected_options"], json!(["Unit tests", "Build"]));
+
+        // 3. get_approval_status exposes both answer and selected_options
+        let status_res = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "get_approval_status",
+            &json!({ "approval_id": aid }),
+        )
+        .await;
+        assert_ne!(status_res["isError"], true);
+        let status_val: Value =
+            serde_json::from_str(status_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(status_val["execution_result"]["answer"], "Unit tests, Build");
+        assert_eq!(
+            status_val["execution_result"]["selected_options"],
+            json!(["Unit tests", "Build"])
+        );
+
+        // 4. Default ask_user sets multi_select = false
+        let single = execute_mcp_tool_direct(
+            &state,
+            &ctx,
+            "ask_user",
+            &json!({
+                "question": "Pick one target?",
+                "options": ["Staging", "Prod"]
+            }),
+        )
+        .await;
+        let single_parsed: Value =
+            serde_json::from_str(single["content"][0]["text"].as_str().unwrap()).unwrap();
+        let single_id = single_parsed["approval_id"].as_str().unwrap();
+        let single_saved = state.store.get_approval(single_id).unwrap();
+        assert_eq!(single_saved.preview["multi_select"], false);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

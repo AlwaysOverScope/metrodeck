@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSpecFlowStore } from '@/stores/specflow';
+import { shouldTriggerHoverRenameKey } from '@/utils/hoverRenameShortcut';
 import AeBrandLogo from '@/components/AeBrandLogo.vue';
 import SfStatusIcon from './SfStatusIcon.vue';
 import type { NoteTreeEntry, AgentSessionSpec } from '@/types/protocol';
@@ -99,21 +100,97 @@ function onDocClick(ev: MouseEvent) {
   }
 }
 
+const hoveredAgentId = ref<string | null>(null);
+const renamingAgentId = ref<string | null>(null);
+const renameAgentDraft = ref('');
+const renameAgentInputEl = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+let renameAgentFinalized = false;
+
+function startInlineAgentRename(agent: AgentSessionSpec) {
+  renamingAgentId.value = agent.entity_id;
+  renameAgentDraft.value = sf.agentDisplayName(agent);
+  renameAgentFinalized = false;
+  void nextTick(() => {
+    const raw = renameAgentInputEl.value;
+    const el = Array.isArray(raw) ? raw[0] ?? null : raw;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  });
+}
+
+function cancelInlineAgentRename() {
+  renameAgentFinalized = true;
+  renamingAgentId.value = null;
+  renameAgentDraft.value = '';
+}
+
+async function commitInlineAgentRename(agent: AgentSessionSpec) {
+  if (renameAgentFinalized || renamingAgentId.value !== agent.entity_id) return;
+  renameAgentFinalized = true;
+  const nextName = renameAgentDraft.value.trim();
+  renamingAgentId.value = null;
+  renameAgentDraft.value = '';
+  if (!nextName || nextName === sf.agentDisplayName(agent)) return;
+  try {
+    await app.renameAgent(agent.entity_id, nextName);
+    app.addToast('success', 'Session renamed', nextName);
+  } catch (err) {
+    app.addToast('danger', 'Rename failed', err instanceof Error ? err.message : String(err));
+  }
+}
+
 function onDocKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && permDropdownOpen.value) {
-    permDropdownOpen.value = false;
+  if (ev.key === 'Escape') {
+    if (renamingAgentId.value) {
+      cancelInlineAgentRename();
+      return;
+    }
+    if (permDropdownOpen.value) {
+      permDropdownOpen.value = false;
+    }
+    return;
+  }
+
+  if (
+    shouldTriggerHoverRenameKey(ev, {
+      hasHoveredTarget: Boolean(hoveredAgentId.value),
+      overlayOpen: app.commandPaletteOpen,
+      alreadyRenaming: Boolean(renamingAgentId.value),
+    }) &&
+    hoveredAgentId.value
+  ) {
+    const agent = sf.projectAgents.find((a) => a.entity_id === hoveredAgentId.value);
+    if (!agent) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    startInlineAgentRename(agent);
+  }
+}
+
+function onSidebarWindowBlur() {
+  hoveredAgentId.value = null;
+}
+
+function clearHoveredAgent(entityId: string) {
+  if (hoveredAgentId.value === entityId) {
+    hoveredAgentId.value = null;
   }
 }
 
 onMounted(() => {
   document.addEventListener('mousedown', onDocClick);
   window.addEventListener('keydown', onDocKeydown);
+  window.addEventListener('blur', onSidebarWindowBlur);
 });
 
 onUnmounted(() => {
   resizing = false;
+  hoveredAgentId.value = null;
   document.removeEventListener('mousedown', onDocClick);
   window.removeEventListener('keydown', onDocKeydown);
+  window.removeEventListener('blur', onSidebarWindowBlur);
 });
 
 type TreeNode = FolderTreeNode<NoteTreeEntry>;
@@ -515,6 +592,13 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
         label: 'Open Agent Chat',
         icon: 'chat',
         action: () => emit('select-agent', agent.entity_id),
+      },
+      {
+        id: 'sf-agent-rename',
+        label: 'Rename Session',
+        hint: 'F2',
+        icon: 'edit',
+        action: () => startInlineAgentRename(agent),
       },
       {
         id: 'sf-agent-routing',
@@ -1043,11 +1127,26 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
             <button
               type="button"
               class="sf-team-agent-row"
-              @click="emit('select-agent', entry.agent.entity_id)"
+              :title="`${sf.agentDisplayName(entry.agent)} — click to open, F2 to rename`"
+              @click="renamingAgentId !== entry.agent.entity_id && emit('select-agent', entry.agent.entity_id)"
+              @mouseenter="hoveredAgentId = entry.agent.entity_id"
+              @mouseleave="clearHoveredAgent(entry.agent.entity_id)"
               @contextmenu.prevent.stop="openAgentContextMenu($event, entry.agent)"
             >
               <SfStatusIcon :status="entry.status" :size="13" />
-              <span class="sf-team-agent-name">{{ sf.agentDisplayName(entry.agent) }}</span>
+              <input
+                v-if="renamingAgentId === entry.agent.entity_id"
+                ref="renameAgentInputEl"
+                v-model="renameAgentDraft"
+                type="text"
+                class="sf-agent-rename-input"
+                aria-label="Rename session"
+                @click.stop
+                @keydown.enter.prevent="commitInlineAgentRename(entry.agent)"
+                @keydown.esc.prevent="cancelInlineAgentRename"
+                @blur="commitInlineAgentRename(entry.agent)"
+              />
+              <span v-else class="sf-team-agent-name">{{ sf.agentDisplayName(entry.agent) }}</span>
               <span
                 class="sf-mach-pill"
                 :class="`sf-mach-pill--${sf.getMachineLabelForAgent(entry.agent).cls}`"
@@ -1099,12 +1198,27 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
           type="button"
           class="sf-agent-card"
           :class="{ 'is-active': props.selectedAgentId === ag.entity_id }"
-          @click="emit('select-agent', ag.entity_id)"
+          :title="`${sf.agentDisplayName(ag)} — click to open, F2 to rename`"
+          @click="renamingAgentId !== ag.entity_id && emit('select-agent', ag.entity_id)"
+          @mouseenter="hoveredAgentId = ag.entity_id"
+          @mouseleave="clearHoveredAgent(ag.entity_id)"
           @contextmenu.prevent.stop="openAgentContextMenu($event, ag)"
         >
           <div class="sf-agent-card__top">
             <SfStatusIcon :status="sf.getAgentStatus(ag)" :size="13" />
-            <span class="sf-agent-card__name">{{ sf.agentDisplayName(ag) }}</span>
+            <input
+              v-if="renamingAgentId === ag.entity_id"
+              ref="renameAgentInputEl"
+              v-model="renameAgentDraft"
+              type="text"
+              class="sf-agent-rename-input"
+              aria-label="Rename session"
+              @click.stop
+              @keydown.enter.prevent="commitInlineAgentRename(ag)"
+              @keydown.esc.prevent="cancelInlineAgentRename"
+              @blur="commitInlineAgentRename(ag)"
+            />
+            <span v-else class="sf-agent-card__name">{{ sf.agentDisplayName(ag) }}</span>
             <span
               class="sf-mach-pill"
               :class="`sf-mach-pill--${sf.getMachineLabelForAgent(ag).cls}`"
@@ -1892,6 +2006,21 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sf-agent-rename-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--ae-accent-primary, #8b7dff);
+  background: var(--ae-bg-canvas, #0b0d12);
+  color: var(--ae-text-primary, #f3f4fa);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  outline: none;
 }
 
 .sf-agent-card__sub {

@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { compareSessionStatus } from '@/utils/sessionOrder';
+import { shouldTriggerHoverRenameKey } from '@/utils/hoverRenameShortcut';
 import {
   formatKind,
   type AgentRuntime,
@@ -1249,13 +1250,82 @@ let isDashboardActive = true;
 
 function onGlobalKeydown(e: KeyboardEvent) {
   if (!isDashboardActive) return;
+  const hovered = hoveredAgent.value;
+  if (
+    shouldTriggerHoverRenameKey(e, {
+      hasHoveredTarget: Boolean(hovered?.entityId),
+      overlayOpen: Boolean(inspectingApproval.value) || showSpawnModal.value || app.commandPaletteOpen,
+      alreadyRenaming: Boolean(renamingAgentId.value),
+    }) &&
+    hovered?.entityId
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    startInlineAgentRename(hovered);
+    return;
+  }
   const tag = (e.target as HTMLElement | null)?.tagName;
   if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
     e.preventDefault();
     searchInputEl.value?.focus();
   } else if (e.key === 'Escape') {
+    if (renamingAgentId.value) {
+      cancelInlineAgentRename();
+      return;
+    }
     openMenuKey.value = null;
     showCustomize.value = false;
+  }
+}
+
+function onDashboardWindowBlur() {
+  hoveredAgent.value = null;
+}
+
+const hoveredAgent = ref<FleetAgent | null>(null);
+function clearHoveredAgent(key: string) {
+  if (hoveredAgent.value?.key === key) {
+    hoveredAgent.value = null;
+  }
+}
+const renamingAgentId = ref<string | null>(null);
+const renameAgentDraft = ref('');
+const renameAgentInputEl = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+let renameAgentFinalized = false;
+
+function startInlineAgentRename(agent: FleetAgent) {
+  if (!agent.entityId) return;
+  renamingAgentId.value = agent.entityId;
+  renameAgentDraft.value = agent.label;
+  renameAgentFinalized = false;
+  void nextTick(() => {
+    const raw = renameAgentInputEl.value;
+    const el = Array.isArray(raw) ? raw[0] ?? null : raw;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  });
+}
+
+function cancelInlineAgentRename() {
+  renameAgentFinalized = true;
+  renamingAgentId.value = null;
+  renameAgentDraft.value = '';
+}
+
+async function commitInlineAgentRename(agent: FleetAgent) {
+  if (renameAgentFinalized || !agent.entityId || renamingAgentId.value !== agent.entityId) return;
+  renameAgentFinalized = true;
+  const nextName = renameAgentDraft.value.trim();
+  renamingAgentId.value = null;
+  renameAgentDraft.value = '';
+  if (!nextName || nextName === agent.label) return;
+  try {
+    await app.renameAgent(agent.entityId, nextName);
+    app.addToast('success', 'Session renamed', nextName);
+  } catch (err) {
+    app.addToast('danger', 'Rename failed', err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -1298,6 +1368,7 @@ onMounted(() => {
   void app.refreshUsage().catch(() => null);
   startDashboardTimers();
   window.addEventListener('keydown', onGlobalKeydown);
+  window.addEventListener('blur', onDashboardWindowBlur);
   window.addEventListener('click', onDocClick);
 });
 
@@ -1310,13 +1381,16 @@ onActivated(() => {
 
 onDeactivated(() => {
   isDashboardActive = false;
+  hoveredAgent.value = null;
   stopDashboardTimers();
 });
 
 onUnmounted(() => {
   isDashboardActive = false;
+  hoveredAgent.value = null;
   stopDashboardTimers();
   window.removeEventListener('keydown', onGlobalKeydown);
+  window.removeEventListener('blur', onDashboardWindowBlur);
   window.removeEventListener('click', onDocClick);
 });
 
@@ -1462,6 +1536,13 @@ function openDashboardAgentContextMenu(ev: MouseEvent, agent: FleetAgent) {
         label: expandedPeeks.value.has(agent.key) ? 'Hide Recent Turns' : 'Peek Recent Turns',
         icon: 'open',
         action: () => togglePeek(agent),
+      },
+      {
+        id: 'rename',
+        label: 'Rename Session',
+        hint: 'F2',
+        icon: 'edit',
+        action: () => startInlineAgentRename(agent),
       },
       {
         id: 'fork',
@@ -1978,12 +2059,32 @@ function openDashboardGitRowContextMenu(
                   'agent-row--blue': agent.status === 'working',
                   'agent-row--violet': agent.status === 'waiting_on_subagents',
                 }"
+                @mouseenter="hoveredAgent = agent"
+                @mouseleave="clearHoveredAgent(agent.key)"
                 @contextmenu="openDashboardAgentContextMenu($event, agent)"
               >
                 <div class="agent-row__top">
                   <div class="agent-row__who">
                     <AeProviderLogo :provider="agent.runtime" size="sm" />
-                    <button type="button" class="agent-row__name" @click="jumpToAgent(agent, 'chat')">
+                    <input
+                      v-if="agent.entityId && renamingAgentId === agent.entityId"
+                      ref="renameAgentInputEl"
+                      v-model="renameAgentDraft"
+                      type="text"
+                      class="agent-row__rename-input"
+                      aria-label="Rename session"
+                      @click.stop
+                      @keydown.enter.prevent="commitInlineAgentRename(agent)"
+                      @keydown.esc.prevent="cancelInlineAgentRename"
+                      @blur="commitInlineAgentRename(agent)"
+                    />
+                    <button
+                      v-else
+                      type="button"
+                      class="agent-row__name"
+                      :title="agent.entityId ? `${agent.label} — click to open, F2 to rename` : agent.label"
+                      @click="jumpToAgent(agent, 'chat')"
+                    >
                       {{ agent.label }}
                     </button>
                     <span class="mini-tag">{{ agent.projectName }}</span>
@@ -3236,6 +3337,21 @@ button.kpi-chip:hover {
 
 .agent-row__name:hover {
   color: var(--ae-accent-primary);
+}
+
+.agent-row__rename-input {
+  height: 22px;
+  min-width: 110px;
+  max-width: 220px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-accent-primary);
+  background: var(--ae-bg-canvas);
+  color: var(--ae-text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
 }
 
 .agent-row__actions {

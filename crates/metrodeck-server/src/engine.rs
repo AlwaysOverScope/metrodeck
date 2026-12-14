@@ -5444,15 +5444,44 @@ pub async fn decide_approval(
                 }
             }
             ApprovalContinuation::AnswerUserQuestion { agent_id } => {
-                let answer = req
+                let selected_options: Vec<String> = req
+                    .override_args
+                    .as_ref()
+                    .and_then(|v| v.get("selected_options"))
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| {
+                                x.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let explicit_answer = req
                     .override_args
                     .as_ref()
                     .and_then(|v| v.get("answer"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .or_else(|| req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-                    .unwrap_or("Approved / Yes");
+                    .or_else(|| req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+                let answer = match explicit_answer {
+                    Some(a) => a.to_string(),
+                    None if !selected_options.is_empty() => selected_options.join(", "),
+                    None => "Approved / Yes".to_string(),
+                };
+                if item
+                    .decision_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    item.decision_note = Some(answer.clone());
+                }
                 let formatted = format!(
                     "[User answered your question \"{}\"]: {}",
                     item.title, answer
@@ -5462,12 +5491,16 @@ pub async fn decide_approval(
                 // pre-flipping `Working`!) and spawns tmux I/O asynchronously in milliseconds.
                 deferred_user_question = Some((agent_id.clone(), formatted));
                 item.status = ApprovalStatus::Fulfilled;
-                item.execution_result = Some(json!({
+                let mut result = json!({
                     "ok": true,
                     "agent_id": agent_id,
                     "answer": answer,
                     "delivered": true,
-                }));
+                });
+                if !selected_options.is_empty() {
+                    result["selected_options"] = json!(selected_options);
+                }
+                item.execution_result = Some(result);
             }
             ApprovalContinuation::CreateSuggestionPr {
                 project_id,

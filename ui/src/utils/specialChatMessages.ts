@@ -64,7 +64,7 @@ function parseSpecialOnly(trimmed: string): SpecialChatMessage | null {
 
   // 1. Code Review — APPROVED (current & legacy formats)
   const crApproved = trimmed.match(
-    /^\[MetroDeck Code Review APPROVED\]\s+"([^"]+)"\s+on branch '([^']+)'\s+\(([^)]+)\)\.?\s*([\s\S]*)$/i
+    /^\[MetroDeck Code Review APPROVED\]\s+"([\s\S]+?)"\s+on branch '([^']+)'\s+\(([^)]+)\)\.?\s*([\s\S]*)$/i
   );
   if (crApproved) {
     const [, title, branch, outcome, rest] = crApproved;
@@ -101,7 +101,7 @@ function parseSpecialOnly(trimmed: string): SpecialChatMessage | null {
 
   // 2. Code Review — Approval Execution Failed
   const crFailed = trimmed.match(
-    /^\[MetroDeck Code Review\s*[—–-]\s*Approval Execution Failed\]\s+"([^"]+)"\s+on branch '([^']+)'\s*(?:->|→)\s*'([^']+)'[^:]*:\s*([\s\S]*)$/i
+    /^\[MetroDeck Code Review\s*[—–-]\s*Approval Execution Failed\]\s+"([\s\S]+?)"\s+on branch '([^']+)'\s*(?:->|→)\s*'([^']+)'[^:]*:\s*([\s\S]*)$/i
   );
   if (crFailed) {
     const [, title, branch, baseBranch, rest] = crFailed;
@@ -119,7 +119,7 @@ function parseSpecialOnly(trimmed: string): SpecialChatMessage | null {
 
   // 3. Code Review — Changes Requested (current & legacy formats)
   const crChanges = trimmed.match(
-    /^\[MetroDeck Code Review\s*[—–-]\s*Changes Requested\]\s+"([^"]+)"\s+on branch '([^']+)'\s*(?:->|→)\s*'([^']+)'(?:\s+needs changes:\s*|\s+)([\s\S]*)$/i
+    /^\[MetroDeck Code Review\s*[—–-]\s*Changes Requested\]\s+"([\s\S]+?)"\s+on branch '([^']+)'\s*(?:->|→)\s*'([^']+)'(?:\s+needs changes:\s*|\s+)([\s\S]*)$/i
   );
   if (crChanges) {
     const [, title, branch, baseBranch, rest] = crChanges;
@@ -186,7 +186,8 @@ function parseSpecialOnly(trimmed: string): SpecialChatMessage | null {
   }
 
   // 5. Inbox Q&A Answer (`[User answered your question "<q>"]: <ans>`)
-  const qaAnswer = trimmed.match(/^\[User answered your question "([^"]+)"\]:\s*([\s\S]+)$/);
+  // Use a non-greedy match up to `"]:` so question titles containing embedded quotes still parse.
+  const qaAnswer = trimmed.match(/^\[User answered your question "([\s\S]+?)"\]:\s*([\s\S]+)$/);
   if (qaAnswer) {
     const [, question, rawAns] = qaAnswer;
     const declined = /^\[User declined to answer\]/i.test(rawAns.trim());
@@ -361,6 +362,77 @@ export function parsePromptMessage(rawText: string): ParsedPromptMessage {
     special: null,
     cleanText: input,
   };
+}
+
+const SPECIAL_SEGMENT_START_RE =
+  /^(?:\[User answered your question "|\[MetroDeck (?:Code Review|Access Granted|Compute Access Granted|Suggestion Approved|Extension Installed|Project Orchestrator)|\[From [^\[\]()]+(?:\s+\([^)]+\))?\]:\s|\[Autonomous \/goal mode activated\])/i;
+
+function splitConsecutiveSpecialChunks(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  if (lines.length <= 1) return [text];
+
+  const chunks: string[] = [];
+  let current: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmedLine = line.trimStart();
+    if (
+      i > 0 &&
+      current.some((l) => l.trim().length > 0) &&
+      SPECIAL_SEGMENT_START_RE.test(trimmedLine)
+    ) {
+      const joined = current.join('\n').trim();
+      if (joined) chunks.push(joined);
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+
+  const tail = current.join('\n').trim();
+  if (tail) chunks.push(tail);
+  return chunks.length > 0 ? chunks : [text];
+}
+
+/**
+ * Parse a user-role transcript message into one or more segments so back-to-back
+ * automated/special prompts (such as answering two questions in a row before the
+ * agent replies) each render with their own structured overlay card.
+ */
+export function parsePromptMessageSegments(rawText: string): ParsedPromptMessage[] {
+  const input = rawText ?? '';
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return [{ systemNotice: null, special: null, cleanText: input }];
+  }
+
+  const noticeMatch = trimmed.match(LEADING_SYSTEM_NOTICE_RE);
+  if (noticeMatch) {
+    const noticeText = noticeMatch[1].trim();
+    const remainder = noticeMatch[2].trim();
+    if (!remainder) {
+      return [parsePromptMessage(trimmed)];
+    }
+    const chunks = splitConsecutiveSpecialChunks(remainder);
+    return chunks.map((chunk, idx) => {
+      const parsed = parsePromptMessage(chunk);
+      if (idx === 0) {
+        return {
+          systemNotice: parsed.systemNotice ?? noticeText,
+          special: parsed.special,
+          cleanText: parsed.cleanText,
+        };
+      }
+      return parsed;
+    });
+  }
+
+  const chunks = splitConsecutiveSpecialChunks(trimmed);
+  if (chunks.length === 1) {
+    return [parsePromptMessage(input)];
+  }
+  return chunks.map((chunk) => parsePromptMessage(chunk));
 }
 
 /**

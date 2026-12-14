@@ -1,6 +1,6 @@
 import { interruptTagLabel, parseUserInterruptMarker, type InterruptKind } from './chatInterrupted.ts';
 import { isDuplicateQueuedTranscriptMessage } from './chatQueueDedup.ts';
-import { parsePromptMessage, type SpecialChatMessage } from './specialChatMessages.ts';
+import { parsePromptMessageSegments, type SpecialChatMessage } from './specialChatMessages.ts';
 
 /**
  * Pure helpers for rendering an agent chat turn.
@@ -303,22 +303,25 @@ for (let i = 0; i < messages.length; i++) {
       }
       const attachedInterrupt = parsedInt.kind ?? pendingInterrupt?.kind;
       pendingInterrupt = null;
-      const parsedPrompt = parsePromptMessage(parsedInt.cleanText);
-      items.push({
-        id: msg.id,
-        role: 'user',
-        text: parsedPrompt.cleanText,
-        calls: [],
-        thoughts: [],
-        notes: [],
-        model: msg.model ?? undefined,
-        created_at: msg.created_at ?? undefined,
-        queued: Boolean(msg.queued),
-        images: msg.images,
-        interruptedKind: attachedInterrupt,
-        specialMessage: parsedPrompt.special ?? undefined,
-        systemNotice: parsedPrompt.systemNotice ?? undefined,
-      });
+      const segments = parsePromptMessageSegments(parsedInt.cleanText);
+      for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+        const parsedPrompt = segments[segIdx];
+        items.push({
+          id: segIdx === 0 ? msg.id : `${msg.id}#seg-${segIdx}`,
+          role: 'user',
+          text: parsedPrompt.cleanText,
+          calls: [],
+          thoughts: [],
+          notes: [],
+          model: msg.model ?? undefined,
+          created_at: msg.created_at ?? undefined,
+          queued: Boolean(msg.queued),
+          images: segIdx === 0 ? msg.images : undefined,
+          interruptedKind: segIdx === 0 ? attachedInterrupt : undefined,
+          specialMessage: parsedPrompt.special ?? undefined,
+          systemNotice: parsedPrompt.systemNotice ?? undefined,
+        });
+      }
       continue;
     }
     flushPendingInterruptAsDivider();
