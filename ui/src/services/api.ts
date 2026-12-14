@@ -2681,6 +2681,57 @@ export class AeApiClient {
     );
   }
 
+  /** Core's single networking policy: ranks routes best-first with the reason for each. */
+  async rankNetworkRoutes(urls: string[]): Promise<{
+    ok: boolean;
+    routes: Array<{
+      url: string;
+      kind: string;
+      mesh?: string | null;
+      credential_safe: boolean;
+      rank: number;
+      label: string;
+    }>;
+  }> {
+    return this.request(
+      '/api/v1/network/rank',
+      { method: 'POST', body: JSON.stringify({ urls }) },
+      6_000
+    );
+  }
+
+  /** Mesh VPNs Core detects as connected on its machine. */
+  async getNetworkStatus(): Promise<{
+    ok: boolean;
+    meshes: Array<{ product: string; interface: string; address: string; network: string }>;
+  }> {
+    return this.request('/api/v1/network/status', {}, 6_000);
+  }
+
+  async mintPeerCollabWsTicket(req: {
+    target_url: string;
+    infra_id?: string | null;
+  }): Promise<{
+    ok: boolean;
+    ticket: string;
+    expires_in_secs?: number;
+    unsupported?: boolean;
+    /** Set when Core switched to a secure address for the same hub (e.g. Tailscale over LAN). */
+    hub_url?: string | null;
+  }> {
+    return this.request(
+      '/api/v1/collab/peer-ws-ticket',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          target_url: req.target_url,
+          ...(req.infra_id ? { infra_id: req.infra_id } : {}),
+        }),
+      },
+      12_000
+    );
+  }
+
   async updateCollabConfig(
     req: import('@/types/protocol').UpdateCollabConfigRequest
   ): Promise<{

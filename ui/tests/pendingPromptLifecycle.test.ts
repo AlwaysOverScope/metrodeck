@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  ACCEPTED_PROMPT_GRACE_MS,
   PENDING_PROMPT_GRACE_MS,
   pendingPromptDisposition,
   shouldKeepPendingPrompt,
@@ -82,5 +83,188 @@ test('the grace period is long enough to not cry wolf', () => {
   assert.ok(
     PENDING_PROMPT_GRACE_MS >= 5_000,
     `${PENDING_PROMPT_GRACE_MS}ms would flag healthy sends`
+  );
+});
+
+/**
+ * Acceptance vs. echo.
+ *
+ * The badge was telling readers their delivered messages had never been acknowledged. A session
+ * whose child had exited cold-started on the prompt and took 13s to produce its first frame — the
+ * daemon had the prompt the whole time and the agent answered it, but the transcript echo lost its
+ * race with the 15s window. Acceptance is a separate fact from visibility, so it gets its own input.
+ */
+const ACCEPTED: PendingPromptInput = { ...JUST_SENT, accepted: true };
+
+test('an accepted prompt is not called unacknowledged just because the echo is slow', () => {
+  // The reported bug: 13s cold start, 15s window, message delivered and answered.
+  const coldStart = { ...ACCEPTED, ageMs: 13_000 };
+  assert.equal(pendingPromptDisposition(coldStart), 'pending');
+  // And well past the old window, which is where it used to flip.
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, ageMs: PENDING_PROMPT_GRACE_MS + 1 }),
+    'pending',
+    'the daemon has it; nothing is lost yet'
+  );
+});
+
+test('an unaccepted prompt still escalates on the short window', () => {
+  // Nothing took responsibility for this one, so the original behaviour must be untouched.
+  assert.equal(
+    pendingPromptDisposition({ ...JUST_SENT, ageMs: PENDING_PROMPT_GRACE_MS + 1 }),
+    'unconfirmed'
+  );
+});
+
+test('acceptance is not delivery — an accepted prompt escalates eventually', () => {
+  // A prompt can be acked and then dropped below (pasted into a TUI that was mid-execution), so
+  // acceptance must buy time rather than silence.
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, ageMs: ACCEPTED_PROMPT_GRACE_MS + 1 }),
+    'unconfirmed'
+  );
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, ageMs: ACCEPTED_PROMPT_GRACE_MS }),
+    'pending',
+    'the boundary itself is still pending'
+  );
+});
+
+test('a durable record settles an accepted prompt at any age', () => {
+  const ancient = { ...ACCEPTED, ageMs: 10 * ACCEPTED_PROMPT_GRACE_MS };
+  assert.equal(pendingPromptDisposition({ ...ancient, reflected: true }), 'settled');
+  assert.equal(pendingPromptDisposition({ ...ancient, queued: true }), 'settled');
+});
+
+test('an explicit graceMs still wins over the accepted window', () => {
+  // Callers that know better keep control; otherwise this would be two knobs fighting.
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, ageMs: 3000, graceMs: 1000 }),
+    'unconfirmed'
+  );
+});
+
+test('the accepted window covers a cold agent start with room to spare', () => {
+  // 13s measured on a real cold start; the window should not be a near-miss away from it.
+  assert.ok(
+    ACCEPTED_PROMPT_GRACE_MS >= 60_000,
+    `${ACCEPTED_PROMPT_GRACE_MS}ms is too tight for a cold start plus a poll interval`
+  );
+  assert.ok(
+    ACCEPTED_PROMPT_GRACE_MS > PENDING_PROMPT_GRACE_MS,
+    'acceptance must buy more time, not less'
+  );
+});
+
+/**
+ * In the engine's hands.
+ *
+ * `accepted` only turns true once the ack comes *back*, so every prompt spent its first seconds
+ * on the short window — including the cold start that takes longer than the window itself. The
+ * badge then fired on a prompt that was mid-delivery, which is the exact complaint: a message
+ * reported as never acknowledged while it was being answered.
+ */
+const IN_OUTBOX: PendingPromptInput = { ...JUST_SENT, inOutbox: true };
+
+test('a command the engine is still carrying is never called unacknowledged', () => {
+  // No ack yet, well past the short window — but the sync engine still holds the command, so it
+  // demonstrably has not been lost.
+  assert.equal(
+    pendingPromptDisposition({ ...IN_OUTBOX, ageMs: PENDING_PROMPT_GRACE_MS + 1 }),
+    'pending'
+  );
+  assert.equal(
+    pendingPromptDisposition({ ...IN_OUTBOX, ageMs: 10 * ACCEPTED_PROMPT_GRACE_MS }),
+    'pending',
+    'age gets no vote while the engine is still working on it'
+  );
+});
+
+test('leaving the outbox unacknowledged still escalates', () => {
+  // The entry is gone — acked or dropped — and nothing durable shows the message. That is the
+  // state the badge exists for, and it must survive this change.
+  assert.equal(
+    pendingPromptDisposition({ ...JUST_SENT, ageMs: PENDING_PROMPT_GRACE_MS + 1 }),
+    'unconfirmed'
+  );
+});
+
+test('a durable record still settles a command that is in the outbox', () => {
+  // Being carried must not outrank having actually arrived, or the bubble would linger next to
+  // the real message it duplicates.
+  assert.equal(pendingPromptDisposition({ ...IN_OUTBOX, reflected: true }), 'settled');
+  assert.equal(pendingPromptDisposition({ ...IN_OUTBOX, queued: true }), 'settled');
+});
+
+test('an explicit grace does not override being in the engine', () => {
+  // A caller tightening the window is asking "how long before I worry", and the answer while the
+  // command is still held is "not yet".
+  assert.equal(
+    pendingPromptDisposition({ ...IN_OUTBOX, ageMs: 60_000, graceMs: 10 }),
+    'pending'
+  );
+});
+
+/**
+ * Mid-turn.
+ *
+ * The third thing this badge got wrong, and the one that showed a fixed window was the wrong
+ * instrument entirely. An ACP turn appends no user echo until it finishes — the daemon awaits the
+ * whole prompt — so a turn that spends four minutes running shell commands has an accepted prompt,
+ * no echo, and an expired 120s grace. The reader was told their message had never been
+ * acknowledged while they watched the agent answer it.
+ *
+ * Turn duration has no upper bound, so no window can fix this. Activity can.
+ */
+const MID_TURN: PendingPromptInput = { ...ACCEPTED, turnActive: true };
+
+test('an accepted prompt is never called unacknowledged while the agent is mid-turn', () => {
+  // The reported bug: a long ACP turn, visibly running shell commands, badge showing.
+  assert.equal(
+    pendingPromptDisposition({ ...MID_TURN, ageMs: ACCEPTED_PROMPT_GRACE_MS + 1 }),
+    'pending'
+  );
+  assert.equal(
+    pendingPromptDisposition({ ...MID_TURN, ageMs: 30 * ACCEPTED_PROMPT_GRACE_MS }),
+    'pending',
+    'turn duration has no upper bound, so neither can the patience'
+  );
+});
+
+test('a turn that ends with no echo still escalates', () => {
+  // The other half, and the reason this suppresses rather than settles: once the turn is over,
+  // a missing echo is real evidence of loss and the badge must still fire.
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, turnActive: false, ageMs: ACCEPTED_PROMPT_GRACE_MS + 1 }),
+    'unconfirmed'
+  );
+});
+
+test('a mid-turn prompt that was never accepted still escalates', () => {
+  // An agent can be mid-turn on an *earlier* prompt while this one was dropped on the way. Without
+  // an ack there is nothing tying this message to the work being done, so the warning stands.
+  assert.equal(
+    pendingPromptDisposition({
+      ...JUST_SENT,
+      turnActive: true,
+      ageMs: PENDING_PROMPT_GRACE_MS + 1,
+    }),
+    'unconfirmed'
+  );
+});
+
+test('a durable record settles a mid-turn prompt', () => {
+  // Being answered must not outrank having actually arrived, or the bubble would linger beside the
+  // real message for the whole turn.
+  assert.equal(pendingPromptDisposition({ ...MID_TURN, reflected: true }), 'settled');
+  assert.equal(pendingPromptDisposition({ ...MID_TURN, queued: true }), 'settled');
+});
+
+test('an explicit grace does not override an active turn', () => {
+  // Same reasoning as the outbox case: a caller tightening the window is asking "how long before I
+  // worry", and while the agent is working the answer is still "not yet".
+  assert.equal(
+    pendingPromptDisposition({ ...MID_TURN, ageMs: 10 * 60_000, graceMs: 10 }),
+    'pending'
   );
 });

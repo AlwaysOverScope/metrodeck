@@ -296,11 +296,7 @@ async fn main() -> anyhow::Result<()> {
     // Reset any stale 'working' / 'waiting_on_subagents' agent sessions from a prior daemon exit back to 'idle'.
     if let Ok(sessions) = store.list_agent_sessions() {
         for mut sess in sessions {
-            if matches!(
-                sess.status,
-                metrodeck_protocol::EntityStatus::Working
-                    | metrodeck_protocol::EntityStatus::WaitingOnSubagents
-            ) {
+            if sess.status.is_mid_turn() {
                 sess.status = metrodeck_protocol::EntityStatus::Idle;
                 sess.updated_at = chrono::Utc::now();
                 let _ = store.upsert_agent_session(sess.clone());
@@ -330,6 +326,7 @@ async fn main() -> anyhow::Result<()> {
     metrodeck_server::self_host::backfill_local_default_sessions(&state);
     metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
     metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
+    metrodeck_server::queue_supervisor::spawn_prompt_queue_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());
     metrodeck_server::infra_leases::spawn_hub_lease_refresher(state.clone());
