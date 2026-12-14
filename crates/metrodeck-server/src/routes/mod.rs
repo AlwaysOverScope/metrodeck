@@ -442,6 +442,8 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/stack/topology",
             get(crate::infra_registry::api_stack_topology),
         )
+        .route("/api/v1/network/status", get(crate::net_routes::api_network_status))
+        .route("/api/v1/network/rank", post(crate::net_routes::api_network_rank))
         .route("/api/v1/infras", get(crate::infra_registry::api_list_infras))
         .route(
             "/api/v1/infras/connect",
