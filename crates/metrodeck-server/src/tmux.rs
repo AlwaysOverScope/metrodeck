@@ -4560,6 +4560,53 @@ fn read_proc_command(pid: u32) -> Option<(String, String)> {
     Some((cmd, status))
 }
 
+/// A process's parent, from the contents of `/proc/<pid>/stat`.
+///
+/// Split out from the file read so the field arithmetic can be tested: `comm` is parenthesised
+/// and may itself contain spaces and parens, so the fields can only be counted from the *last*
+/// `)`. After it they are `state ppid ...`, making `ppid` the second token — an off-by-one here
+/// returns the process state as a pid, the collapse quietly stops collapsing, and every test that
+/// passes triples directly still passes.
+pub(crate) fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
+    let after = stat.rsplit_once(')')?.1;
+    after.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// A process's parent, from `/proc/<pid>/stat`.
+fn read_proc_ppid(pid: u32) -> Option<u32> {
+    parse_proc_stat_ppid(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Collapse a process tree into the jobs that were actually launched.
+///
+/// Walking descendants and counting each one answers "how many processes are alive", which is a
+/// different question. One background job is a tree: a poll loop waiting between checks is `bash`
+/// plus a `sleep`; a build is `npm` plus `node` plus however many workers it forks. Counting every
+/// node reports a single job as several — which is how one CI watcher came to be advertised as
+/// "2 background jobs".
+///
+/// So a process whose parent is already counted belongs to that parent's job. Expects
+/// parent-before-child order, which is what `collect_descendant_pids` produces.
+pub(crate) fn select_background_job_pids(procs: &[(u32, u32, String)]) -> Vec<u32> {
+    let mut claimed: HashSet<u32> = HashSet::new();
+    let mut roots = Vec::new();
+    for (pid, ppid, cmd) in procs {
+        if is_primary_agent_or_mcp_process(cmd) {
+            // Not a job, and not a job's owner either: a shell it started is its own root. Leaving
+            // it unclaimed is what lets that happen.
+            continue;
+        }
+        if claimed.contains(ppid) {
+            // Part of a job already counted. Still claimed, so its own children collapse too.
+            claimed.insert(*pid);
+            continue;
+        }
+        claimed.insert(*pid);
+        roots.push(*pid);
+    }
+    roots
+}
+
 fn is_primary_agent_or_mcp_process(cmd: &str) -> bool {
     let lower = cmd.to_ascii_lowercase();
     let first = lower.split_whitespace().next().unwrap_or("");
@@ -5131,16 +5178,22 @@ pub async fn collect_agent_background_activity(
                 crate::recovery::collect_descendant_pids(pane_pid, 6, &mut visited, &mut descendants);
 
                 let mut added_for_pane = 0usize;
-                for pid in descendants {
-                    if pid == pane_pid || !seen_pids.insert(pid) {
+                // One row per job, not per process: a job's own children are its business.
+                let triples: Vec<(u32, u32, String)> = descendants
+                    .iter()
+                    .filter(|p| **p != pane_pid)
+                    .filter_map(|p| {
+                        let (cmd, _) = read_proc_command(*p)?;
+                        Some((*p, read_proc_ppid(*p).unwrap_or(pane_pid), cmd))
+                    })
+                    .collect();
+                for pid in select_background_job_pids(&triples) {
+                    if !seen_pids.insert(pid) {
                         continue;
                     }
                     let Some((cmd, status)) = read_proc_command(pid) else {
                         continue;
                     };
-                    if is_primary_agent_or_mcp_process(&cmd) {
-                        continue;
-                    }
                     activity.shells.push(AgentBackgroundShell {
                         id: format!("pid-{pid}"),
                         pid,
@@ -5190,16 +5243,21 @@ pub async fn collect_agent_background_activity(
             .map(|s| s.pid)
             .chain(std::iter::once(child_pid))
             .collect();
-        for pid in descendants {
+        let triples: Vec<(u32, u32, String)> = descendants
+            .iter()
+            .filter(|p| **p != child_pid)
+            .filter_map(|p| {
+                let (cmd, _) = read_proc_command(*p)?;
+                Some((*p, read_proc_ppid(*p).unwrap_or(child_pid), cmd))
+            })
+            .collect();
+        for pid in select_background_job_pids(&triples) {
             if !seen.insert(pid) {
                 continue;
             }
             let Some((cmd, status)) = read_proc_command(pid) else {
                 continue;
             };
-            if is_primary_agent_or_mcp_process(&cmd) {
-                continue;
-            }
             activity.shells.push(AgentBackgroundShell {
                 id: format!("pid-{pid}"),
                 pid,
@@ -6713,5 +6771,137 @@ mod subagent_outstanding_stamp_tests {
         assert!(subagent_is_outstanding(&worker, chrono::Utc::now()));
         worker.status = "completed".into();
         assert!(!subagent_is_outstanding(&worker, chrono::Utc::now()));
+    }
+}
+
+#[cfg(test)]
+mod background_job_root_tests {
+    use super::select_background_job_pids;
+
+    /// One job is a tree, not a process.
+    ///
+    /// Taken from this session's own `/proc` while the pill claimed "2 background jobs": a single
+    /// CI-watcher loop, which is a `bash` sleeping between polls, plus the MCP sidecar every
+    /// session carries. Counting each live process answers a question nobody asked.
+    const AGENT: u32 = 106265;
+
+    fn tree() -> Vec<(u32, u32, String)> {
+        vec![
+            // The MCP sidecar: a permanent child of every session, never a job.
+            (106385, AGENT, "/storage3/devuser/auto-entity/bin/ae-daemon --mcp".into()),
+            // One CI watcher…
+            (3057168, AGENT, "/bin/bash -c gh pr view 195 ...".into()),
+            // …and the sleep it is parked on between polls.
+            (3057304, 3057168, "sleep 30".into()),
+        ]
+    }
+
+    #[test]
+    fn a_watcher_and_its_sleep_are_one_job() {
+        // THE regression: this tree reported 2 (or 3) background jobs for one watcher.
+        assert_eq!(select_background_job_pids(&tree()), vec![3057168]);
+    }
+
+    #[test]
+    fn the_mcp_sidecar_is_never_a_job() {
+        let roots = select_background_job_pids(&tree());
+        assert!(!roots.contains(&106385), "the MCP sidecar was counted as work");
+    }
+
+    #[test]
+    fn a_deep_build_tree_is_still_one_job() {
+        // `npm run build` forks node, which forks workers. All one job.
+        let procs = vec![
+            (200, AGENT, "npm run build".into()),
+            (201, 200, "node /usr/lib/node_modules/npm/bin/npm-cli.js".into()),
+            (202, 201, "esbuild --bundle".into()),
+            (203, 201, "esbuild --bundle".into()),
+            (204, 203, "esbuild-worker".into()),
+        ];
+        assert_eq!(select_background_job_pids(&procs), vec![200]);
+    }
+
+    #[test]
+    fn separate_jobs_are_still_counted_separately() {
+        // The fix must not collapse genuinely distinct work into one.
+        let procs = vec![
+            (300, AGENT, "/bin/bash -c watcher one".into()),
+            (301, 300, "sleep 30".into()),
+            (400, AGENT, "/bin/bash -c watcher two".into()),
+            (401, 400, "sleep 30".into()),
+        ];
+        assert_eq!(select_background_job_pids(&procs), vec![300, 400]);
+    }
+
+    #[test]
+    fn a_shell_started_by_the_sidecar_is_its_own_job() {
+        // The sidecar is skipped rather than claimed, so work it launches still surfaces instead
+        // of being swallowed with it.
+        let procs = vec![
+            (106385, AGENT, "/path/ae-daemon --mcp".into()),
+            (500, 106385, "/bin/bash -c long running thing".into()),
+        ];
+        assert_eq!(select_background_job_pids(&procs), vec![500]);
+    }
+
+    #[test]
+    fn the_parent_pid_is_read_from_the_right_field() {
+        use super::parse_proc_stat_ppid;
+        // A real line, trimmed. Fields: pid (comm) state ppid ...
+        assert_eq!(
+            parse_proc_stat_ppid("3057304 (sleep) S 3057168 3057168 106265 0 -1 4194304 0 0"),
+            Some(3057168)
+        );
+    }
+
+    #[test]
+    fn a_comm_containing_spaces_and_parens_does_not_shift_the_fields() {
+        use super::parse_proc_stat_ppid;
+        // `comm` is arbitrary, and counting from the first `(` or splitting on whitespace would
+        // read the state character as a pid here.
+        assert_eq!(
+            parse_proc_stat_ppid("200 (my (weird) proc) S 42 200 106265 0 -1"),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn a_malformed_stat_line_is_no_parent_rather_than_a_wrong_one() {
+        use super::parse_proc_stat_ppid;
+        for raw in ["", "nonsense", "123 (proc)", "123 (proc) S"] {
+            assert_eq!(parse_proc_stat_ppid(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn the_parser_agrees_with_this_very_process() {
+        use super::parse_proc_stat_ppid;
+        // End-to-end against real `/proc`, so a correct parser pointed at the wrong field or file
+        // still fails. Guarded because `/proc` is Linux-only.
+        let pid = std::process::id();
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return;
+        };
+        let parsed = parse_proc_stat_ppid(&stat).expect("our own stat line must parse");
+        let expected: u32 = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("PPid:")?.trim().parse().ok())
+            })
+            .expect("PPid from /proc/<pid>/status");
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn an_empty_tree_is_no_jobs() {
+        assert!(select_background_job_pids(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_sidecars_means_no_jobs() {
+        // An idle ACP session: the agent and its MCP child, nothing else. The pill must not show.
+        let procs = vec![(106385, AGENT, "/path/ae-daemon --mcp".into())];
+        assert!(select_background_job_pids(&procs).is_empty());
     }
 }
