@@ -3640,6 +3640,7 @@ mod tests {
             permission_mode: Some("default".into()),
             active_goal: None,
             status: EntityStatus::Idle,
+            created_at: Some(Utc::now()),
             updated_at: Utc::now(),
         }
     }
