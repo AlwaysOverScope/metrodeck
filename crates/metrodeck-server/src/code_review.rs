@@ -28,7 +28,7 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::integrations::{git_api_base_url, GitCredentialBundle};
-use crate::project_fs::resolve_project_local_root;
+use crate::project_fs::{resolve_project_local_root, resolve_project_local_root_for_state};
 use crate::state::AppState;
 
 const MAX_DIFF_PREVIEW_BYTES: usize = 96 * 1024;
@@ -494,10 +494,20 @@ fn is_git_worktree_dir(dir: &Path) -> bool {
 /// 3. Immediate worktrees/sub-repos (including Clawtree `.bare` layouts): prefers the repo with
 ///    uncommitted changes, then one on a non-main branch, then `main`, then the first repo found.
 pub async fn resolve_repo_for_project(
+    state: &AppState,
     project: &Project,
     repo_subpath: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let (is_local, root_opt) = resolve_project_local_root(project);
+    // Host-aware, matching `inspect_project_workspace` in `project_fs`. The plain
+    // `resolve_project_local_root` reads only `git_local_path` and `workspace_seed`, so a project
+    // with neither resolved to nothing and code delivery failed outright with "no accessible local
+    // folder" — before it had even looked at a repo. Four projects on one host were in that state,
+    // which made `submit_code_review` non-functional for all of them.
+    //
+    // The `_for_state` variant adds the step that was missing: this daemon's own clone under
+    // `workspaces_dir`, found by project slug. A project whose seed names a path on another
+    // machine resolves the same way, which is the case the fallback was written for.
+    let (is_local, root_opt) = resolve_project_local_root_for_state(state, project);
     let root = root_opt
         .filter(|_| is_local)
         .filter(|p| p.is_dir())
@@ -708,11 +718,12 @@ async fn find_worktree_for_branch(repo: &Path, target_branch: &str) -> Option<Pa
 ///
 /// Returns `Ok(None)` cleanly if the project has no local git repo or an unborn repo (0 commits).
 pub async fn provision_session_worktree(
+    state: &AppState,
     project: &Project,
     session_name: &str,
     explicit_branch: Option<&str>,
 ) -> Result<Option<(PathBuf, String)>, String> {
-    let Ok(repo) = resolve_repo_for_project(project, None).await else {
+    let Ok(repo) = resolve_repo_for_project(state, project, None).await else {
         return Ok(None);
     };
     // Combine HEAD verification, current branch lookup, and ref snapshot in parallel so worktree
@@ -943,10 +954,10 @@ pub async fn submit_code_review(
         {
             std::fs::canonicalize(&wt).unwrap_or(wt)
         } else {
-            resolve_repo_for_project(&project, None).await?
+            resolve_repo_for_project(state, &project, None).await?
         }
     } else {
-        resolve_repo_for_project(&project, req.repo_subpath.as_deref()).await?
+        resolve_repo_for_project(state, &project, req.repo_subpath.as_deref()).await?
     };
     let repo_str = repo.to_string_lossy().into_owned();
     let repo_name = repo
@@ -2259,10 +2270,11 @@ pub struct PipelineBranchTransition {
 ///   to `base_branch` (deleting the `ae/...` branch if it has 0 commits ahead, or preserving it
 ///   safely in git history when it has commits ahead and a clean working tree).
 async fn reconcile_repo_branch_for_pipeline_mode(
+    state: &AppState,
     project: &Project,
     normalized_mode: &str,
 ) -> PipelineBranchTransition {
-    let Ok(repo) = resolve_repo_for_project(project, None).await else {
+    let Ok(repo) = resolve_repo_for_project(state, project, None).await else {
         return PipelineBranchTransition {
             action: "skipped".into(),
             previous_branch: None,
@@ -2437,7 +2449,7 @@ pub async fn api_set_project_pipeline_mode(
 
     // Isolate onto a feature branch when switching to PR mode, or return cleanly to base_branch
     // when switching back to Direct mode from an `ae/...` isolation branch.
-    let branch_transition = reconcile_repo_branch_for_pipeline_mode(&project, normalized).await;
+    let branch_transition = reconcile_repo_branch_for_pipeline_mode(&state, &project, normalized).await;
 
     // Live-propagate into all sessions belonging to this project (BOTH ACP and tmux!).
     let mut updated_sessions = 0usize;
@@ -3112,11 +3124,82 @@ mod tests {
             updated_at: now,
         };
 
-        assert!(resolve_repo_for_project(&project, Some("../outside-repo")).await.is_err());
-        assert!(resolve_repo_for_project(&project, Some("....//outside-repo")).await.is_err());
-        assert!(resolve_repo_for_project(&project, Some("/etc")).await.is_err());
+        let state = AppState::new(
+            crate::state::AppConfig {
+                workspaces_dir: dir.path().join("workspaces"),
+                db_path: dir.path().join("test.db"),
+                ..crate::state::AppConfig::default()
+            },
+            metrodeck_store::Store::open_in_memory().unwrap(),
+        );
+
+        assert!(resolve_repo_for_project(&state, &project, Some("../outside-repo")).await.is_err());
+        assert!(resolve_repo_for_project(&state, &project, Some("....//outside-repo")).await.is_err());
+        assert!(resolve_repo_for_project(&state, &project, Some("/etc")).await.is_err());
         #[cfg(unix)]
-        assert!(resolve_repo_for_project(&project, Some("escape_link")).await.is_err());
+        assert!(resolve_repo_for_project(&state, &project, Some("escape_link")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_project_with_no_seed_resolves_to_this_hosts_own_clone() {
+        // Reported from a live host: `submit_code_review` failed with "project 'aos' has no
+        // accessible local folder" for every project whose `workspace_seed` was null — four of
+        // them — even though each had a checkout sitting under `workspaces_dir`. Delivery was
+        // impossible for those projects, and the error named no remedy.
+        //
+        // `inspect_project_workspace` already resolved them correctly, because it uses the
+        // host-aware variant. This asserts code delivery uses the same one.
+        let dir = TestDir::new("noseed");
+        let workspaces = dir.path().join("workspaces");
+        let clone = workspaces.join("seedless-project");
+        std::fs::create_dir_all(&clone).unwrap();
+        run_git(&clone, &["init", "-b", "main"]).await.unwrap();
+
+        let now = Utc::now();
+        let project = Project {
+            id: "prj-noseed".into(),
+            name: "Seedless Project".into(),
+            description: String::new(),
+            category: "dev".into(),
+            status: ProjectStatus::Active,
+            // The shape that broke: no seed, no `git_local_path`.
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        let state = AppState::new(
+            crate::state::AppConfig {
+                workspaces_dir: workspaces.clone(),
+                db_path: dir.path().join("test.db"),
+                ..crate::state::AppConfig::default()
+            },
+            metrodeck_store::Store::open_in_memory().unwrap(),
+        );
+
+        let resolved = resolve_repo_for_project(&state, &project, None)
+            .await
+            .expect("a project with a checkout under workspaces_dir must resolve");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&clone).unwrap(),
+            "should resolve to this host's clone, found by project slug"
+        );
+
+        // A project with neither a seed nor a checkout still fails — correctly, since there is
+        // genuinely nowhere to deliver to.
+        let mut absent = project.clone();
+        absent.id = "prj-nothing".into();
+        absent.name = "Nothing Here".into();
+        assert!(
+            resolve_repo_for_project(&state, &absent, None).await.is_err(),
+            "no seed and no checkout must still be an error"
+        );
     }
 
     #[tokio::test]

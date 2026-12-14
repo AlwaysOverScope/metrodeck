@@ -1022,6 +1022,7 @@ pub async fn spawn_agent(
         } else if resolved_worktree_mode == metrodeck_protocol::WorktreeMode::Isolated {
             if let Some(ref proj) = linked_project {
                 match crate::code_review::provision_session_worktree(
+                    state,
                     proj,
                     &req.name,
                     req.worktree_branch.as_deref(),
