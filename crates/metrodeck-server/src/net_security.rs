@@ -31,8 +31,7 @@ pub fn is_metadata_or_special_v4(v4: Ipv4Addr) -> bool {
 
 /// Returns `true` if an IPv4 address is private (RFC1918), loopback, or CGNAT (`100.64.0.0/10`).
 pub fn is_private_or_loopback_v4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    let is_cgnat = crate::net_routes::in_cgnat(v4);
     v4.is_private() || v4.is_loopback() || is_cgnat || is_metadata_or_special_v4(v4)
 }
 
