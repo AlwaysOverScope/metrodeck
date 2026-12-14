@@ -286,6 +286,13 @@ export const useCollabStore = defineStore('collab', () => {
         daemonRelayUrl: daemonConfig.value?.relay_url ?? null,
         candidates,
         probeDaemonUrl: (url) => probeIsDaemonEndpoint(url, undefined, 3000),
+        rankRoutes: async (urls) => {
+          try {
+            return (await api.rankNetworkRoutes(urls)).routes ?? null;
+          } catch {
+            return null; // older Core: fall back to the local ordering
+          }
+        },
       });
       if (seq !== autoElectSeq) return null;
       electedHub.value = result;
