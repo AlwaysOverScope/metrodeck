@@ -1,5 +1,53 @@
 # Changelog
 
+## [v0.2.32] - 2026-12-13
+
+### Fixes
+
+- **sessions, ui**: Stopped discarding prompts that repeat a recent message (#176), wired the send path to read the server's actual response (#174), and surfaced stranded outbox entries with aborted `in_flight` recovery and `ambiguous_retry` discard (#173).
+- **mcp, orchestrator**: Included live sender `entity_id` and MCP reply hints so agents can reliably reply back (#175), and named available sessions when a target cannot be resolved (#169).
+- **tmux**: Trusted every workspace directory passed to AGY rather than only `cwd` (#171).
+- **collab, infra**: Published all Tailscale and LAN `daemon_endpoints` on explicit self infra records and clarified LAN OIDC errors (#172).
+
+## [v0.2.31] - 2026-12-13
+
+### Features
+
+- **ui**: let Ctrl+Enter force the prompt you just queued (#170)
+- **ui**: mark where you left off with a "new messages" divider (#165)
+- **collab**: show live signed-in collab devices count and roster in account dropdown (#160)
+- **git**: per-account SSH commit signing with the operator's own identity (#161)
+
+### Fixes
+
+- **collab**: broker remote peer WS tickets via local daemon vault and stop Finding election loop (#168)
+- **terminal**: show 'session ended' instead of retrying a session that's gone
+- **ui**: don't call a delivered prompt "not acknowledged" because the echo is slow (#163)
+- **specflow**: serialize state/note saves to eliminate self-inflicted 409 conflicts (#166)
+- three ways a prompt or reply went missing (lost sends, vanishing prompts, guillotined turns) (#164)
+- **ui**: shimmer the draft text itself instead of appending a second ellipsis (#162)
+
+### Other Changes
+
+- **e2e**: add real 2-client live collab draft sync Playwright E2E flow (#159)
+
+## [v0.2.30] - 2026-12-13
+
+### Features
+
+- **ui**: Added a "New messages" divider marking where you left off in session transcripts (#165).
+- **collab**: Added live signed-in collab devices count and roster in the account dropdown (#160).
+- **git**: Added per-account SSH commit signing using the operator's own identity (#161).
+
+### Fixes
+
+- **sessions, ui**: Fixed three causes of missing prompts/replies (lost sends, vanishing prompts, guillotined turns) (#164), stopped marking delivered prompts as unacknowledged when the echo is slow (#163), and shimmered the draft text itself instead of appending a second ellipsis (#162).
+- **specflow**: Serialized state and note saves to eliminate self-inflicted `409 Conflict` races (#166).
+
+### Tests
+
+- **e2e**: Added a 2-client live collaboration draft sync Playwright E2E flow (#159).
+
 ## [v0.2.29] - 2026-12-13
 
 ### Features

@@ -3326,29 +3326,9 @@ async fn build_acp_spawn_config(
         .project_id
         .as_deref()
         .and_then(|pid| state.store.get_project(pid).ok());
-    let cwd = spec
-        .worktree_path
-        .clone()
-        .filter(|p| Path::new(p).is_dir())
-        .or_else(|| {
-            linked_project
-                .as_ref()
-                .and_then(|p| p.workspace_seed.clone())
-                .filter(|p| Path::new(p).is_dir())
-        })
-        .or_else(|| {
-            state
-                .store
-                .get_entity(&spec.entity_id)
-                .ok()
-                .and_then(|e| {
-                    e.attributes
-                        .get("workspace_seed")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                })
-                .filter(|p| Path::new(p).is_dir())
-        });
+    // Shared with the tmux spawner; see `resolve_session_cwd` for why the daemon's own directory
+    // is never an acceptable fallback.
+    let cwd = crate::project_fs::resolve_session_cwd(state, spec);
 
     let preferred_git_int = linked_project
         .as_ref()

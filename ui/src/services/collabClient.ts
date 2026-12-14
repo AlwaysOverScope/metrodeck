@@ -25,7 +25,7 @@ import { isSafeBearerEndpoint } from './endpointRace';
 export type CollabConnectionState = 'disabled' | 'offline' | 'connecting' | 'connected' | 'unavailable';
 
 export type CollabWsTicketResult =
-  | { status: 'ok'; ticket: string }
+  | { status: 'ok'; ticket: string; hubUrl?: string }
   | { status: 'unsupported' }
   | { status: 'unauthorized'; error?: string }
   | { status: 'error'; error?: string };
@@ -55,7 +55,13 @@ export interface CollabClientOptions {
     actor?: CollabActor | null;
     config?: CollabConfig | null;
     connectedPeers?: number;
+    scopePeers?: CollabActor[];
+    activeTargetUrl?: string | null;
     error?: string | null;
+  }) => void;
+  onScopePeers?: (payload: {
+    connectedPeers: number;
+    peers: CollabActor[];
   }) => void;
   onRoomSnapshot: (payload: {
     roomId: string;
@@ -189,6 +195,8 @@ export class RealtimeCollabClient {
   private lastActor: CollabActor | null = null;
   private lastConfig: CollabConfig | null = null;
   private connectedPeers = 0;
+  private scopePeers: CollabActor[] = [];
+  private activeTargetUrl: string | null = null;
 
   constructor(private opts: CollabClientOptions) {}
 
@@ -207,6 +215,8 @@ export class RealtimeCollabClient {
       actor: this.lastActor,
       config: this.lastConfig,
       connectedPeers: this.connectedPeers,
+      scopePeers: this.scopePeers,
+      activeTargetUrl: this.activeTargetUrl,
       error: error ?? null,
     });
   }
@@ -225,6 +235,8 @@ export class RealtimeCollabClient {
     this.lastActor = null;
     this.lastConfig = null;
     this.connectedPeers = 0;
+    this.scopePeers = [];
+    this.activeTargetUrl = null;
     this.setState(this.opts.isEnabled() ? 'offline' : 'disabled');
   }
 
@@ -234,6 +246,9 @@ export class RealtimeCollabClient {
       this.connectSeq += 1;
       this.clearTimers();
       this.closeSocket();
+      this.connectedPeers = 0;
+      this.scopePeers = [];
+      this.activeTargetUrl = null;
       this.setState('disabled');
       return;
     }
@@ -241,6 +256,9 @@ export class RealtimeCollabClient {
       this.connectSeq += 1;
       this.clearTimers();
       this.closeSocket();
+      this.connectedPeers = 0;
+      this.scopePeers = [];
+      this.activeTargetUrl = null;
       this.setState('offline');
       return;
     }
@@ -278,11 +296,15 @@ export class RealtimeCollabClient {
       this.connectSeq += 1;
       this.clearTimers();
       this.closeSocket();
+      this.connectedPeers = 0;
+      this.scopePeers = [];
+      this.activeTargetUrl = null;
       this.setState('offline');
       return;
     }
 
     const targetKey = `${mode}|${canonicalBaseUrl}`;
+    this.activeTargetUrl = canonicalBaseUrl;
 
     if (resetBackoff) {
       this.backoffIdx = 0;
@@ -320,7 +342,8 @@ export class RealtimeCollabClient {
             const ticketUrl = buildCollabWsUrl({
               mode,
               serverUrl,
-              resolvedAutoUrl,
+              // The ticket is only valid on the hub that minted it: connect where Core minted it.
+              resolvedAutoUrl: ticketRes.hubUrl || resolvedAutoUrl,
               wsTicket: ticketRes.ticket.trim(),
               attachToken: false,
             });
@@ -568,6 +591,8 @@ export class RealtimeCollabClient {
     this.clearTimers();
     this.closeSocket();
     this.lastActor = null;
+    this.connectedPeers = 0;
+    this.scopePeers = [];
     this.setState('offline', reason);
     try {
       this.opts.onAuthError?.(reason);
@@ -648,11 +673,31 @@ export class RealtimeCollabClient {
         this.lastScope = isValidScope(frame.scope) ? frame.scope : null;
         this.lastActor = isValidActor(frame.actor) ? frame.actor : null;
         this.lastConfig = isPlainRecord(frame.config) ? (frame.config as unknown as CollabConfig) : null;
-        this.connectedPeers =
+        const peers = Array.isArray(frame.peers) ? frame.peers.filter(isValidActor) : [];
+        const reportedCount =
           typeof frame.connected_peers === 'number' && Number.isFinite(frame.connected_peers)
             ? Math.max(0, Math.floor(frame.connected_peers))
             : 1;
+        if (peers.length > 0) {
+          this.scopePeers = peers;
+          this.connectedPeers = Math.max(reportedCount, peers.length);
+        } else {
+          this.scopePeers = this.lastActor ? [this.lastActor] : [];
+          this.connectedPeers = reportedCount;
+        }
         this.setState('connected');
+      } else if (kind === 'scope_peers') {
+        const peers = Array.isArray(frame.peers) ? frame.peers.filter(isValidActor) : [];
+        const reportedCount =
+          typeof frame.connected_peers === 'number' && Number.isFinite(frame.connected_peers)
+            ? Math.max(0, Math.floor(frame.connected_peers))
+            : peers.length;
+        this.scopePeers = peers;
+        this.connectedPeers = Math.max(reportedCount, peers.length);
+        this.opts.onScopePeers?.({
+          connectedPeers: this.connectedPeers,
+          peers: this.scopePeers,
+        });
       } else if (kind === 'room_snapshot') {
         if (!isSafeKey(frame.room_id)) return;
         const peers = Array.isArray(frame.peers)
@@ -784,6 +829,8 @@ export class RealtimeCollabClient {
       } else {
         this.consecutiveQuickFails = 0;
       }
+      this.connectedPeers = 0;
+      this.scopePeers = [];
       this.setState('offline');
       this.opts.onUnexpectedDisconnect?.();
       this.scheduleReconnect();

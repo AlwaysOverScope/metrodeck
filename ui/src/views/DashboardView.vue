@@ -1483,11 +1483,11 @@ function openDashboardAgentContextMenu(ev: MouseEvent, agent: FleetAgent) {
     items.push(
       {
         id: 'copy-id',
-        label: 'Copy Session ID',
+        label: 'Copy Agent ID',
         hint: agent.entityId.slice(0, 12),
         icon: 'copy',
         separatorBefore: true,
-        action: () => void copyTextWithToast(agent.entityId!, 'Session ID', app.addToast),
+        action: () => void copyTextWithToast(agent.entityId!, 'Agent ID', app.addToast),
       },
       {
         id: 'shutdown',

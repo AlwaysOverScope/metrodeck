@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   buildAutoCollabCandidates,
+  computeAutoCollabCandidateSignature,
   electAutoCollabHub,
   type AutoCollabDeviceLike,
   type AutoCollabInfraLike,
@@ -248,6 +249,52 @@ test('Tier-0 Homelab control_plane derives companion :8420 daemon URLs from :843
   assert.equal(elected.targetUrl, 'http://100.64.0.10:8420');
 });
 
+test('computeAutoCollabCandidateSignature ignores telemetry noise and changes only on topology edits', () => {
+  const baseInfra: AutoCollabInfraLike = {
+    id: 'homelab-5ee2ef81',
+    name: 'Homelab',
+    mode: 'host_node',
+    endpoint: 'http://100.64.0.10:8430',
+    endpoints: [{ kind: 'tailscale', url: 'http://100.64.0.10:8430' }],
+    auth_mode: 'oidc',
+  };
+  const cands1 = buildAutoCollabCandidates({
+    managedInfras: [baseInfra],
+    syncedDevices: [],
+    selfClientId: 'pc-1',
+  });
+  const cands2 = buildAutoCollabCandidates({
+    managedInfras: [{ ...baseInfra, name: 'Homelab (renamed)' }],
+    syncedDevices: [],
+    selfClientId: 'pc-1',
+  });
+  const sig1 = computeAutoCollabCandidateSignature({
+    serverUrl: 'http://127.0.0.1:8420',
+    daemonRelayUrl: null,
+    candidates: cands1,
+  });
+  const sig2 = computeAutoCollabCandidateSignature({
+    serverUrl: 'http://127.0.0.1:8420/',
+    daemonRelayUrl: '',
+    candidates: cands2,
+  });
+  assert.equal(sig1, sig2);
+
+  const cands3 = buildAutoCollabCandidates({
+    managedInfras: [
+      { ...baseInfra, endpoints: [{ kind: 'tailscale', url: 'http://100.64.0.99:8430' }], endpoint: 'http://100.64.0.99:8430' },
+    ],
+    syncedDevices: [],
+    selfClientId: 'pc-1',
+  });
+  const sig3 = computeAutoCollabCandidateSignature({
+    serverUrl: 'http://127.0.0.1:8420',
+    daemonRelayUrl: null,
+    candidates: cands3,
+  });
+  assert.notEqual(sig1, sig3);
+});
+
 test('explicit Homelab registered as host_node outranks standalone desktop PCs and derives :8420', async () => {
   const infras: AutoCollabInfraLike[] = [
     {
@@ -294,4 +341,50 @@ test('explicit Homelab registered as host_node outranks standalone desktop PCs a
   assert.equal(elected.source, 'auto_peer');
   assert.equal(elected.hubLabel, 'Homelab');
   assert.equal(elected.targetUrl, 'http://100.64.0.10:8420');
+});
+
+test('computeAutoCollabCandidateSignature ignores telemetry noise and changes only on topology edits', () => {
+  const baseInfra: AutoCollabInfraLike = {
+    id: 'homelab-5ee2ef81',
+    name: 'Homelab',
+    mode: 'host_node',
+    endpoint: 'http://100.64.0.10:8430',
+    endpoints: [{ kind: 'tailscale', url: 'http://100.64.0.10:8430' }],
+    auth_mode: 'oidc',
+  };
+  const cands1 = buildAutoCollabCandidates({
+    managedInfras: [baseInfra],
+    syncedDevices: [],
+    selfClientId: 'pc-1',
+  });
+  const cands2 = buildAutoCollabCandidates({
+    managedInfras: [{ ...baseInfra, name: 'Homelab (renamed)' }],
+    syncedDevices: [],
+    selfClientId: 'pc-1',
+  });
+  const sig1 = computeAutoCollabCandidateSignature({
+    serverUrl: 'http://127.0.0.1:8420',
+    daemonRelayUrl: null,
+    candidates: cands1,
+  });
+  const sig2 = computeAutoCollabCandidateSignature({
+    serverUrl: 'http://127.0.0.1:8420/',
+    daemonRelayUrl: '',
+    candidates: cands2,
+  });
+  assert.equal(sig1, sig2);
+
+  const cands3 = buildAutoCollabCandidates({
+    managedInfras: [
+      { ...baseInfra, endpoints: [{ kind: 'tailscale', url: 'http://100.64.0.99:8430' }], endpoint: 'http://100.64.0.99:8430' },
+    ],
+    syncedDevices: [],
+    selfClientId: 'pc-1',
+  });
+  const sig3 = computeAutoCollabCandidateSignature({
+    serverUrl: 'http://127.0.0.1:8420',
+    daemonRelayUrl: null,
+    candidates: cands3,
+  });
+  assert.notEqual(sig1, sig3);
 });

@@ -330,6 +330,14 @@ pub enum CollabServerFrame {
         actor: CollabActor,
         config: CollabConfig,
         connected_peers: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        peers: Vec<CollabActor>,
+    },
+    /// Broadcast to all peers in the same tenant scope whenever a device completes `Hello`
+    /// or disconnects, keeping connected device counts and client rosters live without polling.
+    ScopePeers {
+        connected_peers: usize,
+        peers: Vec<CollabActor>,
     },
     RoomSnapshot {
         room_id: String,

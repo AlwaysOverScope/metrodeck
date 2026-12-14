@@ -33,6 +33,8 @@ import {
   type ContextMenuItem,
 } from '@/composables/useContextMenu';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
+import { queueTrayHint } from '@/utils/queueHint';
+import { sendProgress } from '@/utils/sendProgress';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import {
   canStartRecall,
@@ -64,6 +66,7 @@ const overflowOpen = ref(false);
 const selectedAgentId = ref<string | null>(null);
 const agentCockpitTab = ref<'transcript' | 'terminal'>('transcript');
 const agentSending = ref(false);
+
 const agentComposerEl = ref<HTMLTextAreaElement | null>(null);
 
 const selectedAgent = computed(() => {
@@ -98,13 +101,24 @@ const { text: agentComposer, flush: flushAgentDraft, clear: clearAgentDraft } = 
   }
 );
 
+/** Live status for the selected agent, from the store rather than the possibly stale selection. */
+const selectedAgentStatus = computed(() =>
+  selectedAgent.value
+    ? (app.agents.find((a) => a.entity_id === selectedAgent.value!.entity_id)?.status ?? null)
+    : null
+);
+
 /** Work queues a follow-up rather than interrupting; match that so the button never lies. */
-const selectedAgentBusy = computed(() => {
-  const st = selectedAgent.value
-    ? app.agents.find((a) => a.entity_id === selectedAgent.value!.entity_id)?.status
-    : null;
-  return st === 'working' || st === 'provisioning';
-});
+const selectedAgentBusy = computed(
+  () => selectedAgentStatus.value === 'working' || selectedAgentStatus.value === 'provisioning'
+);
+/**
+ * What the composer's send button should say. Disabling it was not enough on its own: a greyed
+ * button with no motion reads as the app having stalled, which is the same complaint Work had.
+ */
+const agentSendProgress = computed(() =>
+  sendProgress({ sending: agentSending.value, willQueue: selectedAgentBusy.value })
+);
 
 const AGENT_COMPOSER_MAX_HEIGHT_PX = 160;
 
@@ -2126,11 +2140,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   <span>Queued ({{ selectedAgentQueue.length }})</span>
                 </div>
                 <span class="sf-queue-tray__hint">
-                  {{
-                    selectedAgentBusy
-                      ? 'Runs automatically when the turn finishes'
-                      : 'Paused — click Send now to run'
-                  }}
+                  {{ queueTrayHint({ status: selectedAgentStatus }) }}
                 </span>
               </div>
 
@@ -2254,14 +2264,18 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 <button
                   type="submit"
                   class="sf-btn-primary"
-                  :disabled="!agentComposer.trim() || agentSending"
-                  :title="
-                    selectedAgentBusy
-                      ? 'Queue follow-up (Enter)'
-                      : 'Send message (Enter)'
-                  "
+                  :disabled="!agentComposer.trim() || agentSendProgress.busy"
+                  :aria-busy="agentSendProgress.busy"
+                  :title="agentSendProgress.title"
                 >
-                  {{ selectedAgentBusy ? 'Queue' : 'Send' }}
+                  <span v-if="agentSendProgress.busy" class="sf-send-spinner" aria-hidden="true" />
+                  {{
+                    agentSendProgress.busy
+                      ? agentSendProgress.label
+                      : selectedAgentBusy
+                        ? 'Queue'
+                        : 'Send'
+                  }}
                 </button>
               </div>
             </form>
@@ -3944,6 +3958,41 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
 .sf-btn-primary:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+/*
+ * A send in flight. The button is disabled while sending, and `:disabled` alone just dims it —
+ * motion is what separates "working on it" from "broken".
+ */
+.sf-btn-primary[aria-busy='true'] {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  /* Full strength while busy: this is activity, not an unavailable control. */
+  opacity: 1;
+  cursor: progress;
+}
+
+.sf-send-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(11, 13, 18, 0.3);
+  border-top-color: #0b0d12;
+  animation: sf-send-spin 0.85s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes sf-send-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-send-spinner {
+    animation-duration: 2.4s;
+  }
 }
 
 .sf-btn-ghost {

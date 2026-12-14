@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
+import { useCollabStore } from '@/stores/collab';
 import { useSettingsStore } from '@/stores/settings';
 import AePairPhoneModal from '@/components/AePairPhoneModal.vue';
 import { isSessionExpiredSyncError } from '@/utils/sessionExpiry';
@@ -16,6 +17,7 @@ const emit = defineEmits<{
 }>();
 
 const app = useAppStore();
+const collab = useCollabStore();
 const settings = useSettingsStore();
 const router = useRouter();
 
@@ -129,6 +131,39 @@ const daemonHost = computed(() => {
   }
 });
 
+const collabSummary = computed(() => collab.collabDeviceSummary);
+const collabStatusLabel = computed(() => {
+  if (!settings.collabEnabled || collab.connectionState === 'disabled') return 'Off';
+  if (collab.connectionState === 'connected') {
+    const n = collabSummary.value.totalCount;
+    return `${n} live`;
+  }
+  if (collab.probingAutoPeer && !collab.lastError) return 'Finding…';
+  if (collab.connectionState === 'connecting') return 'Connecting…';
+  if (collab.connectionState === 'unavailable') return 'Unavailable';
+  return 'Offline';
+});
+
+const collabHubSummary = computed(() => {
+  const host = collab.activeHubHost;
+  if (settings.collabEndpointMode === 'auto' && collab.electedHub) {
+    if (collab.electedHub.source === 'auto_peer') {
+      const via = collab.electedHub.routeLabel ? ` via ${collab.electedHub.routeLabel}` : '';
+      return host
+        ? `Auto · ${collab.electedHub.hubLabel}${via} (${host})`
+        : `Auto · ${collab.electedHub.hubLabel}${via}`;
+    }
+    if (collab.electedHub.source === 'elected_self') {
+      return host ? `Hosting hub · ${host}` : 'Hosting hub on this device';
+    }
+  }
+  return host ? `Hub · ${host}` : null;
+});
+
+function handleReconnectCollab() {
+  collab.reconnectNow();
+}
+
 async function handleSyncNow() {
   if (syncing.value) return;
   syncing.value = true;
@@ -209,6 +244,7 @@ watch(
       void app.refreshAccountProfile();
       void app.refreshStorageStatus();
       void app.refreshBitwardenStatus().catch(() => null);
+      void collab.refreshActiveHubCollabStatus().catch(() => null);
     } else {
       confirmSignOut.value = false;
       if (confirmTimer) {
@@ -274,6 +310,104 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <!-- Live Collaboration signed-in devices roster -->
+        <div class="acct-collab" data-testid="account-collab-section">
+          <div class="acct-collab__head">
+            <span class="acct-collab__title">Live collab devices</span>
+            <span
+              class="acct-collab__badge mono"
+              :class="{
+                'acct-collab__badge--live': collab.connectionState === 'connected' && collabSummary.totalCount > 1,
+                'acct-collab__badge--single': collab.connectionState === 'connected' && collabSummary.totalCount === 1,
+              }"
+              data-testid="account-popover-collab-count"
+            >
+              <span
+                class="acct-dot"
+                :class="{ 'acct-dot--on': collab.connectionState === 'connected' }"
+              />
+              {{ collabStatusLabel }}
+            </span>
+          </div>
+
+          <div
+            v-if="collabHubSummary && (collab.connectionState === 'connected' || Boolean(collab.lastError))"
+            class="acct-collab__hub mono"
+            :title="collab.activeHubUrl || undefined"
+          >
+            {{ collabHubSummary }}
+          </div>
+
+          <div
+            v-if="collabSummary.devices.length > 0"
+            class="acct-collab__list"
+            data-testid="account-collab-devices"
+          >
+            <div
+              v-for="entry in collabSummary.devices"
+              :key="entry.actor.client_id"
+              class="acct-collab__device"
+              data-testid="account-collab-device-row"
+              :title="`${entry.deviceLabel} (${entry.platformLabel}) · ${entry.actor.client_id}`"
+            >
+              <span class="acct-collab__icon" aria-hidden="true">
+                <svg v-if="entry.platformKind === 'android'" viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <rect x="4.5" y="1.75" width="7" height="12.5" rx="1.5" stroke="currentColor" stroke-width="1.35" />
+                  <path d="M7 11.75h2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+                <svg v-else-if="entry.platformKind === 'web'" viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.3" />
+                  <path d="M2.5 8h11M8 2.25c1.7 1.6 2.5 3.6 2.5 5.75S9.7 12.15 8 13.75C6.3 12.15 5.5 10.15 5.5 8S6.3 3.85 8 2.25Z" stroke="currentColor" stroke-width="1.2" />
+                </svg>
+                <svg v-else viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <rect x="2" y="2.5" width="12" height="8.5" rx="1.4" stroke="currentColor" stroke-width="1.35" />
+                  <path d="M5.5 13.5h5M8 11v2.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+              </span>
+              <div class="acct-collab__meta">
+                <div class="acct-collab__name-row">
+                  <span class="acct-collab__name">{{ entry.deviceLabel }}</span>
+                  <span v-if="entry.isSelf" class="acct-tag">This device</span>
+                  <span v-else-if="!entry.isSameAccount" class="acct-tag acct-tag--peer">{{ entry.actor.role }}</span>
+                </div>
+                <div class="acct-collab__sub mono">
+                  {{ entry.platformLabel }}<template v-if="entry.accountHint"> · {{ entry.accountHint }}</template>
+                </div>
+              </div>
+              <span class="acct-dot acct-dot--on" aria-hidden="true" />
+            </div>
+          </div>
+
+          <div
+            v-if="collab.connectionState === 'connected' && collabSummary.totalCount === 1"
+            class="acct-collab__hint"
+          >
+            Only this client is connected to this collab hub right now.
+          </div>
+
+          <div v-else-if="collab.connectionState !== 'connected'" class="acct-collab__offline">
+            <span class="acct-collab__hint">
+              {{
+                collab.lastError
+                  ? collab.lastError
+                  : !settings.collabEnabled
+                    ? 'Enable live collab in Storage settings to sync across devices.'
+                    : collab.connectionState === 'connecting'
+                      ? 'Connecting to live collaboration hub…'
+                      : 'Not connected to a live collaboration hub.'
+              }}
+            </span>
+            <button
+              v-if="settings.collabEnabled && collab.connectionState !== 'connecting'"
+              type="button"
+              class="acct-collab__retry"
+              @click="handleReconnectCollab"
+            >
+              Reconnect
+            </button>
+          </div>
+        </div>
+
         <div class="acct-sep" />
 
         <!-- Clean menu actions -->
@@ -330,7 +464,7 @@ onUnmounted(() => {
 }
 
 .acct-card {
-  width: min(276px, calc(100vw - 24px));
+  width: min(308px, calc(100vw - 24px));
   padding: 12px;
   border-radius: 12px;
   background: var(--ae-bg-glass, var(--ae-bg-surface));
@@ -452,6 +586,159 @@ onUnmounted(() => {
   border-radius: 999px;
   color: var(--ae-emerald, #34d399);
   background: rgba(52, 211, 153, 0.12);
+  flex-shrink: 0;
+}
+
+.acct-tag--peer {
+  color: var(--ae-text-secondary);
+  background: rgba(255, 255, 255, 0.08);
+  text-transform: capitalize;
+}
+
+.acct-collab {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.acct-collab__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.acct-collab__title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ae-text-muted);
+}
+
+.acct-collab__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--ae-text-secondary);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.acct-collab__badge--live {
+  color: var(--ae-emerald, #34d399);
+  background: rgba(52, 211, 153, 0.12);
+  border-color: rgba(52, 211, 153, 0.32);
+}
+
+.acct-collab__badge--single {
+  color: var(--ae-text-primary);
+}
+
+.acct-collab__hub {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acct-collab__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 156px;
+  overflow-y: auto;
+}
+
+.acct-collab__device {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.acct-collab__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ae-text-secondary);
+  flex-shrink: 0;
+}
+
+.acct-collab__meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.acct-collab__name-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.acct-collab__name {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ae-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acct-collab__sub {
+  font-size: 10.5px;
+  color: var(--ae-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.acct-collab__offline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.acct-collab__hint {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ae-text-muted);
+}
+
+.acct-collab__retry {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-border-default);
+  background: transparent;
+  color: var(--ae-text-primary);
+  font-size: 11px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.acct-collab__retry:hover {
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .acct-sep {

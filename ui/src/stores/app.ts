@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import {
   filterDismissedQueueItems,
   mergeApprovalUpsert,
+  isOutboxEntryStranded,
   preserveLivePromptOnAgents,
   preserveLivePromptOnClawtree,
   reconcileApprovalsWithTerminalCache,
@@ -847,7 +848,15 @@ export const useAppStore = defineStore('app', () => {
   );
 
   const ambiguousOutboxCount = computed(
-    () => outbox.value.filter((e) => e.status === 'ambiguous_retry').length
+    () =>
+      outbox.value.filter(
+        (e) =>
+          e.status === 'ambiguous_retry' && !isOutboxEntryStranded(e, settings.serverUrl)
+      ).length
+  );
+
+  const strandedOutboxCount = computed(
+    () => outbox.value.filter((e) => isOutboxEntryStranded(e, settings.serverUrl)).length
   );
 
   const failedOutboxCount = computed(
@@ -3351,6 +3360,17 @@ export const useAppStore = defineStore('app', () => {
     );
   }
 
+  /**
+   * The server's answer for a sent command, or `null` if it has not arrived yet.
+   *
+   * `promptAgent` resolves as soon as the command is durably queued, which is what makes sending
+   * instant and offline-safe — but it means the caller never sees whether the prompt was
+   * delivered or parked in the agent's queue. This is how to find out.
+   */
+  async function waitForCommandAck(commandId: string, timeoutMs?: number) {
+    return syncEngine.waitForAck(commandId, timeoutMs);
+  }
+
   async function cancelQueuedOutboxCommand(commandId: string): Promise<boolean> {
     return syncEngine.cancelQueuedCommand(commandId);
   }
@@ -3713,6 +3733,13 @@ export const useAppStore = defineStore('app', () => {
   async function cancelQueuedCommand(commandId: string) {
     const ok = await syncEngine.cancelQueuedCommand(commandId);
     if (ok) addToast('info', 'Cancelled queued command', commandId.slice(0, 8));
+    return ok;
+  }
+
+  async function discardOutboxCommand(commandId: string) {
+    const ok = await syncEngine.discardOutboxCommand(commandId);
+    if (ok) addToast('info', 'Discarded outbox entry', commandId.slice(0, 8));
+    return ok;
   }
 
   async function dismissFailedCommand(commandId: string) {
@@ -7465,6 +7492,7 @@ export const useAppStore = defineStore('app', () => {
     activeProjectAgentsNeedingInput,
     pendingOutboxCount,
     ambiguousOutboxCount,
+    strandedOutboxCount,
     failedOutboxCount,
     criticalUpsNodes,
     criticalInfraAlerts,
@@ -7506,6 +7534,7 @@ export const useAppStore = defineStore('app', () => {
     updateTask,
     spawnAgent,
     cancelQueuedOutboxCommand,
+    waitForCommandAck,
     promptAgent,
     shutdownAgent,
     forkAgent,
@@ -7533,6 +7562,7 @@ export const useAppStore = defineStore('app', () => {
     invokeToolQueued,
     clawtreeSend,
     cancelQueuedCommand,
+    discardOutboxCommand,
     dismissFailedCommand,
     retryFailedWithNewId,
     upsertHost,

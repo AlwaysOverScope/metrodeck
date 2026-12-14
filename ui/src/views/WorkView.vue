@@ -25,6 +25,8 @@ import {
   deduplicateSessionName,
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
+import { queueTrayHint } from '@/utils/queueHint';
+import { promptBubbleStatus, sendProgress } from '@/utils/sendProgress';
 import {
   applyPendingSpawnRename,
   attachPendingSpawnCommandId,
@@ -55,8 +57,16 @@ import {
   shouldFlushDraftValue,
 } from '@/utils/chatDraftGate';
 import { resizeTextareaToContent } from '@/utils/composerResize';
+import { describeAgentIdRefs } from '@/utils/agentIdRefs';
 import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
+import { resolveSendNowTarget } from '@/utils/sendNowTarget';
+import { interpretPromptAck } from '@/utils/promptAck';
+import {
+  newestFeedTimestamp,
+  resolveUnreadBoundary,
+  shouldMarkRead,
+} from '@/utils/unreadDivider';
 import {
   pendingPromptDisposition,
   shouldKeepPendingPrompt,
@@ -126,7 +136,11 @@ import {
   mergeTailTranscriptPage,
   prependOlderTranscriptPage,
 } from '@/utils/transcriptPagination';
-import { shouldShowOutboxEntryInQueueTray } from '@/utils/syncReconcile';
+import {
+  formatOutboxOriginHost,
+  isOutboxEntryStranded,
+  shouldShowOutboxEntryInQueueTray,
+} from '@/utils/syncReconcile';
 import {
   DEFAULT_SECURITY_PROFILE,
   SECURITY_PROFILES,
@@ -1346,7 +1360,27 @@ function onComposerKeydown(e: KeyboardEvent) {
       void saveQueueRecallEdit();
       return;
     }
-    void sendPrompt(true);
+    // One chord, one meaning — "send now" — with the context deciding what it acts on. With an
+    // empty composer that is the prompt just queued, which is otherwise only reachable by opening
+    // the tray and finding it: pressing Enter on a busy session empties the composer, and the
+    // "Send now" button beside it disappears along with the text that justified showing it.
+    const target = resolveSendNowTarget({
+      composerHasContent: Boolean(promptText.value.trim()) || pastedImages.value.length > 0,
+      isRecalling: isRecalling.value,
+      queued: activeQueuedPrompts.value.map((q) => ({
+        id: q.id,
+        createdAt: q.created_at,
+        waitingForInfra: q.waiting_for_infra,
+      })),
+    });
+    if (target.kind === 'composer') {
+      void sendPrompt(true);
+      return;
+    }
+    if (target.kind === 'queued') {
+      const item = activeQueuedPrompts.value.find((q) => q.id === target.id);
+      if (item) void quickSendQueuedPrompt(item);
+    }
     return;
   }
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -1953,6 +1987,11 @@ interface LocalPendingPrompt {
    * its echo, compared server-clock to server-clock so skew plays no part.
    */
   afterServerTs: string | null;
+  /**
+   * Outbox command that carried this prompt. Its absence from the outbox is the daemon's ack —
+   * the signal that the prompt is not lost, independent of whether the transcript has echoed it.
+   */
+  commandId?: string;
 }
 
 interface AgentGoalState {
@@ -2186,6 +2225,43 @@ function isPendingPromptReflected(pendingText: string, transcriptUserText: strin
  * landed, silently. An unacknowledged prompt is now kept and labelled instead; see
  * `pendingPromptLifecycle`.
  */
+/**
+ * Whether the daemon acked the command that carried this prompt.
+ *
+ * `SyncEngine` splices an entry out of the outbox the moment the server acks it ok, and marks it
+ * `failed` when the server rejects it. So "gone from the outbox" is acceptance, and anything still
+ * sitting there — queued, in flight, ambiguously retrying, or failed — is not.
+ */
+function localPendingWasAccepted(item: LocalPendingPrompt): boolean {
+  if (!item.commandId) return false;
+  return !app.outbox.some((e) => e.command.command_id === item.commandId);
+}
+
+/**
+ * The sync engine is still carrying this command.
+ *
+ * `failed` is excluded on purpose: that one genuinely needs surfacing, and it is the only outbox
+ * state that does.
+ */
+function localPendingIsInOutbox(item: LocalPendingPrompt): boolean {
+  if (!item.commandId) return false;
+  return app.outbox.some(
+    (e) => e.command.command_id === item.commandId && e.status !== 'failed'
+  );
+}
+
+/**
+ * Whether a turn is in flight for this agent.
+ *
+ * Read from the store rather than the active session, because pruning runs for agents that are not
+ * on screen. ACP turns append no user echo until they finish, so this is what keeps the
+ * unacknowledged badge off a prompt the agent is visibly answering.
+ */
+function agentTurnActive(agentId: string): boolean {
+  const status = app.agents.find((a) => a.entity_id === agentId)?.status;
+  return status === 'working' || status === 'waiting_on_subagents';
+}
+
 function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[]) {
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
@@ -2200,6 +2276,9 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
         reflected: tailUsers.some((u) => isPendingPromptReflected(item.text, u.text)),
         queued: isLocalPendingRepresentedInQueue(item.text, queuedNorms),
         ageMs: now - item.sentAt,
+        accepted: localPendingWasAccepted(item),
+        inOutbox: localPendingIsInOutbox(item),
+        turnActive: agentTurnActive(agentId),
       })
     );
   });
@@ -3037,6 +3116,10 @@ interface CorrelatedTurnItem {
   interruptedKind?: InterruptKind;
   /** A sent prompt the agent has still not acknowledged. Work view only. */
   unconfirmed?: boolean;
+  /** A prompt still on its way: awaiting the daemon's ack, or acked and awaiting the agent. */
+  sendStatus?: 'sending' | 'sent';
+  /** The "new messages" line, spliced in for rendering only. */
+  unreadDivider?: boolean;
   specialMessage?: SpecialChatMessage;
   systemNotice?: string;
 }
@@ -3082,11 +3165,16 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       const tailUsers = echoCandidatesForPendingPrompt(displayMessages.value, {
         afterServerTs: lp.afterServerTs,
       });
+      const accepted = localPendingWasAccepted(lp);
       const disposition = pendingPromptDisposition({
         reflected: tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text)),
         queued: isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms),
         ageMs: nowMs - lp.sentAt,
+        accepted,
+        inOutbox: localPendingIsInOutbox(lp),
+        turnActive: entityId ? agentTurnActive(entityId) : false,
       });
+      const sendStatus = promptBubbleStatus({ disposition, accepted });
       if (disposition !== 'settled') {
         const attachedInterrupt = pendingInterrupt?.kind;
         pendingInterrupt = null;
@@ -3103,6 +3191,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           // Kept on screen rather than swept, so the marker is what tells the reader the agent
           // never acknowledged it — and that the text is still theirs to resend.
           unconfirmed: disposition === 'unconfirmed',
+          // And while it is simply on its way, say that instead of nothing.
+          sendStatus: sendStatus === 'unconfirmed' ? undefined : (sendStatus ?? undefined),
         });
       }
     }
@@ -3114,6 +3204,38 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   }
 
   return items;
+});
+
+/**
+ * Where this visit's "new messages" line sits, if anywhere.
+ *
+ * Held in a ref rather than derived fresh each render so the line stays put while you read past
+ * it. It is cleared on session switch, which is what makes the next visit compute a new one.
+ */
+const unreadBoundaryId = ref<string | null>(null);
+
+/**
+ * The feed as rendered, with the unread divider spliced in.
+ *
+ * Kept separate from `feedItems` on purpose: that one's length drives the "New messages (N)"
+ * pill and the empty-state checks, and an injected divider would quietly inflate both.
+ */
+const renderedFeedItems = computed(() => {
+  const boundary = unreadBoundaryId.value;
+  if (!boundary) return feedItems.value;
+  const at = feedItems.value.findIndex((i) => i.id === boundary);
+  if (at <= 0) return feedItems.value;
+  const out = feedItems.value.slice();
+  out.splice(at, 0, {
+    id: `unread-divider:${boundary}`,
+    role: 'system' as const,
+    text: 'New',
+    calls: [],
+    thoughts: [],
+    notes: [],
+    unreadDivider: true,
+  });
+  return out;
 });
 
 let lastStreamScrollTop = 0;
@@ -3741,6 +3863,7 @@ const pendingPrompts = computed(() => {
   const recentDeliveredTexts = recentUserPromptNorms(displayMessages.value);
   return app.outbox
     .filter((e) => {
+      if (isOutboxEntryStranded(e, settings.serverUrl)) return false;
       if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
       if (e.command.action.type === 'prompt_agent' && s.entityId) {
         if (e.command.action.agent_id !== s.entityId) return false;
@@ -3902,6 +4025,56 @@ watch(
       return;
     }
     scrollChatToBottom(false);
+  },
+  { flush: 'post', immediate: true }
+);
+
+/**
+ * Maintain the unread divider and the per-session read marker.
+ *
+ * Reading is only credited when the reader could actually have seen the messages — active
+ * session, chat open, window visible, scrolled to the bottom. A marker that advances while the
+ * app sits behind another window stops being trustworthy, and an untrustworthy one is worse than
+ * none at all.
+ */
+watch(
+  [
+    () => selectedKey.value,
+    () => feedItems.value,
+    () => isUserNearBottom.value,
+    () => isWorkViewActive.value,
+    () => workMode.value,
+  ],
+  ([key], [prevKey]) => {
+    if (key !== prevKey) {
+      // A new visit gets a new line, computed from where the last one left off.
+      unreadBoundaryId.value = null;
+    }
+    if (!key) return;
+
+    unreadBoundaryId.value = resolveUnreadBoundary({
+      items: feedItems.value.map((i) => ({
+        id: i.id,
+        createdAt: i.created_at,
+        role: i.role,
+      })),
+      lastReadAt: settings.lastReadBySession[key],
+      pinnedId: unreadBoundaryId.value,
+    });
+
+    if (
+      shouldMarkRead({
+        isActiveSession: Boolean(activeSession.value),
+        isChatVisible: workMode.value === 'chat' && isWorkViewActive.value,
+        documentVisible: typeof document === 'undefined' || !document.hidden,
+        nearBottom: isUserNearBottom.value,
+      })
+    ) {
+      const newest = newestFeedTimestamp(
+        feedItems.value.map((i) => ({ id: i.id, createdAt: i.created_at, role: i.role }))
+      );
+      if (newest) settings.markSessionRead(key, newest);
+    }
   },
   { flush: 'post', immediate: true }
 );
@@ -6495,6 +6668,8 @@ interface UnifiedQueuedPrompt extends QueuedPromptItem {
   pendingSpawnKey?: string;
   outboxCommandId?: string;
   outboxStatus?: 'queued' | 'in_flight' | 'ambiguous_retry' | 'failed';
+  outboxStranded?: boolean;
+  outboxServerOrigin?: string;
 }
 
 const sendingQueueIds = ref<Set<string>>(new Set());
@@ -6554,6 +6729,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
 
   const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
   for (const entry of app.outbox) {
+    const stranded = isOutboxEntryStranded(entry, settings.serverUrl);
     if (
       !shouldShowOutboxEntryInQueueTray({
         status: entry.status,
@@ -6562,6 +6738,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
         isDisconnected,
         isSyncing,
         nowMs,
+        isStranded: stranded,
       })
     ) {
       continue;
@@ -6588,6 +6765,8 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
       origin: 'offline_outbox',
       outboxCommandId: entry.command.command_id,
       outboxStatus: entry.status,
+      outboxStranded: stranded,
+      outboxServerOrigin: entry.serverOrigin,
     });
   }
 
@@ -6788,8 +6967,10 @@ async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
   if (item.origin === 'offline_outbox' && item.outboxCommandId) {
     if (item.outboxStatus === 'failed') {
       await app.dismissFailedCommand(item.outboxCommandId);
-    } else {
+    } else if (item.outboxStatus === 'queued' && !item.outboxStranded) {
       await app.cancelQueuedCommand(item.outboxCommandId);
+    } else {
+      await app.discardOutboxCommand(item.outboxCommandId);
     }
     return;
   }
@@ -7008,17 +7189,20 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
         source: 'workspace',
         metadata: item.immediate ? { immediate: 'true' } : undefined,
       });
-      const serverResult = (
-        promptRes as { result?: { queued?: boolean; items?: QueuedPromptItem[] } } | undefined
-      )?.result;
-      if (serverResult?.queued) {
+      // The outbox resolves before the round trip, so the server's actual answer has to be waited
+      // for. Read off the ack rather than the entry: `OutboxEntry` has no `result`, and the cast
+      // that used to pretend otherwise meant this branch never ran.
+      const outcome = interpretPromptAck<QueuedPromptItem>(
+        await app.waitForCommandAck(promptRes.command.command_id)
+      );
+      if (outcome.queued) {
         if (localId && localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
             (lp) => lp.id !== localId
           );
         }
-        if (Array.isArray(serverResult.items)) {
-          app.setAgentQueue(entityId, serverResult.items);
+        if (outcome.items) {
+          app.setAgentQueue(entityId, outcome.items);
         }
       }
     } catch (err) {
@@ -7042,16 +7226,32 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
   }, 450);
 }
 
-let sendingPrompt = false;
+/**
+ * A send in flight.
+ *
+ * A `ref` rather than a `let` because the composer has to show it: the send path waits on the
+ * daemon's ack (up to 8s, and the server's answer only exists there), and with no visible state
+ * that wait looked like the app having stalled.
+ */
+const sendingPrompt = ref(false);
+
+/** What the composer's buttons should say and whether they should refuse input. */
+const composerSendProgress = computed(() =>
+  sendProgress({
+    uploading: uploadingImages.value,
+    sending: sendingPrompt.value,
+    willQueue: isSessionActivelyWorking.value,
+  })
+);
 
 async function sendPrompt(immediate = false) {
   const s = activeSession.value;
   const rawText = promptText.value.trim();
   const imagesToUpload = [...pastedImages.value];
-  if (!s || (!rawText && imagesToUpload.length === 0) || uploadingImages.value || sendingPrompt) {
+  if (!s || (!rawText && imagesToUpload.length === 0) || uploadingImages.value || sendingPrompt.value) {
     return;
   }
-  sendingPrompt = true;
+  sendingPrompt.value = true;
   try {
   // If the user sends a prompt while a brand-new session placeholder is still spinning up,
   // queue it on the pending spawn entry so it dispatches automatically the instant the daemon
@@ -7198,15 +7398,29 @@ async function sendPrompt(immediate = false) {
       });
       // If the daemon queued this prompt (e.g., turn started right before send arrived),
       // drop the optimistic chat bubble immediately so it only lives in Queued (N).
-      const serverResult = (promptRes as { result?: { queued?: boolean; items?: QueuedPromptItem[] } } | undefined)?.result;
-      if (serverResult?.queued) {
+      // Remember which command carried this prompt. Once the daemon acks it, `SyncEngine` drops
+      // the entry from the outbox, and that absence is what tells us the prompt was accepted —
+      // so a slow transcript echo can no longer be mistaken for a message that never arrived.
+      const carried = localPendingPrompts[targetId]?.find((lp) => lp.id === localId);
+      if (carried) {
+        carried.commandId = promptRes?.command?.command_id;
+      }
+      // Same as the queue-flush path: the server's answer lives on the ack, not on the outbox
+      // entry, so it has to be waited for rather than cast into existence.
+      const outcome = interpretPromptAck<QueuedPromptItem>(
+        await app.waitForCommandAck(promptRes.command.command_id)
+      );
+      if (outcome.rejected) {
+        app.addToast('danger', 'Prompt rejected', outcome.error ?? undefined);
+      }
+      if (outcome.queued) {
         if (localPendingPrompts[targetId]) {
           localPendingPrompts[targetId] = localPendingPrompts[targetId].filter(
             (lp) => lp.id !== localId
           );
         }
-        if (Array.isArray(serverResult.items)) {
-          app.setAgentQueue(targetId, serverResult.items);
+        if (outcome.items) {
+          app.setAgentQueue(targetId, outcome.items);
         }
       }
       if (isGoalCmd) {
@@ -7223,9 +7437,24 @@ async function sendPrompt(immediate = false) {
     await app.clawtreeSend({ to: s.clawtreeName, message: text });
   }
   } finally {
-    sendingPrompt = false;
+    sendingPrompt.value = false;
   }
 }
+
+/**
+ * What the agent_ids in the current draft point at, shown under the composer before sending.
+ *
+ * A pasted id is correct and unreadable, and a *wrong* one is indistinguishable from a right one
+ * until an agent acts on it. Resolving it here is the last point where that is cheap to catch.
+ */
+const draftAgentIdHints = computed(() =>
+  describeAgentIdRefs(promptText.value, (id) => {
+    const s = app.agents.find((a) => a.entity_id === id);
+    const name = s?.name?.trim();
+    if (!s || !name) return null;
+    return { name, runtime: String(s.runtime ?? ''), status: String(s.status ?? '') };
+  })
+);
 
 function projectTabStatus(projectId: string): ClawtreeStatus | null {
   const projAgents = app.agents.filter((a) => a.project_id === projectId);
@@ -10270,14 +10499,12 @@ async function quickApproveSessionReview(approvalId: string) {
                     </span>
                     <template v-else-if="sessionDraftPreview(s)">
                       <span class="preview-draft">Draft:</span>
-                      <span class="session-row__preview-text session-row__preview-text--draft">
+                      <span
+                        class="session-row__preview-text session-row__preview-text--draft"
+                        :class="{ 'ae-shimmer-text': sessionDraftTyping(s) }"
+                      >
                         {{ sessionDraftPreview(s) }}
                       </span>
-                      <span
-                        v-if="sessionDraftTyping(s)"
-                        class="session-row__draft-typing ae-shimmer-text"
-                        aria-hidden="true"
-                      >…</span>
                     </template>
                     <span
                       v-else-if="rowView(s.key).activityLabel"
@@ -11423,7 +11650,7 @@ async function quickApproveSessionReview(approvalId: string) {
             </div>
             <AeChatFeed
               ref="chatFeedRef"
-              :items="feedItems"
+              :items="renderedFeedItems"
               :agent-label="activeSession.runtime"
               :working="activeSession.status === 'working'"
               :attachment-base-url="attachmentBaseUrl"
@@ -11851,15 +12078,12 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
               <span class="t3-queue-tray__hint">
                 {{
-                  activeSession.pending
-                    ? 'Starting session — sends automatically as soon as ready'
-                    : showOfflineBanner
-                      ? 'Queued offline — sends automatically when reconnected'
-                      : activeSessionOfflineInfra
-                        ? 'Waiting for Machine to reconnect — drains automatically'
-                        : activeSession.status === 'working'
-                          ? 'Runs automatically when turn finishes'
-                          : 'Paused — click Send now to run'
+                  queueTrayHint({
+                    pending: activeSession.pending,
+                    offline: showOfflineBanner,
+                    infraOffline: !!activeSessionOfflineInfra,
+                    status: activeSession.status,
+                  })
                 }}
               </span>
             </div>
@@ -11917,24 +12141,35 @@ async function quickApproveSessionReview(approvalId: string) {
                     v-else-if="qItem.origin === 'offline_outbox'"
                     class="ae-pill"
                     :class="
-                      qItem.outboxStatus === 'failed'
-                        ? 'ae-pill--rose'
+                      qItem.outboxStranded
+                        ? 'ae-pill--amber'
+                        : qItem.outboxStatus === 'failed'
+                          ? 'ae-pill--rose'
+                          : qItem.outboxStatus === 'ambiguous_retry'
+                            ? 'ae-pill--violet'
+                            : qItem.outboxStatus === 'in_flight'
+                              ? 'ae-pill--blue'
+                              : 'ae-pill--amber'
+                    "
+                    :title="
+                      qItem.outboxStranded
+                        ? `Recorded for ${formatOutboxOriginHost(qItem.outboxServerOrigin) || 'another server'} — will not auto-send to this server. Click × to discard.`
                         : qItem.outboxStatus === 'ambiguous_retry'
-                          ? 'ae-pill--violet'
-                          : qItem.outboxStatus === 'in_flight'
-                            ? 'ae-pill--blue'
-                            : 'ae-pill--amber'
+                          ? 'Transmitted before disconnect — verifying outcome with idempotency key. Click × to discard.'
+                          : undefined
                     "
                     style="font-size: 10px; padding: 1px 6px; flex-shrink: 0"
                   >
                     {{
-                      qItem.outboxStatus === 'failed'
-                        ? 'send failed'
-                        : qItem.outboxStatus === 'ambiguous_retry'
-                          ? 'verifying'
-                          : qItem.outboxStatus === 'in_flight'
-                            ? 'sending…'
-                            : 'offline'
+                      qItem.outboxStranded
+                        ? 'other server'
+                        : qItem.outboxStatus === 'failed'
+                          ? 'send failed'
+                          : qItem.outboxStatus === 'ambiguous_retry'
+                            ? 'verifying'
+                            : qItem.outboxStatus === 'in_flight'
+                              ? 'sending…'
+                              : 'offline'
                     }}
                   </span>
                   <span
@@ -11948,6 +12183,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     <button
                       v-if="
                         qItem.origin !== 'pending_spawn' &&
+                        !qItem.outboxStranded &&
                         (qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'failed')
                       "
                       type="button"
@@ -11975,12 +12211,12 @@ async function quickApproveSessionReview(approvalId: string) {
                             ? 'Sending…'
                             : qItem.outboxStatus === 'failed'
                               ? 'Retry'
-                              : 'Send now'
+                              : 'Send now (Ctrl+Enter sends the newest)'
                         }}
                       </span>
                     </button>
                     <button
-                      v-if="qItem.origin !== 'offline_outbox' || qItem.outboxStatus === 'queued'"
+                      v-if="qItem.origin !== 'offline_outbox' || (qItem.outboxStatus === 'queued' && !qItem.outboxStranded)"
                       type="button"
                       class="t3-queue-icon-btn"
                       :disabled="sendingQueueIds.has(qItem.id)"
@@ -11996,8 +12232,18 @@ async function quickApproveSessionReview(approvalId: string) {
                       type="button"
                       class="t3-queue-icon-btn t3-queue-icon-btn--danger"
                       :disabled="sendingQueueIds.has(qItem.id)"
-                      title="Revoke from queue"
-                      aria-label="Revoke queued prompt"
+                      :title="
+                        qItem.outboxStranded
+                          ? 'Discard stranded outbox entry'
+                          : qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
+                            ? 'Discard from outbox (may have already reached server)'
+                            : 'Revoke from queue'
+                      "
+                      :aria-label="
+                        qItem.outboxStranded || qItem.outboxStatus === 'ambiguous_retry' || qItem.outboxStatus === 'in_flight'
+                          ? 'Discard outbox prompt'
+                          : 'Revoke queued prompt'
+                      "
                       @click="removeQueuedPrompt(qItem)"
                     >
                       <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
@@ -12113,6 +12359,24 @@ async function quickApproveSessionReview(approvalId: string) {
               @change="onImageFilePicked"
             />
 
+            <div v-if="draftAgentIdHints.length" class="t3-composer-idhints">
+              <span
+                v-for="h in draftAgentIdHints"
+                :key="h.id"
+                class="t3-composer-idhint"
+                :class="{ 't3-composer-idhint--unknown': !h.resolved }"
+                :title="h.id"
+              >
+                <template v-if="h.resolved">
+                  {{ h.resolved.name }}
+                  <span class="t3-composer-idhint__meta"
+                    >{{ h.resolved.runtime }} &middot; {{ h.resolved.status }}</span
+                  >
+                </template>
+                <template v-else>{{ h.id }} &mdash; not a known session</template>
+              </span>
+            </div>
+
             <div class="t3-composer-bar">
               <div class="t3-composer-bar__left">
                 <button
@@ -12197,15 +12461,25 @@ async function quickApproveSessionReview(approvalId: string) {
                   "
                   type="button"
                   class="t3-quick-send-btn"
-                  :disabled="uploadingImages"
+                  :disabled="composerSendProgress.busy"
+                  :aria-busy="composerSendProgress.busy"
                   title="Interrupt current turn & send immediately (Ctrl+Enter)"
                   @click="sendPrompt(true)"
                 >
-                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                  <span
+                    v-if="composerSendProgress.busy"
+                    class="stream-loading__spinner stream-loading__spinner--xs"
+                    aria-hidden="true"
+                  />
+                  <svg v-else viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
                     <path d="M9.2 1.8L3.8 9h4l-1 5.2L12.2 7h-4l1-5.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
                   </svg>
-                  <span class="t3-quick-send-label">{{ uploadingImages ? 'Uploading…' : 'Send now' }}</span>
-                  <span class="t3-quick-send-short">{{ uploadingImages ? '…' : 'Now' }}</span>
+                  <span class="t3-quick-send-label">{{
+                    composerSendProgress.busy ? composerSendProgress.label : 'Send now'
+                  }}</span>
+                  <span class="t3-quick-send-short">{{
+                    composerSendProgress.busy ? composerSendProgress.shortLabel : 'Now'
+                  }}</span>
                 </button>
 
                 <button
@@ -12213,10 +12487,19 @@ async function quickApproveSessionReview(approvalId: string) {
                   type="submit"
                   class="t3-send-btn"
                   :class="{ 't3-send-btn--queue': isSessionActivelyWorking }"
-                  :disabled="(!promptText.trim() && pastedImages.length === 0) || uploadingImages"
-                  :title="isSessionActivelyWorking ? 'Queue follow-up (Enter)' : 'Send message (Enter)'"
+                  :disabled="
+                    (!promptText.trim() && pastedImages.length === 0) || composerSendProgress.busy
+                  "
+                  :aria-busy="composerSendProgress.busy"
+                  :aria-label="composerSendProgress.label"
+                  :title="composerSendProgress.title"
                 >
-                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+                  <span
+                    v-if="composerSendProgress.busy"
+                    class="stream-loading__spinner"
+                    aria-hidden="true"
+                  />
+                  <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
                     <path
                       d="M8 12.5V3.5M8 3.5L4.2 7.3M8 3.5L11.8 7.3"
                       stroke="currentColor"
@@ -12580,9 +12863,9 @@ async function quickApproveSessionReview(approvalId: string) {
             v-if="sessionCtxMenu.session.entityId"
             type="button"
             class="ctx-item"
-            @click="ctxCopyText('Session ID', sessionCtxMenu.session.entityId)"
+            @click="ctxCopyText('Agent ID', sessionCtxMenu.session.entityId)"
           >
-            <span>Copy Session ID</span>
+            <span>Copy Agent ID</span>
           </button>
           <button
             v-if="sessionCtxMenu.session.entityId"
@@ -15167,16 +15450,6 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-shrink: 0;
 }
 
-/*
- * The live-typing ellipsis. `flex-shrink: 0` so it survives the truncation of the draft text it
- * follows — it is the part that carries the meaning, and a clipped shimmer reads as a glitch.
- */
-.session-row__draft-typing {
-  flex-shrink: 0;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-}
-
 .session-row__preview-text--draft {
   color: var(--ae-text-secondary);
   font-style: italic;
@@ -15964,6 +16237,13 @@ async function quickApproveSessionReview(approvalId: string) {
   flex-shrink: 0;
 }
 
+/* Matches the 12px glyph in the quick-send chip, so the chip keeps its width while sending. */
+.stream-loading__spinner--xs {
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+}
+
 .stream-loading__spinner--lg {
   width: 24px;
   height: 24px;
@@ -16566,6 +16846,42 @@ async function quickApproveSessionReview(approvalId: string) {
   color: var(--ae-text-muted);
 }
 
+/* Who the ids in the current draft point at — the last cheap place to catch a wrong address. */
+.t3-composer-idhints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 4px 0;
+}
+
+.t3-composer-idhint {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  cursor: help;
+}
+
+.t3-composer-idhint__meta {
+  font-family: var(--ae-font-mono);
+  font-size: 10px;
+  font-weight: 400;
+  opacity: 0.75;
+}
+
+/* Unresolved reads as a caution, not an error: it may simply be an id-shaped word. */
+.t3-composer-idhint--unknown {
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+  font-family: var(--ae-font-mono);
+  font-weight: 400;
+}
+
 .t3-composer-bar {
   display: flex;
   align-items: center;
@@ -16780,6 +17096,20 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-bg-elevated);
   color: var(--ae-text-muted);
   cursor: default;
+}
+
+/*
+ * A send in flight. The button is disabled while sending so a second Enter cannot double-fire it,
+ * but the disabled styling above reads as "unavailable" — this says "working on it" instead.
+ */
+.t3-send-btn[aria-busy='true'],
+.t3-quick-send-btn[aria-busy='true'] {
+  cursor: progress;
+}
+
+.t3-send-btn[aria-busy='true'] {
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-default);
 }
 
 .msg-line {

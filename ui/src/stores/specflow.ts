@@ -61,6 +61,11 @@ import {
   isCommentAttachedToDoc,
   isContextPath,
 } from '@/utils/specflow';
+import {
+  createSerializedWriteRunner,
+  shouldApplyServerStateRefresh,
+  shouldApplySilentNoteRead,
+} from '@/utils/specflowSyncGuard';
 
 export {
   STATUS_META,
@@ -114,12 +119,31 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   const loadingHistory = ref(false);
   const restoringHistory = ref(false);
 
-  let saveContentTimer: ReturnType<typeof setTimeout> | null = null;
-  let saveContextTimer: ReturnType<typeof setTimeout> | null = null;
-  let saveStateTimer: ReturnType<typeof setTimeout> | null = null;
   let diskPollTimer: ReturnType<typeof setInterval> | null = null;
+  const docMutationSeqByPath: Record<string, number> = {};
+  const ctxMutationSeqByPath: Record<string, number> = {};
   let drainingOutbox = false;
   let eventsBound = false;
+
+  function getDocMutationSeq(path: string): number {
+    return docMutationSeqByPath[path] ?? 0;
+  }
+
+  function bumpDocMutationSeq(path: string): number {
+    const next = (docMutationSeqByPath[path] ?? 0) + 1;
+    docMutationSeqByPath[path] = next;
+    return next;
+  }
+
+  function getCtxMutationSeq(path: string): number {
+    return ctxMutationSeqByPath[path] ?? 0;
+  }
+
+  function bumpCtxMutationSeq(path: string): number {
+    const next = (ctxMutationSeqByPath[path] ?? 0) + 1;
+    ctxMutationSeqByPath[path] = next;
+    return next;
+  }
 
   const TREE_CACHE_PATH = '__notes_tree__.json';
   const STATE_CACHE_PATH = '__specflow_state__.json';
@@ -435,46 +459,100 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   }
 
   let savingState = false;
-  let saveStatePending = false;
+  let stateDirty = false;
+  let sseStateRefreshPending = false;
+  let stateMutationSeq = 0;
+
+  async function runStateSaveOnce(pid: string | null): Promise<void> {
+    savingState = true;
+    stateDirty = false;
+    const seqAtStart = stateMutationSeq;
+    const snapshot = JSON.parse(JSON.stringify(state.value)) as SpecFlowState;
+    try {
+      const saved = await pushSpecFlowStateWithReconcile(pid, snapshot);
+      if (projectId.value === pid) {
+        if (!stateDirty && stateMutationSeq === seqAtStart && saved.revision >= state.value.revision) {
+          state.value = saved;
+        } else {
+          // Local edits or a newer server revision arrived while this PUT was in flight:
+          // preserve the latest state and advance revision monotonically so the next PUT never sends a stale base_revision.
+          state.value.revision = Math.max(state.value.revision, saved.revision);
+          persistStateLocally(pid, state.value);
+        }
+      }
+    } catch (err) {
+      if (isLikelyNetworkFailure(err)) {
+        await durableStorage.upsertNotesOutboxEntry({
+          kind: 'specflow_state',
+          projectId: pid,
+          relPath: STATE_CACHE_PATH,
+          content: JSON.stringify(snapshot),
+          baseRevision: snapshot.revision,
+          queuedAt: new Date().toISOString(),
+          attempts: 0,
+        });
+        void refreshPendingOutboxCount();
+      }
+    } finally {
+      savingState = false;
+    }
+  }
+
+  const stateSaveRunner = createSerializedWriteRunner({
+    debounceMs: 350,
+    isDirty: () => stateDirty,
+    writeOnce: async () => {
+      await runStateSaveOnce(projectId.value);
+    },
+    onIdle: () => {
+      if (sseStateRefreshPending) {
+        sseStateRefreshPending = false;
+        void refreshStateFromServerIfIdle(projectId.value, false);
+      }
+    },
+  });
+
+  async function refreshStateFromServerIfIdle(pid: string | null, force = false): Promise<void> {
+    if (isOfflineNow()) return;
+    if (savingState || stateDirty || stateSaveRunner.hasPendingTimer() || stateSaveRunner.isInFlight()) {
+      sseStateRefreshPending = true;
+      return;
+    }
+    const seqAtStart = stateMutationSeq;
+    try {
+      const sfRes = await app.getSpecFlowState(pid);
+      if (
+        sfRes?.state &&
+        shouldApplyServerStateRefresh({
+          projectMatches: projectId.value === pid,
+          savingState: savingState || stateSaveRunner.isInFlight(),
+          stateDirty,
+          timerPending: stateSaveRunner.hasPendingTimer(),
+          startSeq: seqAtStart,
+          currentSeq: stateMutationSeq,
+          currentRevision: state.value.revision,
+          serverRevision: sfRes.revision,
+          force,
+        })
+      ) {
+        state.value = normalizeSpecFlowState(sfRes.state);
+        persistStateLocally(pid, state.value);
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   function scheduleSaveState() {
     const pid = projectId.value;
+    stateMutationSeq += 1;
+    stateDirty = true;
     persistStateLocally(pid, state.value);
-    if (saveStateTimer) clearTimeout(saveStateTimer);
-    saveStateTimer = setTimeout(async () => {
-      saveStateTimer = null;
-      if (savingState) {
-        saveStatePending = true;
-        return;
-      }
-      savingState = true;
-      const snapshot = JSON.parse(JSON.stringify(state.value)) as SpecFlowState;
-      try {
-        const saved = await pushSpecFlowStateWithReconcile(pid, snapshot);
-        if (projectId.value === pid) {
-          state.value = saved;
-        }
-      } catch (err) {
-        if (isLikelyNetworkFailure(err)) {
-          await durableStorage.upsertNotesOutboxEntry({
-            kind: 'specflow_state',
-            projectId: pid,
-            relPath: STATE_CACHE_PATH,
-            content: JSON.stringify(snapshot),
-            baseRevision: snapshot.revision,
-            queuedAt: new Date().toISOString(),
-            attempts: 0,
-          });
-          void refreshPendingOutboxCount();
-        }
-      } finally {
-        savingState = false;
-        if (saveStatePending) {
-          saveStatePending = false;
-          scheduleSaveState();
-        }
-      }
-    }, 350);
+    stateSaveRunner.schedule();
+  }
+
+  async function flushScheduledStateSave() {
+    await stateSaveRunner.flushAll();
   }
 
   function normalizeSpecFlowState(raw: unknown): SpecFlowState {
@@ -737,6 +815,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     lastError.value = null;
     try {
       if (!isOfflineNow()) {
+        if (targetPid === projectId.value) {
+          await flushScheduledStateSave().catch(() => {});
+        }
         await drainNotesOutbox().catch(() => {});
       }
 
@@ -898,12 +979,28 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   }
 
   async function loadContextForSpec(specPath: string, silent = false) {
-    if (!silent) loadingContext.value = true;
     const ctxPath = contextPathForSpec(specPath);
+    if (silent && activeSpecPath.value === specPath && (contextDirty.value || savingContext.value || contextSaveRunner.isInFlight())) {
+      return;
+    }
+    if (!silent) loadingContext.value = true;
     const pid = projectId.value;
+    const startSeq = getCtxMutationSeq(ctxPath);
     try {
       const res = await app.getSpecFlowContext(specPath, pid);
-      if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
+      const seqUnchanged = getCtxMutationSeq(ctxPath) === startSeq;
+      const canApply = silent
+        ? shouldApplySilentNoteRead({
+            pathMatches: activeSpecPath.value === specPath,
+            dirty: contextDirty.value,
+            saving: savingContext.value || contextSaveRunner.isInFlight(),
+            startSeq,
+            currentSeq: getCtxMutationSeq(ctxPath),
+            knownVersion: versionCountByPath.value[ctxPath] ?? 0,
+            serverVersion: res.version_count,
+          })
+        : activeSpecPath.value === specPath && (seqUnchanged || activeContextLoadedFor.value !== specPath);
+      if (canApply) {
         const nextContent = res.content ?? '';
         activeContextContent.value = nextContent;
         activeContextExists.value = Boolean(res.exists);
@@ -929,7 +1026,19 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       if (existsInTree && !isOfflineNow()) {
         try {
           const file = await app.notesReadFile(ctxPath, pid);
-          if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
+          const seqUnchanged = getCtxMutationSeq(ctxPath) === startSeq;
+          const canApply = silent
+            ? shouldApplySilentNoteRead({
+                pathMatches: activeSpecPath.value === specPath,
+                dirty: contextDirty.value,
+                saving: savingContext.value || contextSaveRunner.isInFlight(),
+                startSeq,
+                currentSeq: getCtxMutationSeq(ctxPath),
+                knownVersion: versionCountByPath.value[ctxPath] ?? 0,
+                serverVersion: file.version_count,
+              })
+            : activeSpecPath.value === specPath && (seqUnchanged || activeContextLoadedFor.value !== specPath);
+          if (canApply) {
             const nextContent = file.content ?? '';
             activeContextContent.value = nextContent;
             activeContextExists.value = true;
@@ -954,7 +1063,8 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         }
       }
       const cached = await durableStorage.loadCachedNoteEntry(pid, ctxPath);
-      if (activeSpecPath.value === specPath && (!silent || !contextDirty.value)) {
+      const seqUnchanged = getCtxMutationSeq(ctxPath) === startSeq;
+      if (activeSpecPath.value === specPath && (!silent || (!contextDirty.value && !savingContext.value && !contextSaveRunner.isInFlight() && seqUnchanged))) {
         if (cached) {
           activeContextContent.value = cached.content;
           activeContextExists.value = cached.content.length > 0;
@@ -989,8 +1099,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       if (twin) relPath = twin;
     }
     if (activeSpecPath.value && activeSpecPath.value !== relPath) {
-      if (contentDirty.value) await flushActiveContent();
-      if (contextDirty.value) await flushActiveContext();
+      if (contentDirty.value || savingFile.value || contentSaveRunner.isInFlight()) await flushActiveContent();
+      if (contextDirty.value || savingContext.value || contextSaveRunner.isInFlight()) await flushActiveContext();
+    }
+    if (silent && activeSpecPath.value === relPath && (contentDirty.value || savingFile.value || contentSaveRunner.isInFlight())) {
+      return;
     }
     activeSpecPath.value = relPath;
     const pid = projectId.value;
@@ -1004,13 +1117,27 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         activeContextExists.value = false;
       }
     }
+    const startSeq = getDocMutationSeq(relPath);
     try {
       const [fileRes] = await Promise.all([
         app.notesReadFile(relPath, pid),
         loadContextForSpec(relPath, silent),
       ]);
-      // Optimistic concurrency guard: only overwrite if user isn't mid-edit on the same file
-      if (activeSpecPath.value === relPath && (!silent || !contentDirty.value)) {
+      // Optimistic concurrency guard: never let an in-flight read roll versionCountByPath backwards
+      // or overwrite edits/writes that started while this GET was in flight.
+      const seqUnchanged = getDocMutationSeq(relPath) === startSeq;
+      const canApply = silent
+        ? shouldApplySilentNoteRead({
+            pathMatches: activeSpecPath.value === relPath,
+            dirty: contentDirty.value,
+            saving: savingFile.value || contentSaveRunner.isInFlight(),
+            startSeq,
+            currentSeq: getDocMutationSeq(relPath),
+            knownVersion: versionCountByPath.value[relPath] ?? 0,
+            serverVersion: fileRes.version_count,
+          })
+        : activeSpecPath.value === relPath && (seqUnchanged || activeContentLoadedPath.value !== relPath);
+      if (canApply) {
         const nextContent = fileRes.content ?? '';
         activeContent.value = nextContent;
         activeContentLoadedPath.value = relPath;
@@ -1035,7 +1162,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       }
     } catch (e) {
       const cached = await durableStorage.loadCachedNoteEntry(pid, relPath);
-      if (cached && activeSpecPath.value === relPath && (!silent || !contentDirty.value)) {
+      const seqUnchanged = getDocMutationSeq(relPath) === startSeq;
+      if (
+        cached &&
+        activeSpecPath.value === relPath &&
+        (!silent || (!contentDirty.value && !savingFile.value && !contentSaveRunner.isInFlight() && seqUnchanged)) &&
+        (silent || seqUnchanged || activeContentLoadedPath.value !== relPath)
+      ) {
         activeContent.value = cached.content;
         activeContentLoadedPath.value = relPath;
         contentDirty.value = false;
@@ -1056,16 +1189,24 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
+  const contentSaveRunner = createSerializedWriteRunner({
+    debounceMs: 550,
+    isDirty: () => Boolean(activeSpecPath.value && contentDirty.value),
+    writeOnce: async (fromDebounce) => {
+      const path = activeSpecPath.value;
+      if (!path || !contentDirty.value) return;
+      await runActiveContentSaveOnce(path, fromDebounce);
+    },
+  });
+
   function scheduleActiveContentSave() {
-    if (saveContentTimer) clearTimeout(saveContentTimer);
-    saveContentTimer = setTimeout(() => {
-      void flushActiveContent();
-    }, 550);
+    contentSaveRunner.schedule();
   }
 
   function updateActiveContent(next: string, opts?: { discrete?: boolean }) {
     const path = activeSpecPath.value;
     if (path) {
+      bumpDocMutationSeq(path);
       const base = historyStacks.value[path] ?? createHistoryStack(activeContent.value);
       const coalesceMs = isBoardPath(path) || opts?.discrete ? 0 : 800;
       historyStacks.value[path] = recordHistoryEdit(base, next, { coalesceMs });
@@ -1076,23 +1217,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     scheduleActiveContentSave();
   }
 
-  async function flushActiveContent() {
-    if (saveContentTimer) {
-      clearTimeout(saveContentTimer);
-      saveContentTimer = null;
-    }
-    if (savingFile.value) {
-      // Another write is already in flight; re-schedule so we never fire two concurrent PUTs with the same baseVersion.
-      scheduleActiveContentSave();
-      return;
-    }
-    const path = activeSpecPath.value;
-    if (!path || !contentDirty.value) return;
+  async function runActiveContentSaveOnce(path: string, rescheduleIfStillDirty: boolean): Promise<void> {
     const pid = projectId.value;
     const sent = activeContent.value;
     const baseVersion = versionCountByPath.value[path];
     const baseContent = baseContentByPath.value[path] ?? '';
     const noteKind = isBoardPath(path) ? 'board' : 'note';
+    bumpDocMutationSeq(path);
     void durableStorage.saveCachedNoteEntry({
       projectId: pid || 'global',
       relPath: path,
@@ -1104,8 +1235,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     try {
       const res = await app.notesWriteFile(path, sent, pid, baseVersion);
       if (typeof res?.version_count === 'number') {
-        versionCountByPath.value[path] = res.version_count;
+        versionCountByPath.value[path] = Math.max(versionCountByPath.value[path] ?? 0, res.version_count);
       }
+      bumpDocMutationSeq(path);
       baseContentByPath.value[path] = sent;
       void durableStorage.saveCachedNoteEntry({
         projectId: pid || 'global',
@@ -1116,7 +1248,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       });
       if (activeSpecPath.value === path && activeContent.value === sent) {
         contentDirty.value = false;
-      } else if (activeSpecPath.value === path && contentDirty.value) {
+      } else if (rescheduleIfStillDirty && activeSpecPath.value === path && contentDirty.value) {
         scheduleActiveContentSave();
       }
       if (getActiveTaskForSpec(path)) {
@@ -1132,14 +1264,15 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         try {
           const retry = await app.notesWriteFile(path, merged.content, pid, latestVersion);
           const nextVer = typeof retry?.version_count === 'number' ? retry.version_count : latestVersion + 1;
-          versionCountByPath.value[path] = nextVer;
+          versionCountByPath.value[path] = Math.max(versionCountByPath.value[path] ?? 0, nextVer);
+          bumpDocMutationSeq(path);
           baseContentByPath.value[path] = merged.content;
           void durableStorage.saveCachedNoteEntry({
             projectId: pid || 'global',
             relPath: path,
             kind: noteKind,
             content: merged.content,
-            versionCount: nextVer,
+            versionCount: versionCountByPath.value[path] ?? nextVer,
           });
           if (activeSpecPath.value === path && activeContent.value === sent) {
             activeContent.value = merged.content;
@@ -1180,17 +1313,29 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     }
   }
 
+  async function flushActiveContent() {
+    await contentSaveRunner.flushAll();
+  }
+
+  const contextSaveRunner = createSerializedWriteRunner({
+    debounceMs: 550,
+    isDirty: () => Boolean(activeSpecPath.value && contextDirty.value),
+    writeOnce: async (fromDebounce) => {
+      const path = activeSpecPath.value;
+      if (!path || !contextDirty.value) return;
+      await runActiveContextSaveOnce(path, fromDebounce);
+    },
+  });
+
   function scheduleActiveContextSave() {
-    if (saveContextTimer) clearTimeout(saveContextTimer);
-    saveContextTimer = setTimeout(() => {
-      void flushActiveContext();
-    }, 550);
+    contextSaveRunner.schedule();
   }
 
   function updateActiveContext(next: string, opts?: { discrete?: boolean }) {
     const path = activeSpecPath.value;
     const ctxPath = path ? contextPathForSpec(path) : null;
     if (ctxPath) {
+      bumpCtxMutationSeq(ctxPath);
       const base = historyStacks.value[ctxPath] ?? createHistoryStack(activeContextContent.value);
       const coalesceMs = opts?.discrete ? 0 : 800;
       historyStacks.value[ctxPath] = recordHistoryEdit(base, next, { coalesceMs });
@@ -1202,22 +1347,13 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     scheduleActiveContextSave();
   }
 
-  async function flushActiveContext() {
-    if (saveContextTimer) {
-      clearTimeout(saveContextTimer);
-      saveContextTimer = null;
-    }
-    if (savingContext.value) {
-      scheduleActiveContextSave();
-      return;
-    }
-    const path = activeSpecPath.value;
-    if (!path || !contextDirty.value) return;
+  async function runActiveContextSaveOnce(path: string, rescheduleIfStillDirty: boolean): Promise<void> {
     const pid = projectId.value;
     const ctxPath = contextPathForSpec(path);
     const sent = activeContextContent.value;
     const baseVersion = versionCountByPath.value[ctxPath];
     const baseContent = baseContentByPath.value[ctxPath] ?? '';
+    bumpCtxMutationSeq(ctxPath);
     void durableStorage.saveCachedNoteEntry({
       projectId: pid || 'global',
       relPath: ctxPath,
@@ -1249,8 +1385,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         if (typeof res?.version_count === 'number') nextVersion = res.version_count;
       }
       if (typeof nextVersion === 'number') {
-        versionCountByPath.value[ctxPath] = nextVersion;
+        versionCountByPath.value[ctxPath] = Math.max(versionCountByPath.value[ctxPath] ?? 0, nextVersion);
       }
+      bumpCtxMutationSeq(ctxPath);
       baseContentByPath.value[ctxPath] = sent;
       void durableStorage.saveCachedNoteEntry({
         projectId: pid || 'global',
@@ -1262,7 +1399,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       activeContextExists.value = true;
       if (activeSpecPath.value === path && activeContextContent.value === sent) {
         contextDirty.value = false;
-      } else if (activeSpecPath.value === path && contextDirty.value) {
+      } else if (rescheduleIfStillDirty && activeSpecPath.value === path && contextDirty.value) {
         scheduleActiveContextSave();
       }
       if (!contextPathsLowerSet.value.has(ctxPath.toLowerCase())) {
@@ -1286,14 +1423,15 @@ export const useSpecFlowStore = defineStore('specflow', () => {
             base_version: latestVersion,
           });
           const nextVer = typeof retry?.version_count === 'number' ? retry.version_count : latestVersion + 1;
-          versionCountByPath.value[ctxPath] = nextVer;
+          versionCountByPath.value[ctxPath] = Math.max(versionCountByPath.value[ctxPath] ?? 0, nextVer);
+          bumpCtxMutationSeq(ctxPath);
           baseContentByPath.value[ctxPath] = merged.content;
           void durableStorage.saveCachedNoteEntry({
             projectId: pid || 'global',
             relPath: ctxPath,
             kind: 'context',
             content: merged.content,
-            versionCount: nextVer,
+            versionCount: versionCountByPath.value[ctxPath] ?? nextVer,
           });
           if (activeSpecPath.value === path && activeContextContent.value === sent) {
             activeContextContent.value = merged.content;
@@ -1333,6 +1471,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     } finally {
       savingContext.value = false;
     }
+  }
+
+  async function flushActiveContext() {
+    await contextSaveRunner.flushAll();
   }
 
   async function undoTarget(target: 'doc' | 'context'): Promise<boolean> {
@@ -1448,10 +1590,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   async function clearActiveContext() {
     const path = activeSpecPath.value;
     if (!path) return;
-    if (saveContextTimer) {
-      clearTimeout(saveContextTimer);
-      saveContextTimer = null;
-    }
+    contextSaveRunner.cancelTimer();
     const ctxPath = contextPathForSpec(path);
     savingContext.value = true;
     try {
@@ -1499,6 +1638,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     if (typeof created?.version_count === 'number') {
       versionCountByPath.value[relPath] = created.version_count;
     }
+    bumpDocMutationSeq(relPath);
     baseContentByPath.value[relPath] = content;
     ensureSpecMeta(relPath);
     if (opts?.folder) collapsedFolders.value[opts.folder] = false;
@@ -1586,8 +1726,23 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           delete state.value.specs[k];
         }
       }
+      for (const k of Object.keys(versionCountByPath.value)) {
+        if (k === relPath || k.startsWith(prefix)) {
+          delete versionCountByPath.value[k];
+          delete baseContentByPath.value[k];
+          delete docMutationSeqByPath[k];
+          delete ctxMutationSeqByPath[k];
+        }
+      }
     } else {
       delete state.value.specs[relPath];
+      delete versionCountByPath.value[relPath];
+      delete baseContentByPath.value[relPath];
+      delete docMutationSeqByPath[relPath];
+      const ctxPath = contextPathForSpec(relPath);
+      delete versionCountByPath.value[ctxPath];
+      delete baseContentByPath.value[ctxPath];
+      delete ctxMutationSeqByPath[ctxPath];
     }
     scheduleSaveState();
     const tree = await app.notesList(projectId.value);
@@ -1964,9 +2119,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       app.addToast('warning', 'Daemon offline', 'Connect to a live daemon to launch a SpecFlow exploration task.');
       return null;
     }
-    await flushActiveContent();
     exploringPath.value = specPath;
     try {
+      await flushActiveContent();
+      await flushActiveContext();
+      await flushScheduledStateSave();
       const res = await app.launchSpecFlowTask({
         project_id: projectId.value,
         spec_path: specPath,
@@ -1975,15 +2132,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       });
       await Promise.all([
         refreshTasks(true),
-        app
-          .getSpecFlowState(projectId.value)
-          .then((sfRes) => {
-            if (sfRes?.state) {
-              state.value = normalizeSpecFlowState(sfRes.state);
-              persistStateLocally(projectId.value, state.value);
-            }
-          })
-          .catch(() => {}),
+        refreshStateFromServerIfIdle(projectId.value, true),
       ]);
       const task = res.task;
       if (task.status === 'queued') {
@@ -2025,6 +2174,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   ): Promise<SpecFlowTask | null> {
     if (isDaemonOfflineNow()) return null;
     try {
+      if (action === 'claim_delta') {
+        await flushActiveContent();
+      }
+      await flushScheduledStateSave();
       const res = await app.specFlowTaskAction(taskId, {
         project_id: projectId.value,
         action,
@@ -2033,15 +2186,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       });
       await Promise.all([
         refreshTasks(true),
-        app
-          .getSpecFlowState(projectId.value)
-          .then((sfRes) => {
-            if (sfRes?.state) {
-              state.value = normalizeSpecFlowState(sfRes.state);
-              persistStateLocally(projectId.value, state.value);
-            }
-          })
-          .catch(() => {}),
+        refreshStateFromServerIfIdle(projectId.value, true),
       ]);
       return res.task;
     } catch (err) {
@@ -2055,6 +2200,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     specPath: string,
     opts: { text: string; quoteExact?: string | null; lineHint?: number | null }
   ): Promise<SpecFlowCommentCard | null> {
+    await flushScheduledStateSave();
     const chosen = await selectOrSpawnAgent(
       `${displayNameForPath(specPath)}\n${opts.quoteExact || ''}\n${opts.text}`,
       specPath,
@@ -2062,6 +2208,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     );
     const ag = chosen.agent;
     const machine = getMachineLabelForAgent(ag);
+    await flushScheduledStateSave();
     const res = await app.mutateSpecFlowComment({
       spec_path: specPath,
       action: 'open',
@@ -2099,6 +2246,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   async function replyToCommentCard(specPath: string, commentId: string, text: string) {
     const clean = text.trim();
     if (!clean) return;
+    await flushScheduledStateSave();
     const res = await app.mutateSpecFlowComment({
       spec_path: specPath,
       action: 'reply',
@@ -2131,6 +2279,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   }
 
   async function closeCommentCardManually(specPath: string, commentId: string) {
+    await flushScheduledStateSave();
     const res = await app.mutateSpecFlowComment({
       spec_path: specPath,
       action: 'close',
@@ -2149,6 +2298,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
   }
 
   async function saveMemoryItem(domain: string, item: string, files?: string) {
+    await flushScheduledStateSave();
     const res = await app.saveSpecFlowMemory({
       domain,
       item,
@@ -2321,7 +2471,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           activeSpecPath.value &&
             notesTree.value.some((e) => e.kind === 'file' && e.rel_path === activeSpecPath.value)
         );
-        if (stillExists && activeSpecPath.value && !contentDirty.value) {
+        if (stillExists && activeSpecPath.value && !contentDirty.value && !savingFile.value && !contentSaveRunner.isInFlight()) {
           await openSpec(activeSpecPath.value, true);
         } else if (!stillExists) {
           const firstFile = notesTree.value.find(
@@ -2339,9 +2489,9 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
     const updatedPath = detail.rel_path;
     if (!updatedPath) return;
-    if (activeSpecPath.value && updatedPath === activeSpecPath.value && !contentDirty.value) {
+    if (activeSpecPath.value && updatedPath === activeSpecPath.value && !contentDirty.value && !savingFile.value && !contentSaveRunner.isInFlight()) {
       await openSpec(updatedPath, true);
-    } else if (activeContextPath.value && updatedPath === activeContextPath.value && !contextDirty.value) {
+    } else if (activeContextPath.value && updatedPath === activeContextPath.value && !contextDirty.value && !savingContext.value && !contextSaveRunner.isInFlight()) {
       if (activeSpecPath.value) await loadContextForSpec(activeSpecPath.value, true);
     }
   }
@@ -2358,16 +2508,8 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     const evProjectId = detail.project_id ?? detail.projectId ?? null;
     if (evProjectId && projectId.value && evProjectId !== projectId.value) return;
     if (!detail.force && typeof detail.revision === 'number' && detail.revision <= state.value.revision) return;
-    try {
-      const sfRes = await app.getSpecFlowState(projectId.value);
-      if (detail.force || sfRes.revision > state.value.revision) {
-        state.value = normalizeSpecFlowState(sfRes.state);
-        persistStateLocally(projectId.value, state.value);
-      }
-      void refreshTasks(true);
-    } catch {
-      // ignore
-    }
+    await refreshStateFromServerIfIdle(projectId.value, Boolean(detail.force));
+    void refreshTasks(true);
   }
 
   function handleSyncOnlineEvent() {
@@ -2376,6 +2518,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
 
   function handleSignOutClearCaches() {
     stopBackgroundSync();
+    contentSaveRunner.cancelTimer();
+    contextSaveRunner.cancelTimer();
+    stateSaveRunner.cancelTimer();
+    stateDirty = false;
+    sseStateRefreshPending = false;
     state.value = defaultSpecFlowState();
     notesTree.value = [];
     activeSpecPath.value = null;
@@ -2413,37 +2560,46 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       if (isOfflineNow()) return;
       if (!activeSpecPath.value) return;
       try {
-        const sfRes = await app.getSpecFlowState(projectId.value);
-        if (sfRes.revision > state.value.revision) {
-          state.value = normalizeSpecFlowState(sfRes.state);
-          persistStateLocally(projectId.value, state.value);
-        }
-        if (!contentDirty.value && activeSpecPath.value) {
+        await refreshStateFromServerIfIdle(projectId.value, false);
+        if (!contentDirty.value && !savingFile.value && !contentSaveRunner.isInFlight() && activeSpecPath.value) {
           const curPath = activeSpecPath.value;
+          const startSeq = getDocMutationSeq(curPath);
           const file = await app.notesReadFile(curPath, projectId.value);
-          if (typeof file.version_count === 'number') {
-            versionCountByPath.value[curPath] = file.version_count;
-          }
-          if (file.content !== activeContent.value && !contentDirty.value && activeSpecPath.value === curPath) {
-            activeContent.value = file.content;
-            baseContentByPath.value[curPath] = file.content;
-            void durableStorage.saveCachedNoteEntry({
-              projectId: projectId.value || 'global',
-              relPath: curPath,
-              kind: isBoardPath(curPath) ? 'board' : 'note',
-              content: file.content,
-              versionCount: file.version_count ?? 0,
-            });
-            syncStackFromDisk(curPath, file.content);
-            // An agent write is not a user edit. Without this its text comes back as
-            // "[ADDED/EDITED]" in the next Explore diff, so the sweep re-reads the agent's own
-            // output and reports on itself instead of on anything the user changed.
-            if (file.latest_author_kind === 'session') {
-              ensureSpecMeta(curPath).last_explored_content = file.content;
+          if (
+            shouldApplySilentNoteRead({
+              pathMatches: activeSpecPath.value === curPath,
+              dirty: contentDirty.value,
+              saving: savingFile.value || contentSaveRunner.isInFlight(),
+              startSeq,
+              currentSeq: getDocMutationSeq(curPath),
+              knownVersion: versionCountByPath.value[curPath] ?? 0,
+              serverVersion: file.version_count,
+            })
+          ) {
+            if (typeof file.version_count === 'number') {
+              versionCountByPath.value[curPath] = file.version_count;
+            }
+            if (file.content !== activeContent.value) {
+              activeContent.value = file.content;
+              baseContentByPath.value[curPath] = file.content;
+              void durableStorage.saveCachedNoteEntry({
+                projectId: projectId.value || 'global',
+                relPath: curPath,
+                kind: isBoardPath(curPath) ? 'board' : 'note',
+                content: file.content,
+                versionCount: file.version_count ?? 0,
+              });
+              syncStackFromDisk(curPath, file.content);
+              // An agent write is not a user edit. Without this its text comes back as
+              // "[ADDED/EDITED]" in the next Explore diff, so the sweep re-reads the agent's own
+              // output and reports on itself instead of on anything the user changed.
+              if (file.latest_author_kind === 'session') {
+                ensureSpecMeta(curPath).last_explored_content = file.content;
+              }
             }
           }
         }
-        if (!contextDirty.value && activeSpecPath.value) {
+        if (!contextDirty.value && !savingContext.value && !contextSaveRunner.isInFlight() && activeSpecPath.value) {
           const prevExists = activeContextExists.value;
           await loadContextForSpec(activeSpecPath.value, true);
           if (activeContextExists.value !== prevExists) {
@@ -2554,6 +2710,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     getSpecStatus,
     getFolderStatus,
     scheduleSaveState,
+    flushScheduledStateSave,
     loadProject,
     openSpec,
     loadContextForSpec,

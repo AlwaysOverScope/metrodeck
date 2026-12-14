@@ -60,6 +60,15 @@ test('parses inter-agent messages, Inbox Q&A answers, and access approvals', () 
   assert.equal(agentMsg.special?.body, 'API schema is ready on port 8420.');
   assert.equal(formatPromptPreview('[From Backend Worker (worker)]: Ready').prefix, 'Backend Worker');
 
+  const agentMsgWithId = parsePromptMessage(
+    '[From DC Claude A (worker, id=panascais-data-cente-1-cccd840b)]: Check router.\n\n[Reply via MetroDeck MCP `send_message` with target="panascais-data-cente-1-cccd840b"]'
+  );
+  assert.equal(agentMsgWithId.special?.kind, 'agent_message');
+  assert.equal(agentMsgWithId.special?.title, 'DC Claude A');
+  assert.equal(agentMsgWithId.special?.subBadge, 'worker');
+  assert.equal(agentMsgWithId.special?.meta, 'panascais-data-cente-1-cccd840b');
+  assert.equal(agentMsgWithId.special?.body, 'Check router.');
+
   const qa = parsePromptMessage('[User answered your question "Which database?"]: Postgres');
   assert.equal(qa.special?.kind, 'approval_answer');
   assert.equal(qa.special?.tone, 'cyan');
@@ -75,6 +84,20 @@ test('parses inter-agent messages, Inbox Q&A answers, and access approvals', () 
   );
   assert.equal(access.special?.kind, 'access_granted');
   assert.equal(access.special?.badge, 'Access Granted');
+
+  const fleetAccess = parsePromptMessage(
+    "[MetroDeck Operator Fleet Access Granted] Your request for catalog access to 'MetroDeck Operator Fleet catalog' (capability: compute.catalog) (session) was APPROVED. You may now proceed with operator_fleet_catalog / operator_fleet_run."
+  );
+  assert.equal(fleetAccess.special?.kind, 'access_granted');
+  assert.equal(fleetAccess.special?.badge, 'Operator Fleet Access Granted');
+  assert.equal(fleetAccess.special?.previewPrefix, 'Fleet');
+
+  const legacyComputeAccess = parsePromptMessage(
+    "[MetroDeck Compute Access Granted] Your request for catalog access was APPROVED."
+  );
+  assert.equal(legacyComputeAccess.special?.kind, 'access_granted');
+  assert.equal(legacyComputeAccess.special?.badge, 'Compute Access Granted');
+  assert.equal(legacyComputeAccess.special?.previewPrefix, 'Compute');
 });
 
 test('extracts prepended MetroDeck System Notice from real user prompts without polluting user bubble', () => {

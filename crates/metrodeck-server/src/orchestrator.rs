@@ -28,6 +28,10 @@ pub struct SpawnOrchestratorRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestratorSessionSummary {
+    /// Serialised as `agent_id`: the one name for a session, matching `AE_AGENT_ID`, the
+    /// `agent_id` on every event, the `/agents/{id}` routes, and "Copy Agent ID" in the UI.
+    /// Only agents read this struct, so the key could be renamed without breaking a consumer.
+    #[serde(rename = "agent_id")]
     pub entity_id: String,
     pub name: String,
     pub role: String,
@@ -105,32 +109,144 @@ fn daemon_http_base(state: &AppState) -> String {
     }
 }
 
+/// Normalize copy-pasted sender labels (e.g. `"[From worker-1 (worker, id=worker-1-abc)]"`,
+/// `"worker-1 (worker)"`, `"worker-1 (worker-1-abc, claude, idle)"`, `"id=worker-1-abc"`) into
+/// candidate lookup keys without guessing across ambiguous sessions.
+fn extract_target_lookup_candidates(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut s = raw
+        .trim()
+        .trim_end_matches(':')
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .trim();
+    if s.starts_with('[') && s.ends_with(']') && s.len() >= 2 {
+        s = s[1..s.len() - 1].trim();
+    }
+    if let Some(rest) = s
+        .strip_prefix("From ")
+        .or_else(|| s.strip_prefix("from "))
+    {
+        s = rest.trim();
+    }
+
+    // 1. Explicit `id=<entity_id>` anywhere in the string (e.g. from `[From Name (role, id=...)]`)
+    let mut explicit_id: Option<String> = None;
+    let lower = s.to_ascii_lowercase();
+    if let Some(pos) = lower.find("id=") {
+        let after = &s[pos + 3..];
+        let tok: String = after
+            .chars()
+            .take_while(|c| !matches!(c, ',' | ')' | ']' | '"' | '\'' | ' ' | '\t'))
+            .collect();
+        let tok = tok.trim();
+        if !tok.is_empty() {
+            explicit_id = Some(tok.to_string());
+        }
+    }
+
+    // 2. Trailing parenthetical: `"Name (worker)"` or `"Name (entity-id, claude, idle)"`
+    let mut base_name: Option<String> = None;
+    let mut paren_first_token: Option<String> = None;
+    if let Some(open) = s.rfind('(') {
+        if s.ends_with(')') && open > 0 {
+            let prefix = s[..open].trim();
+            if !prefix.is_empty() {
+                base_name = Some(prefix.to_string());
+            }
+            let inside = s[open + 1..s.len() - 1].trim();
+            if let Some(first) = inside.split(',').next().map(str::trim).filter(|t| !t.is_empty()) {
+                if !first.contains('=') {
+                    paren_first_token = Some(first.to_string());
+                }
+            }
+        }
+    }
+
+    (explicit_id, paren_first_token, base_name)
+}
+
 /// Resolve a target session within `sessions` by exact `entity_id`, exact `clawtree_session`,
-/// exact case-insensitive `name`, or unique case-insensitive substring match.
+/// exact case-insensitive `name`, copy-pasted `[From ...]` header metadata, or unique
+/// case-insensitive substring match.
 pub fn resolve_target_session<'a>(
     sessions: &'a [AgentSessionSpec],
     raw_target: &str,
 ) -> Result<&'a AgentSessionSpec, String> {
-    let q = raw_target.trim();
+    let q = raw_target
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .trim();
     if q.is_empty() {
         return Err("target session identifier cannot be empty".into());
     }
     let ql = q.to_ascii_lowercase();
 
+    let match_exact_id = |candidate: &str| -> Option<&'a AgentSessionSpec> {
+        sessions.iter().find(|s| {
+            s.entity_id.eq_ignore_ascii_case(candidate)
+                || s.clawtree_session
+                    .as_deref()
+                    .map(|c| c.eq_ignore_ascii_case(candidate))
+                    .unwrap_or(false)
+        })
+    };
+
     // 1. Exact entity_id or clawtree_session match
-    if let Some(hit) = sessions.iter().find(|s| {
-        s.entity_id.eq_ignore_ascii_case(q)
-            || s.clawtree_session
-                .as_deref()
-                .map(|c| c.eq_ignore_ascii_case(q))
-                .unwrap_or(false)
-    }) {
+    if let Some(hit) = match_exact_id(q) {
         return Ok(hit);
     }
 
-    // 2. Exact display name match
-    if let Some(hit) = sessions.iter().find(|s| s.name.trim().eq_ignore_ascii_case(q)) {
-        return Ok(hit);
+    // 1b. Extracted `id=<entity_id>` or parenthetical ID from copy-pasted `[From ...]` / list text
+    let (explicit_id, paren_first, base_name) = extract_target_lookup_candidates(q);
+    if let Some(ref eid) = explicit_id {
+        if let Some(hit) = match_exact_id(eid) {
+            return Ok(hit);
+        }
+    }
+    if let Some(ref pid_tok) = paren_first {
+        if let Some(hit) = match_exact_id(pid_tok) {
+            return Ok(hit);
+        }
+    }
+
+    // 2. Exact display name match (raw or with trailing `(role)` stripped)
+    let exact_name_hits: Vec<&AgentSessionSpec> = sessions
+        .iter()
+        .filter(|s| s.name.trim().eq_ignore_ascii_case(q))
+        .collect();
+    if exact_name_hits.len() == 1 {
+        return Ok(exact_name_hits[0]);
+    }
+    if exact_name_hits.len() > 1 {
+        let names: Vec<String> = exact_name_hits
+            .iter()
+            .map(|s| format!("{} ({})", s.name, s.entity_id))
+            .collect();
+        return Err(format!(
+            "ambiguous session target '{}' matched multiple sessions: {}",
+            q,
+            names.join(", ")
+        ));
+    }
+    if let Some(ref stripped) = base_name {
+        let stripped_hits: Vec<&AgentSessionSpec> = sessions
+            .iter()
+            .filter(|s| s.name.trim().eq_ignore_ascii_case(stripped))
+            .collect();
+        if stripped_hits.len() == 1 {
+            return Ok(stripped_hits[0]);
+        }
+        if stripped_hits.len() > 1 {
+            let names: Vec<String> = stripped_hits
+                .iter()
+                .map(|s| format!("{} ({})", s.name, s.entity_id))
+                .collect();
+            return Err(format!(
+                "ambiguous session target '{}' matched multiple sessions: {}",
+                q,
+                names.join(", ")
+            ));
+        }
     }
 
     // 3. Unique substring match on name / entity_id / clawtree_session
@@ -148,10 +264,49 @@ pub fn resolve_target_session<'a>(
 
     match matches.len() {
         1 => Ok(matches[0]),
-        0 => Err(format!(
-            "no session matching '{}' found in this project",
-            q
-        )),
+        0 => {
+            // A bare "not found" is a dead end, and a dead end is what makes an agent guess —
+            // which is how a message meant for one session gets typed into another's terminal.
+            // The ambiguous branch below already lists what it matched; this one must too.
+            //
+            // `runtime` is included on purpose. A runtime's own peer list (Claude's `ListAgents`,
+            // AGY's equivalent) shows only sessions of that same runtime, so an `agy` target is
+            // invisible from a Claude session and reads as "this session does not exist" even
+            // while it is alive and working. This list is the whole project, every runtime.
+            const MAX_LISTED: usize = 20;
+            let mut known: Vec<String> = sessions
+                .iter()
+                .map(|s| {
+                    let status = serde_json::to_value(s.status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    format!(
+                        "{} ({}, {}, {})",
+                        s.name.trim(),
+                        s.entity_id,
+                        runtime_label(&s.runtime),
+                        status
+                    )
+                })
+                .collect();
+            known.sort();
+            if known.is_empty() {
+                return Err(format!(
+                    "no session matching '{q}' found in this project, which has no other sessions"
+                ));
+            }
+            let total = known.len();
+            let shown = known.len().min(MAX_LISTED);
+            let mut listed = known[..shown].join(", ");
+            if total > shown {
+                listed.push_str(&format!(", and {} more", total - shown));
+            }
+            Err(format!(
+                "no session matching '{q}' found in this project. Addressable sessions \
+                 (name, entity_id, runtime, status): {listed}"
+            ))
+        }
         _ => {
             let names: Vec<String> = matches
                 .iter()
@@ -412,7 +567,7 @@ pub async fn orchestrator_peek_session(
         .list_agent_sessions()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|a| a.project_id.as_deref() == Some(project_id))
+        .filter(|a| a.project_id.as_deref() == Some(project_id) || a.project_id.is_none())
         .collect();
 
     let resolved = resolve_target_session(&sessions, target)?;
@@ -454,12 +609,16 @@ pub async fn orchestrator_send_to_session(
         .list_agent_sessions()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|a| a.project_id.as_deref() == Some(project_id))
+        .filter(|a| a.project_id.as_deref() == Some(project_id) || a.project_id.is_none())
         .collect();
 
     let target = resolve_target_session(&sessions, &req.target)?;
 
-    if is_orchestrator_role(&target.role) && !req.allow_orchestrator_target {
+    let is_self_loop = req
+        .from_orchestrator_id
+        .as_deref()
+        .is_some_and(|from_id| from_id.eq_ignore_ascii_case(&target.entity_id));
+    if is_self_loop || (is_orchestrator_role(&target.role) && !req.allow_orchestrator_target) {
         return Err(format!(
             "refusing to route to orchestrator session '{}' ({}); set allow_orchestrator_target=true to override",
             target.name, target.entity_id
@@ -502,6 +661,7 @@ pub async fn orchestrator_send_to_session(
     let routed_payload = json!({
         "project_id": project_id,
         "from_orchestrator_id": req.from_orchestrator_id,
+        "from_entity_id": req.from_orchestrator_id,
         "target_entity_id": target.entity_id,
         "target_name": target.name,
         "target_runtime": runtime_label(&target.runtime),
@@ -649,6 +809,77 @@ mod tests {
     }
 
     #[test]
+    fn an_unresolvable_target_names_the_sessions_that_do_exist() {
+        // From a real incident: an agent was handed the id `panascais-data-cente-1-70bd666b` and
+        // could not resolve it, because the only peer list it had showed its own runtime's
+        // sessions and that target is an AGY one. It got a bare "not found", correctly refused to
+        // guess (the message was a clearance to touch hardware, and guessing would have started
+        // an unrelated agent on it), and the operator had to relay by hand.
+        //
+        // A dead end is what forces that choice, so the error has to carry the alternatives.
+        let mut agy = sample_session("panascais-data-cente-1-70bd666b", "DC Worker", "worker");
+        agy.runtime = AgentRuntime::Agy;
+        agy.status = EntityStatus::Working;
+        let list = vec![
+            sample_session("panascais-data-cente-1-cccd840b", "DC Claude A", "worker"),
+            agy,
+        ];
+
+        let err = resolve_target_session(&list, "isolated-pops").unwrap_err();
+        assert!(
+            err.contains("isolated-pops"),
+            "the error must repeat what was asked for: {err}"
+        );
+        // Every session, whatever its runtime — that is the fact the caller was missing.
+        assert!(
+            err.contains("panascais-data-cente-1-70bd666b"),
+            "an unresolvable target must list the AGY session too: {err}"
+        );
+        assert!(
+            err.contains("panascais-data-cente-1-cccd840b"),
+            "and the Claude one: {err}"
+        );
+        assert!(
+            err.contains("agy"),
+            "runtime is the detail that explains the invisibility: {err}"
+        );
+        assert!(err.contains("working"), "status helps pick the live one: {err}");
+
+        // The exact id still resolves — the point is discoverability, not a looser match.
+        assert_eq!(
+            resolve_target_session(&list, "panascais-data-cente-1-70bd666b")
+                .unwrap()
+                .entity_id,
+            "panascais-data-cente-1-70bd666b"
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_target_in_an_empty_project_says_so_plainly() {
+        // Listing nothing would read as a truncated sentence; say why the list is empty.
+        let err = resolve_target_session(&[], "anyone").unwrap_err();
+        assert!(err.contains("anyone"), "{err}");
+        assert!(
+            err.contains("no other sessions"),
+            "an empty project needs its own wording: {err}"
+        );
+    }
+
+    #[test]
+    fn a_long_session_list_is_capped_rather_than_dumped() {
+        // A busy project should not turn one failed send into a wall of text.
+        let list: Vec<_> = (0..40)
+            .map(|i| sample_session(&format!("agent-{i:02}"), &format!("Worker {i:02}"), "worker"))
+            .collect();
+        let err = resolve_target_session(&list, "zzz-nope").unwrap_err();
+        assert!(err.contains("and 20 more"), "expected a cap marker: {err}");
+        assert!(
+            err.matches("agent-").count() <= 21,
+            "the list must stay bounded: {err}"
+        );
+    }
+
+    #[test]
     fn resolves_target_session_by_id_name_and_substring() {
         let list = vec![
             sample_session("orch-1", "Main Orchestrator", "orchestrator"),
@@ -670,6 +901,41 @@ mod tests {
         );
         assert!(resolve_target_session(&list, "agent-").is_err()); // ambiguous
         assert!(resolve_target_session(&list, "nonexistent").is_err());
+    }
+
+    #[test]
+    fn resolve_target_session_handles_copy_pasted_from_headers_and_role_suffixes() {
+        let list = vec![
+            sample_session("panascais-data-cente-1-cccd840b", "DC Claude A", "worker"),
+            sample_session("panascais-data-cente-1-70bd666b", "DC Worker", "worker"),
+            sample_session("dup-1", "Shared Name", "worker"),
+            sample_session("dup-2", "Shared Name", "worker"),
+        ];
+
+        for copy_pasted in [
+            "[From DC Claude A (worker, id=panascais-data-cente-1-cccd840b)]",
+            "DC Claude A (worker, id=panascais-data-cente-1-cccd840b)",
+            "id=panascais-data-cente-1-cccd840b",
+            "\"panascais-data-cente-1-cccd840b\"",
+            "DC Claude A (worker)",
+            "DC Claude A (panascais-data-cente-1-cccd840b, claude, idle)",
+        ] {
+            assert_eq!(
+                resolve_target_session(&list, copy_pasted)
+                    .unwrap_or_else(|e| panic!("failed to resolve '{copy_pasted}': {e}"))
+                    .entity_id,
+                "panascais-data-cente-1-cccd840b"
+            );
+        }
+
+        // Duplicate display names must remain ambiguous unless disambiguated by id=
+        assert!(resolve_target_session(&list, "Shared Name (worker)").is_err());
+        assert_eq!(
+            resolve_target_session(&list, "Shared Name (worker, id=dup-2)")
+                .unwrap()
+                .entity_id,
+            "dup-2"
+        );
     }
 
     #[test]

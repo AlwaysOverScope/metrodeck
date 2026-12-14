@@ -100,7 +100,7 @@ async fn catalog_is_fail_closed_by_default_and_never_leaks_ssh_secrets() {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "compute_catalog",
+                "name": "operator_fleet_catalog",
                 "arguments": {}
             }
         })),
@@ -109,6 +109,14 @@ async fn catalog_is_fail_closed_by_default_and_never_leaks_ssh_secrets() {
     assert_eq!(status, StatusCode::OK);
     let text = mcp_res["result"]["content"][0]["text"].as_str().unwrap();
     let payload: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["catalog_kind"], json!("metrodeck_operator_fleet"));
+    assert!(
+        payload["scope_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("MetroDeck Operator Fleet"),
+        "catalog must include explicit Operator Fleet scope_note"
+    );
     assert_eq!(payload["catalog_authorized"], json!(false));
     assert_eq!(payload["entries"].as_array().unwrap().len(), 0);
     assert_eq!(payload["gated_station_count"], json!(2));
@@ -123,7 +131,7 @@ async fn catalog_is_fail_closed_by_default_and_never_leaks_ssh_secrets() {
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "compute_request_access",
+                "name": "operator_fleet_request_access",
                 "arguments": {
                     "access_tier": "catalog",
                     "reason": "Need to find a fast Linux host with Rust toolchain for release compile"
@@ -156,7 +164,7 @@ async fn catalog_is_fail_closed_by_default_and_never_leaks_ssh_secrets() {
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "compute_catalog",
+                "name": "operator_fleet_catalog",
                 "arguments": {}
             }
         })),
@@ -245,7 +253,7 @@ async fn direct_ssh_cannot_be_bypassed_by_wildcard_rule_and_requires_host_opt_in
             "id": 10,
             "method": "tools/call",
             "params": {
-                "name": "compute_request_access",
+                "name": "operator_fleet_request_access",
                 "arguments": {
                     "access_tier": "direct_ssh",
                     "infra_id": "homelab-ssh",
@@ -533,8 +541,9 @@ async fn mcp_exposes_all_compute_tools_and_hardened_instructions() {
     .await;
     assert_eq!(st_init, StatusCode::OK);
     let instructions = init_body["result"]["instructions"].as_str().unwrap_or("");
-    assert!(instructions.contains("compute_catalog"));
-    assert!(instructions.contains("compute_request_access"));
+    assert!(instructions.contains("MetroDeck Operator Fleet"));
+    assert!(instructions.contains("operator_fleet_catalog"));
+    assert!(instructions.contains("operator_fleet_request_access"));
     assert!(instructions.contains("host_paused_or_cut_off"));
 
     let (st_list, list_body) = json_request(
@@ -552,12 +561,71 @@ async fn mcp_exposes_all_compute_tools_and_hardened_instructions() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     for expected in [
+        "operator_fleet_catalog",
+        "operator_fleet_request_access",
+        "operator_fleet_run",
+        "operator_fleet_job_status",
+        "operator_fleet_cancel_job",
+    ] {
+        assert!(names.contains(&expected), "missing MCP tool {expected}");
+    }
+    for legacy in [
         "compute_catalog",
         "compute_request_access",
         "compute_run",
         "compute_job_status",
         "compute_cancel_job",
     ] {
-        assert!(names.contains(&expected), "missing MCP tool {expected}");
+        assert!(
+            !names.contains(&legacy),
+            "legacy alias {legacy} should not be advertised in tools/list"
+        );
     }
+}
+
+#[tokio::test]
+async fn legacy_compute_mcp_tool_aliases_remain_callable() {
+    let state = test_state();
+    let app = build_router(state);
+
+    let (st_cat, cat_body) = json_request(
+        &app,
+        Method::POST,
+        "/mcp?agent_id=agent-legacy",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_catalog",
+                "arguments": {}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_cat, StatusCode::OK);
+    let cat_payload: Value =
+        serde_json::from_str(cat_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cat_payload["ok"], json!(true));
+    assert_eq!(cat_payload["catalog_kind"], json!("metrodeck_operator_fleet"));
+
+    let (st_jobs, jobs_body) = json_request(
+        &app,
+        Method::POST,
+        "/mcp?agent_id=agent-legacy",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "compute_job_status",
+                "arguments": {}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_jobs, StatusCode::OK);
+    let jobs_payload: Value =
+        serde_json::from_str(jobs_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(jobs_payload["ok"], json!(true));
 }

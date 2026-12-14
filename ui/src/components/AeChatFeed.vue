@@ -117,8 +117,16 @@ defineExpose({
       "
       @contextmenu="emit('turn-contextmenu', $event, item)"
     >
+      <!-- Unread boundary: where reading left off last visit -->
+      <template v-if="item.unreadDivider">
+        <div class="t3-unread-divider" role="separator" aria-label="New messages">
+          <span class="t3-unread-divider__line" aria-hidden="true" />
+          <span class="t3-unread-divider__label mono">New</span>
+        </div>
+      </template>
+
       <!-- Standalone Interrupted Event: compact non-bubble divider -->
-      <template v-if="item.role === 'system' && item.interruptedKind">
+      <template v-else-if="item.role === 'system' && item.interruptedKind">
         <div class="t3-interrupt-event" role="status">
           <span class="t3-interrupt-event__line" aria-hidden="true" />
           <span class="t3-interrupt-event__pill mono">
@@ -164,6 +172,24 @@ defineExpose({
             't3-user-bubble--unconfirmed': item.unconfirmed,
           }"
         >
+          <div
+            v-if="item.sendStatus && !item.unconfirmed"
+            class="t3-bubble-sending-tag mono"
+            role="status"
+            aria-live="polite"
+            :title="
+              item.sendStatus === 'sending'
+                ? 'Waiting for the daemon to acknowledge this prompt'
+                : 'The daemon has this prompt; waiting for the agent to pick it up'
+            "
+          >
+            <span
+              class="sdot"
+              :class="item.sendStatus === 'sending' ? 'sdot--blue sdot--working' : 'sdot--emerald'"
+              aria-hidden="true"
+            />
+            <span>{{ item.sendStatus === 'sending' ? 'sending…' : 'sent' }}</span>
+          </div>
           <div
             v-if="item.unconfirmed"
             class="t3-bubble-unconfirmed-tag mono"
@@ -447,6 +473,20 @@ defineExpose({
   border-color: var(--ae-amber-fg, #d8a657);
 }
 
+/**
+ * A prompt still in flight. Quieter than the unconfirmed tag on purpose — this is the ordinary
+ * case and appears on every send, so it has to read as reassurance rather than as a warning.
+ */
+.t3-bubble-sending-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--ae-text-dim, #9aa0a6);
+}
+
 .t3-bubble-unconfirmed-tag {
   display: inline-flex;
   align-items: center;
@@ -471,6 +511,32 @@ defineExpose({
   color: var(--ae-amber-text);
   background: color-mix(in srgb, var(--ae-amber-bg) 70%, transparent);
   border: 1px solid color-mix(in srgb, var(--ae-amber-border) 75%, transparent);
+}
+
+/*
+ * The "new messages" line. Reads as a boundary rather than an alert: it marks where to start, and
+ * the reader is already looking at it, so it does not need to shout.
+ */
+.t3-unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 6px;
+}
+
+.t3-unread-divider__line {
+  flex: 1;
+  height: 1px;
+  background: var(--ae-amber-fg, #d8a657);
+  opacity: 0.55;
+}
+
+.t3-unread-divider__label {
+  flex-shrink: 0;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ae-amber-fg, #d8a657);
 }
 
 .t3-interrupt-event {
