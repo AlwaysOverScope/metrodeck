@@ -4693,6 +4693,8 @@ fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
         summary: last_assistant_text.or(first_prompt),
         updated_at,
         last_stop_reason,
+        // Stamped once the whole snapshot is assembled, below.
+        outstanding: false,
     })
 }
 
@@ -4744,6 +4746,21 @@ pub fn subagent_is_outstanding(
         return false;
     };
     (now - ts.with_timezone(&chrono::Utc)).num_seconds() <= SUBAGENT_SILENCE_LIMIT_SECS
+}
+
+/// Settle, in one pass, which background work is still outstanding.
+///
+/// The per-row verdict and the total must come from the same instant and the same rule, or the
+/// pill and the panel it opens disagree — which is how "5 subagents" ended up above a list
+/// containing one running agent.
+pub(crate) fn stamp_outstanding_background_work(
+    activity: &mut AgentBackgroundActivity,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    for sa in &mut activity.subagents {
+        sa.outstanding = subagent_is_outstanding(sa, now);
+    }
+    activity.active_count = count_outstanding_background_work(activity, now);
 }
 
 /// Background work the session is still waiting on, as opposed to work that was recently active.
@@ -4962,6 +4979,8 @@ pub fn parse_tui_background_dock(
                     summary,
                     updated_at: None,
                     last_stop_reason: None,
+                    // Stamped once the whole snapshot is assembled, below.
+                    outstanding: false,
                 });
             } else {
                 // Non-Agent dock row below `>`: AGY background shell / task / timer
@@ -5002,6 +5021,8 @@ pub fn parse_tui_background_dock(
                 summary: Some("Running in background (collapsed in TUI)".to_string()),
                 updated_at: None,
                 last_stop_reason: None,
+                // Stamped once the whole snapshot is assembled, below.
+                outstanding: false,
             });
         }
     }
@@ -5305,6 +5326,8 @@ pub async fn collect_agent_background_activity(
                 updated_at: Some(other.updated_at.to_rfc3339()),
                 // A spawned worker's liveness is its own session status, not a transcript fact.
                 last_stop_reason: None,
+                // Stamped once the whole snapshot is assembled, below.
+                outstanding: false,
             });
         }
     }
@@ -5312,7 +5335,7 @@ pub async fn collect_agent_background_activity(
     // Strict on purpose: this count gates whether a session reports `WaitingOnSubagents`, so a
     // subagent that finished moments ago or was abandoned days ago must not hold it open. The
     // per-row `status` stays lenient for the panel that lists them.
-    activity.active_count = count_outstanding_background_work(&activity, chrono::Utc::now());
+    stamp_outstanding_background_work(&mut activity, chrono::Utc::now());
 
     activity
 }
@@ -5971,6 +5994,8 @@ mod outstanding_background_tests {
             summary: None,
             updated_at: Some(written.into()),
             last_stop_reason: stop_reason.map(str::to_string),
+            // Stamped once the whole snapshot is assembled, below.
+            outstanding: false,
         }
     }
 
@@ -6571,5 +6596,122 @@ esc to cancel            auto · Gemini";
             classify_prompt_delivery(agy_idle, "ship it", true),
             PromptDelivery::Submitted
         );
+    }
+}
+
+#[cfg(test)]
+mod subagent_outstanding_stamp_tests {
+    use super::*;
+
+    /// The count in the pill and the rows in the panel must come from one verdict.
+    ///
+    /// The pill used to print `subagents.length` — every subagent ever seen this turn, finished
+    /// ones included — so a session with one running agent and four done reported five. The
+    /// `status` string cannot fix that on the client: for a transcript-derived subagent it means
+    /// "written to recently", so one that finished seconds ago still reads `running`.
+    fn claude_subagent(id: &str, stop_reason: Option<&str>, age_secs: i64) -> AgentSubagentInfo {
+        AgentSubagentInfo {
+            id: id.into(),
+            name: format!("agent {id}"),
+            kind: KIND_CLAUDE_SUBAGENT.to_string(),
+            status: "running".into(),
+            summary: None,
+            updated_at: Some(
+                (chrono::Utc::now() - chrono::Duration::seconds(age_secs)).to_rfc3339(),
+            ),
+            last_stop_reason: stop_reason.map(String::from),
+            outstanding: false,
+        }
+    }
+
+    fn shell(id: &str, status: &str) -> AgentBackgroundShell {
+        AgentBackgroundShell {
+            id: id.into(),
+            command: format!("sleep 1 # {id}"),
+            pid: 4242,
+            status: status.into(),
+            tmux_window: None,
+            output_preview: None,
+        }
+    }
+
+    #[test]
+    fn a_finished_subagent_is_not_outstanding_even_while_its_status_says_running() {
+        // The reported bug, at its source: `end_turn` is authoritative however fresh the file is.
+        let done = claude_subagent("done-1", Some("end_turn"), 1);
+        assert_eq!(done.status, "running");
+        assert!(!subagent_is_outstanding(&done, chrono::Utc::now()));
+    }
+
+    #[test]
+    fn a_live_subagent_is_outstanding() {
+        let live = claude_subagent("live-1", Some("tool_use"), 2);
+        assert!(subagent_is_outstanding(&live, chrono::Utc::now()));
+    }
+
+    #[test]
+    fn the_count_matches_what_the_rows_say() {
+        // One running among four finished. The pill said five; it must say one, and each row must
+        // agree with that total or the panel contradicts the number that opened it.
+        let now = chrono::Utc::now();
+        let mut activity = AgentBackgroundActivity {
+            agent_id: "agent-1".into(),
+            shells: vec![
+                shell("sh-live", "running"),
+                shell("sh-done", "exited"),
+            ],
+            subagents: vec![
+                claude_subagent("done-1", Some("end_turn"), 1),
+                claude_subagent("done-2", Some("end_turn"), 5),
+                claude_subagent("live-1", Some("tool_use"), 2),
+                claude_subagent("done-3", Some("end_turn"), 30),
+                claude_subagent("done-4", Some("end_turn"), 90),
+            ],
+            active_count: 0,
+        };
+        stamp_outstanding_background_work(&mut activity, now);
+
+        assert_eq!(
+            activity.active_count, 2,
+            "the count still includes finished agents or exited shells"
+        );
+        assert_eq!(
+            activity.subagents.iter().filter(|s| s.outstanding).count()
+                + activity.shells.iter().filter(|s| s.status == "running").count(),
+            activity.active_count,
+            "rows and count disagree"
+        );
+        assert!(activity.subagents.iter().find(|s| s.id == "live-1").unwrap().outstanding);
+        assert!(!activity.subagents.iter().find(|s| s.id == "done-1").unwrap().outstanding);
+    }
+
+    #[test]
+    fn finished_subagents_are_still_reported_so_they_can_be_listed() {
+        // They move into a sub-section of the panel rather than disappearing: knowing which
+        // agents ran is useful, and dropping them would trade one wrong answer for another.
+        let now = chrono::Utc::now();
+        let mut activity = AgentBackgroundActivity {
+            agent_id: "agent-1".into(),
+            shells: vec![],
+            subagents: vec![
+                claude_subagent("done-1", Some("end_turn"), 1),
+                claude_subagent("live-1", Some("tool_use"), 2),
+            ],
+            active_count: 0,
+        };
+        stamp_outstanding_background_work(&mut activity, now);
+        assert_eq!(activity.subagents.len(), 2, "finished subagents were dropped");
+    }
+
+    #[test]
+    fn a_non_claude_subagent_is_judged_on_its_own_status() {
+        // Spawned worker sessions carry a reconciled status, which is observed rather than
+        // inferred, so it is taken at its word.
+        let mut worker = claude_subagent("worker-1", None, 1);
+        worker.kind = "child_session".into();
+        worker.status = "running".into();
+        assert!(subagent_is_outstanding(&worker, chrono::Utc::now()));
+        worker.status = "completed".into();
+        assert!(!subagent_is_outstanding(&worker, chrono::Utc::now()));
     }
 }
