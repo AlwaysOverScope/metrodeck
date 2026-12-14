@@ -1778,11 +1778,7 @@ pub async fn run_supervisor_pass(state: &AppState) {
         // Reconcile live healthy tmux sessions (including `Idle` sessions that woke up reactively
         // or survived a daemon restart) and self-heal stale `Working` / `WaitingOnSubagents` /
         // `NeedsInput` sessions even if their tmux session already exited/became dormant.
-        if health == PaneHealth::Healthy
-            || matches!(
-                spec.status,
-                EntityStatus::Working | EntityStatus::WaitingOnSubagents | EntityStatus::NeedsInput
-            )
+        if health == PaneHealth::Healthy || spec.status.heals_when_stale()
         {
             spec.status = crate::engine::reconcile_working_status_from_tmux(state, &spec).await;
         }

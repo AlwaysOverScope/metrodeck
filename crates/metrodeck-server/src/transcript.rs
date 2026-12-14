@@ -2424,12 +2424,7 @@ fn overlay_unconsumed_prompted_events(
         }
     }
 
-    let is_active = matches!(
-        spec.status,
-        metrodeck_protocol::EntityStatus::Working
-            | metrodeck_protocol::EntityStatus::WaitingOnSubagents
-            | metrodeck_protocol::EntityStatus::Provisioning
-    );
+    let is_active = spec.status.is_busy();
     let mut queued =
         compute_unconsumed_queued_prompts(messages, &prompted, is_active, chrono::Utc::now());
     // Attach parsed image URLs for any genuinely still-pending image prompts.

@@ -296,11 +296,7 @@ async fn main() -> anyhow::Result<()> {
     // Reset any stale 'working' / 'waiting_on_subagents' agent sessions from a prior daemon exit back to 'idle'.
     if let Ok(sessions) = store.list_agent_sessions() {
         for mut sess in sessions {
-            if matches!(
-                sess.status,
-                metrodeck_protocol::EntityStatus::Working
-                    | metrodeck_protocol::EntityStatus::WaitingOnSubagents
-            ) {
+            if sess.status.is_mid_turn() {
                 sess.status = metrodeck_protocol::EntityStatus::Idle;
                 sess.updated_at = chrono::Utc::now();
                 let _ = store.upsert_agent_session(sess.clone());
