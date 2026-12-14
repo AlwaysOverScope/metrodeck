@@ -84,6 +84,20 @@ test('parses inter-agent messages, Inbox Q&A answers, and access approvals', () 
   );
   assert.equal(access.special?.kind, 'access_granted');
   assert.equal(access.special?.badge, 'Access Granted');
+
+  const fleetAccess = parsePromptMessage(
+    "[MetroDeck Operator Fleet Access Granted] Your request for catalog access to 'MetroDeck Operator Fleet catalog' (capability: compute.catalog) (session) was APPROVED. You may now proceed with operator_fleet_catalog / operator_fleet_run."
+  );
+  assert.equal(fleetAccess.special?.kind, 'access_granted');
+  assert.equal(fleetAccess.special?.badge, 'Operator Fleet Access Granted');
+  assert.equal(fleetAccess.special?.previewPrefix, 'Fleet');
+
+  const legacyComputeAccess = parsePromptMessage(
+    "[MetroDeck Compute Access Granted] Your request for catalog access was APPROVED."
+  );
+  assert.equal(legacyComputeAccess.special?.kind, 'access_granted');
+  assert.equal(legacyComputeAccess.special?.badge, 'Compute Access Granted');
+  assert.equal(legacyComputeAccess.special?.previewPrefix, 'Compute');
 });
 
 test('extracts prepended MetroDeck System Notice from real user prompts without polluting user bubble', () => {
