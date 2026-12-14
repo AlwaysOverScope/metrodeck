@@ -1,0 +1,12 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": "..",
+    "paths": {
+      "@/*": ["src/*"],
+      "~design/*": ["design/*"]
+    }
+  },
+  "include": ["**/*.ts", "**/*.vue", "../src/vite-env.d.ts"],
+  "references": []
+}

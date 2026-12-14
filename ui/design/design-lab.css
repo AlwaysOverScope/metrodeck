@@ -1,0 +1,22 @@
+/* Design-lab chrome only — never ships with the app. */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+
+body {
+  background: var(--ae-bg-canvas);
+  color: var(--ae-text-primary);
+  font-family: var(--ae-font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+#design-root {
+  min-height: 100vh;
+}
+
+* {
+  box-sizing: border-box;
+}
