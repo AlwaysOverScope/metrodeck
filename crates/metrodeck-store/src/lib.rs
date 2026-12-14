@@ -376,6 +376,73 @@ impl Store {
         Ok(())
     }
 
+    /// Record which client command delivered a prompt to an agent.
+    ///
+    /// `ON CONFLICT DO NOTHING`: a retry replays the same `command_id`, and a second row would let
+    /// one send claim two transcript entries.
+    pub fn insert_agent_prompt_receipt(
+        &self,
+        command_id: &str,
+        agent_id: &str,
+        prompt_norm: &str,
+        delivered_at: &str,
+    ) -> StoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO agent_prompt_receipts (command_id, agent_id, prompt_norm, delivered_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(command_id) DO NOTHING",
+            params![command_id, agent_id, prompt_norm, delivered_at],
+        )?;
+        Ok(())
+    }
+
+    /// Receipts for one agent, oldest first — the order they must be matched in.
+    pub fn list_agent_prompt_receipts(
+        &self,
+        agent_id: &str,
+    ) -> StoreResult<Vec<(String, String, String)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT command_id, prompt_norm, delivered_at FROM agent_prompt_receipts
+             WHERE agent_id = ?1 ORDER BY delivered_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Drop an agent's receipts older than `cutoff`, keeping at most `keep` of the newest.
+    ///
+    /// Receipts matter for the minutes between sending a prompt and seeing it echoed, but a
+    /// session that never reloads its transcript would accumulate them forever.
+    pub fn prune_agent_prompt_receipts(
+        &self,
+        agent_id: &str,
+        cutoff: &str,
+        keep: usize,
+    ) -> StoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM agent_prompt_receipts WHERE agent_id = ?1 AND delivered_at < ?2",
+            params![agent_id, cutoff],
+        )?;
+        conn.execute(
+            "DELETE FROM agent_prompt_receipts
+             WHERE agent_id = ?1 AND command_id NOT IN (
+               SELECT command_id FROM agent_prompt_receipts
+               WHERE agent_id = ?1 ORDER BY delivered_at DESC, rowid DESC LIMIT ?2
+             )",
+            params![agent_id, keep as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_agent_prompt_queue_item(&self, id: &str) -> StoreResult<()> {
         let conn = self.lock()?;
         conn.execute("DELETE FROM agent_prompt_queue WHERE id = ?1", params![id])?;
