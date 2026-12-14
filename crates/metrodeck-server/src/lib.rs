@@ -9,6 +9,7 @@ pub mod auth;
 pub mod branch_runner;
 pub mod compat;
 pub mod net_security;
+pub mod net_routes;
 pub mod routes;
 pub mod state;
 pub mod updater;
