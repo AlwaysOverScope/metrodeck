@@ -599,19 +599,32 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         .get("allow_orchestrator_target")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    crate::orchestrator::orchestrator_send_to_session(
-                        &temp_state,
-                        &pid,
-                        crate::orchestrator::OrchestratorSendRequest {
-                            target,
-                            prompt,
-                            from_orchestrator_id: req.requester_entity_id.clone(),
-                            note_path,
-                            allow_orchestrator_target: allow_orch,
-                        },
-                    )
-                    .await
-                    .map(|(v, _)| v)
+                    let mode_res = match req
+                        .args
+                        .get("mode")
+                        .or_else(|| req.args.get("delivery_mode"))
+                        .and_then(|v| v.as_str())
+                    {
+                        Some(raw) => crate::orchestrator::MessageDeliveryMode::parse(raw),
+                        None => Ok(crate::orchestrator::MessageDeliveryMode::Queue),
+                    };
+                    match mode_res {
+                        Ok(mode) => crate::orchestrator::orchestrator_send_to_session(
+                            &temp_state,
+                            &pid,
+                            crate::orchestrator::OrchestratorSendRequest {
+                                target,
+                                prompt,
+                                from_orchestrator_id: req.requester_entity_id.clone(),
+                                note_path,
+                                allow_orchestrator_target: allow_orch,
+                                mode,
+                            },
+                        )
+                        .await
+                        .map(|(v, _)| v),
+                        Err(e) => Err(e),
+                    }
                 }
                 "orchestrator.spawn_worker" => {
                     let name = req

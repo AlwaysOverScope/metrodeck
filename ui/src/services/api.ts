@@ -1423,6 +1423,7 @@ export class AeApiClient {
       from_orchestrator_id?: string | null;
       note_path?: string | null;
       allow_orchestrator_target?: boolean;
+      mode?: 'queue' | 'steer';
     }
   ): Promise<{ ok: boolean; routed: Record<string, unknown>; seq: number }> {
     return this.request(`/api/v1/projects/${encodeURIComponent(projectId)}/orchestrator/send`, {
