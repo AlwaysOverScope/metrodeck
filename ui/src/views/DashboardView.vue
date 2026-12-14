@@ -6,6 +6,11 @@ import { useSettingsStore } from '@/stores/settings';
 import { compareSessionStatus } from '@/utils/sessionOrder';
 import { shouldTriggerHoverRenameKey } from '@/utils/hoverRenameShortcut';
 import {
+  filterUsedApiSpendSegments,
+  filterUsedLimitWindows,
+  formatUsageWindowTag,
+} from '@/utils/usageLimits';
+import {
   formatKind,
   type AgentRuntime,
   type AgentTranscriptMessage,
@@ -1043,6 +1048,14 @@ function activeWindowsForSub(sub: IntegrationUsageSummary): UsageLimitWindow[] {
   return out;
 }
 
+function visibleWindowsForSub(sub: IntegrationUsageSummary): UsageLimitWindow[] {
+  return filterUsedLimitWindows(activeWindowsForSub(sub));
+}
+
+const usedApiSpendSegments = computed(() =>
+  filterUsedApiSpendSegments(apiCostBar.value?.segments ?? [])
+);
+
 function maxUsedPctForSub(sub: IntegrationUsageSummary): number {
   const wins = activeWindowsForSub(sub);
   return wins.length ? Math.max(...wins.map((w) => w.used_pct)) : 0;
@@ -1065,9 +1078,7 @@ function shortAccountLabel(label?: string | null, fallback?: string): string {
 }
 
 function windowLabel(w: UsageLimitWindow): string {
-  if (w.label) return w.label;
-  if (w.window_minutes <= 360) return '5h Session';
-  return '7d Weekly';
+  return formatUsageWindowTag(w);
 }
 
 // ============================================================================
@@ -2508,14 +2519,14 @@ function openDashboardGitRowContextMenu(
                     <span v-if="sub.plan_label" class="mini-tag">{{ sub.plan_label }}</span>
                   </div>
                   <span
-                    v-if="activeWindowsForSub(sub).length > 0"
-                    class="mono"
-                    style="font-size: 11.5px; font-weight: 600"
+                    v-if="activeWindowsForSub(sub).length > 0 && visibleWindowsForSub(sub).length === 0"
+                    class="mono muted"
+                    style="font-size: 11px; font-weight: 600"
                   >
-                    {{ Math.round(maxUsedPctForSub(sub)) }}% max
+                    0%
                   </span>
                   <RouterLink
-                    v-else
+                    v-else-if="activeWindowsForSub(sub).length === 0"
                     to="/integrations"
                     class="widget-link"
                     style="font-size: 11px"
@@ -2524,22 +2535,19 @@ function openDashboardGitRowContextMenu(
                   </RouterLink>
                 </div>
 
-                <div v-if="activeWindowsForSub(sub).length > 0" class="quota-windows">
+                <div v-if="visibleWindowsForSub(sub).length > 0" class="quota-windows">
                   <div
-                    v-for="(win, idx) in activeWindowsForSub(sub)"
+                    v-for="(win, idx) in visibleWindowsForSub(sub)"
                     :key="`${idx}:${win.label}`"
-                    class="quota-win"
+                    class="quota-win-inline mono"
+                    :title="
+                      win.resets_at
+                        ? `${windowLabel(win)}: ${Math.round(win.used_pct)}% used · resets ${formatCountdown(win.resets_at)}`
+                        : `${windowLabel(win)}: ${Math.round(win.used_pct)}% used`
+                    "
                   >
-                    <div class="quota-win__meta mono">
-                      <span>{{ windowLabel(win) }}</span>
-                      <span>
-                        {{ Math.round(win.used_pct) }}%
-                        <template v-if="win.resets_at">
-                          · resets {{ formatCountdown(win.resets_at) }}
-                        </template>
-                      </span>
-                    </div>
-                    <div class="bar-track">
+                    <span class="quota-win-inline__label">{{ windowLabel(win) }}</span>
+                    <div class="bar-track quota-win-inline__track">
                       <div
                         class="bar-fill"
                         :style="{
@@ -2548,15 +2556,25 @@ function openDashboardGitRowContextMenu(
                         }"
                       />
                     </div>
+                    <span
+                      class="quota-win-inline__pct"
+                      :style="{ color: quotaBarColor(win.used_pct) }"
+                    >
+                      {{ Math.round(win.used_pct) }}%
+                    </span>
                   </div>
                 </div>
-                <div v-else class="mono muted" style="font-size: 11px; padding-top: 2px">
+                <div
+                  v-else-if="activeWindowsForSub(sub).length === 0"
+                  class="mono muted"
+                  style="font-size: 11px; padding-top: 2px"
+                >
                   Live quota unavailable — re-authenticate in Integrations
                 </div>
               </div>
 
               <!-- API Cost Breakdown Bar -->
-              <div v-if="apiCostBar && (apiCostBar.total_spend_usd > 0 || apiCostBar.segments.length > 0)" class="spend-card">
+              <div v-if="apiCostBar && apiCostBar.total_spend_usd > 0 && usedApiSpendSegments.length > 0" class="spend-card">
                 <div class="quota-win__meta mono">
                   <span>API Spend ({{ apiCostBar.period_label }})</span>
                   <strong>
@@ -2568,7 +2586,7 @@ function openDashboardGitRowContextMenu(
                 </div>
                 <div class="spend-bar">
                   <div
-                    v-for="seg in apiCostBar.segments"
+                    v-for="seg in usedApiSpendSegments"
                     :key="seg.provider_key"
                     class="spend-bar__seg"
                     :style="{
@@ -2579,7 +2597,7 @@ function openDashboardGitRowContextMenu(
                   />
                 </div>
                 <div class="spend-legend mono">
-                  <span v-for="seg in apiCostBar.segments" :key="seg.provider_key" class="spend-legend__item">
+                  <span v-for="seg in usedApiSpendSegments" :key="seg.provider_key" class="spend-legend__item">
                     <span class="spend-swatch" :style="{ background: seg.color || 'var(--ae-accent-primary)' }" />
                     <span>{{ seg.label }} ${{ seg.spend_usd.toFixed(2) }}</span>
                   </span>
@@ -3672,9 +3690,37 @@ button.kpi-chip:hover {
 }
 
 .quota-windows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quota-win-inline {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: minmax(38px, auto) 1fr 32px;
+  align-items: center;
   gap: 8px;
+  font-size: 11px;
+  line-height: 1.1;
+}
+
+.quota-win-inline__label {
+  color: var(--ae-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 96px;
+}
+
+.quota-win-inline__track {
+  min-width: 0;
+}
+
+.quota-win-inline__pct {
+  text-align: right;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .quota-win {
