@@ -2383,6 +2383,52 @@ async fn resolve_peer_ws_ticket_bearer(
     pairing_token
 }
 
+/// Core daemon (`:8420`) base URLs for an infra, secure transports first (HTTPS, Tailscale
+/// MagicDNS, Tailscale IPs), then everything else. Standalone infra-agent `:8430` endpoints are
+/// mapped to the daemon port on the same host.
+fn secure_daemon_url_candidates(infra: &metrodeck_protocol::ManagedInfraSpec) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    if let Some(list) = infra.metadata.get("daemon_endpoints") {
+        raw.extend(list.split([',', ';', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+    }
+    if let Some(one) = infra.metadata.get("daemon_endpoint") {
+        raw.push(one.trim().to_string());
+    }
+    for url in infra.endpoints.iter().map(|e| e.url.clone()).chain([infra.endpoint.clone()]) {
+        if let Ok(mut u) = reqwest::Url::parse(url.trim()) {
+            if u.port() == Some(8430) {
+                let _ = u.set_port(Some(8420));
+                raw.push(u.as_str().to_string());
+            }
+        }
+    }
+    let rank = |u: &str| -> u8 {
+        let Ok(p) = reqwest::Url::parse(u) else { return 9 };
+        let host = p.host_str().unwrap_or_default().to_ascii_lowercase();
+        if p.scheme() == "https" {
+            0
+        } else if host.ends_with(".ts.net") {
+            1
+        } else if host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
+        {
+            2
+        } else {
+            5
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    for u in raw {
+        let clean = u.trim().trim_end_matches('/').to_string();
+        if !clean.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&clean)) {
+            out.push(clean);
+        }
+    }
+    out.sort_by_key(|u| rank(u));
+    out
+}
+
 fn format_missing_peer_token_error(
     oidc_transport_verified: bool,
     has_google: bool,
@@ -2463,8 +2509,40 @@ pub async fn api_collab_peer_ws_ticket(
         ));
     };
 
-    let oidc_transport =
+    let mut clean_base = clean_base;
+    let mut ticket_url = ticket_url;
+    let mut oidc_transport =
         crate::peer_federation::resolve_secure_oidc_peer_transport(&ticket_url).await;
+    // The hub may have been elected over plaintext LAN (e.g. while Tailscale was still
+    // reconnecting after wake). A Google ID token can't go there, but the same machine is usually
+    // reachable over Tailscale/HTTPS too: switch to that address and tell the client (`hub_url`).
+    let mut hub_url: Option<String> = None;
+    if oidc_transport.is_none() && target.auth_mode == InfraAuthMode::Oidc {
+        if let Some(infra) = target
+            .infra_id
+            .as_deref()
+            .and_then(|id| state.store.get_managed_infra(id).ok())
+        {
+            for candidate in secure_daemon_url_candidates(&infra) {
+                if candidate.eq_ignore_ascii_case(&clean_base) {
+                    continue;
+                }
+                let alt_ticket = format!("{candidate}/api/v1/collab/ws-ticket");
+                if crate::extensions::validate_outbound_http_url(&alt_ticket, &[]).is_err() {
+                    continue;
+                }
+                if let Some(tr) =
+                    crate::peer_federation::resolve_secure_oidc_peer_transport(&alt_ticket).await
+                {
+                    oidc_transport = Some(tr);
+                    clean_base = candidate.clone();
+                    ticket_url = alt_ticket;
+                    hub_url = Some(candidate);
+                    break;
+                }
+            }
+        }
+    }
     let oidc_transport_verified = oidc_transport.is_some();
 
     let client = match oidc_transport
@@ -2544,6 +2622,7 @@ pub async fn api_collab_peer_ws_ticket(
                     "ok": true,
                     "ticket": ticket,
                     "expires_in_secs": expires_in_secs,
+                    "hub_url": hub_url,
                 })));
             }
             return Err((
@@ -3212,6 +3291,50 @@ async fn handle_collab_ws(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn homelab_hub_candidates_put_tailscale_before_plaintext_lan() {
+        use metrodeck_protocol::*;
+        let now = chrono::Utc::now();
+        let mut infra = ManagedInfraSpec {
+            id: "homelab".into(),
+            name: "homelab".into(),
+            mode: ManagedInfraMode::ControlPlane,
+            endpoint: "http://192.168.50.95:8430".into(),
+            endpoints: vec![],
+            connectivity: InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: None,
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: ComputeHostPolicy::default(),
+            tags: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        infra.metadata.insert(
+            "daemon_endpoints".into(),
+            "http://192.168.50.95:8420,http://100.70.189.55:8420,http://sorrerserver.tailaec756.ts.net:8420".into(),
+        );
+        let c = secure_daemon_url_candidates(&infra);
+        assert_eq!(c[0], "http://sorrerserver.tailaec756.ts.net:8420");
+        assert_eq!(c[1], "http://100.70.189.55:8420");
+        assert_eq!(c.last().unwrap(), "http://192.168.50.95:8420", "LAN last; :8430 mapped to :8420 and deduplicated: {c:?}");
+        assert_eq!(c.len(), 3);
+    }
+
     use super::*;
     use crate::AppConfig;
     use metrodeck_store::Store;
