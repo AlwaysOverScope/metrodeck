@@ -17,7 +17,7 @@ Every Machine shares the exact same three plain-English controls:
 
 | Use Case | Recommended Mode & Tier | How It Works |
 | --- | --- | --- |
-| **Heavy Rust / Android / Docker Compiles** | `isolated_build` (Container / VM / SandboxDir) | Agent calls `compute_catalog(toolchain="rust")`, sees your 32-core homelab server has 48 GB free RAM, requests `isolated_build` permission via Inbox, and offloads `cargo build --release` without slowing down your laptop. |
+| **Heavy Rust / Android / Docker Compiles** | `isolated_build` (Container / VM / SandboxDir) | Agent calls `operator_fleet_catalog(toolchain="rust")`, sees your 32-core homelab server has 48 GB free RAM, requests `isolated_build` permission via Inbox, and runs `cargo build --release` without slowing down your laptop. |
 | **Away / Laptop Yield Mode** | `compute_mode: "idle_only"` + `reclaim_on_owner_active: true` | When you step away from your laptop or desktop, switch it to **Away / Idle Only** (`owner_present = false`). Agents can use its idle CPU/GPU. The instant you sit back down (or click **I'm Back · Reclaim Machine**), running agent jobs are terminated immediately and new jobs are blocked. |
 | **Emergency Cut-Off (Kill Switch)** | `POST /api/v1/local-infra/kill-switch` or `/api/v1/infras/{id}/kill-switch` | One click in the **Machines** view immediately flips the host to `paused`, sends `SIGKILL` to the entire OS process group (`kill -KILL -<pgid>`) of every active agent compute job (including child `rustc`/`ld`/`gradle` processes), revokes active compute grants targeting that host, and notifies remote stations via `/infra/v1/compute/kill-switch`. |
 | **Isolated Resource-Only VM / Container** | `isolated_build` (`vm` / `container` / `sandbox_dir`) | Agents borrow CPU/RAM/toolchains in a hardened container (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit=512`, `--network=none` by default, memory & CPU caps) or ephemeral `0700` workspace with stripped credentials. |
@@ -53,13 +53,13 @@ The host availability & Kill Switch gate runs **before** and **independently of*
 
 ## 3. Agent Hardening & Discoverability
 
-Agents spawned inside MetroDeck automatically learn how to use the compute fleet through two synchronized channels:
+Agents spawned inside MetroDeck automatically learn how to use the **MetroDeck Operator Fleet** (distinct from any project's own runtime or data-center compute catalog) through two synchronized channels:
 1. **MCP Server (`crates/metrodeck-server/src/mcp.rs`)**:
-   - Exposes 5 native MCP tools: `compute_catalog`, `compute_request_access`, `compute_run`, `compute_job_status`, and `compute_cancel_job`.
-   - Embeds compute offload & kill-switch compliance rules in `initialize.instructions`.
+   - Exposes 5 native MCP tools: `operator_fleet_catalog`, `operator_fleet_request_access`, `operator_fleet_run`, `operator_fleet_job_status`, and `operator_fleet_cancel_job` (with legacy `compute_*` aliases accepted transparently for backwards compatibility).
+   - Embeds Operator Fleet scope boundaries & kill-switch compliance rules in `initialize.instructions`.
 2. **Isolated Agent Profile Rules (`crates/metrodeck-server/src/tmux.rs`)**:
-   - Injects the **Remote Compute & Build Offloading** policy block into isolated `CLAUDE.md`, `GEMINI.md`, and `AGENTS.md` profiles.
-   - Auto-allows the `mcp__metrodeck__compute_*` MCP tool names in isolated CLI configs while enforcing all real authorization, isolation, and Kill Switch checks strictly server-side in `metrodeck-daemon`.
+   - Injects the **MetroDeck Operator Fleet** policy block into isolated `CLAUDE.md`, `GEMINI.md`, and `AGENTS.md` profiles.
+   - Auto-allows the `mcp__metrodeck__operator_fleet_*` (and legacy `mcp__metrodeck__compute_*`) MCP tool names in isolated CLI configs while enforcing all real authorization, isolation, and Kill Switch checks strictly server-side in `metrodeck-daemon`.
 
 ---
 
