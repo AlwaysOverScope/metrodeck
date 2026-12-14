@@ -4526,6 +4526,7 @@ export const useAppStore = defineStore('app', () => {
       from_orchestrator_id?: string | null;
       note_path?: string | null;
       allow_orchestrator_target?: boolean;
+      mode?: 'queue' | 'steer';
     }
   ) {
     return api.orchestratorSend(projectId, payload);

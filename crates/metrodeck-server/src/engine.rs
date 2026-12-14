@@ -2000,11 +2000,17 @@ pub async fn prompt_agent(
         }
     }
 
+    let delivery_mode_meta = req
+        .metadata
+        .get("delivery_mode")
+        .map(|s| s.trim().to_ascii_lowercase());
     let immediate = req
         .metadata
         .get("immediate")
         .map(|v| v == "true" || v == "1")
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || delivery_mode_meta.as_deref() == Some("steer");
+    let explicit_queue_mode = delivery_mode_meta.as_deref() == Some("queue");
     let source = req.source.clone().unwrap_or_else(|| "api".into());
 
     let mut forwarded = false;
@@ -2077,7 +2083,13 @@ pub async fn prompt_agent(
     // left *stale* in this status does not deadlock: the idle re-check below clears `is_busy`
     // when the pane actually looks idle.
     let mut is_busy = spec.status.is_busy();
-    if !forwarded && state.config.enable_local_agent_exec && is_busy && !immediate {
+    // In explicit `queue` mode (e.g. inter-agent `send_message(..., mode="queue")`), also wait
+    // rather than typing over an open input/permission dialog (`NeedsInput`) or jumping ahead of
+    // already-queued prompts waiting for the supervisor to drain in FIFO order.
+    let hold_for_input_dialog = explicit_queue_mode && spec.status == EntityStatus::NeedsInput;
+    let has_pending_queue = explicit_queue_mode && !list_queued_prompts(agent_id).is_empty();
+    let mut should_queue = is_busy || hold_for_input_dialog || has_pending_queue;
+    if !forwarded && state.config.enable_local_agent_exec && should_queue && !immediate {
         let trimmed = req.prompt.trim();
         // If this exact prompt was JUST dispatched to this agent within the last 8s
         // (e.g. concurrent retry or double-tap right as status flipped Idle -> Working),
@@ -2090,6 +2102,7 @@ pub async fn prompt_agent(
                     "agent_id": agent_id,
                     "queued": false,
                     "deduplicated": true,
+                    "delivery_mode": "queue",
                     "prompt": trimmed,
                     "items": items,
                     "count": items.len(),
@@ -2099,7 +2112,8 @@ pub async fn prompt_agent(
         }
         // If no live turn watcher is running (e.g. after daemon restart or tmux status promotion),
         // verify whether the agent is actually idle so prompts never deadlock in the queue.
-        if !is_turn_watcher_active(agent_id) {
+        // Never override `NeedsInput` or jump ahead of already-queued items.
+        if is_busy && !hold_for_input_dialog && !has_pending_queue && !is_turn_watcher_active(agent_id) {
             if spec.transport == metrodeck_protocol::AgentTransport::Acp {
                 // ACP agents have no pane to scrape: `AcpManager` is the only source of truth,
                 // and it keeps an idle child alive between turns, so trust its live status.
@@ -2136,9 +2150,17 @@ pub async fn prompt_agent(
                 }
             }
         }
+        should_queue = is_busy || hold_for_input_dialog || has_pending_queue;
     }
-    if !forwarded && state.config.enable_local_agent_exec && is_busy && !immediate {
+    if !forwarded && state.config.enable_local_agent_exec && should_queue && !immediate {
         let trimmed = req.prompt.trim();
+        let queue_reason = if hold_for_input_dialog {
+            "waiting_for_input"
+        } else if !is_busy && has_pending_queue {
+            "queued_behind_pending"
+        } else {
+            "agent_busy"
+        };
         let (item, items) = push_queued_prompt(state, agent_id, trimmed.to_string(), source, None);
         let seq = emit_queue_updated(state, agent_id, spec.project_id.clone(), &items);
         // Ensure a watcher exists to auto-drain this queue once the live tmux turn finishes.
@@ -2149,6 +2171,8 @@ pub async fn prompt_agent(
             json!({
                 "agent_id": agent_id,
                 "queued": true,
+                "delivery_mode": "queue",
+                "queue_reason": queue_reason,
                 "queue_item": item,
                 "items": items,
                 "count": items.len(),
@@ -2202,6 +2226,8 @@ pub async fn prompt_agent(
         "prompt": req.prompt,
         "source": source,
         "queued": false,
+        "delivery_mode": if immediate { "steer" } else { "queue" },
+        "interrupted_active_turn": interrupt_first,
         "items": remaining_queue,
         "count": remaining_queue.len(),
         "forwarded_to_lockai": forwarded,
