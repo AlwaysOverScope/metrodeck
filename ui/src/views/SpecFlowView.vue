@@ -33,6 +33,7 @@ import {
   type ContextMenuItem,
 } from '@/composables/useContextMenu';
 import { buildChatTurnMenu } from '@/utils/chatTurnMenu';
+import { queueTrayHint } from '@/utils/queueHint';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import {
   canStartRecall,
@@ -98,13 +99,17 @@ const { text: agentComposer, flush: flushAgentDraft, clear: clearAgentDraft } = 
   }
 );
 
+/** Live status for the selected agent, from the store rather than the possibly stale selection. */
+const selectedAgentStatus = computed(() =>
+  selectedAgent.value
+    ? (app.agents.find((a) => a.entity_id === selectedAgent.value!.entity_id)?.status ?? null)
+    : null
+);
+
 /** Work queues a follow-up rather than interrupting; match that so the button never lies. */
-const selectedAgentBusy = computed(() => {
-  const st = selectedAgent.value
-    ? app.agents.find((a) => a.entity_id === selectedAgent.value!.entity_id)?.status
-    : null;
-  return st === 'working' || st === 'provisioning';
-});
+const selectedAgentBusy = computed(
+  () => selectedAgentStatus.value === 'working' || selectedAgentStatus.value === 'provisioning'
+);
 
 const AGENT_COMPOSER_MAX_HEIGHT_PX = 160;
 
@@ -2126,11 +2131,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   <span>Queued ({{ selectedAgentQueue.length }})</span>
                 </div>
                 <span class="sf-queue-tray__hint">
-                  {{
-                    selectedAgentBusy
-                      ? 'Runs automatically when the turn finishes'
-                      : 'Paused — click Send now to run'
-                  }}
+                  {{ queueTrayHint({ status: selectedAgentStatus }) }}
                 </span>
               </div>
 
