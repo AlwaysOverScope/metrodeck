@@ -289,7 +289,7 @@ pub fn mcp_tool_definitions() -> Value {
     let mut tools = json!([
         {
             "name": "list_sessions",
-            "description": "List all MetroDeck sessions in the current project (or all projects), including each session's agent_id, name, role, runtime, status, tmux_session, and recent terminal preview. This is the only listing that spans every runtime (claude, agy, codex) and, with project_id, every project — a runtime's own peer list contains only sessions of that same runtime, so a session of another runtime is absent from it and looks like it does not exist. Start here before sending a message.",
+            "description": "List all MetroDeck sessions in the current project (or all projects), including each session's agent_id, name, role, runtime, status, tmux_session, and recent terminal preview. This is the only listing that spans every runtime (claude, agy, codex) — a runtime's own peer list contains only sessions of that same runtime, so a session of another runtime is absent from it and looks like it does not exist. Scope is your own project; only a global_orchestrator or admin session may pass project_id to see another. Start here before sending a message.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
