@@ -75,6 +75,37 @@ export interface AutoCollabElectionResult {
   infraId?: string;
   authMode?: string;
   candidateId?: string;
+  /** Which network the hub is reached over, from Core's route ranking (e.g. "Tailscale"). */
+  routeLabel?: string;
+}
+
+/** Core's verdict on one route (`POST /api/v1/network/rank`). */
+export interface RankedRoute {
+  url: string;
+  rank: number;
+  label: string;
+  credential_safe: boolean;
+}
+
+function normalizeRouteKey(url: string): string {
+  return url.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * Re-orders each candidate's URLs by Core's ranking (HTTPS, connected mesh VPN, ..., plaintext
+ * LAN last), so the app never keeps its own copy of the networking rules. URLs Core didn't rank
+ * keep their place after the ranked ones. Pure for testing.
+ */
+export function applyCoreRouteRanking(
+  candidates: AutoCollabCandidate[],
+  ranked: RankedRoute[]
+): AutoCollabCandidate[] {
+  const byUrl = new Map(ranked.map((r) => [normalizeRouteKey(r.url), r]));
+  return candidates.map((c) => {
+    const order = c.urls.map((url, idx) => ({ url, idx, r: byUrl.get(normalizeRouteKey(url)) }));
+    order.sort((a, b) => (a.r?.rank ?? 99) - (b.r?.rank ?? 99) || a.idx - b.idx);
+    return { ...c, urls: order.map((o) => o.url) };
+  });
 }
 
 function isLoopbackHost(rawUrl: string): boolean {
@@ -299,6 +330,23 @@ export function buildAutoCollabCandidates(opts: {
 }
 
 /**
+ * Stable topology signature for auto-collab hub election so periodic telemetry updates
+ * (CPU/RAM/last_seen_at heartbeats inside `managed_infras`) do not re-trigger probing loops.
+ */
+export function computeAutoCollabCandidateSignature(opts: {
+  serverUrl: string;
+  daemonRelayUrl?: string | null;
+  candidates: AutoCollabCandidate[];
+}): string {
+  const srv = opts.serverUrl.trim().replace(/\/+$/, '').toLowerCase();
+  const relay = (opts.daemonRelayUrl ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const cands = opts.candidates
+    .map((c) => `${c.tier}:${c.id}:${c.isSelf ? '1' : '0'}:${c.urls.join(',')}`)
+    .join('|');
+  return `${srv}#${relay}#${cands}`;
+}
+
+/**
  * Deterministically elects the collaboration hub for two or more standalone computers signed into
  * the same account.
  */
@@ -307,6 +355,8 @@ export async function electAutoCollabHub(opts: {
   daemonRelayUrl?: string | null;
   candidates: AutoCollabCandidate[];
   probeDaemonUrl: (url: string) => Promise<boolean>;
+  /** Core's route ranking; when given it decides the order (see `applyCoreRouteRanking`). */
+  rankRoutes?: (urls: string[]) => Promise<RankedRoute[] | null>;
 }): Promise<AutoCollabElectionResult> {
   const cleanServer = opts.serverUrl.trim().replace(/\/+$/, '');
   const cleanRelay = (opts.daemonRelayUrl ?? '').trim().replace(/\/+$/, '');
@@ -331,8 +381,17 @@ export async function electAutoCollabHub(opts: {
     };
   }
 
-  // 3. Walk the deterministically sorted same-account candidates.
-  for (const cand of opts.candidates) {
+  // 3. Walk the deterministically sorted same-account candidates, routes ordered by Core.
+  let candidates = opts.candidates;
+  let ranked: RankedRoute[] = [];
+  if (opts.rankRoutes) {
+    const all = candidates.flatMap((c) => (c.isSelf ? [] : c.urls));
+    ranked = (all.length ? await opts.rankRoutes(all).catch(() => null) : null) ?? [];
+    if (ranked.length) candidates = applyCoreRouteRanking(candidates, ranked);
+  }
+  const routeLabelFor = (url: string) =>
+    ranked.find((r) => normalizeRouteKey(r.url) === normalizeRouteKey(url))?.label;
+  for (const cand of candidates) {
     if (cand.isSelf) {
       return {
         source: 'elected_self',
@@ -361,6 +420,7 @@ export async function electAutoCollabHub(opts: {
         infraId: cand.infraId,
         authMode: cand.authMode,
         candidateId: cand.id,
+        routeLabel: routeLabelFor(winner.url),
       };
     }
   }

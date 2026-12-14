@@ -32,44 +32,104 @@ use crate::state::AppState;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Commit-signing tools.
+///
+/// Declared here rather than in the main `json!` literal, which is already at the macro's
+/// recursion limit — the same reason the compute, SpecFlow and project tools live in their own
+/// functions.
+fn git_signing_mcp_tool_definitions() -> Vec<Value> {
+    match serde_json::json!([
+        {
+            "name": "git_signing_status",
+            "description": "Report SSH commit-signing setup for a connected GitHub/GitLab account: whether a signing key exists, its fingerprint, whether the forge has the public key, whether signing is on, and whether the account's commit email is verified (which the forge requires before it will show a signature as Verified). Never returns private key material.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration_id": {
+                        "type": "string",
+                        "description": "GitHub/GitLab integration ID (from git_list_accounts). Defaults to the account active on this project."
+                    },
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "git_signing_enable",
+            "description": "Turn on SSH commit signing for one GitHub/GitLab account: generate a signing key inside that account's isolated profile if absent, upload the public key using that account's own token, and write the signing config into that account's own gitconfig. Idempotent, and scoped to the single account — no other account or the host OS user's git config is touched. If the token lacks the scope to register a signing key, signing is still configured locally and the public key is returned to add by hand.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration_id": { "type": "string" },
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "git_signing_rotate",
+            "description": "Replace one account's SSH signing key with a freshly generated one and upload it. The previous public key is kept in that account's allowed_signers file so commits it already signed continue to verify locally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration_id": { "type": "string" },
+                    "project_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "git_signing_disable",
+            "description": "Stop signing new commits for one GitHub/GitLab account by removing the signing settings from that account's gitconfig. The key and allowed_signers file are deliberately left in place so existing signed history still verifies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "integration_id": { "type": "string" },
+                    "project_id": { "type": "string" }
+                }
+            }
+        }
+    ]) {
+        Value::Array(arr) => arr,
+        _ => Vec::new(),
+    }
+}
+
 fn compute_mcp_tool_definitions() -> Vec<Value> {
     vec![
         json!({
-            "name": "compute_catalog",
-            "description": "Inspect the permission-gated MetroDeck Compute Infrastructure Catalog: available remote VMs, homelab servers, shared hosts, live CPU/RAM/disk headroom, detected build toolchains (rust, node, docker, android-sdk, etc.), host availability mode (active / idle_only / draining / paused), emergency kill switch state, supported isolation tiers (isolated_vm, container, sandbox_dir, direct_ssh), and your current authorization level. Use this before offloading heavy compiles, tests, or builds to choose the best host.",
+            "name": "operator_fleet_catalog",
+            "description": "Inspect the permission-gated MetroDeck Operator Fleet catalog: the user's operator-managed machines (personal PCs/laptops, homelab servers, remote VMs, and shared hosts) registered in MetroDeck, with live CPU/RAM/disk headroom, detected toolchains (rust, node, docker, android-sdk, etc.), host availability mode (active / idle_only / draining / paused), emergency kill switch state, supported isolation tiers (isolated_vm, container, sandbox_dir, direct_ssh), and your current authorization level. IMPORTANT: This lists MetroDeck's Operator Fleet (the user's own brokered machines), NOT a project's internal application, staging/prod, or data-center compute catalog, and NOT necessarily the environment your current session runs in.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "toolchain": {
                         "type": "string",
-                        "description": "Optional preferred build toolchain filter (e.g. 'rust', 'node', 'docker', 'android-sdk', 'python3', 'go')."
+                        "description": "Optional preferred toolchain filter (e.g. 'rust', 'node', 'docker', 'android-sdk', 'python3', 'go')."
                     },
                     "min_memory_mb": {
                         "type": "integer",
-                        "description": "Optional minimum free RAM in MiB needed for the compile/workload."
+                        "description": "Optional minimum free RAM in MiB needed for the workload."
                     },
                     "include_paused": {
                         "type": "boolean",
-                        "description": "Include hosts currently paused, draining, or in owner-present mode (default true)."
+                        "description": "Include Operator Fleet hosts currently paused, draining, or in owner-present mode (default true)."
                     },
                     "project_id": { "type": "string" }
                 }
             }
         }),
         json!({
-            "name": "compute_request_access",
-            "description": "Prompt the operator via MetroDeck Inbox for permission to access compute infrastructure. Supports three least-privilege tiers: 'catalog' (browse gated hosts & specs), 'isolated_build' (offload compiles/tests into an isolated VM, hardened container, or resource-capped sandbox — recommended default), or 'direct_ssh' (ELEVATED: direct brokered SSH into a host box, strictly time-bounded TTL, requires explicit justification and host opt-in). Poll get_approval_status after calling.",
+            "name": "operator_fleet_request_access",
+            "description": "Prompt the operator via MetroDeck Inbox for permission to access the MetroDeck Operator Fleet (the user's own MetroDeck-managed machines — distinct from any project-specific infrastructure). Supports three least-privilege tiers: 'catalog' (browse gated Operator Fleet hosts & specs), 'isolated_build' (run commands/workloads in an isolated VM, hardened container, or resource-capped sandbox — recommended default), or 'direct_ssh' (ELEVATED: direct brokered SSH into an operator host, strictly time-bounded TTL, requires explicit justification and host opt-in). Poll get_approval_status after calling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "access_tier": {
                         "type": "string",
                         "enum": ["catalog", "isolated_build", "direct_ssh"],
-                        "description": "Requested compute access tier ('isolated_build' recommended for compiles; 'direct_ssh' only when direct box shell is truly required)."
+                        "description": "Requested Operator Fleet access tier ('isolated_build' recommended for isolated workloads; 'direct_ssh' only when direct host shell access is truly required)."
                     },
                     "infra_id": {
                         "type": "string",
-                        "description": "Target station/host ID (from compute_catalog). Optional when access_tier='catalog' to request full catalog browsing."
+                        "description": "Target Operator Fleet host ID (from operator_fleet_catalog). Optional when access_tier='catalog' to request full Operator Fleet catalog browsing."
                     },
                     "isolation": {
                         "type": "string",
@@ -78,7 +138,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "reason": {
                         "type": "string",
-                        "description": "Clear justification explaining what workload/compile you need to run and why this host/tier is needed."
+                        "description": "Clear justification explaining what workload/task you need to run on the Operator Fleet and why this host/tier is needed."
                     },
                     "ttl_seconds": {
                         "type": "integer",
@@ -90,18 +150,18 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "compute_run",
-            "description": "Run a compile, build, test suite, or authorized command on a remote VM, homelab server, shared host, or isolated local sandbox via MetroDeck's hardened compute broker. Enforces least-privilege authorization, host availability mode (Away/Idle/Active), emergency Kill Switch, resource caps, env scrubbing, and host-brokered Vault SSH (you never see raw SSH keys). If denied with permission_required, call compute_request_access first; if denied with host_paused_or_cut_off, respect the owner's kill switch and pick another host or stop.",
+            "name": "operator_fleet_run",
+            "description": "Run an authorized command or workload (builds, tests, cross-arch tasks, or other operator-approved work) on a machine in the MetroDeck Operator Fleet (remote VM, homelab server, shared host, or isolated local sandbox) via MetroDeck's hardened broker. Enforces least-privilege authorization, host availability mode (Away/Idle/Active), emergency Kill Switch, resource caps, env scrubbing, and host-brokered Vault SSH (you never see raw SSH keys). Only target MetroDeck Operator Fleet hosts — do not confuse these with a project's own runtime/data-center compute environment. If denied with permission_required, call operator_fleet_request_access first; if denied with host_paused_or_cut_off, respect the owner's kill switch and pick another host or stop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "infra_id": {
                         "type": "string",
-                        "description": "Target compute host ID from compute_catalog (e.g. 'homelab-1' or 'local-pc')."
+                        "description": "Target MetroDeck Operator Fleet host ID from operator_fleet_catalog (e.g. 'homelab-1' or 'local-pc')."
                     },
                     "command": {
                         "type": "string",
-                        "description": "Build, test, or shell command to execute (e.g. 'cargo test --workspace')."
+                        "description": "Command or workload to execute on the Operator Fleet host (e.g. 'cargo test --workspace')."
                     },
                     "access_tier": {
                         "type": "string",
@@ -133,16 +193,16 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     "env": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "Optional non-secret build environment variables (dangerous/secret vars are automatically stripped)."
+                        "description": "Optional non-secret environment variables (dangerous/secret vars are automatically stripped)."
                     },
                     "fetch_artifacts": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional relative build artifact paths to copy back to .metrodeck/artifacts/<job_id>/ on success."
+                        "description": "Optional relative artifact paths to copy back to .metrodeck/artifacts/<job_id>/ on success."
                     },
                     "wait": {
                         "type": "boolean",
-                        "description": "Wait for job completion before returning (default true; set false to run asynchronously and poll compute_job_status)."
+                        "description": "Wait for job completion before returning (default true; set false to run asynchronously and poll operator_fleet_job_status)."
                     },
                     "project_id": { "type": "string" }
                 },
@@ -150,14 +210,14 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "compute_job_status",
-            "description": "Inspect the status, exit code, stdout/stderr tail, artifacts, or kill-switch reason of an offloaded compute job (or list recent compute jobs for this project).",
+            "name": "operator_fleet_job_status",
+            "description": "Inspect the status, exit code, stdout/stderr tail, artifacts, or kill-switch reason of a MetroDeck Operator Fleet job (or list recent Operator Fleet jobs for this project).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "job_id": {
                         "type": "string",
-                        "description": "Specific compute job ID returned by compute_run. Omit to list recent jobs."
+                        "description": "Specific Operator Fleet job ID returned by operator_fleet_run. Omit to list recent jobs."
                     },
                     "infra_id": {
                         "type": "string",
@@ -168,14 +228,14 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "compute_cancel_job",
-            "description": "Immediately cancel and kill an active offloaded compute job started by this session.",
+            "name": "operator_fleet_cancel_job",
+            "description": "Immediately cancel and kill an active MetroDeck Operator Fleet job started by this session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "job_id": {
                         "type": "string",
-                        "description": "Active compute job ID to terminate."
+                        "description": "Active Operator Fleet job ID to terminate."
                     }
                 },
                 "required": ["job_id"]
@@ -229,7 +289,7 @@ pub fn mcp_tool_definitions() -> Value {
     let mut tools = json!([
         {
             "name": "list_sessions",
-            "description": "List all MetroDeck sessions in the current project (or all projects), including each session's entity_id, name, role, runtime, status, tmux_session, and recent terminal preview. Use this to see what other sessions are running and what they are working on before sending messages.",
+            "description": "List all MetroDeck sessions in the current project (or all projects), including each session's agent_id, name, role, runtime, status, tmux_session, and recent terminal preview. This is the only listing that spans every runtime (claude, agy, codex) — a runtime's own peer list contains only sessions of that same runtime, so a session of another runtime is absent from it and looks like it does not exist. Scope is your own project; only a global_orchestrator or admin session may pass project_id to see another. Start here before sending a message.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -242,17 +302,17 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a message or prompt directly into another session's live terminal (Clawtree-style direct typing). Use this to delegate tasks as a Project Orchestrator or communicate/coordinate with sibling sessions in the same project.",
+            "description": "Send a message or prompt directly into another MetroDeck session's live terminal (Clawtree-style direct typing). Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Incoming messages include the sender's canonical `id=<agent_id>` — pass that `agent_id` as `target` to reply reliably even if a session is renamed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Target session name, entity_id, or unique substring (from list_sessions)."
+                        "description": "Target session `agent_id` (preferred — shown as `id=<agent_id>` in `[From ...]` headers and `list_sessions`, and copied by 'Copy Agent ID' in the UI), session name, or unique substring."
                     },
                     "message": {
                         "type": "string",
-                        "description": "The message or prompt to type directly into the target session."
+                        "description": "The message or prompt to deliver into the target session."
                     },
                     "project_id": {
                         "type": "string",
@@ -264,7 +324,7 @@ pub fn mcp_tool_definitions() -> Value {
                     },
                     "raw": {
                         "type": "boolean",
-                        "description": "If true, deliver the message text verbatim without a sender header."
+                        "description": "If true, deliver the message text verbatim without a sender header or reply hint."
                     }
                 },
                 "required": ["target", "message"]
@@ -278,7 +338,7 @@ pub fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Target session name, entity_id, or unique substring."
+                        "description": "Target session name, agent_id (as shown by list_sessions), or unique substring."
                     },
                     "lines": {
                         "type": "integer",
@@ -322,7 +382,7 @@ pub fn mcp_tool_definitions() -> Value {
                     },
                     "shared_worktree_agent_id": {
                         "type": "string",
-                        "description": "Optional teammate agent entity_id whose worktree this worker should share (implies worktree_mode='shared')."
+                        "description": "Optional teammate agent_id whose worktree this worker should share (implies worktree_mode='shared')."
                     },
                     "project_id": {
                         "type": "string",
@@ -771,13 +831,13 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "get_stack_topology",
-            "description": "Inspect the full MetroDeck compute topology: local machine CPU/RAM/disk telemetry, all Managed Machines, drivers, connectivity, active agent counts, HostSpecs, and free/available VMs so you can spot hardware headroom or OOM relief.",
+            "description": "Inspect the MetroDeck Operator Fleet topology: local machine CPU/RAM/disk telemetry, all MetroDeck-managed Operator Fleet machines, drivers, connectivity, active agent counts, HostSpecs, and free/available VMs. Note: this reflects MetroDeck's Operator Fleet (the user's registered machines), not a project's internal application or data-center compute catalog.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "include_live_envs": {
                         "type": "boolean",
-                        "description": "Whether to query online stations for live VM/container environments (default true)."
+                        "description": "Whether to query online Operator Fleet stations for live VM/container environments (default true)."
                     },
                     "project_id": { "type": "string" }
                 }
@@ -785,7 +845,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "list_stations",
-            "description": "List local and Managed Stations with live CPU/RAM/disk telemetry, active agent counts, drivers, connectivity, and free VMs.",
+            "description": "List local and MetroDeck-managed Operator Fleet stations with live CPU/RAM/disk telemetry, active agent counts, drivers, connectivity, and free VMs. Note: these are MetroDeck Operator Fleet machines, distinct from any project-specific infrastructure or data-center compute catalog.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -929,6 +989,7 @@ pub fn mcp_tool_definitions() -> Value {
     ]);
     if let Some(arr) = tools.as_array_mut() {
         arr.push(notify_user_mcp_tool_definition());
+        arr.extend(git_signing_mcp_tool_definitions());
         arr.extend(compute_mcp_tool_definitions());
         arr.extend(specflow_mcp_tool_definitions());
         arr.extend(project_mcp_tool_definitions());
@@ -1208,7 +1269,7 @@ fn initialize_result(pipeline_mode: Option<&str>) -> Value {
         "Git delivery policy: THIS PROJECT IS CURRENTLY IN PR (APPROVAL) MODE (AE_GIT_PIPELINE_MODE=branch_approval). NEVER commit or run `git push` directly on protected branches (main/master) and do NOT ask the user how to deliver changes (feature branch vs local main vs direct push) — once tests pass, commit your verified edits on an isolated feature branch and call `submit_code_review` so the operator can review and approve the PR from MetroDeck Inbox / Code View."
     };
     let instructions = format!(
-        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, Compute Infrastructure Offload, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} Compute offload policy: for heavy compiles, builds, tests, or OOM-prone tasks, call `compute_catalog` to discover available remote VMs/homelab/shared hosts, request least-privilege access via `compute_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `compute_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
+        "MetroDeck inter-session, SDD vault, Fleet Agent Rules & Knowledge Base, MetroDeck Operator Fleet, Git resource, Desktop Browser Preview, and Code Review MCP server. {git_policy} MetroDeck Operator Fleet policy: the Operator Fleet (`operator_fleet_*` tools) is the user's permission-gated catalog of MetroDeck-managed personal machines, homelab servers, remote VMs, and shared hosts — do NOT confuse it with a project's own runtime, deployment, or data-center compute catalog or assume it matches your current session's environment unless the operator specifies so. When running authorized workloads on the Operator Fleet, call `operator_fleet_catalog` to discover authorized hosts, request least-privilege access via `operator_fleet_request_access` (prefer `isolated_build`; only request `direct_ssh` elevation when genuinely required with clear justification and short TTL), execute via `operator_fleet_run`, never attempt to extract raw SSH keys, and immediately respect host availability modes and kill switches (`host_paused_or_cut_off`). Also use agent_rules_* for fleet rules and KB docs, list_sessions/peek_session/send_message/spawn_worker for session coordination, notes_* for project specs, browser_* whenever running a web app, and git_* for Git repositories."
     );
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -1246,21 +1307,89 @@ fn format_outgoing_message(
     raw: bool,
     sender_name: Option<&str>,
     sender_role: Option<&str>,
+    sender_id: Option<&str>,
+    sender_project_id: Option<&str>,
+    target_project_id: Option<&str>,
     message: &str,
 ) -> String {
     if raw {
         return message.to_string();
     }
-    if let Some(name) = sender_name.map(str::trim).filter(|s| !s.is_empty()) {
-        let role_tag = sender_role
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|r| format!(" ({r})"))
-            .unwrap_or_default();
-        format!("[From {name}{role_tag}]: {message}")
-    } else {
-        message.to_string()
+    let clean_name = sender_name.map(str::trim).filter(|s| !s.is_empty());
+    let clean_id = sender_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_role = sender_role.map(str::trim).filter(|s| !s.is_empty());
+    let cross_project = match (
+        sender_project_id.map(str::trim).filter(|s| !s.is_empty()),
+        target_project_id.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(sp), Some(tp)) if sp != tp => Some(sp),
+        _ => None,
+    };
+
+    let Some(display_name) = clean_name.or(clean_id) else {
+        return message.to_string();
+    };
+
+    let mut paren_parts: Vec<String> = Vec::new();
+    if let Some(role) = clean_role {
+        paren_parts.push(role.to_string());
     }
+    if let Some(id) = clean_id {
+        paren_parts.push(format!("id={id}"));
+    }
+    if let Some(sp) = cross_project {
+        paren_parts.push(format!("project={sp}"));
+    }
+    let meta_tag = if paren_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", paren_parts.join(", "))
+    };
+
+    let mut formatted = format!("[From {display_name}{meta_tag}]: {message}");
+    if let Some(id) = clean_id {
+        if let Some(sp) = cross_project {
+            formatted.push_str(&format!(
+                "\n\n[Reply via MetroDeck MCP `send_message` with target=\"{id}\" and project_id=\"{sp}\"]"
+            ));
+        } else {
+            formatted.push_str(&format!(
+                "\n\n[Reply via MetroDeck MCP `send_message` with target=\"{id}\"]"
+            ));
+        }
+    }
+    formatted
+}
+
+fn extract_target_arg(args: &Value) -> String {
+    for key in [
+        "target",
+        "target_entity_id",
+        "to_session",
+        "session_id",
+        "entity_id",
+        "recipient",
+        "to",
+    ] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_message_arg<'a>(args: &'a Value) -> &'a str {
+    for key in ["message", "prompt", "text", "body"] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1527,33 +1656,57 @@ async fn execute_mcp_tool_direct(
     match tool_name {
         "list_sessions" => match resolve_pid() {
             Ok(pid) => match list_project_orchestrator_sessions(state, &pid).await {
-                Ok(sessions) => mcp_tool_ok(json!({
-                    "project_id": pid,
-                    "self_agent_id": ctx.agent_id,
-                    "self_role": ctx.agent_role,
-                    "sessions": sessions,
-                })),
+                Ok(sessions) => {
+                    let live_self = ctx
+                        .agent_id
+                        .as_deref()
+                        .and_then(|id| state.store.get_agent_session(id).ok());
+                    let self_name = live_self
+                        .as_ref()
+                        .map(|s| s.name.clone())
+                        .or_else(|| ctx.agent_name.clone());
+                    mcp_tool_ok(json!({
+                        "project_id": pid,
+                        "self_agent_id": ctx.agent_id,
+                        "self_name": self_name,
+                        "self_role": live_self.as_ref().map(|s| s.role.clone()).or_else(|| ctx.agent_role.clone()),
+                        "sessions": sessions,
+                    }))
+                }
                 Err(e) => mcp_tool_err(e),
             },
             Err(e) => mcp_tool_err(e),
         },
         "send_message" => match resolve_pid() {
             Ok(pid) => {
-                let target = args
-                    .get("target")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let raw_msg = args
-                    .get("message")
-                    .or_else(|| args.get("prompt"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let target = extract_target_arg(args);
+                let raw_msg = extract_message_arg(args);
                 let raw_flag = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                // Resolve sender's live metadata from SQLite so renamed sessions never send a stale
+                // spawn-time name and always include their canonical `entity_id` for replies.
+                let live_sender = ctx
+                    .agent_id
+                    .as_deref()
+                    .and_then(|id| state.store.get_agent_session(id).ok());
+                let sender_name = live_sender
+                    .as_ref()
+                    .map(|s| s.name.as_str())
+                    .or(ctx.agent_name.as_deref());
+                let sender_role = live_sender
+                    .as_ref()
+                    .map(|s| s.role.as_str())
+                    .or(ctx.agent_role.as_deref());
+                let sender_project_id = live_sender
+                    .as_ref()
+                    .and_then(|s| s.project_id.as_deref())
+                    .or(ctx.project_id.as_deref());
                 let prompt = format_outgoing_message(
                     raw_flag,
-                    ctx.agent_name.as_deref(),
-                    ctx.agent_role.as_deref(),
+                    sender_name,
+                    sender_role,
+                    ctx.agent_id.as_deref(),
+                    sender_project_id,
+                    Some(pid.as_str()),
                     raw_msg,
                 );
                 let req = OrchestratorSendRequest {
@@ -1564,12 +1717,9 @@ async fn execute_mcp_tool_direct(
                         .get("note_path")
                         .and_then(|v| v.as_str())
                         .map(String::from),
-                    // Peer sessions are allowed to message the orchestrator back; orchestrators cannot self-loop unless explicit.
-                    allow_orchestrator_target: !ctx
-                        .agent_role
-                        .as_deref()
-                        .map(crate::orchestrator::is_orchestrator_role)
-                        .unwrap_or(false),
+                    // Distinct sessions (including peer workers and other orchestrators/coordinators)
+                    // can always message/reply to each other; self-loops remain blocked by default.
+                    allow_orchestrator_target: true,
                 };
                 match orchestrator_send_to_session(state, &pid, req).await {
                     Ok((val, _)) => mcp_tool_ok(val),
@@ -1580,13 +1730,13 @@ async fn execute_mcp_tool_direct(
         },
         "peek_session" => match resolve_pid() {
             Ok(pid) => {
-                let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                let target = extract_target_arg(args);
                 let lines = args
                     .get("lines")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize)
                     .unwrap_or(40);
-                match orchestrator_peek_session(state, &pid, target, lines).await {
+                match orchestrator_peek_session(state, &pid, &target, lines).await {
                     Ok(val) => mcp_tool_ok(val),
                     Err(e) => mcp_tool_err(e),
                 }
@@ -2675,6 +2825,50 @@ async fn execute_mcp_tool_direct(
                 Err(e) => mcp_tool_err(format!("approval '{aid}' not found: {e}")),
             }
         }
+        "git_signing_status" | "git_signing_enable" | "git_signing_rotate"
+        | "git_signing_disable" => {
+            // Default to whichever account the project already pushes with, so signing identity
+            // and push identity cannot drift apart by accident.
+            let integration_id = match args
+                .get("integration_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => id.to_string(),
+                None => {
+                    let from_project = resolve_pid()
+                        .ok()
+                        .and_then(|id| state.store.get_project(&id).ok())
+                        .and_then(|p| p.metadata.get("git_integration_id").cloned());
+                    match from_project {
+                        Some(id) => id,
+                        None => {
+                            return mcp_tool_err(
+                                "integration_id is required (this project has no active Git account — see git_list_accounts)",
+                            )
+                        }
+                    }
+                }
+            };
+
+            let result = match tool_name {
+                "git_signing_status" => {
+                    crate::git_signing::status(state, &integration_id).await
+                }
+                "git_signing_enable" => {
+                    crate::git_signing::enable(state, &integration_id, false).await
+                }
+                "git_signing_rotate" => {
+                    crate::git_signing::enable(state, &integration_id, true).await
+                }
+                _ => crate::git_signing::disable(state, &integration_id).await,
+            };
+            match result {
+                Ok(status) => mcp_tool_ok(json!({ "ok": true, "signing": status })),
+                Err(e) => mcp_tool_err(&e),
+            }
+        }
         "git_list_accounts" => {
             let pid = resolve_pid().ok();
             let active_integration_id = pid
@@ -2866,7 +3060,7 @@ async fn execute_mcp_tool_direct(
                 return mcp_tool_err("target and reason are required");
             }
             // Security (SRV-R4-H3): Reject wildcard targets (`*`, `**`, `.*`) and `compute.*`
-            // via generic `request_access` (compute requests MUST go through `compute_request_access`).
+            // via generic `request_access` (Operator Fleet requests MUST go through `operator_fleet_request_access`).
             let target_lower = target.to_ascii_lowercase();
             if target == "*"
                 || target == "**"
@@ -2876,7 +3070,7 @@ async fn execute_mcp_tool_direct(
                 || target_lower.starts_with("compute.")
             {
                 return mcp_tool_err(
-                    "wildcard or compute.* targets are forbidden in request_access; use compute_request_access for compute access",
+                    "wildcard or compute.* targets are forbidden in request_access; use operator_fleet_request_access for MetroDeck Operator Fleet access",
                 );
             }
             let matched_mcp = if resource_kind == "mcp" {
@@ -3443,7 +3637,7 @@ async fn execute_mcp_tool_direct(
 
             mcp_tool_ok(topology)
         }
-        "compute_catalog" => {
+        "operator_fleet_catalog" | "compute_catalog" => {
             let pid = resolve_pid().ok();
             let toolchain = args
                 .get("toolchain")
@@ -3470,7 +3664,7 @@ async fn execute_mcp_tool_direct(
             .await;
             mcp_tool_ok(serde_json::to_value(catalog).unwrap_or_else(|_| json!({ "ok": true })))
         }
-        "compute_request_access" => {
+        "operator_fleet_request_access" | "compute_request_access" => {
             let tier_str = args
                 .get("access_tier")
                 .and_then(|v| v.as_str())
@@ -3582,7 +3776,7 @@ async fn execute_mcp_tool_direct(
                     } else if access_tier == metrodeck_protocol::ComputeAccessTier::IsolatedBuild {
                         "Command runs inside an isolated VM/container/sandbox with scrubbed credentials and resource caps. Host Kill Switch can abort immediately."
                     } else {
-                        "Read-only discovery of compute host specs, toolchains, and availability modes (no credentials exposed)."
+                        "Read-only discovery of MetroDeck Operator Fleet host specs, toolchains, and availability modes (no credentials exposed)."
                     },
                 }),
                 on_approve_action: Some(
@@ -3609,12 +3803,12 @@ async fn execute_mcp_tool_direct(
                     "access_tier": access_tier,
                     "risk_level": risk_level,
                     "seq": seq,
-                    "note": "Compute access request sent to operator Inbox; poll get_approval_status to check approval.",
+                    "note": "MetroDeck Operator Fleet access request sent to operator Inbox; poll get_approval_status to check approval.",
                 })),
-                Err(e) => mcp_tool_err(format!("failed to create compute access approval: {e}")),
+                Err(e) => mcp_tool_err(format!("failed to create operator fleet access approval: {e}")),
             }
         }
-        "compute_run" => {
+        "operator_fleet_run" | "compute_run" => {
             let infra_id = args
                 .get("infra_id")
                 .and_then(|v| v.as_str())
@@ -3724,7 +3918,7 @@ async fn execute_mcp_tool_direct(
                 })),
             }
         }
-        "compute_job_status" => {
+        "operator_fleet_job_status" | "compute_job_status" => {
             if let Some(jid) = args
                 .get("job_id")
                 .and_then(|v| v.as_str())
@@ -3779,7 +3973,7 @@ async fn execute_mcp_tool_direct(
                 }))
             }
         }
-        "compute_cancel_job" => {
+        "operator_fleet_cancel_job" | "compute_cancel_job" => {
             let jid = args
                 .get("job_id")
                 .and_then(|v| v.as_str())
@@ -4149,6 +4343,16 @@ mod tests {
         assert!(names.contains(&"ask_user"));
         assert!(names.contains(&"get_approval_status"));
         assert!(names.contains(&"git_list_accounts"));
+        // Signing tools live in their own definition fn because the main literal is at the
+        // macro's recursion limit, so it is worth asserting they actually made it into the list.
+        for tool in [
+            "git_signing_status",
+            "git_signing_enable",
+            "git_signing_rotate",
+            "git_signing_disable",
+        ] {
+            assert!(names.contains(&tool), "{tool} is not advertised");
+        }
         assert!(names.contains(&"git_switch_account"));
         assert!(names.contains(&"submit_suggestion"));
         assert!(names.contains(&"request_access"));
@@ -4889,11 +5093,19 @@ mod tests {
         let res_job = execute_mcp_tool_direct(
             &state,
             &worker_ctx,
-            "compute_job_status",
+            "operator_fleet_job_status",
             &json!({ "job_id": "cjob_proj_b" }),
         )
         .await;
         assert_eq!(res_job["isError"], true);
+        let res_job_legacy = execute_mcp_tool_direct(
+            &state,
+            &worker_ctx,
+            "compute_job_status",
+            &json!({ "job_id": "cjob_proj_b" }),
+        )
+        .await;
+        assert_eq!(res_job_legacy["isError"], true);
 
         // 4. get_stack_topology filters hidden (`catalog_visible=false`) stations and scrubs ssh_target
         let mut hidden_pol = metrodeck_protocol::ComputeHostPolicy::default();
@@ -5160,5 +5372,59 @@ mod tests {
             .any(|p| p["id"] == pid && p["name"] == "SpecFlow Sandbox"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_outgoing_message_includes_canonical_id_and_reply_hint_and_extract_aliases() {
+        let same_proj = format_outgoing_message(
+            false,
+            Some("DC Claude A"),
+            Some("worker"),
+            Some("panascais-data-cente-1-cccd840b"),
+            Some("proj-1"),
+            Some("proj-1"),
+            "Check the router",
+        );
+        assert_eq!(
+            same_proj,
+            "[From DC Claude A (worker, id=panascais-data-cente-1-cccd840b)]: Check the router\n\n[Reply via MetroDeck MCP `send_message` with target=\"panascais-data-cente-1-cccd840b\"]"
+        );
+
+        let cross_proj = format_outgoing_message(
+            false,
+            Some("Global Orch"),
+            Some("global_orchestrator"),
+            Some("orch-global-1"),
+            Some("proj-alpha"),
+            Some("proj-beta"),
+            "Status update?",
+        );
+        assert!(cross_proj.contains("id=orch-global-1, project=proj-alpha"));
+        assert!(cross_proj.contains("target=\"orch-global-1\" and project_id=\"proj-alpha\""));
+
+        let verbatim = format_outgoing_message(
+            true,
+            Some("DC Claude A"),
+            Some("worker"),
+            Some("panascais-data-cente-1-cccd840b"),
+            Some("proj-1"),
+            Some("proj-1"),
+            "raw text",
+        );
+        assert_eq!(verbatim, "raw text");
+
+        assert_eq!(
+            extract_target_arg(&json!({ "target_entity_id": "agt-123" })),
+            "agt-123"
+        );
+        assert_eq!(
+            extract_target_arg(&json!({ "recipient": "agt-456" })),
+            "agt-456"
+        );
+        assert_eq!(
+            extract_target_arg(&json!({ "to_session": "agt-789" })),
+            "agt-789"
+        );
+        assert_eq!(extract_message_arg(&json!({ "text": "hello back" })), "hello back");
     }
 }

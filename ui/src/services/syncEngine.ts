@@ -18,7 +18,13 @@ import {
   resolveInitialCursor,
   switchServerCursor,
 } from '@/utils/syncCursor';
-import { filterFreshSyncEvents } from '@/utils/syncReconcile';
+import {
+  demoteInFlightToAmbiguous,
+  filterDeliverableOutboxEntries,
+  filterFreshSyncEvents,
+  hasActiveServerAmbiguousOutbox,
+  reconcileUnacknowledgedInFlight,
+} from '@/utils/syncReconcile';
 
 export interface SyncStateMeta {
   authExpired: boolean;
@@ -108,6 +114,15 @@ export class DurableSyncEngine {
   private api: AeApiClient;
   private outbox: OutboxEntry[] = [];
   private recentAcks: CommandAck[] = [];
+
+  /**
+   * Callers waiting for a specific command's ack.
+   *
+   * The outbox deliberately returns before the network round trip, so a caller that needs the
+   * server's actual answer — delivered, or parked in the agent's queue — has no way to get it.
+   * This is that way, without making the send path itself blocking.
+   */
+  private ackWaiters = new Map<string, Array<(ack: CommandAck) => void>>();
   private lastSeenSeq = 0;
   private activeServerKey = '';
   private seqByServer: Record<string, number> = {};
@@ -159,7 +174,8 @@ export class DurableSyncEngine {
   }
 
   private hasAmbiguousOutbox(): boolean {
-    return this.outbox.some((e) => e.status === 'ambiguous_retry');
+    const active = this.activeServerKey || normalizeSyncServerKey(this.cb.getServerUrl());
+    return hasActiveServerAmbiguousOutbox(this.outbox, active);
   }
 
   private setState(next: SyncConnectionState, reconnectInSec?: number) {
@@ -389,7 +405,10 @@ export class DurableSyncEngine {
     this.needsReconnectOnVisible = false;
     this.stopSse();
 
-    // Abort any stalled in-flight /api/v1/sync call so reconnect can NEVER be blocked
+    // Abort any stalled in-flight /api/v1/sync call so reconnect can NEVER be blocked.
+    // Demote any in_flight entries back to ambiguous_retry BEFORE starting the new sync
+    // pass — the aborted sync's catch block exits early on epoch mismatch, so without this
+    // those entries would remain stranded in `in_flight` and be skipped by every flush!
     if (this.syncing) {
       this.syncEpoch += 1;
       this.syncAbort?.abort();
@@ -397,6 +416,13 @@ export class DurableSyncEngine {
       this.syncing = false;
       this.syncStartedAt = 0;
       this.syncPendingAfterCurrent = false;
+      const demoted = demoteInFlightToAmbiguous(this.outbox);
+      if (demoted.length > 0) {
+        for (const item of demoted) {
+          await durableStorage.upsertOutboxEntry(item).catch(() => {});
+        }
+        this.emitSnapshot();
+      }
     }
 
     if (this.isOfflineNow()) {
@@ -518,6 +544,40 @@ export class DurableSyncEngine {
     return entry;
   }
 
+  /**
+   * The server's answer for one command, or `null` if it does not arrive in time.
+   *
+   * `null` means *unknown*, never "failed" — the command is still in the durable outbox and will
+   * be replayed. Callers must keep whatever local copy they are showing.
+   */
+  async waitForAck(commandId: string, timeoutMs = 8_000): Promise<CommandAck | null> {
+    // It may already have landed: a fast daemon can ack before the caller gets here.
+    const existing = this.recentAcks.find((a) => a.command_id === commandId);
+    if (existing) return existing;
+
+    return await new Promise<CommandAck | null>((resolve) => {
+      let settled = false;
+      const finish = (ack: CommandAck | null) => {
+        if (settled) return;
+        settled = true;
+        const waiters = this.ackWaiters.get(commandId);
+        if (waiters) {
+          const next = waiters.filter((w) => w !== onAck);
+          if (next.length > 0) this.ackWaiters.set(commandId, next);
+          else this.ackWaiters.delete(commandId);
+        }
+        resolve(ack);
+      };
+      const onAck = (ack: CommandAck) => finish(ack);
+
+      const waiters = this.ackWaiters.get(commandId) ?? [];
+      waiters.push(onAck);
+      this.ackWaiters.set(commandId, waiters);
+
+      setTimeout(() => finish(null), Math.max(0, timeoutMs));
+    });
+  }
+
   async cancelQueuedCommand(commandId: string): Promise<boolean> {
     const entry = this.outbox.find((e) => e.command.command_id === commandId);
     if (!entry || entry.status !== 'queued') {
@@ -525,6 +585,31 @@ export class DurableSyncEngine {
     }
     await durableStorage.removeOutboxCommands([commandId]);
     this.outbox = this.outbox.filter((e) => e.command.command_id !== commandId);
+    this.emitSnapshot();
+    return true;
+  }
+
+  /**
+   * Explicitly removes an outbox entry of ANY status (`queued`, `ambiguous_retry`,
+   * `in_flight`, or `failed`) — e.g. when the user discards a stranded entry recorded
+   * against a different server origin or clears an unverified `ambiguous_retry` entry.
+   */
+  async discardOutboxCommand(commandId: string): Promise<boolean> {
+    const exists = this.outbox.some((e) => e.command.command_id === commandId);
+    if (!exists) {
+      return false;
+    }
+    await durableStorage.removeOutboxCommands([commandId]);
+    this.outbox = this.outbox.filter((e) => e.command.command_id !== commandId);
+    if (this.state === 'ambiguous_retry' && !this.hasAmbiguousOutbox()) {
+      if (this.sseAbort) {
+        this.setState('live_sse');
+      } else if (this.isOfflineNow()) {
+        this.setState('offline');
+      } else {
+        this.setState('reconnecting');
+      }
+    }
     this.emitSnapshot();
     return true;
   }
@@ -570,11 +655,8 @@ export class DurableSyncEngine {
     durableStorage.setActiveServerKey(this.cb.getServerUrl());
     const activeOrigin = this.activeServerKey;
 
-    const deliverable = this.outbox.filter(
-      (e) =>
-        (e.status === 'queued' || e.status === 'ambiguous_retry') &&
-        (!e.serverOrigin || !activeOrigin || e.serverOrigin === activeOrigin)
-    );
+    const deliverable = filterDeliverableOutboxEntries(this.outbox, activeOrigin);
+    const sentCommandIds = new Set(deliverable.map((d) => d.command.command_id));
 
     const nowIso = new Date().toISOString();
     const collectedEvents: ServerEvent[] = [];
@@ -630,9 +712,25 @@ export class DurableSyncEngine {
             await durableStorage.removeOutboxCommands(toRemove).catch(() => {});
           }
 
+          for (const ack of resp.acks) {
+            const waiters = this.ackWaiters.get(ack.command_id);
+            if (waiters) {
+              this.ackWaiters.delete(ack.command_id);
+              for (const resolve of waiters) resolve(ack);
+            }
+          }
+
           this.recentAcks = [...[...resp.acks].reverse(), ...this.recentAcks].slice(0, 20);
           await durableStorage.saveRecentAcks(this.recentAcks).catch(() => {});
           collectedAcks.push(...resp.acks);
+        }
+
+        if (sentCommandIds.size > 0) {
+          const unacked = reconcileUnacknowledgedInFlight(this.outbox, sentCommandIds);
+          sentCommandIds.clear();
+          for (const item of unacked) {
+            await durableStorage.upsertOutboxEntry(item).catch(() => {});
+          }
         }
 
         const maxEvSeq =
@@ -729,13 +827,10 @@ export class DurableSyncEngine {
           ? err.message
           : String(err);
       // Mid-flight failure: mark in_flight entries as ambiguous_retry (NEVER discard!)
-      let hasAmbiguous = false;
-      for (const item of this.outbox) {
-        if (item.status === 'in_flight') {
-          item.status = 'ambiguous_retry';
-          hasAmbiguous = true;
-          await durableStorage.upsertOutboxEntry(item).catch(() => {});
-        }
+      const demoted = demoteInFlightToAmbiguous(this.outbox);
+      const hasAmbiguous = demoted.length > 0;
+      for (const item of demoted) {
+        await durableStorage.upsertOutboxEntry(item).catch(() => {});
       }
       this.stopSse();
       this.emitSnapshot();

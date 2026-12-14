@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
+import { useCollabStore } from '@/stores/collab';
 import { useSettingsStore } from '@/stores/settings';
 import { isTauriRuntime } from '@/services/tauriBridge';
 import AeSyncBanner from './AeSyncBanner.vue';
@@ -11,6 +12,7 @@ import AeProjectTabsBar from './AeProjectTabsBar.vue';
 
 const router = useRouter();
 const app = useAppStore();
+const collab = useCollabStore();
 const settings = useSettingsStore();
 const accountPopoverOpen = ref(false);
 
@@ -44,6 +46,20 @@ const accountBadgeText = computed(() => {
     return raw.length > 18 ? `${raw.slice(0, 17)}…` : raw;
   }
   return 'Sign In';
+});
+
+const collabDeviceCount = computed(() => collab.collabDeviceSummary.totalCount);
+const showCollabCount = computed(
+  () => collab.connectionState === 'connected' && collabDeviceCount.value > 0
+);
+const accountPillTitle = computed(() => {
+  if (showCollabCount.value) {
+    const n = collabDeviceCount.value;
+    return n === 1
+      ? 'Account · 1 collab device connected'
+      : `Account · ${n} signed-in collab devices connected`;
+  }
+  return 'Account, login method & storage details';
 });
 
 const inTauri = isTauriRuntime();
@@ -255,11 +271,19 @@ async function handleDragMouseDown(e: MouseEvent) {
           'account-pill--open': accountPopoverOpen,
         }"
         :aria-expanded="accountPopoverOpen"
-        title="Account, login method & storage details"
+        :title="accountPillTitle"
         @click="accountPopoverOpen = !accountPopoverOpen"
       >
         <span class="account-pill__dot" aria-hidden="true" />
         <span>{{ accountBadgeText }}</span>
+        <span
+          v-if="showCollabCount"
+          class="account-pill__collab-count mono"
+          :class="{ 'account-pill__collab-count--multi': collabDeviceCount > 1 }"
+          data-testid="account-collab-count"
+        >
+          {{ collabDeviceCount }}
+        </span>
       </button>
 
       <AeAccountPopover
@@ -699,6 +723,28 @@ async function handleDragMouseDown(e: MouseEvent) {
 
 .account-pill--signed-in .account-pill__dot {
   background: var(--ae-emerald-fg, #34d399);
+}
+
+.account-pill__collab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4.5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--ae-text-secondary);
+  background: var(--ae-bg-sunken, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.account-pill__collab-count--multi {
+  color: var(--ae-emerald-fg, #34d399);
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.38);
 }
 
 @media (max-width: 680px) {

@@ -195,14 +195,20 @@ export interface OutboxQueueTrayVisibilityInput {
   isDisconnected: boolean;
   isSyncing: boolean;
   nowMs: number;
+  isStranded?: boolean;
 }
 
 /**
  * Decides whether a durable outbox prompt entry should appear in the docked Queue Tray.
  * Keeps offline/retrying prompts visible steadily while `syncing`/`in_flight` (preventing
  * mobile strobe flicker on reconnect retries) without flashing healthy instant online sends.
+ * Also surfaces stranded entries recorded against a different server origin so the user can
+ * see why they are not flushing and explicitly discard them.
  */
 export function shouldShowOutboxEntryInQueueTray(input: OutboxQueueTrayVisibilityInput): boolean {
+  if (input.isStranded) {
+    return true;
+  }
   if (input.status === 'failed' || input.status === 'ambiguous_retry') {
     return true;
   }
@@ -221,4 +227,106 @@ export function shouldShowOutboxEntryInQueueTray(input: OutboxQueueTrayVisibilit
     }
   }
   return false;
+}
+
+export interface OutboxEntryLike {
+  command: { command_id: string };
+  status: 'queued' | 'in_flight' | 'ambiguous_retry' | 'failed';
+  serverOrigin?: string;
+  lastError?: string;
+}
+
+function normalizeOutboxOrigin(url?: string | null): string {
+  return (url ?? '').trim().replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * Returns true when an outbox entry is bound to a specific server origin that differs
+ * from the currently active server URL. Stranded entries are intentionally NOT auto-re-homed
+ * onto the active server (replaying an agent command on the wrong daemon is unsafe); instead
+ * they are surfaced to the user with an explicit discard action.
+ */
+export function isOutboxEntryStranded(
+  entry: Pick<OutboxEntryLike, 'serverOrigin'>,
+  activeServerUrl?: string | null
+): boolean {
+  const entryOrigin = normalizeOutboxOrigin(entry.serverOrigin);
+  const activeOrigin = normalizeOutboxOrigin(activeServerUrl);
+  if (!entryOrigin || !activeOrigin) {
+    return false;
+  }
+  return entryOrigin !== activeOrigin;
+}
+
+export function formatOutboxOriginHost(origin?: string | null): string {
+  const clean = (origin ?? '').trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  return clean.replace(/^https?:\/\//i, '');
+}
+
+/**
+ * Selects the outbox entries eligible to flush to `activeServerUrl`.
+ * Never includes entries recorded against a different server origin.
+ */
+export function filterDeliverableOutboxEntries<T extends OutboxEntryLike>(
+  outbox: readonly T[],
+  activeServerUrl?: string | null
+): T[] {
+  return outbox.filter(
+    (e) =>
+      (e.status === 'queued' || e.status === 'ambiguous_retry') &&
+      !isOutboxEntryStranded(e, activeServerUrl)
+  );
+}
+
+/**
+ * Returns true when any `ambiguous_retry` entry belongs to the active server.
+ * Stranded entries from a different server must not lock the active connection into
+ * the `ambiguous_retry` / "Verifying" state.
+ */
+export function hasActiveServerAmbiguousOutbox<T extends OutboxEntryLike>(
+  outbox: readonly T[],
+  activeServerUrl?: string | null
+): boolean {
+  return outbox.some(
+    (e) => e.status === 'ambiguous_retry' && !isOutboxEntryStranded(e, activeServerUrl)
+  );
+}
+
+/**
+ * Transitions any `in_flight` entries back to `ambiguous_retry` (e.g. after an aborted
+ * `forceReconnectNow` or mid-flight network error) so the next flush can safely retry them
+ * with their original idempotency key instead of stranding them in `in_flight`.
+ */
+export function demoteInFlightToAmbiguous<T extends OutboxEntryLike>(outbox: T[]): T[] {
+  const demoted: T[] = [];
+  for (const item of outbox) {
+    if (item.status === 'in_flight') {
+      item.status = 'ambiguous_retry';
+      demoted.push(item);
+    }
+  }
+  return demoted;
+}
+
+/**
+ * After `/api/v1/sync` returns HTTP 200 and processes `resp.acks`, any sent command still
+ * marked `in_flight` was omitted from `resp.acks`. Demote it to `ambiguous_retry` with a
+ * diagnostic note instead of leaving it permanently stuck in `in_flight`.
+ */
+export function reconcileUnacknowledgedInFlight<T extends OutboxEntryLike>(
+  outbox: T[],
+  sentCommandIds: ReadonlySet<string>
+): T[] {
+  if (sentCommandIds.size === 0) return [];
+  const unacked: T[] = [];
+  for (const item of outbox) {
+    if (item.status === 'in_flight' && sentCommandIds.has(item.command.command_id)) {
+      item.status = 'ambiguous_retry';
+      item.lastError =
+        item.lastError || 'Server response did not acknowledge this command — retrying safely';
+      unacked.push(item);
+    }
+  }
+  return unacked;
 }

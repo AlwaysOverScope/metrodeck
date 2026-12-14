@@ -245,6 +245,18 @@ pub fn inspect_schema_info(conn: &Connection) -> StoreResult<StoreSchemaInfo> {
     })
 }
 
+/// Baseline schema.
+///
+/// One convention to know before writing a query against it: **enum columns hold their JSON
+/// encoding, quotes included.** `projects.status` is the string `"active"` — six characters, two
+/// of them quotes — because it is written with `serde_json::to_string(&status)`, while a plain
+/// `String` column like `projects.category` holds bare `contract`. The same applies to
+/// `entities.status`, `tasks.status`, `tasks.priority` and `approvals.status`.
+///
+/// So `WHERE status = 'active'` matches nothing and reports no error. Every comparison in this
+/// crate therefore binds `serde_json::to_string(&Enum)` rather than a literal, and any new one
+/// must do the same. The alternative — storing bare values — would mean a migration rewriting
+/// every such column, which buys little beyond readable ad-hoc queries.
 fn migrate_v1_baseline(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(
         "

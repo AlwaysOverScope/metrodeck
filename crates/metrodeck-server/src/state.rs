@@ -156,6 +156,13 @@ pub struct AppState {
     pub collab: Arc<crate::collab::CollabHub>,
     /// Hot-startable authenticated peer listener manager for Desktop Local Hosting over LAN/Tailscale.
     pub peer_listener: Arc<crate::peer_listener::PeerListenerManager>,
+    /// Consecutive idle observations per agent, used by the prompt queue supervisor to tell a
+    /// finished turn from the status flap at the end of one.
+    ///
+    /// Scoped to the daemon rather than held in a `static`, because each pass garbage-collects
+    /// streaks for agents missing from `store`: two states sharing one global would have every
+    /// pass wipe the other's agents, and the supervisor would never reach its settle threshold.
+    pub queue_idle_streaks: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
 }
 
 fn generate_random_32_bytes() -> [u8; 32] {
@@ -264,6 +271,7 @@ impl AppState {
         seed_builtin_orchestrator_tools(&store);
         seed_builtin_invoice_tools(&store);
         let app = Self {
+            queue_idle_streaks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             config,
             store,
             hosts,
@@ -337,6 +345,10 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             if let Some(ext_id) = tool.metadata.get("extension_id") {
                 if let Ok(ext) = self.store.get_extension(ext_id) {
                     let temp_state = AppState {
+                        // Short-lived and never swept by the queue supervisor, so an empty map.
+                        queue_idle_streaks: Arc::new(std::sync::Mutex::new(
+                            std::collections::HashMap::new(),
+                        )),
                         config: self.config.clone(),
                         store: self.store.clone(),
                         hosts: self.hosts.clone(),
@@ -393,6 +405,8 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
         let project_id = req_project_id.or(arg_project_id);
 
         let temp_state = AppState {
+            // Short-lived and never swept by the queue supervisor, so an empty map.
+            queue_idle_streaks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             config: self.config.clone(),
             store: self.store.clone(),
             hosts: self.hosts.clone(),

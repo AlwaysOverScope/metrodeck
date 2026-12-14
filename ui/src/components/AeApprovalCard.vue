@@ -263,7 +263,7 @@ const computeAccessTier = computed(() =>
   pickString(previewObj.value.access_tier, onApproveRec.value.access_tier, 'isolated_build')
 );
 const computeInfraName = computed(() =>
-  pickString(previewObj.value.infra_name, previewObj.value.infra_id, props.item.target, 'Compute Catalog')
+  pickString(previewObj.value.infra_name, previewObj.value.infra_id, props.item.target, 'Operator Fleet Catalog')
 );
 const computeIsolation = computed(() =>
   pickString(previewObj.value.isolation, onApproveRec.value.isolation, 'auto')
