@@ -1665,6 +1665,7 @@ pub async fn assign_task_worker(
                 from_orchestrator_id: caller_agent_id.map(String::from),
                 note_path: Some(task_snapshot.spec_path.clone()),
                 allow_orchestrator_target: false,
+                mode: Default::default(),
             },
         )
         .await?;

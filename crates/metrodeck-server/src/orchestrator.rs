@@ -45,6 +45,44 @@ pub struct OrchestratorSessionSummary {
     pub recent_preview: Option<String>,
 }
 
+/// Controls how `send_message` / `orchestrator_send_to_session` delivers a message when the
+/// target session is busy or waiting on user input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeliveryMode {
+    /// Polite delivery (default): deliver immediately if the target session is idle with no
+    /// pending queue, or append to its daemon-owned FIFO prompt queue to wait until idle
+    /// without interrupting in-flight work or active input dialogs.
+    #[default]
+    Queue,
+    /// Force-send immediately: interrupt/cancel any in-flight turn if the target session is busy
+    /// and deliver this message right away to steer/redirect the session.
+    Steer,
+}
+
+impl MessageDeliveryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Steer => "steer",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "queue" | "queued" | "wait" | "wait_until_idle" | "wait-until-idle" => {
+                Ok(Self::Queue)
+            }
+            "steer" | "force" | "force_send" | "force-send" | "immediate" | "interrupt" => {
+                Ok(Self::Steer)
+            }
+            other => Err(format!(
+                "invalid mode '{other}': expected 'queue' (wait until idle if busy) or 'steer' (force-send immediately)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrchestratorSendRequest {
     /// Target session `entity_id`, `name`, or `clawtree_session` (case-insensitive substring match supported).
@@ -60,6 +98,10 @@ pub struct OrchestratorSendRequest {
     /// Allow routing to an orchestrator session (default false to prevent self-loops).
     #[serde(default)]
     pub allow_orchestrator_target: bool,
+    /// Delivery mode: `"queue"` (default — send immediately if idle, otherwise queue until idle)
+    /// or `"steer"` (force-send immediately, interrupting any active turn).
+    #[serde(default)]
+    pub mode: MessageDeliveryMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,7 +433,7 @@ pub fn build_orchestrator_bootstrap_prompt(
         project.id
     ));
     lines.push(format!(
-        "3. Feed/type a prompt directly into a session (Clawtree-style live tmux delivery): MCP tool `send_message` (or `curl -s -X POST {base}/api/v1/projects/{}/orchestrator/send -H 'Content-Type: application/json' -d '{{\"target\":\"<name_or_id>\",\"prompt\":\"<actionable prompt>\"}}'`)",
+        "3. Feed/type a prompt into a session: MCP tool `send_message` (supports `mode: \"queue\"` [default — waits until idle if busy] or `mode: \"steer\"` [force-send immediately, interrupting any in-flight turn]; REST: `curl -s -X POST {base}/api/v1/projects/{}/orchestrator/send -H 'Content-Type: application/json' -d '{{\"target\":\"<name_or_id>\",\"prompt\":\"<actionable prompt>\",\"mode\":\"queue\"}}'`)",
         project.id
     ));
     lines.push(format!(
@@ -641,11 +683,15 @@ pub async fn orchestrator_send_to_session(
 
     let mut metadata = std::collections::BTreeMap::new();
     metadata.insert("routed_by".into(), "project_orchestrator".into());
+    metadata.insert("delivery_mode".into(), req.mode.as_str().into());
+    if req.mode == MessageDeliveryMode::Steer {
+        metadata.insert("immediate".into(), "true".into());
+    }
     if let Some(ref orch_id) = req.from_orchestrator_id {
         metadata.insert("orchestrator_entity_id".into(), orch_id.clone());
     }
 
-    // Deliver directly into target's live tmux / lock-ai session via unified prompt engine
+    // Deliver into target's live tmux / ACP / lock-ai session via unified prompt engine
     let (delivery, seq) = engine::prompt_agent(
         state,
         &target.entity_id,
@@ -657,6 +703,20 @@ pub async fn orchestrator_send_to_session(
     )
     .await?;
 
+    let delivery_outcome = if delivery.get("queued").and_then(|v| v.as_bool()) == Some(true) {
+        "queued"
+    } else if delivery.get("deduplicated").and_then(|v| v.as_bool()) == Some(true) {
+        "deduplicated"
+    } else if delivery
+        .get("interrupted_active_turn")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        "steered"
+    } else {
+        "sent"
+    };
+
     let tmux_name = tmux_session_name(&target.entity_id, None);
     let routed_payload = json!({
         "project_id": project_id,
@@ -666,6 +726,8 @@ pub async fn orchestrator_send_to_session(
         "target_name": target.name,
         "target_runtime": runtime_label(&target.runtime),
         "tmux_session": tmux_name,
+        "mode": req.mode.as_str(),
+        "delivery_outcome": delivery_outcome,
         "prompt": req.prompt,
         "delivery": delivery,
     });
@@ -944,6 +1006,26 @@ mod tests {
         assert!(is_orchestrator_role("Orchestrator"));
         assert!(is_orchestrator_role("project-orchestrator"));
         assert!(!is_orchestrator_role("worker"));
+    }
+
+    #[test]
+    fn message_delivery_mode_parses_steer_and_queue_aliases_and_rejects_unknown() {
+        assert_eq!(MessageDeliveryMode::default(), MessageDeliveryMode::Queue);
+        for raw in ["", "queue", "Queue", "queued", "wait", "wait_until_idle"] {
+            assert_eq!(
+                MessageDeliveryMode::parse(raw).unwrap(),
+                MessageDeliveryMode::Queue,
+                "failed for {raw}"
+            );
+        }
+        for raw in ["steer", "STEER", "force", "force_send", "force-send", "immediate", "interrupt"] {
+            assert_eq!(
+                MessageDeliveryMode::parse(raw).unwrap(),
+                MessageDeliveryMode::Steer,
+                "failed for {raw}"
+            );
+        }
+        assert!(MessageDeliveryMode::parse("invalid_mode").is_err());
     }
 
     #[tokio::test]
