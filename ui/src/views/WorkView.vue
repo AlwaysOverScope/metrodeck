@@ -57,6 +57,7 @@ import {
   shouldFlushDraftValue,
 } from '@/utils/chatDraftGate';
 import { resizeTextareaToContent } from '@/utils/composerResize';
+import { describeAgentIdRefs } from '@/utils/agentIdRefs';
 import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
 import { resolveSendNowTarget } from '@/utils/sendNowTarget';
@@ -7440,6 +7441,21 @@ async function sendPrompt(immediate = false) {
   }
 }
 
+/**
+ * What the agent_ids in the current draft point at, shown under the composer before sending.
+ *
+ * A pasted id is correct and unreadable, and a *wrong* one is indistinguishable from a right one
+ * until an agent acts on it. Resolving it here is the last point where that is cheap to catch.
+ */
+const draftAgentIdHints = computed(() =>
+  describeAgentIdRefs(promptText.value, (id) => {
+    const s = app.agents.find((a) => a.entity_id === id);
+    const name = s?.name?.trim();
+    if (!s || !name) return null;
+    return { name, runtime: String(s.runtime ?? ''), status: String(s.status ?? '') };
+  })
+);
+
 function projectTabStatus(projectId: string): ClawtreeStatus | null {
   const projAgents = app.agents.filter((a) => a.project_id === projectId);
   if (projAgents.length === 0) return null;
@@ -12343,6 +12359,24 @@ async function quickApproveSessionReview(approvalId: string) {
               @change="onImageFilePicked"
             />
 
+            <div v-if="draftAgentIdHints.length" class="t3-composer-idhints">
+              <span
+                v-for="h in draftAgentIdHints"
+                :key="h.id"
+                class="t3-composer-idhint"
+                :class="{ 't3-composer-idhint--unknown': !h.resolved }"
+                :title="h.id"
+              >
+                <template v-if="h.resolved">
+                  {{ h.resolved.name }}
+                  <span class="t3-composer-idhint__meta"
+                    >{{ h.resolved.runtime }} &middot; {{ h.resolved.status }}</span
+                  >
+                </template>
+                <template v-else>{{ h.id }} &mdash; not a known session</template>
+              </span>
+            </div>
+
             <div class="t3-composer-bar">
               <div class="t3-composer-bar__left">
                 <button
@@ -16810,6 +16844,42 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .t3-composer-textarea::placeholder {
   color: var(--ae-text-muted);
+}
+
+/* Who the ids in the current draft point at — the last cheap place to catch a wrong address. */
+.t3-composer-idhints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 4px 0;
+}
+
+.t3-composer-idhint {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  cursor: help;
+}
+
+.t3-composer-idhint__meta {
+  font-family: var(--ae-font-mono);
+  font-size: 10px;
+  font-weight: 400;
+  opacity: 0.75;
+}
+
+/* Unresolved reads as a caution, not an error: it may simply be an id-shaped word. */
+.t3-composer-idhint--unknown {
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+  font-family: var(--ae-font-mono);
+  font-weight: 400;
 }
 
 .t3-composer-bar {

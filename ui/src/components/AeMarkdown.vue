@@ -6,6 +6,12 @@ import { openEditorUri } from '@/services/tauriBridge';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import {
+  AGENT_ID_CLASS,
+  AGENT_ID_RESOLVED_CLASS,
+  agentIdFromElement,
+  markAgentIdCandidates,
+} from '@/utils/agentIdRefs';
+import {
   buildEditorFileUri,
   fileChipActionTooltip,
   getFileOpenEditorMeta,
@@ -296,6 +302,10 @@ function renderInline(line: string): string {
     /\u0000CODE(\d+)\u0000/g,
     (i) => codeSpans[i] ?? ''
   );
+  // Last, so every tag this function emits already exists and ids sitting inside an attribute
+  // (a worktree path in a file chip, say) are skipped rather than rewritten. Records the id only;
+  // the session's name is filled in afterwards, because this output is cached by source text.
+  out = markAgentIdCandidates(out);
   return out;
 }
 
@@ -688,7 +698,49 @@ function renderMarkdownSource(src: string): string {
   return html.join('');
 }
 
+/**
+ * Fill in session names over the id markers the renderer left behind.
+ *
+ * Separate from rendering on purpose: `renderMarkdownSource` is cached by source text and shared
+ * across every message, so a name baked into that HTML would outlive any rename. The marker
+ * carries only `data-agent-id`, and this pass reads the current session list each time.
+ *
+ * An id that resolves to nothing is left as literal text. The pattern matches a *candidate* —
+ * `fix-abcd1234` satisfies it too — so in a transcript an unrecognised token is far more likely to
+ * be ordinary prose than a broken reference, and dressing it up as one would invent a problem.
+ */
+function nameAgentIdRefs() {
+  const root = rootEl.value;
+  if (!root) return;
+  for (const el of root.querySelectorAll(`span.${AGENT_ID_CLASS}`)) {
+    const id = agentIdFromElement(el);
+    if (!id) continue;
+    const session = app.agents.find((a) => a.entity_id === id);
+    const name = session?.name?.trim();
+    if (!session || !name) continue;
+    el.textContent = name;
+    // The id stays reachable: it is still in `data-agent-id`, and the tooltip spells it out so a
+    // reader can check which session this actually is before acting on it.
+    el.setAttribute('title', `${name} — ${id} (${session.runtime}, ${session.status})`);
+    el.classList.add(AGENT_ID_RESOLVED_CLASS);
+  }
+}
+
+onMounted(() => {
+  void nextTick(nameAgentIdRefs);
+});
+
+// Re-run on re-render (the markup comes back undecorated from the cache) and on any rename or
+// status change, so a stale name is never left on screen.
+watch(
+  () => app.agents.map((a) => `${a.entity_id}:${a.name}:${a.status}`).join('|'),
+  () => {
+    void nextTick(nameAgentIdRefs);
+  }
+);
+
 watch(segments, () => {
+  void nextTick(nameAgentIdRefs);
   void nextTick(updateTableOverflowFlags);
 });
 </script>
@@ -841,6 +893,25 @@ watch(segments, () => {
 
 .ae-md :deep(.md-list:last-child) {
   margin-bottom: 0;
+}
+
+/*
+ * An agent_id that resolved to a session: shown as the session's name.
+ *
+ * Only the resolved state is styled. An unresolved marker keeps the raw id and must look exactly
+ * like the prose around it, because the pattern matches candidates and a false positive should
+ * leave no trace.
+ */
+.ae-md :deep(.md-agent-id--resolved) {
+  font-weight: 500;
+  padding: 0.02em 0.26em;
+  border-radius: 4px;
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  cursor: help;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  overflow-wrap: anywhere;
 }
 
 .ae-md :deep(.md-inline-code) {
