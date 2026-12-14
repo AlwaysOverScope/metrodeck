@@ -26,6 +26,7 @@ import {
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
 import { queueTrayHint } from '@/utils/queueHint';
+import { backgroundPillLabel, splitBackgroundActivity } from '@/utils/backgroundActivity';
 import { promptBubbleStatus, sendProgress } from '@/utils/sendProgress';
 import { transcriptHasCommand } from '@/utils/promptIdentity';
 import {
@@ -6075,6 +6076,19 @@ async function respondLiveInteractivePrompt(choice: 'allow_once' | 'allow_always
 }
 
 // --- Background Shells & Subagents Panel ---
+/**
+ * Background work split into what the session is still waiting on and what has finished.
+ *
+ * The pill used to print `subagents.length`, which counted every subagent seen this turn — so one
+ * agent still working alongside four finished ones advertised five.
+ */
+const activeBgSplit = computed(() =>
+  splitBackgroundActivity(activeBgActivity.value.subagents, activeBgActivity.value.shells)
+);
+
+/** Finished subagents are collapsed behind a disclosure in the panel rather than dropped. */
+const showCompletedSubagents = ref(false);
+
 const showBgPanel = ref(false);
 const bgLoading = ref(false);
 const bgInputTargetId = ref<string | null>(null);
@@ -10857,17 +10871,7 @@ async function quickApproveSessionReview(approvalId: string) {
             @click="toggleBgPanel"
           >
             <span class="stage-bg-pill__dot" aria-hidden="true" />
-            <span class="mono">
-              <template v-if="activeBgActivity.subagents.length > 0 && activeBgActivity.shells.length > 0">
-                {{ activeBgActivity.subagents.length }} sub · {{ activeBgActivity.shells.length }} bg
-              </template>
-              <template v-else-if="activeBgActivity.subagents.length > 0">
-                {{ activeBgActivity.subagents.length }} {{ activeBgActivity.subagents.length === 1 ? 'subagent' : 'subagents' }}
-              </template>
-              <template v-else>
-                {{ activeBgActivity.shells.length }} bg {{ activeBgActivity.shells.length === 1 ? 'task' : 'tasks' }}
-              </template>
-            </span>
+            <span class="mono">{{ backgroundPillLabel(activeBgSplit) }}</span>
           </button>
 
           <!-- Desktop: ACP badge (for ACP sessions) OR 2-button Chat | Tmux switch -->
@@ -11292,7 +11296,8 @@ async function quickApproveSessionReview(approvalId: string) {
           <span class="bg-panel__title">
             Background Activity
             <span class="mono muted">
-              ({{ activeBgActivity.shells.length }} shells · {{ activeBgActivity.subagents.length }} subagents)
+              ({{ activeBgSplit.activeShells.length }} shells ·
+              {{ activeBgSplit.activeSubagents.length }} subagents)
             </span>
           </span>
           <div class="bg-panel__head-actions">
@@ -11378,14 +11383,14 @@ async function quickApproveSessionReview(approvalId: string) {
             </div>
           </div>
 
-          <div v-if="activeBgActivity.subagents.length > 0" class="bg-panel__section">
+          <div
+            v-if="activeBgSplit.activeSubagents.length > 0 || activeBgSplit.completedSubagents.length > 0"
+            class="bg-panel__section"
+          >
             <div class="bg-panel__subhead mono">SUBAGENTS</div>
-            <div v-for="sa in activeBgActivity.subagents" :key="sa.id" class="bg-item">
+            <div v-for="sa in activeBgSplit.activeSubagents" :key="sa.id" class="bg-item">
               <div class="bg-item__row">
-                <span
-                  class="sdot"
-                  :class="sa.status === 'working' || sa.status === 'running' ? 'sdot--violet sdot--pulse' : 'sdot--idle'"
-                />
+                <span class="sdot sdot--violet sdot--pulse" />
                 <span class="bg-item__name">{{ sa.name }}</span>
                 <span v-if="sa.kind" class="bg-item__tag mono">{{ sa.kind }}</span>
                 <span class="bg-item__meta mono">{{ sa.status || 'active' }}</span>
@@ -11407,6 +11412,71 @@ async function quickApproveSessionReview(approvalId: string) {
                 </button>
               </div>
               <div v-if="sa.summary" class="bg-item__summary">{{ sa.summary }}</div>
+            </div>
+
+            <div
+              v-if="activeBgSplit.activeSubagents.length === 0"
+              class="bg-panel__none mono"
+            >
+              None still running
+            </div>
+
+            <!--
+              Finished subagents, folded away rather than deleted: they are not work the session
+              is waiting on, so they must not be counted, but which agents ran is worth keeping.
+            -->
+            <div v-if="activeBgSplit.completedSubagents.length > 0" class="bg-panel__done">
+              <button
+                type="button"
+                class="bg-panel__done-toggle mono"
+                :aria-expanded="showCompletedSubagents"
+                @click="showCompletedSubagents = !showCompletedSubagents"
+              >
+                <svg
+                  class="bg-panel__done-chevron"
+                  :class="{ 'bg-panel__done-chevron--open': showCompletedSubagents }"
+                  viewBox="0 0 16 16"
+                  width="11"
+                  height="11"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M6 4l4 4-4 4"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <span>
+                  Completed ({{ activeBgSplit.completedSubagents.length }})
+                </span>
+              </button>
+
+              <div v-if="showCompletedSubagents" class="bg-panel__done-list">
+                <div
+                  v-for="sa in activeBgSplit.completedSubagents"
+                  :key="sa.id"
+                  class="bg-item bg-item--done"
+                >
+                  <div class="bg-item__row">
+                    <span class="sdot sdot--idle" />
+                    <span class="bg-item__name">{{ sa.name }}</span>
+                    <span v-if="sa.kind" class="bg-item__tag mono">{{ sa.kind }}</span>
+                    <span class="bg-item__meta mono">done</span>
+                    <button
+                      v-if="isKnownChildSession(sa.id)"
+                      type="button"
+                      class="ae-btn ae-btn--ghost ae-btn--xs"
+                      @click="openSubagentSession(sa.id)"
+                    >
+                      Open
+                    </button>
+                  </div>
+                  <div v-if="sa.summary" class="bg-item__summary">{{ sa.summary }}</div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -17905,6 +17975,67 @@ async function quickApproveSessionReview(approvalId: string) {
   font-weight: 700;
   letter-spacing: 0.05em;
   color: var(--ae-text-muted);
+}
+
+/* "None still running", shown when every subagent this turn has finished. */
+.bg-panel__none {
+  font-size: 11px;
+  color: var(--ae-text-muted);
+  padding: 2px 1px;
+}
+
+/*
+ * Finished subagents. Folded away rather than deleted: they are not work the session is waiting
+ * on, so they must not be counted, but which agents ran is worth being able to look at.
+ */
+.bg-panel__done {
+  margin-top: 2px;
+  border-top: 1px solid var(--ae-border-subtle);
+  padding-top: 6px;
+}
+
+.bg-panel__done-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 1px;
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--ae-text-muted);
+}
+
+.bg-panel__done-toggle:hover {
+  color: var(--ae-text-default);
+}
+
+.bg-panel__done-chevron {
+  transition: transform 0.15s ease;
+}
+
+.bg-panel__done-chevron--open {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bg-panel__done-chevron {
+    transition: none;
+  }
+}
+
+.bg-panel__done-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+/* Quieter than a live row, so the eye goes to what is still running. */
+.bg-item--done {
+  opacity: 0.68;
 }
 
 .bg-item {
