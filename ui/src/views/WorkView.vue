@@ -26,6 +26,11 @@ import {
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
 import { queueTrayHint } from '@/utils/queueHint';
+import {
+  SCROLL_SETTLE_MS,
+  browserScrollWorkTiming,
+  createScrollWorkScheduler,
+} from '@/utils/scrollWorkScheduler';
 import { backgroundPillLabel, splitBackgroundActivity } from '@/utils/backgroundActivity';
 import { promptBubbleStatus, sendProgress } from '@/utils/sendProgress';
 import { transcriptHasCommand } from '@/utils/promptIdentity';
@@ -742,6 +747,9 @@ function selectSession(key: string, opts?: { focusComposer?: boolean }) {
   const wasViewingAuxPane = Boolean(selectedTerminalId.value || selectedBrowserTabId.value);
   const switchingSession = prevKey !== key;
   if (prevKey && !wasViewingAuxPane) {
+    // The DOM is about to change under the deferred measurement, so run it now — against the
+    // session it was taken on, not the one being switched to.
+    streamScrollWork.flush();
     saveCurrentSessionScroll(prevKey);
   }
   selectedTerminalId.value = null;
@@ -1089,6 +1097,8 @@ if (typeof window !== 'undefined') {
 }
 
 onUnmounted(() => {
+  // Measuring a stream that is going away would touch a detached DOM for nothing.
+  streamScrollWork.cancel();
   if (draftTypingTimer) {
     clearTimeout(draftTypingTimer);
     draftTypingTimer = null;
@@ -3359,6 +3369,24 @@ function isStreamDomLive(el: HTMLElement | null): el is HTMLElement {
   return Boolean(el && el.isConnected && el.clientHeight > 0);
 }
 
+/** Set by the frame pass, consumed by the settle pass. */
+let pendingScrollSaveKey: string | null = null;
+
+/**
+ * Paces the scroll handler: cheap viewport bookkeeping once per frame, the expensive turn-anchor
+ * measurement once after scrolling stops.
+ */
+const streamScrollWork = createScrollWorkScheduler({
+  onFrame: runStreamScrollFrame,
+  onSettled: () => {
+    const key = pendingScrollSaveKey;
+    pendingScrollSaveKey = null;
+    if (key) saveCurrentSessionScroll(key);
+  },
+  settleMs: SCROLL_SETTLE_MS,
+  timing: browserScrollWorkTiming(),
+});
+
 function saveCurrentSessionScroll(key = selectedKey.value) {
   if (!key || !isWorkViewActive.value || workMode.value !== 'chat') return;
   if (activeVmTerminal.value || activeBrowserTab.value) return;
@@ -3592,7 +3620,14 @@ function onStreamWheel(ev: WheelEvent) {
   }
 }
 
-function onStreamScroll() {
+/**
+ * The scroll handler proper. Runs at most once per frame.
+ *
+ * It reads `scrollHeight` / `clientHeight`, each of which forces a synchronous layout, so running
+ * it per scroll event meant dozens of forced layouts a second on a list the browser is already
+ * resolving `content-visibility` placeholders for.
+ */
+function runStreamScrollFrame() {
   const el = streamEl.value;
   if (!isStreamDomLive(el)) return;
   const key = selectedKey.value;
@@ -3658,19 +3693,28 @@ function onStreamScroll() {
     void loadOlderTranscriptMessages();
   }
 
+  // The save itself is deferred to `streamScrollWork`'s settle pass: it measures every turn, and
+  // the position is about to change again anyway while the scroll is still moving.
   if (next.sawScrollUp) {
-    if (key) {
-      saveCurrentSessionScroll(key);
-    }
+    pendingScrollSaveKey = key;
     return;
   }
 
   if (next.nearBottom && unseenMessagesCount.value > 0) {
     unseenMessagesCount.value = 0;
   }
-  if (key) {
-    saveCurrentSessionScroll(key);
-  }
+  pendingScrollSaveKey = key;
+}
+
+/**
+ * Every scroll event lands here and does nothing but pace the real work.
+ *
+ * `measureTurnAnchor` — a `getBoundingClientRect()` on each of ~75 turns — used to run from here
+ * via `saveCurrentSessionScroll` on every single event. The anchor is only read when leaving or
+ * restoring a session, so measuring it while the scroll is still moving was pure waste.
+ */
+function onStreamScroll() {
+  streamScrollWork.notify();
 }
 
 function hasActiveDomSelection(): boolean {
@@ -4044,7 +4088,10 @@ watch(
   selectedKey,
   (nextKey, prevKey) => {
     if (prevKey && prevKey !== nextKey) {
-      saveCurrentSessionScroll(prevKey);
+      // The DOM is about to change under the deferred measurement, so run it now — against the
+    // session it was taken on, not the one being switched to.
+    streamScrollWork.flush();
+    saveCurrentSessionScroll(prevKey);
     }
     if (nextKey && nextKey !== prevKey && workMode.value === 'chat') {
       requestSessionScrollRestore(nextKey);
