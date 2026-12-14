@@ -204,3 +204,67 @@ test('an explicit grace does not override being in the engine', () => {
     'pending'
   );
 });
+
+/**
+ * Mid-turn.
+ *
+ * The third thing this badge got wrong, and the one that showed a fixed window was the wrong
+ * instrument entirely. An ACP turn appends no user echo until it finishes — the daemon awaits the
+ * whole prompt — so a turn that spends four minutes running shell commands has an accepted prompt,
+ * no echo, and an expired 120s grace. The reader was told their message had never been
+ * acknowledged while they watched the agent answer it.
+ *
+ * Turn duration has no upper bound, so no window can fix this. Activity can.
+ */
+const MID_TURN: PendingPromptInput = { ...ACCEPTED, turnActive: true };
+
+test('an accepted prompt is never called unacknowledged while the agent is mid-turn', () => {
+  // The reported bug: a long ACP turn, visibly running shell commands, badge showing.
+  assert.equal(
+    pendingPromptDisposition({ ...MID_TURN, ageMs: ACCEPTED_PROMPT_GRACE_MS + 1 }),
+    'pending'
+  );
+  assert.equal(
+    pendingPromptDisposition({ ...MID_TURN, ageMs: 30 * ACCEPTED_PROMPT_GRACE_MS }),
+    'pending',
+    'turn duration has no upper bound, so neither can the patience'
+  );
+});
+
+test('a turn that ends with no echo still escalates', () => {
+  // The other half, and the reason this suppresses rather than settles: once the turn is over,
+  // a missing echo is real evidence of loss and the badge must still fire.
+  assert.equal(
+    pendingPromptDisposition({ ...ACCEPTED, turnActive: false, ageMs: ACCEPTED_PROMPT_GRACE_MS + 1 }),
+    'unconfirmed'
+  );
+});
+
+test('a mid-turn prompt that was never accepted still escalates', () => {
+  // An agent can be mid-turn on an *earlier* prompt while this one was dropped on the way. Without
+  // an ack there is nothing tying this message to the work being done, so the warning stands.
+  assert.equal(
+    pendingPromptDisposition({
+      ...JUST_SENT,
+      turnActive: true,
+      ageMs: PENDING_PROMPT_GRACE_MS + 1,
+    }),
+    'unconfirmed'
+  );
+});
+
+test('a durable record settles a mid-turn prompt', () => {
+  // Being answered must not outrank having actually arrived, or the bubble would linger beside the
+  // real message for the whole turn.
+  assert.equal(pendingPromptDisposition({ ...MID_TURN, reflected: true }), 'settled');
+  assert.equal(pendingPromptDisposition({ ...MID_TURN, queued: true }), 'settled');
+});
+
+test('an explicit grace does not override an active turn', () => {
+  // Same reasoning as the outbox case: a caller tightening the window is asking "how long before I
+  // worry", and while the agent is working the answer is still "not yet".
+  assert.equal(
+    pendingPromptDisposition({ ...MID_TURN, ageMs: 10 * 60_000, graceMs: 10 }),
+    'pending'
+  );
+});

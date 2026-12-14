@@ -2249,6 +2249,18 @@ function localPendingIsInOutbox(item: LocalPendingPrompt): boolean {
   );
 }
 
+/**
+ * Whether a turn is in flight for this agent.
+ *
+ * Read from the store rather than the active session, because pruning runs for agents that are not
+ * on screen. ACP turns append no user echo until they finish, so this is what keeps the
+ * unacknowledged badge off a prompt the agent is visibly answering.
+ */
+function agentTurnActive(agentId: string): boolean {
+  const status = app.agents.find((a) => a.entity_id === agentId)?.status;
+  return status === 'working' || status === 'waiting_on_subagents';
+}
+
 function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[]) {
   const list = localPendingPrompts[agentId];
   if (!list || list.length === 0) return;
@@ -2265,6 +2277,7 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
         ageMs: now - item.sentAt,
         accepted: localPendingWasAccepted(item),
         inOutbox: localPendingIsInOutbox(item),
+        turnActive: agentTurnActive(agentId),
       })
     );
   });
@@ -3158,6 +3171,7 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
         ageMs: nowMs - lp.sentAt,
         accepted,
         inOutbox: localPendingIsInOutbox(lp),
+        turnActive: entityId ? agentTurnActive(entityId) : false,
       });
       const sendStatus = promptBubbleStatus({ disposition, accepted });
       if (disposition !== 'settled') {
