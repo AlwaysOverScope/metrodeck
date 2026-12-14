@@ -2680,7 +2680,18 @@ async fn execute_mcp_tool_direct(
                 .get("play_sound")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let resolved_pid = resolve_pid().ok().or_else(|| project_id.clone());
+            let live_sender = ctx
+                .agent_id
+                .as_deref()
+                .and_then(|id| state.store.get_agent_session(id).ok());
+            let live_sender_name = live_sender
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| sender_label.clone());
+            let resolved_pid = resolve_pid()
+                .ok()
+                .or_else(|| live_sender.as_ref().and_then(|s| s.project_id.clone()))
+                .or_else(|| project_id.clone());
             let notif_id = format!("notif_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
             let notif = metrodeck_protocol::NotificationRecord {
                 id: notif_id,
@@ -2694,7 +2705,7 @@ async fn execute_mcp_tool_direct(
                     "level": level,
                     "play_sound": play_sound,
                     "agent_id": ctx.agent_id,
-                    "sender_label": sender_label,
+                    "sender_label": live_sender_name,
                     "project_id": resolved_pid,
                 }),
                 delivered: false,

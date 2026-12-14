@@ -108,6 +108,12 @@ function projectSessionCount(projectId: string): number {
   return app.agents.filter((a) => a.project_id === projectId).length;
 }
 
+function projectNotification(projectId: string) {
+  return app.getProjectNotificationSummary(projectId);
+}
+
+const totalNotifiedCount = computed(() => app.sessionNotificationAlerts.length);
+
 function dotClass(status: ClawtreeStatus): string {
   if (status === 'needs_input') return 'mproj-dot--amber';
   if (status === 'working') return 'mproj-dot--blue';
@@ -499,6 +505,22 @@ onBeforeUnmount(() => {
         <span class="mobile-project-btn__name">
           {{ activeProject?.name || 'Projects' }}
         </span>
+        <span
+          v-if="totalNotifiedCount > 0"
+          class="mproj-notified mono"
+          aria-hidden="true"
+        >
+          <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+            <path
+              d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linejoin="round"
+            />
+            <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+          </svg>
+          <span>{{ totalNotifiedCount }}</span>
+        </span>
         <svg class="mobile-project-btn__chev" viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
           <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
@@ -586,6 +608,24 @@ onBeforeUnmount(() => {
             <span class="mpm-row__name">{{ p.name }}</span>
 
             <span
+              v-if="reorderingProjectId !== p.id && projectNotification(p.id)"
+              class="mproj-notified mono"
+              :class="`mproj-notified--${projectNotification(p.id)!.tone}`"
+              :title="projectNotification(p.id)!.tooltip"
+            >
+              <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+                <path
+                  d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linejoin="round"
+                />
+                <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+              <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
+            </span>
+
+            <span
               v-if="reorderingProjectId !== p.id && projectSessionCount(p.id) > 0"
               class="mpm-row__count mono"
             >
@@ -666,6 +706,24 @@ onBeforeUnmount(() => {
               aria-hidden="true"
             />
             <span class="mpm-row__name">{{ p.name }}</span>
+
+            <span
+              v-if="reorderingProjectId !== p.id && projectNotification(p.id)"
+              class="mproj-notified mono"
+              :class="`mproj-notified--${projectNotification(p.id)!.tone}`"
+              :title="projectNotification(p.id)!.tooltip"
+            >
+              <svg viewBox="0 0 14 14" width="10" height="10" fill="none" aria-hidden="true">
+                <path
+                  d="M7 1.8a3.2 3.2 0 0 0-3.2 3.2v1.7c0 .6-.2 1.2-.6 1.7l-.5.6h8.6l-.5-.6a2.6 2.6 0 0 1-.6-1.7V5A3.2 3.2 0 0 0 7 1.8Z"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linejoin="round"
+                />
+                <path d="M5.6 10.7a1.5 1.5 0 0 0 2.8 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+              <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
+            </span>
 
             <span
               v-if="reorderingProjectId !== p.id && projectSessionCount(p.id) > 0"
@@ -1174,5 +1232,38 @@ onBeforeUnmount(() => {
   border: 1px solid var(--ae-rose-border);
   color: var(--ae-rose-fg);
   font-size: 12px;
+}
+
+.mproj-notified {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  flex-shrink: 0;
+  border: 1px solid var(--ae-emerald-border);
+  background: var(--ae-emerald-bg);
+  color: var(--ae-emerald-fg);
+}
+
+.mproj-notified--amber {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+}
+
+.mproj-notified--rose {
+  border-color: var(--ae-rose-border);
+  background: var(--ae-rose-bg);
+  color: var(--ae-rose-fg);
+}
+
+.mproj-notified--cyan {
+  border-color: var(--ae-cyan-border);
+  background: var(--ae-cyan-bg);
+  color: var(--ae-cyan-fg);
 }
 </style>

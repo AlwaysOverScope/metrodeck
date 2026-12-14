@@ -204,6 +204,16 @@ import {
 import { clearSavedInfraTokens, loadSavedInfras } from '@/services/pairing';
 import { deliverUserNotification } from '@/services/desktopNotifications';
 import { normalizeNotificationLevel } from '@/utils/notificationChime';
+import {
+  acknowledgeProjectOnlyAlerts,
+  acknowledgeSessionAlert,
+  extractSessionNotificationAlert,
+  getSessionAlert,
+  summarizeProjectAlerts,
+  upsertSessionNotificationAlert,
+  type ProjectNotificationSummary,
+  type SessionNotificationAlert,
+} from '@/utils/sessionNotifications';
 import { rankManagedInfrasForMatching } from '@/utils/sessionGrouping';
 import { generateUuidV7 } from '@/services/uuid7';
 import {
@@ -478,6 +488,12 @@ export const useAppStore = defineStore('app', () => {
   const defaultSecretVault = ref<DefaultSecretVaultResponse | null>(null);
   const clawtreeSessions = ref<ClawtreeSession[]>([]);
   const notifications = ref<NotificationRecord[]>([]);
+  /**
+   * Second-layer "Notified" alerts keyed by session/project whenever a live notification chimes,
+   * overlaid on top of normal session & project-tab statuses until the user acknowledges them.
+   */
+  const sessionNotificationAlerts = ref<SessionNotificationAlert[]>([]);
+  const pendingJumpToSession = ref<{ projectId: string | null; agentId: string } | null>(null);
   const eventLog = ref<ServerEvent[]>([]);
   const agentQueues = ref<Record<string, QueuedPromptItem[]>>({});
   const agentActivities = ref<Record<string, AgentActivityInfo | null>>({});
@@ -910,12 +926,54 @@ export const useAppStore = defineStore('app', () => {
 
   const lastProjectId = computed(() => settings.lastProjectId);
 
+  function getSessionNotification(agentId: string | null | undefined): SessionNotificationAlert | null {
+    return getSessionAlert(sessionNotificationAlerts.value, agentId);
+  }
+
+  function getProjectNotificationSummary(
+    projectId: string | null | undefined
+  ): ProjectNotificationSummary | null {
+    return summarizeProjectAlerts(sessionNotificationAlerts.value, projectId, agents.value);
+  }
+
+  function acknowledgeSessionNotification(agentId: string | null | undefined) {
+    const next = acknowledgeSessionAlert(sessionNotificationAlerts.value, agentId);
+    if (next !== sessionNotificationAlerts.value) {
+      sessionNotificationAlerts.value = next;
+    }
+  }
+
+  function acknowledgeProjectOnlyNotifications(projectId: string | null | undefined) {
+    const next = acknowledgeProjectOnlyAlerts(sessionNotificationAlerts.value, projectId);
+    if (next !== sessionNotificationAlerts.value) {
+      sessionNotificationAlerts.value = next;
+    }
+  }
+
+  function requestJumpToSession(projectId: string | null, agentId: string) {
+    if (projectId) {
+      setActiveProject(projectId);
+    }
+    pendingJumpToSession.value = { projectId, agentId };
+  }
+
+  function consumePendingJumpToSession(projectId?: string | null): string | null {
+    const pending = pendingJumpToSession.value;
+    if (!pending) return null;
+    if (projectId && pending.projectId && pending.projectId !== projectId) return null;
+    pendingJumpToSession.value = null;
+    return pending.agentId;
+  }
+
   function setActiveProject(projectId: string | null) {
     const currentId = activeProject.value?.id ?? settings.activeProjectId;
     if (projectId && currentId && currentId !== projectId) {
       settings.lastProjectId = currentId;
     }
     settings.activeProjectId = projectId;
+    if (projectId) {
+      acknowledgeProjectOnlyNotifications(projectId);
+    }
   }
 
   function switchToLastProject(): boolean {
@@ -1162,6 +1220,23 @@ export const useAppStore = defineStore('app', () => {
                     : level === 'attention' || level === 'warning'
                       ? 'warning'
                       : 'info';
+              const alert = extractSessionNotificationAlert(
+                {
+                  event_id: ev.event_id,
+                  seq: ev.seq,
+                  entity_id: ev.entity_id,
+                  project_id: ev.project_id,
+                  created_at: ev.created_at,
+                  payload,
+                },
+                agents.value
+              );
+              if (alert) {
+                sessionNotificationAlerts.value = upsertSessionNotificationAlert(
+                  sessionNotificationAlerts.value,
+                  alert
+                );
+              }
               addToast(toastKind, title, body || undefined);
               void deliverUserNotification({
                 title,
@@ -1208,6 +1283,7 @@ export const useAppStore = defineStore('app', () => {
           clawtreeSessions.value = clawtreeSessions.value.filter((c) => c.entity_id !== deadId);
           entities.value = entities.value.filter((e) => e.id !== deadId);
           setAgentActivity(deadId, null);
+          acknowledgeSessionNotification(deadId);
           needsFullRefresh = true;
           continue;
         }
@@ -5705,6 +5781,8 @@ export const useAppStore = defineStore('app', () => {
     managedInfras.value = [];
     overview.value = null;
     notifications.value = [];
+    sessionNotificationAlerts.value = [];
+    pendingJumpToSession.value = null;
     lastConnectedServerUrl.value = '';
     lastConnectedInfraId.value = null;
     resetQueueSyncWatermarks();
@@ -7793,6 +7871,14 @@ export const useAppStore = defineStore('app', () => {
     isCloudSyncMode,
     pendingQuickSpawnIntent,
     pendingVmTerminalHostId,
+    sessionNotificationAlerts,
+    pendingJumpToSession,
+    getSessionNotification,
+    getProjectNotificationSummary,
+    acknowledgeSessionNotification,
+    acknowledgeProjectOnlyNotifications,
+    requestJumpToSession,
+    consumePendingJumpToSession,
     requestQuickSpawn,
     consumeQuickSpawnIntent,
     requestOpenVmTerminal,
