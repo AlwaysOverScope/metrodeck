@@ -235,7 +235,7 @@ def test_01_boot_and_setup_connection(page: Page, h: FlowHarness) -> None:
 
 def test_02_add_infra_validation_and_registration(page: Page, h: FlowHarness) -> None:
     h.goto_hash(page, "/infra")
-    add_btn = page.get_by_role("button", name="+ Add Machine").first
+    add_btn = page.get_by_role("button", name="Add machine").first
     expect(add_btn).to_be_visible(timeout=10_000)
     add_btn.click()
 
@@ -311,9 +311,12 @@ def test_03_delete_infra_and_reactive_removal(page: Page, h: FlowHarness) -> Non
     h.goto_hash(page, "/infra")
     expect(page.locator("body")).to_contain_text("E2E Quantum Station", timeout=10_000)
 
-    # Open/select the machine card and test the two-click inline Remove safety guard
+    # Select the machine row, then open its full settings drawer, where the
+    # two-click inline Remove safety guard lives.
     page.get_by_text("E2E Quantum Station").first.click()
     page.wait_for_timeout(300)
+    page.locator(".fleet-detail").get_by_role("button", name="Settings").first.click()
+    page.wait_for_timeout(500)
     del_btn = page.get_by_role("button", name="Remove Machine").or_(
         page.get_by_role("button", name="Remove", exact=True)
     )

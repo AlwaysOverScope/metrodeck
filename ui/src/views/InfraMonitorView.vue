@@ -3391,7 +3391,7 @@ onUnmounted(() => {
             class="ae-btn ae-btn--ghost ae-btn--sm"
             @click="showHostMachineModal = true"
           >
-            {{ isLocalMachineHosted ? 'Hosting' : 'Start hosting' }}
+            {{ isLocalMachineHosted ? 'Hosting settings' : 'Host this machine' }}
           </button>
         </div>
 
