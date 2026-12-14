@@ -148,7 +148,10 @@ const collabHubSummary = computed(() => {
   const host = collab.activeHubHost;
   if (settings.collabEndpointMode === 'auto' && collab.electedHub) {
     if (collab.electedHub.source === 'auto_peer') {
-      return host ? `Auto · ${collab.electedHub.hubLabel} (${host})` : `Auto · ${collab.electedHub.hubLabel}`;
+      const via = collab.electedHub.routeLabel ? ` via ${collab.electedHub.routeLabel}` : '';
+      return host
+        ? `Auto · ${collab.electedHub.hubLabel}${via} (${host})`
+        : `Auto · ${collab.electedHub.hubLabel}${via}`;
     }
     if (collab.electedHub.source === 'elected_self') {
       return host ? `Hosting hub · ${host}` : 'Hosting hub on this device';

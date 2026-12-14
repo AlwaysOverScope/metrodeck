@@ -2846,16 +2846,9 @@ pub async fn ensure_tmux_session_detailed(
         .project_id
         .as_deref()
         .and_then(|pid| state.store.get_project(pid).ok());
-    let cwd = spec
-        .worktree_path
-        .clone()
-        .filter(|p| Path::new(p).is_dir())
-        .or_else(|| {
-            linked_project
-                .as_ref()
-                .and_then(|p| p.workspace_seed.clone())
-                .filter(|p| Path::new(p).is_dir())
-        });
+    // Shared with the ACP spawner so both transports start a session in the same place, and so
+    // neither can fall through to the daemon's own directory. See `resolve_session_cwd`.
+    let cwd = crate::project_fs::resolve_session_cwd(state, &spec);
     let preferred_git_int = linked_project
         .as_ref()
         .and_then(|p| p.metadata.get("git_integration_id").map(|s| s.as_str()));

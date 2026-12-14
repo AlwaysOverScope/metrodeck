@@ -301,14 +301,7 @@ pub fn validate_caller_origin(raw: &str, existing_allowed: &[String]) -> Option<
             .parse::<std::net::IpAddr>()
             .map(|ip| ip.is_loopback())
             .unwrap_or(false);
-    let is_tailscale = bare_host.ends_with(".ts.net")
-        || bare_host
-            .parse::<std::net::Ipv4Addr>()
-            .map(|v4| {
-                let o = v4.octets();
-                o[0] == 100 && (o[1] & 0xc0) == 64
-            })
-            .unwrap_or(false);
+    let is_tailscale = crate::net_routes::looks_like_mesh_host(bare_host);
     let is_explicitly_allowed = existing_allowed.iter().any(|allowed| {
         let a = allowed.trim().trim_end_matches('/');
         a.eq_ignore_ascii_case(&normalized)
