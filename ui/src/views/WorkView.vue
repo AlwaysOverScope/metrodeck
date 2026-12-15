@@ -13136,6 +13136,13 @@ async function quickApproveSessionReview(approvalId: string) {
               class="t3-collab-strip"
             >
               <span
+                v-if="collabMirrorSourceLabel"
+                class="t3-collab-pill t3-collab-pill--live"
+              >
+                <span class="t3-collab-dot" aria-hidden="true" />
+                Live draft from {{ collabMirrorSourceLabel }}
+              </span>
+              <span
                 v-for="peer in collabDraftPeers"
                 :key="peer.actor.client_id"
                 class="t3-collab-pill"
@@ -13148,13 +13155,6 @@ async function quickApproveSessionReview(approvalId: string) {
                 />
                 {{ formatCollaboratorLabel(peer.actor, collab.selfActor?.user_id) }}
                 <span v-if="peer.activity === 'typing'" class="t3-collab-pill__state">typing</span>
-              </span>
-              <span
-                v-if="collabMirrorSourceLabel && collabDraftPeers.length === 0"
-                class="t3-collab-pill t3-collab-pill--live"
-              >
-                <span class="t3-collab-dot" aria-hidden="true" />
-                Live draft from {{ collabMirrorSourceLabel }}
               </span>
               <div
                 v-for="td in collabTeammateDrafts"
