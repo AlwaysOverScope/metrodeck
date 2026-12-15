@@ -90,6 +90,7 @@ export interface SpecFlowSpecMeta {
   last_explored_at?: string | null;
   last_explore_summary?: string | null;
   linked_agent_ids: string[];
+  owner_agent_id?: string | null;
   deterministic_tests: SpecFlowDeterministicTest[];
   comments: SpecFlowCommentCard[];
   auto_updates: SpecFlowAutoUpdate[];

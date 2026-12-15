@@ -750,6 +750,31 @@ fn parse_runtime_hint(raw: Option<&str>, state: &AppState) -> AgentRuntime {
     AgentRuntime::Claude
 }
 
+fn find_live_owner_agent(
+    sessions: &[AgentSessionSpec],
+    project_id: Option<&str>,
+    owner_id: Option<&str>,
+) -> Option<AgentSessionSpec> {
+    let oid = owner_id?.trim();
+    if oid.is_empty() {
+        return None;
+    }
+    // Prefer an exact project match first, then fall back to any live session with that explicit entity_id.
+    if let Some(pid) = project_id {
+        if let Some(found) = sessions.iter().find(|s| {
+            s.entity_id == oid
+                && s.project_id.as_deref() == Some(pid)
+                && !matches!(s.status, EntityStatus::Stopped)
+        }) {
+            return Some(found.clone());
+        }
+    }
+    sessions
+        .iter()
+        .find(|s| s.entity_id == oid && !matches!(s.status, EntityStatus::Stopped))
+        .cloned()
+}
+
 fn find_live_coordinator(
     sessions: &[AgentSessionSpec],
     project_id: &str,
@@ -807,6 +832,8 @@ async fn build_coordinator_dispatch_prompt(
     project: &Project,
     sf: &SpecFlowState,
     task: &SpecFlowTask,
+    assigned_owner: Option<&AgentSessionSpec>,
+    missing_owner_id: Option<&str>,
 ) -> String {
     let mut sections: Vec<String> = Vec::new();
 
@@ -814,10 +841,17 @@ async fn build_coordinator_dispatch_prompt(
         "[SpecFlow Exploration Task — {} | Project: {}]",
         task.id, project.name
     ));
-    sections.push(format!(
-        "You are the dedicated under-the-hood **SpecFlow Coordinator** for project \"{}\" (`project_id`: `{}`).\nYour job is to triage the claimed spec diff below, coordinate/delegate work to the right domain worker agent(s) (or handle lightweight research/verification yourself), gather user feedback when genuinely needed, keep the spec clean, and **call `specflow_task_complete` (done exploring)** when this task is finished.",
-        project.name, project.id
-    ));
+    if let Some(owner) = assigned_owner {
+        sections.push(format!(
+            "You are the assigned **Document Owner** (**{}**, id `{}`) for `{}` in project \"{}\" (`project_id`: `{}`).\nThis SpecFlow exploration task was routed directly to you because you own this document. Work through the claimed diff below (or delegate focused sub-slices to teammate agents via `specflow_task_assign` if needed), gather user feedback when genuinely needed, keep the spec clean, and **call `specflow_task_complete` (done exploring)** when this task is finished.",
+            owner.name, owner.entity_id, task.spec_path, project.name, project.id
+        ));
+    } else {
+        sections.push(format!(
+            "You are the dedicated under-the-hood **SpecFlow Coordinator** for project \"{}\" (`project_id`: `{}`).\nYour job is to triage the claimed spec diff below, coordinate/delegate work to the right domain worker agent(s) (or handle lightweight research/verification yourself), gather user feedback when genuinely needed, keep the spec clean, and **call `specflow_task_complete` (done exploring)** when this task is finished.",
+            project.name, project.id
+        ));
+    }
 
     // 1. Task & History Claim Summary
     let checkbox_goals: Vec<&SpecFlowDiffItem> =
@@ -847,6 +881,17 @@ async fn build_coordinator_dispatch_prompt(
             verified_claims.len()
         ),
     ];
+    if let Some(owner) = assigned_owner {
+        claim_block.push(format!(
+            "- **Assigned document owner**: **{}** (`{}`)",
+            owner.name, owner.entity_id
+        ));
+    } else if let Some(missing_id) = missing_owner_id.map(str::trim).filter(|s| !s.is_empty()) {
+        claim_block.push(format!(
+            "- **Assigned document owner**: `{}` (currently stopped/unavailable — routed to SpecFlow Coordinator as fallback)",
+            missing_id
+        ));
+    }
     if let Some(ref instr) = task.user_instruction {
         if !instr.trim().is_empty() {
             claim_block.push(format!("- **Operator instruction**: {}", instr.trim()));
@@ -1025,91 +1070,146 @@ async fn ensure_and_dispatch_coordinator(
         .cloned()
         .ok_or_else(|| format!("task '{task_id}' not found"))?;
 
-    let prompt = build_coordinator_dispatch_prompt(state, project_id, &project, &sf, &task).await;
-
     let sessions = state
         .store
         .list_agent_sessions()
         .map_err(|e| e.to_string())?;
-    let existing = find_live_coordinator(&sessions, project_id, sf.coordinator_agent_id.as_deref());
+    let spec_owner_id = sf
+        .specs
+        .get(&task.spec_path)
+        .and_then(|m| m.owner_agent_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let live_owner = find_live_owner_agent(&sessions, Some(project_id), spec_owner_id.as_deref());
+    let missing_owner_id = if live_owner.is_none() {
+        spec_owner_id.as_deref()
+    } else {
+        None
+    };
 
-    let (coord_id, coord_name, spawned) = if let Some(coord) = existing {
+    let prompt = build_coordinator_dispatch_prompt(
+        state,
+        project_id,
+        &project,
+        &sf,
+        &task,
+        live_owner.as_ref(),
+        missing_owner_id,
+    )
+    .await;
+
+    let (coord_id, coord_name, spawned, routed_to_owner) = if let Some(owner) = live_owner {
         let mut metadata = BTreeMap::new();
-        metadata.insert("routed_by".into(), "specflow_queue".into());
+        metadata.insert("routed_by".into(), "specflow_doc_owner".into());
         metadata.insert("specflow_task_id".into(), task.id.clone());
         metadata.insert("specflow_spec_path".into(), task.spec_path.clone());
         engine::prompt_agent(
             state,
-            &coord.entity_id,
+            &owner.entity_id,
             PromptAgentRequest {
                 prompt,
-                source: Some("specflow_coordinator".into()),
+                source: Some("specflow_doc_owner".into()),
                 metadata,
             },
         )
         .await?;
-        (coord.entity_id, coord.name, false)
+        (owner.entity_id, owner.name, false, true)
     } else {
-        let runtime = parse_runtime_hint(
-            Some(sf.routing_prefs.router_model.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .or(Some(sf.routing_prefs.explore_model.as_str())),
-            state,
-        );
-        let (spec, _) = engine::spawn_agent(
-            state,
-            SpawnAgentRequest {
-                name: SPECFLOW_COORDINATOR_DEFAULT_NAME.to_string(),
-                runtime,
-                role: SPECFLOW_COORDINATOR_ROLE.to_string(),
-                host_id: project.default_host_id.clone(),
-                infra_id: project.default_infra_id.clone(),
-                sandbox_id: None,
-                project_id: Some(project.id.clone()),
-                integration_id: None,
-                mcp_ids: Vec::new(),
-                workspace_seed: project.workspace_seed.clone(),
-                initial_prompt: Some(prompt),
-                yolo: false,
-                permission_mode: None,
-                execution_target: Default::default(),
-                execution_distro: None,
-                model: None,
-                effort: None,
-                transport: Default::default(),
-                worktree_mode: WorktreeMode::Shared,
-                worktree_branch: None,
-                shared_worktree_agent_id: None,
-            },
-        )
-        .await?;
-        (spec.entity_id, spec.name, true)
+        let existing =
+            find_live_coordinator(&sessions, project_id, sf.coordinator_agent_id.as_deref());
+        if let Some(coord) = existing {
+            let mut metadata = BTreeMap::new();
+            metadata.insert("routed_by".into(), "specflow_queue".into());
+            metadata.insert("specflow_task_id".into(), task.id.clone());
+            metadata.insert("specflow_spec_path".into(), task.spec_path.clone());
+            engine::prompt_agent(
+                state,
+                &coord.entity_id,
+                PromptAgentRequest {
+                    prompt,
+                    source: Some("specflow_coordinator".into()),
+                    metadata,
+                },
+            )
+            .await?;
+            (coord.entity_id, coord.name, false, false)
+        } else {
+            let runtime = parse_runtime_hint(
+                Some(sf.routing_prefs.router_model.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or(Some(sf.routing_prefs.explore_model.as_str())),
+                state,
+            );
+            let (spec, _) = engine::spawn_agent(
+                state,
+                SpawnAgentRequest {
+                    name: SPECFLOW_COORDINATOR_DEFAULT_NAME.to_string(),
+                    runtime,
+                    role: SPECFLOW_COORDINATOR_ROLE.to_string(),
+                    host_id: project.default_host_id.clone(),
+                    infra_id: project.default_infra_id.clone(),
+                    sandbox_id: None,
+                    project_id: Some(project.id.clone()),
+                    integration_id: None,
+                    mcp_ids: Vec::new(),
+                    workspace_seed: project.workspace_seed.clone(),
+                    initial_prompt: Some(prompt),
+                    yolo: false,
+                    permission_mode: None,
+                    execution_target: Default::default(),
+                    execution_distro: None,
+                    model: None,
+                    effort: None,
+                    transport: Default::default(),
+                    worktree_mode: WorktreeMode::Shared,
+                    worktree_branch: None,
+                    shared_worktree_agent_id: None,
+                },
+            )
+            .await?;
+            (spec.entity_id, spec.name, true, false)
+        }
     };
 
-    // Record coordinator ID on SpecFlow state + task & compute initial progress fingerprint
+    // Record dispatched owner or coordinator ID on SpecFlow state + task & compute initial progress fingerprint
     let lock = specflow_project_lock(&notes_root.to_string_lossy());
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut sf = read_state_from_path(&notes_root)?;
-    sf.coordinator_agent_id = Some(coord_id.clone());
+    if !routed_to_owner {
+        sf.coordinator_agent_id = Some(coord_id.clone());
+    } else {
+        let spec_entry = sf.specs.entry(task.spec_path.clone()).or_default();
+        if !spec_entry.linked_agent_ids.contains(&coord_id) {
+            spec_entry.linked_agent_ids.insert(0, coord_id.clone());
+        }
+    }
     if let Some(t) = sf.tasks.iter_mut().find(|t| t.id == task_id) {
         t.coordinator_agent_id = Some(coord_id.clone());
         t.coordinator_agent_name = Some(coord_name.clone());
         if !t.participant_agent_ids.contains(&coord_id) {
             t.participant_agent_ids.push(coord_id.clone());
         }
-        if spawned {
+        if routed_to_owner {
+            t.push_event(
+                "owner_dispatched",
+                "SpecFlow",
+                format!("Dispatched claimed diff directly to assigned document owner ({coord_name})"),
+                None,
+            );
+        } else if spawned {
             t.push_event(
                 "coordinator_spawned",
                 "SpecFlow",
                 format!("Started dedicated SpecFlow Coordinator ({coord_name})"),
-                None,
+                missing_owner_id.map(|id| format!("Assigned owner `{id}` unavailable; fell back to coordinator.")),
             );
         } else {
             t.push_event(
                 "started",
                 "SpecFlow",
                 format!("Dispatched claimed diff to SpecFlow Coordinator ({coord_name})"),
-                None,
+                missing_owner_id.map(|id| format!("Assigned owner `{id}` unavailable; fell back to coordinator.")),
             );
         }
         t.last_activity_at = Some(Utc::now().to_rfc3339());
@@ -1188,6 +1288,7 @@ pub async fn launch_exploration_task(
     let notes_root = resolve_notes_root(state, req.project_id.as_deref())?;
     let note_file = read_note(state, req.project_id.as_deref(), &spec_path)?;
 
+    let live_sessions = state.store.list_agent_sessions().unwrap_or_default();
     let now = Utc::now().to_rfc3339();
     let (created_task, should_start_now) = {
         let lock = specflow_project_lock(&notes_root.to_string_lossy());
@@ -1196,6 +1297,16 @@ pub async fn launch_exploration_task(
 
         let has_active_task = sf.tasks.iter().any(|t| t.is_active_in_queue());
         let spec_meta = sf.specs.entry(spec_path.clone()).or_default();
+        let live_owner = find_live_owner_agent(
+            &live_sessions,
+            req.project_id.as_deref(),
+            spec_meta.owner_agent_id.as_deref(),
+        );
+        if let Some(ref owner) = live_owner {
+            if !spec_meta.linked_agent_ids.contains(&owner.entity_id) {
+                spec_meta.linked_agent_ids.insert(0, owner.entity_id.clone());
+            }
+        }
         let from_content = spec_meta.last_explored_content.clone();
         let from_version = spec_meta.last_explored_version;
         let diff_items = classify_spec_diff(
@@ -1204,6 +1315,16 @@ pub async fn launch_exploration_task(
             req.user_instruction.as_deref(),
         );
         let diff_summary = format_diff_summary(&diff_items, 25);
+
+        let initial_handler_id = live_owner
+            .as_ref()
+            .map(|o| o.entity_id.clone())
+            .or_else(|| sf.coordinator_agent_id.clone());
+        let initial_handler_name = live_owner.as_ref().map(|o| o.name.clone());
+        let initial_participants = live_owner
+            .as_ref()
+            .map(|o| vec![o.entity_id.clone()])
+            .unwrap_or_default();
 
         let mut task = SpecFlowTask {
             id: format!("sft-{}", &Uuid::new_v4().simple().to_string()[..12]),
@@ -1227,9 +1348,9 @@ pub async fn launch_exploration_task(
             diff_items,
             diff_summary,
             delta_claims_count: 0,
-            coordinator_agent_id: sf.coordinator_agent_id.clone(),
-            coordinator_agent_name: None,
-            participant_agent_ids: Vec::new(),
+            coordinator_agent_id: initial_handler_id,
+            coordinator_agent_name: initial_handler_name,
+            participant_agent_ids: initial_participants,
             assignments: Vec::new(),
             heartbeat_count: 0,
             max_heartbeats: req.max_heartbeats.unwrap_or(3).clamp(1, 10),
@@ -2837,6 +2958,161 @@ mod tests {
 
         let (_, sf_after) = load_specflow_state(&state, None).unwrap();
         assert_eq!(sf_after.specs[spec_a].last_explored_version, 2);
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn assigned_document_owner_is_targeted_for_exploration_without_overwriting_coordinator() {
+        let (state, tmp) = test_state();
+        let spec_path = "OwnedSpec.md";
+
+        let _ = write_note_with_meta(
+            &state,
+            &WriteNoteRequest {
+                project_id: None,
+                path: spec_path.into(),
+                content: "# Owned Spec\n- [ ] Wire owner dispatch\n".into(),
+                author_kind: Some("user".into()),
+                author_label: Some("You".into()),
+                session_id: None,
+                runtime: None,
+                summary: None,
+                base_version: None,
+            },
+        )
+        .unwrap();
+
+        let owner_session = AgentSessionSpec {
+            entity_id: "owner-agent-1".into(),
+            name: "rust-owner".into(),
+            runtime: AgentRuntime::Claude,
+            transport: Default::default(),
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sb-1".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            clawtree_session: None,
+            worktree_mode: WorktreeMode::Shared,
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: EntityStatus::Idle,
+            created_at: Some(Utc::now()),
+            updated_at: Utc::now(),
+        };
+        state
+            .store
+            .upsert_agent_session(owner_session.clone())
+            .unwrap();
+
+        let stopped_session = AgentSessionSpec {
+            entity_id: "owner-stopped".into(),
+            name: "old-owner".into(),
+            status: EntityStatus::Stopped,
+            ..owner_session.clone()
+        };
+        state.store.upsert_agent_session(stopped_session).unwrap();
+
+        // Live owner resolves; stopped owner returns None (falls back to coordinator)
+        let all_sessions = state.store.list_agent_sessions().unwrap();
+        assert_eq!(
+            find_live_owner_agent(&all_sessions, None, Some("owner-agent-1"))
+                .map(|s| s.entity_id),
+            Some("owner-agent-1".to_string())
+        );
+        assert!(find_live_owner_agent(&all_sessions, None, Some("owner-stopped")).is_none());
+
+        // Assign owner_agent_id on the spec document while keeping a separate project coordinator
+        let (notes_root, mut sf) = load_specflow_state(&state, None).unwrap();
+        sf.coordinator_agent_id = Some("coord-default".into());
+        sf.specs.entry(spec_path.into()).or_default().owner_agent_id = Some("owner-agent-1".into());
+        save_specflow_state_unlocked(&notes_root, sf).unwrap();
+
+        // Launch exploration -> task targets the live document owner and links them to the spec
+        let (task, _, _) = launch_exploration_task(
+            &state,
+            &LaunchExplorationTaskRequest {
+                project_id: None,
+                spec_path: spec_path.into(),
+                user_instruction: None,
+                max_heartbeats: Some(3),
+                auto_dispatch: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(task.coordinator_agent_id.as_deref(), Some("owner-agent-1"));
+        assert_eq!(task.coordinator_agent_name.as_deref(), Some("rust-owner"));
+        assert!(task.participant_agent_ids.contains(&"owner-agent-1".to_string()));
+
+        let (_, sf_after) = load_specflow_state(&state, None).unwrap();
+        assert_eq!(sf_after.coordinator_agent_id.as_deref(), Some("coord-default"));
+        assert_eq!(
+            sf_after.specs[spec_path].owner_agent_id.as_deref(),
+            Some("owner-agent-1")
+        );
+        assert!(sf_after.specs[spec_path]
+            .linked_agent_ids
+            .contains(&"owner-agent-1".to_string()));
+
+        // Verify dispatch prompt frames directly for the assigned Document Owner
+        let dummy_project = Project {
+            id: "proj-1".into(),
+            name: "Demo".into(),
+            description: String::new(),
+            category: String::new(),
+            status: Default::default(),
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: Vec::new(),
+            allowed_capabilities: Vec::new(),
+            resources: Vec::new(),
+            metadata: BTreeMap::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let prompt = build_coordinator_dispatch_prompt(
+            &state,
+            "proj-1",
+            &dummy_project,
+            &sf_after,
+            &task,
+            Some(&owner_session),
+            None,
+        )
+        .await;
+        assert!(prompt.contains("assigned **Document Owner** (**rust-owner**"));
+        assert!(prompt.contains("routed directly to you because you own this document"));
+
+        let fallback_prompt = build_coordinator_dispatch_prompt(
+            &state,
+            "proj-1",
+            &dummy_project,
+            &sf_after,
+            &task,
+            None,
+            Some("owner-stopped"),
+        )
+        .await;
+        assert!(fallback_prompt.contains("SpecFlow Coordinator"));
+        assert!(fallback_prompt.contains("owner-stopped"));
+        assert!(fallback_prompt.contains("currently stopped/unavailable"));
 
         let _ = std::fs::remove_dir_all(tmp);
     }

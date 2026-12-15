@@ -456,6 +456,10 @@ export function mergeSpecFlowStateConflict(
     mergedSpecs[specPath] = {
       ...serverSpec,
       ...localSpec,
+      owner_agent_id:
+        localSpec.owner_agent_id !== undefined
+          ? localSpec.owner_agent_id
+          : (serverSpec.owner_agent_id ?? null),
       linked_agent_ids: linkedAgentIds,
       comments: mergeComments(serverSpec.comments ?? [], localSpec.comments ?? []),
       auto_updates: autoUpdates,
