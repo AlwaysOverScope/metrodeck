@@ -8,9 +8,14 @@ import {
   formatCollaboratorLabel,
   makeDraftRoomId,
   makeProjectRoomId,
-  reconcileIncomingDraft,
   reconcileIncomingDraftClear,
 } from '@/utils/collabReconcile';
+import {
+  assignCollaboratorColor,
+  CollabDraftOtSession,
+  transformCursorRange,
+} from '@/utils/collabTextOt';
+import AeCollabCursorsOverlay from '@/components/AeCollabCursorsOverlay.vue';
 import { durableStorage } from '@/services/storage';
 import {
   formatCompactDuration,
@@ -1125,6 +1130,7 @@ const showResourceModal = ref(false);
 const inspectingResource = ref<ProjectResource | null>(null);
 const promptText = ref('');
 const composerEl = ref<HTMLTextAreaElement | null>(null);
+const composerCursorLayoutTick = ref(0);
 
 const COMPOSER_MAX_HEIGHT_PX = 180;
 
@@ -1132,6 +1138,7 @@ function autoResizeComposer() {
   const el = composerEl.value;
   if (!el) return;
   resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
+  composerCursorLayoutTick.value += 1;
 }
 
 function focusComposerInput() {
@@ -1151,6 +1158,7 @@ function onComposerFocus() {
   if (activeSession.value?.entityId) {
     app.acknowledgeSessionNotification(activeSession.value.entityId);
   }
+  scheduleCollabCursorPresence(true);
   if (!isUserNearBottom.value || isStreamTouching) return;
   const focusedAt = Date.now();
   setTimeout(() => {
@@ -5623,11 +5631,13 @@ function flushDraftSync(
       pendingCollabDraftPublish = null;
     }
     clearRemoteDraftTyping(sessionKey);
+    const ot = collabOtSessions.get(sessionKey);
+    const nextVer = Math.max(collabDraftVersions[sessionKey] ?? 0, ot?.serverVersion ?? 0) + 1;
+    collabDraftVersions[sessionKey] = nextVer;
+    ot?.handleClear(nextVer);
     if (collab.connectionState === 'connected') {
       const pid = activeProject.value?.id ?? 'global';
       const roomId = makeDraftRoomId(pid, sessionKey);
-      const nextVer = (collabDraftVersions[sessionKey] ?? 0) + 1;
-      collabDraftVersions[sessionKey] = nextVer;
       collab.publishDraftClear({
         roomId,
         projectId: pid,
@@ -5669,6 +5679,7 @@ async function loadDraftIntoComposer(nextKey: string | null) {
   suppressDraftWatch = true;
   promptText.value = syncDraft ?? '';
   suppressDraftWatch = false;
+  getCollabOtSession(nextKey, promptText.value).syncLocalOnly(promptText.value);
   setDraftPreview(nextKey, syncDraft ?? '');
   void nextTick(() => autoResizeComposer());
 
@@ -5686,6 +5697,7 @@ async function loadDraftIntoComposer(nextKey: string | null) {
       suppressDraftWatch = true;
       promptText.value = loaded;
       suppressDraftWatch = false;
+      getCollabOtSession(nextKey, loaded).syncLocalOnly(loaded);
       void nextTick(() => autoResizeComposer());
     } else if (!Object.prototype.hasOwnProperty.call(draftCache, nextKey)) {
       draftCache[nextKey] = promptText.value;
@@ -5747,60 +5759,133 @@ watch(promptText, (val) => {
   scheduleCollabDraftPublish(sessionKey, val);
 }, { flush: 'sync' });
 
-// --- Optional WebSocket Realtime Collaboration (Live Cross-Device Prompt Drafts & Presence) ---
+// --- Optional WebSocket Realtime Collaboration (Google-Docs OT Prompt Drafts & Live Multi-Cursors) ---
 const activeCollabDraftRoom = ref<string | null>(null);
 const activeCollabProjectRoom = ref<string | null>(null);
 const collabDraftVersions: Record<string, number> = {};
+const collabOtSessions = new Map<string, CollabDraftOtSession>();
 const collabMirrorSourceLabel = ref<string | null>(null);
 let collabMirrorClearTimer: ReturnType<typeof setTimeout> | null = null;
 let collabDraftPublishTimer: ReturnType<typeof setTimeout> | null = null;
+let lastCollabDraftSendAt = 0;
 let pendingCollabDraftPublish: {
   roomId: string;
   projectId: string;
   sessionKey: string;
   text: string;
+  op: import('@/types/protocol').CollabTextOp;
 } | null = null;
+let collabCursorPresenceTimer: ReturnType<typeof setTimeout> | null = null;
+let lastSentCursorSig = '';
 let leaveCollabDraftRoom: (() => void) | null = null;
 let leaveCollabProjectRoom: (() => void) | null = null;
 let unsubCollabDraftSnapshot: (() => void) | null = null;
 let unsubCollabAnyDraftUpdate: (() => void) | null = null;
+let unsubCollabAnyDraftAck: (() => void) | null = null;
 let unsubCollabAnyDraftClear: (() => void) | null = null;
 
 const collabDraftPeers = computed(() =>
   activeCollabDraftRoom.value ? collab.getOtherPeersInRoom(activeCollabDraftRoom.value) : []
 );
 
+const collabComposerCursorPeers = computed(() => {
+  const selfUid = collab.selfActor?.user_id;
+  return collabDraftPeers.value.filter(
+    (p) =>
+      typeof p.cursor_start === 'number' &&
+      (!selfUid || p.actor.user_id === selfUid)
+  );
+});
+
 const collabTeammateDrafts = computed(() =>
   activeCollabDraftRoom.value ? collab.getTeammateDraftsInRoom(activeCollabDraftRoom.value) : []
 );
+
+function getCollabOtSession(sessionKey: string, initialText = ''): CollabDraftOtSession {
+  let sess = collabOtSessions.get(sessionKey);
+  if (!sess) {
+    sess = new CollabDraftOtSession(settings.clientId, initialText);
+    collabOtSessions.set(sessionKey, sess);
+  } else {
+    sess.setSelfClientId(settings.clientId);
+  }
+  return sess;
+}
 
 function resetCollabDraftVersions() {
   for (const k of Object.keys(collabDraftVersions)) {
     delete collabDraftVersions[k];
   }
+  for (const [key, sess] of collabOtSessions.entries()) {
+    const curText =
+      selectedKey.value === key ? promptText.value : (draftCache[key] ?? '');
+    sess.resetTransportState(curText);
+  }
+  lastSentCursorSig = '';
 }
 
-function publishCollabDraftNow(
-  roomId: string,
-  projectId: string,
-  sessionKey: string,
-  val: string
-) {
+function sendCollabDraftOpNow(payload: {
+  roomId: string;
+  projectId: string;
+  sessionKey: string;
+  text: string;
+  op: import('@/types/protocol').CollabTextOp;
+}) {
   if (!settings.collabEnabled || !settings.collabDraftSync) return;
   if (collab.connectionState !== 'connected') return;
-  if (!roomId || sessionKey.startsWith('pending:')) return;
-  const nextVer = (collabDraftVersions[sessionKey] ?? 0) + 1;
-  collabDraftVersions[sessionKey] = nextVer;
-  const el = selectedKey.value === sessionKey ? composerEl.value : null;
+  if (!payload.roomId || payload.sessionKey.startsWith('pending:')) return;
+  const ot = collabOtSessions.get(payload.sessionKey);
+  const liveOp =
+    ot?.inFlight && ot.inFlight.client_op_id === payload.op.client_op_id
+      ? ot.inFlight
+      : payload.op;
+  const liveText = ot ? ot.localText : payload.text;
+  const nextVer = Math.max(collabDraftVersions[payload.sessionKey] ?? 0, liveOp.base_version) + 1;
+  collabDraftVersions[payload.sessionKey] = nextVer;
+  const el = selectedKey.value === payload.sessionKey ? composerEl.value : null;
+  const cursorStart = typeof el?.selectionStart === 'number' ? el.selectionStart : liveText.length;
+  const cursorEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : cursorStart;
+  lastCollabDraftSendAt = Date.now();
   collab.publishDraftUpdate({
-    roomId,
-    projectId,
-    sessionKey,
-    text: val,
-    cursorStart: typeof el?.selectionStart === 'number' ? el.selectionStart : null,
-    cursorEnd: typeof el?.selectionEnd === 'number' ? el.selectionEnd : null,
+    roomId: payload.roomId,
+    projectId: payload.projectId,
+    sessionKey: payload.sessionKey,
+    text: liveText,
+    cursorStart,
+    cursorEnd,
     version: nextVer,
+    op: liveOp,
   });
+}
+
+function dispatchCollabDraftOp(payload: {
+  roomId: string;
+  projectId: string;
+  sessionKey: string;
+  text: string;
+  op: import('@/types/protocol').CollabTextOp;
+}, immediate = false) {
+  const elapsed = Date.now() - lastCollabDraftSendAt;
+  if (immediate || elapsed >= 25) {
+    if (collabDraftPublishTimer) {
+      clearTimeout(collabDraftPublishTimer);
+      collabDraftPublishTimer = null;
+    }
+    pendingCollabDraftPublish = null;
+    sendCollabDraftOpNow(payload);
+    return;
+  }
+  pendingCollabDraftPublish = payload;
+  if (!collabDraftPublishTimer) {
+    collabDraftPublishTimer = setTimeout(() => {
+      collabDraftPublishTimer = null;
+      const queued = pendingCollabDraftPublish;
+      pendingCollabDraftPublish = null;
+      if (queued) {
+        sendCollabDraftOpNow(queued);
+      }
+    }, Math.max(5, 25 - elapsed));
+  }
 }
 
 function flushPendingCollabDraftPublish() {
@@ -5811,13 +5896,51 @@ function flushPendingCollabDraftPublish() {
   const pending = pendingCollabDraftPublish;
   pendingCollabDraftPublish = null;
   if (pending) {
-    publishCollabDraftNow(pending.roomId, pending.projectId, pending.sessionKey, pending.text);
+    sendCollabDraftOpNow(pending);
   }
 }
 
+function publishCollabCursorPresenceNow(force = false) {
+  if (!settings.collabEnabled || collab.connectionState !== 'connected') return;
+  const roomId = activeCollabDraftRoom.value;
+  const el = composerEl.value;
+  if (!roomId || !el || !isWorkViewActive.value || isRecalling.value) return;
+  const start = typeof el.selectionStart === 'number' ? el.selectionStart : null;
+  const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
+  const activity = promptText.value.trim().length > 0 ? 'typing' : 'viewing';
+  const sig = `${roomId}|${activity}|${start ?? 'n'}|${end ?? 'n'}`;
+  if (!force && sig === lastSentCursorSig) return;
+  lastSentCursorSig = sig;
+  collab.publishPresence(roomId, activity, null, null, {
+    cursorStart: start,
+    cursorEnd: end,
+  });
+}
+
+function scheduleCollabCursorPresence(immediate = false) {
+  if (!settings.collabEnabled || collab.connectionState !== 'connected') return;
+  if (!activeCollabDraftRoom.value) return;
+  if (immediate) {
+    if (collabCursorPresenceTimer) {
+      clearTimeout(collabCursorPresenceTimer);
+      collabCursorPresenceTimer = null;
+    }
+    publishCollabCursorPresenceNow(false);
+    return;
+  }
+  if (collabCursorPresenceTimer) return;
+  collabCursorPresenceTimer = setTimeout(() => {
+    collabCursorPresenceTimer = null;
+    publishCollabCursorPresenceNow(false);
+  }, 55);
+}
+
 function detachCollabDraftRoom() {
-  // Flush any trailing keystrokes typed within the 80ms debounce window BEFORE leaving the room.
   flushPendingCollabDraftPublish();
+  if (collabCursorPresenceTimer) {
+    clearTimeout(collabCursorPresenceTimer);
+    collabCursorPresenceTimer = null;
+  }
   if (collabMirrorClearTimer) {
     clearTimeout(collabMirrorClearTimer);
     collabMirrorClearTimer = null;
@@ -5828,12 +5951,77 @@ function detachCollabDraftRoom() {
   leaveCollabDraftRoom = null;
   activeCollabDraftRoom.value = null;
   collabMirrorSourceLabel.value = null;
+  lastSentCursorSig = '';
 }
 
 function detachCollabProjectRoom() {
   leaveCollabProjectRoom?.();
   leaveCollabProjectRoom = null;
   activeCollabProjectRoom.value = null;
+}
+
+function persistMergedCollabDraft(sessionKey: string, text: string) {
+  draftCache[sessionKey] = text;
+  setDraftPreview(sessionKey, text);
+  try {
+    if (text) localStorage.setItem(lsDraftKey(sessionKey), text);
+    else localStorage.removeItem(lsDraftKey(sessionKey));
+  } catch {
+    // ignore storage quota errors
+  }
+  void durableStorage.saveDraft(`work:${sessionKey}`, text);
+}
+
+function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraftAck) {
+  const sessionKey = ack.session_key;
+  if (!sessionKey) return;
+  const ot = collabOtSessions.get(sessionKey);
+  if (!ot) {
+    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ack.version);
+    return;
+  }
+  const isSelected = selectedKey.value === sessionKey;
+  const el = isSelected ? composerEl.value : null;
+  const prevSelStart = typeof el?.selectionStart === 'number' ? el.selectionStart : null;
+  const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
+
+  const { nextOpToSend, reconciledText } = ot.handleAck(ack);
+  collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ot.serverVersion);
+
+  if (reconciledText !== null) {
+    persistMergedCollabDraft(sessionKey, reconciledText);
+    if (isSelected && !isRecalling.value && promptText.value !== reconciledText) {
+      hydratedDraftKey = sessionKey;
+      suppressDraftWatch = true;
+      promptText.value = reconciledText;
+      suppressDraftWatch = false;
+      void nextTick(() => {
+        autoResizeComposer();
+        const curEl = composerEl.value;
+        if (
+          curEl &&
+          selectedKey.value === sessionKey &&
+          prevSelStart !== null &&
+          prevSelEnd !== null &&
+          document.activeElement === curEl
+        ) {
+          const clampedStart = Math.min(prevSelStart, reconciledText.length);
+          const clampedEnd = Math.min(prevSelEnd, reconciledText.length);
+          curEl.setSelectionRange(clampedStart, clampedEnd);
+        }
+      });
+    }
+  }
+
+  if (nextOpToSend && activeCollabDraftRoom.value === ack.room_id) {
+    dispatchCollabDraftOp({
+      roomId: ack.room_id,
+      projectId: ack.project_id,
+      sessionKey,
+      text: ot.localText,
+      op: nextOpToSend,
+    });
+  }
 }
 
 function applyIncomingCollabDraft(
@@ -5843,49 +6031,113 @@ function applyIncomingCollabDraft(
   const sessionKey = incoming.session_key;
   if (!sessionKey) return;
   if (incoming.updated_by.client_id === settings.clientId) {
-    // Keep our local version counter caught up with our own warm draft echoed in room_snapshot after reload.
     collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, incoming.version);
+    const existingOt = collabOtSessions.get(sessionKey);
+    if (existingOt && opts?.fromSnapshot) {
+      existingOt.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
+    }
     return;
   }
+
+  const selfUserId = collab.selfActor?.user_id;
+  const isSameUser = Boolean(selfUserId && incoming.updated_by.user_id === selfUserId);
+  if (!isSameUser) {
+    // Org teammate draft: never modify local composer (shown as teammate preview chip).
+    return;
+  }
+
   const isSelected = selectedKey.value === sessionKey;
   const localText = isSelected
     ? promptText.value
     : (draftCache[sessionKey] ?? readSyncDraft(sessionKey) ?? '');
-  const res = reconcileIncomingDraft({
-    localText,
-    localVersion: collabDraftVersions[sessionKey] ?? 0,
-    incoming,
-    selfUserId: collab.selfActor?.user_id,
-    selfClientId: settings.clientId,
-  });
-  if (res.action === 'mirror_local') {
-    collabDraftVersions[sessionKey] = res.version;
-    draftCache[sessionKey] = res.text;
-    setDraftPreview(sessionKey, res.text);
-    if (!opts?.fromSnapshot && res.text.trim().length > 0) {
-      markRemoteDraftTyping(sessionKey);
-    } else if (!res.text.trim()) {
+  const ot = getCollabOtSession(sessionKey, localText);
+
+  if (opts?.fromSnapshot) {
+    // When hydrating from snapshot, don't clobber an offline unsynced local draft if we already
+    // have local edits pending.
+    if (ot.inFlight || ot.pendingOps.length > 0) return;
+    if (ot.serverVersion === 0 && localText.trim().length > 0 && incoming.text.trim().length === 0) {
+      return;
+    }
+    const hydrated = ot.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
+    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ot.serverVersion);
+    if (!hydrated.changed) return;
+    persistMergedCollabDraft(sessionKey, hydrated.nextLocalText);
+    if (!hydrated.nextLocalText.trim()) {
       clearRemoteDraftTyping(sessionKey);
     }
-    try {
-      if (res.text) localStorage.setItem(lsDraftKey(sessionKey), res.text);
-      else localStorage.removeItem(lsDraftKey(sessionKey));
-    } catch {
-      // ignore storage quota errors
-    }
-    void durableStorage.saveDraft(`work:${sessionKey}`, res.text);
     if (isSelected && !isRecalling.value) {
       hydratedDraftKey = sessionKey;
       suppressDraftWatch = true;
-      promptText.value = res.text;
+      promptText.value = hydrated.nextLocalText;
       suppressDraftWatch = false;
       void nextTick(() => autoResizeComposer());
-      collabMirrorSourceLabel.value = formatCollaboratorLabel(res.actor, collab.selfActor?.user_id);
+    }
+    return;
+  }
+
+  // Capture local caret BEFORE merging the remote OT edit so we shift it smoothly without jumping.
+  const el = isSelected ? composerEl.value : null;
+  const prevSelStart = typeof el?.selectionStart === 'number' ? el.selectionStart : null;
+  const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
+
+  const merged = ot.handleRemoteBroadcast(incoming);
+  collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ot.serverVersion);
+
+  // Align the authoring peer's cursor in the roomPeers overlay with our local OT state
+  if (merged.remoteCursorStart !== null) {
+    collab.updatePeerCursorInRoom(
+      incoming.room_id,
+      incoming.updated_by.client_id,
+      merged.remoteCursorStart,
+      merged.remoteCursorEnd
+    );
+  }
+
+  if (merged.nextLocalText.trim().length > 0) {
+    markRemoteDraftTyping(sessionKey);
+  } else {
+    clearRemoteDraftTyping(sessionKey);
+  }
+
+  if (merged.changed) {
+    persistMergedCollabDraft(sessionKey, merged.nextLocalText);
+    if (isSelected && !isRecalling.value) {
+      hydratedDraftKey = sessionKey;
+      suppressDraftWatch = true;
+      promptText.value = merged.nextLocalText;
+      suppressDraftWatch = false;
+      void nextTick(() => {
+        autoResizeComposer();
+        const curEl = composerEl.value;
+        if (
+          curEl &&
+          selectedKey.value === sessionKey &&
+          prevSelStart !== null &&
+          prevSelEnd !== null &&
+          document.activeElement === curEl
+        ) {
+          const nextSel = transformCursorRange(
+            prevSelStart,
+            prevSelEnd,
+            merged.remoteOpsAppliedToLocal,
+            merged.nextLocalText.length,
+            false
+          );
+          curEl.setSelectionRange(nextSel.start, nextSel.end);
+        }
+      });
+      collabMirrorSourceLabel.value = formatCollaboratorLabel(
+        incoming.updated_by,
+        collab.selfActor?.user_id
+      );
       if (collabMirrorClearTimer) clearTimeout(collabMirrorClearTimer);
       collabMirrorClearTimer = setTimeout(() => {
         collabMirrorSourceLabel.value = null;
-      }, 4500);
+      }, 3500);
     }
+  } else if (isSelected) {
+    composerCursorLayoutTick.value += 1;
   }
 }
 
@@ -5908,6 +6160,7 @@ function applyIncomingCollabDraftClear(payload: {
   });
   if (res.action === 'clear_local') {
     collabDraftVersions[sessionKey] = res.version;
+    collabOtSessions.get(sessionKey)?.handleClear(res.version);
     draftCache[sessionKey] = '';
     setDraftPreview(sessionKey, '');
     clearRemoteDraftTyping(sessionKey);
@@ -5946,7 +6199,7 @@ function attachCollabDraftRoom(sessionKey: string | null) {
   activeCollabDraftRoom.value = roomId;
   // When the hub's snapshot for this session arrives, if we already have a non-empty local draft
   // (e.g. typed offline or before collab finished connecting) and the hub has no draft for us yet,
-  // publish it once so other devices immediately see it without waiting for another keystroke.
+  // publish it once via OT so other devices immediately see it without waiting for another keystroke.
   unsubCollabDraftSnapshot = collab.onRoomSnapshot(roomId, ({ drafts }) => {
     if (
       selectedKey.value !== sessionKey ||
@@ -5957,13 +6210,23 @@ function attachCollabDraftRoom(sessionKey: string | null) {
       return;
     }
     const localVal = promptText.value;
-    if (!localVal.trim()) return;
     const selfUid = collab.selfActor?.user_id;
     const hubHasOwnUserDraft = drafts.some(
       (d) => d.text.trim().length > 0 && (!selfUid || d.updated_by.user_id === selfUid)
     );
-    if (!hubHasOwnUserDraft) {
-      publishCollabDraftNow(roomId, pid, sessionKey, localVal);
+    if (localVal.trim() && !hubHasOwnUserDraft) {
+      const ot = getCollabOtSession(sessionKey, '');
+      ot.resetTransportState('');
+      const { opToSend } = ot.applyLocalEdit(localVal);
+      if (opToSend) {
+        dispatchCollabDraftOp(
+          { roomId, projectId: pid, sessionKey, text: localVal, op: opToSend },
+          true
+        );
+      }
+    }
+    if (composerEl.value && document.activeElement === composerEl.value) {
+      publishCollabCursorPresenceNow(true);
     }
   });
   leaveCollabDraftRoom = collab.joinRoom(roomId);
@@ -5978,23 +6241,38 @@ function scheduleCollabDraftPublish(sessionKey: string, val: string) {
   const roomId = activeCollabDraftRoom.value;
   if (!roomId || sessionKey.startsWith('pending:')) return;
   collabMirrorSourceLabel.value = null;
+  const ot = getCollabOtSession(sessionKey, '');
+  if (collab.connectionState !== 'connected') {
+    ot.syncLocalOnly(val);
+    return;
+  }
   const pid = activeProject.value?.id ?? 'global';
-  pendingCollabDraftPublish = { roomId, projectId: pid, sessionKey, text: val };
-  if (collabDraftPublishTimer) clearTimeout(collabDraftPublishTimer);
-  collabDraftPublishTimer = setTimeout(() => {
-    collabDraftPublishTimer = null;
-    const pending = pendingCollabDraftPublish;
-    pendingCollabDraftPublish = null;
-    if (pending) {
-      publishCollabDraftNow(pending.roomId, pending.projectId, pending.sessionKey, pending.text);
-    }
-  }, 80);
+  const { opToSend, appliedLocalOps } = ot.applyLocalEdit(val);
+  if (appliedLocalOps.length > 0) {
+    // Shift remote peers' cursors locally on every keystroke so their carets move forward smoothly
+    collab.transformPeerCursorsInRoom(roomId, appliedLocalOps, val.length, {
+      excludeClientId: settings.clientId,
+      onlyUserId: collab.selfActor?.user_id,
+    });
+    composerCursorLayoutTick.value += 1;
+  }
+  if (opToSend) {
+    dispatchCollabDraftOp({
+      roomId,
+      projectId: pid,
+      sessionKey,
+      text: val,
+      op: opToSend,
+    });
+  }
 }
 
-// Subscribe once to project-wide draft updates & clears so ALL sessions in the sidebar stay in sync
-// even when you are viewing a different session.
+// Subscribe once to project-wide draft updates, OT acks & clears so ALL sessions stay in sync.
 unsubCollabAnyDraftUpdate = collab.onAnyDraftUpdate((incoming, meta) => {
   applyIncomingCollabDraft(incoming, meta);
+});
+unsubCollabAnyDraftAck = collab.onAnyDraftAck((ack) => {
+  applyIncomingCollabDraftAck(ack);
 });
 unsubCollabAnyDraftClear = collab.onAnyDraftClear((payload) => {
   applyIncomingCollabDraftClear(payload);
@@ -6052,6 +6330,8 @@ onUnmounted(() => {
   detachCollabProjectRoom();
   unsubCollabAnyDraftUpdate?.();
   unsubCollabAnyDraftUpdate = null;
+  unsubCollabAnyDraftAck?.();
+  unsubCollabAnyDraftAck = null;
   unsubCollabAnyDraftClear?.();
   unsubCollabAnyDraftClear = null;
   clearAllRemoteDraftTyping();
@@ -12847,7 +13127,7 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
             </div>
 
-            <!-- Optional WebSocket Live Collab Indicator (Same-User Mirroring & Org Teammate Draft Previews) -->
+            <!-- Optional WebSocket Live Collab Indicator (Multi-Cursor Presence & Org Teammate Previews) -->
             <div
               v-if="
                 settings.collabEnabled &&
@@ -12855,20 +13135,26 @@ async function quickApproveSessionReview(approvalId: string) {
               "
               class="t3-collab-strip"
             >
-              <span v-if="collabMirrorSourceLabel" class="t3-collab-pill t3-collab-pill--live">
-                <span class="t3-collab-dot" aria-hidden="true" />
-                Live draft from {{ collabMirrorSourceLabel }}
+              <span
+                v-for="peer in collabDraftPeers"
+                :key="peer.actor.client_id"
+                class="t3-collab-pill"
+                :class="{ 't3-collab-pill--live': peer.activity === 'typing' }"
+              >
+                <span
+                  class="t3-collab-dot"
+                  :style="{ backgroundColor: assignCollaboratorColor(peer.actor.client_id).caret }"
+                  aria-hidden="true"
+                />
+                {{ formatCollaboratorLabel(peer.actor, collab.selfActor?.user_id) }}
+                <span v-if="peer.activity === 'typing'" class="t3-collab-pill__state">typing</span>
               </span>
               <span
-                v-else-if="collabDraftPeers.length > 0 && collabTeammateDrafts.length === 0"
-                class="t3-collab-pill"
+                v-if="collabMirrorSourceLabel && collabDraftPeers.length === 0"
+                class="t3-collab-pill t3-collab-pill--live"
               >
-                <span class="t3-collab-dot t3-collab-dot--idle" aria-hidden="true" />
-                {{
-                  collabDraftPeers.length === 1
-                    ? `${formatCollaboratorLabel(collabDraftPeers[0].actor, collab.selfActor?.user_id)} connected`
-                    : `${collabDraftPeers.length} devices connected`
-                }}
+                <span class="t3-collab-dot" aria-hidden="true" />
+                Live draft from {{ collabMirrorSourceLabel }}
               </span>
               <div
                 v-for="td in collabTeammateDrafts"
@@ -12883,18 +13169,32 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
             </div>
 
-            <textarea
-              ref="composerEl"
-              v-model="promptText"
-              rows="1"
-              class="t3-composer-textarea"
-              placeholder=""
-              aria-label="Message"
-              @focus="onComposerFocus"
-              @keydown="onComposerKeydown"
-              @paste="onComposerPaste"
-              @input="autoResizeComposer"
-            />
+            <div class="t3-composer-editor-wrap">
+              <AeCollabCursorsOverlay
+                v-if="settings.collabEnabled && !isRecalling && collabComposerCursorPeers.length > 0"
+                :textarea-el="composerEl"
+                :text="promptText"
+                :peers="collabComposerCursorPeers"
+                :self-user-id="collab.selfActor?.user_id"
+                :layout-tick="composerCursorLayoutTick"
+              />
+              <textarea
+                ref="composerEl"
+                v-model="promptText"
+                rows="1"
+                class="t3-composer-textarea"
+                placeholder=""
+                aria-label="Message"
+                @focus="onComposerFocus"
+                @keydown="onComposerKeydown"
+                @keyup="scheduleCollabCursorPresence(false)"
+                @mouseup="scheduleCollabCursorPresence(false)"
+                @click="scheduleCollabCursorPresence(false)"
+                @select="scheduleCollabCursorPresence(false)"
+                @paste="onComposerPaste"
+                @input="autoResizeComposer"
+              />
+            </div>
 
             <input
               ref="imageInputEl"
@@ -17473,7 +17773,16 @@ async function quickApproveSessionReview(approvalId: string) {
   object-fit: cover;
 }
 
+.t3-composer-editor-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
 .t3-composer-textarea {
+  position: relative;
+  z-index: 1;
   width: 100%;
   min-height: 44px;
   max-height: 180px;
@@ -20718,6 +21027,11 @@ async function quickApproveSessionReview(approvalId: string) {
   border-color: var(--ae-accent-border);
   color: var(--ae-accent-primary);
   background: var(--ae-accent-primary-soft);
+}
+
+.t3-collab-pill__state {
+  opacity: 0.78;
+  font-size: 10px;
 }
 
 .t3-collab-teammate {
