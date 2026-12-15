@@ -1,0 +1,1302 @@
+/**
+ * Pure, zero-dependency Vector PDF-1.4 exporter for MetroDeck Spatial Canvas diagram notes (`.board.json`).
+ *
+ * Renders sections, sticky notes, all 10 architecture/flowchart shapes, text labels,
+ * Bezier connectors with directional arrowheads + label pills, freehand pen strokes,
+ * and Mermaid diagram cards (with optional 2x rasterized SVG image embedding in browser contexts)
+ * into a standards-compliant `%PDF-1.4` binary with accurate `xref` byte offsets.
+ */
+
+import { computeConnectorGeometry, type AnchorSide } from './canvasConnectors.ts';
+import { sortSectionsForRender } from './canvasSections.ts';
+import { buildComplexShapePaths, normalizeShapeVariant, type CanvasShapeVariant } from './canvasShapes.ts';
+import { detectMermaidDiagramKind } from './mermaidRenderer.ts';
+
+export type ExportBoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
+export type ExportConnectorDirection = 'forward' | 'backward' | 'both' | 'none';
+
+export interface ExportBoardNode {
+  id: string;
+  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text: string;
+  color: ExportBoardColor;
+  shape?: CanvasShapeVariant;
+  parentId?: string | null;
+}
+
+export interface ExportBoardConnector {
+  id: string;
+  fromId: string;
+  toId: string;
+  label?: string;
+  color?: ExportBoardColor;
+  direction?: ExportConnectorDirection;
+  fromAnchor?: AnchorSide;
+  toAnchor?: AnchorSide;
+  fromPoint?: { x: number; y: number } | null;
+  toPoint?: { x: number; y: number } | null;
+}
+
+export interface ExportBoardStroke {
+  id: string;
+  color: ExportBoardColor;
+  width: number;
+  points: Array<[number, number]>;
+}
+
+export interface ExportBoardState {
+  version?: number;
+  viewport?: { x: number; y: number; zoom: number };
+  nodes: ExportBoardNode[];
+  connectors: ExportBoardConnector[];
+  strokes: ExportBoardStroke[];
+}
+
+export interface EmbeddedJpegImage {
+  bytes: Uint8Array;
+  width: number;
+  height: number;
+}
+
+export interface BuildBoardPdfOptions {
+  title?: string;
+  theme?: 'light' | 'dark';
+  paddingPt?: number;
+  exportedAt?: string;
+  mermaidImages?: Record<string, EmbeddedJpegImage>;
+}
+
+export interface BoardExportBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  width: number;
+  height: number;
+  isEmpty: boolean;
+}
+
+interface Rgb {
+  r: number;
+  g: number;
+  b: number;
+}
+
+interface ColorThemeEntry {
+  stickyBg: Rgb;
+  stickyBorder: Rgb;
+  stickyText: Rgb;
+  shapeBg: Rgb;
+  shapeBorder: Rgb;
+  shapeText: Rgb;
+  sectionBg: Rgb;
+  sectionBorder: Rgb;
+  sectionText: Rgb;
+  stroke: Rgb;
+}
+
+function hexToRgb(hex: string): Rgb {
+  const clean = hex.replace('#', '').trim();
+  const num = Number.parseInt(clean, 16);
+  if (!Number.isFinite(num)) return { r: 0.2, g: 0.2, b: 0.25 };
+  return {
+    r: ((num >> 16) & 255) / 255,
+    g: ((num >> 8) & 255) / 255,
+    b: (num & 255) / 255,
+  };
+}
+
+function blendRgb(fg: Rgb, bg: Rgb, alpha: number): Rgb {
+  const a = Math.max(0, Math.min(1, alpha));
+  return {
+    r: fg.r * a + bg.r * (1 - a),
+    g: fg.g * a + bg.g * (1 - a),
+    b: fg.b * a + bg.b * (1 - a),
+  };
+}
+
+function buildPalette(theme: 'light' | 'dark'): {
+  pageBg: Rgb;
+  headerBg: Rgb;
+  headerBorder: Rgb;
+  textPrimary: Rgb;
+  textMuted: Rgb;
+  shadow: Rgb;
+  pillBg: Rgb;
+  pillBorder: Rgb;
+  mermaidBg: Rgb;
+  mermaidBorder: Rgb;
+  colors: Record<ExportBoardColor, ColorThemeEntry>;
+} {
+  const isDark = theme === 'dark';
+  const pageBg = isDark ? hexToRgb('#0F121B') : hexToRgb('#FFFFFF');
+  const textPrimary = isDark ? hexToRgb('#F3F4FA') : hexToRgb('#0F172A');
+  const textMuted = isDark ? hexToRgb('#94A3B8') : hexToRgb('#64748B');
+
+  const raw: Record<
+    ExportBoardColor,
+    { stickyBg: string; stickyBorder: string; stickyText: string; accent: string; darkText: string }
+  > = {
+    amber: {
+      stickyBg: '#FEF08A',
+      stickyBorder: '#D97706',
+      stickyText: '#422006',
+      accent: '#D97706',
+      darkText: '#78350F',
+    },
+    sky: {
+      stickyBg: '#BAE6FD',
+      stickyBorder: '#0284C7',
+      stickyText: '#082F49',
+      accent: '#0284C7',
+      darkText: '#0C4A6E',
+    },
+    emerald: {
+      stickyBg: '#A7F3D0',
+      stickyBorder: '#059669',
+      stickyText: '#022C22',
+      accent: '#059669',
+      darkText: '#064E3B',
+    },
+    rose: {
+      stickyBg: '#FECDD3',
+      stickyBorder: '#E11D48',
+      stickyText: '#4C0519',
+      accent: '#E11D48',
+      darkText: '#881337',
+    },
+    violet: {
+      stickyBg: '#DDD6FE',
+      stickyBorder: '#7C3AED',
+      stickyText: '#2E1065',
+      accent: '#7C3AED',
+      darkText: '#4C1D95',
+    },
+    slate: {
+      stickyBg: '#E2E8F0',
+      stickyBorder: '#475569',
+      stickyText: '#0F172A',
+      accent: '#475569',
+      darkText: '#1E293B',
+    },
+  };
+
+  const colors = {} as Record<ExportBoardColor, ColorThemeEntry>;
+  for (const key of Object.keys(raw) as ExportBoardColor[]) {
+    const spec = raw[key];
+    const accentRgb = hexToRgb(spec.accent);
+    colors[key] = {
+      stickyBg: hexToRgb(spec.stickyBg),
+      stickyBorder: hexToRgb(spec.stickyBorder),
+      stickyText: hexToRgb(spec.stickyText),
+      shapeBg: blendRgb(accentRgb, pageBg, isDark ? 0.22 : 0.12),
+      shapeBorder: accentRgb,
+      shapeText: isDark ? textPrimary : hexToRgb(spec.darkText),
+      sectionBg: blendRgb(accentRgb, pageBg, isDark ? 0.1 : 0.06),
+      sectionBorder: blendRgb(accentRgb, pageBg, isDark ? 0.55 : 0.55),
+      sectionText: isDark ? textPrimary : hexToRgb(spec.darkText),
+      stroke: accentRgb,
+    };
+  }
+
+  return {
+    pageBg,
+    headerBg: isDark ? hexToRgb('#151926') : hexToRgb('#F8FAFC'),
+    headerBorder: isDark ? hexToRgb('#272E42') : hexToRgb('#E2E8F0'),
+    textPrimary,
+    textMuted,
+    shadow: isDark ? hexToRgb('#07090E') : hexToRgb('#E2E8F0'),
+    pillBg: isDark ? hexToRgb('#1B2030') : hexToRgb('#FFFFFF'),
+    pillBorder: isDark ? hexToRgb('#334155') : hexToRgb('#CBD5E1'),
+    mermaidBg: isDark ? hexToRgb('#141824') : hexToRgb('#F8FAFC'),
+    mermaidBorder: isDark ? hexToRgb('#334155') : hexToRgb('#CBD5E1'),
+    colors,
+  };
+}
+
+function rgbFill(c: Rgb): string {
+  return `${c.r.toFixed(3)} ${c.g.toFixed(3)} ${c.b.toFixed(3)} rg`;
+}
+
+function rgbStroke(c: Rgb): string {
+  return `${c.r.toFixed(3)} ${c.g.toFixed(3)} ${c.b.toFixed(3)} RG`;
+}
+
+function fmt(n: number): string {
+  return Number.isFinite(n) ? Number(n.toFixed(2)).toString() : '0';
+}
+
+/**
+ * Sanitize UTF-8 strings for PDF standard Type1 Helvetica/Courier WinAnsiEncoding,
+ * replacing common typographic Unicode characters cleanly and escaping PDF literals.
+ */
+export function sanitizePdfText(input: string): string {
+  const normalized = (input ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/[\u2192\u2794\u27A1]/g, '->')
+    .replace(/\u2190/g, '<-')
+    .replace(/\u2194/g, '<->')
+    .replace(/[\u2014\u2013]/g, '--')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\u2026/g, '...')
+    .replace(/[\u2022\u00B7]/g, '*')
+    .replace(/\u00A0/g, ' ');
+
+  let out = '';
+  for (let i = 0; i < normalized.length; i += 1) {
+    const code = normalized.charCodeAt(i);
+    if (code >= 32 && code <= 126) {
+      out += normalized[i];
+    } else if (code === 9) {
+      out += '  ';
+    } else if (code === 10) {
+      out += '\n';
+    }
+  }
+  return out;
+}
+
+function escapePdfLiteral(str: string): string {
+  return str.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+/** Approximate glyph width in points for standard Helvetica / Courier to wrap lines cleanly. */
+function estimateTextWidth(text: string, fontSize: number, monospace = false): number {
+  if (monospace) return text.length * fontSize * 0.6;
+  let units = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if ('iIl1!|.,:;\'"` '.includes(ch)) units += 0.28;
+    else if ('fjt()[]{}'.includes(ch)) units += 0.35;
+    else if ('mMwW@%'.includes(ch)) units += 0.84;
+    else if (ch >= 'A' && ch <= 'Z') units += 0.66;
+    else units += 0.54;
+  }
+  return units * fontSize;
+}
+
+function wrapTextLines(
+  raw: string,
+  maxWidth: number,
+  fontSize: number,
+  maxLines: number,
+  monospace = false
+): string[] {
+  const clean = sanitizePdfText(raw);
+  const paragraphs = clean.split('\n');
+  const lines: string[] = [];
+  const safeMaxW = Math.max(fontSize * 2, maxWidth);
+
+  for (const para of paragraphs) {
+    const trimmed = para.trimEnd();
+    if (!trimmed) {
+      if (lines.length < maxLines) lines.push('');
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let current = '';
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (estimateTextWidth(candidate, fontSize, monospace) <= safeMaxW) {
+        current = candidate;
+      } else {
+        if (current) {
+          lines.push(current);
+          if (lines.length >= maxLines) break;
+        }
+        // Break overly long single token if needed
+        if (estimateTextWidth(word, fontSize, monospace) > safeMaxW) {
+          let chunk = '';
+          for (const ch of word) {
+            if (estimateTextWidth(chunk + ch, fontSize, monospace) > safeMaxW && chunk) {
+              lines.push(chunk);
+              if (lines.length >= maxLines) break;
+              chunk = ch;
+            } else {
+              chunk += ch;
+            }
+          }
+          current = chunk;
+        } else {
+          current = word;
+        }
+      }
+      if (lines.length >= maxLines) break;
+    }
+    if (lines.length >= maxLines) break;
+    if (current) lines.push(current);
+  }
+
+  if (lines.length > maxLines) {
+    const sliced = lines.slice(0, maxLines);
+    const last = sliced[sliced.length - 1];
+    sliced[sliced.length - 1] = last.length > 3 ? `${last.slice(0, -3)}...` : `${last}...`;
+    return sliced;
+  }
+  return lines;
+}
+
+/**
+ * Sanitize a board or note title into a safe `.pdf` download filename.
+ */
+export function sanitizePdfFilename(rawTitle?: string | null): string {
+  const base = (rawTitle ?? '')
+    .trim()
+    .replace(/\.board\.json$/i, '')
+    .replace(/\.pdf$/i, '')
+    .replace(/[\\/:*?"<>|]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return `${base || 'diagram-note'}.pdf`;
+}
+
+/**
+ * Parse a `.board.json` string defensively into an `ExportBoardState`.
+ */
+export function parseBoardJsonForExport(raw: string): ExportBoardState {
+  try {
+    const parsed = JSON.parse(raw) as Partial<ExportBoardState>;
+    return {
+      version: typeof parsed?.version === 'number' ? parsed.version : 1,
+      viewport: parsed?.viewport,
+      nodes: Array.isArray(parsed?.nodes) ? parsed.nodes : [],
+      connectors: Array.isArray(parsed?.connectors) ? parsed.connectors : [],
+      strokes: Array.isArray(parsed?.strokes) ? parsed.strokes : [],
+    };
+  } catch {
+    return { version: 1, nodes: [], connectors: [], strokes: [] };
+  }
+}
+
+/**
+ * Compute tight world-space bounding box across all nodes, connectors, and strokes.
+ */
+export function computeBoardExportBounds(board: ExportBoardState): BoardExportBounds {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  const includePoint = (x: number, y: number, pad = 0) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    minX = Math.min(minX, x - pad);
+    minY = Math.min(minY, y - pad);
+    maxX = Math.max(maxX, x + pad);
+    maxY = Math.max(maxY, y + pad);
+  };
+
+  for (const n of board.nodes) {
+    includePoint(n.x, n.y);
+    includePoint(n.x + Math.max(10, n.w), n.y + Math.max(10, n.h));
+  }
+
+  const nodeMap = new Map(board.nodes.map((n) => [n.id, n]));
+  const nodeById = (id: string) => nodeMap.get(id);
+  for (const c of board.connectors) {
+    const geom = computeConnectorGeometry(c, nodeById);
+    if (!geom) continue;
+    includePoint(geom.x1, geom.y1, 14);
+    includePoint(geom.x2, geom.y2, 14);
+    includePoint(geom.c1.x, geom.c1.y, 6);
+    includePoint(geom.c2.x, geom.c2.y, 6);
+    includePoint(geom.midX, geom.midY, c.label ? 32 : 8);
+  }
+
+  for (const s of board.strokes) {
+    const pad = Math.max(2, s.width || 2);
+    for (const [px, py] of s.points) {
+      includePoint(px, py, pad);
+    }
+  }
+
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return { minX: 0, minY: 0, maxX: 640, maxY: 400, width: 640, height: 400, isEmpty: true };
+  }
+
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+    isEmpty: false,
+  };
+}
+
+// ============================================================================
+// Vector Path Conversion (SVG path commands -> native PDF path operators)
+// ============================================================================
+
+/**
+ * Convert an SVG elliptical arc segment into 1..4 cubic Bezier segments
+ * (W3C SVG 1.1 Implementation Notes F.6.5 & F.6.6).
+ */
+function svgArcToCubicBeziers(
+  x1: number,
+  y1: number,
+  rxIn: number,
+  ryIn: number,
+  xAxisRotationDeg: number,
+  largeArcFlag: number,
+  sweepFlag: number,
+  x2: number,
+  y2: number
+): Array<[number, number, number, number, number, number]> {
+  if ((x1 === x2 && y1 === y2) || rxIn === 0 || ryIn === 0) {
+    return [[x1, y1, x2, y2, x2, y2]];
+  }
+  let rx = Math.abs(rxIn);
+  let ry = Math.abs(ryIn);
+  const phi = (xAxisRotationDeg * Math.PI) / 180;
+  const cosPhi = Math.cos(phi);
+  const sinPhi = Math.sin(phi);
+
+  const dx2 = (x1 - x2) / 2;
+  const dy2 = (y1 - y2) / 2;
+  const x1p = cosPhi * dx2 + sinPhi * dy2;
+  const y1p = -sinPhi * dx2 + cosPhi * dy2;
+
+  const rxSq = rx * rx;
+  const rySq = ry * ry;
+  const x1pSq = x1p * x1p;
+  const y1pSq = y1p * y1p;
+
+  const lambda = x1pSq / rxSq + y1pSq / rySq;
+  if (lambda > 1) {
+    const scale = Math.sqrt(lambda);
+    rx *= scale;
+    ry *= scale;
+  }
+
+  const rx2 = rx * rx;
+  const ry2 = ry * ry;
+  const num = Math.max(0, rx2 * ry2 - rx2 * y1pSq - ry2 * x1pSq);
+  const den = rx2 * y1pSq + ry2 * x1pSq;
+  const sign = largeArcFlag === sweepFlag ? -1 : 1;
+  const coef = den > 1e-9 ? sign * Math.sqrt(num / den) : 0;
+  const cxp = (coef * rx * y1p) / ry;
+  const cyp = (-coef * ry * x1p) / rx;
+
+  const cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) / 2;
+  const cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) / 2;
+
+  const vecAngle = (ux: number, uy: number, vx: number, vy: number) => {
+    const dot = ux * vx + uy * vy;
+    const len = Math.hypot(ux, uy) * Math.hypot(vx, vy);
+    const ratio = len > 1e-9 ? Math.max(-1, Math.min(1, dot / len)) : 1;
+    const ang = Math.acos(ratio);
+    return ux * vy - uy * vx < 0 ? -ang : ang;
+  };
+
+  const ux = (x1p - cxp) / rx;
+  const uy = (y1p - cyp) / ry;
+  const vx = (-x1p - cxp) / rx;
+  const vy = (-y1p - cyp) / ry;
+
+  const theta1 = vecAngle(1, 0, ux, uy);
+  let deltaTheta = vecAngle(ux, uy, vx, vy);
+  if (sweepFlag === 0 && deltaTheta > 0) deltaTheta -= Math.PI * 2;
+  if (sweepFlag === 1 && deltaTheta < 0) deltaTheta += Math.PI * 2;
+
+  const segments = Math.max(1, Math.ceil(Math.abs(deltaTheta) / (Math.PI / 2)));
+  const segAngle = deltaTheta / segments;
+  const k = (4 / 3) * Math.tan(segAngle / 4);
+
+  const mapPt = (ax: number, ay: number): [number, number] => [
+    cx + cosPhi * (rx * ax) - sinPhi * (ry * ay),
+    cy + sinPhi * (rx * ax) + cosPhi * (ry * ay),
+  ];
+
+  const out: Array<[number, number, number, number, number, number]> = [];
+  for (let i = 0; i < segments; i += 1) {
+    const t1 = theta1 + i * segAngle;
+    const t2 = t1 + segAngle;
+    const cos1 = Math.cos(t1);
+    const sin1 = Math.sin(t1);
+    const cos2 = Math.cos(t2);
+    const sin2 = Math.sin(t2);
+
+    const [c1x, c1y] = mapPt(cos1 - k * sin1, sin1 + k * cos1);
+    const [c2x, c2y] = mapPt(cos2 + k * sin2, sin2 - k * cos2);
+    const [ex, ey] = mapPt(cos2, sin2);
+    out.push([c1x, c1y, c2x, c2y, ex, ey]);
+  }
+  return out;
+}
+
+/**
+ * Convert an SVG path string (`M`, `L`, `Q`, `C`, `A`, `Z`) in local node space
+ * into PDF drawing operators mapped via `(tx, ty)`.
+ */
+function svgPathToPdfOps(
+  d: string,
+  tx: (x: number) => number,
+  ty: (y: number) => number
+): string[] {
+  const tokens = d.match(/[MLQCAZmlqcaz]|-?\d*\.?\d+(?:e[-+]?\d+)?/g);
+  if (!tokens) return [];
+  const ops: string[] = [];
+  let idx = 0;
+  let cmd = '';
+  let curX = 0;
+  let curY = 0;
+  let startX = 0;
+  let startY = 0;
+
+  const nextNum = () => Number.parseFloat(tokens[idx++] ?? '0');
+
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (/^[MLQCAZmlqcaz]$/.test(tok)) {
+      cmd = tok;
+      idx += 1;
+      if (cmd === 'Z' || cmd === 'z') {
+        ops.push('h');
+        curX = startX;
+        curY = startY;
+        continue;
+      }
+    }
+    if (cmd === 'M') {
+      curX = nextNum();
+      curY = nextNum();
+      startX = curX;
+      startY = curY;
+      ops.push(`${fmt(tx(curX))} ${fmt(ty(curY))} m`);
+      cmd = 'L';
+    } else if (cmd === 'L') {
+      curX = nextNum();
+      curY = nextNum();
+      ops.push(`${fmt(tx(curX))} ${fmt(ty(curY))} l`);
+    } else if (cmd === 'Q') {
+      const qx = nextNum();
+      const qy = nextNum();
+      const ex = nextNum();
+      const ey = nextNum();
+      // Exact quadratic -> cubic Bezier degree elevation
+      const c1x = curX + (2 / 3) * (qx - curX);
+      const c1y = curY + (2 / 3) * (qy - curY);
+      const c2x = ex + (2 / 3) * (qx - ex);
+      const c2y = ey + (2 / 3) * (qy - ey);
+      ops.push(
+        `${fmt(tx(c1x))} ${fmt(ty(c1y))} ${fmt(tx(c2x))} ${fmt(ty(c2y))} ${fmt(tx(ex))} ${fmt(ty(ey))} c`
+      );
+      curX = ex;
+      curY = ey;
+    } else if (cmd === 'C') {
+      const c1x = nextNum();
+      const c1y = nextNum();
+      const c2x = nextNum();
+      const c2y = nextNum();
+      const ex = nextNum();
+      const ey = nextNum();
+      ops.push(
+        `${fmt(tx(c1x))} ${fmt(ty(c1y))} ${fmt(tx(c2x))} ${fmt(ty(c2y))} ${fmt(tx(ex))} ${fmt(ty(ey))} c`
+      );
+      curX = ex;
+      curY = ey;
+    } else if (cmd === 'A') {
+      const rx = nextNum();
+      const ry = nextNum();
+      const rot = nextNum();
+      const largeArc = nextNum();
+      const sweep = nextNum();
+      const ex = nextNum();
+      const ey = nextNum();
+      const cubics = svgArcToCubicBeziers(curX, curY, rx, ry, rot, largeArc, sweep, ex, ey);
+      for (const [c1x, c1y, c2x, c2y, px, py] of cubics) {
+        ops.push(
+          `${fmt(tx(c1x))} ${fmt(ty(c1y))} ${fmt(tx(c2x))} ${fmt(ty(c2y))} ${fmt(tx(px))} ${fmt(ty(py))} c`
+        );
+      }
+      curX = ex;
+      curY = ey;
+    } else {
+      idx += 1;
+    }
+  }
+  return ops;
+}
+
+/** Build a rounded rectangle path in PDF page coordinates (top-left x,y in world space mapped via tx/ty). */
+function roundedRectPdfOps(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  rIn: number,
+  tx: (wx: number) => number,
+  ty: (wy: number) => number
+): string[] {
+  const r = Math.max(0, Math.min(rIn, w / 2, h / 2));
+  const k = r * 0.55228475;
+  const x0 = x;
+  const y0 = y;
+  const x1 = x + w;
+  const y1 = y + h;
+  return [
+    `${fmt(tx(x0 + r))} ${fmt(ty(y0))} m`,
+    `${fmt(tx(x1 - r))} ${fmt(ty(y0))} l`,
+    `${fmt(tx(x1 - r + k))} ${fmt(ty(y0))} ${fmt(tx(x1))} ${fmt(ty(y0 + r - k))} ${fmt(tx(x1))} ${fmt(ty(y0 + r))} c`,
+    `${fmt(tx(x1))} ${fmt(ty(y1 - r))} l`,
+    `${fmt(tx(x1))} ${fmt(ty(y1 - r + k))} ${fmt(tx(x1 - r + k))} ${fmt(ty(y1))} ${fmt(tx(x1 - r))} ${fmt(ty(y1))} c`,
+    `${fmt(tx(x0 + r))} ${fmt(ty(y1))} l`,
+    `${fmt(tx(x0 + r - k))} ${fmt(ty(y1))} ${fmt(tx(x0))} ${fmt(ty(y1 - r + k))} ${fmt(tx(x0))} ${fmt(ty(y1 - r))} c`,
+    `${fmt(tx(x0))} ${fmt(ty(y0 + r))} l`,
+    `${fmt(tx(x0))} ${fmt(ty(y0 + r - k))} ${fmt(tx(x0 + r - k))} ${fmt(ty(y0))} ${fmt(tx(x0 + r))} ${fmt(ty(y0))} c`,
+    'h',
+  ];
+}
+
+function ellipsePdfOps(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  tx: (wx: number) => number,
+  ty: (wy: number) => number
+): string[] {
+  const kx = rx * 0.55228475;
+  const ky = ry * 0.55228475;
+  return [
+    `${fmt(tx(cx))} ${fmt(ty(cy - ry))} m`,
+    `${fmt(tx(cx + kx))} ${fmt(ty(cy - ry))} ${fmt(tx(cx + rx))} ${fmt(ty(cy - ky))} ${fmt(tx(cx + rx))} ${fmt(ty(cy))} c`,
+    `${fmt(tx(cx + rx))} ${fmt(ty(cy + ky))} ${fmt(tx(cx + kx))} ${fmt(ty(cy + ry))} ${fmt(tx(cx))} ${fmt(ty(cy + ry))} c`,
+    `${fmt(tx(cx - kx))} ${fmt(ty(cy + ry))} ${fmt(tx(cx - rx))} ${fmt(ty(cy + ky))} ${fmt(tx(cx - rx))} ${fmt(ty(cy))} c`,
+    `${fmt(tx(cx - rx))} ${fmt(ty(cy - ky))} ${fmt(tx(cx - kx))} ${fmt(ty(cy - ry))} ${fmt(tx(cx))} ${fmt(ty(cy - ry))} c`,
+    'h',
+  ];
+}
+
+function drawPdfText(
+  ops: string[],
+  text: string,
+  pdfX: number,
+  pdfY: number,
+  fontKey: 'F1' | 'F2' | 'F3',
+  fontSize: number,
+  color: Rgb
+) {
+  const safe = sanitizePdfText(text).replace(/\n/g, ' ');
+  if (!safe) return;
+  ops.push('BT');
+  ops.push(`/${fontKey} ${fmt(fontSize)} Tf`);
+  ops.push(rgbFill(color));
+  ops.push(`1 0 0 1 ${fmt(pdfX)} ${fmt(pdfY)} Tm`);
+  ops.push(`(${escapePdfLiteral(safe)}) Tj`);
+  ops.push('ET');
+}
+
+function drawArrowhead(
+  ops: string[],
+  tipX: number,
+  tipY: number,
+  fromX: number,
+  fromY: number,
+  size: number,
+  color: Rgb,
+  tx: (wx: number) => number,
+  ty: (wy: number) => number
+) {
+  const dx = tipX - fromX;
+  const dy = tipY - fromY;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-4) return;
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = -uy;
+  const py = ux;
+  const backX = tipX - ux * size;
+  const backY = tipY - uy * size;
+  const halfW = size * 0.48;
+  ops.push(rgbFill(color));
+  ops.push(`${fmt(tx(tipX))} ${fmt(ty(tipY))} m`);
+  ops.push(`${fmt(tx(backX + px * halfW))} ${fmt(ty(backY + py * halfW))} l`);
+  ops.push(`${fmt(tx(backX - px * halfW))} ${fmt(ty(backY - py * halfW))} l`);
+  ops.push('h f');
+}
+
+// ============================================================================
+// Binary PDF-1.4 Assembler
+// ============================================================================
+
+function concatBytes(chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+/**
+ * Compile a MetroDeck `ExportBoardState` into a complete, valid `%PDF-1.4` binary (`Uint8Array`).
+ */
+export function buildBoardPdfBytes(
+  board: ExportBoardState,
+  opts: BuildBoardPdfOptions = {}
+): Uint8Array {
+  const theme = opts.theme ?? 'light';
+  const palette = buildPalette(theme);
+  const title = (opts.title ?? '').trim() || 'Diagram Note';
+  const exportedAt = opts.exportedAt ?? new Date().toISOString().slice(0, 10);
+  const bounds = computeBoardExportBounds(board);
+
+  const padding = opts.paddingPt ?? 48;
+  const headerH = 40;
+  const maxContentSpan = 2200;
+  const rawSpan = Math.max(bounds.width, bounds.height);
+  const scale = rawSpan > maxContentSpan ? maxContentSpan / rawSpan : 1;
+
+  const contentW = Math.max(460, bounds.width * scale);
+  const contentH = Math.max(300, bounds.height * scale);
+  const pageW = Math.round(contentW + padding * 2);
+  const pageH = Math.round(contentH + padding * 2 + headerH);
+
+  // Center board content cleanly inside the padded area below the title bar
+  const extraX = (contentW - bounds.width * scale) / 2;
+  const extraY = (contentH - bounds.height * scale) / 2;
+  const originX = padding + extraX;
+  const originTopY = headerH + padding + extraY;
+
+  // World (top-down) -> PDF (bottom-up) coordinate mappers
+  const tx = (wx: number) => originX + (wx - bounds.minX) * scale;
+  const ty = (wy: number) => pageH - (originTopY + (wy - bounds.minY) * scale);
+
+  const ops: string[] = [];
+  const xObjects: Array<{ name: string; img: EmbeddedJpegImage }> = [];
+
+  // 1. Page background
+  ops.push(rgbFill(palette.pageBg));
+  ops.push(`0 0 ${fmt(pageW)} ${fmt(pageH)} re f`);
+
+  // 2. Crisp Title Header Bar
+  const headerBottomPdfY = pageH - headerH;
+  ops.push(rgbFill(palette.headerBg));
+  ops.push(`0 ${fmt(headerBottomPdfY)} ${fmt(pageW)} ${fmt(headerH)} re f`);
+  ops.push(rgbStroke(palette.headerBorder));
+  ops.push('0.75 w');
+  ops.push(`0 ${fmt(headerBottomPdfY)} m ${fmt(pageW)} ${fmt(headerBottomPdfY)} l S`);
+
+  drawPdfText(ops, title, 20, pageH - 25, 'F2', 13, palette.textPrimary);
+  const totalCount = board.nodes.length + board.connectors.length + board.strokes.length;
+  const metaText = `${totalCount} item${totalCount === 1 ? '' : 's'} * ${exportedAt}`;
+  const metaW = estimateTextWidth(metaText, 9.5);
+  drawPdfText(ops, metaText, Math.max(20, pageW - 20 - metaW), pageH - 24, 'F1', 9.5, palette.textMuted);
+
+  const colorFor = (c?: ExportBoardColor) => palette.colors[c ?? 'slate'] ?? palette.colors.slate;
+
+  // 3. Empty board notice
+  if (bounds.isEmpty) {
+    const emptyMsg = 'Empty diagram board';
+    const ew = estimateTextWidth(emptyMsg, 12);
+    drawPdfText(ops, emptyMsg, (pageW - ew) / 2, (pageH - headerH) / 2, 'F1', 12, palette.textMuted);
+  }
+
+  // 4. Sections (painted back-to-front using the same outer-first sort as AeCanvasBoard)
+  const sections = sortSectionsForRender(
+    board.nodes,
+    board.nodes.filter((n) => n.type === 'section')
+  );
+  for (const sec of sections) {
+    const col = colorFor(sec.color);
+    ops.push('q');
+    ops.push(rgbFill(col.sectionBg));
+    ops.push(rgbStroke(col.sectionBorder));
+    ops.push(`${fmt(1.4 * scale)} w`);
+    ops.push('[5 4] 0 d');
+    ops.push(...roundedRectPdfOps(sec.x, sec.y, sec.w, sec.h, 14, tx, ty));
+    ops.push('B');
+    ops.push('Q');
+
+    if (sec.text.trim()) {
+      const fs = Math.max(9, 12 * scale);
+      drawPdfText(
+        ops,
+        sec.text.trim(),
+        tx(sec.x + 12),
+        ty(sec.y + 18),
+        'F2',
+        fs,
+        col.sectionText
+      );
+    }
+  }
+
+  // 5. Freehand Pen Strokes
+  for (const stroke of board.strokes) {
+    if (!stroke.points || stroke.points.length < 2) continue;
+    const col = colorFor(stroke.color);
+    ops.push('q');
+    ops.push('1 J 1 j');
+    ops.push(rgbStroke(col.stroke));
+    ops.push(`${fmt(Math.max(1, (stroke.width || 3) * scale))} w`);
+    const [x0, y0] = stroke.points[0];
+    ops.push(`${fmt(tx(x0))} ${fmt(ty(y0))} m`);
+    for (let i = 1; i < stroke.points.length; i += 1) {
+      const [px, py] = stroke.points[i];
+      ops.push(`${fmt(tx(px))} ${fmt(ty(py))} l`);
+    }
+    ops.push('S');
+    ops.push('Q');
+  }
+
+  // 6. Connectors (Bezier curves + directional arrowheads + label pills)
+  const nodeMap = new Map(board.nodes.map((n) => [n.id, n]));
+  const nodeById = (id: string) => nodeMap.get(id);
+  for (const conn of board.connectors) {
+    const geom = computeConnectorGeometry(conn, nodeById);
+    if (!geom) continue;
+    const col = colorFor(conn.color ?? 'slate');
+    const dir = conn.direction ?? 'forward';
+
+    ops.push('q');
+    ops.push('1 J 1 j');
+    ops.push(rgbStroke(col.stroke));
+    ops.push(`${fmt(Math.max(1.2, 2.1 * scale))} w`);
+    ops.push(`${fmt(tx(geom.p0.x))} ${fmt(ty(geom.p0.y))} m`);
+    ops.push(
+      `${fmt(tx(geom.c1.x))} ${fmt(ty(geom.c1.y))} ${fmt(tx(geom.c2.x))} ${fmt(ty(geom.c2.y))} ${fmt(tx(geom.p3.x))} ${fmt(ty(geom.p3.y))} c S`
+    );
+
+    const arrowSize = Math.max(7, 10.5);
+    if (dir === 'forward' || dir === 'both') {
+      // Tangent at t=1 points from c2 -> p3 (fallback p0 -> p3 if degenerate)
+      const refX = Math.hypot(geom.p3.x - geom.c2.x, geom.p3.y - geom.c2.y) > 0.5 ? geom.c2.x : geom.p0.x;
+      const refY = Math.hypot(geom.p3.x - geom.c2.x, geom.p3.y - geom.c2.y) > 0.5 ? geom.c2.y : geom.p0.y;
+      drawArrowhead(ops, geom.p3.x, geom.p3.y, refX, refY, arrowSize, col.stroke, tx, ty);
+    }
+    if (dir === 'backward' || dir === 'both') {
+      const refX = Math.hypot(geom.p0.x - geom.c1.x, geom.p0.y - geom.c1.y) > 0.5 ? geom.c1.x : geom.p3.x;
+      const refY = Math.hypot(geom.p0.x - geom.c1.x, geom.p0.y - geom.c1.y) > 0.5 ? geom.c1.y : geom.p3.y;
+      drawArrowhead(ops, geom.p0.x, geom.p0.y, refX, refY, arrowSize, col.stroke, tx, ty);
+    }
+    ops.push('Q');
+
+    if (conn.label && conn.label.trim()) {
+      const lbl = sanitizePdfText(conn.label.trim());
+      const fs = Math.max(8, 10.5 * scale);
+      const tw = estimateTextWidth(lbl, fs);
+      const pillW = tw / scale + 16;
+      const pillH = (fs + 8) / scale;
+      ops.push('q');
+      ops.push(rgbFill(palette.pillBg));
+      ops.push(rgbStroke(palette.pillBorder));
+      ops.push(`${fmt(0.9 * scale)} w`);
+      ops.push(
+        ...roundedRectPdfOps(geom.midX - pillW / 2, geom.midY - pillH / 2, pillW, pillH, pillH / 2, tx, ty)
+      );
+      ops.push('B');
+      ops.push('Q');
+      drawPdfText(ops, lbl, tx(geom.midX) - tw / 2, ty(geom.midY) - fs * 0.34, 'F1', fs, palette.textPrimary);
+    }
+  }
+
+  // 7. Foreground Nodes (stickies, shapes, text, mermaid)
+  const fgNodes = board.nodes.filter((n) => n.type !== 'section');
+  for (const node of fgNodes) {
+    const col = colorFor(node.color);
+
+    if (node.type === 'sticky') {
+      // Soft drop shadow
+      ops.push('q');
+      ops.push(rgbFill(palette.shadow));
+      ops.push(...roundedRectPdfOps(node.x + 3, node.y + 4, node.w, node.h, 10, tx, ty));
+      ops.push('f');
+      // Card body
+      ops.push(rgbFill(col.stickyBg));
+      ops.push(rgbStroke(col.stickyBorder));
+      ops.push(`${fmt(1.3 * scale)} w`);
+      ops.push(...roundedRectPdfOps(node.x, node.y, node.w, node.h, 10, tx, ty));
+      ops.push('B');
+      ops.push('Q');
+
+      const fs = Math.max(8.5, 12.5 * scale);
+      const lineH = fs * 1.38;
+      const padWorld = 12;
+      const availW = Math.max(24, (node.w - padWorld * 2) * scale);
+      const maxLines = Math.max(1, Math.floor(((node.h - padWorld * 2) * scale) / lineH));
+      const lines = wrapTextLines(node.text, availW, fs, maxLines);
+      let cursorY = ty(node.y + padWorld) - fs;
+      for (const line of lines) {
+        drawPdfText(ops, line, tx(node.x + padWorld), cursorY, 'F1', fs, col.stickyText);
+        cursorY -= lineH;
+      }
+      continue;
+    }
+
+    if (node.type === 'shape') {
+      const variant = normalizeShapeVariant(node.shape);
+      ops.push('q');
+      ops.push(rgbFill(col.shapeBg));
+      ops.push(rgbStroke(col.shapeBorder));
+      ops.push(`${fmt(1.8 * scale)} w`);
+      ops.push('1 J 1 j');
+
+      if (variant === 'rect') {
+        ops.push(...roundedRectPdfOps(node.x, node.y, node.w, node.h, 12, tx, ty));
+        ops.push('B');
+      } else if (variant === 'pill') {
+        ops.push(...roundedRectPdfOps(node.x, node.y, node.w, node.h, Math.min(node.w, node.h) / 2, tx, ty));
+        ops.push('B');
+      } else if (variant === 'diamond') {
+        const cx = node.x + node.w / 2;
+        const cy = node.y + node.h / 2;
+        ops.push(
+          `${fmt(tx(cx))} ${fmt(ty(node.y + 2))} m`,
+          `${fmt(tx(node.x + node.w - 2))} ${fmt(ty(cy))} l`,
+          `${fmt(tx(cx))} ${fmt(ty(node.y + node.h - 2))} l`,
+          `${fmt(tx(node.x + 2))} ${fmt(ty(cy))} l`,
+          'h B'
+        );
+      } else if (variant === 'circle') {
+        ops.push(
+          ...ellipsePdfOps(
+            node.x + node.w / 2,
+            node.y + node.h / 2,
+            Math.max(4, node.w / 2 - 2),
+            Math.max(4, node.h / 2 - 2),
+            tx,
+            ty
+          )
+        );
+        ops.push('B');
+      } else {
+        const paths = buildComplexShapePaths(variant, node.w, node.h);
+        if (paths) {
+          const localTx = (lx: number) => tx(node.x + lx);
+          const localTy = (ly: number) => ty(node.y + ly);
+          ops.push(...svgPathToPdfOps(paths.body, localTx, localTy));
+          ops.push('B');
+          if (paths.detail) {
+            ops.push(...svgPathToPdfOps(paths.detail, localTx, localTy));
+            ops.push('S');
+          }
+        } else {
+          ops.push(...roundedRectPdfOps(node.x, node.y, node.w, node.h, 12, tx, ty));
+          ops.push('B');
+        }
+      }
+      ops.push('Q');
+
+      if (node.text.trim()) {
+        const fs = Math.max(8.5, 12.5 * scale);
+        const lineH = fs * 1.32;
+        const padFactor = variant === 'diamond' ? 0.56 : variant === 'hexagon' || variant === 'parallelogram' ? 0.7 : 0.82;
+        const availW = Math.max(24, node.w * padFactor * scale);
+        const maxLines = Math.max(1, Math.floor((node.h * 0.72 * scale) / lineH));
+        const lines = wrapTextLines(node.text, availW, fs, maxLines);
+        const blockH = lines.length * lineH;
+        const yBias = variant === 'database' ? node.h * 0.08 : variant === 'callout' ? -node.h * 0.08 : 0;
+        const centerPdfY = ty(node.y + node.h / 2 + yBias);
+        let cursorY = centerPdfY + blockH / 2 - fs * 0.82;
+        for (const line of lines) {
+          const lw = estimateTextWidth(line, fs);
+          drawPdfText(ops, line, tx(node.x + node.w / 2) - lw / 2, cursorY, 'F2', fs, col.shapeText);
+          cursorY -= lineH;
+        }
+      }
+      continue;
+    }
+
+    if (node.type === 'text') {
+      const fs = Math.max(9.5, 14 * scale);
+      const lineH = fs * 1.35;
+      const availW = Math.max(40, node.w * scale);
+      const maxLines = Math.max(1, Math.ceil((node.h * scale) / lineH) + 2);
+      const lines = wrapTextLines(node.text, availW, fs, maxLines);
+      let cursorY = ty(node.y + 6) - fs;
+      for (const line of lines) {
+        drawPdfText(ops, line, tx(node.x + 4), cursorY, 'F2', fs, palette.textPrimary);
+        cursorY -= lineH;
+      }
+      continue;
+    }
+
+    if (node.type === 'mermaid') {
+      ops.push('q');
+      ops.push(rgbFill(palette.mermaidBg));
+      ops.push(rgbStroke(palette.mermaidBorder));
+      ops.push(`${fmt(1.3 * scale)} w`);
+      ops.push(...roundedRectPdfOps(node.x, node.y, node.w, node.h, 10, tx, ty));
+      ops.push('B');
+      ops.push('Q');
+
+      const kindLabel = detectMermaidDiagramKind(node.text);
+      const headerLabel = `Mermaid * ${kindLabel}`;
+      const headerFs = Math.max(8, 10 * scale);
+      drawPdfText(ops, headerLabel, tx(node.x + 10), ty(node.y + 16), 'F2', headerFs, palette.textMuted);
+
+      const embedded = opts.mermaidImages?.[node.id];
+      if (embedded && embedded.bytes.length > 0 && embedded.width > 0 && embedded.height > 0) {
+        const imgName = `Im${xObjects.length}`;
+        xObjects.push({ name: imgName, img: embedded });
+        const innerPad = 10;
+        const innerTop = 24;
+        const boxW = Math.max(10, (node.w - innerPad * 2) * scale);
+        const boxH = Math.max(10, (node.h - innerTop - innerPad) * scale);
+        const ratio = Math.min(boxW / embedded.width, boxH / embedded.height);
+        const drawW = embedded.width * ratio;
+        const drawH = embedded.height * ratio;
+        const drawX = tx(node.x + innerPad) + (boxW - drawW) / 2;
+        const drawY = ty(node.y + node.h - innerPad) + (boxH - drawH) / 2;
+        ops.push('q');
+        ops.push(`${fmt(drawW)} 0 0 ${fmt(drawH)} ${fmt(drawX)} ${fmt(drawY)} cm`);
+        ops.push(`/${imgName} Do`);
+        ops.push('Q');
+      } else {
+        const codeFs = Math.max(7.5, 9.5 * scale);
+        const lineH = codeFs * 1.35;
+        const availW = Math.max(30, (node.w - 20) * scale);
+        const maxLines = Math.max(1, Math.floor(((node.h - 32) * scale) / lineH));
+        const lines = wrapTextLines(node.text, availW, codeFs, maxLines, true);
+        let cursorY = ty(node.y + 26) - codeFs;
+        for (const line of lines) {
+          drawPdfText(ops, line, tx(node.x + 10), cursorY, 'F3', codeFs, palette.textPrimary);
+          cursorY -= lineH;
+        }
+      }
+    }
+  }
+
+  // Assemble PDF-1.4 objects with exact byte offsets
+  const encoder = new TextEncoder();
+  const contentStr = `${ops.join('\n')}\n`;
+  const contentBytes = encoder.encode(contentStr);
+
+  // Object layout:
+  // 1: Catalog
+  // 2: Pages
+  // 3: Page
+  // 4: Font Helvetica (/F1)
+  // 5: Font Helvetica-Bold (/F2)
+  // 6: Font Courier (/F3)
+  // 7: Content Stream
+  // 8..: Optional JPEG Image XObjects
+  const xObjDictEntries = xObjects
+    .map((xo, i) => `/${xo.name} ${8 + i} 0 R`)
+    .join(' ');
+  const xObjSection = xObjDictEntries ? ` /XObject << ${xObjDictEntries} >>` : '';
+
+  const objects: Uint8Array[] = [
+    encoder.encode('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n'),
+    encoder.encode('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n'),
+    encoder.encode(
+      `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${fmt(pageW)} ${fmt(pageH)}] /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >>${xObjSection} >> /Contents 7 0 R >>\nendobj\n`
+    ),
+    encoder.encode(
+      '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n'
+    ),
+    encoder.encode(
+      '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n'
+    ),
+    encoder.encode(
+      '6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>\nendobj\n'
+    ),
+    concatBytes([
+      encoder.encode(`7 0 obj\n<< /Length ${contentBytes.length} >>\nstream\n`),
+      contentBytes,
+      encoder.encode('endstream\nendobj\n'),
+    ]),
+  ];
+
+  for (let i = 0; i < xObjects.length; i += 1) {
+    const objId = 8 + i;
+    const { img } = xObjects[i];
+    objects.push(
+      concatBytes([
+        encoder.encode(
+          `${objId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${img.bytes.length} >>\nstream\n`
+        ),
+        img.bytes,
+        encoder.encode('\nendstream\nendobj\n'),
+      ])
+    );
+  }
+
+  // Binary comment header guarantees binary-safe PDF handling
+  const header = new Uint8Array([
+    0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, // %PDF-1.4\n
+    0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a, // binary comment
+  ]);
+
+  const chunks: Uint8Array[] = [header];
+  const offsets: number[] = [0];
+  let bytePos = header.length;
+
+  for (const obj of objects) {
+    offsets.push(bytePos);
+    chunks.push(obj);
+    bytePos += obj.length;
+  }
+
+  const xrefStart = bytePos;
+  const xrefLines = [`xref`, `0 ${objects.length + 1}`, '0000000000 65535 f '];
+  for (let i = 1; i <= objects.length; i += 1) {
+    xrefLines.push(`${String(offsets[i]).padStart(10, '0')} 00000 n `);
+  }
+  xrefLines.push(
+    'trailer',
+    `<< /Size ${objects.length + 1} /Root 1 0 R >>`,
+    'startxref',
+    String(xrefStart),
+    '%%EOF',
+    ''
+  );
+  chunks.push(encoder.encode(xrefLines.join('\n')));
+
+  return concatBytes(chunks);
+}
+
+// ============================================================================
+// Browser Helpers (Mermaid SVG rasterization + PDF download trigger)
+// ============================================================================
+
+async function rasterizeSvgElementToJpeg(
+  svgEl: SVGSVGElement,
+  bgColor = '#FFFFFF'
+): Promise<EmbeddedJpegImage | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+  try {
+    const clone = svgEl.cloneNode(true) as SVGSVGElement;
+    const rect = svgEl.getBoundingClientRect();
+    const vb = svgEl.viewBox?.baseVal;
+    const width = Math.max(
+      120,
+      Math.round(vb && vb.width > 0 ? vb.width : rect.width || 420)
+    );
+    const height = Math.max(
+      80,
+      Math.round(vb && vb.height > 0 ? vb.height : rect.height || 260)
+    );
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    clone.setAttribute('width', String(width));
+    clone.setAttribute('height', String(height));
+
+    const xml = new XMLSerializer().serializeToString(clone);
+    const svgBlob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('SVG image load failed'));
+        el.src = url;
+      });
+
+      const scale = 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.min(2048, width * scale);
+      canvas.height = Math.min(2048, height * scale);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = bgColor;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx < 0) return null;
+      const bin = atob(dataUrl.slice(commaIdx + 1));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      return { bytes, width: canvas.width, height: canvas.height };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Capture live rendered Mermaid SVGs inside a mounted `AeCanvasBoard` container
+ * so Mermaid diagram nodes embed crisply inside the exported PDF.
+ */
+export async function captureBoardMermaidSnapshots(
+  boardStageEl: HTMLElement | null | undefined,
+  theme: 'light' | 'dark' = 'light'
+): Promise<Record<string, EmbeddedJpegImage>> {
+  const snapshots: Record<string, EmbeddedJpegImage> = {};
+  if (!boardStageEl) return snapshots;
+  const nodes = boardStageEl.querySelectorAll<HTMLElement>('[data-node-id]');
+  const bgColor = theme === 'dark' ? '#141824' : '#FFFFFF';
+  for (const el of Array.from(nodes)) {
+    const nodeId = el.getAttribute('data-node-id');
+    if (!nodeId) continue;
+    const svg = el.querySelector<SVGSVGElement>('.mmd-node-svg svg, .mermaid-svg-host svg, svg.mermaid-svg');
+    if (!svg) continue;
+    const snap = await rasterizeSvgElementToJpeg(svg, bgColor);
+    if (snap) snapshots[nodeId] = snap;
+  }
+  return snapshots;
+}
+
+export function triggerPdfDownload(bytes: Uint8Array, filename: string): void {
+  const safeName = sanitizePdfFilename(filename);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = safeName;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  setTimeout(() => {
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  }, 1500);
+}
+
+/**
+ * High-level browser helper: export a live `ExportBoardState` (with optional DOM Mermaid snapshots)
+ * and trigger a `.pdf` file download.
+ */
+export async function exportBoardToPdf(
+  board: ExportBoardState,
+  opts: {
+    title?: string;
+    theme?: 'light' | 'dark';
+    boardStageEl?: HTMLElement | null;
+  } = {}
+): Promise<{ filename: string; byteLength: number }> {
+  const theme = opts.theme ?? 'light';
+  const mermaidImages = opts.boardStageEl
+    ? await captureBoardMermaidSnapshots(opts.boardStageEl, theme)
+    : undefined;
+  const bytes = buildBoardPdfBytes(board, {
+    title: opts.title,
+    theme,
+    mermaidImages,
+  });
+  const filename = sanitizePdfFilename(opts.title);
+  triggerPdfDownload(bytes, filename);
+  return { filename, byteLength: bytes.byteLength };
+}
+
+/**
+ * Convenience helper for exporting a `.board.json` string directly (e.g. from sidebar context menus).
+ */
+export async function exportBoardJsonToPdf(
+  rawJson: string,
+  title?: string,
+  theme: 'light' | 'dark' = 'light'
+): Promise<{ filename: string; byteLength: number }> {
+  const board = parseBoardJsonForExport(rawJson);
+  return exportBoardToPdf(board, { title, theme });
+}

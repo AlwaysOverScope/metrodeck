@@ -62,6 +62,7 @@ import {
   mergeCanvasBoardStates,
   type CanvasBoardLike,
 } from '@/utils/canvasCollabMerge';
+import { exportBoardToPdf } from '@/utils/canvasPdfExport';
 
 export type BoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type ShapeVariant = CanvasShapeVariant;
@@ -127,6 +128,7 @@ const props = withDefaults(
     canUndo?: boolean;
     canRedo?: boolean;
     embedded?: boolean;
+    boardTitle?: string;
     remotePeers?: CollabPresenceEntry[];
     selfUserId?: string | null;
   }>(),
@@ -135,6 +137,7 @@ const props = withDefaults(
     canUndo: false,
     canRedo: false,
     embedded: false,
+    boardTitle: 'Diagram Note',
     remotePeers: () => [],
     selfUserId: null,
   }
@@ -144,6 +147,7 @@ const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
   (e: 'undo'): void;
   (e: 'redo'): void;
+  (e: 'exported-pdf', payload: { filename: string; byteLength: number }): void;
   (
     e: 'collab-presence',
     payload: {
@@ -3957,6 +3961,28 @@ const stageCursorClass = computed(() => {
   return 'cursor-default';
 });
 
+const exportingPdf = ref(false);
+
+async function handleExportPdf(): Promise<{ filename: string; byteLength: number } | null> {
+  if (exportingPdf.value) return null;
+  exportingPdf.value = true;
+  try {
+    const result = await exportBoardToPdf(board, {
+      title: props.boardTitle,
+      theme: 'light',
+      boardStageEl: stageRef.value,
+    });
+    emit('exported-pdf', result);
+    return result;
+  } finally {
+    exportingPdf.value = false;
+  }
+}
+
+defineExpose({
+  exportToPdf: handleExportPdf,
+});
+
 const uid = Math.random().toString(36).slice(2, 7);
 </script>
 
@@ -5091,6 +5117,33 @@ const uid = Math.random().toString(36).slice(2, 7);
         </svg>
         <span>Grid</span>
       </button>
+      <span class="zoom-sep" />
+      <button
+        type="button"
+        class="zoom-grid-btn"
+        data-testid="board-export-pdf-btn"
+        :disabled="exportingPdf"
+        title="Export diagram as PDF"
+        aria-label="Export diagram as PDF"
+        @click="void handleExportPdf()"
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+          <path
+            d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+            stroke="currentColor"
+            stroke-width="1.35"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+            stroke="currentColor"
+            stroke-width="1.3"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span>{{ exportingPdf ? 'Exporting…' : 'PDF' }}</span>
+      </button>
     </div>
 
     <!-- Bottom Contextual Sub-Bar (Swatches, Shape Variants, Marker Width) -->
@@ -5964,6 +6017,34 @@ const uid = Math.random().toString(36).slice(2, 7);
               {{ settings.canvasGridVisible ? 'Hide grid dots' : 'Show grid dots' }}
             </span>
             <span class="ctx-kbd mono">G</span>
+          </button>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            data-testid="board-ctx-export-pdf"
+            :disabled="exportingPdf"
+            @click="runCtxAction(() => void handleExportPdf())"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+              />
+              <path
+                d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Export as PDF</span>
           </button>
         </template>
       </div>
