@@ -1698,6 +1698,18 @@ function cancelOAuthFlow() {
       >
         <div class="toast__title">{{ t.title }}</div>
         <div v-if="t.detail" class="toast__detail">{{ t.detail }}</div>
+        <button
+          v-if="t.actionLabel && t.onAction"
+          type="button"
+          class="toast__action"
+          data-testid="toast-action-btn"
+          @click.stop="
+            t.onAction();
+            app.dismissToast(t.id);
+          "
+        >
+          {{ t.actionLabel }}
+        </button>
       </div>
     </div>
   </div>
@@ -2083,6 +2095,18 @@ function cancelOAuthFlow() {
       >
         <div class="toast__title">{{ t.title }}</div>
         <div v-if="t.detail" class="toast__detail">{{ t.detail }}</div>
+        <button
+          v-if="t.actionLabel && t.onAction"
+          type="button"
+          class="toast__action"
+          data-testid="toast-action-btn"
+          @click.stop="
+            t.onAction();
+            app.dismissToast(t.id);
+          "
+        >
+          {{ t.actionLabel }}
+        </button>
       </div>
     </div>
 
@@ -2733,6 +2757,27 @@ function cancelOAuthFlow() {
   margin-top: 2px;
   font-size: 11.5px;
   color: var(--ae-text-secondary);
+  word-break: break-word;
+}
+
+.toast__action {
+  margin-top: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-subtle);
+  border: 1px solid var(--ae-border-default);
+  border-radius: var(--ae-radius-sm);
+  cursor: pointer;
+}
+
+.toast__action:hover {
+  background: var(--ae-bg-hover);
+  border-color: var(--ae-border-strong);
 }
 
 :global(.deeplink-confirm-backdrop) {

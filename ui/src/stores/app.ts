@@ -209,6 +209,11 @@ import {
 } from '@/services/endpointRace';
 import { clearSavedInfraTokens, loadSavedInfras } from '@/services/pairing';
 import { deliverUserNotification } from '@/services/desktopNotifications';
+import {
+  formatExportLandingNotification,
+  revealSavedExportFile,
+  type SaveExportResult,
+} from '@/services/fileExport';
 import { normalizeNotificationLevel } from '@/utils/notificationChime';
 import {
   acknowledgeProjectOnlyAlerts,
@@ -263,6 +268,15 @@ export interface ToastItem {
   tone: 'info' | 'success' | 'warning' | 'danger';
   title: string;
   detail?: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+export interface AddToastOptions {
+  force?: boolean;
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs?: number;
 }
 
 export interface QueuedPromptItem {
@@ -997,14 +1011,55 @@ export const useAppStore = defineStore('app', () => {
     return false;
   }
 
-  function addToast(tone: ToastItem['tone'], title: string, detail?: string) {
-    // Only show critical in-app alerts (errors & actionable warnings) — no routine sync/status popups
-    if (tone === 'info' || tone === 'success') return;
+  function addToast(
+    tone: ToastItem['tone'],
+    title: string,
+    detail?: string,
+    opts?: AddToastOptions
+  ) {
+    // Only show critical in-app alerts (errors & actionable warnings) unless explicitly forced
+    if ((tone === 'info' || tone === 'success') && !opts?.force) return;
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    toasts.value.push({ id, tone, title, detail });
+    toasts.value.push({
+      id,
+      tone,
+      title,
+      detail,
+      actionLabel: opts?.actionLabel,
+      onAction: opts?.onAction,
+    });
+    const ttl = opts?.durationMs ?? (opts?.actionLabel ? 7000 : 4600);
     setTimeout(() => {
       toasts.value = toasts.value.filter((t) => t.id !== id);
-    }, 4600);
+    }, ttl);
+  }
+
+  function notifyExportLanded(
+    kind: 'PDF' | 'PNG',
+    result: Pick<SaveExportResult, 'filename' | 'path' | 'method' | 'saved' | 'cancelled'>
+  ) {
+    if (result.cancelled || !result.saved) return;
+    const { title, detail } = formatExportLandingNotification(kind, result);
+    const savedPath = result.path;
+    addToast('success', title, detail, {
+      force: true,
+      actionLabel: savedPath ? 'Show in Folder' : undefined,
+      onAction: savedPath ? () => void revealSavedExportFile(savedPath) : undefined,
+    });
+    void deliverUserNotification({
+      title,
+      body: detail,
+      level: 'done',
+      tag: `diagram-export-${kind.toLowerCase()}-${Date.now()}`,
+      forceOs: true,
+      preferences: {
+        notificationsEnabled: settings.notificationsEnabled,
+        notifyWhenFocused: true,
+        notificationChimeEnabled: settings.notificationChimeEnabled,
+        notificationChimeSound: settings.notificationChimeSound,
+        notificationChimeVolume: settings.notificationChimeVolume,
+      },
+    });
   }
 
   function dismissToast(id: string) {
@@ -7615,6 +7670,7 @@ export const useAppStore = defineStore('app', () => {
     handleForegroundResume,
     checkDaemonHealth,
     addToast,
+    notifyExportLanded,
     dismissToast,
     queueCommand,
     setActiveProject,
