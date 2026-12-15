@@ -4189,6 +4189,7 @@ const selectedWordCount = computed(() =>
               @collab-presence="handleBoardCollabPresence"
               @dispatch-selection="handleBoardDispatchSelection"
               @exported-pdf="(p) => app.addToast('success', 'Exported diagram PDF', p.filename)"
+              @exported-png="(p) => app.addToast('success', 'Exported diagram PNG', p.filename)"
             />
             <!-- Live Chewing & Response Bubbles for Canvas Dispatches -->
             <div v-if="activeNoteBubbles.length > 0" class="board-bubbles-stack">

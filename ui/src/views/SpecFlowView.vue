@@ -10,7 +10,7 @@ import SfActivityFeed from '@/components/specflow/SfActivityFeed.vue';
 import SfHistoryDrawer from '@/components/specflow/SfHistoryDrawer.vue';
 import SfStatusIcon from '@/components/specflow/SfStatusIcon.vue';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
-import { exportBoardJsonToPdf } from '@/utils/canvasPdfExport';
+import { exportBoardJsonToPdf, exportBoardJsonToPng } from '@/utils/canvasPdfExport';
 import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
@@ -242,6 +242,56 @@ async function handleExportBoardEntryPdf(entry: NoteTreeEntry) {
 
 function handleBoardExportedPdf(payload: { filename: string; byteLength: number }) {
   app.addToast('success', 'Exported diagram PDF', payload.filename);
+}
+
+async function handleExportActiveBoardPng() {
+  overflowOpen.value = false;
+  if (!activeSpecPath.value || !activeIsBoard.value) return;
+  try {
+    if (canvasBoardRef.value) {
+      await canvasBoardRef.value.exportToPng();
+      return;
+    }
+    const res = await exportBoardJsonToPng(sf.activeContent, activeBreadcrumb.value.title);
+    app.addToast('success', 'Exported diagram PNG', res.filename);
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PNG export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+async function handleExportBoardEntryPng(entry: NoteTreeEntry) {
+  if (!sf.isBoardPath(entry.rel_path)) return;
+  try {
+    if (sf.activeSpecPath === entry.rel_path && canvasBoardRef.value) {
+      await canvasBoardRef.value.exportToPng();
+      return;
+    }
+    const raw =
+      sf.activeSpecPath === entry.rel_path
+        ? sf.activeContent
+        : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
+    const res = await exportBoardJsonToPng(raw, sf.displayNameForPath(entry.rel_path));
+    app.addToast('success', 'Exported diagram PNG', res.filename);
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PNG export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+function handleBoardExportedPng(payload: {
+  filename: string;
+  byteLength: number;
+  width: number;
+  height: number;
+}) {
+  app.addToast('success', 'Exported diagram PNG', payload.filename);
 }
 
 function handleInsertInlineCanvas() {
@@ -1364,6 +1414,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
         @explore-entry="handleExploreEntry"
         @history-entry="handleHistoryEntry"
         @export-pdf-entry="handleExportBoardEntryPdf"
+        @export-png-entry="handleExportBoardEntryPng"
         @open-new-agent="openNewAgentModal"
         @toggle-drawer="toggleDrawer"
       />
@@ -1868,6 +1919,15 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     Export Diagram as PDF
                   </button>
                   <button
+                    v-if="activeIsBoard"
+                    type="button"
+                    class="sf-pop-item"
+                    data-testid="sf-overflow-export-png"
+                    @click="void handleExportActiveBoardPng()"
+                  >
+                    Export Diagram as PNG
+                  </button>
+                  <button
                     v-if="!activeIsBoard || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
@@ -1876,30 +1936,12 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     + Insert Inline Canvas
                   </button>
                   <button
-                    v-if="activeIsBoard"
-                    type="button"
-                    class="sf-pop-item"
-                    data-testid="sf-overflow-export-pdf"
-                    @click="void handleExportActiveBoardPdf()"
-                  >
-                    Export Diagram as PDF
-                  </button>
-                  <button
                     v-if="!activeIsBoard || activeSubView === 'context'"
                     type="button"
                     class="sf-pop-item"
                     @click="handleInsertMermaidDiagram"
                   >
                     + Insert Mermaid Diagram
-                  </button>
-                  <button
-                    v-if="activeIsBoard"
-                    type="button"
-                    class="sf-pop-item"
-                    data-testid="sf-overflow-export-pdf"
-                    @click="void handleExportActiveBoardPdf()"
-                  >
-                    Export Diagram as PDF
                   </button>
                   <button
                     v-if="!activeIsBoard || activeSubView === 'context'"
@@ -2131,6 +2173,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 @redo="handleRedoActive"
                 @dispatch-selection="handleCanvasDispatch"
                 @exported-pdf="handleBoardExportedPdf"
+                @exported-png="handleBoardExportedPng"
               />
             </div>
 

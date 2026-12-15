@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildBoardPdfBytes,
+  buildBoardSvgMarkup,
   computeBoardExportBounds,
   parseBoardJsonForExport,
   sanitizePdfFilename,
   sanitizePdfText,
+  sanitizePngFilename,
   type ExportBoardState,
 } from '../src/utils/canvasPdfExport.ts';
 import { CANVAS_SHAPES } from '../src/utils/canvasShapes.ts';
@@ -217,4 +219,162 @@ test('sanitizePdfFilename, sanitizePdfText, and computeBoardExportBounds handle 
   const emptyBounds = computeBoardExportBounds({ nodes: [], connectors: [], strokes: [] });
   assert.equal(emptyBounds.isEmpty, true);
   assert.ok(emptyBounds.width > 0 && emptyBounds.height > 0);
+});
+
+test('buildBoardSvgMarkup renders standalone taint-free SVG for PNG export across all 10 shapes, connectors, strokes, mermaid snapshots, and empty boards', () => {
+  const shapeNodes = CANVAS_SHAPES.map((s, idx) => ({
+    id: `shape-${s.id}`,
+    type: 'shape' as const,
+    x: 80 + (idx % 5) * 230,
+    y: 120 + Math.floor(idx / 5) * 180,
+    w: s.defaultW,
+    h: s.defaultH,
+    text: `${s.label} <A&B>`,
+    color: (['amber', 'sky', 'emerald', 'rose', 'violet', 'slate'] as const)[idx % 6],
+    shape: s.id,
+  }));
+
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      {
+        id: 'sec-1',
+        type: 'section',
+        x: 40,
+        y: 60,
+        w: 1240,
+        h: 480,
+        text: 'Core & Edge Architecture',
+        color: 'sky',
+      },
+      ...shapeNodes,
+      {
+        id: 'sticky-1',
+        type: 'sticky',
+        x: 80,
+        y: 580,
+        w: 220,
+        h: 140,
+        text: 'Check latency < 50ms\nVerify failover.',
+        color: 'amber',
+      },
+      {
+        id: 'text-1',
+        type: 'text',
+        x: 340,
+        y: 590,
+        w: 260,
+        h: 60,
+        text: 'Traffic Flow "Region A"',
+        color: 'slate',
+      },
+      {
+        id: 'mermaid-fallback',
+        type: 'mermaid',
+        x: 640,
+        y: 560,
+        w: 320,
+        h: 200,
+        text: 'flowchart LR\n  API --> Queue',
+        color: 'violet',
+      },
+      {
+        id: 'mermaid-snap',
+        type: 'mermaid',
+        x: 980,
+        y: 560,
+        w: 320,
+        h: 200,
+        text: 'sequenceDiagram\n  A->>B: Ping',
+        color: 'sky',
+      },
+    ],
+    connectors: [
+      {
+        id: 'c-1',
+        fromId: 'shape-rect',
+        toId: 'shape-database',
+        label: 'SQL & Write',
+        color: 'sky',
+        direction: 'forward',
+        fromAnchor: 'right',
+        toAnchor: 'left',
+      },
+      {
+        id: 'c-2',
+        fromId: 'shape-cloud',
+        toId: 'shape-hexagon',
+        label: 'gRPC Sync',
+        color: 'emerald',
+        direction: 'both',
+      },
+      {
+        id: 'c-3',
+        fromId: 'shape-pill',
+        toId: '',
+        toPoint: { x: 1120, y: 650 },
+        color: 'rose',
+        direction: 'backward',
+      },
+      {
+        id: 'c-4',
+        fromId: 'shape-diamond',
+        toId: 'shape-circle',
+        color: 'slate',
+        direction: 'none',
+      },
+    ],
+    strokes: [
+      {
+        id: 'st-1',
+        color: 'rose',
+        width: 3,
+        points: [
+          [90, 740],
+          [140, 760],
+          [210, 735],
+        ],
+      },
+    ],
+  };
+
+  const fakeDataUrl = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA==';
+  const rendered = buildBoardSvgMarkup(board, {
+    title: 'Arch <v2> & Notes',
+    theme: 'light',
+    exportedAt: '2026-12-15',
+    mermaidDataUrls: {
+      'mermaid-snap': fakeDataUrl,
+    },
+  });
+
+  assert.ok(rendered.width > 400 && rendered.height > 300);
+  assert.ok(rendered.svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'));
+  assert.ok(rendered.svg.endsWith('</svg>'));
+  assert.ok(
+    !rendered.svg.includes('<foreignObject'),
+    'Standalone PNG SVG must avoid <foreignObject> to prevent canvas tainting'
+  );
+  assert.ok(rendered.svg.includes('Arch &lt;v2&gt; &amp; Notes'), 'Title should be XML-escaped');
+  assert.ok(rendered.svg.includes('Core &amp; Edge Architecture'), 'Section title should be rendered');
+  assert.ok(rendered.svg.includes('Database &lt;A&amp;B&gt;'), 'Shape label should be XML-escaped');
+  assert.ok(rendered.svg.includes('SQL &amp; Write'), 'Connector label should be XML-escaped');
+  assert.ok(rendered.svg.includes('gRPC Sync'), 'Bidirectional connector label should be rendered');
+  assert.ok(rendered.svg.includes('Mermaid · Flowchart'), 'Fallback Mermaid card should show kind');
+  assert.ok(
+    rendered.svg.includes('<image ') && rendered.svg.includes(`href="${fakeDataUrl}"`),
+    'Rendered Mermaid snapshot should embed data URL <image>'
+  );
+
+  // Empty board still renders cleanly
+  const emptySvg = buildBoardSvgMarkup(parseBoardJsonForExport('{}'), { title: 'Empty PNG' });
+  assert.ok(emptySvg.svg.startsWith('<svg '));
+  assert.ok(emptySvg.svg.includes('Empty diagram board'));
+});
+
+test('sanitizePngFilename handles extensions, path chars, and blank titles', () => {
+  assert.equal(sanitizePngFilename('System/Arch: v2.board.json'), 'System-Arch- v2.png');
+  assert.equal(sanitizePngFilename('   '), 'diagram-note.png');
+  assert.equal(sanitizePngFilename('Flow.png'), 'Flow.png');
+  assert.equal(sanitizePngFilename('ArchitectureDiagram'), 'ArchitectureDiagram.png');
 });
