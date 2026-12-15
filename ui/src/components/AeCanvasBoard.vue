@@ -62,7 +62,7 @@ import {
   mergeCanvasBoardStates,
   type CanvasBoardLike,
 } from '@/utils/canvasCollabMerge';
-import { exportBoardToPdf } from '@/utils/canvasPdfExport';
+import { exportBoardToPdf, exportBoardToPng } from '@/utils/canvasPdfExport';
 
 export type BoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type ShapeVariant = CanvasShapeVariant;
@@ -148,6 +148,10 @@ const emit = defineEmits<{
   (e: 'undo'): void;
   (e: 'redo'): void;
   (e: 'exported-pdf', payload: { filename: string; byteLength: number }): void;
+  (
+    e: 'exported-png',
+    payload: { filename: string; byteLength: number; width: number; height: number }
+  ): void;
   (
     e: 'collab-presence',
     payload: {
@@ -3962,6 +3966,7 @@ const stageCursorClass = computed(() => {
 });
 
 const exportingPdf = ref(false);
+const exportingPng = ref(false);
 
 async function handleExportPdf(): Promise<{ filename: string; byteLength: number } | null> {
   if (exportingPdf.value) return null;
@@ -3979,8 +3984,31 @@ async function handleExportPdf(): Promise<{ filename: string; byteLength: number
   }
 }
 
+async function handleExportPng(): Promise<{
+  filename: string;
+  byteLength: number;
+  width: number;
+  height: number;
+} | null> {
+  if (exportingPng.value) return null;
+  exportingPng.value = true;
+  try {
+    const result = await exportBoardToPng(board, {
+      title: props.boardTitle,
+      theme: 'light',
+      pixelRatio: 2,
+      boardStageEl: stageRef.value,
+    });
+    emit('exported-png', result);
+    return result;
+  } finally {
+    exportingPng.value = false;
+  }
+}
+
 defineExpose({
   exportToPdf: handleExportPdf,
+  exportToPng: handleExportPng,
 });
 
 const uid = Math.random().toString(36).slice(2, 7);
@@ -5144,6 +5172,36 @@ const uid = Math.random().toString(36).slice(2, 7);
         </svg>
         <span>{{ exportingPdf ? 'Exporting…' : 'PDF' }}</span>
       </button>
+      <button
+        type="button"
+        class="zoom-grid-btn"
+        data-testid="board-export-png-btn"
+        :disabled="exportingPng"
+        title="Export diagram as PNG (2x)"
+        aria-label="Export diagram as PNG"
+        @click="void handleExportPng()"
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+          <rect
+            x="2.2"
+            y="2.6"
+            width="11.6"
+            height="10.8"
+            rx="1.6"
+            stroke="currentColor"
+            stroke-width="1.35"
+          />
+          <circle cx="5.7" cy="6" r="1.15" stroke="currentColor" stroke-width="1.2" />
+          <path
+            d="M3.2 11.8 6.4 8.7l2.2 2.1 2-2.2 2.2 3.2"
+            stroke="currentColor"
+            stroke-width="1.25"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span>{{ exportingPng ? 'Exporting…' : 'PNG' }}</span>
+      </button>
     </div>
 
     <!-- Bottom Contextual Sub-Bar (Swatches, Shape Variants, Marker Width) -->
@@ -6045,6 +6103,36 @@ const uid = Math.random().toString(36).slice(2, 7);
               />
             </svg>
             <span class="ctx-label">Export as PDF</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            data-testid="board-ctx-export-png"
+            :disabled="exportingPng"
+            @click="runCtxAction(() => void handleExportPng())"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect
+                x="2.2"
+                y="2.6"
+                width="11.6"
+                height="10.8"
+                rx="1.6"
+                stroke="currentColor"
+                stroke-width="1.35"
+              />
+              <circle cx="5.7" cy="6" r="1.15" stroke="currentColor" stroke-width="1.2" />
+              <path
+                d="M3.2 11.8 6.4 8.7l2.2 2.1 2-2.2 2.2 3.2"
+                stroke="currentColor"
+                stroke-width="1.25"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Export as PNG</span>
           </button>
         </template>
       </div>

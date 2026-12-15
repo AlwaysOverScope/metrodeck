@@ -1300,3 +1300,476 @@ export async function exportBoardJsonToPdf(
   const board = parseBoardJsonForExport(rawJson);
   return exportBoardToPdf(board, { title, theme });
 }
+
+// ============================================================================
+// Pure Standalone SVG Renderer + 2x HiDPI PNG Exporter (Zero External Deps)
+// ============================================================================
+
+export interface BuildBoardSvgOptions {
+  title?: string;
+  theme?: 'light' | 'dark';
+  paddingPx?: number;
+  exportedAt?: string;
+  mermaidDataUrls?: Record<string, string>;
+}
+
+export interface BoardSvgResult {
+  svg: string;
+  width: number;
+  height: number;
+}
+
+function rgbCss(c: Rgb): string {
+  return `rgb(${Math.round(c.r * 255)}, ${Math.round(c.g * 255)}, ${Math.round(c.b * 255)})`;
+}
+
+function escapeXml(raw: string): string {
+  return (raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Sanitize a board or note title into a safe `.png` download filename.
+ */
+export function sanitizePngFilename(rawTitle?: string | null): string {
+  const base = (rawTitle ?? '')
+    .trim()
+    .replace(/\.board\.json$/i, '')
+    .replace(/\.png$/i, '')
+    .replace(/[\\/:*?"<>|]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return `${base || 'diagram-note'}.png`;
+}
+
+function svgArrowheadPolygon(
+  tipX: number,
+  tipY: number,
+  fromX: number,
+  fromY: number,
+  size: number,
+  fill: string,
+  tx: (wx: number) => number,
+  ty: (wy: number) => number
+): string {
+  const dx = tipX - fromX;
+  const dy = tipY - fromY;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-4) return '';
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = -uy;
+  const py = ux;
+  const backX = tipX - ux * size;
+  const backY = tipY - uy * size;
+  const halfW = size * 0.48;
+  const pts = [
+    `${fmt(tx(tipX))},${fmt(ty(tipY))}`,
+    `${fmt(tx(backX + px * halfW))},${fmt(ty(backY + py * halfW))}`,
+    `${fmt(tx(backX - px * halfW))},${fmt(ty(backY - py * halfW))}`,
+  ].join(' ');
+  return `<polygon points="${pts}" fill="${fill}" />`;
+}
+
+/**
+ * Compile a MetroDeck `ExportBoardState` into a standalone, taint-free SVG document
+ * using pure vector primitives (no `<foreignObject>`), ready for 2x PNG rasterization.
+ */
+export function buildBoardSvgMarkup(
+  board: ExportBoardState,
+  opts: BuildBoardSvgOptions = {}
+): BoardSvgResult {
+  const theme = opts.theme ?? 'light';
+  const palette = buildPalette(theme);
+  const title = (opts.title ?? '').trim() || 'Diagram Note';
+  const exportedAt = opts.exportedAt ?? new Date().toISOString().slice(0, 10);
+  const bounds = computeBoardExportBounds(board);
+
+  const padding = opts.paddingPx ?? 48;
+  const headerH = 40;
+  const maxContentSpan = 2048;
+  const rawSpan = Math.max(bounds.width, bounds.height);
+  const scale = rawSpan > maxContentSpan ? maxContentSpan / rawSpan : 1;
+
+  const contentW = Math.max(460, bounds.width * scale);
+  const contentH = Math.max(300, bounds.height * scale);
+  const pageW = Math.round(contentW + padding * 2);
+  const pageH = Math.round(contentH + padding * 2 + headerH);
+
+  const extraX = (contentW - bounds.width * scale) / 2;
+  const extraY = (contentH - bounds.height * scale) / 2;
+  const originX = padding + extraX;
+  const originY = headerH + padding + extraY;
+
+  const tx = (wx: number) => originX + (wx - bounds.minX) * scale;
+  const ty = (wy: number) => originY + (wy - bounds.minY) * scale;
+
+  const fontSans = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+  const fontMono = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+
+  const els: string[] = [];
+  const colorFor = (c?: ExportBoardColor) => palette.colors[c ?? 'slate'] ?? palette.colors.slate;
+
+  // 1. Page background
+  els.push(`<rect x="0" y="0" width="${pageW}" height="${pageH}" fill="${rgbCss(palette.pageBg)}" />`);
+
+  // 2. Title Header Bar
+  els.push(
+    `<rect x="0" y="0" width="${pageW}" height="${headerH}" fill="${rgbCss(palette.headerBg)}" />`,
+    `<line x1="0" y1="${headerH}" x2="${pageW}" y2="${headerH}" stroke="${rgbCss(palette.headerBorder)}" stroke-width="1" />`,
+    `<text x="20" y="25" font-family="${fontSans}" font-size="13" font-weight="700" fill="${rgbCss(palette.textPrimary)}">${escapeXml(title)}</text>`
+  );
+  const totalCount = board.nodes.length + board.connectors.length + board.strokes.length;
+  const metaText = `${totalCount} item${totalCount === 1 ? '' : 's'} · ${exportedAt}`;
+  els.push(
+    `<text x="${pageW - 20}" y="24" text-anchor="end" font-family="${fontSans}" font-size="10" fill="${rgbCss(palette.textMuted)}">${escapeXml(metaText)}</text>`
+  );
+
+  // 3. Empty board notice
+  if (bounds.isEmpty) {
+    els.push(
+      `<text x="${fmt(pageW / 2)}" y="${fmt(headerH + (pageH - headerH) / 2)}" text-anchor="middle" font-family="${fontSans}" font-size="12" fill="${rgbCss(palette.textMuted)}">Empty diagram board</text>`
+    );
+  }
+
+  // 4. Sections (outer-first)
+  const sections = sortSectionsForRender(
+    board.nodes,
+    board.nodes.filter((n) => n.type === 'section')
+  );
+  for (const sec of sections) {
+    const col = colorFor(sec.color);
+    const sx = tx(sec.x);
+    const sy = ty(sec.y);
+    const sw = sec.w * scale;
+    const sh = sec.h * scale;
+    els.push(
+      `<rect x="${fmt(sx)}" y="${fmt(sy)}" width="${fmt(sw)}" height="${fmt(sh)}" rx="${fmt(14 * scale)}" fill="${rgbCss(col.sectionBg)}" stroke="${rgbCss(col.sectionBorder)}" stroke-width="${fmt(1.4 * scale)}" stroke-dasharray="5 4" />`
+    );
+    if (sec.text.trim()) {
+      const fs = Math.max(9, 12 * scale);
+      els.push(
+        `<text x="${fmt(tx(sec.x + 12))}" y="${fmt(ty(sec.y + 18))}" font-family="${fontSans}" font-size="${fmt(fs)}" font-weight="700" fill="${rgbCss(col.sectionText)}">${escapeXml(sec.text.trim())}</text>`
+      );
+    }
+  }
+
+  // 5. Freehand Pen Strokes
+  for (const stroke of board.strokes) {
+    if (!stroke.points || stroke.points.length < 2) continue;
+    const col = colorFor(stroke.color);
+    const pts = stroke.points.map(([px, py]) => `${fmt(tx(px))},${fmt(ty(py))}`).join(' ');
+    els.push(
+      `<polyline points="${pts}" fill="none" stroke="${rgbCss(col.stroke)}" stroke-width="${fmt(Math.max(1, (stroke.width || 3) * scale))}" stroke-linecap="round" stroke-linejoin="round" />`
+    );
+  }
+
+  // 6. Connectors (Bezier curves + directional arrowheads + label pills)
+  const nodeMap = new Map(board.nodes.map((n) => [n.id, n]));
+  const nodeById = (id: string) => nodeMap.get(id);
+  for (const conn of board.connectors) {
+    const geom = computeConnectorGeometry(conn, nodeById);
+    if (!geom) continue;
+    const col = colorFor(conn.color ?? 'slate');
+    const dir = conn.direction ?? 'forward';
+    const strokeCss = rgbCss(col.stroke);
+    const d = `M ${fmt(tx(geom.p0.x))} ${fmt(ty(geom.p0.y))} C ${fmt(tx(geom.c1.x))} ${fmt(ty(geom.c1.y))}, ${fmt(tx(geom.c2.x))} ${fmt(ty(geom.c2.y))}, ${fmt(tx(geom.p3.x))} ${fmt(ty(geom.p3.y))}`;
+    els.push(
+      `<path d="${d}" fill="none" stroke="${strokeCss}" stroke-width="${fmt(Math.max(1.2, 2.1 * scale))}" stroke-linecap="round" stroke-linejoin="round" />`
+    );
+
+    const arrowSize = Math.max(7, 10.5);
+    if (dir === 'forward' || dir === 'both') {
+      const refX = Math.hypot(geom.p3.x - geom.c2.x, geom.p3.y - geom.c2.y) > 0.5 ? geom.c2.x : geom.p0.x;
+      const refY = Math.hypot(geom.p3.x - geom.c2.x, geom.p3.y - geom.c2.y) > 0.5 ? geom.c2.y : geom.p0.y;
+      els.push(svgArrowheadPolygon(geom.p3.x, geom.p3.y, refX, refY, arrowSize, strokeCss, tx, ty));
+    }
+    if (dir === 'backward' || dir === 'both') {
+      const refX = Math.hypot(geom.p0.x - geom.c1.x, geom.p0.y - geom.c1.y) > 0.5 ? geom.c1.x : geom.p3.x;
+      const refY = Math.hypot(geom.p0.x - geom.c1.x, geom.p0.y - geom.c1.y) > 0.5 ? geom.c1.y : geom.p3.y;
+      els.push(svgArrowheadPolygon(geom.p0.x, geom.p0.y, refX, refY, arrowSize, strokeCss, tx, ty));
+    }
+
+    if (conn.label && conn.label.trim()) {
+      const lbl = conn.label.trim();
+      const fs = Math.max(8, 10.5 * scale);
+      const tw = estimateTextWidth(lbl, fs);
+      const pillW = tw + 16 * scale;
+      const pillH = fs + 8 * scale;
+      const mx = tx(geom.midX);
+      const my = ty(geom.midY);
+      els.push(
+        `<rect x="${fmt(mx - pillW / 2)}" y="${fmt(my - pillH / 2)}" width="${fmt(pillW)}" height="${fmt(pillH)}" rx="${fmt(pillH / 2)}" fill="${rgbCss(palette.pillBg)}" stroke="${rgbCss(palette.pillBorder)}" stroke-width="${fmt(0.9 * scale)}" />`,
+        `<text x="${fmt(mx)}" y="${fmt(my + fs * 0.34)}" text-anchor="middle" font-family="${fontSans}" font-size="${fmt(fs)}" fill="${rgbCss(palette.textPrimary)}">${escapeXml(lbl)}</text>`
+      );
+    }
+  }
+
+  // 7. Foreground Nodes
+  const fgNodes = board.nodes.filter((n) => n.type !== 'section');
+  for (const node of fgNodes) {
+    const col = colorFor(node.color);
+    const nx = tx(node.x);
+    const ny = ty(node.y);
+    const nw = node.w * scale;
+    const nh = node.h * scale;
+
+    if (node.type === 'sticky') {
+      els.push(
+        `<rect x="${fmt(nx + 3 * scale)}" y="${fmt(ny + 4 * scale)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt(10 * scale)}" fill="${rgbCss(palette.shadow)}" />`,
+        `<rect x="${fmt(nx)}" y="${fmt(ny)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt(10 * scale)}" fill="${rgbCss(col.stickyBg)}" stroke="${rgbCss(col.stickyBorder)}" stroke-width="${fmt(1.3 * scale)}" />`
+      );
+      const fs = Math.max(8.5, 12.5 * scale);
+      const lineH = fs * 1.38;
+      const padWorld = 12;
+      const availW = Math.max(24, (node.w - padWorld * 2) * scale);
+      const maxLines = Math.max(1, Math.floor(((node.h - padWorld * 2) * scale) / lineH));
+      const lines = wrapTextLines(node.text, availW, fs, maxLines);
+      let cursorY = ty(node.y + padWorld) + fs;
+      for (const line of lines) {
+        els.push(
+          `<text x="${fmt(tx(node.x + padWorld))}" y="${fmt(cursorY)}" font-family="${fontSans}" font-size="${fmt(fs)}" fill="${rgbCss(col.stickyText)}">${escapeXml(line)}</text>`
+        );
+        cursorY += lineH;
+      }
+      continue;
+    }
+
+    if (node.type === 'shape') {
+      const variant = normalizeShapeVariant(node.shape);
+      const fill = rgbCss(col.shapeBg);
+      const stroke = rgbCss(col.shapeBorder);
+      const sw = fmt(1.8 * scale);
+
+      if (variant === 'rect') {
+        els.push(
+          `<rect x="${fmt(nx)}" y="${fmt(ny)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt(12 * scale)}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />`
+        );
+      } else if (variant === 'pill') {
+        els.push(
+          `<rect x="${fmt(nx)}" y="${fmt(ny)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt((Math.min(node.w, node.h) / 2) * scale)}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />`
+        );
+      } else if (variant === 'diamond') {
+        const cx = tx(node.x + node.w / 2);
+        const cy = ty(node.y + node.h / 2);
+        const pts = [
+          `${fmt(cx)},${fmt(ty(node.y + 2))}`,
+          `${fmt(tx(node.x + node.w - 2))},${fmt(cy)}`,
+          `${fmt(cx)},${fmt(ty(node.y + node.h - 2))}`,
+          `${fmt(tx(node.x + 2))},${fmt(cy)}`,
+        ].join(' ');
+        els.push(`<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round" />`);
+      } else if (variant === 'circle') {
+        els.push(
+          `<ellipse cx="${fmt(tx(node.x + node.w / 2))}" cy="${fmt(ty(node.y + node.h / 2))}" rx="${fmt(Math.max(4, (node.w / 2 - 2) * scale))}" ry="${fmt(Math.max(4, (node.h / 2 - 2) * scale))}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />`
+        );
+      } else {
+        const paths = buildComplexShapePaths(variant, node.w, node.h);
+        if (paths) {
+          els.push(`<g transform="translate(${fmt(nx)}, ${fmt(ny)}) scale(${fmt(scale)})">`);
+          els.push(
+            `<path d="${paths.body}" fill="${fill}" stroke="${stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />`
+          );
+          if (paths.detail) {
+            els.push(
+              `<path d="${paths.detail}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />`
+            );
+          }
+          els.push('</g>');
+        } else {
+          els.push(
+            `<rect x="${fmt(nx)}" y="${fmt(ny)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt(12 * scale)}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />`
+          );
+        }
+      }
+
+      if (node.text.trim()) {
+        const fs = Math.max(8.5, 12.5 * scale);
+        const lineH = fs * 1.32;
+        const padFactor = variant === 'diamond' ? 0.56 : variant === 'hexagon' || variant === 'parallelogram' ? 0.7 : 0.82;
+        const availW = Math.max(24, node.w * padFactor * scale);
+        const maxLines = Math.max(1, Math.floor((node.h * 0.72 * scale) / lineH));
+        const lines = wrapTextLines(node.text, availW, fs, maxLines);
+        const blockH = lines.length * lineH;
+        const yBias = variant === 'database' ? node.h * 0.08 : variant === 'callout' ? -node.h * 0.08 : 0;
+        const centerY = ty(node.y + node.h / 2 + yBias);
+        let cursorY = centerY - blockH / 2 + fs * 0.85;
+        for (const line of lines) {
+          els.push(
+            `<text x="${fmt(tx(node.x + node.w / 2))}" y="${fmt(cursorY)}" text-anchor="middle" font-family="${fontSans}" font-size="${fmt(fs)}" font-weight="700" fill="${rgbCss(col.shapeText)}">${escapeXml(line)}</text>`
+          );
+          cursorY += lineH;
+        }
+      }
+      continue;
+    }
+
+    if (node.type === 'text') {
+      const fs = Math.max(9.5, 14 * scale);
+      const lineH = fs * 1.35;
+      const availW = Math.max(40, node.w * scale);
+      const maxLines = Math.max(1, Math.ceil((node.h * scale) / lineH) + 2);
+      const lines = wrapTextLines(node.text, availW, fs, maxLines);
+      let cursorY = ty(node.y + 6) + fs;
+      for (const line of lines) {
+        els.push(
+          `<text x="${fmt(tx(node.x + 4))}" y="${fmt(cursorY)}" font-family="${fontSans}" font-size="${fmt(fs)}" font-weight="700" fill="${rgbCss(palette.textPrimary)}">${escapeXml(line)}</text>`
+        );
+        cursorY += lineH;
+      }
+      continue;
+    }
+
+    if (node.type === 'mermaid') {
+      els.push(
+        `<rect x="${fmt(nx)}" y="${fmt(ny)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt(10 * scale)}" fill="${rgbCss(palette.mermaidBg)}" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(1.3 * scale)}" />`
+      );
+      const kindLabel = detectMermaidDiagramKind(node.text);
+      const headerFs = Math.max(8, 10 * scale);
+      els.push(
+        `<text x="${fmt(tx(node.x + 10))}" y="${fmt(ty(node.y + 16))}" font-family="${fontSans}" font-size="${fmt(headerFs)}" font-weight="700" fill="${rgbCss(palette.textMuted)}">${escapeXml(`Mermaid · ${kindLabel}`)}</text>`
+      );
+
+      const dataUrl = opts.mermaidDataUrls?.[node.id];
+      if (dataUrl) {
+        const innerPad = 10;
+        const innerTop = 24;
+        const boxW = Math.max(10, (node.w - innerPad * 2) * scale);
+        const boxH = Math.max(10, (node.h - innerTop - innerPad) * scale);
+        els.push(
+          `<image x="${fmt(tx(node.x + innerPad))}" y="${fmt(ty(node.y + innerTop))}" width="${fmt(boxW)}" height="${fmt(boxH)}" href="${escapeXml(dataUrl)}" preserveAspectRatio="xMidYMid meet" />`
+        );
+      } else {
+        const codeFs = Math.max(7.5, 9.5 * scale);
+        const lineH = codeFs * 1.35;
+        const availW = Math.max(30, (node.w - 20) * scale);
+        const maxLines = Math.max(1, Math.floor(((node.h - 32) * scale) / lineH));
+        const lines = wrapTextLines(node.text, availW, codeFs, maxLines, true);
+        let cursorY = ty(node.y + 26) + codeFs;
+        for (const line of lines) {
+          els.push(
+            `<text x="${fmt(tx(node.x + 10))}" y="${fmt(cursorY)}" font-family="${fontMono}" font-size="${fmt(codeFs)}" fill="${rgbCss(palette.textPrimary)}">${escapeXml(line)}</text>`
+          );
+          cursorY += lineH;
+        }
+      }
+    }
+  }
+
+  const svg = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${pageW}" height="${pageH}" viewBox="0 0 ${pageW} ${pageH}">`,
+    ...els,
+    '</svg>',
+  ].join('\n');
+
+  return { svg, width: pageW, height: pageH };
+}
+
+async function captureBoardMermaidDataUrls(
+  boardStageEl: HTMLElement | null | undefined,
+  theme: 'light' | 'dark' = 'light'
+): Promise<Record<string, string>> {
+  const snaps = await captureBoardMermaidSnapshots(boardStageEl, theme);
+  const out: Record<string, string> = {};
+  for (const [id, img] of Object.entries(snaps)) {
+    let bin = '';
+    for (let i = 0; i < img.bytes.length; i += 1) {
+      bin += String.fromCharCode(img.bytes[i]);
+    }
+    out[id] = `data:image/jpeg;base64,${btoa(bin)}`;
+  }
+  return out;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  setTimeout(() => {
+    anchor.remove();
+    URL.revokeObjectURL(url);
+  }, 1500);
+}
+
+/**
+ * High-level browser helper: render a live `ExportBoardState` to a crisp 2x HiDPI `.png`
+ * and trigger a file download.
+ */
+export async function exportBoardToPng(
+  board: ExportBoardState,
+  opts: {
+    title?: string;
+    theme?: 'light' | 'dark';
+    pixelRatio?: number;
+    boardStageEl?: HTMLElement | null;
+  } = {}
+): Promise<{ filename: string; byteLength: number; width: number; height: number }> {
+  const theme = opts.theme ?? 'light';
+  const mermaidDataUrls = opts.boardStageEl
+    ? await captureBoardMermaidDataUrls(opts.boardStageEl, theme)
+    : undefined;
+  const { svg, width, height } = buildBoardSvgMarkup(board, {
+    title: opts.title,
+    theme,
+    mermaidDataUrls,
+  });
+
+  const requestedScale = opts.pixelRatio ?? 2;
+  const maxDim = 4096;
+  const safeScale = Math.min(requestedScale, maxDim / Math.max(1, width, height));
+  const outW = Math.max(1, Math.round(width * safeScale));
+  const outH = Math.max(1, Math.round(height * safeScale));
+
+  const svgBlob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+  const svgUrl = URL.createObjectURL(svgBlob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to render diagram SVG for PNG export'));
+      el.src = svgUrl;
+    });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D context unavailable for PNG export');
+    ctx.fillStyle = theme === 'dark' ? '#0F121B' : '#FFFFFF';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.drawImage(img, 0, 0, outW, outH);
+
+    const pngBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Failed to encode diagram PNG'));
+      }, 'image/png');
+    });
+
+    const filename = sanitizePngFilename(opts.title);
+    triggerBlobDownload(pngBlob, filename);
+    return { filename, byteLength: pngBlob.size, width: outW, height: outH };
+  } finally {
+    URL.revokeObjectURL(svgUrl);
+  }
+}
+
+/**
+ * Convenience helper for exporting a `.board.json` string directly as PNG (e.g. from sidebar menus).
+ */
+export async function exportBoardJsonToPng(
+  rawJson: string,
+  title?: string,
+  theme: 'light' | 'dark' = 'light'
+): Promise<{ filename: string; byteLength: number; width: number; height: number }> {
+  const board = parseBoardJsonForExport(rawJson);
+  return exportBoardToPng(board, { title, theme });
+}
