@@ -91,11 +91,13 @@ export const useCollabStore = defineStore('collab', () => {
   const electedHub = ref<AutoCollabElectionResult | null>(null);
   const probingAutoPeer = ref<boolean>(false);
 
+  const effectiveClientId = computed(() => selfActor.value?.client_id || settings.clientId);
+
   const collabDeviceSummary = computed(() =>
     buildCollabDeviceList({
       peers: scopePeers.value,
       selfActor: selfActor.value,
-      selfClientId: settings.clientId,
+      selfClientId: effectiveClientId.value,
       connectionState: connectionState.value,
       connectedPeers: connectedPeers.value,
     })
@@ -294,7 +296,7 @@ export const useCollabStore = defineStore('collab', () => {
       }
       return p;
     });
-    if (!hasAuthor && draft.updated_by.client_id !== settings.clientId) {
+    if (!hasAuthor && draft.updated_by.client_id !== effectiveClientId.value) {
       nextPeers = [
         ...nextPeers,
         {
@@ -1137,7 +1139,8 @@ export const useCollabStore = defineStore('collab', () => {
 
   function getOtherPeersInRoom(roomId: string): CollabPresenceEntry[] {
     const list = roomPeers.value[roomId] ?? [];
-    return list.filter((p) => p.actor.client_id !== settings.clientId);
+    const myCid = effectiveClientId.value;
+    return list.filter((p) => p.actor.client_id !== myCid);
   }
 
   function getOtherPeersInSession(
@@ -1164,10 +1167,11 @@ export const useCollabStore = defineStore('collab', () => {
     const map = roomDrafts.value[roomId];
     if (!map) return [];
     const myUserId = selfActor.value?.user_id;
+    const myCid = effectiveClientId.value;
     return Object.values(map).filter(
       (d) =>
         d.text.trim().length > 0 &&
-        d.updated_by.client_id !== settings.clientId &&
+        d.updated_by.client_id !== myCid &&
         (!myUserId || d.updated_by.user_id !== myUserId)
     );
   }
@@ -1239,6 +1243,7 @@ export const useCollabStore = defineStore('collab', () => {
     connectionState,
     scope,
     selfActor,
+    effectiveClientId,
     daemonConfig,
     daemonStatus,
     connectedPeers,

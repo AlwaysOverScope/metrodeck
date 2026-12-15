@@ -247,16 +247,39 @@ test('CollabDraftOtSession merges concurrent Mac & Windows edits without overwri
 });
 
 test('CollabDraftOtSession falls back cleanly when talking to a legacy daemon without draft_ack', () => {
-  const mac = new CollabDraftOtSession('mac-mbp', '');
-  const first = mac.applyLocalEdit('a', 1000);
+  const win = new CollabDraftOtSession('win-pc', '');
+  const first = win.applyLocalEdit('a', 1000);
   assert.ok(first.opToSend);
-  // While within 2.5s timeout, second edit queues in pendingOps
-  const second = mac.applyLocalEdit('ab', 1050);
+  // Rapid subsequent keystrokes queue in pendingOps while inFlight is waiting for ack
+  const second = win.applyLocalEdit('ab', 1050);
   assert.equal(second.opToSend, null);
-  // After 3s with no DraftAck (older daemon), next edit auto-advances without stalling!
-  const third = mac.applyLocalEdit('abc', 4000);
-  assert.ok(third.opToSend);
-  assert.equal(applyTextOp('a', third.opToSend), 'abc');
+  const third = win.applyLocalEdit('abc', 1100);
+  assert.equal(third.opToSend, null);
+
+  // Before timeout (350ms), flushUnackedTimeout does nothing
+  assert.equal(win.flushUnackedTimeout(1200), null);
+
+  // Once the 350ms ack fallback timer fires on an older daemon without draft_ack, pendingOps
+  // flush automatically without requiring another keystroke!
+  const flushed = win.flushUnackedTimeout(1400);
+  assert.ok(flushed);
+  assert.equal(applyTextOp('a', flushed), 'abc');
+});
+
+test('CollabDraftOtSession reconciles equal-version remote broadcast when idle and local text differs', () => {
+  const mac = new CollabDraftOtSession('mac-mbp', '');
+  mac.handleClear(1);
+  const res = mac.handleRemoteBroadcast({
+    text: 'Typed on Desktop PC',
+    version: 1,
+    ops: [{ base_version: 0, index: 0, delete_count: 0, insert: 'Typed on Desktop PC' }],
+    cursor_start: 19,
+    cursor_end: 19,
+    updated_by: makeActor('win-pc', 'Windows PC'),
+  });
+  assert.equal(res.changed, true);
+  assert.equal(res.nextLocalText, 'Typed on Desktop PC');
+  assert.equal(res.remoteCursorStart, 19);
 });
 
 test('assignCollaboratorColor is deterministic and returns valid tokens', () => {
