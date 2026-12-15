@@ -1,5 +1,19 @@
 # Changelog
 
+## [v0.2.35] - 2026-12-15
+
+### Features
+
+- **architecture**: Added multi-daemon architecture with per-daemon project roots, session ownership, and remote gate (#208).
+- **work**: Added drag-and-drop to drag a selection directly onto a session to send it there (#206).
+
+### Fixes
+
+- **desktop (Windows)**: Preferred the bundled native daemon on Windows, added WSL2-to-native fallback, and hardened WSL spawning (#211).
+- **agy, fork**: Attached a caption with images since AGY rejects bare image prompts (#210), and rewrote AGY SQLite cascade/trajectory IDs via online backup on fork (#209).
+- **collab**: Synced session drafts, clears, typing indicators, and presence project-wide (#207).
+- **acp**: Recognized echoed prompts by identity before re-emitting them (#204).
+
 ## [v0.2.34] - 2026-12-14
 
 ### Performance
