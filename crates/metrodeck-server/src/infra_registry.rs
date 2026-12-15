@@ -1414,6 +1414,29 @@ fn merge_explicit_self_daemon_endpoints(
     changed
 }
 
+fn managed_infra_material_fingerprint(spec: &ManagedInfraSpec) -> Option<serde_json::Value> {
+    let mut val = serde_json::to_value(spec).ok()?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("last_seen_at");
+        obj.remove("updated_at");
+        obj.remove("created_at");
+    }
+    Some(val)
+}
+
+/// Returns `true` when `next` differs from `existing` on any meaningful field (ignoring routine
+/// `last_seen_at` / `updated_at` / `created_at` heartbeat ticks). Prevents the 30-second health
+/// watcher from flooding SQLite and SSE with no-op `infra.managed_upserted` events.
+pub(crate) fn managed_infra_materially_changed(
+    existing: Option<&ManagedInfraSpec>,
+    next: &ManagedInfraSpec,
+) -> bool {
+    let Some(prev) = existing else {
+        return true;
+    };
+    managed_infra_material_fingerprint(prev) != managed_infra_material_fingerprint(next)
+}
+
 /// Keep both the local-only `"local-pc"` alias AND this machine's unique shareable peer record
 /// (`host-<machine_id>`) up to date in SQLite so other same-account machines automatically see this
 /// computer in Direct Machines and auto-elect it for realtime collaboration.
@@ -1497,10 +1520,12 @@ pub fn upsert_local_hosted_infra_records(
         compute_policy: cfg.compute_policy.clone(),
         tags: vec!["local".into(), "host".into()],
         metadata: Default::default(),
-        created_at: existing_local.map(|e| e.created_at).unwrap_or(now),
+        created_at: existing_local.as_ref().map(|e| e.created_at).unwrap_or(now),
         updated_at: now,
     };
-    let _ = state.store.upsert_managed_infra(local_spec);
+    if managed_infra_materially_changed(existing_local.as_ref(), &local_spec) {
+        let _ = state.store.upsert_managed_infra(local_spec);
+    }
 
     // 2. Unique shareable peer Direct Machine record (`host-<machine_id>`) — ONLY non-loopback
     //    endpoints so another machine on the same account never mistakenly probes its own localhost!
@@ -1575,10 +1600,12 @@ pub fn upsert_local_hosted_infra_records(
             compute_policy: cfg.compute_policy.clone(),
             tags: vec!["desktop".into(), "auto_peer".into(), std::env::consts::OS.into()],
             metadata,
-            created_at: existing_peer.map(|e| e.created_at).unwrap_or(now),
+            created_at: existing_peer.as_ref().map(|e| e.created_at).unwrap_or(now),
             updated_at: now,
         };
-        let _ = state.store.upsert_managed_infra(peer_spec);
+        if managed_infra_materially_changed(existing_peer.as_ref(), &peer_spec) {
+            let _ = state.store.upsert_managed_infra(peer_spec);
+        }
     }
 
     (machine_id, endpoints, primary_url)
@@ -8518,5 +8545,54 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
             &shareable,
             "http://labhost.tailabc123.ts.net:8420",
         ));
+    }
+
+    #[test]
+    fn upsert_local_hosted_infra_records_skips_noop_events() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-infra-noop-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let mut local_cfg = get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.auth_mode = InfraAuthMode::Oidc;
+        local_cfg.public_url = Some("https://box.example.ts.net".into());
+        state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &local_cfg)
+            .unwrap();
+
+        // First call creates the records and emits `infra.managed_upserted`.
+        let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
+        let seq_after_first = state.store.latest_seq().unwrap();
+        assert!(seq_after_first > 0);
+
+        // Second identical call (only `last_seen_at` / `updated_at` ticks) must NOT write
+        // duplicate `infra.managed_upserted` events.
+        let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
+        let seq_after_second = state.store.latest_seq().unwrap();
+        assert_eq!(
+            seq_after_second, seq_after_first,
+            "no-op local infra heartbeat must not spam infra.managed_upserted events"
+        );
+
+        // Changing a meaningful field (public_url) must emit an update again.
+        local_cfg.public_url = Some("https://box-v2.example.ts.net".into());
+        let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
+        let seq_after_change = state.store.latest_seq().unwrap();
+        assert!(
+            seq_after_change > seq_after_second,
+            "material endpoint change must upsert and emit infra.managed_upserted"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
