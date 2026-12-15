@@ -386,13 +386,15 @@ impl Store {
         agent_id: &str,
         prompt_norm: &str,
         delivered_at: &str,
+        event_seq: Option<i64>,
     ) -> StoreResult<()> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO agent_prompt_receipts (command_id, agent_id, prompt_norm, delivered_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO agent_prompt_receipts
+               (command_id, agent_id, prompt_norm, delivered_at, event_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(command_id) DO NOTHING",
-            params![command_id, agent_id, prompt_norm, delivered_at],
+            params![command_id, agent_id, prompt_norm, delivered_at, event_seq],
         )?;
         Ok(())
     }
@@ -401,14 +403,19 @@ impl Store {
     pub fn list_agent_prompt_receipts(
         &self,
         agent_id: &str,
-    ) -> StoreResult<Vec<(String, String, String)>> {
+    ) -> StoreResult<Vec<(String, String, String, Option<i64>)>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT command_id, prompt_norm, delivered_at FROM agent_prompt_receipts
+            "SELECT command_id, prompt_norm, delivered_at, event_seq FROM agent_prompt_receipts
              WHERE agent_id = ?1 ORDER BY delivered_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map(params![agent_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
