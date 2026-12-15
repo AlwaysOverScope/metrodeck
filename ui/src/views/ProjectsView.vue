@@ -4177,11 +4177,18 @@ const selectedWordCount = computed(() =>
             <AeCanvasBoard
               :key="activeNotePath"
               :model-value="activeContent"
+              :board-title="
+                activeNotePath
+                  .split('/')
+                  .pop()
+                  ?.replace(/\.board\.json$/i, '') || 'Diagram Note'
+              "
               :remote-peers="collabNotePeers"
               :self-user-id="collab.selfActor?.user_id ?? null"
               @update:model-value="handleBoardChange"
               @collab-presence="handleBoardCollabPresence"
               @dispatch-selection="handleBoardDispatchSelection"
+              @exported-pdf="(p) => app.addToast('success', 'Exported diagram PDF', p.filename)"
             />
             <!-- Live Chewing & Response Bubbles for Canvas Dispatches -->
             <div v-if="activeNoteBubbles.length > 0" class="board-bubbles-stack">
