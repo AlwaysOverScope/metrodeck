@@ -227,7 +227,7 @@ const showDaemonAdvanced = ref(false);
 
 const supervisorStatus = ref<DaemonSupervisorStatus | null>(null);
 const supervisorBusy = ref(false);
-const supervisorBackend = ref<string>('wsl2');
+const supervisorBackend = ref<string>('native');
 const supervisorWslDistro = ref<string>('');
 const supervisorAutoStart = ref<boolean>(true);
 const supervisorAutoUpdate = ref<boolean>(true);
@@ -1266,6 +1266,7 @@ onMounted(() => {
                   class="ae-select"
                   @change="saveSupervisorSettings"
                 >
+                  <option value="native">Native OS</option>
                   <option
                     v-if="supervisorStatus.os === 'windows'"
                     value="wsl2"
@@ -1277,7 +1278,6 @@ onMounted(() => {
                         : 'WSL2 (WSL not enabled)'
                     }}
                   </option>
-                  <option value="native">Native OS</option>
                 </select>
               </div>
               <div v-if="supervisorBackend === 'wsl2'" class="ae-field">
