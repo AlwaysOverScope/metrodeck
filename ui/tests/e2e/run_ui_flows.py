@@ -3083,6 +3083,66 @@ def test_33_two_client_live_collab_draft_sync(page: Page, h: FlowHarness) -> Non
             pass
 
 
+def test_34_diagram_note_export_to_pdf(page: Page, h: FlowHarness) -> None:
+    """Exporting a Spatial Canvas diagram note (.board.json) from the toolbar button and
+    blank-canvas context menu downloads a valid %PDF-1.4 file with the board's title and shapes."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    # 1. Create a new diagram note (Spatial Canvas Board)
+    page.locator("button[title='New Spatial Canvas Board']").first.click()
+    modal_input = page.locator(".sf-modal input.sf-input").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("ArchitectureDiagram")
+    page.locator(".sf-modal button[type='submit']").first.click()
+
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+
+    # 2. Add a Sticky Note and a Shape via blank-canvas right-click menu
+    stage_box = stage.bounding_box()
+    assert stage_box is not None
+    page.mouse.click(stage_box["x"] + 260, stage_box["y"] + 220, button="right")
+    ctx = stage.locator(".board-context-menu[role='menu']").first
+    expect(ctx).to_be_visible(timeout=5_000)
+    ctx.get_by_role("menuitem", name="Add sticky note here").click()
+    expect(stage.locator(".board-node--sticky")).to_have_count(1, timeout=5_000)
+
+    page.mouse.click(stage_box["x"] + 520, stage_box["y"] + 220, button="right")
+    expect(ctx).to_be_visible(timeout=5_000)
+    ctx.get_by_role("button", name="Add database here").click()
+    expect(stage.locator(".board-node--shape")).to_have_count(1, timeout=5_000)
+
+    # 3. Export via top-right canvas PDF button -> downloads valid ArchitectureDiagram.pdf
+    export_btn = stage.get_by_test_id("board-export-pdf-btn")
+    expect(export_btn).to_be_visible(timeout=5_000)
+    with page.expect_download(timeout=10_000) as dl_info:
+        export_btn.click()
+    dl = dl_info.value
+    assert dl.suggested_filename == "ArchitectureDiagram.pdf", (
+        f"Expected ArchitectureDiagram.pdf, got {dl.suggested_filename}"
+    )
+    pdf_path = dl.path()
+    assert pdf_path is not None
+    raw_pdf = Path(pdf_path).read_bytes()
+    assert raw_pdf.startswith(b"%PDF-1.4\n"), f"Invalid PDF header: {raw_pdf[:16]!r}"
+    assert b"%%EOF" in raw_pdf, "PDF missing %%EOF trailer"
+    assert b"(ArchitectureDiagram) Tj" in raw_pdf, "PDF missing diagram title"
+
+    # 4. Also verify blank-canvas right-click "Export as PDF" triggers a valid download
+    page.mouse.click(stage_box["x"] + 120, stage_box["y"] + 420, button="right")
+    expect(ctx).to_be_visible(timeout=5_000)
+    with page.expect_download(timeout=10_000) as ctx_dl_info:
+        ctx.get_by_test_id("board-ctx-export-pdf").click()
+    ctx_dl = ctx_dl_info.value
+    assert ctx_dl.suggested_filename == "ArchitectureDiagram.pdf"
+    ctx_path = ctx_dl.path()
+    assert ctx_path is not None
+    assert Path(ctx_path).read_bytes().startswith(b"%PDF-1.4\n")
+
+    h.assert_no_runtime_errors("diagram_note_export_to_pdf")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -3117,6 +3177,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("31_canvas_connector_arrow_directions", test_31_canvas_connector_arrow_directions),
     ("32_specflow_coordinator_queue_and_deltas", test_32_specflow_coordinator_queue_and_deltas),
     ("33_two_client_live_collab_draft_sync", test_33_two_client_live_collab_draft_sync),
+    ("34_diagram_note_export_to_pdf", test_34_diagram_note_export_to_pdf),
 ]
 
 
