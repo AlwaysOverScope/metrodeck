@@ -2032,6 +2032,39 @@ impl Store {
         Ok(spec)
     }
 
+    /// Atomically update ONLY `status` and `updated_at` on an existing `agent_sessions` row
+    /// inside the SQLite lock so background status reconcilers / turn transitions can never
+    /// clobber concurrent user edits (`name`, `permission_mode`, `mcp_ids`, `active_goal`).
+    pub fn update_agent_session_status(
+        &self,
+        entity_id: &str,
+        status: EntityStatus,
+    ) -> StoreResult<AgentSessionSpec> {
+        let conn = self.lock()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM agent_sessions WHERE entity_id = ?1",
+                params![entity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = json else {
+            return Err(StoreError::NotFound(format!("agent session {entity_id}")));
+        };
+        let mut spec: AgentSessionSpec = serde_json::from_str(&raw)?;
+        spec.status = status;
+        spec.updated_at = Utc::now();
+        conn.execute(
+            "UPDATE agent_sessions SET payload_json = ?2, updated_at = ?3 WHERE entity_id = ?1",
+            params![
+                entity_id,
+                serde_json::to_string(&spec)?,
+                spec.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(spec)
+    }
+
     pub fn get_agent_session(&self, entity_id: &str) -> StoreResult<AgentSessionSpec> {
         let conn = self.lock()?;
         let json: Option<String> = conn
@@ -4102,5 +4135,59 @@ mod tests {
             store.get_entity("proj-priv-role"),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn update_agent_session_status_preserves_concurrent_rename() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        let mut spec = AgentSessionSpec {
+            entity_id: "agt-rename-race".into(),
+            name: "old-name".into(),
+            runtime: AgentRuntime::Claude,
+            transport: Default::default(),
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            clawtree_session: Some("agt-rename-race".into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: EntityStatus::Working,
+            updated_at: now,
+            created_at: Some(now),
+        };
+        store.upsert_agent_session(spec.clone()).unwrap();
+
+        // User renames the session while a status transition is in flight.
+        spec.name = "Renamed Session".into();
+        spec.updated_at = Utc::now();
+        store.upsert_agent_session(spec).unwrap();
+
+        // Background status reconciler transitions status via atomic helper.
+        let updated = store
+            .update_agent_session_status("agt-rename-race", EntityStatus::Idle)
+            .unwrap();
+        assert_eq!(updated.status, EntityStatus::Idle);
+        assert_eq!(updated.name, "Renamed Session");
+        assert_eq!(
+            store.get_agent_session("agt-rename-race").unwrap().name,
+            "Renamed Session"
+        );
     }
 }

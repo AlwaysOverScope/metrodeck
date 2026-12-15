@@ -1526,10 +1526,9 @@ pub(crate) fn dispatch_next_queued_prompt(state: &AppState, spec: &AgentSessionS
     };
     let _ = emit_queue_updated(state, &spec.entity_id, spec.project_id.clone(), &remaining);
     record_recent_dispatched_prompt(&spec.entity_id, &next_item.prompt);
-    let mut updated = spec.clone();
-    updated.status = EntityStatus::Working;
-    updated.updated_at = Utc::now();
-    let _ = state.store.upsert_agent_session(updated);
+    let _ = state
+        .store
+        .update_agent_session_status(&spec.entity_id, EntityStatus::Working);
     let _ = state.store.append_event(
         "agent.prompted",
         Some(spec.entity_id.clone()),
@@ -2223,9 +2222,9 @@ pub async fn prompt_agent(
 
     record_recent_dispatched_prompt(agent_id, &req.prompt);
 
-    spec.status = EntityStatus::Working;
-    spec.updated_at = Utc::now();
-    let _ = state.store.upsert_agent_session(spec.clone());
+    let _ = state
+        .store
+        .update_agent_session_status(agent_id, EntityStatus::Working);
     let _ = state
         .store
         .update_entity_status(agent_id, EntityStatus::Working);
@@ -3047,10 +3046,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     EntityStatus::Idle
                 };
                 if next_status != spec.status {
-                    let mut updated = spec.clone();
-                    updated.status = next_status;
-                    updated.updated_at = Utc::now();
-                    let _ = state.store.upsert_agent_session(updated);
+                    let _ = state
+                        .store
+                        .update_agent_session_status(&spec.entity_id, next_status);
                     let _ = state
                         .store
                         .update_entity_status(&spec.entity_id, next_status);
@@ -3078,10 +3076,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         if spec.status.heals_when_stale() && age_secs >= 15
         {
             cancel_watcher(&spec.entity_id);
-            let mut updated = spec.clone();
-            updated.status = EntityStatus::Idle;
-            updated.updated_at = Utc::now();
-            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_agent_session_status(&spec.entity_id, EntityStatus::Idle);
             let _ = state
                 .store
                 .update_entity_status(&spec.entity_id, EntityStatus::Idle);
@@ -3118,10 +3115,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         };
 
         if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
-            let mut updated = spec.clone();
-            updated.status = EntityStatus::NeedsInput;
-            updated.updated_at = Utc::now();
-            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_agent_session_status(&spec.entity_id, EntityStatus::NeedsInput);
             let _ = state
                 .store
                 .update_entity_status(&spec.entity_id, EntityStatus::NeedsInput);
@@ -3135,10 +3131,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         }
 
         if pane_looks_busy(&pane) {
-            let mut updated = spec.clone();
-            updated.status = EntityStatus::Working;
-            updated.updated_at = Utc::now();
-            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_agent_session_status(&spec.entity_id, EntityStatus::Working);
             let _ = state
                 .store
                 .update_entity_status(&spec.entity_id, EntityStatus::Working);
@@ -3156,10 +3151,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         // even if tmux was mid-redraw or showing a tall steps checklist.
         if let Some(ct) = crate::transcript::runtime_jsonl_turn_state(state, spec) {
             if ct.awaiting_tool_result && ct.mtime_age_ms < 25_000 {
-                let mut updated = spec.clone();
-                updated.status = EntityStatus::Working;
-                updated.updated_at = Utc::now();
-                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_agent_session_status(&spec.entity_id, EntityStatus::Working);
                 let _ = state
                     .store
                     .update_entity_status(&spec.entity_id, EntityStatus::Working);
@@ -3178,10 +3172,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             // The footer counters AGY draws are often absent on Claude Code, which signals
             // in-flight agents through dock rows / "waiting for N background agents" instead.
             if bg_total > 0 || crate::tmux::pane_has_running_subagents(&pane) {
-                let mut updated = spec.clone();
-                updated.status = EntityStatus::WaitingOnSubagents;
-                updated.updated_at = Utc::now();
-                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_agent_session_status(&spec.entity_id, EntityStatus::WaitingOnSubagents);
                 let _ = state
                     .store
                     .update_entity_status(&spec.entity_id, EntityStatus::WaitingOnSubagents);
@@ -3236,10 +3229,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             Some(p) if pane_looks_busy(p) && !pane_looks_idle_prompt(p) => EntityStatus::Working,
             _ => EntityStatus::Idle,
         };
-        let mut updated = spec.clone();
-        updated.status = next_status;
-        updated.updated_at = Utc::now();
-        let _ = state.store.upsert_agent_session(updated);
+        let _ = state
+            .store
+            .update_agent_session_status(&spec.entity_id, next_status);
         let _ = state
             .store
             .update_entity_status(&spec.entity_id, next_status);
@@ -3281,10 +3273,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         .ok();
         if let Some(ref pane) = pane_opt {
             if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(pane) {
-                let mut updated = spec.clone();
-                updated.status = EntityStatus::NeedsInput;
-                updated.updated_at = Utc::now();
-                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_agent_session_status(&spec.entity_id, EntityStatus::NeedsInput);
                 let _ = state
                     .store
                     .update_entity_status(&spec.entity_id, EntityStatus::NeedsInput);
@@ -3297,10 +3288,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 return (EntityStatus::NeedsInput, Some(prompt_info));
             }
             if pane_looks_busy(pane) {
-                let mut updated = spec.clone();
-                updated.status = EntityStatus::Working;
-                updated.updated_at = Utc::now();
-                let _ = state.store.upsert_agent_session(updated);
+                let _ = state
+                    .store
+                    .update_agent_session_status(&spec.entity_id, EntityStatus::Working);
                 let _ = state
                     .store
                     .update_entity_status(&spec.entity_id, EntityStatus::Working);
@@ -3336,10 +3326,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             None => (EntityStatus::Idle, None),
         };
         cancel_watcher(&spec.entity_id);
-        let mut updated = spec.clone();
-        updated.status = next_status;
-        updated.updated_at = Utc::now();
-        let _ = state.store.upsert_agent_session(updated);
+        let _ = state
+            .store
+            .update_agent_session_status(&spec.entity_id, next_status);
         let _ = state
             .store
             .update_entity_status(&spec.entity_id, next_status);
@@ -3368,10 +3357,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         // If tmux is completely gone/dormant and this Working state is stale, self-heal to Idle.
         if age_secs >= 15 && list_queued_prompts(&spec.entity_id).is_empty() {
             cancel_watcher(&spec.entity_id);
-            let mut updated = spec.clone();
-            updated.status = EntityStatus::Idle;
-            updated.updated_at = Utc::now();
-            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_agent_session_status(&spec.entity_id, EntityStatus::Idle);
             let _ = state
                 .store
                 .update_entity_status(&spec.entity_id, EntityStatus::Idle);
@@ -3392,10 +3380,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
 
     if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
         cancel_watcher(&spec.entity_id);
-        let mut updated = spec.clone();
-        updated.status = EntityStatus::NeedsInput;
-        updated.updated_at = Utc::now();
-        let _ = state.store.upsert_agent_session(updated);
+        let _ = state
+            .store
+            .update_agent_session_status(&spec.entity_id, EntityStatus::NeedsInput);
         let _ = state
             .store
             .update_entity_status(&spec.entity_id, EntityStatus::NeedsInput);
@@ -3452,10 +3439,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 EntityStatus::Idle
             };
             cancel_watcher(&spec.entity_id);
-            let mut updated = spec.clone();
-            updated.status = next_status;
-            updated.updated_at = Utc::now();
-            let _ = state.store.upsert_agent_session(updated);
+            let _ = state
+                .store
+                .update_agent_session_status(&spec.entity_id, next_status);
             let _ = state
                 .store
                 .update_entity_status(&spec.entity_id, next_status);
@@ -3611,10 +3597,9 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
                                 &remaining,
                             );
                             record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
-                            let mut updated = spec.clone();
-                            updated.status = EntityStatus::Working;
-                            updated.updated_at = Utc::now();
-                            let _ = state.store.upsert_agent_session(updated);
+                            let _ = state
+                                .store
+                                .update_agent_session_status(&agent_id, EntityStatus::Working);
                             let _ = state.store.append_event(
                                 "agent.prompted",
                                 Some(agent_id.clone()),
@@ -3863,7 +3848,7 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
                 continue;
             }
 
-            let Ok(mut spec) = state.store.get_agent_session(&cp.agent_id) else {
+            let Ok(spec) = state.store.get_agent_session(&cp.agent_id) else {
                 let _ = std::fs::remove_file(&path);
                 continue;
             };
@@ -3883,9 +3868,9 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
             let resume_prompt = build_acp_resume_prompt(&cp.prompt, has_conv);
 
             save_acp_inflight_checkpoint(&state, &cp.agent_id, &cp.prompt, next_attempts);
-            spec.status = EntityStatus::Working;
-            spec.updated_at = Utc::now();
-            let _ = state.store.upsert_agent_session(spec.clone());
+            let _ = state
+                .store
+                .update_agent_session_status(&cp.agent_id, EntityStatus::Working);
             let _ = state
                 .store
                 .update_entity_status(&cp.agent_id, EntityStatus::Working);
@@ -3934,7 +3919,7 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
 
     // Also kick off any ACP sessions that have queued follow-up prompts waiting after restart
     if let Ok(all_specs) = state.store.list_agent_sessions() {
-        for mut spec in all_specs {
+        for spec in all_specs {
             if spec.transport != metrodeck_protocol::AgentTransport::Acp
                 || spec.status == EntityStatus::Stopped
                 || resumed_agents.contains(&spec.entity_id)
@@ -3950,9 +3935,9 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
                     spec.project_id.clone(),
                     &remaining,
                 );
-                spec.status = EntityStatus::Working;
-                spec.updated_at = Utc::now();
-                let _ = state.store.upsert_agent_session(spec.clone());
+                let _ = state
+                    .store
+                    .update_agent_session_status(&spec.entity_id, EntityStatus::Working);
                 let _ = state
                     .store
                     .update_entity_status(&spec.entity_id, EntityStatus::Working);
@@ -4101,9 +4086,9 @@ async fn run_acp_agent_turn_inner(
         } else {
             EntityStatus::Error
         };
-        spec.status = next_status;
-        spec.updated_at = Utc::now();
-        let _ = state.store.upsert_agent_session(spec.clone());
+        let _ = state
+            .store
+            .update_agent_session_status(&agent_id, next_status);
         let _ = state.store.update_entity_status(&agent_id, next_status);
         // Keep the live ACP stream in step with the decision recorded above: a turn that failed
         // leaves SQLite on `NeedsInput`, and a live handle still reporting `Idle` would make the
@@ -4233,9 +4218,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     error = %err_msg,
                     "tmux prompt delivery failed after retry"
                 );
-                spec.status = EntityStatus::NeedsInput;
-                spec.updated_at = Utc::now();
-                let _ = state.store.upsert_agent_session(spec.clone());
+                let _ = state
+                    .store
+                    .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
                 let _ = state
                     .store
                     .update_entity_status(&agent_id, EntityStatus::NeedsInput);
@@ -4762,13 +4747,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             }
         }
 
-        // Reload latest spec so a mid-turn rename or goal edit isn't clobbered.
-        if let Ok(fresh_spec) = state.store.get_agent_session(&agent_id) {
-            spec = fresh_spec;
-        }
-        spec.status = next_status;
-        spec.updated_at = Utc::now();
-        let _ = state.store.upsert_agent_session(spec.clone());
+        let _ = state
+            .store
+            .update_agent_session_status(&agent_id, next_status);
         let _ = state.store.update_entity_status(&agent_id, next_status);
 
         let _ = state.store.append_event(
@@ -4806,9 +4787,9 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
     {
         Ok(res) => res,
         Err(msg) => {
-            spec.status = EntityStatus::NeedsInput;
-            spec.updated_at = Utc::now();
-            let _ = state.store.upsert_agent_session(spec.clone());
+            let _ = state
+                .store
+                .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
             let _ = state
                 .store
                 .update_entity_status(&agent_id, EntityStatus::NeedsInput);
@@ -5905,7 +5886,7 @@ fn has_pending_agent_question_or_access(state: &AppState, agent_id: &str) -> boo
 }
 
 fn heal_stale_busy_status_before_delivery(state: &AppState, agent_id: &str) -> bool {
-    if let Ok(mut spec) = state.store.get_agent_session(agent_id) {
+    if let Ok(spec) = state.store.get_agent_session(agent_id) {
         // `WaitingOnSubagents` belongs here for the same reason as the other two: it is a busy
         // status that outlives the watcher. Turn watchers live in memory, so every daemon restart
         // strands whatever was in this state — and it is a common state, entered 657 times on this
@@ -5916,9 +5897,9 @@ fn heal_stale_busy_status_before_delivery(state: &AppState, agent_id: &str) -> b
         // which is exactly the stranding the caller's comment set out to prevent.
         if spec.status.is_busy() && !is_turn_watcher_active(agent_id)
         {
-            spec.status = EntityStatus::NeedsInput;
-            spec.updated_at = Utc::now();
-            let _ = state.store.upsert_agent_session(spec);
+            let _ = state
+                .store
+                .update_agent_session_status(agent_id, EntityStatus::NeedsInput);
             let _ = state
                 .store
                 .update_entity_status(agent_id, EntityStatus::NeedsInput);

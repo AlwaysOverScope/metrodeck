@@ -14733,7 +14733,7 @@ async function quickApproveSessionReview(approvalId: string) {
 
     <!-- Rename Session Modal -->
     <Teleport to="body">
-      <div v-if="showRenameModal" class="ae-scrim" @click.self="showRenameModal = false">
+      <div v-if="showRenameModal" class="ae-scrim" @mousedown.self="showRenameModal = false">
         <form class="ae-modal rename-modal" @submit.prevent="submitRenameSession">
           <div class="ae-section-header">
             <h2 style="margin: 0; font-size: 16px">Rename Session</h2>
@@ -14755,6 +14755,7 @@ async function quickApproveSessionReview(approvalId: string) {
               placeholder="Session name"
               required
               autofocus
+              @keydown.enter.prevent="submitRenameSession"
             />
           </div>
           <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px">
