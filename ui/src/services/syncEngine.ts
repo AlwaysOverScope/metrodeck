@@ -537,11 +537,130 @@ export class DurableSyncEngine {
     this.emitSnapshot();
 
     if (!this.isOfflineNow()) {
-      void this.syncNow();
+      // Fast-path: when SSE is already live OR a catch-up `syncNow()` loop is already busy
+      // paginating historical events, dispatch this command immediately on its own lightweight
+      // `/api/v1/sync` round-trip so user prompts never wait behind background catch-up pages
+      // and never flip the status pill to `Syncing`.
+      if (this.state === 'live_sse' || this.syncing) {
+        void this.dispatchCommandFast(entry);
+      } else {
+        void this.syncNow();
+      }
     } else {
       this.setState('offline');
     }
     return entry;
+  }
+
+  /**
+   * Immediately flushes a single newly-enqueued command without blocking behind an ongoing
+   * multi-page catch-up `syncNow()` loop or touching `this.syncing` / `this.lastSeenSeq`.
+   * Server-side idempotency (`command_id`) plus `status = 'in_flight'` guarantees at-most-once
+   * execution even if a reconnect or catch-up sync overlaps.
+   */
+  private async dispatchCommandFast(entry: OutboxEntry): Promise<boolean> {
+    if (this.isOfflineNow()) return false;
+    this.alignCursorToActiveServer();
+    const activeOrigin = this.activeServerKey;
+    if (
+      entry.status !== 'queued' ||
+      (entry.serverOrigin && activeOrigin && entry.serverOrigin !== activeOrigin)
+    ) {
+      return false;
+    }
+
+    const commandId = entry.command.command_id;
+    entry.status = 'in_flight';
+    entry.attempts += 1;
+    entry.lastAttemptAt = new Date().toISOString();
+    await durableStorage.upsertOutboxEntry(entry).catch(() => {});
+    this.emitSnapshot();
+
+    try {
+      const resp: SyncResponse = await this.api.sync({
+        client_id: this.cb.getClientId(),
+        after_seq: this.lastSeenSeq,
+        limit: 1,
+        commands: [entry.command],
+      });
+
+      this.serverTime = resp.server_time;
+      this.lastHttpSyncOkAt = Date.now();
+
+      if (resp.acks.length > 0) {
+        const toRemove: string[] = [];
+        for (const ack of resp.acks) {
+          const idx = this.outbox.findIndex((e) => e.command.command_id === ack.command_id);
+          if (ack.ok) {
+            toRemove.push(ack.command_id);
+            if (idx >= 0) this.outbox.splice(idx, 1);
+          } else if (idx >= 0) {
+            this.outbox[idx].status = 'failed';
+            this.outbox[idx].lastError = ack.error ?? 'Command rejected by server';
+            await durableStorage.upsertOutboxEntry(this.outbox[idx]).catch(() => {});
+          }
+        }
+        if (toRemove.length > 0) {
+          await durableStorage.removeOutboxCommands(toRemove).catch(() => {});
+        }
+        for (const ack of resp.acks) {
+          const waiters = this.ackWaiters.get(ack.command_id);
+          if (waiters) {
+            this.ackWaiters.delete(ack.command_id);
+            for (const resolve of waiters) resolve(ack);
+          }
+        }
+        this.recentAcks = [...[...resp.acks].reverse(), ...this.recentAcks].slice(0, 20);
+        await durableStorage.saveRecentAcks(this.recentAcks).catch(() => {});
+        this.cb.onAcks(resp.acks);
+      }
+
+      const stillUnacked = reconcileUnacknowledgedInFlight(this.outbox, new Set([commandId]));
+      if (stillUnacked.length > 0) {
+        for (const item of stillUnacked) {
+          await durableStorage.upsertOutboxEntry(item).catch(() => {});
+        }
+        this.emitSnapshot();
+        if (!this.syncing) {
+          void this.syncNow();
+        }
+        return false;
+      }
+
+      this.emitSnapshot();
+      return true;
+    } catch (err) {
+      const isAuth = isUnauthorizedError(err);
+      if (isAuth) {
+        this.authExpired = true;
+        this.consecutiveFailures += 1;
+        this.lastError = formatUnauthorizedError(err);
+      }
+      const idx = this.outbox.findIndex((e) => e.command.command_id === commandId);
+      if (idx >= 0 && this.outbox[idx].status === 'in_flight') {
+        this.outbox[idx].status = 'ambiguous_retry';
+        this.outbox[idx].lastError = isAuth
+          ? formatUnauthorizedError(err)
+          : err instanceof Error
+            ? err.message
+            : String(err);
+        await durableStorage.upsertOutboxEntry(this.outbox[idx]).catch(() => {});
+        this.emitSnapshot();
+      }
+      if (isAuth) {
+        this.cb.onReconnectFailed?.({
+          consecutiveFailures: this.consecutiveFailures,
+          isAuthError: true,
+          error: this.lastError ?? 'Authentication required',
+        });
+      }
+      if (this.syncing) {
+        this.syncPendingAfterCurrent = true;
+      } else if (!this.isOfflineNow()) {
+        this.scheduleReconnect(true);
+      }
+      return false;
+    }
   }
 
   /**
@@ -684,7 +803,7 @@ export class DurableSyncEngine {
           {
             client_id: this.cb.getClientId(),
             after_seq: this.lastSeenSeq,
-            limit: 200,
+            limit: 500,
             commands: batchCommands,
           },
           syncController.signal

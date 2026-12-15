@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use metrodeck_protocol::{SyncRequest, SyncResponse};
+use metrodeck_protocol::{ServerEvent, SyncRequest, SyncResponse};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -16,6 +16,37 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::engine::execute_idempotent_command;
 use crate::state::AppState;
+
+/// Coalesce redundant ephemeral `agent.transcript_updated` pings within a single catch-up slice,
+/// keeping only the newest ping per `entity_id` while preserving exact order and guaranteeing
+/// `coalesced.last().seq == events.last().seq` so incremental cursors never regress or stall.
+fn coalesce_catchup_events(events: Vec<ServerEvent>) -> Vec<ServerEvent> {
+    if events.len() <= 1 {
+        return events;
+    }
+    let mut last_transcript_idx: std::collections::HashMap<Option<String>, usize> =
+        std::collections::HashMap::new();
+    for (idx, ev) in events.iter().enumerate() {
+        if ev.event_type == "agent.transcript_updated" {
+            last_transcript_idx.insert(ev.entity_id.clone(), idx);
+        }
+    }
+    if last_transcript_idx.is_empty() {
+        return events;
+    }
+    events
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, ev)| {
+            if ev.event_type == "agent.transcript_updated"
+                && last_transcript_idx.get(&ev.entity_id).copied() != Some(idx)
+            {
+                return None;
+            }
+            Some(ev)
+        })
+        .collect()
+}
 
 /// Single-roundtrip durable sync endpoint for Android / Dashboard / CLI clients.
 ///
@@ -47,10 +78,11 @@ pub async fn batch_sync(
         acks.push(execute_idempotent_command(&state, cmd).await);
     }
 
-    let (events, latest_seq, has_more) = state
+    let (raw_events, latest_seq, has_more) = state
         .store
         .list_events_after(req.after_seq, req.limit)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let events = coalesce_catchup_events(raw_events);
 
     Ok(Json(SyncResponse {
         server_time: Utc::now(),
@@ -85,12 +117,13 @@ pub async fn event_stream(
 
     // Subscribe BEFORE reading backlog so zero events are lost during the handoff.
     let rx = state.store.subscribe_events();
-    let (backlog, _, _) = state
+    let (raw_backlog, _, _) = state
         .store
         .list_events_after(start_after, 1000)
         .unwrap_or_default();
 
-    let last_replayed = backlog.last().map(|e| e.seq).unwrap_or(start_after);
+    let last_replayed = raw_backlog.last().map(|e| e.seq).unwrap_or(start_after);
+    let backlog = coalesce_catchup_events(raw_backlog);
 
     let replay_stream = stream::iter(backlog.into_iter().map(|ev| {
         let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
@@ -131,4 +164,48 @@ pub async fn event_stream(
             .interval(Duration::from_secs(12))
             .text("keepalive"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mk_event(seq: i64, event_type: &str, entity_id: Option<&str>) -> ServerEvent {
+        ServerEvent {
+            seq,
+            event_id: format!("ev_{seq}"),
+            event_type: event_type.to_string(),
+            entity_id: entity_id.map(String::from),
+            project_id: None,
+            payload: json!({ "seq": seq }),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn coalesce_catchup_events_deduplicates_transcript_pings_and_preserves_cursor_high_water() {
+        let input = vec![
+            mk_event(10, "agent.prompted", Some("a1")),
+            mk_event(11, "agent.transcript_updated", Some("a1")),
+            mk_event(12, "agent.transcript_updated", Some("a2")),
+            mk_event(13, "agent.transcript_updated", Some("a1")),
+            mk_event(14, "agent.status_changed", Some("a1")),
+            mk_event(15, "agent.transcript_updated", Some("a1")),
+        ];
+        let out = coalesce_catchup_events(input);
+        let summary: Vec<(i64, &str, Option<&str>)> = out
+            .iter()
+            .map(|e| (e.seq, e.event_type.as_str(), e.entity_id.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (10, "agent.prompted", Some("a1")),
+                (12, "agent.transcript_updated", Some("a2")),
+                (14, "agent.status_changed", Some("a1")),
+                (15, "agent.transcript_updated", Some("a1")),
+            ]
+        );
+    }
 }
