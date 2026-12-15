@@ -33,6 +33,49 @@ pub struct DaemonSupervisorConfig {
     /// stops the daemon it started.
     #[serde(default)]
     pub host_mode: bool,
+    /// The daemon this client is pointed at, when it is not this machine's own.
+    ///
+    /// Set it and the app stops supervising a local daemon entirely: no spawn, no update check,
+    /// no WSL probe. The desktop still *has* a daemon by default — that is the point of the
+    /// design — but a client deliberately attached to another machine should not also run one it
+    /// never talks to.
+    #[serde(default)]
+    pub remote_server_url: Option<String>,
+}
+
+/// Whether this client supervises its own daemon.
+///
+/// False only when it is pointed at another machine. An empty or whitespace value is not a
+/// configuration — it is an empty text field — so it reads as "no remote" rather than silently
+/// disabling the local daemon.
+///
+/// A loopback address is still this machine, so it does not count as remote: pointing at
+/// `127.0.0.1:8420` is exactly the default arrangement, and treating it as remote would stop the
+/// app from starting the daemon it is about to talk to.
+pub fn supervises_own_daemon(remote_server_url: Option<&str>) -> bool {
+    let Some(raw) = remote_server_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let after_scheme = match raw.find("://") {
+        Some(i) => &raw[i + 3..],
+        None => raw,
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    // Split off a port only when the last colon is not inside an IPv6 literal.
+    let host_part = match authority.rfind(':') {
+        Some(i) if !authority[i + 1..].contains(']') => &authority[..i],
+        _ => authority,
+    };
+    let host = host_part
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    // Loopback is this machine, so a client pointed there still supervises its own daemon — that
+    // is the default arrangement, and reading it as remote would stop the app from starting the
+    // very daemon it is about to talk to.
+    matches!(
+        host.as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | ""
+    )
 }
 
 fn default_backend() -> String {
@@ -2261,6 +2304,13 @@ mod desktop {
     pub fn ensure_local_daemon() -> Result<DaemonSupervisorStatus, String> {
         let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
+        if !supervises_own_daemon(cfg.remote_server_url.as_deref()) {
+            let note = format!(
+                "Attached to {} — not supervising a local daemon",
+                cfg.remote_server_url.clone().unwrap_or_default()
+            );
+            return Ok(build_status(cfg, Some(note), false));
+        }
         let (running, _, _) = probe_health(&cfg.bind_addr);
         if running {
             return Ok(build_status(
@@ -2282,7 +2332,7 @@ mod desktop {
     pub fn ensure_local_daemon_on_startup() {
         let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
-        if !cfg.auto_start {
+        if !cfg.auto_start || !supervises_own_daemon(cfg.remote_server_url.as_deref()) {
             return;
         }
         // Fast path: if the daemon is already listening on bind_addr, do not spawn
