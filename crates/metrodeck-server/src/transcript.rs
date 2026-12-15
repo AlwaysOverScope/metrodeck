@@ -35,6 +35,13 @@ pub struct TranscriptQuery {
 
 const MAX_CACHED_TRANSCRIPTS: usize = 24;
 const HEAD_FINGERPRINT_LEN: usize = 64;
+/// Uncached Claude/AGY JSONL files larger than this use an instant tail-first read on initial
+/// `limit`-only opens while hydrating the full file into `parsed_transcript_cache()` in the background.
+const TAIL_COLD_LOAD_MIN_BYTES: u64 = 2 * 1024 * 1024;
+const TAIL_COLD_LOAD_WINDOW_BYTES: u64 = 1_536 * 1024;
+const MAX_TOOL_ARG_STRING_BYTES: usize = 4_000;
+const MAX_TOOL_ARG_ARRAY_LEN: usize = 64;
+const STARTUP_PREWARM_MAX_SESSIONS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TranscriptCacheKind {
@@ -325,21 +332,254 @@ fn parse_transcript_cached_sync(
     Ok(arc_msgs)
 }
 
-async fn load_cached_transcript(
+/// Fast substring pre-filter for Claude JSONL lines before invoking `serde_json::from_str`.
+/// Skips high-frequency metadata rows (`atis-latch`, `permission-mode`, `ai-title`, `mode`,
+/// `cost-state`, `last-prompt`, `pr-link`, `file-history-snapshot`, `system`, etc.).
+pub(crate) fn claude_line_may_be_relevant(trimmed: &str) -> bool {
+    trimmed.contains("\"user\"")
+        || trimmed.contains("\"assistant\"")
+        || trimmed.contains("\"queue-operation\"")
+        || trimmed.contains("\"attachment\"")
+}
+
+/// Fast substring pre-filter for AGY JSONL lines before invoking `serde_json::from_str`.
+pub(crate) fn agy_line_may_be_relevant(trimmed: &str) -> bool {
+    trimmed.contains("USER_INPUT") || trimmed.contains("PLANNER_RESPONSE")
+}
+
+/// Cap oversized string/array payloads inside `TranscriptToolCall.args` so huge `write_file` /
+/// `edit_file` tool arguments don't bloat in-memory transcript cache RAM or stall WebView JSON parsing.
+pub(crate) fn cap_tool_arg_value(val: Value) -> Value {
+    match val {
+        Value::String(s) => {
+            if s.len() <= MAX_TOOL_ARG_STRING_BYTES {
+                Value::String(s)
+            } else {
+                let mut cut = MAX_TOOL_ARG_STRING_BYTES;
+                while cut > 0 && !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let omitted = s.len().saturating_sub(cut);
+                Value::String(format!("{}\n… [truncated {} bytes]", &s[..cut], omitted))
+            }
+        }
+        Value::Array(arr) => {
+            let orig_len = arr.len();
+            let mut out: Vec<Value> = arr
+                .into_iter()
+                .take(MAX_TOOL_ARG_ARRAY_LEN)
+                .map(cap_tool_arg_value)
+                .collect();
+            if orig_len > MAX_TOOL_ARG_ARRAY_LEN {
+                out.push(Value::String(format!(
+                    "… [{} more items omitted]",
+                    orig_len - MAX_TOOL_ARG_ARRAY_LEN
+                )));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            let capped = map
+                .into_iter()
+                .map(|(k, v)| (k, cap_tool_arg_value(v)))
+                .collect();
+            Value::Object(capped)
+        }
+        other => other,
+    }
+}
+
+fn parse_tail_slice_cold_sync(
+    path: &Path,
+    kind: &TranscriptCacheKind,
+    min_messages: usize,
+) -> Option<Vec<TranscriptMessage>> {
+    if !matches!(
+        kind,
+        TranscriptCacheKind::Claude | TranscriptCacheKind::Agy { .. }
+    ) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len < TAIL_COLD_LOAD_MIN_BYTES {
+        return None;
+    }
+    let seek_pos = len.saturating_sub(TAIL_COLD_LOAD_WINDOW_BYTES);
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(seek_pos)).ok()?;
+    let mut buf = Vec::with_capacity((len - seek_pos) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    // Drop the first partial line when seeking into the middle of the file.
+    let slice = if seek_pos > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => return None,
+        }
+    } else {
+        &buf[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let msgs = match kind {
+        TranscriptCacheKind::Agy { agent_id } => {
+            let mut out = Vec::new();
+            parse_agy_jsonl_lines(&text, agent_id, &mut out);
+            out
+        }
+        TranscriptCacheKind::Claude => {
+            let mut base = Vec::new();
+            let mut live_queue = Vec::new();
+            let _ = parse_claude_jsonl_lines(&text, 0, &mut base, &mut live_queue);
+            materialize_claude_messages(&base, &live_queue)
+        }
+        TranscriptCacheKind::Codex { .. } => return None,
+    };
+    if msgs.len() < min_messages {
+        return None;
+    }
+    Some(msgs)
+}
+
+fn has_warm_transcript_cache(path: &Path, kind: &TranscriptCacheKind) -> bool {
+    let guard = parsed_transcript_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(slot) = guard.get(path) else {
+        return false;
+    };
+    let entry_guard = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+    entry_guard.as_ref().is_some_and(|e| &e.kind == kind)
+}
+
+async fn load_cached_or_tail_transcript(
     path: PathBuf,
     runtime: AgentRuntime,
     agent_id: String,
-) -> Result<Vec<TranscriptMessage>, String> {
+    tail_limit: Option<usize>,
+) -> Result<(Vec<TranscriptMessage>, bool), String> {
     let kind = match runtime {
         AgentRuntime::Agy => TranscriptCacheKind::Agy { agent_id },
         AgentRuntime::Claude => TranscriptCacheKind::Claude,
         AgentRuntime::Codex => TranscriptCacheKind::Codex { agent_id },
         AgentRuntime::Custom(_) => return Err("unsupported".into()),
     };
+
+    if let Some(lim) = tail_limit {
+        let min_msgs = lim.clamp(1, 500);
+        let path_tail = path.clone();
+        let kind_tail = kind.clone();
+        let tail_hit = tokio::task::spawn_blocking(move || {
+            if has_warm_transcript_cache(&path_tail, &kind_tail) {
+                return None;
+            }
+            parse_tail_slice_cold_sync(&path_tail, &kind_tail, min_msgs)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(tail_msgs) = tail_hit {
+            // Hydrate the full transcript into the cache in the background so the follow-up
+            // refresh / scroll-up immediately hits the warm cache with canonical indices.
+            let bg_path = path;
+            let bg_kind = kind;
+            tokio::task::spawn_blocking(move || {
+                let _ = parse_transcript_cached_sync(&bg_path, bg_kind);
+            });
+            return Ok((tail_msgs, true));
+        }
+    }
+
     let arc = tokio::task::spawn_blocking(move || parse_transcript_cached_sync(&path, kind))
         .await
         .map_err(|e| format!("transcript parse join error: {e}"))??;
-    Ok((*arc).clone())
+    Ok(((*arc).clone(), false))
+}
+
+fn resolve_pinned_transcript_path(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+    resolved_env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Option<(String, PathBuf)> {
+    let cid = spec
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let claimed = HashSet::new();
+    let path = match &spec.runtime {
+        AgentRuntime::Agy => resolved_env
+            .and_then(|m| m.get("HOME"))
+            .and_then(|home| {
+                find_agy_transcript(Path::new(home), Some(cid), &claimed, None).map(|(_, p)| p)
+            })
+            .or_else(|| find_pinned_across_profiles(state, &spec.runtime, cid)),
+        AgentRuntime::Claude => resolved_env
+            .and_then(|m| m.get("CLAUDE_CONFIG_DIR"))
+            .and_then(|dir| {
+                find_claude_transcript(Path::new(dir), Some(cid), &claimed, None).map(|(_, p)| p)
+            })
+            .or_else(|| find_pinned_across_profiles(state, &spec.runtime, cid)),
+        AgentRuntime::Codex => resolved_env
+            .and_then(|m| {
+                m.get("CODEX_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| m.get("HOME").map(|h| Path::new(h).join(".codex")))
+            })
+            .and_then(|dir| {
+                find_codex_transcript(&dir, Some(cid), &claimed, None).map(|(_, p)| p)
+            })
+            .or_else(|| find_pinned_across_profiles(state, &spec.runtime, cid)),
+        AgentRuntime::Custom(_) => None,
+    }?;
+    Some((cid.to_string(), path))
+}
+
+/// Low-priority background task run at daemon startup to pre-warm the parsed transcript cache
+/// for the most recently active sessions so the very first click after a restart is instant.
+pub fn spawn_startup_transcript_prewarmer(state: AppState) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut sessions = match state.store.list_agent_sessions() {
+            Ok(list) => list,
+            Err(_) => return,
+        };
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let mut targets: Vec<(PathBuf, TranscriptCacheKind)> = Vec::new();
+        for spec in sessions.into_iter().take(STARTUP_PREWARM_MAX_SESSIONS) {
+            let resolved_env = state
+                .integrations
+                .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+                .ok()
+                .map(|(_, m)| m);
+            let Some((_, path)) =
+                resolve_pinned_transcript_path(&state, &spec, resolved_env.as_ref())
+            else {
+                continue;
+            };
+            let kind = match spec.runtime {
+                AgentRuntime::Agy => TranscriptCacheKind::Agy {
+                    agent_id: spec.entity_id,
+                },
+                AgentRuntime::Claude => TranscriptCacheKind::Claude,
+                AgentRuntime::Codex => TranscriptCacheKind::Codex {
+                    agent_id: spec.entity_id,
+                },
+                AgentRuntime::Custom(_) => continue,
+            };
+            targets.push((path, kind));
+        }
+
+        if targets.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for (path, kind) in targets {
+                let _ = parse_transcript_cached_sync(&path, kind);
+            }
+        })
+        .await;
+    });
 }
 
 /// Slice a chronological transcript for fast recent-first paginated loading.
@@ -640,6 +880,11 @@ pub struct TranscriptResponse {
     pub start_index: usize,
     #[serde(default)]
     pub has_more: bool,
+    /// True when this response came from a fast tail-only read of a large uncached transcript
+    /// while full-file cache hydration runs in the background. Clients render immediately and
+    /// schedule a quiet follow-up refresh to pick up canonical `total_count`/`start_index`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     #[serde(default)]
     pub queued_prompts: Vec<crate::engine::QueuedPromptItem>,
     /// Server event log sequence captured right before reading `queued_prompts` so mobile/desktop
@@ -876,6 +1121,7 @@ pub async fn api_agent_transcript(
             .map(|(_, m)| m);
 
         let mut disk_messages: Vec<TranscriptMessage> = Vec::new();
+        let mut acp_partial = false;
         if let Some(ref cid) = effective_cid {
             let claimed = HashSet::new();
             let disk_path = match &spec.runtime {
@@ -909,11 +1155,22 @@ pub async fn api_agent_transcript(
                     .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
                 AgentRuntime::Custom(_) => None,
             };
+            let tail_fast_limit = if query.before_index.is_none() {
+                query.limit
+            } else {
+                None
+            };
             if let Some(path) = disk_path {
-                if let Ok(msgs) =
-                    load_cached_transcript(path, spec.runtime.clone(), id.clone()).await
+                if let Ok((msgs, is_partial)) = load_cached_or_tail_transcript(
+                    path,
+                    spec.runtime.clone(),
+                    id.clone(),
+                    tail_fast_limit,
+                )
+                .await
                 {
                     disk_messages = msgs;
+                    acp_partial = is_partial;
                 }
             }
         }
@@ -940,8 +1197,11 @@ pub async fn api_agent_transcript(
 
         let queue_seq = state.store.latest_seq().ok();
         let queued_prompts = crate::engine::list_queued_prompts(&id);
-        let (messages, total_count, start_index, has_more) =
+        let (messages, total_count, start_index, mut has_more) =
             paginate_with_prompt_identity(&state, &id, messages, query.limit, query.before_index);
+        if acp_partial {
+            has_more = true;
+        }
 
         return Ok(Json(TranscriptResponse {
             ok: true,
@@ -951,6 +1211,7 @@ pub async fn api_agent_transcript(
             total_count,
             start_index,
             has_more,
+            partial: acp_partial,
             queued_prompts,
             queue_seq,
             status: Some(status),
@@ -959,18 +1220,81 @@ pub async fn api_agent_transcript(
         }));
     }
 
-    // Reconcile status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`), live activity,
-    // and any active interactive permission dialog from the tmux pane/JSONL in one pass so Chat
-    // reflects what the agent is actively doing.
-    let (reconciled_status, interactive_prompt, live_activity) =
-        crate::engine::reconcile_live_state_from_tmux(&state, &spec).await;
-    spec.status = reconciled_status;
+    let tail_fast_limit = if query.before_index.is_none() {
+        query.limit
+    } else {
+        None
+    };
 
     let resolved_env = state
         .integrations
         .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
         .ok()
         .map(|(_, m)| m);
+
+    // Fast concurrent path: when `spec` already has a pinned conversation_id and transcript file
+    // on disk (the common case for every established session), run `reconcile_live_state_from_tmux`
+    // AND disk/cache transcript loading concurrently via `tokio::join!` instead of waiting for
+    // `tmux capture-pane` before starting the transcript read.
+    let pinned_fast = resolve_pinned_transcript_path(&state, &spec, resolved_env.as_ref());
+    let ((reconciled_status, interactive_prompt, live_activity), fast_loaded) =
+        if let Some((cid, path)) = pinned_fast {
+            let runtime_clone = spec.runtime.clone();
+            let id_clone = id.clone();
+            let (reconciled, loaded) = tokio::join!(
+                crate::engine::reconcile_live_state_from_tmux(&state, &spec),
+                load_cached_or_tail_transcript(path, runtime_clone, id_clone, tail_fast_limit),
+            );
+            (reconciled, loaded.ok().map(|(m, p)| (cid, m, p)))
+        } else {
+            (
+                crate::engine::reconcile_live_state_from_tmux(&state, &spec).await,
+                None,
+            )
+        };
+    spec.status = reconciled_status;
+
+    let queue_seq = state.store.latest_seq().ok();
+    let queued_prompts = crate::engine::list_queued_prompts(&id);
+
+    let make_paginated_response = |source: &str,
+                                   conversation_id: Option<String>,
+                                   all_messages: Vec<TranscriptMessage>,
+                                   partial: bool| {
+        let (messages, total_count, start_index, mut has_more) =
+            paginate_with_prompt_identity(&state, &id, all_messages, query.limit, query.before_index);
+        if partial {
+            has_more = true;
+        }
+        Ok(Json(TranscriptResponse {
+            ok: true,
+            source: source.into(),
+            conversation_id,
+            messages,
+            total_count,
+            start_index,
+            has_more,
+            partial,
+            queued_prompts: queued_prompts.clone(),
+            queue_seq,
+            status: Some(spec.status),
+            interactive_prompt: interactive_prompt.clone(),
+            activity: live_activity.clone(),
+        }))
+    };
+
+    if let Some((conv_id, mut messages, is_partial)) = fast_loaded {
+        let src = match &spec.runtime {
+            AgentRuntime::Agy => Some("agy_jsonl"),
+            AgentRuntime::Claude => Some("claude_jsonl"),
+            AgentRuntime::Codex if !messages.is_empty() => Some("codex_jsonl"),
+            _ => None,
+        };
+        if let Some(source) = src {
+            overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+            return make_paginated_response(source, Some(conv_id), messages, is_partial);
+        }
+    }
 
     // Collect conversation IDs already owned by OTHER agent sessions so a brand-new session
     // sharing the same isolated provider account can NEVER hijack another session's transcript!
@@ -991,30 +1315,6 @@ pub async fn api_agent_transcript(
             let secs = e.created_at.timestamp().saturating_sub(2).max(0) as u64;
             Some(UNIX_EPOCH + Duration::from_secs(secs))
         });
-
-    let queue_seq = state.store.latest_seq().ok();
-    let queued_prompts = crate::engine::list_queued_prompts(&id);
-
-    let make_paginated_response = |source: &str,
-                                   conversation_id: Option<String>,
-                                   all_messages: Vec<TranscriptMessage>| {
-        let (messages, total_count, start_index, has_more) =
-            paginate_with_prompt_identity(&state, &id, all_messages, query.limit, query.before_index);
-        Ok(Json(TranscriptResponse {
-            ok: true,
-            source: source.into(),
-            conversation_id,
-            messages,
-            total_count,
-            start_index,
-            has_more,
-            queued_prompts: queued_prompts.clone(),
-            queue_seq,
-            status: Some(spec.status),
-            interactive_prompt: interactive_prompt.clone(),
-            activity: live_activity.clone(),
-        }))
-    };
 
     match &spec.runtime {
         AgentRuntime::Agy => {
@@ -1081,8 +1381,8 @@ pub async fn api_agent_transcript(
                 }
             }
             if let Some((conv_id, path)) = found {
-                if let Ok(mut messages) =
-                    load_cached_transcript(path, AgentRuntime::Agy, id.clone()).await
+                if let Ok((mut messages, is_partial)) =
+                    load_cached_or_tail_transcript(path, AgentRuntime::Agy, id.clone(), tail_fast_limit).await
                 {
                     if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
                         let mut updated = spec.clone();
@@ -1090,7 +1390,7 @@ pub async fn api_agent_transcript(
                         let _ = state.store.upsert_agent_session(updated);
                     }
                     overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                    return make_paginated_response("agy_jsonl", Some(conv_id), messages);
+                    return make_paginated_response("agy_jsonl", Some(conv_id), messages, is_partial);
                 }
             } else if home_dir.is_some() {
                 let mut messages = vec![];
@@ -1099,6 +1399,7 @@ pub async fn api_agent_transcript(
                     "agy_jsonl",
                     effective_conv_id.or(spec.conversation_id),
                     messages,
+                    false,
                 );
             }
         }
@@ -1137,8 +1438,8 @@ pub async fn api_agent_transcript(
                 }
             }
             if let Some((conv_id, path)) = found {
-                if let Ok(mut messages) =
-                    load_cached_transcript(path, AgentRuntime::Claude, id.clone()).await
+                if let Ok((mut messages, is_partial)) =
+                    load_cached_or_tail_transcript(path, AgentRuntime::Claude, id.clone(), tail_fast_limit).await
                 {
                     if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
                         let mut updated = spec.clone();
@@ -1146,12 +1447,12 @@ pub async fn api_agent_transcript(
                         let _ = state.store.upsert_agent_session(updated);
                     }
                     overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                    return make_paginated_response("claude_jsonl", Some(conv_id), messages);
+                    return make_paginated_response("claude_jsonl", Some(conv_id), messages, is_partial);
                 }
             } else if spec.conversation_id.is_some() {
                 let mut messages = vec![];
                 overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                return make_paginated_response("claude_jsonl", spec.conversation_id, messages);
+                return make_paginated_response("claude_jsonl", spec.conversation_id, messages, false);
             }
         }
         AgentRuntime::Codex => {
@@ -1195,8 +1496,8 @@ pub async fn api_agent_transcript(
                 }
             }
             if let Some((conv_id, path)) = found {
-                if let Ok(mut messages) =
-                    load_cached_transcript(path, AgentRuntime::Codex, id.clone()).await
+                if let Ok((mut messages, is_partial)) =
+                    load_cached_or_tail_transcript(path, AgentRuntime::Codex, id.clone(), tail_fast_limit).await
                 {
                     if !messages.is_empty() {
                         if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
@@ -1205,7 +1506,7 @@ pub async fn api_agent_transcript(
                             let _ = state.store.upsert_agent_session(updated);
                         }
                         overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                        return make_paginated_response("codex_jsonl", Some(conv_id), messages);
+                        return make_paginated_response("codex_jsonl", Some(conv_id), messages, is_partial);
                     }
                 }
             }
@@ -1215,7 +1516,7 @@ pub async fn api_agent_transcript(
 
     // Fallback to durable SQLite event log for Codex / custom / remote lock-ai sessions
     let messages = build_event_fallback(&state, &id);
-    make_paginated_response("events", spec.conversation_id, messages)
+    make_paginated_response("events", spec.conversation_id, messages, false)
 }
 
 fn file_mtime(p: &Path) -> SystemTime {
@@ -1985,7 +2286,7 @@ pub fn parse_agy_transcript(path: &Path, agent_id: &str) -> Result<Vec<Transcrip
 fn parse_agy_jsonl_lines(raw: &str, agent_id: &str, messages: &mut Vec<TranscriptMessage>) {
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !agy_line_may_be_relevant(trimmed) {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
@@ -2048,7 +2349,7 @@ fn parse_agy_jsonl_lines(raw: &str, agent_id: &str, messages: &mut Vec<Transcrip
                         calls.push(TranscriptToolCall {
                             name,
                             summary,
-                            args,
+                            args: args.map(cap_tool_arg_value),
                         });
                     }
                 }
@@ -2110,7 +2411,7 @@ fn parse_claude_jsonl_lines(
         let idx = start_line_idx + offset;
         next_idx = idx + 1;
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !claude_line_may_be_relevant(trimmed) {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
@@ -2295,7 +2596,7 @@ fn parse_claude_jsonl_lines(
                                 calls.push(TranscriptToolCall {
                                     name,
                                     summary,
-                                    args: input,
+                                    args: input.map(cap_tool_arg_value),
                                 });
                             }
                             _ => {}
@@ -2600,7 +2901,7 @@ fn parse_codex_transcript_str(raw: &str, agent_id: &str) -> Result<Vec<Transcrip
                             TranscriptToolCall {
                                 name,
                                 summary,
-                                args,
+                                args: args.map(cap_tool_arg_value),
                             },
                             session_model.clone(),
                             created_at,
@@ -2705,7 +3006,7 @@ fn parse_codex_transcript_str(raw: &str, agent_id: &str) -> Result<Vec<Transcrip
                     TranscriptToolCall {
                         name,
                         summary,
-                        args,
+                        args: args.map(cap_tool_arg_value),
                     },
                     session_model.clone(),
                     created_at,
@@ -4677,6 +4978,116 @@ mod overlay_wiring_tests {
             second.iter().map(|m| (&m.id, &m.role, &m.text)).collect::<Vec<_>>(),
             full.iter().map(|m| (&m.id, &m.role, &m.text)).collect::<Vec<_>>()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_filters_skip_irrelevant_jsonl_metadata_and_keep_chat_lines() {
+        assert!(!claude_line_may_be_relevant(
+            r#"{"type":"atis-latch","timestamp":"2026-12-15T00:00:00Z"}"#
+        ));
+        assert!(!claude_line_may_be_relevant(
+            r#"{"type":"permission-mode","mode":"yolo"}"#
+        ));
+        assert!(!claude_line_may_be_relevant(
+            r#"{"type":"ai-title","title":"foo"}"#
+        ));
+        assert!(claude_line_may_be_relevant(
+            r#"{"type":"user","message":{"content":"hi"}}"#
+        ));
+        assert!(claude_line_may_be_relevant(
+            r#"{"type":"assistant","message":{"content":[]}}"#
+        ));
+        assert!(claude_line_may_be_relevant(
+            r#"{"type":"queue-operation","operation":"enqueue"}"#
+        ));
+        assert!(claude_line_may_be_relevant(
+            r#"{"type":"attachment","attachment":{"type":"queued_command"}}"#
+        ));
+
+        assert!(!agy_line_may_be_relevant(
+            r#"{"step_index":3,"type":"TOOL_RESULT","content":"ok"}"#
+        ));
+        assert!(agy_line_may_be_relevant(
+            r#"{"step_index":0,"type":"USER_INPUT","content":"hi"}"#
+        ));
+        assert!(agy_line_may_be_relevant(
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"hello"}"#
+        ));
+    }
+
+    #[test]
+    fn cap_tool_arg_value_truncates_huge_strings_and_arrays_preserving_utf8() {
+        // Build a >4KB string with multibyte UTF-8 characters spanning the boundary
+        let big = "é".repeat(3_000); // 6,000 bytes
+        let capped = cap_tool_arg_value(json!({
+            "path": "/tmp/file.rs",
+            "content": big,
+            "items": (0..100).collect::<Vec<i32>>(),
+        }));
+        assert_eq!(capped["path"].as_str(), Some("/tmp/file.rs"));
+        let content_str = capped["content"].as_str().unwrap();
+        assert!(content_str.contains("truncated"), "expected truncation notice");
+        assert!(content_str.len() < 4_200, "capped string should stay compact");
+        let items = capped["items"].as_array().unwrap();
+        assert_eq!(items.len(), MAX_TOOL_ARG_ARRAY_LEN + 1);
+        assert!(items.last().unwrap().as_str().unwrap().contains("36 more items omitted"));
+    }
+
+    #[tokio::test]
+    async fn tail_cold_load_returns_partial_slice_immediately_and_hydrates_full_cache() {
+        let dir = std::env::temp_dir().join(format!("ae-cold-tail-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge-session.jsonl");
+
+        // Write a >2.2 MB synthetic Claude JSONL file with 600 chat turns.
+        let pad = "x".repeat(3_800);
+        let mut buf = String::with_capacity(2_500_000);
+        for i in 0..600 {
+            buf.push_str(&format!(
+                "{{\"type\":\"user\",\"timestamp\":\"2026-12-15T00:00:01Z\",\"message\":{{\"content\":\"turn-{i} {pad}\"}}}}\n"
+            ));
+        }
+        assert!(buf.len() as u64 > TAIL_COLD_LOAD_MIN_BYTES);
+        std::fs::write(&path, &buf).unwrap();
+
+        // First cold open with a tail limit should return immediately with `is_partial = true`
+        // and include the very latest turn (`turn-599`).
+        let (tail_msgs, is_partial) = load_cached_or_tail_transcript(
+            path.clone(),
+            AgentRuntime::Claude,
+            "agt-huge".into(),
+            Some(25),
+        )
+        .await
+        .unwrap();
+        assert!(is_partial, "expected fast tail-only cold response for >2MB uncached file");
+        assert!(tail_msgs.len() >= 25);
+        assert!(tail_msgs.last().unwrap().text.starts_with("turn-599"));
+
+        // Wait briefly for the background full-cache hydration task to finish, then confirm
+        // the next call serves the complete warm cache (`is_partial = false`, 600 messages).
+        let mut hydrated = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (msgs, partial) = load_cached_or_tail_transcript(
+                path.clone(),
+                AgentRuntime::Claude,
+                "agt-huge".into(),
+                Some(25),
+            )
+            .await
+            .unwrap();
+            if !partial {
+                assert_eq!(msgs.len(), 600);
+                assert!(msgs.first().unwrap().text.starts_with("turn-0 "));
+                assert!(msgs.last().unwrap().text.starts_with("turn-599 "));
+                hydrated = true;
+                break;
+            }
+        }
+        assert!(hydrated, "background full-cache hydration should complete promptly");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

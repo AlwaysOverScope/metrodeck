@@ -363,6 +363,9 @@ async fn main() -> anyhow::Result<()> {
     // disabled Local Hosting), ensure secure OIDC-authenticated peer hosting + unique machine Infra
     // record are ready on boot before attaching the hot peer listener.
     metrodeck_server::infra_registry::ensure_auto_local_hosting_for_account(&state);
+    // Pre-warm the parsed transcript cache for the most recently active sessions in the background
+    // so the very first session open after a daemon restart is instant.
+    metrodeck_server::transcript::spawn_startup_transcript_prewarmer(state.clone());
 
     let app = build_router(state.clone());
     state
