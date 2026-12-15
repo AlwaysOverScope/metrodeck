@@ -381,10 +381,15 @@ async function refreshLinkedTranscripts() {
               </span>
             </div>
 
-            <!-- Coordinator & Assigned Workers Strip -->
+            <!-- Coordinator / Document Owner & Assigned Workers Strip -->
             <div class="sf-task-meta-row">
               <span class="sf-task-coord">
-                Coordinator:
+                {{
+                  activeProjectTask.coordinator_agent_id &&
+                  sf.getSpecOwnerId(activeProjectTask.spec_path) === activeProjectTask.coordinator_agent_id
+                    ? 'Owner:'
+                    : 'Coordinator:'
+                }}
                 <button
                   v-if="activeProjectTask.coordinator_agent_id"
                   type="button"

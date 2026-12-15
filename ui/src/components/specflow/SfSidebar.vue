@@ -336,6 +336,28 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
       { id: 'ready_review', label: 'Ready for Review' },
       { id: 'completed', label: 'Completed' },
     ];
+    const currentOwnerId = sf.getSpecOwnerId(entry.rel_path);
+    const ownerItems: ContextMenuItem[] = [];
+    if (sf.assignableOwnerAgents.length > 0 || currentOwnerId) {
+      ownerItems.push({
+        id: 'sf-owner-auto',
+        label: 'Owner: Auto (Coordinator)',
+        icon: !currentOwnerId ? 'check' : 'unpin',
+        hint: !currentOwnerId ? 'Current' : undefined,
+        separatorBefore: true,
+        action: () => sf.setSpecOwner(entry.rel_path, null),
+      });
+      for (const ag of sf.assignableOwnerAgents.slice(0, 8)) {
+        const isCurrent = currentOwnerId === ag.entity_id;
+        ownerItems.push({
+          id: `sf-owner-${ag.entity_id}`,
+          label: `Owner: ${sf.agentDisplayName(ag)}`,
+          icon: isCurrent ? 'check' : 'pin',
+          hint: isCurrent ? 'Owner' : typeof ag.runtime === 'string' ? ag.runtime : undefined,
+          action: () => sf.setSpecOwner(entry.rel_path, ag.entity_id),
+        });
+      }
+    }
     items.push(
       {
         id: 'sf-open-entry',
@@ -371,6 +393,7 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
             },
           ]
         : []),
+      ...ownerItems,
       {
         id: 'sf-duplicate-entry',
         label: isBoard ? 'Duplicate Board' : 'Duplicate Spec',
@@ -966,6 +989,13 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
             >
               <SfStatusIcon :status="sf.getSpecStatus(node.entry.rel_path)" :size="13" />
               <span class="sf-tree-label">{{ sf.displayNameForPath(node.entry.rel_path) }}</span>
+              <span
+                v-if="sf.getOwnerAgentForSpec(node.entry.rel_path)"
+                class="sf-doc-kind sf-doc-kind--owner"
+                :title="`Document owner: ${sf.agentDisplayName(sf.getOwnerAgentForSpec(node.entry.rel_path)!)}`"
+              >
+                {{ sf.agentDisplayName(sf.getOwnerAgentForSpec(node.entry.rel_path)!) }}
+              </span>
               <span
                 v-if="sf.hasContextForSpec(node.entry.rel_path)"
                 class="sf-doc-kind sf-doc-kind--ctx"
@@ -1688,6 +1718,16 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
 
 .sf-doc-kind--ctx:hover {
   background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 28%, transparent);
+}
+
+.sf-doc-kind--owner {
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 12%, transparent);
+  color: var(--ae-text-secondary, #c7cee0);
+  border: 1px solid color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 28%, transparent);
 }
 
 /* Working Team */

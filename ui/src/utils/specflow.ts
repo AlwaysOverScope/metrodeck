@@ -30,6 +30,7 @@ export function defaultSpecMeta(): SpecFlowSpecMeta {
     last_explored_at: null,
     last_explore_summary: null,
     linked_agent_ids: [],
+    owner_agent_id: null,
     deterministic_tests: [],
     comments: [],
     auto_updates: [],
@@ -192,6 +193,35 @@ export function doesCommentMatchBlock(
     }
   }
   return false;
+}
+
+export interface OwnerAgentCandidate {
+  entity_id: string;
+  name?: string | null;
+  status?: string | null;
+  role?: string | null;
+}
+
+/**
+ * Resolve a spec document's assigned owner agent from a candidate agent list.
+ * Returns the owning agent when `owner_agent_id` is set and the agent is alive
+ * (not stopped/terminated/error); otherwise returns null so routing falls back cleanly.
+ */
+export function resolveLiveDocumentOwner<T extends OwnerAgentCandidate>(
+  ownerAgentId: string | null | undefined,
+  candidates: readonly T[]
+): T | null {
+  const id = (ownerAgentId ?? '').trim();
+  if (!id) return null;
+  const found = candidates.find((a) => a.entity_id === id);
+  if (!found) return null;
+  const st = (found.status || '').toLowerCase();
+  if (st === 'stopped' || st === 'terminated' || st === 'error') return null;
+  return found;
+}
+
+export function isSpecFlowCoordinatorRole(role: string | null | undefined): boolean {
+  return (role || '').trim().toLowerCase() === 'specflow-coordinator';
 }
 
 export function isContextPath(path: string | null | undefined): boolean {
