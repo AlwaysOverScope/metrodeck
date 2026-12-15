@@ -436,7 +436,8 @@ fn migrate_v1_baseline(conn: &Connection) -> StoreResult<()> {
             command_id   TEXT PRIMARY KEY,
             agent_id     TEXT NOT NULL,
             prompt_norm  TEXT NOT NULL,
-            delivered_at TEXT NOT NULL
+            delivered_at TEXT NOT NULL,
+            event_seq    INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_agent_prompt_receipts_agent ON agent_prompt_receipts(agent_id, delivered_at);
 
@@ -503,6 +504,9 @@ fn migrate_v1_baseline(conn: &Connection) -> StoreResult<()> {
     // Safe additive columns for pre-v1 SQLite databases (inspected via PRAGMA table_info).
     add_column_if_missing(conn, "projects", "resources_json", "TEXT NOT NULL DEFAULT '[]'")?;
     add_column_if_missing(conn, "projects", "default_infra_id", "TEXT")?;
+    // The `agent.prompted` event this receipt came from, so a prompt can be tied to its transcript
+    // entry by identity instead of by matching its text.
+    add_column_if_missing(conn, "agent_prompt_receipts", "event_seq", "INTEGER")?;
     add_column_if_missing(
         conn,
         "projects",
