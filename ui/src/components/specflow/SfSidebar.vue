@@ -40,6 +40,7 @@ const emit = defineEmits<{
   (e: 'duplicate-entry', entry: NoteTreeEntry): void;
   (e: 'explore-entry', relPath: string): void;
   (e: 'history-entry', relPath: string): void;
+  (e: 'export-pdf-entry', entry: NoteTreeEntry): void;
   (e: 'open-new-agent'): void;
   (e: 'toggle-drawer', drawer: 'inbox' | 'contracts' | 'memory' | 'routing'): void;
 }>();
@@ -382,6 +383,16 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
         icon: 'info',
         action: () => emit('history-entry', entry.rel_path),
       },
+      ...(isBoard
+        ? [
+            {
+              id: 'sf-export-pdf',
+              label: 'Export as PDF',
+              icon: 'external' as const,
+              action: () => emit('export-pdf-entry', entry),
+            },
+          ]
+        : []),
       ...ownerItems,
       {
         id: 'sf-duplicate-entry',

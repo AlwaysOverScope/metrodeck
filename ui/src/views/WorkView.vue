@@ -7,6 +7,7 @@ import { useSettingsStore } from '@/stores/settings';
 import {
   formatCollaboratorLabel,
   makeDraftRoomId,
+  makeProjectRoomId,
   reconcileIncomingDraft,
   reconcileIncomingDraftClear,
 } from '@/utils/collabReconcile';
@@ -26,6 +27,13 @@ import {
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
 import { queueTrayHint } from '@/utils/queueHint';
+import {
+  dragCarriesText,
+  dropTargetRefusalMessage,
+  droppedPromptRefusalMessage,
+  prepareDroppedPrompt,
+  resolveDropTarget,
+} from '@/utils/dropTextToAgent';
 import {
   SCROLL_SETTLE_MS,
   browserScrollWorkTiming,
@@ -2560,6 +2568,63 @@ function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | n
 }
 
 /** Takes the already-computed timing: deriving it again here doubled the rail's work per row. */
+/** The row a dragged selection is currently hovering, for the drop affordance. */
+const dropTargetSessionKey = ref<string | null>(null);
+
+/**
+ * A selection dragged onto a session row is sent there as a prompt.
+ *
+ * Browsers already make a text selection draggable, so there is no drag source to write — only
+ * this receiving half. It saves the copy / switch session / click composer / paste / send round
+ * trip, which is most of the cost of quoting one agent to another.
+ */
+function onSessionRowDragOver(ev: DragEvent, s: UnifiedSession) {
+  if (!dragCarriesText(ev.dataTransfer?.types)) return;
+  if (!resolveDropTarget({ entityId: s.entityId }, activeSession.value?.entityId).ok) return;
+  // Only after both checks: preventDefault is what tells the browser this is a drop target, and
+  // claiming to be one we would then refuse is worse than not lighting up at all.
+  ev.preventDefault();
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+  dropTargetSessionKey.value = s.key;
+}
+
+function onSessionRowDragLeave(s: UnifiedSession) {
+  if (dropTargetSessionKey.value === s.key) {
+    dropTargetSessionKey.value = null;
+  }
+}
+
+async function onSessionRowDrop(ev: DragEvent, s: UnifiedSession) {
+  ev.preventDefault();
+  dropTargetSessionKey.value = null;
+
+  const target = resolveDropTarget({ entityId: s.entityId }, activeSession.value?.entityId);
+  if (!target.ok) {
+    app.addToast('warning', 'Not sent', dropTargetRefusalMessage(target.reason));
+    return;
+  }
+  const prompt = prepareDroppedPrompt(ev.dataTransfer?.getData('text/plain'));
+  if (!prompt.ok) {
+    app.addToast('warning', 'Not sent', droppedPromptRefusalMessage(prompt.reason));
+    return;
+  }
+
+  try {
+    await app.promptAgent(target.agentId, { prompt: prompt.text, source: 'workspace_drop' });
+    // Named rather than generic: a drop lands on whichever row was under the cursor, and the
+    // reader should be able to tell at a glance that it was the one they meant.
+    app.addToast('success', `Sent to ${s.label}`, firstLineOf(prompt.text));
+  } catch (err) {
+    app.addToast('danger', `Could not send to ${s.label}`, String(err));
+  }
+}
+
+/** A one-line preview of what was sent, for the confirmation toast. */
+function firstLineOf(text: string): string {
+  const line = text.split('\n').find((l) => l.trim().length > 0)?.trim() ?? '';
+  return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+}
+
 function sessionRowTooltip(
   s: UnifiedSession,
   timing: SessionResponseTiming | null,
@@ -2620,6 +2685,7 @@ interface SessionRowView {
   isOrchestrator: boolean;
   isDefaultTarget: boolean;
   envBadge: { label: string; title: string; tone: 'win' | 'wsl' | 'vm' } | null;
+  collabPeers: { count: number; typing: boolean; tooltip: string } | null;
   queuedCount: number;
   reviewCount: number;
   activityLabel: string | null;
@@ -2654,6 +2720,7 @@ const activeSessionWorkingDisplay = computed(() =>
 
 const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
   const defaultTargetId = projectDefaultSessionId.value;
+  const activePid = activeProject.value?.id ?? 'global';
   const out = new Map<string, SessionRowView>();
   for (const s of sessions.value) {
     const completed = isCompleted(s);
@@ -2666,6 +2733,23 @@ const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
           tooltip: formatSessionNotificationTooltip(notifAlert, s.label),
         }
       : null;
+    const peerList =
+      collab.connectionState === 'connected' && !s.pending
+        ? collab.getOtherPeersInSession(activePid, s.key)
+        : [];
+    const collabPeers =
+      peerList.length > 0
+        ? {
+            count: peerList.length,
+            typing: peerList.some((p) => p.activity === 'typing'),
+            tooltip: peerList
+              .map((p) => {
+                const name = formatCollaboratorLabel(p.actor, collab.selfActor?.user_id);
+                return p.activity === 'typing' ? `${name} typing` : `${name} viewing`;
+              })
+              .join(', '),
+          }
+        : null;
     const timing = sessionLastResponseTiming(s);
     const liveActivity = liveActivityForSession(s);
     out.set(s.key, {
@@ -2678,6 +2762,7 @@ const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
       isOrchestrator: app.isOrchestratorRole(s.role),
       isDefaultTarget: Boolean(s.entityId && s.entityId === defaultTargetId),
       envBadge: sessionEnvBadge(s),
+      collabPeers,
       queuedCount: app.queuedCountForAgent(s.entityId),
       reviewCount: sessionPendingReviewCount(s.entityId),
       activityLabel: formatWorkingActivityRail(liveActivity),
@@ -2700,6 +2785,7 @@ const FALLBACK_ROW_VIEW: SessionRowView = {
   isOrchestrator: false,
   isDefaultTarget: false,
   envBadge: null,
+  collabPeers: null,
   queuedCount: 0,
   reviewCount: 0,
   activityLabel: null,
@@ -5422,6 +5508,8 @@ const draftPreviewByKey = ref<Record<string, string>>({});
  */
 const draftTypingKey = ref<string | null>(null);
 let draftTypingTimer: ReturnType<typeof setTimeout> | null = null;
+const remoteDraftTypingByKey = ref<Record<string, boolean>>({});
+const remoteDraftTypingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function markDraftTyping(sessionKey: string) {
   draftTypingKey.value = sessionKey;
@@ -5432,8 +5520,45 @@ function markDraftTyping(sessionKey: string) {
   }, DRAFT_TYPING_IDLE_MS);
 }
 
+function markRemoteDraftTyping(sessionKey: string) {
+  remoteDraftTypingByKey.value[sessionKey] = true;
+  const existing = remoteDraftTypingTimers.get(sessionKey);
+  if (existing) clearTimeout(existing);
+  remoteDraftTypingTimers.set(
+    sessionKey,
+    setTimeout(() => {
+      remoteDraftTypingTimers.delete(sessionKey);
+      delete remoteDraftTypingByKey.value[sessionKey];
+    }, DRAFT_TYPING_IDLE_MS)
+  );
+}
+
+function clearRemoteDraftTyping(sessionKey: string) {
+  const existing = remoteDraftTypingTimers.get(sessionKey);
+  if (existing) {
+    clearTimeout(existing);
+    remoteDraftTypingTimers.delete(sessionKey);
+  }
+  if (remoteDraftTypingByKey.value[sessionKey]) {
+    delete remoteDraftTypingByKey.value[sessionKey];
+  }
+}
+
+function clearAllRemoteDraftTyping() {
+  for (const timer of remoteDraftTypingTimers.values()) {
+    clearTimeout(timer);
+  }
+  remoteDraftTypingTimers.clear();
+  remoteDraftTypingByKey.value = {};
+}
+
 function sessionDraftTyping(s: UnifiedSession): boolean {
-  return draftTypingVisible(draftTypingKey.value, s.key, Boolean(sessionDraftPreview(s)));
+  const hasPreview = Boolean(sessionDraftPreview(s));
+  if (!hasPreview) return false;
+  return (
+    draftTypingVisible(draftTypingKey.value, s.key, hasPreview) ||
+    Boolean(remoteDraftTypingByKey.value[s.key])
+  );
 }
 
 function setDraftPreview(sessionKey: string, text: string) {
@@ -5515,15 +5640,29 @@ function flushDraftSync(
     // ignore storage quota errors
   }
   void durableStorage.saveDraft(`work:${sessionKey}`, text);
-  if (opts?.forceClear && !text && activeCollabDraftRoom.value) {
-    const nextVer = (collabDraftVersions[sessionKey] ?? 0) + 1;
-    collabDraftVersions[sessionKey] = nextVer;
-    collab.publishDraftClear({
-      roomId: activeCollabDraftRoom.value,
-      projectId: activeProject.value?.id ?? 'global',
-      sessionKey,
-      version: nextVer,
-    });
+  if (opts?.forceClear && !text && !sessionKey.startsWith('pending:')) {
+    // Cancel any queued debounced publish for this same session so an old draft cannot
+    // race behind the clear and resurrect the text on another device.
+    if (pendingCollabDraftPublish?.sessionKey === sessionKey) {
+      if (collabDraftPublishTimer) {
+        clearTimeout(collabDraftPublishTimer);
+        collabDraftPublishTimer = null;
+      }
+      pendingCollabDraftPublish = null;
+    }
+    clearRemoteDraftTyping(sessionKey);
+    if (collab.connectionState === 'connected') {
+      const pid = activeProject.value?.id ?? 'global';
+      const roomId = makeDraftRoomId(pid, sessionKey);
+      const nextVer = (collabDraftVersions[sessionKey] ?? 0) + 1;
+      collabDraftVersions[sessionKey] = nextVer;
+      collab.publishDraftClear({
+        roomId,
+        projectId: pid,
+        sessionKey,
+        version: nextVer,
+      });
+    }
   }
 }
 
@@ -5638,13 +5777,22 @@ watch(promptText, (val) => {
 
 // --- Optional WebSocket Realtime Collaboration (Live Cross-Device Prompt Drafts & Presence) ---
 const activeCollabDraftRoom = ref<string | null>(null);
+const activeCollabProjectRoom = ref<string | null>(null);
 const collabDraftVersions: Record<string, number> = {};
 const collabMirrorSourceLabel = ref<string | null>(null);
 let collabMirrorClearTimer: ReturnType<typeof setTimeout> | null = null;
 let collabDraftPublishTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingCollabDraftPublish: {
+  roomId: string;
+  projectId: string;
+  sessionKey: string;
+  text: string;
+} | null = null;
 let leaveCollabDraftRoom: (() => void) | null = null;
-let unsubCollabDraftUpdate: (() => void) | null = null;
-let unsubCollabDraftClear: (() => void) | null = null;
+let leaveCollabProjectRoom: (() => void) | null = null;
+let unsubCollabDraftSnapshot: (() => void) | null = null;
+let unsubCollabAnyDraftUpdate: (() => void) | null = null;
+let unsubCollabAnyDraftClear: (() => void) | null = null;
 
 const collabDraftPeers = computed(() =>
   activeCollabDraftRoom.value ? collab.getOtherPeersInRoom(activeCollabDraftRoom.value) : []
@@ -5654,34 +5802,85 @@ const collabTeammateDrafts = computed(() =>
   activeCollabDraftRoom.value ? collab.getTeammateDraftsInRoom(activeCollabDraftRoom.value) : []
 );
 
-function detachCollabDraftRoom() {
+function resetCollabDraftVersions() {
+  for (const k of Object.keys(collabDraftVersions)) {
+    delete collabDraftVersions[k];
+  }
+}
+
+function publishCollabDraftNow(
+  roomId: string,
+  projectId: string,
+  sessionKey: string,
+  val: string
+) {
+  if (!settings.collabEnabled || !settings.collabDraftSync) return;
+  if (collab.connectionState !== 'connected') return;
+  if (!roomId || sessionKey.startsWith('pending:')) return;
+  const nextVer = (collabDraftVersions[sessionKey] ?? 0) + 1;
+  collabDraftVersions[sessionKey] = nextVer;
+  const el = selectedKey.value === sessionKey ? composerEl.value : null;
+  collab.publishDraftUpdate({
+    roomId,
+    projectId,
+    sessionKey,
+    text: val,
+    cursorStart: typeof el?.selectionStart === 'number' ? el.selectionStart : null,
+    cursorEnd: typeof el?.selectionEnd === 'number' ? el.selectionEnd : null,
+    version: nextVer,
+  });
+}
+
+function flushPendingCollabDraftPublish() {
   if (collabDraftPublishTimer) {
     clearTimeout(collabDraftPublishTimer);
     collabDraftPublishTimer = null;
   }
+  const pending = pendingCollabDraftPublish;
+  pendingCollabDraftPublish = null;
+  if (pending) {
+    publishCollabDraftNow(pending.roomId, pending.projectId, pending.sessionKey, pending.text);
+  }
+}
+
+function detachCollabDraftRoom() {
+  // Flush any trailing keystrokes typed within the 80ms debounce window BEFORE leaving the room.
+  flushPendingCollabDraftPublish();
   if (collabMirrorClearTimer) {
     clearTimeout(collabMirrorClearTimer);
     collabMirrorClearTimer = null;
   }
-  unsubCollabDraftUpdate?.();
-  unsubCollabDraftUpdate = null;
-  unsubCollabDraftClear?.();
-  unsubCollabDraftClear = null;
+  unsubCollabDraftSnapshot?.();
+  unsubCollabDraftSnapshot = null;
   leaveCollabDraftRoom?.();
   leaveCollabDraftRoom = null;
   activeCollabDraftRoom.value = null;
   collabMirrorSourceLabel.value = null;
 }
 
-function applyIncomingCollabDraft(sessionKey: string, incoming: import('@/types/protocol').CollabDraftState) {
-  if (selectedKey.value !== sessionKey || isRecalling.value) return;
+function detachCollabProjectRoom() {
+  leaveCollabProjectRoom?.();
+  leaveCollabProjectRoom = null;
+  activeCollabProjectRoom.value = null;
+}
+
+function applyIncomingCollabDraft(
+  incoming: import('@/types/protocol').CollabDraftState,
+  opts?: { fromSnapshot?: boolean }
+) {
+  const sessionKey = incoming.session_key;
+  if (!sessionKey) return;
   if (incoming.updated_by.client_id === settings.clientId) {
     // Keep our local version counter caught up with our own warm draft echoed in room_snapshot after reload.
     collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, incoming.version);
     return;
   }
+  const isSelected = selectedKey.value === sessionKey;
+  const localText = isSelected
+    ? promptText.value
+    : (draftCache[sessionKey] ?? readSyncDraft(sessionKey) ?? '');
   const res = reconcileIncomingDraft({
-    localText: promptText.value,
+    localText,
     localVersion: collabDraftVersions[sessionKey] ?? 0,
     incoming,
     selfUserId: collab.selfActor?.user_id,
@@ -5691,11 +5890,11 @@ function applyIncomingCollabDraft(sessionKey: string, incoming: import('@/types/
     collabDraftVersions[sessionKey] = res.version;
     draftCache[sessionKey] = res.text;
     setDraftPreview(sessionKey, res.text);
-    hydratedDraftKey = sessionKey;
-    suppressDraftWatch = true;
-    promptText.value = res.text;
-    suppressDraftWatch = false;
-    void nextTick(() => autoResizeComposer());
+    if (!opts?.fromSnapshot && res.text.trim().length > 0) {
+      markRemoteDraftTyping(sessionKey);
+    } else if (!res.text.trim()) {
+      clearRemoteDraftTyping(sessionKey);
+    }
     try {
       if (res.text) localStorage.setItem(lsDraftKey(sessionKey), res.text);
       else localStorage.removeItem(lsDraftKey(sessionKey));
@@ -5703,11 +5902,67 @@ function applyIncomingCollabDraft(sessionKey: string, incoming: import('@/types/
       // ignore storage quota errors
     }
     void durableStorage.saveDraft(`work:${sessionKey}`, res.text);
-    collabMirrorSourceLabel.value = formatCollaboratorLabel(res.actor, collab.selfActor?.user_id);
-    if (collabMirrorClearTimer) clearTimeout(collabMirrorClearTimer);
-    collabMirrorClearTimer = setTimeout(() => {
+    if (isSelected && !isRecalling.value) {
+      hydratedDraftKey = sessionKey;
+      suppressDraftWatch = true;
+      promptText.value = res.text;
+      suppressDraftWatch = false;
+      void nextTick(() => autoResizeComposer());
+      collabMirrorSourceLabel.value = formatCollaboratorLabel(res.actor, collab.selfActor?.user_id);
+      if (collabMirrorClearTimer) clearTimeout(collabMirrorClearTimer);
+      collabMirrorClearTimer = setTimeout(() => {
+        collabMirrorSourceLabel.value = null;
+      }, 4500);
+    }
+  }
+}
+
+function applyIncomingCollabDraftClear(payload: {
+  roomId: string;
+  projectId: string;
+  sessionKey: string;
+  version: number;
+  clearedBy: import('@/types/protocol').CollabActor;
+}) {
+  const sessionKey = payload.sessionKey;
+  if (!sessionKey) return;
+  const res = reconcileIncomingDraftClear({
+    localVersion: collabDraftVersions[sessionKey] ?? 0,
+    incomingVersion: payload.version,
+    clearedByUserId: payload.clearedBy.user_id,
+    clearedByClientId: payload.clearedBy.client_id,
+    selfUserId: collab.selfActor?.user_id,
+    selfClientId: settings.clientId,
+  });
+  if (res.action === 'clear_local') {
+    collabDraftVersions[sessionKey] = res.version;
+    draftCache[sessionKey] = '';
+    setDraftPreview(sessionKey, '');
+    clearRemoteDraftTyping(sessionKey);
+    try {
+      localStorage.removeItem(lsDraftKey(sessionKey));
+    } catch {
+      // ignore
+    }
+    void durableStorage.saveDraft(`work:${sessionKey}`, '');
+    if (selectedKey.value === sessionKey && !isRecalling.value) {
+      suppressDraftWatch = true;
+      promptText.value = '';
+      suppressDraftWatch = false;
       collabMirrorSourceLabel.value = null;
-    }, 4500);
+      void nextTick(() => autoResizeComposer());
+    }
+  }
+}
+
+function attachCollabProjectRoom(projectId: string) {
+  const roomId = makeProjectRoomId(projectId);
+  if (activeCollabProjectRoom.value === roomId && leaveCollabProjectRoom) return;
+  detachCollabProjectRoom();
+  activeCollabProjectRoom.value = roomId;
+  leaveCollabProjectRoom = collab.joinRoom(roomId);
+  for (const draft of collab.getProjectDrafts(projectId)) {
+    applyIncomingCollabDraft(draft, { fromSnapshot: true });
   }
 }
 
@@ -5717,41 +5972,32 @@ function attachCollabDraftRoom(sessionKey: string | null) {
   const pid = activeProject.value?.id ?? 'global';
   const roomId = makeDraftRoomId(pid, sessionKey);
   activeCollabDraftRoom.value = roomId;
-  // Register listeners BEFORE joining so an immediate snapshot never races ahead of handlers.
-  unsubCollabDraftUpdate = collab.onDraftUpdate(roomId, (incoming) => {
-    applyIncomingCollabDraft(sessionKey, incoming);
-  });
-  unsubCollabDraftClear = collab.onDraftClear(roomId, (payload) => {
-    if (selectedKey.value !== sessionKey || isRecalling.value) return;
-    const res = reconcileIncomingDraftClear({
-      localVersion: collabDraftVersions[sessionKey] ?? 0,
-      incomingVersion: payload.version,
-      clearedByUserId: payload.clearedBy.user_id,
-      clearedByClientId: payload.clearedBy.client_id,
-      selfUserId: collab.selfActor?.user_id,
-      selfClientId: settings.clientId,
-    });
-    if (res.action === 'clear_local') {
-      collabDraftVersions[sessionKey] = res.version;
-      draftCache[sessionKey] = '';
-      setDraftPreview(sessionKey, '');
-      suppressDraftWatch = true;
-      promptText.value = '';
-      suppressDraftWatch = false;
-      collabMirrorSourceLabel.value = null;
-      void nextTick(() => autoResizeComposer());
-      try {
-        localStorage.removeItem(lsDraftKey(sessionKey));
-      } catch {
-        // ignore
-      }
-      void durableStorage.saveDraft(`work:${sessionKey}`, '');
+  // When the hub's snapshot for this session arrives, if we already have a non-empty local draft
+  // (e.g. typed offline or before collab finished connecting) and the hub has no draft for us yet,
+  // publish it once so other devices immediately see it without waiting for another keystroke.
+  unsubCollabDraftSnapshot = collab.onRoomSnapshot(roomId, ({ drafts }) => {
+    if (
+      selectedKey.value !== sessionKey ||
+      isRecalling.value ||
+      !settings.collabEnabled ||
+      !settings.collabDraftSync
+    ) {
+      return;
+    }
+    const localVal = promptText.value;
+    if (!localVal.trim()) return;
+    const selfUid = collab.selfActor?.user_id;
+    const hubHasOwnUserDraft = drafts.some(
+      (d) => d.text.trim().length > 0 && (!selfUid || d.updated_by.user_id === selfUid)
+    );
+    if (!hubHasOwnUserDraft) {
+      publishCollabDraftNow(roomId, pid, sessionKey, localVal);
     }
   });
   leaveCollabDraftRoom = collab.joinRoom(roomId);
   const cachedDrafts = Object.values(collab.roomDrafts[roomId] ?? {});
   for (const draft of cachedDrafts) {
-    applyIncomingCollabDraft(sessionKey, draft);
+    applyIncomingCollabDraft(draft, { fromSnapshot: true });
   }
 }
 
@@ -5760,24 +6006,35 @@ function scheduleCollabDraftPublish(sessionKey: string, val: string) {
   const roomId = activeCollabDraftRoom.value;
   if (!roomId || sessionKey.startsWith('pending:')) return;
   collabMirrorSourceLabel.value = null;
-  if (collabDraftPublishTimer) clearTimeout(collabDraftPublishTimer);
   const pid = activeProject.value?.id ?? 'global';
+  pendingCollabDraftPublish = { roomId, projectId: pid, sessionKey, text: val };
+  if (collabDraftPublishTimer) clearTimeout(collabDraftPublishTimer);
   collabDraftPublishTimer = setTimeout(() => {
     collabDraftPublishTimer = null;
-    const nextVer = (collabDraftVersions[sessionKey] ?? 0) + 1;
-    collabDraftVersions[sessionKey] = nextVer;
-    const el = composerEl.value;
-    collab.publishDraftUpdate({
-      roomId,
-      projectId: pid,
-      sessionKey,
-      text: val,
-      cursorStart: typeof el?.selectionStart === 'number' ? el.selectionStart : null,
-      cursorEnd: typeof el?.selectionEnd === 'number' ? el.selectionEnd : null,
-      version: nextVer,
-    });
+    const pending = pendingCollabDraftPublish;
+    pendingCollabDraftPublish = null;
+    if (pending) {
+      publishCollabDraftNow(pending.roomId, pending.projectId, pending.sessionKey, pending.text);
+    }
   }, 80);
 }
+
+// Subscribe once to project-wide draft updates & clears so ALL sessions in the sidebar stay in sync
+// even when you are viewing a different session.
+unsubCollabAnyDraftUpdate = collab.onAnyDraftUpdate((incoming, meta) => {
+  applyIncomingCollabDraft(incoming, meta);
+});
+unsubCollabAnyDraftClear = collab.onAnyDraftClear((payload) => {
+  applyIncomingCollabDraftClear(payload);
+});
+
+watch(
+  () => activeProject.value?.id ?? 'global',
+  (pid) => {
+    attachCollabProjectRoom(pid);
+  },
+  { immediate: true }
+);
 
 watch(
   [selectedKey, () => activeProject.value?.id ?? 'global', isWorkViewActive],
@@ -5792,19 +6049,40 @@ watch(
 );
 
 watch(
+  [() => collab.connectionState, () => collab.activeHubUrl],
+  ([state], prev) => {
+    if (state !== 'connected' || (prev && prev[1] !== collab.activeHubUrl)) {
+      resetCollabDraftVersions();
+      clearAllRemoteDraftTyping();
+    }
+  }
+);
+
+watch(
   () => collab.selfActor?.user_id,
   (uid) => {
+    if (!uid) return;
+    const pid = activeProject.value?.id ?? 'global';
+    for (const draft of collab.getProjectDrafts(pid)) {
+      applyIncomingCollabDraft(draft, { fromSnapshot: true });
+    }
     const roomId = activeCollabDraftRoom.value;
-    const key = selectedKey.value;
-    if (!uid || !roomId || !key || !isWorkViewActive.value) return;
-    for (const draft of Object.values(collab.roomDrafts[roomId] ?? {})) {
-      applyIncomingCollabDraft(key, draft);
+    if (roomId && isWorkViewActive.value) {
+      for (const draft of Object.values(collab.roomDrafts[roomId] ?? {})) {
+        applyIncomingCollabDraft(draft, { fromSnapshot: true });
+      }
     }
   }
 );
 
 onUnmounted(() => {
   detachCollabDraftRoom();
+  detachCollabProjectRoom();
+  unsubCollabAnyDraftUpdate?.();
+  unsubCollabAnyDraftUpdate = null;
+  unsubCollabAnyDraftClear?.();
+  unsubCollabAnyDraftClear = null;
+  clearAllRemoteDraftTyping();
 });
 
 // --- Unified Subway-Tunnel Offline Banner ---
@@ -10610,6 +10888,7 @@ async function quickApproveSessionReview(approvalId: string) {
                       'session-row--completed': rowView(s.key).completed && !rowView(s.key).notification,
                       'session-row--notified': Boolean(rowView(s.key).notification),
                       'session-row--orchestrator': rowView(s.key).isOrchestrator,
+                      'session-row--drop-target': dropTargetSessionKey === s.key,
                     },
                     rowView(s.key).notification
                       ? `session-row--notified-${rowView(s.key).notification!.tone}`
@@ -10618,6 +10897,9 @@ async function quickApproveSessionReview(approvalId: string) {
                   :title="rowView(s.key).tooltip"
                   @click="selectSession(s.key, { focusComposer: true })"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
+                  @dragover="onSessionRowDragOver($event, s)"
+                  @dragleave="onSessionRowDragLeave(s)"
+                  @drop="onSessionRowDrop($event, s)"
                 >
                   <div class="session-row__top">
                     <span class="sdot" :class="rowView(s.key).dotClass" />
@@ -10643,6 +10925,16 @@ async function quickApproveSessionReview(approvalId: string) {
                       :title="rowView(s.key).envBadge?.title"
                     >
                       {{ rowView(s.key).envBadge?.label }}
+                    </span>
+                    <span
+                      v-if="rowView(s.key).collabPeers"
+                      class="collab-peer-pill-mini mono"
+                      :class="{ 'collab-peer-pill-mini--typing': rowView(s.key).collabPeers!.typing }"
+                      :title="rowView(s.key).collabPeers!.tooltip"
+                      aria-hidden="true"
+                    >
+                      <span class="collab-peer-pill-mini__dot" />
+                      <span v-if="rowView(s.key).collabPeers!.count > 1">{{ rowView(s.key).collabPeers!.count }}</span>
                     </span>
                     <span
                       v-if="rowView(s.key).queuedCount > 0"
@@ -15620,6 +15912,22 @@ async function quickApproveSessionReview(approvalId: string) {
   gap: 2px;
 }
 
+/*
+ * A session row under a dragged selection. Deliberately louder than hover and distinct from
+ * `--active`: a drop sends the text, so the row about to receive it has to be unmistakable.
+ * Pointer events on children are off during the drag so the row is one target rather than several,
+ * which is what stops `dragleave` firing as the cursor crosses a child element.
+ */
+.session-row--drop-target {
+  border-color: var(--ae-accent-primary, #8b7dff);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 14%, transparent);
+  box-shadow: inset 0 0 0 1px var(--ae-accent-primary, #8b7dff);
+}
+
+.session-row--drop-target * {
+  pointer-events: none;
+}
+
 .session-row {
   width: 100%;
   text-align: left;
@@ -20330,6 +20638,32 @@ async function quickApproveSessionReview(approvalId: string) {
   border-color: var(--ae-cyan-border);
   background: var(--ae-cyan-bg);
   color: var(--ae-cyan-fg);
+}
+
+.collab-peer-pill-mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 4px;
+  border-radius: 99px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  flex-shrink: 0;
+  border: 1px solid var(--ae-cyan-border);
+  background: var(--ae-cyan-bg);
+  color: var(--ae-cyan-fg);
+}
+
+.collab-peer-pill-mini__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--ae-cyan-fg);
+}
+
+.collab-peer-pill-mini--typing .collab-peer-pill-mini__dot {
+  animation: ae-pulse 1.2s ease-in-out infinite;
 }
 
 .session-review-strip {

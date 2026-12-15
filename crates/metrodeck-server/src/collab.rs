@@ -555,6 +555,38 @@ fn broadcast_scope_peers_locked(
     peers
 }
 
+/// Collect unique recipient connection IDs for a room broadcast (excluding `exclude_conn_id`).
+/// For `draft:<project_id>:<session_key>` rooms, also fans out to peers watching the parent
+/// `project:<project_id>` room in the same tenant scope so other devices see live drafts,
+/// clears, typing, and session presence across all sessions without clicking into each one.
+fn draft_or_room_recipients_locked(
+    inner: &HubInner,
+    scope_key: &str,
+    room_id: &str,
+    exclude_conn_id: Option<&str>,
+) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut collect_from = |rid: &str| {
+        if let Some(room) = inner.rooms.get(&(scope_key.to_string(), rid.to_string())) {
+            for cid in room.peers.keys() {
+                if exclude_conn_id == Some(cid.as_str()) {
+                    continue;
+                }
+                if seen.insert(cid.clone()) {
+                    out.push(cid.clone());
+                }
+            }
+        }
+    };
+    collect_from(room_id);
+    if let Ok(ParsedRoom::Draft { project_id, .. }) = parse_room_id(room_id) {
+        let project_room = format!("project:{project_id}");
+        collect_from(&project_room);
+    }
+    out
+}
+
 fn disconnect_connections_locked(
     inner: &mut HubInner,
     initial: Vec<(String, Option<(&'static str, String)>)>,
@@ -581,13 +613,16 @@ fn disconnect_connections_locked(
             affected_scopes.insert(scope_key.clone());
             for room_id in conn.rooms {
                 let key = (scope_key.clone(), room_id.clone());
-                let recipients: Vec<String> = if let Some(room) = inner.rooms.get_mut(&key) {
+                if let Some(room) = inner.rooms.get_mut(&key) {
                     room.peers.remove(&conn_id);
                     room.last_activity = Instant::now();
-                    room.peers.keys().cloned().collect()
-                } else {
-                    Vec::new()
-                };
+                }
+                let recipients = draft_or_room_recipients_locked(
+                    inner,
+                    &scope_key,
+                    &room_id,
+                    Some(&conn_id),
+                );
                 if recipients.is_empty() {
                     continue;
                 }
@@ -1205,18 +1240,49 @@ impl CollabHub {
         room.peers.insert(conn_id.to_string(), presence.clone());
         room.last_activity = Instant::now();
 
+        let scope_key = scope.partition_key();
+        let now_utc = Utc::now();
+        let draft_ttl = chrono::Duration::seconds(STALE_ROOM_DRAFT_TTL.as_secs() as i64);
+
+        let (snapshot_peers, snapshot_drafts, snapshot_note) =
+            if let Ok(ParsedRoom::Project { project_id }) = parse_room_id(room_id) {
+                let draft_prefix = format!("draft:{project_id}:");
+                let mut peers_out: Vec<CollabPresenceEntry> = inner
+                    .rooms
+                    .get(&key)
+                    .map(|r| r.peers.values().cloned().collect())
+                    .unwrap_or_default();
+                let mut drafts_out: Vec<CollabDraftState> = Vec::new();
+                for ((r_scope, r_id), r_state) in inner.rooms.iter_mut() {
+                    if r_scope != &scope_key || !r_id.starts_with(&draft_prefix) {
+                        continue;
+                    }
+                    r_state
+                        .drafts
+                        .retain(|_, d| now_utc.signed_duration_since(d.updated_at) < draft_ttl);
+                    peers_out.extend(r_state.peers.values().cloned());
+                    drafts_out.extend(r_state.drafts.values().cloned());
+                }
+                (peers_out, drafts_out, None)
+            } else {
+                let r = inner.rooms.get_mut(&key).unwrap();
+                r.drafts
+                    .retain(|_, d| now_utc.signed_duration_since(d.updated_at) < draft_ttl);
+                (
+                    r.peers.values().cloned().collect(),
+                    r.drafts.values().cloned().collect(),
+                    r.note.clone(),
+                )
+            };
+
         let snapshot = CollabServerFrame::RoomSnapshot {
             room_id: room_id.to_string(),
-            peers: room.peers.values().cloned().collect(),
-            drafts: room.drafts.values().cloned().collect(),
-            note: room.note.clone(),
+            peers: snapshot_peers,
+            drafts: snapshot_drafts,
+            note: snapshot_note,
         };
-        let recipient_ids: Vec<String> = room
-            .peers
-            .keys()
-            .filter(|id| id.as_str() != conn_id)
-            .cloned()
-            .collect();
+        let recipient_ids =
+            draft_or_room_recipients_locked(&inner, &scope_key, room_id, Some(conn_id));
 
         if let Some(c) = inner.connections.get_mut(conn_id) {
             c.rooms.insert(room_id.to_string());
@@ -1247,14 +1313,13 @@ impl CollabHub {
             None => return,
         };
 
-        let key = (scope_key, room_id.to_string());
-        let recipients: Vec<String> = if let Some(room) = inner.rooms.get_mut(&key) {
+        let key = (scope_key.clone(), room_id.to_string());
+        if let Some(room) = inner.rooms.get_mut(&key) {
             room.peers.remove(conn_id);
             room.last_activity = Instant::now();
-            room.peers.keys().cloned().collect()
-        } else {
-            Vec::new()
-        };
+        }
+        let recipients =
+            draft_or_room_recipients_locked(&inner, &scope_key, room_id, Some(conn_id));
 
         if !recipients.is_empty() {
             let left_frame = CollabServerFrame::PeerLeft {
@@ -1327,7 +1392,7 @@ impl CollabHub {
                 .collect();
             if s.is_empty() { None } else { Some(s) }
         });
-        let key = (scope_key, room_id.to_string());
+        let key = (scope_key.clone(), room_id.to_string());
         let entry = CollabPresenceEntry {
             actor,
             room_id: room_id.to_string(),
@@ -1340,17 +1405,14 @@ impl CollabHub {
             active_tool: clean_tool,
             last_seen_at: Utc::now(),
         };
-        let recipients: Vec<String> = if let Some(room) = inner.rooms.get_mut(&key) {
+        if let Some(room) = inner.rooms.get_mut(&key) {
             room.peers.insert(conn_id.to_string(), entry.clone());
             room.last_activity = Instant::now();
-            room.peers
-                .keys()
-                .filter(|id| id.as_str() != conn_id)
-                .cloned()
-                .collect()
         } else {
             return Ok(());
-        };
+        }
+        let recipients =
+            draft_or_room_recipients_locked(&inner, &scope_key, room_id, Some(conn_id));
         if !recipients.is_empty() {
             let frame = CollabServerFrame::PresenceUpdate {
                 room_id: room_id.to_string(),
@@ -1508,12 +1570,9 @@ impl CollabHub {
         }
         room.last_activity = Instant::now();
 
-        let recipients: Vec<String> = room
-            .peers
-            .keys()
-            .filter(|id| id.as_str() != conn_id)
-            .cloned()
-            .collect();
+        let scope_key = scope.partition_key();
+        let recipients =
+            draft_or_room_recipients_locked(&inner, &scope_key, &room_id, Some(conn_id));
         if !recipients.is_empty() {
             let frame = CollabServerFrame::DraftBroadcast { draft };
             broadcast_or_evict_locked(&mut inner, recipients, frame);
@@ -1554,9 +1613,12 @@ impl CollabHub {
             }
         }
 
+        let project_room_id = format!("project:{project_id}");
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (scope, actor) = match inner.connections.get(conn_id) {
-            Some(c) if c.rooms.contains(&room_id) => (c.scope.clone(), c.actor.clone()),
+            Some(c) if c.rooms.contains(&room_id) || c.rooms.contains(&project_room_id) => {
+                (c.scope.clone(), c.actor.clone())
+            }
             Some(_) => return Ok(()),
             None => return Err(("not_connected", "connection not registered".into())),
         };
@@ -1600,12 +1662,9 @@ impl CollabHub {
         }
         room.last_activity = Instant::now();
 
-        let recipients: Vec<String> = room
-            .peers
-            .keys()
-            .filter(|id| id.as_str() != conn_id)
-            .cloned()
-            .collect();
+        let scope_key = scope.partition_key();
+        let recipients =
+            draft_or_room_recipients_locked(&inner, &scope_key, &room_id, Some(conn_id));
         if !recipients.is_empty() {
             let frame = CollabServerFrame::DraftCleared {
                 room_id,
@@ -1770,9 +1829,12 @@ impl CollabHub {
             ));
         }
 
+        let project_room_id = format!("project:{project_id}");
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (scope, actor) = match inner.connections.get(conn_id) {
-            Some(c) if c.rooms.contains(&room_id) => (c.scope.clone(), c.actor.clone()),
+            Some(c) if c.rooms.contains(&room_id) || c.rooms.contains(&project_room_id) => {
+                (c.scope.clone(), c.actor.clone())
+            }
             Some(_) => return Ok(()),
             None => return Err(("not_connected", "connection not registered".into())),
         };
@@ -4755,5 +4817,158 @@ mod tests {
         let signed_out_msg =
             format_missing_peer_token_error(true, false, false, "100.86.10.5", "homelab");
         assert!(signed_out_msg.contains("Sign in with Google"));
+    }
+
+    #[test]
+    fn project_room_receives_draft_broadcasts_clears_and_presence_without_joining_session_room() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_proj_fanout".into(),
+        };
+        let other_scope = CollabScope::Personal {
+            profile_id: "prof_other_tenant".into(),
+        };
+
+        let (tx_a, _rx_a) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_b, mut rx_b) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_c, _rx_c) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_other, mut rx_other) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+
+        let (conn_a, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "mac-a", "MacBook Pro", CollabRole::Owner),
+                tx_a,
+            )
+            .unwrap();
+        let (conn_b, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "pc-b", "Workstation", CollabRole::Owner),
+                tx_b,
+            )
+            .unwrap();
+        let (conn_c, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "phone-c", "Pixel", CollabRole::Owner),
+                tx_c,
+            )
+            .unwrap();
+        let (conn_other, _) = hub
+            .register_connection(
+                other_scope,
+                make_actor("user_eve", "eve-pc", "Eve PC", CollabRole::Owner),
+                tx_other,
+            )
+            .unwrap();
+
+        // Device B watches ONLY `project:proj_1` (sitting on a different session, never joined sess_a).
+        hub.join_room(&conn_b, "project:proj_1", 32, true).unwrap();
+        // Other tenant also joins `project:proj_1` in its own isolated scope.
+        hub.join_room(&conn_other, "project:proj_1", 32, true).unwrap();
+        // Drain initial ScopePeers notifications from connection registration.
+        while rx_b.try_recv().is_ok() {}
+        while rx_other.try_recv().is_ok() {}
+
+        // 1. Device A lands on `draft:proj_1:sess_a` -> Device B receives PresenceUpdate for sess_a!
+        hub.join_room(&conn_a, "draft:proj_1:sess_a", 32, true).unwrap();
+        match rx_b.try_recv().expect("Device B must receive presence for sess_a") {
+            CollabServerFrame::PresenceUpdate { room_id, peer } => {
+                assert_eq!(room_id, "draft:proj_1:sess_a");
+                assert_eq!(peer.actor.client_id, "mac-a");
+            }
+            other => panic!("expected PresenceUpdate, got {other:?}"),
+        }
+
+        // 2. Device A types a draft in `draft:proj_1:sess_a` -> Device B receives DraftBroadcast!
+        hub.handle_draft_update(
+            &conn_a,
+            "draft:proj_1:sess_a".into(),
+            "proj_1".into(),
+            "sess_a".into(),
+            "Refactor the router".into(),
+            Some(19),
+            Some(19),
+            1,
+            true,
+        )
+        .unwrap();
+        match rx_b.try_recv().expect("Device B must receive DraftBroadcast for sess_a") {
+            CollabServerFrame::DraftBroadcast { draft } => {
+                assert_eq!(draft.room_id, "draft:proj_1:sess_a");
+                assert_eq!(draft.session_key, "sess_a");
+                assert_eq!(draft.text, "Refactor the router");
+            }
+            other => panic!("expected DraftBroadcast, got {other:?}"),
+        }
+
+        // 3. Late joiner Device C joins `project:proj_1` -> snapshot immediately contains sess_a draft & presence!
+        let snap_c = hub.join_room(&conn_c, "project:proj_1", 32, true).unwrap();
+        match snap_c {
+            CollabServerFrame::RoomSnapshot {
+                room_id,
+                peers,
+                drafts,
+                ..
+            } => {
+                assert_eq!(room_id, "project:proj_1");
+                assert!(
+                    drafts
+                        .iter()
+                        .any(|d| d.session_key == "sess_a" && d.text == "Refactor the router"),
+                    "project snapshot must include active session drafts: {drafts:?}"
+                );
+                assert!(
+                    peers
+                        .iter()
+                        .any(|p| p.room_id == "draft:proj_1:sess_a" && p.actor.client_id == "mac-a"),
+                    "project snapshot must include active session peers: {peers:?}"
+                );
+            }
+            other => panic!("expected RoomSnapshot, got {other:?}"),
+        }
+        // Drain Device C's own project presence update on Device B
+        while rx_b.try_recv().is_ok() {}
+
+        // 4. Device A clears the draft -> Device B immediately receives DraftCleared!
+        hub.handle_draft_clear(
+            &conn_a,
+            "draft:proj_1:sess_a".into(),
+            "proj_1".into(),
+            "sess_a".into(),
+            2,
+            true,
+        )
+        .unwrap();
+        match rx_b.try_recv().expect("Device B must receive DraftCleared for sess_a") {
+            CollabServerFrame::DraftCleared {
+                room_id,
+                session_key,
+                ..
+            } => {
+                assert_eq!(room_id, "draft:proj_1:sess_a");
+                assert_eq!(session_key, "sess_a");
+            }
+            other => panic!("expected DraftCleared, got {other:?}"),
+        }
+
+        // 5. Device A leaves `draft:proj_1:sess_a` -> Device B receives PeerLeft for sess_a!
+        hub.leave_room(&conn_a, "draft:proj_1:sess_a");
+        match rx_b.try_recv().expect("Device B must receive PeerLeft for sess_a") {
+            CollabServerFrame::PeerLeft {
+                room_id, client_id, ..
+            } => {
+                assert_eq!(room_id, "draft:proj_1:sess_a");
+                assert_eq!(client_id, "mac-a");
+            }
+            other => panic!("expected PeerLeft, got {other:?}"),
+        }
+
+        // 6. Strict tenant isolation: other tenant received ZERO frames from scope A
+        assert!(
+            rx_other.try_recv().is_err(),
+            "other tenant must never receive cross-scope project drafts or presence"
+        );
     }
 }

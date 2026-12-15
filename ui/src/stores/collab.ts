@@ -26,7 +26,11 @@ import {
 import { isLocalhostUrl, probeIsDaemonEndpoint } from '@/services/endpointRace';
 import { loadSavedInfras } from '@/services/pairing';
 import { isTauriRuntime } from '@/services/tauriBridge';
-import { isVerifiedRelaySelfActor } from '@/utils/collabReconcile';
+import {
+  applyRoomSnapshotToMaps,
+  isVerifiedRelaySelfActor,
+  makeDraftRoomId,
+} from '@/utils/collabReconcile';
 import {
   buildAutoCollabCandidates,
   computeAutoCollabCandidateSignature,
@@ -41,13 +45,19 @@ import {
 import { useAppStore } from './app';
 import { useSettingsStore } from './settings';
 
-type DraftHandler = (draft: CollabDraftState) => void;
+type DraftHandler = (draft: CollabDraftState, meta?: { fromSnapshot?: boolean }) => void;
 type DraftClearHandler = (payload: {
   roomId: string;
   projectId: string;
   sessionKey: string;
   version: number;
   clearedBy: CollabActor;
+}) => void;
+type RoomSnapshotHandler = (payload: {
+  roomId: string;
+  peers: CollabPresenceEntry[];
+  drafts: CollabDraftState[];
+  note: CollabNoteLiveState | null;
 }) => void;
 type NoteLiveHandler = (note: CollabNoteLiveState) => void;
 type NotePersistedHandler = (payload: {
@@ -95,6 +105,9 @@ export const useCollabStore = defineStore('collab', () => {
 
   const draftListeners = new Map<string, Set<DraftHandler>>();
   const draftClearListeners = new Map<string, Set<DraftClearHandler>>();
+  const anyDraftListeners = new Set<DraftHandler>();
+  const anyDraftClearListeners = new Set<DraftClearHandler>();
+  const roomSnapshotListeners = new Map<string, Set<RoomSnapshotHandler>>();
   const noteLiveListeners = new Map<string, Set<NoteLiveHandler>>();
   const notePersistedListeners = new Map<string, Set<NotePersistedHandler>>();
 
@@ -145,6 +158,43 @@ export const useCollabStore = defineStore('collab', () => {
     };
   }
 
+  function emitDraftToListeners(draft: CollabDraftState, fromSnapshot: boolean) {
+    const meta = { fromSnapshot };
+    const set = draftListeners.get(draft.room_id);
+    if (set) {
+      for (const fn of set) {
+        try {
+          fn(draft, meta);
+        } catch {
+          // ignore listener failure
+        }
+      }
+    }
+    for (const fn of anyDraftListeners) {
+      try {
+        fn(draft, meta);
+      } catch {
+        // ignore listener failure
+      }
+    }
+  }
+
+  function updatePeerActivityInRoom(roomId: string, clientId: string, activity: string) {
+    const existing = roomPeers.value[roomId];
+    if (!existing || existing.length === 0) return;
+    let changed = false;
+    const next = existing.map((p) => {
+      if (p.actor.client_id === clientId && p.activity !== activity) {
+        changed = true;
+        return { ...p, activity };
+      }
+      return p;
+    });
+    if (changed) {
+      roomPeers.value = { ...roomPeers.value, [roomId]: next };
+    }
+  }
+
   function notifyDraft(draft: CollabDraftState) {
     const curRoom = { ...(roomDrafts.value[draft.room_id] ?? {}) };
     if (draft.text) {
@@ -153,17 +203,12 @@ export const useCollabStore = defineStore('collab', () => {
       delete curRoom[draft.updated_by.user_id];
     }
     roomDrafts.value = { ...roomDrafts.value, [draft.room_id]: curRoom };
-
-    const set = draftListeners.get(draft.room_id);
-    if (set) {
-      for (const fn of set) {
-        try {
-          fn(draft);
-        } catch {
-          // ignore listener failure
-        }
-      }
-    }
+    updatePeerActivityInRoom(
+      draft.room_id,
+      draft.updated_by.client_id,
+      draft.text.trim().length > 0 ? 'typing' : 'viewing'
+    );
+    emitDraftToListeners(draft, false);
   }
 
   function notifyNoteLive(note: CollabNoteLiveState) {
@@ -573,21 +618,25 @@ export const useCollabStore = defineStore('collab', () => {
       connectedPeers.value = count;
     },
     onRoomSnapshot: ({ roomId, peers, drafts, note }) => {
-      roomPeers.value = { ...roomPeers.value, [roomId]: peers };
-      const draftMap: Record<string, CollabDraftState> = {};
+      const { nextPeers, nextDrafts } = applyRoomSnapshotToMaps({
+        roomId,
+        peers,
+        drafts,
+        currentPeers: roomPeers.value,
+        currentDrafts: roomDrafts.value,
+      });
+      roomPeers.value = nextPeers;
+      roomDrafts.value = nextDrafts;
       for (const d of drafts) {
-        draftMap[d.updated_by.user_id] = d;
+        emitDraftToListeners(d, true);
       }
-      roomDrafts.value = { ...roomDrafts.value, [roomId]: draftMap };
-      for (const d of drafts) {
-        const set = draftListeners.get(roomId);
-        if (set) {
-          for (const fn of set) {
-            try {
-              fn(d);
-            } catch {
-              // ignore
-            }
+      const snapSet = roomSnapshotListeners.get(roomId);
+      if (snapSet) {
+        for (const fn of snapSet) {
+          try {
+            fn({ roomId, peers, drafts, note });
+          } catch {
+            // ignore
           }
         }
       }
@@ -608,6 +657,7 @@ export const useCollabStore = defineStore('collab', () => {
       const curRoom = { ...(roomDrafts.value[payload.roomId] ?? {}) };
       delete curRoom[payload.clearedBy.user_id];
       roomDrafts.value = { ...roomDrafts.value, [payload.roomId]: curRoom };
+      updatePeerActivityInRoom(payload.roomId, payload.clearedBy.client_id, 'viewing');
       const set = draftClearListeners.get(payload.roomId);
       if (set) {
         for (const fn of set) {
@@ -616,6 +666,13 @@ export const useCollabStore = defineStore('collab', () => {
           } catch {
             // ignore
           }
+        }
+      }
+      for (const fn of anyDraftClearListeners) {
+        try {
+          fn(payload);
+        } catch {
+          // ignore
         }
       }
     },
@@ -809,6 +866,33 @@ export const useCollabStore = defineStore('collab', () => {
     };
   }
 
+  function onAnyDraftUpdate(fn: DraftHandler): () => void {
+    anyDraftListeners.add(fn);
+    return () => {
+      anyDraftListeners.delete(fn);
+    };
+  }
+
+  function onAnyDraftClear(fn: DraftClearHandler): () => void {
+    anyDraftClearListeners.add(fn);
+    return () => {
+      anyDraftClearListeners.delete(fn);
+    };
+  }
+
+  function onRoomSnapshot(roomId: string, fn: RoomSnapshotHandler): () => void {
+    let set = roomSnapshotListeners.get(roomId);
+    if (!set) {
+      set = new Set();
+      roomSnapshotListeners.set(roomId, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+      if (set && set.size === 0) roomSnapshotListeners.delete(roomId);
+    };
+  }
+
   function onNoteLiveUpdate(roomId: string, fn: NoteLiveHandler): () => void {
     let set = noteLiveListeners.get(roomId);
     if (!set) {
@@ -903,6 +987,26 @@ export const useCollabStore = defineStore('collab', () => {
   function getOtherPeersInRoom(roomId: string): CollabPresenceEntry[] {
     const list = roomPeers.value[roomId] ?? [];
     return list.filter((p) => p.actor.client_id !== settings.clientId);
+  }
+
+  function getOtherPeersInSession(
+    projectId: string | null | undefined,
+    sessionKey: string
+  ): CollabPresenceEntry[] {
+    return getOtherPeersInRoom(makeDraftRoomId(projectId, sessionKey));
+  }
+
+  function getProjectDrafts(projectId: string | null | undefined): CollabDraftState[] {
+    const pid = (projectId || 'global').trim() || 'global';
+    const prefix = `draft:${pid}:`;
+    const out: CollabDraftState[] = [];
+    for (const [rid, map] of Object.entries(roomDrafts.value)) {
+      if (!rid.startsWith(prefix)) continue;
+      for (const d of Object.values(map)) {
+        if (d.text) out.push(d);
+      }
+    }
+    return out;
   }
 
   function getTeammateDraftsInRoom(roomId: string): CollabDraftState[] {
@@ -1004,6 +1108,9 @@ export const useCollabStore = defineStore('collab', () => {
     joinRoom,
     onDraftUpdate,
     onDraftClear,
+    onAnyDraftUpdate,
+    onAnyDraftClear,
+    onRoomSnapshot,
     onNoteLiveUpdate,
     onNotePersisted,
     publishDraftUpdate,
@@ -1012,6 +1119,8 @@ export const useCollabStore = defineStore('collab', () => {
     publishNotePersisted,
     publishPresence,
     getOtherPeersInRoom,
+    getOtherPeersInSession,
+    getProjectDrafts,
     getTeammateDraftsInRoom,
     refreshDaemonCollabStatus,
     refreshActiveHubCollabStatus,

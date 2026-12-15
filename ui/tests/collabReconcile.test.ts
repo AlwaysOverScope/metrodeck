@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  applyRoomSnapshotToMaps,
   buildCollabWsUrl,
   formatCollaboratorLabel,
   isVerifiedRelaySelfActor,
@@ -15,6 +16,7 @@ import {
   type CollabActorLike,
   type CollabDraftLike,
   type CollabNoteLiveLike,
+  type CollabPresenceEntryLike,
 } from '../src/utils/collabReconcile.ts';
 
 const selfDesktop: CollabActorLike = {
@@ -314,4 +316,68 @@ test('resolvePersistedCollabEndpointMode migrates legacy persisted daemon mode o
   assert.equal(resolvePersistedCollabEndpointMode('relay', undefined), 'relay');
   assert.equal(resolvePersistedCollabEndpointMode('auto', undefined), 'auto');
   assert.equal(resolvePersistedCollabEndpointMode(undefined, undefined), 'auto');
+});
+
+test('applyRoomSnapshotToMaps routes project snapshots into per-session rooms and prunes stale entries', () => {
+  const staleDraft: CollabDraftLike = {
+    room_id: 'draft:proj_1:sess_old',
+    project_id: 'proj_1',
+    session_key: 'sess_old',
+    text: 'Old stale draft',
+    version: 1,
+    updated_by: selfLaptop,
+    updated_at: '2026-12-15T01:00:00Z',
+  };
+  const otherProjectDraft: CollabDraftLike = {
+    room_id: 'draft:proj_2:sess_x',
+    project_id: 'proj_2',
+    session_key: 'sess_x',
+    text: 'Other project draft',
+    version: 2,
+    updated_by: selfLaptop,
+    updated_at: '2026-12-15T01:00:00Z',
+  };
+  const liveDraftA: CollabDraftLike = {
+    room_id: 'draft:proj_1:sess_a',
+    project_id: 'proj_1',
+    session_key: 'sess_a',
+    text: 'Live on MacBook',
+    version: 3,
+    updated_by: selfLaptop,
+    updated_at: '2026-12-15T02:00:00Z',
+  };
+  const livePeerA: CollabPresenceEntryLike = {
+    actor: selfLaptop,
+    room_id: 'draft:proj_1:sess_a',
+    activity: 'typing',
+  };
+  const projectPeer: CollabPresenceEntryLike = {
+    actor: selfDesktop,
+    room_id: 'project:proj_1',
+    activity: 'viewing',
+  };
+
+  const { nextPeers, nextDrafts } = applyRoomSnapshotToMaps({
+    roomId: 'project:proj_1',
+    peers: [projectPeer, livePeerA],
+    drafts: [liveDraftA],
+    currentPeers: {
+      'draft:proj_1:sess_old': [{ actor: selfLaptop, room_id: 'draft:proj_1:sess_old', activity: 'viewing' }],
+      'draft:proj_2:sess_x': [{ actor: selfLaptop, room_id: 'draft:proj_2:sess_x', activity: 'viewing' }],
+    },
+    currentDrafts: {
+      'draft:proj_1:sess_old': { [selfLaptop.user_id]: staleDraft },
+      'draft:proj_2:sess_x': { [selfLaptop.user_id]: otherProjectDraft },
+    },
+  });
+
+  // Active session draft & presence are routed under their exact `draft:proj_1:sess_a` key
+  assert.equal(nextDrafts['draft:proj_1:sess_a']?.[selfLaptop.user_id]?.text, 'Live on MacBook');
+  assert.equal(nextPeers['draft:proj_1:sess_a']?.[0]?.activity, 'typing');
+  // Stale session in the same project was pruned cleanly
+  assert.equal(nextDrafts['draft:proj_1:sess_old'], undefined);
+  assert.equal(nextPeers['draft:proj_1:sess_old'], undefined);
+  // Other projects' cached drafts & peers remain untouched
+  assert.equal(nextDrafts['draft:proj_2:sess_x']?.[selfLaptop.user_id]?.text, 'Other project draft');
+  assert.equal(nextPeers['draft:proj_2:sess_x']?.length, 1);
 });
