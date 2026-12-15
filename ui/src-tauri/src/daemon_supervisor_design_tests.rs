@@ -14,6 +14,7 @@
 //! | Quit left Core running / killed unrelated daemons           | `stop_*` / `shutdown_*` tests       |
 //! | Host mode restart loops or lost the updater's restart      | `*_host_service_*` tests            |
 //! | Supervisor IPC blocked the UI thread                        | `slow_commands_are_async`           |
+//! | Client attached to a remote still spawned a local daemon    | `supervises_own_daemon_*` tests     |
 
 use super::desktop::*;
 use super::DaemonSupervisorConfig;
@@ -634,5 +635,50 @@ fn host_mode_end_to_end_with_launchd() {
     assert!(wait_up(false), "Core stopped after Host mode off");
     if let Err(e) = result {
         std::panic::resume_unwind(e);
+    }
+}
+
+/// A client pointed at another machine must not also run a daemon it never talks to.
+///
+/// The desktop still has its own daemon by default — that is the design — so the gate is narrow:
+/// it only disengages when a remote is deliberately configured.
+#[test]
+fn supervises_own_daemon_unless_pointed_at_another_machine() {
+    for remote in [
+        "http://100.101.132.27:8420",
+        "https://metrodeck.example.com",
+        "http://192.168.50.189:8420",
+        "sorrerserver:8420",
+        "http://[2001:db8::1]:8420",
+    ] {
+        assert!(
+            !super::supervises_own_daemon(Some(remote)),
+            "{remote} is another machine; the app must not spawn a local daemon"
+        );
+    }
+}
+
+/// Loopback is this machine, and an empty field is not a configuration.
+///
+/// Both were worth pinning: reading `127.0.0.1` as remote would stop the app starting the very
+/// daemon it is about to talk to, and treating a blank text field as a remote would silently
+/// disable the local daemon for anyone who opened the setting and closed it again.
+#[test]
+fn supervises_own_daemon_for_loopback_and_unset() {
+    for same_machine in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("http://127.0.0.1:8420"),
+        Some("http://localhost:8420"),
+        Some("https://LOCALHOST:9000"),
+        Some("http://[::1]:8420"),
+        Some("[::1]"),
+        Some("127.0.0.1"),
+    ] {
+        assert!(
+            super::supervises_own_daemon(same_machine),
+            "{same_machine:?} is this machine; the app owns its daemon"
+        );
     }
 }
