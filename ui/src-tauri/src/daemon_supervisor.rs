@@ -105,6 +105,7 @@ impl Default for DaemonSupervisorConfig {
             custom_binary_path: None,
             db_path: None,
             host_mode: false,
+            remote_server_url: None,
         }
     }
 }
