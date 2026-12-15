@@ -1539,6 +1539,8 @@ export interface AgentTranscriptResponse {
   total_count?: number;
   start_index?: number;
   has_more?: boolean;
+  /** True when the daemon served a fast tail-only cold read while full cache hydration runs. */
+  partial?: boolean;
   status?: AgentSessionSpec['status'];
   queued_prompts?: Array<{
     id: string;

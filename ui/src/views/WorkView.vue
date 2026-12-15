@@ -3017,6 +3017,16 @@ async function fetchLiveTranscript(
     }
     markTranscriptFetched(agentId);
     pruneLocalPendingForAgent(agentId, nextMsgs);
+    // When the daemon returned an instant tail-only cold slice while hydrating the full transcript
+    // cache in the background, schedule one quiet refresh so `totalCount`/`startIndex` settle to
+    // canonical indices before the operator scrolls up for older turns.
+    if (data.partial && !prefetchOnly && activeSession.value?.entityId === agentId) {
+      setTimeout(() => {
+        if (activeSession.value?.entityId === agentId && !isClientOffline()) {
+          void fetchLiveTranscript(agentId, false, false);
+        }
+      }, 260);
+    }
 
     // Keep live agent status (and matching clawtree session mirror) in sync so Chat never gets
     // stuck showing "working…" after tmux finishes or hides live `needs_input` permission cards.
