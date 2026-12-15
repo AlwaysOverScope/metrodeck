@@ -391,3 +391,83 @@ export function formatCollaboratorLabel(actor: CollabActorLike, selfUserId?: str
   }
   return actor.display_name || actor.email || actor.device_name || 'collaborator';
 }
+
+export interface CollabPresenceEntryLike {
+  actor: CollabActorLike;
+  room_id: string;
+  activity: string;
+}
+
+/**
+ * Merges a `room_snapshot` frame into the store's `roomPeers` and `roomDrafts` maps.
+ *
+ * For `project:<project_id>` snapshots, the hub returns active drafts and peer presence entries
+ * from all `draft:<project_id>:*` rooms alongside the project room itself. Routing each entry by
+ * its own `room_id` (and pruning stale `draft:<project_id>:*` entries no longer present in the
+ * snapshot) keeps the entire project's sidebar drafts & presence synchronized without having to
+ * join every individual session room.
+ */
+export function applyRoomSnapshotToMaps<
+  TPeer extends CollabPresenceEntryLike,
+  TDraft extends CollabDraftLike,
+>(opts: {
+  roomId: string;
+  peers: ReadonlyArray<TPeer>;
+  drafts: ReadonlyArray<TDraft>;
+  currentPeers: Record<string, TPeer[]>;
+  currentDrafts: Record<string, Record<string, TDraft>>;
+}): {
+  nextPeers: Record<string, TPeer[]>;
+  nextDrafts: Record<string, Record<string, TDraft>>;
+} {
+  const { roomId, peers, drafts, currentPeers, currentDrafts } = opts;
+
+  if (roomId.startsWith('project:')) {
+    const projectId = roomId.slice('project:'.length);
+    const draftPrefix = `draft:${projectId}:`;
+
+    const nextPeers: Record<string, TPeer[]> = {};
+    for (const [key, value] of Object.entries(currentPeers)) {
+      if (key !== roomId && !key.startsWith(draftPrefix)) {
+        nextPeers[key] = value;
+      }
+    }
+    nextPeers[roomId] = [];
+    for (const peer of peers) {
+      const targetRoom = peer.room_id || roomId;
+      if (!nextPeers[targetRoom]) nextPeers[targetRoom] = [];
+      // Deduplicate by client_id within each target room
+      nextPeers[targetRoom] = nextPeers[targetRoom].filter(
+        (existing) => existing.actor.client_id !== peer.actor.client_id
+      );
+      nextPeers[targetRoom].push(peer);
+    }
+
+    const nextDrafts: Record<string, Record<string, TDraft>> = {};
+    for (const [key, value] of Object.entries(currentDrafts)) {
+      if (key !== roomId && !key.startsWith(draftPrefix)) {
+        nextDrafts[key] = value;
+      }
+    }
+    for (const draft of drafts) {
+      const targetRoom = draft.room_id || roomId;
+      if (!nextDrafts[targetRoom]) nextDrafts[targetRoom] = {};
+      if (draft.text) {
+        nextDrafts[targetRoom][draft.updated_by.user_id] = draft;
+      }
+    }
+
+    return { nextPeers, nextDrafts };
+  }
+
+  const draftMap: Record<string, TDraft> = {};
+  for (const d of drafts) {
+    if (d.text) {
+      draftMap[d.updated_by.user_id] = d;
+    }
+  }
+  return {
+    nextPeers: { ...currentPeers, [roomId]: [...peers] },
+    nextDrafts: { ...currentDrafts, [roomId]: draftMap },
+  };
+}
