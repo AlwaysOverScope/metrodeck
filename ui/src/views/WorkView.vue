@@ -27,6 +27,13 @@ import {
 } from '@/utils/sessionNaming';
 import { queueTrayHint } from '@/utils/queueHint';
 import {
+  dragCarriesText,
+  dropTargetRefusalMessage,
+  droppedPromptRefusalMessage,
+  prepareDroppedPrompt,
+  resolveDropTarget,
+} from '@/utils/dropTextToAgent';
+import {
   SCROLL_SETTLE_MS,
   browserScrollWorkTiming,
   createScrollWorkScheduler,
@@ -2532,6 +2539,63 @@ function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | n
 }
 
 /** Takes the already-computed timing: deriving it again here doubled the rail's work per row. */
+/** The row a dragged selection is currently hovering, for the drop affordance. */
+const dropTargetSessionKey = ref<string | null>(null);
+
+/**
+ * A selection dragged onto a session row is sent there as a prompt.
+ *
+ * Browsers already make a text selection draggable, so there is no drag source to write — only
+ * this receiving half. It saves the copy / switch session / click composer / paste / send round
+ * trip, which is most of the cost of quoting one agent to another.
+ */
+function onSessionRowDragOver(ev: DragEvent, s: UnifiedSession) {
+  if (!dragCarriesText(ev.dataTransfer?.types)) return;
+  if (!resolveDropTarget({ entityId: s.entityId }, activeSession.value?.entityId).ok) return;
+  // Only after both checks: preventDefault is what tells the browser this is a drop target, and
+  // claiming to be one we would then refuse is worse than not lighting up at all.
+  ev.preventDefault();
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+  dropTargetSessionKey.value = s.key;
+}
+
+function onSessionRowDragLeave(s: UnifiedSession) {
+  if (dropTargetSessionKey.value === s.key) {
+    dropTargetSessionKey.value = null;
+  }
+}
+
+async function onSessionRowDrop(ev: DragEvent, s: UnifiedSession) {
+  ev.preventDefault();
+  dropTargetSessionKey.value = null;
+
+  const target = resolveDropTarget({ entityId: s.entityId }, activeSession.value?.entityId);
+  if (!target.ok) {
+    app.addToast('warning', 'Not sent', dropTargetRefusalMessage(target.reason));
+    return;
+  }
+  const prompt = prepareDroppedPrompt(ev.dataTransfer?.getData('text/plain'));
+  if (!prompt.ok) {
+    app.addToast('warning', 'Not sent', droppedPromptRefusalMessage(prompt.reason));
+    return;
+  }
+
+  try {
+    await app.promptAgent(target.agentId, { prompt: prompt.text, source: 'workspace_drop' });
+    // Named rather than generic: a drop lands on whichever row was under the cursor, and the
+    // reader should be able to tell at a glance that it was the one they meant.
+    app.addToast('success', `Sent to ${s.label}`, firstLineOf(prompt.text));
+  } catch (err) {
+    app.addToast('danger', `Could not send to ${s.label}`, String(err));
+  }
+}
+
+/** A one-line preview of what was sent, for the confirmation toast. */
+function firstLineOf(text: string): string {
+  const line = text.split('\n').find((l) => l.trim().length > 0)?.trim() ?? '';
+  return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+}
+
 function sessionRowTooltip(
   s: UnifiedSession,
   timing: SessionResponseTiming | null,
@@ -10582,6 +10646,7 @@ async function quickApproveSessionReview(approvalId: string) {
                       'session-row--completed': rowView(s.key).completed && !rowView(s.key).notification,
                       'session-row--notified': Boolean(rowView(s.key).notification),
                       'session-row--orchestrator': rowView(s.key).isOrchestrator,
+                      'session-row--drop-target': dropTargetSessionKey === s.key,
                     },
                     rowView(s.key).notification
                       ? `session-row--notified-${rowView(s.key).notification!.tone}`
@@ -10590,6 +10655,9 @@ async function quickApproveSessionReview(approvalId: string) {
                   :title="rowView(s.key).tooltip"
                   @click="selectSession(s.key, { focusComposer: true })"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
+                  @dragover="onSessionRowDragOver($event, s)"
+                  @dragleave="onSessionRowDragLeave(s)"
+                  @drop="onSessionRowDrop($event, s)"
                 >
                   <div class="session-row__top">
                     <span class="sdot" :class="rowView(s.key).dotClass" />
@@ -15590,6 +15658,22 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/*
+ * A session row under a dragged selection. Deliberately louder than hover and distinct from
+ * `--active`: a drop sends the text, so the row about to receive it has to be unmistakable.
+ * Pointer events on children are off during the drag so the row is one target rather than several,
+ * which is what stops `dragleave` firing as the cursor crosses a child element.
+ */
+.session-row--drop-target {
+  border-color: var(--ae-accent-primary, #8b7dff);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 14%, transparent);
+  box-shadow: inset 0 0 0 1px var(--ae-accent-primary, #8b7dff);
+}
+
+.session-row--drop-target * {
+  pointer-events: none;
 }
 
 .session-row {
