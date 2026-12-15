@@ -144,12 +144,15 @@ pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) ->
             // message ended up rendered twice, or reported as never acknowledged.
             let prompt_for_receipt = request.prompt.clone();
             let res = prompt_agent(state, &agent_id, request).await;
-            if res.is_ok() {
+            if let Ok((_, event_seq)) = &res {
+                // The seq is the `agent.prompted` event this prompt produced, which is what lets
+                // the transcript overlay tell "already echoed" from "still pending" by identity.
                 crate::transcript::record_prompt_receipt(
                     &state.store,
                     &agent_id,
                     &command_id,
                     &prompt_for_receipt,
+                    Some(*event_seq),
                 );
             }
             res.map(|(v, seq)| (v, Some(seq)))

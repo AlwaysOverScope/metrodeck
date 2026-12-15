@@ -205,6 +205,11 @@ pub(crate) struct PromptReceipt {
     pub command_id: String,
     pub prompt_norm: String,
     pub delivered_at: DateTime<Utc>,
+    /// The `agent.prompted` event this prompt produced.
+    ///
+    /// Ties an event to the transcript entry it became without comparing text: the event is known
+    /// by its seq, the entry by the `command_id` stamped on it, and this is the link between them.
+    pub event_seq: Option<i64>,
 }
 
 fn prompt_receipts() -> &'static std::sync::Mutex<HashMap<String, Vec<PromptReceipt>>> {
@@ -235,13 +240,14 @@ fn hydrate_receipts_if_missing(store: &metrodeck_store::Store, agent_id: &str) {
     let rows = store.list_agent_prompt_receipts(agent_id).unwrap_or_default();
     let loaded: Vec<PromptReceipt> = rows
         .into_iter()
-        .filter_map(|(command_id, prompt_norm, delivered_at)| {
+        .filter_map(|(command_id, prompt_norm, delivered_at, event_seq)| {
             Some(PromptReceipt {
                 command_id,
                 prompt_norm,
                 delivered_at: DateTime::parse_from_rfc3339(&delivered_at)
                     .ok()?
                     .with_timezone(&Utc),
+                event_seq,
             })
         })
         .collect();
@@ -256,6 +262,7 @@ pub fn record_prompt_receipt(
     agent_id: &str,
     command_id: &str,
     prompt: &str,
+    event_seq: Option<i64>,
 ) {
     let prompt_norm = normalize_prompt_text(prompt);
     if prompt_norm.is_empty() || command_id.is_empty() {
@@ -274,6 +281,7 @@ pub fn record_prompt_receipt(
             command_id: command_id.to_string(),
             prompt_norm: prompt_norm.clone(),
             delivered_at: now,
+            event_seq,
         });
         // Oldest first, so trimming from the front drops the ones least likely to still be awaited.
         if list.len() > MAX_RECEIPTS_PER_AGENT {
@@ -288,6 +296,7 @@ pub fn record_prompt_receipt(
         agent_id,
         &prompt_norm,
         &now.to_rfc3339(),
+        event_seq,
     );
     let _ = store.prune_agent_prompt_receipts(agent_id, &cutoff, MAX_RECEIPTS_PER_AGENT);
 }
@@ -322,8 +331,22 @@ pub(crate) fn annotate_prompt_receipts(
     if receipts.is_empty() {
         return;
     }
-    let mut claimed: HashSet<usize> = HashSet::new();
-    let mut ordered: Vec<&PromptReceipt> = receipts.iter().collect();
+    // Already-stamped entries keep what they have, and their receipts are spent — so running this
+    // twice over the same transcript is a no-op rather than a reshuffle.
+    let mut claimed: HashSet<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.command_id.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    let already: HashSet<&str> = messages
+        .iter()
+        .filter_map(|m| m.command_id.as_deref())
+        .collect();
+    let mut ordered: Vec<&PromptReceipt> = receipts
+        .iter()
+        .filter(|r| !already.contains(r.command_id.as_str()))
+        .collect();
     ordered.sort_by_key(|r| r.delivered_at);
 
     for receipt in ordered {
@@ -2599,6 +2622,38 @@ fn compute_unconsumed_queued_prompts(
 
 /// Overlay prompts sent through MetroDeck that are queued in the live CLI (not yet written to
 /// AGY's `transcript.jsonl` or Claude's `.jsonl`) so Chat immediately displays queued turns.
+/// Event seqs whose prompt is already present in `messages`, known by identity.
+///
+/// A receipt names both the `agent.prompted` event a prompt produced and the `command_id` stamped
+/// on the transcript entry it became. Where both are known, "has this been echoed yet?" has an
+/// exact answer and nobody has to compare prompt text to guess at it.
+pub(crate) fn echoed_prompt_event_seqs(
+    messages: &[TranscriptMessage],
+    receipts: &[PromptReceipt],
+) -> HashSet<i64> {
+    let present: HashSet<&str> = messages
+        .iter()
+        .filter_map(|m| m.command_id.as_deref())
+        .collect();
+    receipts
+        .iter()
+        .filter(|r| present.contains(r.command_id.as_str()))
+        .filter_map(|r| r.event_seq)
+        .collect()
+}
+
+/// Drop the prompt events whose transcript entry is already on screen.
+///
+/// Known by identity, so this runs before `compute_unconsumed_queued_prompts` and spares it the
+/// question entirely. What remains is genuinely awaiting an echo — or predates receipts, in which
+/// case the text matching there is still the only answer available.
+pub(crate) fn drop_echoed_prompts(prompted: &mut Vec<PromptEventEntry>, echoed: &HashSet<i64>) {
+    if echoed.is_empty() {
+        return;
+    }
+    prompted.retain(|p| !echoed.contains(&p.seq));
+}
+
 fn overlay_unconsumed_prompted_events(
     state: &AppState,
     spec: &metrodeck_protocol::AgentSessionSpec,
@@ -2607,6 +2662,12 @@ fn overlay_unconsumed_prompted_events(
     let Ok(events) = state.store.list_events_for_entity(&spec.entity_id, 500) else {
         return;
     };
+
+    // Stamp identity before deciding anything: the question below is "has this prompt been echoed
+    // yet", and that is only answerable exactly once the entries carry their command ids.
+    let receipts = receipts_for_agent(&state.store, &spec.entity_id);
+    annotate_prompt_receipts(messages, &receipts);
+    let echoed_seqs = echoed_prompt_event_seqs(messages, &receipts);
 
     let mut reset_seq: i64 = 0;
     for ev in &events {
@@ -2643,6 +2704,9 @@ fn overlay_unconsumed_prompted_events(
             }
         }
     }
+
+    // Anything already echoed is dropped before the text matching below ever sees it.
+    drop_echoed_prompts(&mut prompted, &echoed_seqs);
 
     let is_active = spec.status.is_busy();
     let mut queued =
@@ -3595,6 +3659,7 @@ mod prompt_identity_tests {
             delivered_at: DateTime::parse_from_rfc3339(delivered_at)
                 .unwrap()
                 .with_timezone(&Utc),
+            event_seq: None,
         }
     }
 
@@ -3783,7 +3848,7 @@ mod prompt_identity_tests {
         // A long-lived session must not accumulate receipts forever.
         let agent = "agent-receipt-bound";
         for i in 0..(MAX_RECEIPTS_PER_AGENT + 25) {
-            record_prompt_receipt(&store, agent, &format!("cmd-{i}"), &format!("prompt number {i}"));
+            record_prompt_receipt(&store, agent, &format!("cmd-{i}"), &format!("prompt number {i}"), None);
         }
         let kept = receipts_for_agent(&store, agent);
         assert!(kept.len() <= MAX_RECEIPTS_PER_AGENT, "kept {}", kept.len());
@@ -3797,8 +3862,8 @@ mod prompt_identity_tests {
         let store = metrodeck_store::Store::open_in_memory().unwrap();
         // Retries replay the same `command_id`; a second receipt would let one send claim two echoes.
         let agent = "agent-receipt-replay";
-        record_prompt_receipt(&store, agent, "cmd-x", "hello there");
-        record_prompt_receipt(&store, agent, "cmd-x", "hello there");
+        record_prompt_receipt(&store, agent, "cmd-x", "hello there", None);
+        record_prompt_receipt(&store, agent, "cmd-x", "hello there", None);
         assert_eq!(
             receipts_for_agent(&store, agent).iter().filter(|r| r.command_id == "cmd-x").count(),
             1
@@ -3809,8 +3874,8 @@ mod prompt_identity_tests {
     fn an_empty_prompt_or_command_records_nothing() {
         let store = metrodeck_store::Store::open_in_memory().unwrap();
         let agent = "agent-receipt-empty";
-        record_prompt_receipt(&store, agent, "cmd-y", "   ");
-        record_prompt_receipt(&store, agent, "", "real text");
+        record_prompt_receipt(&store, agent, "cmd-y", "   ", None);
+        record_prompt_receipt(&store, agent, "", "real text", None);
         assert!(receipts_for_agent(&store, agent).is_empty());
     }
 }
@@ -3833,7 +3898,7 @@ mod receipt_persistence_tests {
     fn a_receipt_outlives_the_process_that_recorded_it() {
         let store = metrodeck_store::Store::open_in_memory().unwrap();
         let agent = fresh_agent("persist");
-        record_prompt_receipt(&store, &agent, "cmd-persist-1", "ship the queue supervisor");
+        record_prompt_receipt(&store, &agent, "cmd-persist-1", "ship the queue supervisor", None);
 
         let rows = store.list_agent_prompt_receipts(&agent).unwrap();
         assert_eq!(rows.len(), 1, "the receipt never reached the store");
@@ -3847,7 +3912,7 @@ mod receipt_persistence_tests {
         // and asking again.
         let store = metrodeck_store::Store::open_in_memory().unwrap();
         let agent = fresh_agent("rehydrate");
-        record_prompt_receipt(&store, &agent, "cmd-rehydrate-1", "a prompt worth finding");
+        record_prompt_receipt(&store, &agent, "cmd-rehydrate-1", "a prompt worth finding", None);
 
         prompt_receipts()
             .lock()
@@ -3866,7 +3931,7 @@ mod receipt_persistence_tests {
         let store = metrodeck_store::Store::open_in_memory().unwrap();
         let agent = fresh_agent("endtoend");
         let text = "Also we have a weird issue with tmux";
-        record_prompt_receipt(&store, &agent, "cmd-e2e-1", text);
+        record_prompt_receipt(&store, &agent, "cmd-e2e-1", text, None);
         prompt_receipts()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3893,12 +3958,12 @@ mod receipt_persistence_tests {
         // Retries replay the same `command_id`; two rows would let one send claim two echoes.
         let store = metrodeck_store::Store::open_in_memory().unwrap();
         let agent = fresh_agent("replay");
-        record_prompt_receipt(&store, &agent, "cmd-replay-1", "same words");
+        record_prompt_receipt(&store, &agent, "cmd-replay-1", "same words", None);
         prompt_receipts()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&agent);
-        record_prompt_receipt(&store, &agent, "cmd-replay-1", "same words");
+        record_prompt_receipt(&store, &agent, "cmd-replay-1", "same words", None);
 
         assert_eq!(store.list_agent_prompt_receipts(&agent).unwrap().len(), 1);
     }
@@ -3909,12 +3974,12 @@ mod receipt_persistence_tests {
         let store = metrodeck_store::Store::open_in_memory().unwrap();
         let agent = fresh_agent("bounded");
         for i in 0..(MAX_RECEIPTS_PER_AGENT + 30) {
-            record_prompt_receipt(&store, &agent, &format!("cmd-b-{i}"), &format!("prompt {i}"));
+            record_prompt_receipt(&store, &agent, &format!("cmd-b-{i}"), &format!("prompt {i}"), None);
         }
         let rows = store.list_agent_prompt_receipts(&agent).unwrap();
         assert!(rows.len() <= MAX_RECEIPTS_PER_AGENT, "stored {}", rows.len());
         // The newest survive: those are the ones still awaiting an echo.
-        assert!(rows.iter().any(|(id, _, _)| id
+        assert!(rows.iter().any(|(id, _, _, _)| id
             == &format!("cmd-b-{}", MAX_RECEIPTS_PER_AGENT + 29)));
     }
 
@@ -3941,8 +4006,8 @@ mod receipt_persistence_tests {
         let store = metrodeck_store::Store::open_in_memory().unwrap();
         let a = fresh_agent("scope-a");
         let b = fresh_agent("scope-b");
-        record_prompt_receipt(&store, &a, "cmd-scope-a", "for a");
-        record_prompt_receipt(&store, &b, "cmd-scope-b", "for b");
+        record_prompt_receipt(&store, &a, "cmd-scope-a", "for a", None);
+        record_prompt_receipt(&store, &b, "cmd-scope-b", "for b", None);
 
         let rows_a = store.list_agent_prompt_receipts(&a).unwrap();
         assert_eq!(rows_a.len(), 1);
@@ -3955,11 +4020,328 @@ mod receipt_persistence_tests {
         let agent = fresh_agent("stale");
         let old = (Utc::now() - chrono::Duration::hours(RECEIPT_RETENTION_HOURS + 2)).to_rfc3339();
         store
-            .insert_agent_prompt_receipt("cmd-ancient", &agent, "ancient prompt", &old)
+            .insert_agent_prompt_receipt("cmd-ancient", &agent, "ancient prompt", &old, None)
             .unwrap();
         store
             .prune_agent_prompt_receipts(&agent, &Utc::now().to_rfc3339(), MAX_RECEIPTS_PER_AGENT)
             .unwrap();
         assert!(store.list_agent_prompt_receipts(&agent).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod prompted_overlay_identity_tests {
+    use super::*;
+
+    /// A prompt rendered twice: once in its right place, once again at the end of the thread.
+    ///
+    /// Reported against ACP. `overlay_unconsumed_prompted_events` re-emits any `agent.prompted`
+    /// event it cannot find in the transcript, and `messages.extend(queued)` appends those at the
+    /// end — so a prompt whose echo *is* present but unrecognised shows up a second time, after
+    /// everything else. Recognition was normalized-text matching behind a forward-only cursor,
+    /// which is the same guessing that duplicated the client's own optimistic copy.
+    ///
+    /// A receipt knows both halves exactly: the `agent.prompted` seq a prompt produced, and the
+    /// `command_id` stamped on the entry it became.
+    fn msg(id: &str, text: &str, command_id: Option<&str>) -> TranscriptMessage {
+        TranscriptMessage {
+            id: id.into(),
+            role: "user".into(),
+            text: text.into(),
+            thinking: None,
+            tool_calls: vec![],
+            model: None,
+            created_at: Some(Utc::now().to_rfc3339()),
+            queued: false,
+            images: vec![],
+            command_id: command_id.map(String::from),
+        }
+    }
+
+    fn receipt(command_id: &str, prompt: &str, event_seq: Option<i64>) -> PromptReceipt {
+        PromptReceipt {
+            command_id: command_id.into(),
+            prompt_norm: normalize_prompt_text(prompt),
+            delivered_at: Utc::now(),
+            event_seq,
+        }
+    }
+
+    #[test]
+    fn an_echoed_prompt_is_recognised_by_identity() {
+        // THE regression: the entry is present and carries the command id, so its event must not
+        // be re-emitted at the end of the thread.
+        let msgs = vec![msg("acp-1", "ship the queue supervisor", Some("cmd-1"))];
+        let seqs = echoed_prompt_event_seqs(&msgs, &[receipt("cmd-1", "ship it", Some(42))]);
+        assert!(seqs.contains(&42));
+    }
+
+    #[test]
+    fn identity_does_not_depend_on_the_text_matching() {
+        // The entry's text and the receipt's differ here — exactly the case text matching gets
+        // wrong. Identity is unaffected, which is the whole point of carrying it.
+        let msgs = vec![msg("acp-1", "a notice\n\nship it", Some("cmd-1"))];
+        let seqs = echoed_prompt_event_seqs(&msgs, &[receipt("cmd-1", "ship it", Some(42))]);
+        assert!(seqs.contains(&42), "identity should not care that the text differs");
+    }
+
+    #[test]
+    fn a_prompt_with_no_echo_yet_is_still_overlaid() {
+        // The overlay exists for genuinely pending prompts — ACP appends no user echo until the
+        // turn finishes, so suppressing these would make a sent message vanish mid-turn.
+        let msgs = vec![msg("acp-1", "something else", Some("cmd-other"))];
+        let seqs = echoed_prompt_event_seqs(&msgs, &[receipt("cmd-1", "ship it", Some(42))]);
+        assert!(seqs.is_empty());
+    }
+
+    #[test]
+    fn a_receipt_without_an_event_seq_claims_nothing() {
+        // Receipts predating this change, and prompts that never went through the sync command
+        // path, have no seq — those fall through to the text matching rather than silently
+        // suppressing an unrelated event.
+        let msgs = vec![msg("acp-1", "ship it", Some("cmd-1"))];
+        let seqs = echoed_prompt_event_seqs(&msgs, &[receipt("cmd-1", "ship it", None)]);
+        assert!(seqs.is_empty());
+    }
+
+    #[test]
+    fn an_unstamped_transcript_suppresses_nothing() {
+        // Before any receipt exists — an older daemon's data, or a restart — every event must
+        // still be considered, or a pending prompt would disappear from the thread.
+        let msgs = vec![msg("acp-1", "ship it", None)];
+        let seqs = echoed_prompt_event_seqs(&msgs, &[receipt("cmd-1", "ship it", Some(42))]);
+        assert!(seqs.is_empty());
+    }
+
+    #[test]
+    fn two_sends_of_the_same_text_suppress_their_own_events() {
+        // The case text matching cannot resolve at all: identical prompts, each echoed, each with
+        // its own event. Both must be suppressed, and neither may stand in for the other.
+        let msgs = vec![
+            msg("acp-1", "same words", Some("cmd-a")),
+            msg("acp-2", "same words", Some("cmd-b")),
+        ];
+        let seqs = echoed_prompt_event_seqs(
+            &msgs,
+            &[
+                receipt("cmd-a", "same words", Some(10)),
+                receipt("cmd-b", "same words", Some(20)),
+            ],
+        );
+        assert_eq!(seqs.len(), 2);
+        assert!(seqs.contains(&10) && seqs.contains(&20));
+    }
+
+    #[test]
+    fn only_the_echoed_one_of_two_identical_sends_is_suppressed() {
+        // The first has landed, the second has not. Suppressing both would lose the pending one.
+        let msgs = vec![msg("acp-1", "same words", Some("cmd-a"))];
+        let seqs = echoed_prompt_event_seqs(
+            &msgs,
+            &[
+                receipt("cmd-a", "same words", Some(10)),
+                receipt("cmd-b", "same words", Some(20)),
+            ],
+        );
+        assert_eq!(seqs, HashSet::from([10]));
+    }
+
+    fn ev(seq: i64, text: &str) -> PromptEventEntry {
+        PromptEventEntry { seq, text: text.into(), created_at: Utc::now() }
+    }
+
+    #[test]
+    fn an_echoed_event_is_dropped_before_the_overlay_sees_it() {
+        // The step that actually prevents the duplicate. Without it the echoed prompt reaches the
+        // text matching, fails to be recognised, and gets appended to the end of the thread.
+        let mut prompted = vec![ev(10, "ship it"), ev(20, "and this")];
+        drop_echoed_prompts(&mut prompted, &HashSet::from([10]));
+        assert_eq!(prompted.iter().map(|p| p.seq).collect::<Vec<_>>(), vec![20]);
+    }
+
+    #[test]
+    fn nothing_echoed_leaves_every_event_for_the_text_matching() {
+        // Before receipts exist — an older daemon's data, or right after a restart — every event
+        // must still reach the fallback, or a pending prompt would vanish from the thread.
+        let mut prompted = vec![ev(10, "ship it"), ev(20, "and this")];
+        drop_echoed_prompts(&mut prompted, &HashSet::new());
+        assert_eq!(prompted.len(), 2);
+    }
+
+    #[test]
+    fn an_entry_whose_receipt_is_gone_keeps_its_command_id() {
+        // Receipts are pruned by age and count, so an older entry can carry an id no receipt
+        // explains. Reassigning it to whichever newer receipt happens to match the text would
+        // settle the wrong copy on the client.
+        let mut msgs = vec![msg("acp-1", "same words", Some("cmd-gone"))];
+        annotate_prompt_receipts(&mut msgs, &[receipt("cmd-new", "same words", Some(10))]);
+        assert_eq!(msgs[0].command_id.as_deref(), Some("cmd-gone"));
+    }
+
+    #[test]
+    fn a_receipt_already_on_an_entry_does_not_claim_a_second_one() {
+        // Otherwise one send would own two entries, and either could settle its local copy.
+        let mut msgs = vec![
+            msg("acp-1", "same words", Some("cmd-a")),
+            msg("acp-2", "same words", None),
+        ];
+        annotate_prompt_receipts(&mut msgs, &[receipt("cmd-a", "same words", Some(10))]);
+        assert_eq!(msgs[1].command_id, None, "one receipt claimed two entries");
+    }
+
+    #[test]
+    fn annotating_twice_changes_nothing() {
+        // The overlay stamps identity, and the pagination step stamps again afterwards. The second
+        // pass must not reassign ids — an entry that changed hands would settle the wrong copy.
+        let mut msgs = vec![
+            msg("acp-1", "same words", None),
+            msg("acp-2", "same words", None),
+        ];
+        let receipts = vec![
+            receipt("cmd-a", "same words", Some(10)),
+            receipt("cmd-b", "same words", Some(20)),
+        ];
+        annotate_prompt_receipts(&mut msgs, &receipts);
+        let first: Vec<_> = msgs.iter().map(|m| m.command_id.clone()).collect();
+        annotate_prompt_receipts(&mut msgs, &receipts);
+        let second: Vec<_> = msgs.iter().map(|m| m.command_id.clone()).collect();
+        assert_eq!(first, second, "a second annotation pass reshuffled the ids");
+    }
+}
+
+#[cfg(test)]
+mod overlay_wiring_tests {
+    use super::*;
+    use metrodeck_protocol::{AgentRuntime, AgentSessionSpec, EntityStatus};
+
+    /// The duplicate, end to end over the real overlay.
+    ///
+    /// The unit tests above cover whether identity is computed correctly. This covers whether the
+    /// overlay acts on it — the wiring that actually stops a prompt being re-emitted at the end of
+    /// the thread, and the part a passing unit test cannot vouch for.
+    const PROMPT: &str = "Right now in acp mode messages are sent and there are positioned";
+
+    fn state_with_agent(tag: &str) -> (AppState, AgentSessionSpec) {
+        let tmp = std::env::temp_dir().join(format!("ae-overlay-{tag}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+        let spec = AgentSessionSpec {
+            entity_id: format!("agent-overlay-{}", uuid::Uuid::now_v7()),
+            name: "Overlay Agent".into(),
+            project_id: None,
+            host_id: "local-pc".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "local".into(),
+            runtime: AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            model: None,
+            effort: None,
+            role: "worker".into(),
+            status: EntityStatus::Idle,
+            conversation_id: None,
+            clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            lockai_session_id: None,
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            created_at: None,
+            updated_at: Utc::now(),
+        };
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+        (state, spec)
+    }
+
+    /// Append the `agent.prompted` event a sent prompt produces, returning its seq.
+    fn prompted_event(state: &AppState, spec: &AgentSessionSpec) -> i64 {
+        state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(spec.entity_id.clone()),
+                None,
+                serde_json::json!({ "agent_id": spec.entity_id, "prompt": PROMPT }),
+            )
+            .unwrap()
+            .seq
+    }
+
+    fn echo() -> Vec<TranscriptMessage> {
+        vec![TranscriptMessage {
+            id: "acp-1".into(),
+            role: "user".into(),
+            text: PROMPT.into(),
+            thinking: None,
+            tool_calls: vec![],
+            model: None,
+            created_at: Some(Utc::now().to_rfc3339()),
+            queued: false,
+            images: vec![],
+            command_id: None,
+        }]
+    }
+
+    #[test]
+    fn an_echoed_prompt_is_not_re_emitted_at_the_end_of_the_thread() {
+        // THE regression, over the real overlay: the echo is present, a receipt ties it to the
+        // event, and nothing may be appended after it.
+        let (state, spec) = state_with_agent("echoed");
+        let seq = prompted_event(&state, &spec);
+        record_prompt_receipt(&state.store, &spec.entity_id, "cmd-1", PROMPT, Some(seq));
+
+        let mut messages = echo();
+        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+
+        assert_eq!(
+            messages.len(),
+            1,
+            "the prompt was duplicated at the end of the thread: {:?}",
+            messages.iter().map(|m| &m.id).collect::<Vec<_>>()
+        );
+        assert_eq!(messages[0].command_id.as_deref(), Some("cmd-1"));
+    }
+
+    #[test]
+    fn a_prompt_with_no_echo_is_still_shown() {
+        // The control, and the reason the overlay exists: ACP appends no user echo until the turn
+        // ends, so a sent prompt must still appear while it is running.
+        let (state, spec) = state_with_agent("pending");
+        let seq = prompted_event(&state, &spec);
+        record_prompt_receipt(&state.store, &spec.entity_id, "cmd-1", PROMPT, Some(seq));
+
+        let mut messages: Vec<TranscriptMessage> = vec![];
+        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+
+        assert_eq!(messages.len(), 1, "a sent prompt vanished from the thread");
+        assert!(messages[0].id.starts_with("pending-ev-"));
+    }
+
+    #[test]
+    fn without_a_receipt_the_text_fallback_still_recognises_the_echo() {
+        // Receipts are pruned, and older events never had one. The previous behaviour has to keep
+        // working for those rather than duplicating every historical prompt.
+        let (state, spec) = state_with_agent("fallback");
+        prompted_event(&state, &spec);
+
+        let mut messages = echo();
+        overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
+
+        assert_eq!(messages.len(), 1, "the text fallback stopped recognising an echo");
     }
 }
