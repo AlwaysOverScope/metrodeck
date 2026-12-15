@@ -8145,33 +8145,34 @@ async function sendPrompt(immediate = false) {
       if (carried) {
         carried.commandId = promptRes?.command?.command_id;
       }
-      // Same as the queue-flush path: the server's answer lives on the ack, not on the outbox
-      // entry, so it has to be waited for rather than cast into existence.
-      const outcome = interpretPromptAck<QueuedPromptItem>(
-        await app.waitForCommandAck(promptRes.command.command_id)
-      );
-      if (outcome.rejected) {
-        app.addToast('danger', 'Prompt rejected', outcome.error ?? undefined);
-      }
-      if (outcome.queued) {
-        if (localPendingPrompts[targetId]) {
-          localPendingPrompts[targetId] = localPendingPrompts[targetId].filter(
-            (lp) => lp.id !== localId
-          );
+      // Reconcile the server's ack in the background so `sendingPrompt` unlocks the composer
+      // immediately once the command is durably queued and dispatched (the optimistic bubble
+      // continues showing its "sending" badge until the ack settles).
+      void app.waitForCommandAck(promptRes.command.command_id).then((ack) => {
+        const outcome = interpretPromptAck<QueuedPromptItem>(ack);
+        if (outcome.rejected) {
+          app.addToast('danger', 'Prompt rejected', outcome.error ?? undefined);
         }
-        if (outcome.items) {
-          app.setAgentQueue(targetId, outcome.items);
+        if (outcome.queued) {
+          if (localPendingPrompts[targetId]) {
+            localPendingPrompts[targetId] = localPendingPrompts[targetId].filter(
+              (lp) => lp.id !== localId
+            );
+          }
+          if (outcome.items) {
+            app.setAgentQueue(targetId, outcome.items);
+          }
         }
-      }
-      if (isGoalCmd) {
-        void app.refreshAll(true);
-      }
-      void fetchLiveTranscript(targetId, false);
-      setTimeout(() => {
-        if (activeSession.value?.entityId === targetId && workMode.value === 'chat') {
-          void fetchLiveTranscript(targetId, false);
+        if (isGoalCmd) {
+          void app.refreshAll(true);
         }
-      }, 450);
+        void fetchLiveTranscript(targetId, false);
+        setTimeout(() => {
+          if (activeSession.value?.entityId === targetId && workMode.value === 'chat') {
+            void fetchLiveTranscript(targetId, false);
+          }
+        }, 450);
+      });
     }
   } else if (s.clawtreeName) {
     await app.clawtreeSend({ to: s.clawtreeName, message: text });

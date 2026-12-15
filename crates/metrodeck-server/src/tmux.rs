@@ -455,26 +455,37 @@ fn extract_active_input_box_lines(pane: &str) -> Vec<&str> {
 }
 
 /// Whether the CLI is visibly mid-turn, which means it accepted whatever was last submitted.
-fn pane_shows_active_turn_lines(lines: &[&str]) -> bool {
-    lines.iter().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.contains("esc to interrupt")
-            || lower.contains("esc to cancel")
-            || lower.contains("ctrl+c to interrupt")
-            || lower.contains("thinking")
-            || lower.contains("working")
-            || lower.contains("running")
-    })
+///
+/// Delegates to `engine::pane_looks_busy` (strict TUI chrome / spinner / footer matching) instead
+/// of raw substring matching on `"thinking"` / `"working"` / `"running"` across the last 14 lines,
+/// which previously false-positived whenever normal assistant prose or the user's own unsent draft
+/// contained those English words — causing `classify_prompt_delivery` to skip retrying `Enter` and
+/// leave the prompt sitting unsubmitted in the tmux input box.
+fn pane_shows_active_turn(pane: &str) -> bool {
+    crate::engine::pane_looks_busy(pane)
 }
 
-fn pane_shows_active_turn(pane: &str) -> bool {
-    let non_empty: Vec<&str> = pane
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let tail_start = non_empty.len().saturating_sub(14);
-    pane_shows_active_turn_lines(&non_empty[tail_start..])
+/// Exit tmux `copy-mode` on a pane if active so `capture-pane`, `send-keys`, and `Enter` always
+/// target the live agent TUI instead of being swallowed by scrollback mode (which otherwise stalls
+/// readiness polling for 20s and makes `send-keys -l` fail with `not in a mode` or drop prompts).
+async fn exit_tmux_copy_mode_for(
+    exact_target: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) {
+    let _ = tmux_command_for(target, distro)
+        .args(["copy-mode", "-q", "-t", exact_target])
+        .output()
+        .await;
+}
+
+/// Parsed fields from `tmux list-panes -t =<session>: -F "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TmuxPaneProbe {
+    is_dead: bool,
+    pid: u32,
+    cmd: String,
+    in_mode: bool,
 }
 
 /// Whether an agent TUI appears to be drawn in this pane at all.
@@ -489,7 +500,7 @@ fn pane_has_agent_tui(pane: &str) -> bool {
         || crate::engine::pane_looks_busy(pane)
 }
 
-/// Re-probe a pane's foreground command and pid.
+/// Re-probe a pane's foreground command, pid, and whether it is stuck in tmux `copy-mode`.
 ///
 /// `ensure_tmux_session` probes this too, but its verdict can be stale by the time a prompt is
 /// about to be pasted — and on the unauthenticated branch it never looks at all.
@@ -497,20 +508,20 @@ async fn probe_pane_state(
     sess_name: &str,
     target: SessionExecutionTarget,
     distro: Option<&str>,
-) -> Option<(bool, u32, String)> {
+) -> Option<TmuxPaneProbe> {
     let out = tmux_command_for(target, distro)
         .args([
             "list-panes",
             "-t",
             &exact_tmux_pane_target(sess_name),
             "-F",
-            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
+            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}",
         ])
         .output()
         .await
         .ok()
         .filter(|o| o.status.success())?;
-    parse_tmux_pane_probe(&String::from_utf8_lossy(&out.stdout), sess_name)
+    parse_tmux_pane_probe_with_mode(&String::from_utf8_lossy(&out.stdout), sess_name)
 }
 
 /// Whether this pane can accept an agent prompt at all.
@@ -607,11 +618,8 @@ fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
     if non_empty.is_empty() {
         return false;
     }
-    let tail_start = non_empty.len().saturating_sub(14);
-    let tail = &non_empty[tail_start..];
-
     // If the CLI already transitioned into an active working/thinking state, it was submitted!
-    if pane_shows_active_turn_lines(tail) {
+    if pane_shows_active_turn(pane) {
         return false;
     }
 
@@ -789,11 +797,23 @@ async fn deliver_text_to_tmux_opts_for(
         }
     }
 
-    let send_text = tmux_command_for(target, distro)
+    let mut send_text = tmux_command_for(target, distro)
         .args(["send-keys", "-t", exact_target, "-l", "--", text])
         .output()
         .await
         .map_err(|e| format!("tmux send-keys failed: {e}"))?;
+    if !send_text.status.success() {
+        let stderr = String::from_utf8_lossy(&send_text.stderr);
+        // Defensive recovery if a concurrent tmux client scrolled into copy-mode right before send.
+        if stderr.to_ascii_lowercase().contains("not in a mode") {
+            exit_tmux_copy_mode_for(exact_target, target, distro).await;
+            send_text = tmux_command_for(target, distro)
+                .args(["send-keys", "-t", exact_target, "-l", "--", text])
+                .output()
+                .await
+                .map_err(|e| format!("tmux send-keys retry failed: {e}"))?;
+        }
+    }
     if !send_text.status.success() {
         return Err(format!(
             "tmux send-keys error: {}",
@@ -955,27 +975,39 @@ pub async fn send_prompt_to_tmux(
     let exact_target = exact_tmux_pane_target(&session_name);
     let session_age = tmux_session_age(&session_name);
 
-    // Refuse to type a prompt into a shell. `ensure_tmux_session` can hand back a session it
-    // called "live" whose agent CLI has exited, and pasting there runs the message as a shell
-    // command and reports success.
+    // Refuse to type a prompt into a shell, and cancel tmux copy-mode if a user left the pane
+    // scrolled up in the Tmux tab (otherwise capture-pane reads stale scrollback for 20s and
+    // send-keys / Enter get swallowed by copy-mode or fail with `not in a mode`).
     // `has_live_agent_descendant` reads the local `/proc`, so it can only speak for local panes.
     let local_pane = !crate::interop::is_cross_to_windows(exec_target)
         && !crate::interop::is_cross_to_wsl(exec_target);
-    if !created && local_pane {
-        if let Some((_, pane_pid, pane_cmd)) =
+    if !created {
+        if let Some(probe) =
             probe_pane_state(&session_name, exec_target, exec_distro.as_deref()).await
         {
-            let has_descendant = crate::recovery::has_live_agent_descendant(pane_pid, &runtime);
-            if !pane_can_accept_agent_prompt(&runtime, &pane_cmd, has_descendant) {
-                tracing::warn!(
+            if local_pane {
+                let has_descendant =
+                    crate::recovery::has_live_agent_descendant(probe.pid, &runtime);
+                if !pane_can_accept_agent_prompt(&runtime, &probe.cmd, has_descendant) {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        tmux_session = %session_name,
+                        pane_cmd = %probe.cmd,
+                        "refusing to paste a prompt into a bare shell; agent CLI is not running"
+                    );
+                    return Err(format!(
+                        "prompt was not delivered: the agent CLI is not running in tmux session `{session_name}` (pane is at `{}`)",
+                        probe.cmd
+                    ));
+                }
+            }
+            if probe.in_mode {
+                tracing::info!(
                     agent_id = %agent_id,
                     tmux_session = %session_name,
-                    pane_cmd = %pane_cmd,
-                    "refusing to paste a prompt into a bare shell; agent CLI is not running"
+                    "exiting tmux copy-mode before prompt delivery"
                 );
-                return Err(format!(
-                    "prompt was not delivered: the agent CLI is not running in tmux session `{session_name}` (pane is at `{pane_cmd}`)"
-                ));
+                exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro.as_deref()).await;
             }
         }
     }
@@ -1152,8 +1184,8 @@ pub async fn send_prompt_to_tmux(
     // `Custom` is a plain shell session, where a shell prompt is the intended destination.
     let agent_tui_expected = !matches!(runtime, AgentRuntime::Custom(_));
     let mut delivery = PromptDelivery::DraftUnsent;
-    for _ in 0..2 {
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    for delay_ms in [250u64, 350, 450] {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         let Ok(after) =
             capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
         else {
@@ -1166,6 +1198,7 @@ pub async fn send_prompt_to_tmux(
         if delivery != PromptDelivery::DraftUnsent {
             break;
         }
+        exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro.as_deref()).await;
         let _ = send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await;
     }
 
@@ -2860,20 +2893,31 @@ pub struct TmuxEnsureResult {
 /// Returns `Some((is_dead_pane, pane_pid, pane_cmd))` ONLY if the reported `session_name` strictly
 /// matches `expected_session` (guards against tmux 3.2a returning exit 0 with empty fields or a
 /// bystander session when a target session does not exist).
-fn parse_tmux_pane_probe(stdout: &str, expected_session: &str) -> Option<(bool, u32, String)> {
+fn parse_tmux_pane_probe_with_mode(stdout: &str, expected_session: &str) -> Option<TmuxPaneProbe> {
     let line = stdout.lines().find(|l| !l.trim().is_empty())?;
     let mut parts = line.split('\t');
     let probed_session = parts.next()?.trim();
     if probed_session != expected_session {
         return None;
     }
-    let is_dead_pane = parts.next().map(str::trim) == Some("1");
-    let pane_pid = parts
+    let is_dead = parts.next().map(str::trim) == Some("1");
+    let pid = parts
         .next()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    let pane_cmd = parts.next().map(str::trim).unwrap_or("").to_string();
-    Some((is_dead_pane, pane_pid, pane_cmd))
+    let cmd = parts.next().map(str::trim).unwrap_or("").to_string();
+    let in_mode = parts.next().map(str::trim) == Some("1");
+    Some(TmuxPaneProbe {
+        is_dead,
+        pid,
+        cmd,
+        in_mode,
+    })
+}
+
+fn parse_tmux_pane_probe(stdout: &str, expected_session: &str) -> Option<(bool, u32, String)> {
+    let probe = parse_tmux_pane_probe_with_mode(stdout, expected_session)?;
+    Some((probe.is_dead, probe.pid, probe.cmd))
 }
 
 /// Ensure a persistent detached `tmux` session exists for `agent_id`.
@@ -3668,12 +3712,15 @@ pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<
         return Ok(false);
     }
 
+    let exact_target = exact_tmux_pane_target(&sess_name);
+    exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro).await;
+
     let key = match spec.runtime {
         AgentRuntime::Agy | AgentRuntime::Claude => "Escape",
         AgentRuntime::Codex | AgentRuntime::Custom(_) => "C-c",
     };
     let out = tmux_command_for(exec_target, exec_distro)
-        .args(["send-keys", "-t", &sess_name, key])
+        .args(["send-keys", "-t", &exact_target, key])
         .output()
         .await
         .map_err(|e| format!("tmux interrupt failed: {e}"))?;
@@ -4196,6 +4243,7 @@ pub async fn send_approval_response_to_tmux(
     }
 
     let exact_target = exact_tmux_pane_target(&sess_name);
+    exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro).await;
     let pane = capture_pane_plain_for(&exact_target, exec_target, exec_distro)
         .await
         .unwrap_or_default();
@@ -6677,6 +6725,60 @@ esc to cancel            auto · Gemini";
         assert_eq!(
             classify_prompt_delivery(agy_idle, "ship it", true),
             PromptDelivery::Submitted
+        );
+    }
+
+    #[test]
+    fn unsent_draft_is_not_masked_by_words_working_running_or_thinking_in_prose() {
+        // Regression: previously `pane_shows_active_turn_lines` matched raw English words
+        // `"working"`, `"running"`, and `"thinking"` anywhere in the last 14 lines, so an unsent
+        // draft stayed stuck in the tmux input box whenever recent prose or the prompt itself
+        // mentioned those words — forcing the user to open tmux and press Enter manually.
+        let pane = "\
+The daemon is running fine and I finished working on the sync loop.
+────────────────────────────────────────────────────
+> I was thinking about why this is not working
+────────────────────────────────────────────────────
+? for shortcuts                                          auto · Gemini 4 Neon · high";
+        assert_eq!(
+            classify_prompt_delivery(
+                pane,
+                "I was thinking about why this is not working",
+                true
+            ),
+            PromptDelivery::DraftUnsent
+        );
+    }
+
+    #[test]
+    fn parse_tmux_pane_probe_with_mode_extracts_copy_mode_flag() {
+        use super::{parse_tmux_pane_probe_with_mode, TmuxPaneProbe};
+        assert_eq!(
+            parse_tmux_pane_probe_with_mode("ae-worker-1\t0\t4242\tagy\t1\n", "ae-worker-1"),
+            Some(TmuxPaneProbe {
+                is_dead: false,
+                pid: 4242,
+                cmd: "agy".into(),
+                in_mode: true,
+            })
+        );
+        assert_eq!(
+            parse_tmux_pane_probe_with_mode("ae-worker-1\t0\t4242\tclaude\t0\n", "ae-worker-1"),
+            Some(TmuxPaneProbe {
+                is_dead: false,
+                pid: 4242,
+                cmd: "claude".into(),
+                in_mode: false,
+            })
+        );
+        assert_eq!(
+            parse_tmux_pane_probe_with_mode("ae-worker-1\t0\t4242\tclaude\n", "ae-worker-1"),
+            Some(TmuxPaneProbe {
+                is_dead: false,
+                pid: 4242,
+                cmd: "claude".into(),
+                in_mode: false,
+            })
         );
     }
 }
