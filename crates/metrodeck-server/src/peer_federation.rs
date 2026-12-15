@@ -681,6 +681,83 @@ fn federated_clawtree_swr() -> &'static Mutex<HashMap<String, SwrSlot<ClawtreeSe
     SWR.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Immediately patch all in-memory federated session caches (`federated_agents_swr`,
+/// `federated_agents_cache`, `federated_clawtree_swr`) after a proxied `PATCH /api/v1/agents/{id}`
+/// succeeds so subsequent `GET /api/v1/agents` calls never serve the pre-rename name from SWR cache.
+pub fn update_cached_federated_agent(updated: &AgentSessionSpec) {
+    {
+        let mut swr = federated_agents_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in swr.values_mut() {
+            for item in &mut slot.items {
+                if item.entity_id == updated.entity_id {
+                    *item = updated.clone();
+                }
+            }
+        }
+    }
+    {
+        let mut cache = federated_agents_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, list) in cache.values_mut() {
+            for item in list.iter_mut() {
+                if item.entity_id == updated.entity_id {
+                    *item = updated.clone();
+                }
+            }
+        }
+    }
+    {
+        let mut ct_swr = federated_clawtree_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in ct_swr.values_mut() {
+            for ct in &mut slot.items {
+                if ct.entity_id.as_deref() == Some(updated.entity_id.as_str())
+                    || updated
+                        .clawtree_session
+                        .as_deref()
+                        .is_some_and(|s| s == ct.name)
+                {
+                    ct.nickname = Some(updated.name.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Immediately evict a deleted remote agent from all in-memory federated caches so
+/// `GET /api/v1/agents` and `GET /api/v1/clawtree/sessions` reflect shutdown without waiting for SWR.
+pub fn evict_cached_federated_agent(agent_id: &str) {
+    {
+        let mut swr = federated_agents_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in swr.values_mut() {
+            slot.items.retain(|a| a.entity_id != agent_id);
+        }
+    }
+    {
+        let mut cache = federated_agents_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, list) in cache.values_mut() {
+            list.retain(|a| a.entity_id != agent_id);
+        }
+    }
+    {
+        let mut ct_swr = federated_clawtree_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in ct_swr.values_mut() {
+            slot.items
+                .retain(|ct| ct.entity_id.as_deref() != Some(agent_id));
+        }
+    }
+}
+
 /// Fetch live agent sessions from all reachable peer daemons and register their routes.
 /// Uses stale-while-revalidate so repeated `/api/v1/agents` refreshes return immediately (<1ms)
 /// while refreshing peer state in the background, and retains last-known sessions for
@@ -1603,5 +1680,81 @@ mod tests {
             decide_swr(Some(t0), false, t0 + Duration::from_secs(61), fresh, stale),
             SwrDecision::FetchSync
         );
+    }
+
+    #[test]
+    fn federated_cache_update_and_evict_reflect_remote_rename_immediately() {
+        let now = chrono::Utc::now();
+        let aid = format!("agt-fed-rename-{}", uuid::Uuid::now_v7().simple());
+        let scope = format!("test-scope-{}", uuid::Uuid::now_v7().simple());
+        let infra = format!("infra-{}", uuid::Uuid::now_v7().simple());
+        let mut spec = AgentSessionSpec {
+            entity_id: aid.clone(),
+            name: "before-rename".into(),
+            runtime: metrodeck_protocol::AgentRuntime::Agy,
+            transport: Default::default(),
+            role: "worker".into(),
+            host_id: infra.clone(),
+            infra_id: Some(infra.clone()),
+            environment_id: None,
+            sandbox_id: "local".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            clawtree_session: Some(aid.clone()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: metrodeck_protocol::EntityStatus::Idle,
+            updated_at: now,
+            created_at: Some(now),
+        };
+        {
+            let mut swr = federated_agents_swr().lock().unwrap_or_else(|e| e.into_inner());
+            swr.insert(
+                scope.clone(),
+                SwrSlot {
+                    last_fetched: Instant::now(),
+                    in_flight: false,
+                    items: vec![spec.clone()],
+                },
+            );
+        }
+        {
+            let mut cache = federated_agents_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(infra.clone(), (Instant::now(), vec![spec.clone()]));
+        }
+
+        spec.name = "after-rename".into();
+        update_cached_federated_agent(&spec);
+
+        {
+            let swr = federated_agents_swr().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(swr.get(&scope).unwrap().items[0].name, "after-rename");
+        }
+        {
+            let cache = federated_agents_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(cache.get(&infra).unwrap().1[0].name, "after-rename");
+        }
+
+        evict_cached_federated_agent(&aid);
+        {
+            let mut swr = federated_agents_swr().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(swr.remove(&scope).unwrap().items.is_empty());
+        }
+        {
+            let mut cache = federated_agents_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(cache.remove(&infra).unwrap().1.is_empty());
+        }
     }
 }

@@ -3485,6 +3485,9 @@ export const useAppStore = defineStore('app', () => {
       throw new Error('Session name cannot be empty');
     }
     const resp = await api.renameAgent(agentId, trimmed);
+    // Invalidate any in-flight `refreshAll()` fetched before this rename so a lagging
+    // `/api/v1/agents` response cannot overwrite the saved name back to the old one.
+    refreshEpoch += 1;
     const savedName = resp.agent?.name || trimmed;
     const target = agents.value.find((a) => a.entity_id === agentId);
     if (target) target.name = savedName;
@@ -3494,6 +3497,7 @@ export const useAppStore = defineStore('app', () => {
     if (ct) ct.nickname = savedName;
     const ent = entities.value.find((e) => e.id === agentId);
     if (ent) ent.name = savedName;
+    scheduleOfflineSnapshotSave();
     return resp.agent;
   }
 
@@ -3502,11 +3506,13 @@ export const useAppStore = defineStore('app', () => {
     permissionMode: string
   ): Promise<{ agent: AgentSessionSpec; appliesNow: boolean }> {
     const res = await api.setAgentPermissionMode(agentId, permissionMode);
+    refreshEpoch += 1;
     const target = agents.value.find((a) => a.entity_id === agentId);
     if (target) {
       target.permission_mode = res.agent?.permission_mode ?? permissionMode;
       target.yolo = res.agent?.yolo ?? permissionMode === 'yolo';
     }
+    scheduleOfflineSnapshotSave();
     return { agent: res.agent, appliesNow: res.permission_mode_applies_now !== false };
   }
 

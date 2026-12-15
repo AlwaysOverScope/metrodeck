@@ -3050,10 +3050,9 @@ pub async fn ensure_tmux_session_detailed(
 
                     // Clear stale pre-auth NeedsInput/Error once authenticated tmux is attached
                     if matches!(spec.status, EntityStatus::NeedsInput | EntityStatus::Error) {
-                        let mut updated = spec.clone();
-                        updated.status = EntityStatus::Idle;
-                        updated.updated_at = chrono::Utc::now();
-                        let _ = state.store.upsert_agent_session(updated);
+                        let _ = state
+                            .store
+                            .update_agent_session_status(agent_id, EntityStatus::Idle);
                         let _ = state.store.update_entity_status(agent_id, EntityStatus::Idle);
                         let _ = state.store.append_event(
                             "agent.status_changed",
@@ -4347,10 +4346,9 @@ pub async fn send_approval_response_to_tmux(
 
     let project_id = spec.project_id.clone();
     let _ = state.store.update_entity_status(agent_id, EntityStatus::Working);
-    let mut updated = spec;
-    updated.status = EntityStatus::Working;
-    updated.updated_at = chrono::Utc::now();
-    let _ = state.store.upsert_agent_session(updated);
+    let _ = state
+        .store
+        .update_agent_session_status(agent_id, EntityStatus::Working);
     let _ = state.store.append_event(
         "agent.approval_responded",
         Some(agent_id.to_string()),

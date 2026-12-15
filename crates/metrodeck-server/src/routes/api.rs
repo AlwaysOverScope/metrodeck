@@ -1265,6 +1265,27 @@ pub async fn update_agent(
         )
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        if let Some(agent_val) = res.get("agent") {
+            if let Ok(mut updated_spec) =
+                serde_json::from_value::<metrodeck_protocol::AgentSessionSpec>(agent_val.clone())
+            {
+                updated_spec.infra_id = Some(peer.infra_id.clone());
+                updated_spec.host_id = peer.infra_id.clone();
+                crate::peer_federation::update_cached_federated_agent(&updated_spec);
+                let _ = state.store.append_event(
+                    "agent.updated",
+                    Some(id.clone()),
+                    updated_spec.project_id.clone(),
+                    json!({
+                        "agent_id": id,
+                        "name": updated_spec.name,
+                        "permission_mode": updated_spec.permission_mode,
+                        "agent": updated_spec,
+                        "federated": true,
+                    }),
+                );
+            }
+        }
         return Ok(Json(res));
     }
 
@@ -1380,6 +1401,7 @@ pub async fn shutdown_agent(
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
         crate::peer_federation::forget_remote_session_route(&id);
+        crate::peer_federation::evict_cached_federated_agent(&id);
         return Ok(Json(res));
     }
     let existing_spec = state.store.get_agent_session(&id).ok();
