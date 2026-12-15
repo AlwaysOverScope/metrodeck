@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.2.37] - 2026-12-15
+
+### Features
+
+- **collab**: Added Google-Docs-style OT collaborative draft editing and live multi-cursors (#214).
+- **canvas**: Added vector PDF export (#212) and 2x HiDPI PNG export (#213) for diagram notes.
+- **specflow**: Assigned document agent ownership and fixed WorkView agent switch hijack (#205).
+
+### Performance
+
+- **server**: Added incremental transcript caching on `spawn_blocking`, deduplicated infra heartbeats, and enabled stale-while-revalidate peer federation (#215).
+
 ## [v0.2.36] - 2026-12-15
 
 ### Features
