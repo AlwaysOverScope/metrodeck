@@ -1180,16 +1180,53 @@ pub async fn list_agents(
         .store
         .list_agent_sessions()
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Everything this daemon stores is its own; anything fetched from a peer is not.
+    let mut federated: std::collections::HashSet<String> = std::collections::HashSet::new();
     if !q.local_only.unwrap_or(false) {
         let mut seen: std::collections::HashSet<String> =
             agents.iter().map(|a| a.entity_id.clone()).collect();
         for remote in crate::peer_federation::fetch_federated_agents(&state).await {
             if seen.insert(remote.entity_id.clone()) {
+                federated.insert(remote.entity_id.clone());
                 agents.push(remote);
             }
         }
     }
-    Ok(Json(json!({ "agents": agents })))
+
+    // Say which daemon owns each session.
+    //
+    // This list merges peers' sessions with this daemon's into one array, and until now the two
+    // were indistinguishable — a session running on another machine arrived looking exactly like a
+    // local one. Acting on it then means driving a tmux session that does not exist here.
+    //
+    // Added as extra fields rather than a reshaped array so existing readers are unaffected.
+    let self_infra = crate::self_host::self_infra_id(&state);
+    let annotated: Vec<Value> = agents
+        .into_iter()
+        .map(|a| {
+            let is_remote = federated.contains(&a.entity_id)
+                || match (a.infra_id.as_deref(), self_infra.as_deref()) {
+                    // A session naming an infra that is not us belongs to that machine.
+                    (Some(theirs), Some(mine)) => theirs != mine,
+                    // No infra recorded: it is this daemon's by default, which is what
+                    // `backfill_local_default_sessions` already assumes.
+                    (None, _) => false,
+                    // We cannot identify ourselves, so we cannot call anything remote.
+                    (Some(_), None) => false,
+                };
+            let owning_daemon = a
+                .infra_id
+                .clone()
+                .unwrap_or_else(|| self_infra.clone().unwrap_or_else(|| a.host_id.clone()));
+            let mut v = serde_json::to_value(&a).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("is_remote".into(), json!(is_remote));
+                obj.insert("owning_daemon".into(), json!(owning_daemon));
+            }
+            v
+        })
+        .collect();
+    Ok(Json(json!({ "agents": annotated })))
 }
 
 #[derive(Debug, Deserialize, serde::Serialize)]
@@ -1406,6 +1443,317 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::
     Ok(())
 }
 
+/// Replace all equal-length byte sequences `(old, new)` inside `buf`.
+/// Equal-length replacement (e.g., 36-byte ASCII UUID -> 36-byte ASCII UUID) preserves
+/// protobuf length prefixes and wire framing verbatim without needing schema decoding.
+fn replace_equal_len_bytes(buf: &[u8], replacements: &[(&[u8], &[u8])]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    for &(needle, replacement) in replacements {
+        if needle.is_empty() || needle.len() != replacement.len() || needle == replacement {
+            continue;
+        }
+        let nlen = needle.len();
+        let src: &[u8] = out.as_deref().unwrap_or(buf);
+        if src.len() < nlen {
+            continue;
+        }
+        let mut first_hit: Option<usize> = None;
+        for i in 0..=src.len() - nlen {
+            if &src[i..i + nlen] == needle {
+                first_hit = Some(i);
+                break;
+            }
+        }
+        let Some(mut pos) = first_hit else {
+            continue;
+        };
+        let target = out.get_or_insert_with(|| buf.to_vec());
+        while pos + nlen <= target.len() {
+            if &target[pos..pos + nlen] == needle {
+                target[pos..pos + nlen].copy_from_slice(replacement);
+                pos += nlen;
+            } else {
+                pos += 1;
+            }
+        }
+    }
+    out
+}
+
+fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        rusqlite::params![table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// Snapshot an Antigravity (`agy`) SQLite conversation database cleanly via SQLite's Online
+/// Backup API (merging any live `-wal` pages without torn copies) and rewrite its internal
+/// `cascade_id` and `trajectory_id` (plus equal-length UUID references inside protobuf blobs)
+/// to the forked conversation's new UUIDs.
+///
+/// Without rewriting `trajectory_meta.cascade_id` / `trajectory_id`, AGY loads the copied file
+/// under the old source cascade_id and fails every turn with:
+/// `trajectory <new_uuid> loaded but executor not found in map` / `not_found: trajectory not found`.
+fn clone_agy_conversation_db(
+    src_db: &std::path::Path,
+    dst_db: &std::path::Path,
+    src_cid: &str,
+    new_cid: &str,
+) -> Result<(), String> {
+    if !src_db.is_file() {
+        return Err("source AGY conversation DB does not exist".into());
+    }
+    if let Some(parent) = dst_db.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create conversations dir: {e}"))?;
+    }
+
+    // Write into a temporary staging file first and rename atomically once rewritten so AGY's
+    // background directory watcher never indexes a half-written or un-rewritten DB.
+    let tmp_db = dst_db.with_extension("db.forking");
+    let _ = std::fs::remove_file(&tmp_db);
+    let cleanup = |path: &std::path::Path| {
+        let _ = std::fs::remove_file(path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(os));
+        }
+    };
+
+    let result: Result<(), String> = (|| {
+        let src_conn = rusqlite::Connection::open_with_flags(
+            src_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("open source AGY DB: {e}"))?;
+        let _ = src_conn.busy_timeout(std::time::Duration::from_secs(5));
+
+        let mut dst_conn = rusqlite::Connection::open_with_flags(
+            &tmp_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("open staging AGY DB: {e}"))?;
+        let _ = dst_conn.busy_timeout(std::time::Duration::from_secs(5));
+
+        {
+            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
+                .map_err(|e| format!("init SQLite backup: {e}"))?;
+            backup
+                .run_to_completion(1000, std::time::Duration::from_millis(5), None)
+                .map_err(|e| format!("run SQLite backup: {e}"))?;
+        }
+        drop(src_conn);
+
+        // Ensure standalone single-file mode (no lingering -wal/-shm sidecars) during rewrite.
+        let _ = dst_conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF;");
+
+        let tx = dst_conn
+            .transaction()
+            .map_err(|e| format!("begin rewrite tx: {e}"))?;
+
+        let mut owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        if src_cid.len() == new_cid.len() && src_cid != new_cid {
+            owned_pairs.push((src_cid.as_bytes().to_vec(), new_cid.as_bytes().to_vec()));
+        }
+
+        if sqlite_table_exists(&tx, "trajectory_meta") {
+            let meta_rows: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT trajectory_id, cascade_id FROM trajectory_meta")
+                    .map_err(|e| format!("prepare trajectory_meta select: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                    .map_err(|e| format!("query trajectory_meta: {e}"))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| format!("read trajectory_meta row: {e}"))?);
+                }
+                out
+            };
+
+            let mut update_meta = tx
+                .prepare(
+                    "UPDATE trajectory_meta SET trajectory_id = ?1, cascade_id = ?2 WHERE trajectory_id = ?3",
+                )
+                .map_err(|e| format!("prepare trajectory_meta update: {e}"))?;
+
+            for (old_tid, old_cid) in meta_rows {
+                let new_tid = uuid::Uuid::new_v4().to_string();
+                update_meta
+                    .execute(rusqlite::params![&new_tid, new_cid, &old_tid])
+                    .map_err(|e| format!("update trajectory_meta: {e}"))?;
+                if old_cid.len() == new_cid.len()
+                    && old_cid != new_cid
+                    && !owned_pairs.iter().any(|(o, _)| o.as_slice() == old_cid.as_bytes())
+                {
+                    owned_pairs.push((old_cid.as_bytes().to_vec(), new_cid.as_bytes().to_vec()));
+                }
+                if old_tid.len() == new_tid.len()
+                    && old_tid != new_tid
+                    && !owned_pairs.iter().any(|(o, _)| o.as_slice() == old_tid.as_bytes())
+                {
+                    owned_pairs.push((old_tid.as_bytes().to_vec(), new_tid.as_bytes().to_vec()));
+                }
+            }
+        }
+
+        let pairs: Vec<(&[u8], &[u8])> = owned_pairs
+            .iter()
+            .map(|(o, n)| (o.as_slice(), n.as_slice()))
+            .collect();
+
+        if !pairs.is_empty() {
+            if sqlite_table_exists(&tx, "trajectory_metadata_blob") {
+                let rows: Vec<(String, Option<Vec<u8>>)> = {
+                    let mut stmt = tx
+                        .prepare("SELECT id, data FROM trajectory_metadata_blob")
+                        .map_err(|e| format!("prepare trajectory_metadata_blob select: {e}"))?;
+                    let mapped = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))
+                        .map_err(|e| format!("query trajectory_metadata_blob: {e}"))?;
+                    let mut out = Vec::new();
+                    for item in mapped {
+                        out.push(item.map_err(|e| format!("read trajectory_metadata_blob: {e}"))?);
+                    }
+                    out
+                };
+                let mut upd = tx
+                    .prepare("UPDATE trajectory_metadata_blob SET data = ?1 WHERE id = ?2")
+                    .map_err(|e| format!("prepare trajectory_metadata_blob update: {e}"))?;
+                for (row_id, data) in rows {
+                    if let Some(bytes) = data {
+                        if let Some(rewritten) = replace_equal_len_bytes(&bytes, &pairs) {
+                            upd.execute(rusqlite::params![rewritten, row_id])
+                                .map_err(|e| format!("update trajectory_metadata_blob: {e}"))?;
+                        }
+                    }
+                }
+            }
+
+            for tbl in [
+                "gen_metadata",
+                "executor_metadata",
+                "parent_references",
+                "battle_mode_infos",
+            ] {
+                if !sqlite_table_exists(&tx, tbl) {
+                    continue;
+                }
+                let sel_sql = format!("SELECT idx, data FROM {tbl}");
+                let upd_sql = format!("UPDATE {tbl} SET data = ?1 WHERE idx = ?2");
+                let rows: Vec<(i64, Option<Vec<u8>>)> = {
+                    let mut stmt = tx
+                        .prepare(&sel_sql)
+                        .map_err(|e| format!("prepare {tbl} select: {e}"))?;
+                    let mapped = stmt
+                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))
+                        .map_err(|e| format!("query {tbl}: {e}"))?;
+                    let mut out = Vec::new();
+                    for item in mapped {
+                        out.push(item.map_err(|e| format!("read {tbl}: {e}"))?);
+                    }
+                    out
+                };
+                let mut upd = tx
+                    .prepare(&upd_sql)
+                    .map_err(|e| format!("prepare {tbl} update: {e}"))?;
+                for (idx, data) in rows {
+                    if let Some(bytes) = data {
+                        if let Some(rewritten) = replace_equal_len_bytes(&bytes, &pairs) {
+                            upd.execute(rusqlite::params![rewritten, idx])
+                                .map_err(|e| format!("update {tbl}: {e}"))?;
+                        }
+                    }
+                }
+            }
+
+            if sqlite_table_exists(&tx, "steps") {
+                const STEP_BLOB_COLS: [&str; 6] = [
+                    "metadata",
+                    "error_details",
+                    "permissions",
+                    "task_details",
+                    "render_info",
+                    "step_payload",
+                ];
+                let rows: Vec<(i64, [Option<Vec<u8>>; 6])> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT idx, metadata, error_details, permissions, task_details, render_info, step_payload FROM steps",
+                        )
+                        .map_err(|e| format!("prepare steps select: {e}"))?;
+                    let mapped = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                [
+                                    r.get::<_, Option<Vec<u8>>>(1)?,
+                                    r.get::<_, Option<Vec<u8>>>(2)?,
+                                    r.get::<_, Option<Vec<u8>>>(3)?,
+                                    r.get::<_, Option<Vec<u8>>>(4)?,
+                                    r.get::<_, Option<Vec<u8>>>(5)?,
+                                    r.get::<_, Option<Vec<u8>>>(6)?,
+                                ],
+                            ))
+                        })
+                        .map_err(|e| format!("query steps: {e}"))?;
+                    let mut out = Vec::new();
+                    for item in mapped {
+                        out.push(item.map_err(|e| format!("read steps: {e}"))?);
+                    }
+                    out
+                };
+                let mut upd = tx
+                    .prepare(
+                        "UPDATE steps SET metadata = ?1, error_details = ?2, permissions = ?3, task_details = ?4, render_info = ?5, step_payload = ?6 WHERE idx = ?7",
+                    )
+                    .map_err(|e| format!("prepare steps update: {e}"))?;
+                for (idx, mut cols) in rows {
+                    let mut changed = false;
+                    for col in &mut cols {
+                        if let Some(bytes) = col.as_ref() {
+                            if let Some(rewritten) = replace_equal_len_bytes(bytes, &pairs) {
+                                *col = Some(rewritten);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        let _ = STEP_BLOB_COLS;
+                        upd.execute(rusqlite::params![
+                            cols[0], cols[1], cols[2], cols[3], cols[4], cols[5], idx
+                        ])
+                        .map_err(|e| format!("update steps row {idx}: {e}"))?;
+                    }
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| format!("commit rewrite tx: {e}"))?;
+        let _ = dst_conn.execute_batch("PRAGMA synchronous = NORMAL;");
+        drop(dst_conn);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_db, std::fs::Permissions::from_mode(0o600));
+        }
+
+        std::fs::rename(&tmp_db, dst_db).map_err(|e| format!("rename cloned AGY DB: {e}"))?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        cleanup(&tmp_db);
+    }
+    result
+}
+
 /// `POST /api/v1/agents/{id}/fork` — Fork an existing agent session into a new unique agent ID
 /// (`<name>-fork-<randomhash>`), cloning its Claude/AGY conversation transcript when available.
 pub async fn fork_agent(
@@ -1452,12 +1800,13 @@ pub async fn fork_agent(
     {
         match &source.runtime {
             metrodeck_protocol::AgentRuntime::Claude => {
-                let new_uuid = uuid::Uuid::new_v4().to_string();
                 if let (Some(src_cid), Some(claude_dir)) = (
                     source.conversation_id.as_deref().filter(|s| !s.trim().is_empty()),
                     env_map.get("CLAUDE_CONFIG_DIR"),
                 ) {
+                    let new_uuid = uuid::Uuid::new_v4().to_string();
                     let projects_dir = std::path::Path::new(claude_dir).join("projects");
+                    let mut cloned = false;
                     if let Ok(entries) = std::fs::read_dir(&projects_dir) {
                         for entry in entries.flatten() {
                             let src_file = entry.path().join(format!("{src_cid}.jsonl"));
@@ -1465,14 +1814,18 @@ pub async fn fork_agent(
                                 if let Ok(raw) = std::fs::read_to_string(&src_file) {
                                     let rewritten = raw.replace(src_cid, &new_uuid);
                                     let dst_file = entry.path().join(format!("{new_uuid}.jsonl"));
-                                    let _ = std::fs::write(&dst_file, rewritten);
+                                    if std::fs::write(&dst_file, rewritten).is_ok() {
+                                        cloned = true;
+                                    }
                                 }
                                 break;
                             }
                         }
                     }
+                    if cloned {
+                        forked_conv_id = Some(new_uuid);
+                    }
                 }
-                forked_conv_id = Some(new_uuid);
             }
             metrodeck_protocol::AgentRuntime::Agy => {
                 if let (Some(src_cid), Some(home)) = (
@@ -1486,25 +1839,56 @@ pub async fn fork_agent(
                     let src_db = agy_root.join("conversations").join(format!("{src_cid}.db"));
                     if src_db.is_file() {
                         let dst_db = agy_root.join("conversations").join(format!("{new_uuid}.db"));
-                        let _ = std::fs::copy(&src_db, &dst_db);
-                        for suffix in ["-wal", "-shm"] {
-                            let s = agy_root
-                                .join("conversations")
-                                .join(format!("{src_cid}.db{suffix}"));
-                            if s.is_file() {
-                                let d = agy_root
-                                    .join("conversations")
-                                    .join(format!("{new_uuid}.db{suffix}"));
-                                let _ = std::fs::copy(&s, &d);
+                        let src_cid_owned = src_cid.to_string();
+                        let new_uuid_clone = new_uuid.clone();
+                        let agy_root_clone = agy_root.clone();
+                        let clone_res = tokio::task::spawn_blocking(move || {
+                            clone_agy_conversation_db(
+                                &src_db,
+                                &dst_db,
+                                &src_cid_owned,
+                                &new_uuid_clone,
+                            )?;
+                            // Copy companion annotation title and brain artifacts (never .lock files)
+                            let src_ann = agy_root_clone
+                                .join("annotations")
+                                .join(format!("{src_cid_owned}.pbtxt"));
+                            if src_ann.is_file() {
+                                let dst_ann = agy_root_clone
+                                    .join("annotations")
+                                    .join(format!("{new_uuid_clone}.pbtxt"));
+                                let _ = std::fs::copy(&src_ann, &dst_ann);
+                            }
+                            let src_brain = agy_root_clone.join("brain").join(&src_cid_owned);
+                            if src_brain.is_dir() {
+                                let dst_brain = agy_root_clone.join("brain").join(&new_uuid_clone);
+                                let _ = copy_dir_recursive(&src_brain, &dst_brain);
+                            }
+                            Ok::<(), String>(())
+                        })
+                        .await;
+                        match clone_res {
+                            Ok(Ok(())) => {
+                                forked_conv_id = Some(new_uuid);
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(
+                                    source_agent_id = %id,
+                                    src_conversation_id = %src_cid,
+                                    error = %e,
+                                    "failed to clone AGY conversation DB during fork; starting fresh conversation"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    source_agent_id = %id,
+                                    src_conversation_id = %src_cid,
+                                    error = %e,
+                                    "AGY conversation clone task failed during fork; starting fresh conversation"
+                                );
                             }
                         }
                     }
-                    let src_brain = agy_root.join("brain").join(src_cid);
-                    if src_brain.is_dir() {
-                        let dst_brain = agy_root.join("brain").join(&new_uuid);
-                        let _ = copy_dir_recursive(&src_brain, &dst_brain);
-                    }
-                    forked_conv_id = Some(new_uuid);
                 }
             }
             _ => {}
@@ -4024,6 +4408,120 @@ mod security_tests {
         .unwrap_err();
         assert_eq!(bad_agent.0, StatusCode::BAD_REQUEST);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clone_agy_conversation_db_merges_wal_and_rewrites_cascade_and_trajectory_ids() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-agy-fork-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let src_cid = "0d71055d-83ce-4dca-96f8-60f0a36bfde4";
+        let src_tid = "a4e3aeb4-ee60-4595-bee8-01b88dd245a6";
+        let new_cid = "8bdb7508-9ca3-4df6-bd4a-97501e49e2d5";
+
+        let src_db = tmp.join(format!("{src_cid}.db"));
+        let dst_db = tmp.join(format!("{new_cid}.db"));
+
+        // Seed a live WAL-mode AGY SQLite database with trajectory_meta + protobuf-like blobs
+        let src_conn = rusqlite::Connection::open(&src_db).unwrap();
+        src_conn
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, has_subtrajectory NUMERIC NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+                 CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+                 CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+        src_conn
+            .execute(
+                "INSERT INTO trajectory_meta (trajectory_id, cascade_id, trajectory_type, source) VALUES (?1, ?2, 4, 17)",
+                rusqlite::params![src_tid, src_cid],
+            )
+            .unwrap();
+        let meta_blob = format!("\x12\x24{src_cid}\x1a\x04test").into_bytes();
+        let step_meta_blob = format!("\x0a\x24{src_tid}\x12\x24{src_cid}").into_bytes();
+        let step_payload_blob = format!("\x08\x01\x1a\x24{src_cid}\x22\x24{src_tid}").into_bytes();
+        src_conn
+            .execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                rusqlite::params![&meta_blob],
+            )
+            .unwrap();
+        src_conn
+            .execute(
+                "INSERT INTO steps (idx, metadata, step_payload) VALUES (0, ?1, ?2)",
+                rusqlite::params![&step_meta_blob, &step_payload_blob],
+            )
+            .unwrap();
+        // Keep `src_conn` open while cloning to exercise WAL-safe online backup!
+        clone_agy_conversation_db(&src_db, &dst_db, src_cid, new_cid)
+            .expect("cloning open WAL AGY DB must succeed");
+
+        assert!(dst_db.is_file());
+        assert!(!dst_db.with_extension("db.forking").exists());
+        assert!(!tmp.join(format!("{new_cid}.db-wal")).exists());
+
+        // Inspect cloned DB: cascade_id == new_cid, trajectory_id != src_tid, zero old UUIDs in blobs
+        let dst_conn = rusqlite::Connection::open(&dst_db).unwrap();
+        let (got_tid, got_cid): (String, String) = dst_conn
+            .query_row(
+                "SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(got_cid, new_cid);
+        assert_ne!(got_tid, src_tid);
+        assert_eq!(got_tid.len(), 36);
+
+        let got_meta_blob: Vec<u8> = dst_conn
+            .query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(got_meta_blob.len(), meta_blob.len());
+        assert!(got_meta_blob.windows(36).any(|w| w == new_cid.as_bytes()));
+        assert!(!got_meta_blob.windows(36).any(|w| w == src_cid.as_bytes()));
+
+        let (got_smeta, got_spayload): (Vec<u8>, Vec<u8>) = dst_conn
+            .query_row(
+                "SELECT metadata, step_payload FROM steps WHERE idx = 0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(got_smeta.len(), step_meta_blob.len());
+        assert_eq!(got_spayload.len(), step_payload_blob.len());
+        assert!(got_smeta.windows(36).any(|w| w == new_cid.as_bytes()));
+        assert!(got_smeta.windows(36).any(|w| w == got_tid.as_bytes()));
+        assert!(!got_smeta.windows(36).any(|w| w == src_cid.as_bytes()));
+        assert!(!got_smeta.windows(36).any(|w| w == src_tid.as_bytes()));
+        assert!(got_spayload.windows(36).any(|w| w == new_cid.as_bytes()));
+        assert!(got_spayload.windows(36).any(|w| w == got_tid.as_bytes()));
+
+        // Original source DB remains completely untouched!
+        let (orig_tid, orig_cid): (String, String) = src_conn
+            .query_row(
+                "SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(orig_tid, src_tid);
+        assert_eq!(orig_cid, src_cid);
+
+        drop(dst_conn);
+        drop(src_conn);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

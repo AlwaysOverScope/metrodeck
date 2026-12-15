@@ -1,0 +1,220 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildBoardPdfBytes,
+  computeBoardExportBounds,
+  parseBoardJsonForExport,
+  sanitizePdfFilename,
+  sanitizePdfText,
+  type ExportBoardState,
+} from '../src/utils/canvasPdfExport.ts';
+import { CANVAS_SHAPES } from '../src/utils/canvasShapes.ts';
+
+function assertValidPdfStructure(bytes: Uint8Array) {
+  const latin1 = new TextDecoder('latin1').decode(bytes);
+  assert.ok(latin1.startsWith('%PDF-1.4\n'), 'PDF must start with %PDF-1.4 header');
+  assert.ok(latin1.trimEnd().endsWith('%%EOF'), 'PDF must end with %%EOF');
+
+  const startxrefMatch = latin1.match(/startxref\n(\d+)\n%%EOF/);
+  assert.ok(startxrefMatch, 'PDF must contain startxref offset');
+  const xrefOffset = Number(startxrefMatch[1]);
+  assert.equal(
+    latin1.slice(xrefOffset, xrefOffset + 4),
+    'xref',
+    `startxref offset ${xrefOffset} must point directly to "xref"`
+  );
+
+  // Verify every non-free xref entry points to the exact byte offset of its object header
+  const xrefSection = latin1.slice(xrefOffset);
+  const trailerIdx = xrefSection.indexOf('trailer');
+  assert.ok(trailerIdx > 0, 'PDF must contain trailer after xref');
+  const lines = xrefSection.slice(0, trailerIdx).trim().split('\n');
+  const countLine = lines[1].split(' ');
+  const totalObjs = Number(countLine[1]);
+  assert.ok(totalObjs >= 8, `Expected >= 8 PDF objects, got ${totalObjs}`);
+
+  for (let objNum = 1; objNum < totalObjs; objNum += 1) {
+    const entry = lines[2 + objNum];
+    const [offsetStr, genStr, flag] = entry.trim().split(/\s+/);
+    assert.equal(genStr, '00000');
+    assert.equal(flag, 'n');
+    const off = Number(offsetStr);
+    assert.ok(
+      latin1.slice(off, off + 20).startsWith(`${objNum} 0 obj\n`),
+      `Object ${objNum} offset ${off} mismatch: found ${JSON.stringify(latin1.slice(off, off + 20))}`
+    );
+  }
+}
+
+test('buildBoardPdfBytes produces a valid PDF-1.4 with exact xref offsets for all 10 shapes, sections, stickies, connectors, strokes, and mermaid', () => {
+  const shapeNodes = CANVAS_SHAPES.map((s, idx) => ({
+    id: `shape-${s.id}`,
+    type: 'shape' as const,
+    x: 80 + (idx % 5) * 230,
+    y: 120 + Math.floor(idx / 5) * 180,
+    w: s.defaultW,
+    h: s.defaultH,
+    text: `${s.label} Node`,
+    color: (['amber', 'sky', 'emerald', 'rose', 'violet', 'slate'] as const)[idx % 6],
+    shape: s.id,
+  }));
+
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      {
+        id: 'sec-1',
+        type: 'section',
+        x: 40,
+        y: 60,
+        w: 1240,
+        h: 480,
+        text: 'Core Architecture',
+        color: 'sky',
+      },
+      ...shapeNodes,
+      {
+        id: 'sticky-1',
+        type: 'sticky',
+        x: 80,
+        y: 580,
+        w: 220,
+        h: 140,
+        text: 'Check latency budget -> keep under 50ms\nVerify failover.',
+        color: 'amber',
+      },
+      {
+        id: 'text-1',
+        type: 'text',
+        x: 340,
+        y: 590,
+        w: 260,
+        h: 60,
+        text: 'Production Traffic Flow — Region A',
+        color: 'slate',
+      },
+      {
+        id: 'mermaid-1',
+        type: 'mermaid',
+        x: 640,
+        y: 560,
+        w: 320,
+        h: 200,
+        text: 'flowchart LR\n  API --> Queue\n  Queue --> Worker',
+        color: 'violet',
+      },
+    ],
+    connectors: [
+      {
+        id: 'c-1',
+        fromId: 'shape-rect',
+        toId: 'shape-database',
+        label: 'SQL Write',
+        color: 'sky',
+        direction: 'forward',
+        fromAnchor: 'right',
+        toAnchor: 'left',
+      },
+      {
+        id: 'c-2',
+        fromId: 'shape-cloud',
+        toId: 'shape-hexagon',
+        label: 'gRPC Sync',
+        color: 'emerald',
+        direction: 'both',
+      },
+      {
+        id: 'c-3',
+        fromId: 'shape-pill',
+        toId: '',
+        toPoint: { x: 1120, y: 650 },
+        color: 'rose',
+        direction: 'backward',
+      },
+      {
+        id: 'c-4',
+        fromId: 'shape-diamond',
+        toId: 'shape-circle',
+        color: 'slate',
+        direction: 'none',
+      },
+    ],
+    strokes: [
+      {
+        id: 'st-1',
+        color: 'rose',
+        width: 3,
+        points: [
+          [90, 740],
+          [140, 760],
+          [210, 735],
+        ],
+      },
+    ],
+  };
+
+  const pdfBytes = buildBoardPdfBytes(board, {
+    title: 'System Architecture Diagram',
+    theme: 'light',
+    exportedAt: '2026-12-15',
+  });
+
+  assertValidPdfStructure(pdfBytes);
+
+  const text = new TextDecoder('latin1').decode(pdfBytes);
+  assert.ok(text.includes('(System Architecture Diagram) Tj'), 'PDF should include board title');
+  assert.ok(text.includes('(Core Architecture) Tj'), 'PDF should include section title');
+  assert.ok(text.includes('(Database Node) Tj'), 'PDF should include database shape label');
+  assert.ok(text.includes('(SQL Write) Tj'), 'PDF should include connector label');
+  assert.ok(text.includes('(gRPC Sync) Tj'), 'PDF should include bidirectional connector label');
+  assert.ok(text.includes('(Mermaid * Flowchart) Tj'), 'PDF should include Mermaid header fallback');
+});
+
+test('buildBoardPdfBytes embeds JPEG XObject cleanly for rendered Mermaid snapshots and supports empty boards', () => {
+  const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xd9]);
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      {
+        id: 'm-snap',
+        type: 'mermaid',
+        x: 20,
+        y: 20,
+        w: 360,
+        h: 240,
+        text: 'sequenceDiagram\n  A->>B: Ping',
+        color: 'sky',
+      },
+    ],
+    connectors: [],
+    strokes: [],
+  };
+
+  const withImg = buildBoardPdfBytes(board, {
+    title: 'Sequence Snap',
+    mermaidImages: {
+      'm-snap': { bytes: fakeJpeg, width: 320, height: 200 },
+    },
+  });
+  assertValidPdfStructure(withImg);
+  const latin1 = new TextDecoder('latin1').decode(withImg);
+  assert.ok(latin1.includes('/Subtype /Image'), 'PDF should embed Mermaid JPEG XObject');
+  assert.ok(latin1.includes('/Im0 Do'), 'Content stream should draw /Im0 XObject');
+
+  // Empty board still produces a valid PDF with notice
+  const emptyPdf = buildBoardPdfBytes(parseBoardJsonForExport('{}'), { title: 'Blank Board' });
+  assertValidPdfStructure(emptyPdf);
+  assert.ok(new TextDecoder('latin1').decode(emptyPdf).includes('(Empty diagram board) Tj'));
+});
+
+test('sanitizePdfFilename, sanitizePdfText, and computeBoardExportBounds handle edge cases', () => {
+  assert.equal(sanitizePdfFilename('System/Arch: v2.board.json'), 'System-Arch- v2.pdf');
+  assert.equal(sanitizePdfFilename('   '), 'diagram-note.pdf');
+  assert.equal(sanitizePdfFilename('Flow.pdf'), 'Flow.pdf');
+
+  assert.equal(sanitizePdfText('A → B — “fast” …'), 'A -> B -- "fast" ...');
+
+  const emptyBounds = computeBoardExportBounds({ nodes: [], connectors: [], strokes: [] });
+  assert.equal(emptyBounds.isEmpty, true);
+  assert.ok(emptyBounds.width > 0 && emptyBounds.height > 0);
+});

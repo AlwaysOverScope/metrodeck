@@ -899,6 +899,29 @@ async fn maybe_accept_claude_yolo_dialog(
 /// to mount if newly created, deliver `prompt` cleanly (bracketed paste for multiline), and
 /// press `Enter` (with automatic verification retry so pasted prompts never sit unsent).
 /// Serialized per-agent so rapid queued prompts never interleave text and `Enter` keystrokes.
+/// Stand-in caption for an image sent to AGY with nothing written alongside it.
+///
+/// A statement rather than an instruction: the reader attached an image and said nothing, so
+/// inventing "describe this" would put words in their mouth and steer a reply they did not ask
+/// for. This says only what is true, and leaves the agent to read the image in the context of
+/// whatever came before.
+pub(crate) const AGY_IMAGE_ONLY_CAPTION: &str = "Image attached.";
+
+/// The caption actually sent alongside an image.
+///
+/// AGY will not submit a message that is only an image — the paste lands, Enter does nothing, and
+/// the prompt sits in the composer looking sent. Claude and Codex accept one on its own, so they
+/// are left exactly as they were rather than having a caption invented for them.
+pub(crate) fn effective_image_caption(runtime: &AgentRuntime, caption: &str) -> String {
+    if !caption.trim().is_empty() {
+        return caption.to_string();
+    }
+    if matches!(runtime, AgentRuntime::Agy) {
+        return AGY_IMAGE_ONLY_CAPTION.to_string();
+    }
+    String::new()
+}
+
 pub async fn send_prompt_to_tmux(
     state: &AppState,
     agent_id: &str,
@@ -1024,7 +1047,8 @@ pub async fn send_prompt_to_tmux(
     let before = capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
         .await
         .unwrap_or_default();
-    let (image_paths, caption) = split_attached_images(prompt);
+    let (image_paths, raw_caption) = split_attached_images(prompt);
+    let caption = effective_image_caption(&runtime, &raw_caption);
 
     let was_pasted = if !image_paths.is_empty()
         && matches!(runtime, AgentRuntime::Agy | AgentRuntime::Claude)
@@ -6903,5 +6927,81 @@ mod background_job_root_tests {
         // An idle ACP session: the agent and its MCP child, nothing else. The pill must not show.
         let procs = vec![(106385, AGENT, "/path/ae-daemon --mcp".into())];
         assert!(select_background_job_pids(&procs).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod image_caption_tests {
+    use super::{effective_image_caption, AGY_IMAGE_ONLY_CAPTION};
+    use metrodeck_protocol::AgentRuntime;
+
+    /// AGY will not submit a message that is only an image.
+    ///
+    /// The paste lands, Enter does nothing, and the prompt sits in the composer looking sent —
+    /// the same silent non-delivery shape as a prompt typed into a dead shell. Claude and Codex
+    /// accept an image on its own, so nothing is invented for them.
+    #[test]
+    fn an_image_sent_to_agy_with_no_caption_gets_one() {
+        assert_eq!(
+            effective_image_caption(&AgentRuntime::Agy, ""),
+            AGY_IMAGE_ONLY_CAPTION
+        );
+    }
+
+    #[test]
+    fn a_whitespace_caption_counts_as_none() {
+        // A stray newline from the composer must not pass for text AGY will accept.
+        for raw in ["   ", "\n", "\t", " \n "] {
+            assert_eq!(
+                effective_image_caption(&AgentRuntime::Agy, raw),
+                AGY_IMAGE_ONLY_CAPTION,
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_caption_is_never_replaced() {
+        // The whole point is to supply what is missing, never to edit what was written.
+        let written = "what is wrong with this screenshot?";
+        for runtime in [AgentRuntime::Agy, AgentRuntime::Claude, AgentRuntime::Codex] {
+            assert_eq!(effective_image_caption(&runtime, written), written, "{runtime:?}");
+        }
+    }
+
+    #[test]
+    fn a_caption_keeps_its_own_leading_whitespace() {
+        // Trimming decides whether a caption exists; it must not rewrite one that does, or a
+        // pasted code block would come out reflowed.
+        let written = "  indented line\n    more";
+        assert_eq!(effective_image_caption(&AgentRuntime::Agy, written), written);
+    }
+
+    #[test]
+    fn runtimes_that_accept_a_bare_image_are_left_alone() {
+        // Claude turns a pasted path into `[Image #1]` on its own, and the Codex branch builds its
+        // own payload. Inventing a caption for either would put words in the reader's mouth for
+        // no reason.
+        for runtime in [AgentRuntime::Claude, AgentRuntime::Codex] {
+            assert_eq!(effective_image_caption(&runtime, ""), "", "{runtime:?}");
+        }
+        assert_eq!(
+            effective_image_caption(&AgentRuntime::Custom("shell".into()), ""),
+            ""
+        );
+    }
+
+    #[test]
+    fn the_stand_in_states_rather_than_instructs() {
+        // The reader attached an image and said nothing. "Describe this" would steer a reply they
+        // never asked for; this says only what is true and leaves the reading to the agent.
+        let lower = AGY_IMAGE_ONLY_CAPTION.to_ascii_lowercase();
+        assert!(!lower.is_empty(), "AGY needs some text or nothing submits");
+        for instruction in ["describe", "explain", "what is", "analyze", "analyse", "tell me"] {
+            assert!(
+                !lower.contains(instruction),
+                "stand-in caption instructs the agent: {AGY_IMAGE_ONLY_CAPTION:?}"
+            );
+        }
     }
 }
