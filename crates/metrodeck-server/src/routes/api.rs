@@ -1180,16 +1180,53 @@ pub async fn list_agents(
         .store
         .list_agent_sessions()
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Everything this daemon stores is its own; anything fetched from a peer is not.
+    let mut federated: std::collections::HashSet<String> = std::collections::HashSet::new();
     if !q.local_only.unwrap_or(false) {
         let mut seen: std::collections::HashSet<String> =
             agents.iter().map(|a| a.entity_id.clone()).collect();
         for remote in crate::peer_federation::fetch_federated_agents(&state).await {
             if seen.insert(remote.entity_id.clone()) {
+                federated.insert(remote.entity_id.clone());
                 agents.push(remote);
             }
         }
     }
-    Ok(Json(json!({ "agents": agents })))
+
+    // Say which daemon owns each session.
+    //
+    // This list merges peers' sessions with this daemon's into one array, and until now the two
+    // were indistinguishable — a session running on another machine arrived looking exactly like a
+    // local one. Acting on it then means driving a tmux session that does not exist here.
+    //
+    // Added as extra fields rather than a reshaped array so existing readers are unaffected.
+    let self_infra = crate::self_host::self_infra_id(&state);
+    let annotated: Vec<Value> = agents
+        .into_iter()
+        .map(|a| {
+            let is_remote = federated.contains(&a.entity_id)
+                || match (a.infra_id.as_deref(), self_infra.as_deref()) {
+                    // A session naming an infra that is not us belongs to that machine.
+                    (Some(theirs), Some(mine)) => theirs != mine,
+                    // No infra recorded: it is this daemon's by default, which is what
+                    // `backfill_local_default_sessions` already assumes.
+                    (None, _) => false,
+                    // We cannot identify ourselves, so we cannot call anything remote.
+                    (Some(_), None) => false,
+                };
+            let owning_daemon = a
+                .infra_id
+                .clone()
+                .unwrap_or_else(|| self_infra.clone().unwrap_or_else(|| a.host_id.clone()));
+            let mut v = serde_json::to_value(&a).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("is_remote".into(), json!(is_remote));
+                obj.insert("owning_daemon".into(), json!(owning_daemon));
+            }
+            v
+        })
+        .collect();
+    Ok(Json(json!({ "agents": annotated })))
 }
 
 #[derive(Debug, Deserialize, serde::Serialize)]
