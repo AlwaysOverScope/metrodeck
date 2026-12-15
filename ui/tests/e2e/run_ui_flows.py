@@ -3141,6 +3141,35 @@ def test_34_diagram_note_export_to_pdf(page: Page, h: FlowHarness) -> None:
     assert ctx_path is not None
     assert Path(ctx_path).read_bytes().startswith(b"%PDF-1.4\n")
 
+    # 5. Export via top-right canvas PNG button -> downloads valid 2x HiDPI ArchitectureDiagram.png
+    export_png_btn = stage.get_by_test_id("board-export-png-btn")
+    expect(export_png_btn).to_be_visible(timeout=5_000)
+    with page.expect_download(timeout=10_000) as png_dl_info:
+        export_png_btn.click()
+    png_dl = png_dl_info.value
+    assert png_dl.suggested_filename == "ArchitectureDiagram.png", (
+        f"Expected ArchitectureDiagram.png, got {png_dl.suggested_filename}"
+    )
+    png_path = png_dl.path()
+    assert png_path is not None
+    raw_png = Path(png_path).read_bytes()
+    assert raw_png.startswith(b"\x89PNG\r\n\x1a\n"), f"Invalid PNG header: {raw_png[:16]!r}"
+    assert len(raw_png) > 1000, f"PNG unexpectedly small: {len(raw_png)} bytes"
+    png_w = int.from_bytes(raw_png[16:20], "big")
+    png_h = int.from_bytes(raw_png[20:24], "big")
+    assert png_w > 200 and png_h > 100, f"Unexpected PNG dimensions: {png_w}x{png_h}"
+
+    # 6. Also verify blank-canvas right-click "Export as PNG" triggers a valid PNG download
+    page.mouse.click(stage_box["x"] + 120, stage_box["y"] + 420, button="right")
+    expect(ctx).to_be_visible(timeout=5_000)
+    with page.expect_download(timeout=10_000) as ctx_png_dl_info:
+        ctx.get_by_test_id("board-ctx-export-png").click()
+    ctx_png_dl = ctx_png_dl_info.value
+    assert ctx_png_dl.suggested_filename == "ArchitectureDiagram.png"
+    ctx_png_path = ctx_png_dl.path()
+    assert ctx_png_path is not None
+    assert Path(ctx_png_path).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
     h.assert_no_runtime_errors("diagram_note_export_to_pdf")
 
 
