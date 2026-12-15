@@ -496,11 +496,70 @@ async fn send_peer_request(
     unreachable!()
 }
 
-/// Discover all currently reachable peer `ae-daemon` nodes from `managed_infras` (15s cached).
+/// Discover all currently reachable peer `ae-daemon` nodes from `managed_infras` (20s positive / 25s negative cached).
+const PEER_PROBE_POSITIVE_TTL: Duration = Duration::from_secs(20);
+const PEER_PROBE_NEGATIVE_TTL: Duration = Duration::from_secs(25);
+const FEDERATED_SWR_FRESH: Duration = Duration::from_secs(5);
+const FEDERATED_SWR_STALE: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwrDecision {
+    ServeCached,
+    ServeCachedAndRefresh,
+    FetchSync,
+}
+
+pub(crate) fn decide_swr(
+    last_fetched: Option<Instant>,
+    in_flight: bool,
+    now: Instant,
+    fresh_ttl: Duration,
+    stale_ttl: Duration,
+) -> SwrDecision {
+    let Some(at) = last_fetched else {
+        return SwrDecision::FetchSync;
+    };
+    let age = now.saturating_duration_since(at);
+    if age < fresh_ttl {
+        SwrDecision::ServeCached
+    } else if age < stale_ttl {
+        if in_flight {
+            SwrDecision::ServeCached
+        } else {
+            SwrDecision::ServeCachedAndRefresh
+        }
+    } else {
+        SwrDecision::FetchSync
+    }
+}
+
+fn infra_probe_cache_key(inf: &ManagedInfraSpec) -> String {
+    let mut urls: Vec<&str> = Vec::with_capacity(1 + inf.endpoints.len());
+    urls.push(inf.endpoint.trim());
+    for ep in &inf.endpoints {
+        urls.push(ep.url.trim());
+    }
+    format!("{}|{}", inf.id, urls.join(","))
+}
+
+fn peer_scope_key(state: &AppState) -> (String, HashSet<String>) {
+    let infras = state.store.list_managed_infras().unwrap_or_default();
+    let mut known_infras = HashSet::with_capacity(infras.len());
+    let mut peer_keys: Vec<String> = Vec::new();
+    for inf in infras {
+        known_infras.insert(inf.id.clone());
+        if !crate::infra_registry::is_self_machine_infra(state, &inf) {
+            peer_keys.push(infra_probe_cache_key(&inf));
+        }
+    }
+    peer_keys.sort();
+    (peer_keys.join(";"), known_infras)
+}
+
 pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
     let infras = state.store.list_managed_infras().unwrap_or_default();
     let now = Instant::now();
-    let mut to_probe: Vec<ManagedInfraSpec> = Vec::new();
+    let mut to_probe: Vec<(String, ManagedInfraSpec)> = Vec::new();
     let mut active: Vec<PeerDaemon> = Vec::new();
 
     {
@@ -509,11 +568,12 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
             if crate::infra_registry::is_self_machine_infra(state, &inf) {
                 continue;
             }
-            if let Some(entry) = cache.get(&inf.id) {
+            let key = infra_probe_cache_key(&inf);
+            if let Some(entry) = cache.get(&key) {
                 let ttl = if entry.peer.is_some() {
-                    Duration::from_secs(15)
+                    PEER_PROBE_POSITIVE_TTL
                 } else {
-                    Duration::from_secs(4)
+                    PEER_PROBE_NEGATIVE_TTL
                 };
                 if now.saturating_duration_since(entry.checked_at) < ttl {
                     if let Some(ref p) = entry.peer {
@@ -522,24 +582,23 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
                     continue;
                 }
             }
-            to_probe.push(inf);
+            to_probe.push((key, inf));
         }
     }
 
     if !to_probe.is_empty() {
-        let futs = to_probe.into_iter().map(|inf| async move {
-            let id = inf.id.clone();
+        let futs = to_probe.into_iter().map(|(key, inf)| async move {
             let peer = probe_peer_daemon(&inf).await;
-            (id, peer)
+            (key, peer)
         });
         let probed = futures_util::future::join_all(futs).await;
         let checked_at = Instant::now();
         let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
-        for (id, peer) in probed {
+        for (key, peer) in probed {
             if let Some(ref p) = peer {
                 active.push(p.clone());
             }
-            cache.insert(id, CachedPeerEntry { checked_at, peer });
+            cache.insert(key, CachedPeerEntry { checked_at, peer });
         }
     }
 
@@ -601,20 +660,122 @@ fn merge_with_last_known<T: Clone>(
     out
 }
 
+struct SwrSlot<T> {
+    last_fetched: Instant,
+    in_flight: bool,
+    items: Vec<T>,
+}
+
+fn federated_agents_swr() -> &'static Mutex<HashMap<String, SwrSlot<AgentSessionSpec>>> {
+    static SWR: OnceLock<Mutex<HashMap<String, SwrSlot<AgentSessionSpec>>>> = OnceLock::new();
+    SWR.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn federated_approvals_swr() -> &'static Mutex<HashMap<String, SwrSlot<ApprovalItem>>> {
+    static SWR: OnceLock<Mutex<HashMap<String, SwrSlot<ApprovalItem>>>> = OnceLock::new();
+    SWR.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn federated_clawtree_swr() -> &'static Mutex<HashMap<String, SwrSlot<ClawtreeSession>>> {
+    static SWR: OnceLock<Mutex<HashMap<String, SwrSlot<ClawtreeSession>>>> = OnceLock::new();
+    SWR.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Fetch live agent sessions from all reachable peer daemons and register their routes.
-/// Peers that briefly stop answering keep their last-known sessions for
-/// [`FEDERATED_AGENTS_GRACE`] (see [`merge_with_last_known`]).
+/// Uses stale-while-revalidate so repeated `/api/v1/agents` refreshes return immediately (<1ms)
+/// while refreshing peer state in the background, and retains last-known sessions for
+/// [`FEDERATED_AGENTS_GRACE`] across brief sleep/network blips.
 pub async fn fetch_federated_agents(state: &AppState) -> Vec<AgentSessionSpec> {
-    let known_infras: HashSet<String> = state
-        .store
-        .list_managed_infras()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|i| i.id)
-        .collect();
+    let (scope_key, known_infras) = peer_scope_key(state);
+    if scope_key.is_empty() {
+        return Vec::new();
+    }
+
+    let now = Instant::now();
+    let cached_hit = {
+        let mut swr = federated_agents_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let decision = match swr.get(&scope_key) {
+            Some(slot) => decide_swr(
+                Some(slot.last_fetched),
+                slot.in_flight,
+                now,
+                FEDERATED_SWR_FRESH,
+                FEDERATED_SWR_STALE,
+            ),
+            None => SwrDecision::FetchSync,
+        };
+        match decision {
+            SwrDecision::ServeCached => swr.get(&scope_key).map(|s| (s.items.clone(), false)),
+            SwrDecision::ServeCachedAndRefresh => {
+                if let Some(slot) = swr.get_mut(&scope_key) {
+                    slot.in_flight = true;
+                    Some((slot.items.clone(), true))
+                } else {
+                    None
+                }
+            }
+            SwrDecision::FetchSync => None,
+        }
+    };
+
+    if let Some((items, should_refresh)) = cached_hit {
+        if should_refresh {
+            let state_bg = state.clone();
+            let scope_bg = scope_key;
+            let known_bg = known_infras;
+            tokio::spawn(async move {
+                let updated = fetch_federated_agents_now(&state_bg, &known_bg).await;
+                let mut swr = federated_agents_swr()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                swr.insert(
+                    scope_bg,
+                    SwrSlot {
+                        last_fetched: Instant::now(),
+                        in_flight: false,
+                        items: updated,
+                    },
+                );
+            });
+        }
+        return items;
+    }
+
+    let items = fetch_federated_agents_now(state, &known_infras).await;
+    let mut swr = federated_agents_swr()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if swr.len() >= 16 && !swr.contains_key(&scope_key) {
+        swr.clear();
+    }
+    swr.insert(
+        scope_key,
+        SwrSlot {
+            last_fetched: Instant::now(),
+            in_flight: false,
+            items: items.clone(),
+        },
+    );
+    items
+}
+
+async fn fetch_federated_agents_now(
+    state: &AppState,
+    known_infras: &HashSet<String>,
+) -> Vec<AgentSessionSpec> {
     let fresh = fetch_federated_agents_fresh(state).await;
-    let mut cache = federated_agents_cache().lock().unwrap_or_else(|e| e.into_inner());
-    merge_with_last_known(fresh, &mut cache, Instant::now(), FEDERATED_AGENTS_GRACE, &known_infras)
+    let mut cache = federated_agents_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    merge_with_last_known(
+        fresh,
+        &mut cache,
+        Instant::now(),
+        FEDERATED_AGENTS_GRACE,
+        known_infras,
+    )
 }
 
 /// One round of live answers, per infra id. Peers that didn't answer are absent.
@@ -679,6 +840,81 @@ fn federated_approvals_fallback_cache(
 /// (never when a peer responds cleanly with `[]`), so flaky links don't cause question cards
 /// to disappear and reappear on sync.
 pub async fn fetch_federated_approvals(state: &AppState, pending_only: bool) -> Vec<ApprovalItem> {
+    let (base_scope, _) = peer_scope_key(state);
+    if base_scope.is_empty() {
+        return Vec::new();
+    }
+    let scope_key = format!("{base_scope}::pending={pending_only}");
+    let now = Instant::now();
+    let cached_hit = {
+        let mut swr = federated_approvals_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let decision = match swr.get(&scope_key) {
+            Some(slot) => decide_swr(
+                Some(slot.last_fetched),
+                slot.in_flight,
+                now,
+                FEDERATED_SWR_FRESH,
+                FEDERATED_SWR_STALE,
+            ),
+            None => SwrDecision::FetchSync,
+        };
+        match decision {
+            SwrDecision::ServeCached => swr.get(&scope_key).map(|s| (s.items.clone(), false)),
+            SwrDecision::ServeCachedAndRefresh => {
+                if let Some(slot) = swr.get_mut(&scope_key) {
+                    slot.in_flight = true;
+                    Some((slot.items.clone(), true))
+                } else {
+                    None
+                }
+            }
+            SwrDecision::FetchSync => None,
+        }
+    };
+
+    if let Some((items, should_refresh)) = cached_hit {
+        if should_refresh {
+            let state_bg = state.clone();
+            let scope_bg = scope_key;
+            tokio::spawn(async move {
+                let updated = fetch_federated_approvals_now(&state_bg, pending_only).await;
+                let mut swr = federated_approvals_swr()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                swr.insert(
+                    scope_bg,
+                    SwrSlot {
+                        last_fetched: Instant::now(),
+                        in_flight: false,
+                        items: updated,
+                    },
+                );
+            });
+        }
+        return items;
+    }
+
+    let items = fetch_federated_approvals_now(state, pending_only).await;
+    let mut swr = federated_approvals_swr()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if swr.len() >= 16 && !swr.contains_key(&scope_key) {
+        swr.clear();
+    }
+    swr.insert(
+        scope_key,
+        SwrSlot {
+            last_fetched: Instant::now(),
+            in_flight: false,
+            items: items.clone(),
+        },
+    );
+    items
+}
+
+async fn fetch_federated_approvals_now(state: &AppState, pending_only: bool) -> Vec<ApprovalItem> {
     let peers = discover_peer_daemons(state).await;
     if peers.is_empty() {
         return Vec::new();
@@ -760,12 +996,87 @@ pub async fn resolve_remote_approval_peer(
     if let Some(cached) = cached_remote_approval_route(approval_id) {
         return Some(cached);
     }
-    let _ = fetch_federated_approvals(state, false).await;
+    let _ = fetch_federated_approvals_now(state, false).await;
     cached_remote_approval_route(approval_id)
 }
 
-/// Fetch live Clawtree sessions from all reachable peer daemons.
+/// Fetch live Clawtree sessions from all reachable peer daemons (SWR cached).
 pub async fn fetch_federated_clawtree_sessions(state: &AppState) -> Vec<ClawtreeSession> {
+    let (scope_key, _) = peer_scope_key(state);
+    if scope_key.is_empty() {
+        return Vec::new();
+    }
+
+    let now = Instant::now();
+    let cached_hit = {
+        let mut swr = federated_clawtree_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let decision = match swr.get(&scope_key) {
+            Some(slot) => decide_swr(
+                Some(slot.last_fetched),
+                slot.in_flight,
+                now,
+                FEDERATED_SWR_FRESH,
+                FEDERATED_SWR_STALE,
+            ),
+            None => SwrDecision::FetchSync,
+        };
+        match decision {
+            SwrDecision::ServeCached => swr.get(&scope_key).map(|s| (s.items.clone(), false)),
+            SwrDecision::ServeCachedAndRefresh => {
+                if let Some(slot) = swr.get_mut(&scope_key) {
+                    slot.in_flight = true;
+                    Some((slot.items.clone(), true))
+                } else {
+                    None
+                }
+            }
+            SwrDecision::FetchSync => None,
+        }
+    };
+
+    if let Some((items, should_refresh)) = cached_hit {
+        if should_refresh {
+            let state_bg = state.clone();
+            let scope_bg = scope_key;
+            tokio::spawn(async move {
+                let updated = fetch_federated_clawtree_sessions_now(&state_bg).await;
+                let mut swr = federated_clawtree_swr()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                swr.insert(
+                    scope_bg,
+                    SwrSlot {
+                        last_fetched: Instant::now(),
+                        in_flight: false,
+                        items: updated,
+                    },
+                );
+            });
+        }
+        return items;
+    }
+
+    let items = fetch_federated_clawtree_sessions_now(state).await;
+    let mut swr = federated_clawtree_swr()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if swr.len() >= 16 && !swr.contains_key(&scope_key) {
+        swr.clear();
+    }
+    swr.insert(
+        scope_key,
+        SwrSlot {
+            last_fetched: Instant::now(),
+            in_flight: false,
+            items: items.clone(),
+        },
+    );
+    items
+}
+
+async fn fetch_federated_clawtree_sessions_now(state: &AppState) -> Vec<ClawtreeSession> {
     let peers = discover_peer_daemons(state).await;
     if peers.is_empty() {
         return Vec::new();
@@ -827,8 +1138,16 @@ pub async fn resolve_remote_agent_peer(state: &AppState, agent_id: &str) -> Opti
         let maybe_fresh = {
             let cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
             cache
-                .get(&cached.infra_id)
-                .and_then(|entry| entry.peer.clone())
+                .values()
+                .filter_map(|entry| {
+                    entry
+                        .peer
+                        .as_ref()
+                        .filter(|p| p.infra_id == cached.infra_id)
+                        .map(|p| (entry.checked_at, p))
+                })
+                .max_by_key(|(checked_at, _)| *checked_at)
+                .map(|(_, p)| p.clone())
         };
         if let Some(fresh) = maybe_fresh {
             if fresh.base_url != cached.base_url || fresh.auth_mode != cached.auth_mode {
@@ -838,7 +1157,8 @@ pub async fn resolve_remote_agent_peer(state: &AppState, agent_id: &str) -> Opti
         }
         return Some(cached);
     }
-    let _ = fetch_federated_agents(state).await;
+    let (_, known_infras) = peer_scope_key(state);
+    let _ = fetch_federated_agents_now(state, &known_infras).await;
     cached_remote_session_route(agent_id)
 }
 
@@ -1249,5 +1569,39 @@ mod tests {
         let mut cache2: HashMap<String, (Instant, Vec<&str>)> = HashMap::new();
         merge_with_last_known(HashMap::from([("gone".to_string(), vec!["g1"])]), &mut cache2, t0, grace, &known);
         assert!(merge_with_last_known(HashMap::new(), &mut cache2, t0, grace, &known).is_empty());
+    }
+
+    #[test]
+    fn swr_decision_returns_cached_triggers_bg_refresh_and_fetches_sync_on_expiry() {
+        let t0 = Instant::now();
+        let fresh = Duration::from_secs(5);
+        let stale = Duration::from_secs(60);
+
+        // Cold cache must fetch synchronously.
+        assert_eq!(decide_swr(None, false, t0, fresh, stale), SwrDecision::FetchSync);
+
+        // Fresh window serves cached immediately without spawning background work.
+        assert_eq!(
+            decide_swr(Some(t0), false, t0 + Duration::from_secs(2), fresh, stale),
+            SwrDecision::ServeCached
+        );
+
+        // Stale window serves cached immediately AND kicks off one background refresh.
+        assert_eq!(
+            decide_swr(Some(t0), false, t0 + Duration::from_secs(10), fresh, stale),
+            SwrDecision::ServeCachedAndRefresh
+        );
+
+        // While a refresh is already in flight, concurrent callers serve cached without duplicating.
+        assert_eq!(
+            decide_swr(Some(t0), true, t0 + Duration::from_secs(12), fresh, stale),
+            SwrDecision::ServeCached
+        );
+
+        // Past stale TTL, fall back to synchronous fetch.
+        assert_eq!(
+            decide_swr(Some(t0), false, t0 + Duration::from_secs(61), fresh, stale),
+            SwrDecision::FetchSync
+        );
     }
 }

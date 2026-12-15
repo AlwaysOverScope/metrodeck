@@ -33,65 +33,313 @@ pub struct TranscriptQuery {
     pub before_index: Option<usize>,
 }
 
+const MAX_CACHED_TRANSCRIPTS: usize = 24;
+const HEAD_FINGERPRINT_LEN: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TranscriptCacheKind {
+    Agy { agent_id: String },
+    Claude,
+    Codex { agent_id: String },
+}
+
 struct CachedParsedTranscript {
+    kind: TranscriptCacheKind,
     len: u64,
     mtime: SystemTime,
-    messages: Arc<Vec<TranscriptMessage>>,
+    /// Byte offset up to (and including) the last `\n` committed into `base_messages`.
+    parsed_bytes: u64,
+    /// First up to `HEAD_FINGERPRINT_LEN` bytes of the file so truncation/replacement is detected.
+    head_fingerprint: Vec<u8>,
+    /// Next 0-based line index for Claude JSONL IDs (`claude-{idx}`).
+    next_line_idx: usize,
+    /// Committed messages parsed from `0..parsed_bytes` (excludes Claude's trailing `live_queue`).
+    base_messages: Vec<TranscriptMessage>,
+    /// Claude pending `queue-operation` entries at `parsed_bytes`.
+    claude_live_queue: Vec<(usize, String, Option<String>)>,
+    /// Materialized full message vector (including any trailing partial line + `claude_live_queue`).
+    materialized: Arc<Vec<TranscriptMessage>>,
     last_hit: Instant,
 }
 
-fn parsed_transcript_cache() -> &'static Mutex<HashMap<PathBuf, CachedParsedTranscript>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedParsedTranscript>>> = OnceLock::new();
+struct TranscriptCacheSlot {
+    entry: Arc<Mutex<Option<CachedParsedTranscript>>>,
+    last_touched: Instant,
+}
+
+fn parsed_transcript_cache() -> &'static Mutex<HashMap<PathBuf, TranscriptCacheSlot>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, TranscriptCacheSlot>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn read_cached_or_parse<F>(path: &Path, parser: F) -> Result<Vec<TranscriptMessage>, String>
-where
-    F: FnOnce(&Path) -> Result<Vec<TranscriptMessage>, String>,
-{
-    let meta = std::fs::metadata(path).ok();
-    let key_sig = meta
-        .as_ref()
-        .map(|m| (m.len(), m.modified().unwrap_or(UNIX_EPOCH)));
+fn transcript_slot_for(path: &Path) -> Arc<Mutex<Option<CachedParsedTranscript>>> {
+    let mut guard = parsed_transcript_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(slot) = guard.get_mut(path) {
+        slot.last_touched = now;
+        return Arc::clone(&slot.entry);
+    }
+    if guard.len() >= MAX_CACHED_TRANSCRIPTS {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.last_touched)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    let entry = Arc::new(Mutex::new(None));
+    guard.insert(
+        path.to_path_buf(),
+        TranscriptCacheSlot {
+            entry: Arc::clone(&entry),
+            last_touched: now,
+        },
+    );
+    entry
+}
 
-    if let Some((len, mtime)) = key_sig {
-        let mut guard = parsed_transcript_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get_mut(path) {
-            if entry.len == len && entry.mtime == mtime {
-                entry.last_hit = Instant::now();
-                return Ok((*entry.messages).clone());
+fn split_complete_lines(bytes: &[u8]) -> (&[u8], &[u8]) {
+    match bytes.iter().rposition(|&b| b == b'\n') {
+        Some(pos) => (&bytes[..=pos], &bytes[pos + 1..]),
+        None => (&[], bytes),
+    }
+}
+
+fn read_head_fingerprint(file: &mut std::fs::File, file_len: u64) -> Result<Vec<u8>, String> {
+    let take = (file_len as usize).min(HEAD_FINGERPRINT_LEN);
+    let mut buf = vec![0u8; take];
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    if take > 0 {
+        file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    }
+    Ok(buf)
+}
+
+fn materialize_claude_messages(
+    base: &[TranscriptMessage],
+    live_queue: &[(usize, String, Option<String>)],
+) -> Vec<TranscriptMessage> {
+    let mut out = Vec::with_capacity(base.len() + live_queue.len());
+    out.extend_from_slice(base);
+    for (q_idx, q_text, q_ts) in live_queue {
+        out.push(TranscriptMessage {
+            id: format!("claude-q-{q_idx}"),
+            role: "user".into(),
+            text: q_text.clone(),
+            thinking: None,
+            tool_calls: vec![],
+            model: None,
+            created_at: q_ts.clone(),
+            queued: true,
+            images: vec![],
+            command_id: None,
+        });
+    }
+    out
+}
+
+fn parse_transcript_cached_sync(
+    path: &Path,
+    kind: TranscriptCacheKind,
+) -> Result<Arc<Vec<TranscriptMessage>>, String> {
+    let slot = transcript_slot_for(path);
+    let mut entry_guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let len = meta.len();
+    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+
+    // 1. Exact cache hit (unchanged len + mtime): zero file reads, zero JSON parsing.
+    if let Some(entry) = entry_guard.as_mut() {
+        if entry.kind == kind && entry.len == len && entry.mtime == mtime {
+            entry.last_hit = Instant::now();
+            return Ok(Arc::clone(&entry.materialized));
+        }
+    }
+
+    // 2. Incremental append fast path for append-only Claude / AGY JSONL files:
+    //    seek straight to `entry.parsed_bytes` and parse ONLY newly appended bytes.
+    if matches!(
+        kind,
+        TranscriptCacheKind::Claude | TranscriptCacheKind::Agy { .. }
+    ) {
+        if let Some(entry) = entry_guard.as_mut() {
+            if entry.kind == kind && entry.parsed_bytes > 0 && len >= entry.parsed_bytes {
+                if let Ok(mut file) = std::fs::File::open(path) {
+                    if let Ok(head) = read_head_fingerprint(&mut file, len) {
+                        if head == entry.head_fingerprint {
+                            if file.seek(SeekFrom::Start(entry.parsed_bytes)).is_ok() {
+                                let delta_cap = (len - entry.parsed_bytes) as usize;
+                                let mut delta = Vec::with_capacity(delta_cap);
+                                if file.read_to_end(&mut delta).is_ok() {
+                                    let (committed, partial) = split_complete_lines(&delta);
+                                    if !committed.is_empty() {
+                                        let committed_str = String::from_utf8_lossy(committed);
+                                        match &kind {
+                                            TranscriptCacheKind::Agy { agent_id } => {
+                                                parse_agy_jsonl_lines(
+                                                    &committed_str,
+                                                    agent_id,
+                                                    &mut entry.base_messages,
+                                                );
+                                            }
+                                            TranscriptCacheKind::Claude => {
+                                                entry.next_line_idx = parse_claude_jsonl_lines(
+                                                    &committed_str,
+                                                    entry.next_line_idx,
+                                                    &mut entry.base_messages,
+                                                    &mut entry.claude_live_queue,
+                                                );
+                                            }
+                                            TranscriptCacheKind::Codex { .. } => {}
+                                        }
+                                        entry.parsed_bytes += committed.len() as u64;
+                                    }
+
+                                    let materialized_vec = if partial.is_empty() {
+                                        match &kind {
+                                            TranscriptCacheKind::Claude => {
+                                                materialize_claude_messages(
+                                                    &entry.base_messages,
+                                                    &entry.claude_live_queue,
+                                                )
+                                            }
+                                            _ => entry.base_messages.clone(),
+                                        }
+                                    } else {
+                                        let partial_str = String::from_utf8_lossy(partial);
+                                        match &kind {
+                                            TranscriptCacheKind::Agy { agent_id } => {
+                                                let mut tmp = entry.base_messages.clone();
+                                                parse_agy_jsonl_lines(&partial_str, agent_id, &mut tmp);
+                                                tmp
+                                            }
+                                            TranscriptCacheKind::Claude => {
+                                                let mut tmp_msgs = entry.base_messages.clone();
+                                                let mut tmp_queue = entry.claude_live_queue.clone();
+                                                let _ = parse_claude_jsonl_lines(
+                                                    &partial_str,
+                                                    entry.next_line_idx,
+                                                    &mut tmp_msgs,
+                                                    &mut tmp_queue,
+                                                );
+                                                materialize_claude_messages(&tmp_msgs, &tmp_queue)
+                                            }
+                                            TranscriptCacheKind::Codex { .. } => {
+                                                entry.base_messages.clone()
+                                            }
+                                        }
+                                    };
+
+                                    entry.len = len;
+                                    entry.mtime = mtime;
+                                    entry.materialized = Arc::new(materialized_vec);
+                                    entry.last_hit = Instant::now();
+                                    return Ok(Arc::clone(&entry.materialized));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    let parsed = parser(path)?;
-    if let Some((len, mtime)) = key_sig {
-        let arc_msgs = Arc::new(parsed.clone());
-        let mut guard = parsed_transcript_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 64 && !guard.contains_key(path) {
-            if let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.last_hit)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
+    // 3. Full parse fallback (cold cache, file truncated/replaced, or Codex rollout).
+    let (parsed_bytes, head_fingerprint, next_line_idx, base_messages, claude_live_queue, materialized_vec) =
+        match &kind {
+            TranscriptCacheKind::Agy { agent_id } => {
+                let raw_bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                let head = raw_bytes[..raw_bytes.len().min(HEAD_FINGERPRINT_LEN)].to_vec();
+                let (committed, partial) = split_complete_lines(&raw_bytes);
+                let mut base = Vec::new();
+                if !committed.is_empty() {
+                    parse_agy_jsonl_lines(
+                        &String::from_utf8_lossy(committed),
+                        agent_id,
+                        &mut base,
+                    );
+                }
+                let mat = if partial.is_empty() {
+                    base.clone()
+                } else {
+                    let mut tmp = base.clone();
+                    parse_agy_jsonl_lines(&String::from_utf8_lossy(partial), agent_id, &mut tmp);
+                    tmp
+                };
+                (committed.len() as u64, head, 0, base, Vec::new(), mat)
             }
-        }
-        guard.insert(
-            path.to_path_buf(),
-            CachedParsedTranscript {
-                len,
-                mtime,
-                messages: arc_msgs,
-                last_hit: Instant::now(),
-            },
-        );
-    }
-    Ok(parsed)
+            TranscriptCacheKind::Claude => {
+                let raw_bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                let head = raw_bytes[..raw_bytes.len().min(HEAD_FINGERPRINT_LEN)].to_vec();
+                let (committed, partial) = split_complete_lines(&raw_bytes);
+                let mut base = Vec::new();
+                let mut live_queue = Vec::new();
+                let next_idx = if !committed.is_empty() {
+                    parse_claude_jsonl_lines(
+                        &String::from_utf8_lossy(committed),
+                        0,
+                        &mut base,
+                        &mut live_queue,
+                    )
+                } else {
+                    0
+                };
+                let mat = if partial.is_empty() {
+                    materialize_claude_messages(&base, &live_queue)
+                } else {
+                    let mut tmp_msgs = base.clone();
+                    let mut tmp_queue = live_queue.clone();
+                    let _ = parse_claude_jsonl_lines(
+                        &String::from_utf8_lossy(partial),
+                        next_idx,
+                        &mut tmp_msgs,
+                        &mut tmp_queue,
+                    );
+                    materialize_claude_messages(&tmp_msgs, &tmp_queue)
+                };
+                (committed.len() as u64, head, next_idx, base, live_queue, mat)
+            }
+            TranscriptCacheKind::Codex { agent_id } => {
+                let msgs = parse_codex_transcript(path, agent_id)?;
+                (0, Vec::new(), 0, Vec::new(), Vec::new(), msgs)
+            }
+        };
+
+    let arc_msgs = Arc::new(materialized_vec);
+    *entry_guard = Some(CachedParsedTranscript {
+        kind,
+        len,
+        mtime,
+        parsed_bytes,
+        head_fingerprint,
+        next_line_idx,
+        base_messages,
+        claude_live_queue,
+        materialized: Arc::clone(&arc_msgs),
+        last_hit: Instant::now(),
+    });
+    Ok(arc_msgs)
+}
+
+async fn load_cached_transcript(
+    path: PathBuf,
+    runtime: AgentRuntime,
+    agent_id: String,
+) -> Result<Vec<TranscriptMessage>, String> {
+    let kind = match runtime {
+        AgentRuntime::Agy => TranscriptCacheKind::Agy { agent_id },
+        AgentRuntime::Claude => TranscriptCacheKind::Claude,
+        AgentRuntime::Codex => TranscriptCacheKind::Codex { agent_id },
+        AgentRuntime::Custom(_) => return Err("unsupported".into()),
+    };
+    let arc = tokio::task::spawn_blocking(move || parse_transcript_cached_sync(&path, kind))
+        .await
+        .map_err(|e| format!("transcript parse join error: {e}"))??;
+    Ok((*arc).clone())
 }
 
 /// Slice a chronological transcript for fast recent-first paginated loading.
@@ -662,13 +910,9 @@ pub async fn api_agent_transcript(
                 AgentRuntime::Custom(_) => None,
             };
             if let Some(path) = disk_path {
-                let parsed = match &spec.runtime {
-                    AgentRuntime::Agy => parse_agy_transcript(&path, &id),
-                    AgentRuntime::Claude => parse_claude_transcript(&path),
-                    AgentRuntime::Codex => parse_codex_transcript(&path, &id),
-                    AgentRuntime::Custom(_) => Err("unsupported".into()),
-                };
-                if let Ok(msgs) = parsed {
+                if let Ok(msgs) =
+                    load_cached_transcript(path, spec.runtime.clone(), id.clone()).await
+                {
                     disk_messages = msgs;
                 }
             }
@@ -838,7 +1082,7 @@ pub async fn api_agent_transcript(
             }
             if let Some((conv_id, path)) = found {
                 if let Ok(mut messages) =
-                    read_cached_or_parse(&path, |p| parse_agy_transcript(p, &id))
+                    load_cached_transcript(path, AgentRuntime::Agy, id.clone()).await
                 {
                     if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
                         let mut updated = spec.clone();
@@ -893,7 +1137,9 @@ pub async fn api_agent_transcript(
                 }
             }
             if let Some((conv_id, path)) = found {
-                if let Ok(mut messages) = read_cached_or_parse(&path, parse_claude_transcript) {
+                if let Ok(mut messages) =
+                    load_cached_transcript(path, AgentRuntime::Claude, id.clone()).await
+                {
                     if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
                         let mut updated = spec.clone();
                         updated.conversation_id = Some(conv_id.clone());
@@ -950,7 +1196,7 @@ pub async fn api_agent_transcript(
             }
             if let Some((conv_id, path)) = found {
                 if let Ok(mut messages) =
-                    read_cached_or_parse(&path, |p| parse_codex_transcript(p, &id))
+                    load_cached_transcript(path, AgentRuntime::Codex, id.clone()).await
                 {
                     if !messages.is_empty() {
                         if spec.conversation_id.as_deref() != Some(conv_id.as_str()) {
@@ -1732,7 +1978,11 @@ fn extract_agy_uploaded_images(raw: &str, agent_id: &str) -> Vec<String> {
 pub fn parse_agy_transcript(path: &Path, agent_id: &str) -> Result<Vec<TranscriptMessage>, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut messages: Vec<TranscriptMessage> = Vec::new();
+    parse_agy_jsonl_lines(&raw, agent_id, &mut messages);
+    Ok(messages)
+}
 
+fn parse_agy_jsonl_lines(raw: &str, agent_id: &str, messages: &mut Vec<TranscriptMessage>) {
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1820,8 +2070,6 @@ pub fn parse_agy_transcript(path: &Path, agent_id: &str) -> Result<Vec<Transcrip
             _ => {}
         }
     }
-
-    Ok(messages)
 }
 
 /// Returns `true` when a Claude Code JSONL user/attachment text payload is an internal runtime
@@ -1847,8 +2095,20 @@ pub fn parse_claude_transcript(path: &Path) -> Result<Vec<TranscriptMessage>, St
 fn parse_claude_transcript_str(raw: &str) -> Result<Vec<TranscriptMessage>, String> {
     let mut messages: Vec<TranscriptMessage> = Vec::new();
     let mut live_queue: Vec<(usize, String, Option<String>)> = Vec::new();
+    let _ = parse_claude_jsonl_lines(raw, 0, &mut messages, &mut live_queue);
+    Ok(materialize_claude_messages(&messages, &live_queue))
+}
 
-    for (idx, line) in raw.lines().enumerate() {
+fn parse_claude_jsonl_lines(
+    raw: &str,
+    start_line_idx: usize,
+    messages: &mut Vec<TranscriptMessage>,
+    live_queue: &mut Vec<(usize, String, Option<String>)>,
+) -> usize {
+    let mut next_idx = start_line_idx;
+    for (offset, line) in raw.lines().enumerate() {
+        let idx = start_line_idx + offset;
+        next_idx = idx + 1;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2090,22 +2350,7 @@ fn parse_claude_transcript_str(raw: &str) -> Result<Vec<TranscriptMessage>, Stri
         }
     }
 
-    for (q_idx, q_text, q_ts) in live_queue {
-        messages.push(TranscriptMessage {
-            id: format!("claude-q-{q_idx}"),
-            role: "user".into(),
-            text: q_text,
-            thinking: None,
-            tool_calls: vec![],
-            model: None,
-            created_at: q_ts,
-            queued: true,
-            images: vec![],
-            command_id: None,
-        });
-    }
-
-    Ok(messages)
+    next_idx
 }
 
 fn is_internal_codex_user_boilerplate(text: &str) -> bool {
@@ -4343,5 +4588,96 @@ mod overlay_wiring_tests {
         overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
 
         assert_eq!(messages.len(), 1, "the text fallback stopped recognising an echo");
+    }
+
+    #[test]
+    fn incremental_claude_transcript_cache_appends_and_handles_partial_and_truncation() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("ae-inc-claude-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sess.jsonl");
+
+        let line1 = r#"{"type":"user","timestamp":"2026-12-15T00:00:01Z","message":{"content":"hello world"}}"#;
+        let line2 = r#"{"type":"assistant","timestamp":"2026-12-15T00:00:02Z","message":{"model":"claude-sonnet","content":[{"type":"text","text":"hi there"}]}}"#;
+        std::fs::write(&path, format!("{line1}\n{line2}\n")).unwrap();
+
+        let first = parse_transcript_cached_sync(&path, TranscriptCacheKind::Claude).unwrap();
+        let full1 = parse_claude_transcript(&path).unwrap();
+        assert_eq!(first.len(), full1.len());
+        assert_eq!(first[0].id, full1[0].id);
+        assert_eq!(first[1].text, "hi there");
+
+        // Append queued op + delivered user + assistant (no trailing newline yet on last line)
+        let line3 = r#"{"type":"queue-operation","operation":"enqueue","content":"next step","timestamp":"2026-12-15T00:00:03Z"}"#;
+        let line4 = r#"{"type":"user","timestamp":"2026-12-15T00:00:04Z","message":{"content":"next step"}}"#;
+        let line5 = r#"{"type":"assistant","timestamp":"2026-12-15T00:00:05Z","message":{"content":[{"type":"text","text":"all done"}]}}"#;
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            write!(f, "{line3}\n{line4}\n{line5}").unwrap();
+        }
+        let second = parse_transcript_cached_sync(&path, TranscriptCacheKind::Claude).unwrap();
+        let full2 = parse_claude_transcript(&path).unwrap();
+        assert_eq!(
+            second.iter().map(|m| (&m.id, &m.role, &m.text, m.queued)).collect::<Vec<_>>(),
+            full2.iter().map(|m| (&m.id, &m.role, &m.text, m.queued)).collect::<Vec<_>>(),
+            "incremental append with trailing partial line must match full parse identically"
+        );
+
+        // Finish line5 with newline + append a 6th line
+        let line6 = r#"{"type":"user","timestamp":"2026-12-15T00:00:06Z","message":{"content":"thanks"}}"#;
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "\n{line6}").unwrap();
+        }
+        let third = parse_transcript_cached_sync(&path, TranscriptCacheKind::Claude).unwrap();
+        let full3 = parse_claude_transcript(&path).unwrap();
+        assert_eq!(
+            third.iter().map(|m| (&m.id, &m.role, &m.text, m.queued)).collect::<Vec<_>>(),
+            full3.iter().map(|m| (&m.id, &m.role, &m.text, m.queued)).collect::<Vec<_>>(),
+            "subsequent incremental append after partial line must match full parse identically"
+        );
+
+        // Truncate and rewrite with brand-new content: cache must detect prefix change & re-parse
+        let fresh_line = r#"{"type":"user","timestamp":"2026-12-15T00:01:00Z","message":{"content":"brand new file"}}"#;
+        std::fs::write(&path, format!("{fresh_line}\n")).unwrap();
+        let fourth = parse_transcript_cached_sync(&path, TranscriptCacheKind::Claude).unwrap();
+        assert_eq!(fourth.len(), 1);
+        assert_eq!(fourth[0].text, "brand new file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_agy_transcript_cache_appends_cleanly() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("ae-inc-agy-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript_full.jsonl");
+
+        let line1 = r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>start</USER_REQUEST>"}"#;
+        std::fs::write(&path, format!("{line1}\n")).unwrap();
+
+        let kind = TranscriptCacheKind::Agy {
+            agent_id: "agt-test".into(),
+        };
+        let first = parse_transcript_cached_sync(&path, kind.clone()).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].text, "start");
+
+        let line2 = r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"working on it"}"#;
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{line2}").unwrap();
+        }
+        let second = parse_transcript_cached_sync(&path, kind).unwrap();
+        let full = parse_agy_transcript(&path, "agt-test").unwrap();
+        assert_eq!(
+            second.iter().map(|m| (&m.id, &m.role, &m.text)).collect::<Vec<_>>(),
+            full.iter().map(|m| (&m.id, &m.role, &m.text)).collect::<Vec<_>>()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
