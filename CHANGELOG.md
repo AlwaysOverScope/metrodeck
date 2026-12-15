@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.2.38] - 2026-12-15
+
+### Performance
+
+- **transcript, ui**: Added tail-first cold open, startup transcript pre-warming, JSONL pre-filtering, parallel tmux reconciliation, and capped tool argument payloads (#216).
+
+### Fixes
+
+- **tmux, sync, ui**: Exited tmux copy-mode before sending prompts so input is never swallowed, fixed draft false positives, coalesced sync pings, and fast-dispatched commands (#218).
+
 ## [v0.2.37] - 2026-12-15
 
 ### Features
