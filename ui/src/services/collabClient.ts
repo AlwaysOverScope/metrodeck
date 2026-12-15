@@ -241,6 +241,7 @@ export class RealtimeCollabClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private roomRefCounts = new Map<string, number>();
+  private confirmedRooms = new Set<string>();
   private openedOnce = false;
   private consecutiveQuickFails = 0;
   private consecutiveAuthFails = 0;
@@ -365,6 +366,7 @@ export class RealtimeCollabClient {
       this.consecutiveQuickFails = 0;
       this.consecutiveAuthFails = 0;
       this.rejoinAttemptsThisSocket = 0;
+      this.confirmedRooms.clear();
     }
 
     if (
@@ -485,6 +487,7 @@ export class RealtimeCollabClient {
       const cur = this.roomRefCounts.get(clean) ?? 0;
       if (cur <= 1) {
         this.roomRefCounts.delete(clean);
+        this.confirmedRooms.delete(clean);
         this.send({ type: 'leave', room_id: clean });
       } else {
         this.roomRefCounts.set(clean, cur - 1);
@@ -634,6 +637,7 @@ export class RealtimeCollabClient {
     const sock = this.ws;
     this.ws = null;
     this.activeTargetKey = null;
+    this.confirmedRooms.clear();
     if (sock) {
       sock.onopen = null;
       sock.onmessage = null;
@@ -697,6 +701,7 @@ export class RealtimeCollabClient {
       this.consecutiveQuickFails = 0;
       this.consecutiveAuthFails = 0;
       this.rejoinAttemptsThisSocket = 0;
+      this.confirmedRooms.clear();
 
       const id = this.opts.getIdentity();
       this.send({
@@ -762,6 +767,7 @@ export class RealtimeCollabClient {
         });
       } else if (kind === 'room_snapshot') {
         if (!isSafeKey(frame.room_id)) return;
+        this.confirmedRooms.add(frame.room_id);
         const peers = Array.isArray(frame.peers)
           ? frame.peers.filter(isValidPresenceEntry)
           : [];
@@ -850,9 +856,10 @@ export class RealtimeCollabClient {
           this.handleAuthFailure(msg || 'Authentication required for realtime collaboration');
         } else if (
           (code === 'not_joined' || code === 'hello_required') &&
-          this.rejoinAttemptsThisSocket < 3
+          this.rejoinAttemptsThisSocket < 5
         ) {
           this.rejoinAttemptsThisSocket += 1;
+          this.confirmedRooms.clear();
           if (code === 'hello_required') {
             const id = this.opts.getIdentity();
             this.send({

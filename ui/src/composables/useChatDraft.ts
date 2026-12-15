@@ -144,7 +144,7 @@ export function useChatDraft(
     leaveCollabRoom = collab.joinRoom(roomId);
     unsubDraftUpdate = collab.onDraftUpdate(roomId, (incoming) => {
       if (conversationKey.value !== key || isPaused()) return;
-      if (incoming.updated_by.client_id === settings.clientId) {
+      if (incoming.updated_by.client_id === collab.effectiveClientId) {
         draftVersions[key] = Math.max(draftVersions[key] ?? 0, incoming.version);
         return;
       }
@@ -153,7 +153,7 @@ export function useChatDraft(
         localVersion: draftVersions[key] ?? 0,
         incoming,
         selfUserId: collab.selfActor?.user_id,
-        selfClientId: settings.clientId,
+        selfClientId: collab.effectiveClientId,
       });
       if (res.action === 'mirror_local') {
         draftVersions[key] = res.version;
@@ -172,7 +172,7 @@ export function useChatDraft(
         clearedByUserId: payload.clearedBy.user_id,
         clearedByClientId: payload.clearedBy.client_id,
         selfUserId: collab.selfActor?.user_id,
-        selfClientId: settings.clientId,
+        selfClientId: collab.effectiveClientId,
       });
       if (res.action === 'clear_local') {
         draftVersions[key] = res.version;

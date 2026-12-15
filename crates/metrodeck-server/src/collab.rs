@@ -1761,11 +1761,46 @@ impl CollabHub {
             return Ok(());
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (scope_key, actor) = match inner.connections.get(conn_id) {
-            Some(c) if c.rooms.contains(room_id) => (c.scope.partition_key(), c.actor.clone()),
-            Some(_) => return Err(("not_joined", "join the room before sending presence".into())),
+        let (scope_key, actor, needs_auto_join) = match inner.connections.get(conn_id) {
+            Some(c) if c.rooms.contains(room_id) => (c.scope.partition_key(), c.actor.clone(), false),
+            Some(c) => {
+                let can_auto_join = match parse_room_id(room_id) {
+                    Ok(ParsedRoom::Draft { project_id, .. }) => {
+                        let proj_room = format!("project:{project_id}");
+                        c.rooms.contains(&proj_room)
+                            && c.rooms.len() < MAX_JOINED_ROOMS_PER_CONN
+                            && self.authorizer.can_join(&c.scope, &c.actor, room_id).is_ok()
+                    }
+                    _ => false,
+                };
+                if can_auto_join {
+                    (c.scope.partition_key(), c.actor.clone(), true)
+                } else {
+                    return Err(("not_joined", "join the room before sending presence".into()));
+                }
+            }
             None => return Err(("not_connected", "connection not registered".into())),
         };
+        let key = (scope_key.clone(), room_id.to_string());
+        if needs_auto_join {
+            if !inner.rooms.contains_key(&key) && inner.rooms.len() >= MAX_ACTIVE_ROOMS {
+                let lru_empty_key = inner
+                    .rooms
+                    .iter()
+                    .filter(|(_, r)| r.peers.is_empty())
+                    .min_by_key(|(_, r)| r.last_activity)
+                    .map(|(k, _)| k.clone());
+                if let Some(evict_key) = lru_empty_key {
+                    inner.rooms.remove(&evict_key);
+                } else {
+                    return Err(("hub_full", "maximum active collaboration rooms reached".into()));
+                }
+            }
+            inner.rooms.entry(key.clone()).or_insert_with(RoomState::new);
+            if let Some(c) = inner.connections.get_mut(conn_id) {
+                c.rooms.insert(room_id.to_string());
+            }
+        }
         let sanitize_coord = |v: Option<f64>| -> Option<f64> {
             v.filter(|n| n.is_finite())
                 .map(|n| (n.clamp(-1_000_000.0, 1_000_000.0) * 10.0).round() / 10.0)
@@ -1801,7 +1836,6 @@ impl CollabHub {
                 .collect();
             if s.is_empty() { None } else { Some(s) }
         });
-        let key = (scope_key.clone(), room_id.to_string());
         let entry = CollabPresenceEntry {
             actor,
             room_id: room_id.to_string(),
@@ -1912,8 +1946,16 @@ impl CollabHub {
         }
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (scope, actor) = match inner.connections.get(conn_id) {
-            Some(c) if c.rooms.contains(&room_id) => (c.scope.clone(), c.actor.clone()),
+        let project_room_id = format!("project:{project_id}");
+        let (scope, actor, needs_auto_join) = match inner.connections.get(conn_id) {
+            Some(c) if c.rooms.contains(&room_id) => (c.scope.clone(), c.actor.clone(), false),
+            Some(c)
+                if c.rooms.contains(&project_room_id)
+                    && c.rooms.len() < MAX_JOINED_ROOMS_PER_CONN
+                    && self.authorizer.can_join(&c.scope, &c.actor, &room_id).is_ok() =>
+            {
+                (c.scope.clone(), c.actor.clone(), true)
+            }
             Some(_) => return Err(("not_joined", "join the draft room before updating".into())),
             None => return Err(("not_connected", "connection not registered".into())),
         };
@@ -1922,6 +1964,39 @@ impl CollabHub {
         }
 
         let key = (scope.partition_key(), room_id.clone());
+        if needs_auto_join {
+            if !inner.rooms.contains_key(&key) && inner.rooms.len() >= MAX_ACTIVE_ROOMS {
+                let lru_empty_key = inner
+                    .rooms
+                    .iter()
+                    .filter(|(_, r)| r.peers.is_empty())
+                    .min_by_key(|(_, r)| r.last_activity)
+                    .map(|(k, _)| k.clone());
+                if let Some(evict_key) = lru_empty_key {
+                    inner.rooms.remove(&evict_key);
+                } else {
+                    return Err(("hub_full", "maximum active collaboration rooms reached".into()));
+                }
+            }
+            let room = inner.rooms.entry(key.clone()).or_insert_with(RoomState::new);
+            room.peers.entry(conn_id.to_string()).or_insert_with(|| CollabPresenceEntry {
+                actor: actor.clone(),
+                room_id: room_id.clone(),
+                activity: "typing".into(),
+                cursor_start,
+                cursor_end: cursor_end.or(cursor_start),
+                cursor_line: None,
+                cursor_col: None,
+                cursor_x: None,
+                cursor_y: None,
+                selected_ids: None,
+                active_tool: None,
+                last_seen_at: Utc::now(),
+            });
+            if let Some(c) = inner.connections.get_mut(conn_id) {
+                c.rooms.insert(room_id.clone());
+            }
+        }
         let Some(room) = inner.rooms.get_mut(&key) else {
             return Ok(());
         };
@@ -5851,5 +5926,119 @@ mod tests {
         let path_ba = apply_text_ops(&apply_text_op(base, &op_b), &a_prime);
         assert_eq!(path_ab, "a😀Xf");
         assert_eq!(path_ba, "a😀Xf");
+    }
+
+    #[test]
+    fn project_room_peer_auto_joins_draft_room_on_draft_update_and_cursor_presence() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_auto_join".into(),
+        };
+        let (tx_win, mut rx_win) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_mac, mut rx_mac) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_unjoined, _rx_unjoined) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+
+        let (conn_win, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "win-pc", "Windows PC", CollabRole::Owner),
+                tx_win,
+            )
+            .unwrap();
+        let (conn_mac, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "mac-mbp", "MacBook Pro", CollabRole::Owner),
+                tx_mac,
+            )
+            .unwrap();
+        let (conn_unjoined, _) = hub
+            .register_connection(
+                scope,
+                make_actor("user_alex", "stranger-tab", "Browser", CollabRole::Owner),
+                tx_unjoined,
+            )
+            .unwrap();
+
+        let draft_room = "draft:proj_1:sess_auto";
+        // Mac joins the draft room; Desktop PC is ONLY in project:proj_1 (e.g. after a join race).
+        hub.join_room(&conn_mac, draft_room, 32, true).unwrap();
+        hub.join_room(&conn_win, "project:proj_1", 32, true).unwrap();
+        while rx_win.try_recv().is_ok() {}
+        while rx_mac.try_recv().is_ok() {}
+
+        // Desktop PC sends cursor presence -> auto-joins draft room and relays cursor to Mac!
+        hub.handle_presence_with_cursors(
+            &conn_win,
+            draft_room,
+            "typing".into(),
+            Some(3),
+            Some(3),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        match rx_mac.try_recv().expect("Mac must receive Desktop PC cursor presence") {
+            CollabServerFrame::PresenceUpdate { room_id, peer } => {
+                assert_eq!(room_id, draft_room);
+                assert_eq!(peer.actor.client_id, "win-pc");
+                assert_eq!(peer.cursor_start, Some(3));
+            }
+            other => panic!("expected PresenceUpdate, got {other:?}"),
+        }
+
+        // Desktop PC types a draft -> relays cleanly to Mac and acks Desktop PC!
+        hub.handle_draft_update_with_op(
+            &conn_win,
+            draft_room.into(),
+            "proj_1".into(),
+            "sess_auto".into(),
+            "From Desktop PC".into(),
+            Some(15),
+            Some(15),
+            1,
+            Some(CollabTextOp {
+                base_version: 0,
+                index: 0,
+                delete_count: 0,
+                insert: "From Desktop PC".into(),
+                client_op_id: Some(1),
+            }),
+            true,
+        )
+        .unwrap();
+        match rx_mac.try_recv().expect("Mac must receive Desktop PC draft") {
+            CollabServerFrame::DraftBroadcast { draft } => {
+                assert_eq!(draft.text, "From Desktop PC");
+                assert_eq!(draft.updated_by.client_id, "win-pc");
+            }
+            other => panic!("expected DraftBroadcast, got {other:?}"),
+        }
+        assert!(matches!(
+            rx_win.try_recv().expect("Desktop PC must receive DraftAck"),
+            CollabServerFrame::DraftAck { version: 1, .. }
+        ));
+
+        // Connection NOT in either draft_room or project:proj_1 STILL fails closed with not_joined!
+        let err = hub
+            .handle_draft_update_with_op(
+                &conn_unjoined,
+                draft_room.into(),
+                "proj_1".into(),
+                "sess_auto".into(),
+                "sneaky".into(),
+                None,
+                None,
+                1,
+                None,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, "not_joined");
     }
 }

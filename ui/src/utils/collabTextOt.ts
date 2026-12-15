@@ -325,7 +325,7 @@ export function transformCursorRange(
   };
 }
 
-const LEGACY_ACK_TIMEOUT_MS = 2500;
+const LEGACY_ACK_TIMEOUT_MS = 350;
 
 /**
  * Client-side Google Docs (Jupiter) OT state machine for a single session prompt draft.
@@ -434,6 +434,36 @@ export class CollabDraftOtSession {
   }
 
   /**
+   * Flush buffered `pendingOps` if the server has not emitted a `DraftAck` within
+   * `LEGACY_ACK_TIMEOUT_MS` (e.g. talking to an older pre-OT daemon, or a dropped/errored frame).
+   * Prevents typing from ever stalling in `pendingOps`.
+   */
+  flushUnackedTimeout(nowMs = Date.now()): CollabTextOp | null {
+    if (!this.inFlight) return null;
+    if (nowMs - this.inFlightSentAt < LEGACY_ACK_TIMEOUT_MS) return null;
+    this.syncedText = applyTextOp(this.syncedText, this.inFlight);
+    this.serverVersion += 1;
+    this.inFlight = null;
+    this.inFlightSentAt = 0;
+
+    if (this.pendingOps.length === 0) {
+      return null;
+    }
+    const opToSend = computeTextOp(
+      this.syncedText,
+      this.localText,
+      this.serverVersion,
+      this.nextClientOpId++
+    );
+    this.pendingOps = [];
+    if (opToSend) {
+      this.inFlight = opToSend;
+      this.inFlightSentAt = nowMs;
+    }
+    return opToSend;
+  }
+
+  /**
    * Handle authoritative `DraftAck` from the server for our own in-flight op, and flush any
    * locally buffered `pendingOps` immediately.
    */
@@ -496,7 +526,11 @@ export class CollabDraftOtSession {
     remoteCursorStart: number | null;
     remoteCursorEnd: number | null;
   } {
-    if (incoming.version <= this.serverVersion) {
+    if (
+      incoming.version < this.serverVersion ||
+      (incoming.version === this.serverVersion &&
+        (this.inFlight !== null || this.pendingOps.length > 0 || incoming.text === this.localText))
+    ) {
       return {
         nextLocalText: this.localText,
         remoteOpsAppliedToLocal: [],

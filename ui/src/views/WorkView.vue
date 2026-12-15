@@ -5672,7 +5672,10 @@ function flushDraftSync(
     const ot = collabOtSessions.get(sessionKey);
     const nextVer = Math.max(collabDraftVersions[sessionKey] ?? 0, ot?.serverVersion ?? 0) + 1;
     collabDraftVersions[sessionKey] = nextVer;
-    ot?.handleClear(nextVer);
+    // Keep ot.serverVersion at the last server-confirmed version (never locally bump ahead of the
+    // server, which would cause the next peer edit to be dropped as `version <= serverVersion`).
+    ot?.handleClear(ot.serverVersion);
+    clearCollabAckFallbackTimer();
     if (collab.connectionState === 'connected') {
       const pid = activeProject.value?.id ?? 'global';
       const roomId = makeDraftRoomId(pid, sessionKey);
@@ -5805,6 +5808,7 @@ const collabOtSessions = new Map<string, CollabDraftOtSession>();
 const collabMirrorSourceLabel = ref<string | null>(null);
 let collabMirrorClearTimer: ReturnType<typeof setTimeout> | null = null;
 let collabDraftPublishTimer: ReturnType<typeof setTimeout> | null = null;
+let collabAckFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 let lastCollabDraftSendAt = 0;
 let pendingCollabDraftPublish: {
   roomId: string;
@@ -5840,17 +5844,46 @@ const collabTeammateDrafts = computed(() =>
 );
 
 function getCollabOtSession(sessionKey: string, initialText = ''): CollabDraftOtSession {
+  const myClientId = collab.effectiveClientId;
   let sess = collabOtSessions.get(sessionKey);
   if (!sess) {
-    sess = new CollabDraftOtSession(settings.clientId, initialText);
+    sess = new CollabDraftOtSession(myClientId, initialText);
     collabOtSessions.set(sessionKey, sess);
   } else {
-    sess.setSelfClientId(settings.clientId);
+    sess.setSelfClientId(myClientId);
   }
   return sess;
 }
 
+function clearCollabAckFallbackTimer() {
+  if (collabAckFallbackTimer) {
+    clearTimeout(collabAckFallbackTimer);
+    collabAckFallbackTimer = null;
+  }
+}
+
+function armCollabAckFallbackTimer(roomId: string, projectId: string, sessionKey: string) {
+  clearCollabAckFallbackTimer();
+  collabAckFallbackTimer = setTimeout(() => {
+    collabAckFallbackTimer = null;
+    if (collab.connectionState !== 'connected' || activeCollabDraftRoom.value !== roomId) return;
+    const ot = collabOtSessions.get(sessionKey);
+    if (!ot) return;
+    const nextOp = ot.flushUnackedTimeout();
+    if (nextOp) {
+      sendCollabDraftOpNow({
+        roomId,
+        projectId,
+        sessionKey,
+        text: ot.localText,
+        op: nextOp,
+      });
+    }
+  }, 380);
+}
+
 function resetCollabDraftVersions() {
+  clearCollabAckFallbackTimer();
   for (const k of Object.keys(collabDraftVersions)) {
     delete collabDraftVersions[k];
   }
@@ -5894,6 +5927,7 @@ function sendCollabDraftOpNow(payload: {
     version: nextVer,
     op: liveOp,
   });
+  armCollabAckFallbackTimer(payload.roomId, payload.projectId, payload.sessionKey);
 }
 
 function dispatchCollabDraftOp(payload: {
@@ -5975,6 +6009,7 @@ function scheduleCollabCursorPresence(immediate = false) {
 
 function detachCollabDraftRoom() {
   flushPendingCollabDraftPublish();
+  clearCollabAckFallbackTimer();
   if (collabCursorPresenceTimer) {
     clearTimeout(collabCursorPresenceTimer);
     collabCursorPresenceTimer = null;
@@ -6013,6 +6048,7 @@ function persistMergedCollabDraft(sessionKey: string, text: string) {
 function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraftAck) {
   const sessionKey = ack.session_key;
   if (!sessionKey) return;
+  clearCollabAckFallbackTimer();
   const ot = collabOtSessions.get(sessionKey);
   if (!ot) {
     collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ack.version);
@@ -6068,7 +6104,7 @@ function applyIncomingCollabDraft(
 ) {
   const sessionKey = incoming.session_key;
   if (!sessionKey) return;
-  if (incoming.updated_by.client_id === settings.clientId) {
+  if (incoming.updated_by.client_id === collab.effectiveClientId) {
     collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, incoming.version);
     const existingOt = collabOtSessions.get(sessionKey);
     if (existingOt && opts?.fromSnapshot) {
@@ -6194,7 +6230,7 @@ function applyIncomingCollabDraftClear(payload: {
     clearedByUserId: payload.clearedBy.user_id,
     clearedByClientId: payload.clearedBy.client_id,
     selfUserId: collab.selfActor?.user_id,
-    selfClientId: settings.clientId,
+    selfClientId: collab.effectiveClientId,
   });
   if (res.action === 'clear_local') {
     collabDraftVersions[sessionKey] = res.version;
@@ -6289,7 +6325,7 @@ function scheduleCollabDraftPublish(sessionKey: string, val: string) {
   if (appliedLocalOps.length > 0) {
     // Shift remote peers' cursors locally on every keystroke so their carets move forward smoothly
     collab.transformPeerCursorsInRoom(roomId, appliedLocalOps, val.length, {
-      excludeClientId: settings.clientId,
+      excludeClientId: collab.effectiveClientId,
       onlyUserId: collab.selfActor?.user_id,
     });
     composerCursorLayoutTick.value += 1;
