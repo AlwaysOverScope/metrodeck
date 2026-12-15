@@ -61,6 +61,12 @@ const fullscreenCommentId = ref<string | null>(null);
 const fullscreenReplyText = ref('');
 const fullscreenMenuOpen = ref(false);
 const overflowOpen = ref(false);
+const ownerMenuOpen = ref(false);
+const ownerMenuWrapEl = ref<HTMLElement | null>(null);
+const isSpecFlowActive = ref(true);
+
+const activeSpecOwnerId = computed(() => sf.getSpecOwnerId(sf.activeSpecPath));
+const activeSpecOwnerAgent = computed(() => sf.getOwnerAgentForSpec(sf.activeSpecPath));
 
 // Agents mode state
 const selectedAgentId = ref<string | null>(null);
@@ -643,7 +649,7 @@ const allTeamInteractivePrompts = computed(() =>
 );
 
 watch(selectedAgent, (ag) => {
-  if (!isSpecFlowActive) return;
+  if (!isSpecFlowActive.value) return;
   if (ag) {
     selectedAgentId.value = ag.entity_id;
     void sf.refreshAgentTranscript(ag.entity_id);
@@ -654,7 +660,22 @@ watch(activeSpecPath, () => {
   fullscreenCommentId.value = null;
   activeCommentId.value = null;
   overflowOpen.value = false;
+  ownerMenuOpen.value = false;
 });
+
+function handleOwnerOutsidePointer(ev: MouseEvent) {
+  if (!ownerMenuOpen.value) return;
+  const target = ev.target as Node | null;
+  if (ownerMenuWrapEl.value && target && !ownerMenuWrapEl.value.contains(target)) {
+    ownerMenuOpen.value = false;
+  }
+}
+
+function selectActiveDocOwner(agentId: string | null) {
+  if (!activeSpecPath.value) return;
+  sf.setSpecOwner(activeSpecPath.value, agentId);
+  ownerMenuOpen.value = false;
+}
 
 function isNonEditorInput(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -665,10 +686,8 @@ function isNonEditorInput(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
-let isSpecFlowActive = true;
-
 function handleKeydown(ev: KeyboardEvent) {
-  if (!isSpecFlowActive) return;
+  if (!isSpecFlowActive.value) return;
   const isMod = ev.metaKey || ev.ctrlKey;
   if (isMod && ev.key.toLowerCase() === 'k') {
     ev.preventDefault();
@@ -712,6 +731,7 @@ function handleKeydown(ev: KeyboardEvent) {
     else if (moveModalOpen.value) moveModalOpen.value = false;
     else if (shipModal.value) shipModal.value = null;
     else if (newAgentModal.value) newAgentModal.value = null;
+    else if (ownerMenuOpen.value) ownerMenuOpen.value = false;
     else if (overflowOpen.value) overflowOpen.value = false;
     else if (fullscreenCommentId.value) fullscreenCommentId.value = null;
     else if (activeDrawer.value) activeDrawer.value = null;
@@ -737,8 +757,9 @@ async function handleRedoActive() {
 }
 
 onMounted(async () => {
-  isSpecFlowActive = true;
+  isSpecFlowActive.value = true;
   window.addEventListener('keydown', handleKeydown);
+  document.addEventListener('mousedown', handleOwnerOutsidePointer);
   await sf.loadProject();
   sf.startBackgroundSync();
   if (!selectedAgentId.value && sf.projectAgents[0]) {
@@ -747,7 +768,7 @@ onMounted(async () => {
 });
 
 onActivated(() => {
-  isSpecFlowActive = true;
+  isSpecFlowActive.value = true;
   sf.startBackgroundSync();
   void sf.refreshNotesTree();
   if (selectedAgent.value) {
@@ -756,15 +777,18 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
-  isSpecFlowActive = false;
+  isSpecFlowActive.value = false;
+  ownerMenuOpen.value = false;
+  overflowOpen.value = false;
   sf.stopBackgroundSync();
   void sf.flushActiveContent();
   void sf.flushActiveContext();
 });
 
 onUnmounted(() => {
-  isSpecFlowActive = false;
+  isSpecFlowActive.value = false;
   window.removeEventListener('keydown', handleKeydown);
+  document.removeEventListener('mousedown', handleOwnerOutsidePointer);
   sf.stopBackgroundSync();
   void sf.flushActiveContent();
   void sf.flushActiveContext();
@@ -1585,6 +1609,114 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 </button>
               </div>
 
+              <div ref="ownerMenuWrapEl" class="sf-menu-wrap sf-owner-wrap">
+                <button
+                  type="button"
+                  class="sf-owner-btn"
+                  :class="{
+                    'is-assigned': Boolean(activeSpecOwnerAgent),
+                    'is-missing': Boolean(activeSpecOwnerId && !activeSpecOwnerAgent),
+                  }"
+                  data-testid="sf-doc-owner-btn"
+                  :title="
+                    activeSpecOwnerAgent
+                      ? `Document owner: ${sf.agentDisplayName(activeSpecOwnerAgent)} (exploration & spec actions route directly here)`
+                      : activeSpecOwnerId
+                        ? 'Assigned owner is stopped or unavailable — click to reassign or clear'
+                        : 'Assign an agent to own this document and its explorations'
+                  "
+                  :aria-expanded="ownerMenuOpen"
+                  @click="
+                    ownerMenuOpen = !ownerMenuOpen;
+                    if (ownerMenuOpen) overflowOpen = false;
+                  "
+                >
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="5.2" r="2.6" stroke="currentColor" stroke-width="1.35" />
+                    <path
+                      d="M3.2 13.4c.5-2.4 2.4-3.8 4.8-3.8s4.3 1.4 4.8 3.8"
+                      stroke="currentColor"
+                      stroke-width="1.35"
+                      stroke-linecap="round"
+                    />
+                  </svg>
+                  <SfStatusIcon
+                    v-if="activeSpecOwnerAgent"
+                    :status="sf.getAgentStatus(activeSpecOwnerAgent)"
+                    :size="10"
+                  />
+                  <span class="sf-owner-btn__lbl">
+                    {{
+                      activeSpecOwnerAgent
+                        ? sf.agentDisplayName(activeSpecOwnerAgent)
+                        : activeSpecOwnerId
+                          ? 'Owner offline'
+                          : 'Owner'
+                    }}
+                  </span>
+                  <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                    <path
+                      d="M3 4.5 6 7.5 9 4.5"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+                <div
+                  v-if="ownerMenuOpen"
+                  class="sf-pop-menu sf-owner-menu"
+                  data-testid="sf-doc-owner-menu"
+                >
+                  <div class="sf-pop-label">Document Owner</div>
+                  <button
+                    type="button"
+                    class="sf-pop-item"
+                    :class="{ 'is-selected': !activeSpecOwnerId }"
+                    data-testid="sf-owner-opt-auto"
+                    @click="selectActiveDocOwner(null)"
+                  >
+                    <span class="sf-owner-opt__check">{{ !activeSpecOwnerId ? '✓' : '' }}</span>
+                    <span class="sf-owner-opt__name">Auto (Coordinator)</span>
+                  </button>
+                  <div v-if="sf.assignableOwnerAgents.length > 0" class="sf-pop-divider" />
+                  <button
+                    v-for="ag in sf.assignableOwnerAgents"
+                    :key="ag.entity_id"
+                    type="button"
+                    class="sf-pop-item"
+                    :class="{ 'is-selected': activeSpecOwnerId === ag.entity_id }"
+                    :data-testid="`sf-owner-opt-${ag.entity_id}`"
+                    @click="selectActiveDocOwner(ag.entity_id)"
+                  >
+                    <span class="sf-owner-opt__check">
+                      {{ activeSpecOwnerId === ag.entity_id ? '✓' : '' }}
+                    </span>
+                    <SfStatusIcon :status="sf.getAgentStatus(ag)" :size="11" />
+                    <span class="sf-owner-opt__name">{{ sf.agentDisplayName(ag) }}</span>
+                    <span class="sf-owner-opt__meta">{{ ag.runtime }}</span>
+                  </button>
+                  <div
+                    v-if="sf.assignableOwnerAgents.length === 0"
+                    class="sf-owner-menu__empty"
+                  >
+                    No live project agents yet.
+                  </div>
+                  <div class="sf-pop-divider" />
+                  <button
+                    type="button"
+                    class="sf-pop-item sf-pop-item--muted"
+                    @click="
+                      ownerMenuOpen = false;
+                      openNewAgentModal();
+                    "
+                  >
+                    + New Agent…
+                  </button>
+                </div>
+              </div>
+
               <button
                 type="button"
                 class="sf-explore-btn"
@@ -1594,7 +1726,9 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     ? `Exploration ${activeSpecTask.status} (v${activeSpecTask.from_version} → v${activeSpecTask.claimed_version}) — click to view Coordinator thread`
                     : activeSpecQueuePos > 0
                       ? `Queued #${activeSpecQueuePos} in project exploration queue — click to view queue`
-                      : 'Claim spec history diff & run via SpecFlow Coordinator queue'
+                      : activeSpecOwnerAgent
+                        ? `Claim spec history diff & dispatch directly to assigned owner (${sf.agentDisplayName(activeSpecOwnerAgent)})`
+                        : 'Claim spec history diff & run via SpecFlow Coordinator queue'
                 "
                 @click="handleExplore"
               >
@@ -2063,6 +2197,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
             <AeTmuxTerminal
               :agent-id="selectedAgent.entity_id"
               :session-label="sf.agentDisplayName(selectedAgent)"
+              :visible="isSpecFlowActive && sidebarMode === 'agents' && agentCockpitTab === 'terminal'"
             />
           </div>
 
@@ -3093,6 +3228,80 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
 
 .sf-menu-wrap {
   position: relative;
+}
+
+.sf-owner-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  max-width: 170px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ae-border-subtle, rgba(255, 255, 255, 0.1));
+  background: transparent;
+  color: var(--ae-text-secondary, #b5bccb);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sf-owner-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-owner-btn.is-assigned {
+  border-color: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 42%, transparent);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 12%, transparent);
+  color: var(--ae-text-primary, #f3f4fa);
+}
+
+.sf-owner-btn.is-missing {
+  border-color: color-mix(in srgb, var(--ae-warning, #f59e0b) 45%, transparent);
+  color: var(--ae-warning, #f59e0b);
+}
+
+.sf-owner-btn__lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sf-owner-menu {
+  min-width: 235px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.sf-owner-opt__check {
+  width: 12px;
+  font-size: 11px;
+  color: var(--ae-accent-primary, #a59bff);
+  flex-shrink: 0;
+  text-align: center;
+}
+
+.sf-owner-opt__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sf-owner-opt__meta {
+  font-size: 10.5px;
+  color: var(--ae-text-muted, #8a92a6);
+  font-family: var(--ae-font-mono, monospace);
+}
+
+.sf-owner-menu__empty {
+  padding: 6px 10px;
+  font-size: 11.5px;
+  color: var(--ae-text-muted, #8a92a6);
 }
 
 .sf-icon-square {

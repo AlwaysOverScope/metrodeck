@@ -34,6 +34,7 @@ import functools
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import socketserver
@@ -3083,6 +3084,105 @@ def test_33_two_client_live_collab_draft_sync(page: Page, h: FlowHarness) -> Non
             pass
 
 
+def test_34_specflow_doc_owner_and_work_agent_switch(page: Page, h: FlowHarness) -> None:
+    """Verify SpecFlow document agent ownership (topbar assignment, sidebar indicator, direct
+    exploration routing) and that opening Work from SpecFlow's Agent Panel does not hijack
+    subsequent agent switches in Work."""
+    projects = http_json(f"{h.daemon_url}/api/v1/projects").get("projects", [])
+    assert projects, "Expected at least one project before running SpecFlow owner E2E"
+    proj_id = projects[0]["id"]
+
+    spawned_ids: list[str] = []
+
+    def spawn_acp_agent(name: str) -> str:
+        resp = http_json(
+            f"{h.daemon_url}/api/v1/agents",
+            method="POST",
+            body={
+                "name": name,
+                "runtime": "claude",
+                "role": "worker",
+                "project_id": proj_id,
+                "transport": "acp",
+            },
+        )
+        ag = resp.get("agent") or {}
+        aid = ag.get("entity_id")
+        assert aid, f"Expected spawned ACP agent id for {name}, got {resp}"
+        spawned_ids.append(aid)
+        return aid
+
+    try:
+        owner_id = spawn_acp_agent("spec-owner-alpha")
+        other_id = spawn_acp_agent("work-agent-beta")
+
+        h.goto_hash(page, "/specflow")
+        expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+        # 1. Create a new SpecFlow document
+        page.locator("button[title='New Spec Note']").first.click()
+        modal_input = page.locator(".sf-modal input.sf-input").first
+        expect(modal_input).to_be_visible(timeout=5_000)
+        modal_input.fill("OwnedSpecDoc")
+        page.locator(".sf-modal button[type='submit']").first.click()
+        expect(page.locator(".ae-ed-doc").first).to_be_visible(timeout=8_000)
+
+        # 2. Assign spec-owner-alpha as Document Owner via topbar Owner picker
+        owner_btn = page.get_by_test_id("sf-doc-owner-btn")
+        expect(owner_btn).to_be_visible(timeout=5_000)
+        owner_btn.click()
+        owner_menu = page.get_by_test_id("sf-doc-owner-menu")
+        expect(owner_menu).to_be_visible(timeout=5_000)
+        owner_menu.get_by_test_id(f"sf-owner-opt-{owner_id}").click()
+        expect(owner_menu).to_be_hidden(timeout=5_000)
+        expect(owner_btn).to_contain_text("spec-owner-alpha", timeout=5_000)
+        expect(page.locator(".sf-doc-kind--owner").first).to_contain_text("spec-owner-alpha", timeout=5_000)
+
+        # 3. Launch Explore -> routes directly to assigned owner (Owner: spec-owner-alpha)
+        page.locator(".sf-explore-btn").first.click()
+        page.get_by_role("tab", name="Activity").first.click()
+        active_card = page.locator("[data-testid='sf-exploration-queue'] .sf-task-card").first
+        expect(active_card).to_be_visible(timeout=8_000)
+        expect(active_card).to_contain_text("Owner:", timeout=5_000)
+        expect(active_card).to_contain_text("spec-owner-alpha", timeout=5_000)
+
+        # Cancel the task so queue stays clean
+        active_card.get_by_role("button", name="Cancel").click()
+        expect(page.locator(".sf-task-card")).to_have_count(0, timeout=5_000)
+
+        # 4. Open SpecFlow Agent Panel on spec-owner-alpha, jump to Work via "Open in Work"
+        page.locator(".sf-seg__btn", has_text="Agents").first.click()
+        alpha_card = page.locator(".sf-agent-card", has_text="spec-owner-alpha").first
+        expect(alpha_card).to_be_visible(timeout=5_000)
+        alpha_card.click()
+        open_in_work = page.locator(".sf-agent-cockpit button", has_text="Open in Work").first
+        expect(open_in_work).to_be_visible(timeout=5_000)
+        open_in_work.click()
+
+        # WorkView selects spec-owner-alpha AND strips `?session=` from the URL hash
+        alpha_row = page.locator(".session-row", has_text="spec-owner-alpha").first
+        beta_row = page.locator(".session-row", has_text="work-agent-beta").first
+        expect(alpha_row).to_have_class(re.compile(r"session-row--active"), timeout=8_000)
+        expect(page).not_to_have_url(re.compile(r"session="), timeout=5_000)
+
+        # 5. Switch to work-agent-beta in Work and trigger a session-list length change
+        beta_row.click()
+        expect(beta_row).to_have_class(re.compile(r"session-row--active"), timeout=5_000)
+        gamma_id = spawn_acp_agent("work-agent-gamma")
+        expect(page.locator(".session-row", has_text="work-agent-gamma").first).to_be_visible(timeout=8_000)
+        # Must STAY on work-agent-beta, never snapping back to SpecFlow's spec-owner-alpha!
+        expect(beta_row).to_have_class(re.compile(r"session-row--active"), timeout=5_000)
+        assert other_id and gamma_id
+
+        h.assert_no_runtime_errors("specflow_doc_owner_and_work_agent_switch")
+    finally:
+        for sid in spawned_ids:
+            try:
+                http_json(f"{h.daemon_url}/api/v1/agents/{sid}/shutdown", method="POST")
+            except Exception:
+                pass
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -3117,6 +3217,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("31_canvas_connector_arrow_directions", test_31_canvas_connector_arrow_directions),
     ("32_specflow_coordinator_queue_and_deltas", test_32_specflow_coordinator_queue_and_deltas),
     ("33_two_client_live_collab_draft_sync", test_33_two_client_live_collab_draft_sync),
+    ("34_specflow_doc_owner_and_work_agent_switch", test_34_specflow_doc_owner_and_work_agent_switch),
 ]
 
 

@@ -63,6 +63,11 @@ import {
   resolveInitialSelectedSessionKey,
   shouldFlushDraftValue,
 } from '@/utils/chatDraftGate';
+import {
+  normalizeSessionQueryParam,
+  resolveSessionQueryDeepLink,
+  stripQueryKey,
+} from '@/utils/sessionDeepLink';
 import { resizeTextareaToContent } from '@/utils/composerResize';
 import { describeAgentIdRefs } from '@/utils/agentIdRefs';
 import {
@@ -742,7 +747,20 @@ async function submitSecurityChange() {
   }
 }
 
-function selectSession(key: string, opts?: { focusComposer?: boolean }) {
+function selectSession(
+  key: string,
+  opts?: { focusComposer?: boolean; fromQueryDeepLink?: boolean }
+) {
+  if (!opts?.fromQueryDeepLink && route.query.session !== undefined) {
+    const rawSession = normalizeSessionQueryParam(route.query.session);
+    if (rawSession) {
+      lastConsumedSessionParam = rawSession;
+    }
+    void router.replace({
+      path: route.path,
+      query: stripQueryKey(route.query as Record<string, unknown>, 'session') as typeof route.query,
+    });
+  }
   const prevKey = selectedKey.value;
   const wasViewingAuxPane = Boolean(selectedTerminalId.value || selectedBrowserTabId.value);
   const switchingSession = prevKey !== key;
@@ -960,21 +978,31 @@ const workMode = ref<'chat' | 'tmux'>('chat');
 const selectedTerminalId = ref<string | null>(null);
 const selectedBrowserTabId = ref<string | null>(null);
 
-// Honor `?session=<entity_id>` when jumping directly from a Scratchpad bubble or Runs rail
+// Honor `?session=<entity_id>` once when jumping directly from SpecFlow, Scratchpad, or Command Palette,
+// then strip `session` from the URL so subsequent session list updates never yank the user back.
+let lastConsumedSessionParam: string | null = null;
+
 function applySessionQueryDeepLink() {
-  const sessionParam = route.query.session;
-  const targetId = typeof sessionParam === 'string' ? sessionParam.trim() : '';
-  if (!targetId) return;
-  const match = sessions.value.find(
-    (s) => s.entityId === targetId || s.key === `agent:${targetId}` || s.clawtreeName === targetId
-  );
-  if (match) {
-    selectSession(match.key);
+  const res = resolveSessionQueryDeepLink({
+    routePath: route.path,
+    rawSessionParam: route.query.session,
+    lastConsumedParam: lastConsumedSessionParam,
+    sessions: sessions.value,
+  });
+  lastConsumedSessionParam = res.nextConsumedParam;
+  if (res.matchKey) {
+    selectSession(res.matchKey, { fromQueryDeepLink: true });
+  }
+  if (res.shouldStripQuery && route.query.session !== undefined) {
+    void router.replace({
+      path: route.path,
+      query: stripQueryKey(route.query as Record<string, unknown>, 'session') as typeof route.query,
+    });
   }
 }
 
 watch(
-  () => [route.query.session, sessions.value.length] as const,
+  () => [route.path, route.query.session, sessions.value.length] as const,
   () => applySessionQueryDeepLink()
 );
 

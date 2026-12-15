@@ -1,4 +1,4 @@
-import { ref, unref, watch, onDeactivated, onUnmounted, type MaybeRefOrGetter, type Ref } from 'vue';
+import { ref, unref, watch, onActivated, onDeactivated, onUnmounted, type MaybeRefOrGetter, type Ref } from 'vue';
 
 import { durableStorage } from '@/services/storage';
 import { useCollabStore } from '@/stores/collab';
@@ -77,6 +77,7 @@ export function useChatDraft(
   let unsubDraftUpdate: (() => void) | null = null;
   let unsubDraftClear: (() => void) | null = null;
   let activeCollabRoomId: string | null = null;
+  let isActiveView = true;
   const draftVersions: Record<string, number> = {};
 
   // Authoritative, synchronous, and never waits on storage.
@@ -136,7 +137,7 @@ export function useChatDraft(
 
   function attachCollabRoom(key: string | null | undefined) {
     detachCollabRoom();
-    if (!collab || !settings || !key) return;
+    if (!isActiveView || !collab || !settings || !key) return;
     const pid = resolveCollabProjectId() || 'global';
     const roomId = makeDraftRoomId(pid, `${opts.storagePrefix}:${key}`);
     activeCollabRoomId = roomId;
@@ -278,11 +279,17 @@ export function useChatDraft(
     }
   }, { flush: 'sync' });
 
+  onActivated(() => {
+    isActiveView = true;
+    attachCollabRoom(conversationKey.value);
+  });
   onDeactivated(() => {
+    isActiveView = false;
     flush();
     detachCollabRoom();
   });
   onUnmounted(() => {
+    isActiveView = false;
     flush();
     detachCollabRoom();
   });

@@ -60,6 +60,8 @@ import {
   findTwinSpecForContext,
   isCommentAttachedToDoc,
   isContextPath,
+  isSpecFlowCoordinatorRole,
+  resolveLiveDocumentOwner,
 } from '@/utils/specflow';
 import {
   createSerializedWriteRunner,
@@ -333,11 +335,41 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     return s;
   });
 
+  function getSpecOwnerId(specPath: string | null | undefined): string | null {
+    if (!specPath) return null;
+    const raw = state.value.specs[specPath]?.owner_agent_id;
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  }
+
+  function getOwnerAgentForSpec(specPath: string | null | undefined): AgentSessionSpec | null {
+    const ownerId = getSpecOwnerId(specPath);
+    if (!ownerId) return null;
+    return (
+      resolveLiveDocumentOwner(ownerId, projectAgents.value) ??
+      resolveLiveDocumentOwner(ownerId, app.agents)
+    );
+  }
+
+  const assignableOwnerAgents = computed<AgentSessionSpec[]>(() =>
+    projectAgents.value.filter((a) => {
+      if (isSpecFlowCoordinatorRole(a.role)) return false;
+      const st = (a.status || '').toLowerCase();
+      return st !== 'stopped' && st !== 'terminated' && st !== 'error';
+    })
+  );
+
   function getLinkedAgentsForSpec(specPath: string): AgentSessionSpec[] {
     const meta = state.value.specs[specPath];
-    if (!meta || !meta.linked_agent_ids.length) return [];
+    if (!meta) return [];
+    const owner = getOwnerAgentForSpec(specPath);
     const idSet = new Set(meta.linked_agent_ids);
-    return projectAgents.value.filter((a) => idSet.has(a.entity_id));
+    if (owner) idSet.add(owner.entity_id);
+    if (idSet.size === 0) return [];
+    const list = projectAgents.value.filter((a) => idSet.has(a.entity_id));
+    if (owner) {
+      return [owner, ...list.filter((a) => a.entity_id !== owner.entity_id)];
+    }
+    return list;
   }
 
   function getSpecStatus(specPath: string): SpecFlowStatus {
@@ -568,6 +600,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         ...defaultSpecMeta(),
         ...m,
         linked_agent_ids: Array.isArray(m.linked_agent_ids) ? m.linked_agent_ids : [],
+        owner_agent_id: typeof m.owner_agent_id === 'string' && m.owner_agent_id.trim() ? m.owner_agent_id.trim() : null,
         deterministic_tests: Array.isArray(m.deterministic_tests) ? m.deterministic_tests : [],
         comments: Array.isArray(m.comments) ? m.comments : [],
         auto_updates: Array.isArray(m.auto_updates) ? m.auto_updates : [],
@@ -1829,6 +1862,27 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     updateActiveContent(next, { discrete: true });
   }
 
+  function setSpecOwner(specPath: string, agentId: string | null) {
+    const meta = ensureSpecMeta(specPath);
+    const clean = typeof agentId === 'string' && agentId.trim() ? agentId.trim() : null;
+    if ((meta.owner_agent_id ?? null) === clean) return;
+    meta.owner_agent_id = clean;
+    if (clean && !meta.linked_agent_ids.includes(clean)) {
+      meta.linked_agent_ids.unshift(clean);
+    }
+    scheduleSaveState();
+    if (clean) {
+      const ag =
+        projectAgents.value.find((a) => a.entity_id === clean) ??
+        app.agents.find((a) => a.entity_id === clean) ??
+        null;
+      const label = ag ? agentDisplayName(ag) : clean.slice(0, 8);
+      app.addToast('success', 'Document owner assigned', `${displayNameForPath(specPath)} → ${label}`);
+    } else {
+      app.addToast('info', 'Document owner cleared', `${displayNameForPath(specPath)} will use Auto Coordinator`);
+    }
+  }
+
   function setSpecStatus(specPath: string, status: SpecFlowStatus) {
     const meta = ensureSpecMeta(specPath);
     meta.status = status;
@@ -1926,7 +1980,19 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       }
     }
 
-    // 2. Pinned policy
+    // 2. Assigned Document Owner (takes precedence over global default routing policy)
+    if (specPath) {
+      const owner = getOwnerAgentForSpec(specPath);
+      if (owner) {
+        return {
+          agent: owner,
+          reason: `Assigned document owner → ${agentDisplayName(owner)}`,
+          spawned: false,
+        };
+      }
+    }
+
+    // 3. Pinned policy
     if (prefs.policy === 'pinned' && prefs.pinned_agent_id) {
       const pinned = projectAgents.value.find((a) => a.entity_id === prefs.pinned_agent_id);
       if (pinned) {
@@ -2149,10 +2215,14 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           `History v${task.from_version} → v${task.claimed_version} claimed. Coordinator dispatch deferred: ${res.dispatch_warning}`
         );
       } else {
+        const owner = getOwnerAgentForSpec(specPath);
+        const handlerLabel = owner
+          ? `Assigned owner ${agentDisplayName(owner)} handling`
+          : 'SpecFlow Coordinator coordinating';
         app.addToast(
           'success',
           'SpecFlow Exploration Started',
-          `Claimed v${task.from_version} → v${task.claimed_version} · SpecFlow Coordinator coordinating ${displayNameForPath(specPath)}`
+          `Claimed v${task.from_version} → v${task.claimed_version} · ${handlerLabel} ${displayNameForPath(specPath)}`
         );
       }
       return task;
@@ -2707,6 +2777,10 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     hasPendingApprovalForAgent,
     getAgentStatus,
     getLinkedAgentsForSpec,
+    getSpecOwnerId,
+    getOwnerAgentForSpec,
+    assignableOwnerAgents,
+    setSpecOwner,
     getSpecStatus,
     getFolderStatus,
     scheduleSaveState,
