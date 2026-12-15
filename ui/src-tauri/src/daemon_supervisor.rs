@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonSupervisorConfig {
-    /// `"wsl2"` (default on Windows when WSL2 is installed) or `"native"`.
+    /// `"native"` (default on desktop, including Windows when bundled `metrodeck-daemon.exe` is present)
+    /// or `"wsl2"` (explicit opt-in on Windows, or fallback when no native binary is bundled).
     #[serde(default = "default_backend")]
     pub backend: String,
     /// Optional specific WSL2 distro name (e.g. `"Ubuntu"`). `None` uses the default WSL distro.
@@ -36,10 +37,23 @@ pub struct DaemonSupervisorConfig {
 }
 
 fn default_backend() -> String {
-    if cfg!(target_os = "windows") {
-        "wsl2".to_string()
+    "native".to_string()
+}
+
+/// Pure backend-default selector for Windows when no `supervisor.json` exists yet:
+/// prefer the bundled/installed native `metrodeck-daemon.exe` (which updates in lockstep with
+/// `MetroDeck.exe`), falling back to `"wsl2"` only on dev/unbundled installs with WSL distros.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn resolve_default_windows_backend(
+    has_native_binary: bool,
+    has_wsl_distros: bool,
+) -> &'static str {
+    if has_native_binary {
+        "native"
+    } else if has_wsl_distros {
+        "wsl2"
     } else {
-        "native".to_string()
+        "native"
     }
 }
 
@@ -354,12 +368,15 @@ mod desktop {
         }
         #[allow(unused_mut)]
         let mut cfg = DaemonSupervisorConfig::default();
-        // On Windows, if WSL2 has no distros installed, gracefully default to native.
+        // On Windows, prefer the bundled/installed native `metrodeck-daemon.exe` (which stays
+        // in lockstep with MetroDeck.exe updates); only fall back to `"wsl2"` by default when
+        // no native binary is present and WSL2 distros exist.
         #[cfg(target_os = "windows")]
         {
-            if list_wsl_distros().is_empty() {
-                cfg.backend = "native".to_string();
-            }
+            let has_native = bundled_binary_path().is_some()
+                || installed_binary_path().is_some_and(|p| p.exists());
+            let has_wsl = !list_wsl_distros().is_empty();
+            cfg.backend = resolve_default_windows_backend(has_native, has_wsl).to_string();
         }
         cfg
     }
@@ -1379,8 +1396,7 @@ mod desktop {
             save_config(&cfg)?;
             thread::sleep(Duration::from_millis(400));
             // The app is still open, so keep Core running as an app-owned process.
-            let spawned = spawn_daemon(&cfg)?;
-            let action_desc = wait_for_health_or_exit(&cfg, spawned, 32)?;
+            let action_desc = spawn_and_wait_with_fallback(&cfg, 32)?;
             format!("Host mode off: Core now stops when MetroDeck quits ({action_desc})")
         };
         Ok(build_status(cfg, Some(action), false))
@@ -1576,7 +1592,7 @@ mod desktop {
             None => r#"--db "$HOME/.local/share/metrodeck/metrodeck.db""#.to_string(),
         };
         format!(
-            r#"BASE="$HOME/.local/share/metrodeck"; LOG="$BASE/logs/daemon.log"; mkdir -p "$BASE/logs" "$BASE/credentials" "$BASE/workspaces"; cd "$BASE" && if command -v setsid >/dev/null 2>&1; then setsid {} --bind {} {} --credentials-dir "$BASE/credentials" --workspaces-dir "$BASE/workspaces" >>"$LOG" 2>&1 </dev/null & else nohup {} --bind {} {} --credentials-dir "$BASE/credentials" --workspaces-dir "$BASE/workspaces" >>"$LOG" 2>&1 </dev/null & fi; disown 2>/dev/null || true"#,
+            r#"BASE="$HOME/.local/share/metrodeck"; LOG="$BASE/logs/daemon.log"; mkdir -p "$BASE/logs" "$BASE/credentials" "$BASE/workspaces"; touch "$LOG"; cd "$BASE" && if command -v setsid >/dev/null 2>&1; then nohup setsid {} --bind {} {} --credentials-dir "$BASE/credentials" --workspaces-dir "$BASE/workspaces" >>"$LOG" 2>&1 </dev/null & else nohup {} --bind {} {} --credentials-dir "$BASE/credentials" --workspaces-dir "$BASE/workspaces" >>"$LOG" 2>&1 </dev/null & fi; PID=$!; disown "$PID" 2>/dev/null || true; sleep 0.3"#,
             shell_single_quote(bin),
             shell_single_quote(bind),
             db_arg,
@@ -2258,6 +2274,42 @@ mod desktop {
         })
     }
 
+    /// Spawns the configured local daemon and waits for `/health`.
+    /// On Windows, if the configured `wsl2` backend fails to become healthy (e.g., stale Linux
+    /// binary, glibc mismatch, or transient `wsl.exe` exit), automatically falls back to the
+    /// bundled native `metrodeck-daemon.exe` so local Core still comes online cleanly.
+    fn spawn_and_wait_with_fallback(
+        cfg: &DaemonSupervisorConfig,
+        max_attempts: usize,
+    ) -> Result<String, String> {
+        let spawned = spawn_daemon(cfg)?;
+        let was_wsl = matches!(spawned, SpawnedDaemon::Wsl { .. });
+        match wait_for_health_or_exit(cfg, spawned, max_attempts) {
+            Ok(action) => Ok(action),
+            Err(wsl_err) if was_wsl && cfg!(target_os = "windows") => {
+                let mut native_cfg = cfg.clone();
+                native_cfg.backend = "native".to_string();
+                native_cfg.custom_binary_path = None;
+                let _ = install_or_upgrade(&native_cfg);
+                if let Some(native_bin) = detect_native_binary(&native_cfg) {
+                    let bind = effective_bind(&native_cfg);
+                    if let Ok(native_spawned) = spawn_native_daemon(&native_cfg, &bind, &native_bin)
+                    {
+                        if let Ok(native_action) =
+                            wait_for_health_or_exit(&native_cfg, native_spawned, max_attempts)
+                        {
+                            return Ok(format!(
+                                "{native_action} (auto-fallback from WSL2: {wsl_err})"
+                            ));
+                        }
+                    }
+                }
+                Err(wsl_err)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn ensure_local_daemon() -> Result<DaemonSupervisorStatus, String> {
         let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
@@ -2273,9 +2325,9 @@ mod desktop {
             let _ = wait_for_health(&cfg.bind_addr, 32);
             return Ok(build_status(cfg, Some("Started Host mode service".into()), false));
         }
-        let spawned = spawn_daemon(&cfg)?;
-        // Poll up to 8 seconds for /health to come online (failing fast on early exit).
-        let action = wait_for_health_or_exit(&cfg, spawned, 32)?;
+        // Poll up to 8 seconds for /health to come online (failing fast on early exit,
+        // and falling back from WSL2 to bundled native exe on Windows if needed).
+        let action = spawn_and_wait_with_fallback(&cfg, 32)?;
         Ok(build_status(cfg, Some(action), false))
     }
 
@@ -2295,11 +2347,9 @@ mod desktop {
             let _ = wait_for_health(&cfg.bind_addr, 24);
             return;
         }
-        if let Ok(spawned) = spawn_daemon(&cfg) {
-            // Hold the lock until the newly spawned daemon responds, exits early, or times out (up to 6s)
-            // so concurrent frontend `ensure_local_daemon` calls simply observe it healthy!
-            let _ = wait_for_health_or_exit(&cfg, spawned, 24);
-        }
+        // Hold the lock until the newly spawned daemon responds, exits early, or times out (up to 6s)
+        // so concurrent frontend `ensure_local_daemon` calls simply observe it healthy!
+        let _ = spawn_and_wait_with_fallback(&cfg, 24);
     }
 
     pub fn restart_local_daemon() -> Result<DaemonSupervisorStatus, String> {
@@ -2311,8 +2361,7 @@ mod desktop {
         }
         stop_daemon(&cfg);
         thread::sleep(Duration::from_millis(450));
-        let spawned = spawn_daemon(&cfg)?;
-        let action = wait_for_health_or_exit(&cfg, spawned, 32)?;
+        let action = spawn_and_wait_with_fallback(&cfg, 32)?;
         Ok(build_status(
             cfg,
             Some(format!("Restarted: {action}")),
@@ -2741,11 +2790,25 @@ mod tests {
             "/home/user/.local/bin/metrodeck-daemon",
             None,
         );
-        assert!(spawn.contains("setsid"));
+        assert!(spawn.contains("touch \"$LOG\""));
+        assert!(spawn.contains("nohup setsid"));
         assert!(spawn.contains("--credentials-dir"));
         assert!(spawn.contains("--workspaces-dir"));
         assert!(spawn.contains("$BASE/logs/daemon.log"));
-        assert!(spawn.contains("disown"));
+        assert!(spawn.contains("disown \"$PID\""));
+        assert!(spawn.contains("sleep 0.3"));
+    }
+
+    #[test]
+    fn windows_default_backend_prefers_bundled_native_over_wsl2() {
+        use super::resolve_default_windows_backend;
+        // Bundled/installed metrodeck-daemon.exe stays in lockstep with MetroDeck.exe updates,
+        // so it must be preferred even when Ubuntu/WSL2 is installed.
+        assert_eq!(resolve_default_windows_backend(true, true), "native");
+        assert_eq!(resolve_default_windows_backend(true, false), "native");
+        // Dev/unbundled Windows builds with WSL2 distros fall back to wsl2.
+        assert_eq!(resolve_default_windows_backend(false, true), "wsl2");
+        assert_eq!(resolve_default_windows_backend(false, false), "native");
     }
 
     #[test]
