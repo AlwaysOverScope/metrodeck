@@ -1,5 +1,6 @@
 mod bitwarden_sm;
 mod daemon_supervisor;
+mod desktop_export;
 mod desktop_notify;
 mod desktop_oauth;
 mod desktop_updater;
@@ -219,6 +220,8 @@ pub fn run() {
             desktop_oauth::open_external_url,
             desktop_oauth::open_editor_uri,
             desktop_notify::send_desktop_notification,
+            desktop_export::save_exported_file,
+            desktop_export::reveal_exported_file,
             desktop_oauth::desktop_oauth_loopback_start,
             desktop_oauth::cli_oauth_loopback_relay_listen,
             desktop_oauth::cli_oauth_loopback_relay_cancel,

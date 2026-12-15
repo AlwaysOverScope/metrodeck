@@ -11,6 +11,7 @@ import { computeConnectorGeometry, type AnchorSide } from './canvasConnectors.ts
 import { sortSectionsForRender } from './canvasSections.ts';
 import { buildComplexShapePaths, normalizeShapeVariant, type CanvasShapeVariant } from './canvasShapes.ts';
 import { detectMermaidDiagramKind } from './mermaidRenderer.ts';
+import { saveExportedBytes, type SaveExportResult } from '../services/fileExport.ts';
 
 export type ExportBoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type ExportConnectorDirection = 'forward' | 'backward' | 'both' | 'none';
@@ -1263,9 +1264,16 @@ export function triggerPdfDownload(bytes: Uint8Array, filename: string): void {
   }, 1500);
 }
 
+export type BoardPdfExportResult = SaveExportResult;
+
+export interface BoardPngExportResult extends SaveExportResult {
+  width: number;
+  height: number;
+}
+
 /**
- * High-level browser helper: export a live `ExportBoardState` (with optional DOM Mermaid snapshots)
- * and trigger a `.pdf` file download.
+ * High-level browser/desktop helper: export a live `ExportBoardState` (with optional DOM Mermaid snapshots)
+ * via Save As (Desktop Tauri / File System Access API) or standard `.pdf` file download.
  */
 export async function exportBoardToPdf(
   board: ExportBoardState,
@@ -1274,7 +1282,7 @@ export async function exportBoardToPdf(
     theme?: 'light' | 'dark';
     boardStageEl?: HTMLElement | null;
   } = {}
-): Promise<{ filename: string; byteLength: number }> {
+): Promise<BoardPdfExportResult> {
   const theme = opts.theme ?? 'light';
   const mermaidImages = opts.boardStageEl
     ? await captureBoardMermaidSnapshots(opts.boardStageEl, theme)
@@ -1285,8 +1293,12 @@ export async function exportBoardToPdf(
     mermaidImages,
   });
   const filename = sanitizePdfFilename(opts.title);
-  triggerPdfDownload(bytes, filename);
-  return { filename, byteLength: bytes.byteLength };
+  return saveExportedBytes(bytes, {
+    filename,
+    mimeType: 'application/pdf',
+    description: 'PDF Document',
+    extension: 'pdf',
+  });
 }
 
 /**
@@ -1296,7 +1308,7 @@ export async function exportBoardJsonToPdf(
   rawJson: string,
   title?: string,
   theme: 'light' | 'dark' = 'light'
-): Promise<{ filename: string; byteLength: number }> {
+): Promise<BoardPdfExportResult> {
   const board = parseBoardJsonForExport(rawJson);
   return exportBoardToPdf(board, { title, theme });
 }
@@ -1685,23 +1697,9 @@ async function captureBoardMermaidDataUrls(
   return out;
 }
 
-function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.style.display = 'none';
-  document.body.appendChild(anchor);
-  anchor.click();
-  setTimeout(() => {
-    anchor.remove();
-    URL.revokeObjectURL(url);
-  }, 1500);
-}
-
 /**
- * High-level browser helper: render a live `ExportBoardState` to a crisp 2x HiDPI `.png`
- * and trigger a file download.
+ * High-level browser/desktop helper: render a live `ExportBoardState` to a crisp 2x HiDPI `.png`
+ * and save via Save As (Desktop Tauri / File System Access API) or browser download.
  */
 export async function exportBoardToPng(
   board: ExportBoardState,
@@ -1711,7 +1709,7 @@ export async function exportBoardToPng(
     pixelRatio?: number;
     boardStageEl?: HTMLElement | null;
   } = {}
-): Promise<{ filename: string; byteLength: number; width: number; height: number }> {
+): Promise<BoardPngExportResult> {
   const theme = opts.theme ?? 'light';
   const mermaidDataUrls = opts.boardStageEl
     ? await captureBoardMermaidDataUrls(opts.boardStageEl, theme)
@@ -1754,9 +1752,15 @@ export async function exportBoardToPng(
       }, 'image/png');
     });
 
+    const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
     const filename = sanitizePngFilename(opts.title);
-    triggerBlobDownload(pngBlob, filename);
-    return { filename, byteLength: pngBlob.size, width: outW, height: outH };
+    const saved = await saveExportedBytes(pngBytes, {
+      filename,
+      mimeType: 'image/png',
+      description: 'PNG Image',
+      extension: 'png',
+    });
+    return { ...saved, width: outW, height: outH };
   } finally {
     URL.revokeObjectURL(svgUrl);
   }
@@ -1769,7 +1773,7 @@ export async function exportBoardJsonToPng(
   rawJson: string,
   title?: string,
   theme: 'light' | 'dark' = 'light'
-): Promise<{ filename: string; byteLength: number; width: number; height: number }> {
+): Promise<BoardPngExportResult> {
   const board = parseBoardJsonForExport(rawJson);
   return exportBoardToPng(board, { title, theme });
 }

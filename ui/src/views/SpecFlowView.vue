@@ -10,7 +10,12 @@ import SfActivityFeed from '@/components/specflow/SfActivityFeed.vue';
 import SfHistoryDrawer from '@/components/specflow/SfHistoryDrawer.vue';
 import SfStatusIcon from '@/components/specflow/SfStatusIcon.vue';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
-import { exportBoardJsonToPdf, exportBoardJsonToPng } from '@/utils/canvasPdfExport';
+import {
+  exportBoardJsonToPdf,
+  exportBoardJsonToPng,
+  type BoardPdfExportResult,
+  type BoardPngExportResult,
+} from '@/utils/canvasPdfExport';
 import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
@@ -208,7 +213,7 @@ async function handleExportActiveBoardPdf() {
       return;
     }
     const res = await exportBoardJsonToPdf(sf.activeContent, activeBreadcrumb.value.title);
-    app.addToast('success', 'Exported diagram PDF', res.filename);
+    app.notifyExportLanded('PDF', res);
   } catch (err) {
     app.addToast(
       'danger',
@@ -230,7 +235,7 @@ async function handleExportBoardEntryPdf(entry: NoteTreeEntry) {
         ? sf.activeContent
         : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
     const res = await exportBoardJsonToPdf(raw, sf.displayNameForPath(entry.rel_path));
-    app.addToast('success', 'Exported diagram PDF', res.filename);
+    app.notifyExportLanded('PDF', res);
   } catch (err) {
     app.addToast(
       'danger',
@@ -240,8 +245,8 @@ async function handleExportBoardEntryPdf(entry: NoteTreeEntry) {
   }
 }
 
-function handleBoardExportedPdf(payload: { filename: string; byteLength: number }) {
-  app.addToast('success', 'Exported diagram PDF', payload.filename);
+function handleBoardExportedPdf(payload: BoardPdfExportResult) {
+  app.notifyExportLanded('PDF', payload);
 }
 
 async function handleExportActiveBoardPng() {
@@ -253,7 +258,7 @@ async function handleExportActiveBoardPng() {
       return;
     }
     const res = await exportBoardJsonToPng(sf.activeContent, activeBreadcrumb.value.title);
-    app.addToast('success', 'Exported diagram PNG', res.filename);
+    app.notifyExportLanded('PNG', res);
   } catch (err) {
     app.addToast(
       'danger',
@@ -275,7 +280,7 @@ async function handleExportBoardEntryPng(entry: NoteTreeEntry) {
         ? sf.activeContent
         : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
     const res = await exportBoardJsonToPng(raw, sf.displayNameForPath(entry.rel_path));
-    app.addToast('success', 'Exported diagram PNG', res.filename);
+    app.notifyExportLanded('PNG', res);
   } catch (err) {
     app.addToast(
       'danger',
@@ -285,13 +290,8 @@ async function handleExportBoardEntryPng(entry: NoteTreeEntry) {
   }
 }
 
-function handleBoardExportedPng(payload: {
-  filename: string;
-  byteLength: number;
-  width: number;
-  height: number;
-}) {
-  app.addToast('success', 'Exported diagram PNG', payload.filename);
+function handleBoardExportedPng(payload: BoardPngExportResult) {
+  app.notifyExportLanded('PNG', payload);
 }
 
 function handleInsertInlineCanvas() {

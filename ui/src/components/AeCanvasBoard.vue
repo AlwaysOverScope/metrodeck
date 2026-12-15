@@ -62,7 +62,12 @@ import {
   mergeCanvasBoardStates,
   type CanvasBoardLike,
 } from '@/utils/canvasCollabMerge';
-import { exportBoardToPdf, exportBoardToPng } from '@/utils/canvasPdfExport';
+import {
+  exportBoardToPdf,
+  exportBoardToPng,
+  type BoardPdfExportResult,
+  type BoardPngExportResult,
+} from '@/utils/canvasPdfExport';
 
 export type BoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type ShapeVariant = CanvasShapeVariant;
@@ -147,11 +152,8 @@ const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
   (e: 'undo'): void;
   (e: 'redo'): void;
-  (e: 'exported-pdf', payload: { filename: string; byteLength: number }): void;
-  (
-    e: 'exported-png',
-    payload: { filename: string; byteLength: number; width: number; height: number }
-  ): void;
+  (e: 'exported-pdf', payload: BoardPdfExportResult): void;
+  (e: 'exported-png', payload: BoardPngExportResult): void;
   (
     e: 'collab-presence',
     payload: {
@@ -3968,7 +3970,7 @@ const stageCursorClass = computed(() => {
 const exportingPdf = ref(false);
 const exportingPng = ref(false);
 
-async function handleExportPdf(): Promise<{ filename: string; byteLength: number } | null> {
+async function handleExportPdf(): Promise<BoardPdfExportResult | null> {
   if (exportingPdf.value) return null;
   exportingPdf.value = true;
   try {
@@ -3977,19 +3979,16 @@ async function handleExportPdf(): Promise<{ filename: string; byteLength: number
       theme: 'light',
       boardStageEl: stageRef.value,
     });
-    emit('exported-pdf', result);
+    if (result.saved && !result.cancelled) {
+      emit('exported-pdf', result);
+    }
     return result;
   } finally {
     exportingPdf.value = false;
   }
 }
 
-async function handleExportPng(): Promise<{
-  filename: string;
-  byteLength: number;
-  width: number;
-  height: number;
-} | null> {
+async function handleExportPng(): Promise<BoardPngExportResult | null> {
   if (exportingPng.value) return null;
   exportingPng.value = true;
   try {
@@ -3999,7 +3998,9 @@ async function handleExportPng(): Promise<{
       pixelRatio: 2,
       boardStageEl: stageRef.value,
     });
-    emit('exported-png', result);
+    if (result.saved && !result.cancelled) {
+      emit('exported-png', result);
+    }
     return result;
   } finally {
     exportingPng.value = false;
