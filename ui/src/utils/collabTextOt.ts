@@ -1,0 +1,679 @@
+/**
+ * Google-Docs-style Operational Transformation (OT) & live multi-cursor helpers for MetroDeck's
+ * realtime collaborative prompt composer.
+ *
+ * All offsets are UTF-16 code-unit indices matching JavaScript `String`, `<textarea>.selectionStart`,
+ * `<textarea>.selectionEnd`, and the Rust server's `utf16_len` / `utf16_offset_to_byte_index`.
+ */
+
+import type { CollabDraftAck, CollabDraftState, CollabTextOp } from '@/types/protocol';
+
+interface ElemDelete {
+  kind: 'delete';
+  index: number;
+  len: number;
+}
+
+interface ElemInsert {
+  kind: 'insert';
+  index: number;
+  text: string;
+}
+
+type ElemOp = ElemDelete | ElemInsert;
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * Computes the minimal single-splice UTF-16 operation turning `prevText` into `nextText`,
+ * never splitting UTF-16 surrogate pairs so indices match Rust `char`-boundary diffs.
+ */
+export function computeTextOp(
+  prevText: string,
+  nextText: string,
+  baseVersion: number,
+  clientOpId?: number | null
+): CollabTextOp | null {
+  if (prevText === nextText) return null;
+
+  let prefix = 0;
+  const minLen = Math.min(prevText.length, nextText.length);
+  while (prefix < minLen && prevText.charCodeAt(prefix) === nextText.charCodeAt(prefix)) {
+    prefix += 1;
+  }
+  // Never split a UTF-16 surrogate pair at the prefix boundary
+  if (
+    prefix > 0 &&
+    isHighSurrogate(prevText.charCodeAt(prefix - 1)) &&
+    ((prefix < prevText.length && isLowSurrogate(prevText.charCodeAt(prefix))) ||
+      (prefix < nextText.length && isLowSurrogate(nextText.charCodeAt(prefix))))
+  ) {
+    prefix -= 1;
+  }
+
+  let prevEnd = prevText.length;
+  let nextEnd = nextText.length;
+  while (
+    prevEnd > prefix &&
+    nextEnd > prefix &&
+    prevText.charCodeAt(prevEnd - 1) === nextText.charCodeAt(nextEnd - 1)
+  ) {
+    prevEnd -= 1;
+    nextEnd -= 1;
+  }
+  // Never split a UTF-16 surrogate pair at the suffix boundary
+  if (
+    prevEnd < prevText.length &&
+    isLowSurrogate(prevText.charCodeAt(prevEnd)) &&
+    ((prevEnd > prefix && isHighSurrogate(prevText.charCodeAt(prevEnd - 1))) ||
+      (nextEnd > prefix && isHighSurrogate(nextText.charCodeAt(nextEnd - 1))))
+  ) {
+    prevEnd += 1;
+    nextEnd += 1;
+  }
+
+  const op: CollabTextOp = {
+    base_version: baseVersion,
+    index: prefix,
+    delete_count: Math.max(0, prevEnd - prefix),
+    insert: nextText.slice(prefix, nextEnd),
+  };
+  if (typeof clientOpId === 'number') {
+    op.client_op_id = clientOpId;
+  }
+  return op;
+}
+
+export function applyTextOp(text: string, op: CollabTextOp): string {
+  const start = Math.max(0, Math.min(text.length, Math.floor(op.index)));
+  const del = Math.max(0, Math.floor(op.delete_count || 0));
+  const end = Math.min(text.length, start + del);
+  return text.slice(0, start) + (op.insert || '') + text.slice(end);
+}
+
+export function applyTextOps(text: string, ops: ReadonlyArray<CollabTextOp>): string {
+  let cur = text;
+  for (const op of ops) {
+    cur = applyTextOp(cur, op);
+  }
+  return cur;
+}
+
+function opToElems(op: CollabTextOp): ElemOp[] {
+  const out: ElemOp[] = [];
+  if (op.delete_count > 0) {
+    out.push({ kind: 'delete', index: op.index, len: op.delete_count });
+  }
+  if (op.insert.length > 0) {
+    out.push({ kind: 'insert', index: op.index, text: op.insert });
+  }
+  return out;
+}
+
+function opsToElems(ops: ReadonlyArray<CollabTextOp>): ElemOp[] {
+  const out: ElemOp[] = [];
+  for (const op of ops) {
+    out.push(...opToElems(op));
+  }
+  return out;
+}
+
+function elemsToOps(
+  elems: ReadonlyArray<ElemOp>,
+  baseVersion: number,
+  clientOpId?: number | null
+): CollabTextOp[] {
+  const out: CollabTextOp[] = [];
+  for (const elem of elems) {
+    if (elem.kind === 'delete') {
+      if (elem.len <= 0) continue;
+      const op: CollabTextOp = {
+        base_version: baseVersion,
+        index: elem.index,
+        delete_count: elem.len,
+        insert: '',
+      };
+      if (typeof clientOpId === 'number') op.client_op_id = clientOpId;
+      out.push(op);
+    } else if (elem.text.length > 0) {
+      const last = out[out.length - 1];
+      if (last && last.insert.length === 0 && last.index === elem.index) {
+        last.insert = elem.text;
+        continue;
+      }
+      const op: CollabTextOp = {
+        base_version: baseVersion,
+        index: elem.index,
+        delete_count: 0,
+        insert: elem.text,
+      };
+      if (typeof clientOpId === 'number') op.client_op_id = clientOpId;
+      out.push(op);
+    }
+  }
+  return out;
+}
+
+function transformElemPair(
+  a: ElemOp,
+  b: ElemOp,
+  aWinsTie: boolean
+): { aPrime: ElemOp[]; bPrime: ElemOp[] } {
+  if (a.kind === 'insert' && b.kind === 'insert') {
+    if (a.index < b.index || (a.index === b.index && aWinsTie)) {
+      return {
+        aPrime: [{ kind: 'insert', index: a.index, text: a.text }],
+        bPrime: [{ kind: 'insert', index: b.index + a.text.length, text: b.text }],
+      };
+    }
+    return {
+      aPrime: [{ kind: 'insert', index: a.index + b.text.length, text: a.text }],
+      bPrime: [{ kind: 'insert', index: b.index, text: b.text }],
+    };
+  }
+
+  if (a.kind === 'insert' && b.kind === 'delete') {
+    const bEnd = b.index + b.len;
+    if (a.index <= b.index) {
+      return {
+        aPrime: [{ kind: 'insert', index: a.index, text: a.text }],
+        bPrime: [{ kind: 'delete', index: b.index + a.text.length, len: b.len }],
+      };
+    }
+    if (a.index >= bEnd) {
+      return {
+        aPrime: [{ kind: 'insert', index: a.index - b.len, text: a.text }],
+        bPrime: [{ kind: 'delete', index: b.index, len: b.len }],
+      };
+    }
+    const leftLen = a.index - b.index;
+    const rightLen = bEnd - a.index;
+    const bOut: ElemOp[] = [];
+    if (leftLen > 0) {
+      bOut.push({ kind: 'delete', index: b.index, len: leftLen });
+    }
+    if (rightLen > 0) {
+      bOut.push({ kind: 'delete', index: b.index + a.text.length, len: rightLen });
+    }
+    return {
+      aPrime: [{ kind: 'insert', index: b.index, text: a.text }],
+      bPrime: bOut,
+    };
+  }
+
+  if (a.kind === 'delete' && b.kind === 'insert') {
+    const swapped = transformElemPair(b, a, !aWinsTie);
+    return { aPrime: swapped.bPrime, bPrime: swapped.aPrime };
+  }
+
+  // delete vs delete
+  const da = a as ElemDelete;
+  const db = b as ElemDelete;
+  const aEnd = da.index + da.len;
+  const bEnd = db.index + db.len;
+  const ovStart = Math.max(da.index, db.index);
+  const ovEnd = Math.min(aEnd, bEnd);
+  const ovLen = Math.max(0, ovEnd - ovStart);
+
+  const newDa = da.len - ovLen;
+  const newIa = da.index <= db.index ? da.index : db.index + Math.max(0, da.index - bEnd);
+  const newDb = db.len - ovLen;
+  const newIb = db.index <= da.index ? db.index : da.index + Math.max(0, db.index - aEnd);
+
+  return {
+    aPrime: newDa > 0 ? [{ kind: 'delete', index: newIa, len: newDa }] : [],
+    bPrime: newDb > 0 ? [{ kind: 'delete', index: newIb, len: newDb }] : [],
+  };
+}
+
+function transformElemLists(
+  asList: ReadonlyArray<ElemOp>,
+  bsList: ReadonlyArray<ElemOp>,
+  aWinsTie: boolean
+): { aPrime: ElemOp[]; bPrime: ElemOp[] } {
+  if (asList.length === 0) return { aPrime: [], bPrime: [...bsList] };
+  if (bsList.length === 0) return { aPrime: [...asList], bPrime: [] };
+  if (asList.length === 1 && bsList.length === 1) {
+    return transformElemPair(asList[0], bsList[0], aWinsTie);
+  }
+  if (bsList.length > 1) {
+    let curAs: ElemOp[] = [...asList];
+    const outBs: ElemOp[] = [];
+    for (const b of bsList) {
+      const res = transformElemLists(curAs, [b], aWinsTie);
+      curAs = res.aPrime;
+      outBs.push(...res.bPrime);
+    }
+    return { aPrime: curAs, bPrime: outBs };
+  }
+  let curBs: ElemOp[] = [...bsList];
+  const outAs: ElemOp[] = [];
+  for (const a of asList) {
+    const res = transformElemLists([a], curBs, aWinsTie);
+    outAs.push(...res.aPrime);
+    curBs = res.bPrime;
+  }
+  return { aPrime: outAs, bPrime: curBs };
+}
+
+/**
+ * Transforms two concurrent op lists `asOps` and `bsOps` authored against the same base state,
+ * satisfying TP1: `applyTextOps(applyTextOps(s, asOps), bPrime) === applyTextOps(applyTextOps(s, bsOps), aPrime)`.
+ */
+export function transformOpLists(
+  asOps: ReadonlyArray<CollabTextOp>,
+  bsOps: ReadonlyArray<CollabTextOp>,
+  aWinsTie: boolean,
+  nextBaseVersion = 0,
+  aClientOpId?: number | null
+): { aPrime: CollabTextOp[]; bPrime: CollabTextOp[] } {
+  const { aPrime, bPrime } = transformElemLists(opsToElems(asOps), opsToElems(bsOps), aWinsTie);
+  return {
+    aPrime: elemsToOps(aPrime, nextBaseVersion, aClientOpId),
+    bPrime: elemsToOps(bPrime, nextBaseVersion),
+  };
+}
+
+/**
+ * Transforms a single UTF-16 caret offset through an edit op.
+ * When `biasAfterInsertAtPos` is `false` (default for remote edits), an insertion at the exact
+ * caret position keeps the caret before the inserted text (Google Docs behavior).
+ */
+export function transformCursorPos(
+  pos: number,
+  op: CollabTextOp,
+  biasAfterInsertAtPos = false
+): number {
+  let p = Math.max(0, Math.floor(pos));
+  if (op.delete_count > 0) {
+    const delStart = op.index;
+    const delEnd = op.index + op.delete_count;
+    if (p >= delEnd) {
+      p -= op.delete_count;
+    } else if (p > delStart) {
+      p = delStart;
+    }
+  }
+  if (op.insert.length > 0 && (op.index < p || (biasAfterInsertAtPos && op.index === p))) {
+    p += op.insert.length;
+  }
+  return Math.max(0, p);
+}
+
+export function transformCursorRange(
+  start: number,
+  end: number,
+  ops: ReadonlyArray<CollabTextOp>,
+  maxLen: number,
+  biasAfterInsertAtPos = false
+): { start: number; end: number } {
+  let s = start;
+  let e = end;
+  for (const op of ops) {
+    s = transformCursorPos(s, op, biasAfterInsertAtPos);
+    e = transformCursorPos(e, op, biasAfterInsertAtPos);
+  }
+  return {
+    start: Math.max(0, Math.min(maxLen, s)),
+    end: Math.max(0, Math.min(maxLen, e)),
+  };
+}
+
+const LEGACY_ACK_TIMEOUT_MS = 2500;
+
+/**
+ * Client-side Google Docs (Jupiter) OT state machine for a single session prompt draft.
+ * Ensures concurrent typing across Mac, Windows, and Android converges cleanly without
+ * overwriting each other's edits or jumping local cursors.
+ */
+export class CollabDraftOtSession {
+  serverVersion = 0;
+  syncedText = '';
+  localText = '';
+  inFlight: CollabTextOp | null = null;
+  inFlightSentAt = 0;
+  pendingOps: CollabTextOp[] = [];
+  private nextClientOpId = 1;
+  private selfClientId: string;
+
+  constructor(selfClientId: string, initialText = '') {
+    this.selfClientId = selfClientId;
+    this.syncedText = initialText;
+    this.localText = initialText;
+  }
+
+  setSelfClientId(clientId: string): void {
+    this.selfClientId = clientId;
+  }
+
+  resetTransportState(localText: string): void {
+    this.serverVersion = 0;
+    this.syncedText = '';
+    this.localText = localText;
+    this.inFlight = null;
+    this.inFlightSentAt = 0;
+    this.pendingOps = [];
+  }
+
+  /**
+   * Align local text when switching sessions or loading from local cache while disconnected.
+   */
+  syncLocalOnly(text: string): void {
+    this.localText = text;
+    if (!this.inFlight && this.pendingOps.length === 0 && this.serverVersion === 0) {
+      this.syncedText = text;
+    }
+  }
+
+  /**
+   * Hydrate from a `RoomSnapshot` draft when joining a room.
+   */
+  hydrateFromSnapshot(draft: { text: string; version: number }): {
+    nextLocalText: string;
+    changed: boolean;
+  } {
+    if (draft.version < this.serverVersion) {
+      return { nextLocalText: this.localText, changed: false };
+    }
+    if (this.inFlight || this.pendingOps.length > 0) {
+      return { nextLocalText: this.localText, changed: false };
+    }
+    const changed = draft.text !== this.localText;
+    this.serverVersion = draft.version;
+    this.syncedText = draft.text;
+    this.localText = draft.text;
+    return { nextLocalText: this.localText, changed };
+  }
+
+  /**
+   * Record a local edit from the user's `<textarea>` and return an op to transmit if the channel
+   * is clear (or buffer in `pendingOps` while one op is in flight).
+   */
+  applyLocalEdit(
+    nextLocalText: string,
+    nowMs = Date.now()
+  ): { opToSend: CollabTextOp | null; appliedLocalOps: CollabTextOp[] } {
+    const diff = computeTextOp(this.localText, nextLocalText, this.serverVersion);
+    if (!diff) {
+      return { opToSend: null, appliedLocalOps: [] };
+    }
+    this.localText = nextLocalText;
+
+    // Graceful fallback when talking to an older daemon that does not emit `draft_ack`
+    if (this.inFlight && nowMs - this.inFlightSentAt > LEGACY_ACK_TIMEOUT_MS) {
+      this.syncedText = applyTextOp(this.syncedText, this.inFlight);
+      this.serverVersion += 1;
+      this.inFlight = null;
+      this.inFlightSentAt = 0;
+    }
+
+    if (!this.inFlight) {
+      // Compute clean op from syncedText -> localText so any buffered pending ops coalesce
+      const opToSend = computeTextOp(
+        this.syncedText,
+        this.localText,
+        this.serverVersion,
+        this.nextClientOpId++
+      );
+      this.pendingOps = [];
+      if (opToSend) {
+        this.inFlight = opToSend;
+        this.inFlightSentAt = nowMs;
+      }
+      return { opToSend, appliedLocalOps: [diff] };
+    }
+
+    this.pendingOps.push(diff);
+    return { opToSend: null, appliedLocalOps: [diff] };
+  }
+
+  /**
+   * Handle authoritative `DraftAck` from the server for our own in-flight op, and flush any
+   * locally buffered `pendingOps` immediately.
+   */
+  handleAck(
+    ack: Pick<CollabDraftAck, 'version' | 'client_op_id' | 'text' | 'ops'>,
+    nowMs = Date.now()
+  ): { nextOpToSend: CollabTextOp | null; reconciledText: string | null } {
+    if (
+      this.inFlight &&
+      (ack.client_op_id == null || this.inFlight.client_op_id === ack.client_op_id)
+    ) {
+      this.serverVersion = Math.max(this.serverVersion, ack.version);
+      this.syncedText = ack.text;
+      this.inFlight = null;
+      this.inFlightSentAt = 0;
+
+      if (this.pendingOps.length > 0) {
+        const expectedLocal = applyTextOps(this.syncedText, this.pendingOps);
+        const reconciled = expectedLocal !== this.localText ? expectedLocal : null;
+        this.localText = expectedLocal;
+        const nextOp = computeTextOp(
+          this.syncedText,
+          this.localText,
+          this.serverVersion,
+          this.nextClientOpId++
+        );
+        this.pendingOps = [];
+        if (nextOp) {
+          this.inFlight = nextOp;
+          this.inFlightSentAt = nowMs;
+        }
+        return { nextOpToSend: nextOp, reconciledText: reconciled };
+      }
+
+      if (this.localText !== ack.text) {
+        this.localText = ack.text;
+        return { nextOpToSend: null, reconciledText: ack.text };
+      }
+      return { nextOpToSend: null, reconciledText: null };
+    }
+
+    this.serverVersion = Math.max(this.serverVersion, ack.version);
+    return { nextOpToSend: null, reconciledText: null };
+  }
+
+  /**
+   * Merge an incoming `DraftBroadcast` from another device into our local document via OT,
+   * preserving any in-flight or pending local keystrokes and returning the exact ops applied to
+   * our local buffer so the local caret transforms cleanly.
+   */
+  handleRemoteBroadcast(
+    incoming: Pick<
+      CollabDraftState,
+      'text' | 'version' | 'ops' | 'cursor_start' | 'cursor_end' | 'updated_by'
+    >
+  ): {
+    nextLocalText: string;
+    remoteOpsAppliedToLocal: CollabTextOp[];
+    changed: boolean;
+    remoteCursorStart: number | null;
+    remoteCursorEnd: number | null;
+  } {
+    if (incoming.version <= this.serverVersion) {
+      return {
+        nextLocalText: this.localText,
+        remoteOpsAppliedToLocal: [],
+        changed: false,
+        remoteCursorStart: incoming.cursor_start ?? null,
+        remoteCursorEnd: incoming.cursor_end ?? null,
+      };
+    }
+
+    const remoteOps: CollabTextOp[] =
+      incoming.ops && incoming.ops.length > 0
+        ? incoming.ops
+        : (() => {
+            const diff = computeTextOp(this.syncedText, incoming.text, this.serverVersion);
+            return diff ? [diff] : [];
+          })();
+
+    this.syncedText = incoming.text;
+    this.serverVersion = incoming.version;
+
+    const aWinsTie = this.selfClientId < incoming.updated_by.client_id;
+    let curRemote: CollabTextOp[] = remoteOps;
+    let remoteCs = typeof incoming.cursor_start === 'number' ? incoming.cursor_start : null;
+    let remoteCe =
+      typeof incoming.cursor_end === 'number'
+        ? incoming.cursor_end
+        : remoteCs;
+
+    if (this.inFlight) {
+      const clientOpId = this.inFlight.client_op_id;
+      const { aPrime, bPrime } = transformOpLists(
+        [this.inFlight],
+        curRemote,
+        aWinsTie,
+        this.serverVersion,
+        clientOpId
+      );
+      if (remoteCs !== null) {
+        const transformed = transformCursorRange(
+          remoteCs,
+          remoteCe ?? remoteCs,
+          aPrime,
+          Number.MAX_SAFE_INTEGER,
+          false
+        );
+        remoteCs = transformed.start;
+        remoteCe = transformed.end;
+      }
+      if (aPrime.length === 1) {
+        this.inFlight = aPrime[0];
+      } else if (aPrime.length === 0) {
+        // Keep tracking the client_op_id as a no-op until the server ack arrives
+        this.inFlight = {
+          base_version: this.serverVersion,
+          index: 0,
+          delete_count: 0,
+          insert: '',
+          client_op_id: clientOpId,
+        };
+      } else {
+        this.inFlight = aPrime[0];
+        this.pendingOps = [...aPrime.slice(1), ...this.pendingOps];
+      }
+      curRemote = bPrime;
+    }
+
+    if (this.pendingOps.length > 0) {
+      const { aPrime, bPrime } = transformOpLists(
+        this.pendingOps,
+        curRemote,
+        aWinsTie,
+        this.serverVersion
+      );
+      if (remoteCs !== null) {
+        const transformed = transformCursorRange(
+          remoteCs,
+          remoteCe ?? remoteCs,
+          aPrime,
+          Number.MAX_SAFE_INTEGER,
+          false
+        );
+        remoteCs = transformed.start;
+        remoteCe = transformed.end;
+      }
+      this.pendingOps = aPrime;
+      curRemote = bPrime;
+    }
+
+    let nextLocalText = applyTextOps(this.localText, curRemote);
+    if (!this.inFlight && this.pendingOps.length === 0 && nextLocalText !== incoming.text) {
+      // Exact convergence guard when no local edits are unacknowledged
+      nextLocalText = incoming.text;
+    }
+
+    const changed = nextLocalText !== this.localText;
+    this.localText = nextLocalText;
+
+    const maxLen = this.localText.length;
+    if (remoteCs !== null) {
+      remoteCs = Math.max(0, Math.min(maxLen, remoteCs));
+      remoteCe = Math.max(0, Math.min(maxLen, remoteCe ?? remoteCs));
+    }
+
+    return {
+      nextLocalText,
+      remoteOpsAppliedToLocal: curRemote,
+      changed,
+      remoteCursorStart: remoteCs,
+      remoteCursorEnd: remoteCe,
+    };
+  }
+
+  handleClear(version: number): void {
+    this.serverVersion = Math.max(this.serverVersion, version);
+    this.syncedText = '';
+    this.localText = '';
+    this.inFlight = null;
+    this.inFlightSentAt = 0;
+    this.pendingOps = [];
+  }
+}
+
+export interface CollaboratorColorToken {
+  caret: string;
+  tagBg: string;
+  tagText: string;
+  selectionBg: string;
+}
+
+const COLLABORATOR_PALETTE: ReadonlyArray<CollaboratorColorToken> = [
+  {
+    caret: '#38bdf8',
+    tagBg: '#0284c7',
+    tagText: '#f8fafc',
+    selectionBg: 'rgba(56, 189, 248, 0.22)',
+  },
+  {
+    caret: '#a78bfa',
+    tagBg: '#7c3aed',
+    tagText: '#f8fafc',
+    selectionBg: 'rgba(167, 139, 250, 0.22)',
+  },
+  {
+    caret: '#34d399',
+    tagBg: '#059669',
+    tagText: '#f8fafc',
+    selectionBg: 'rgba(52, 211, 153, 0.22)',
+  },
+  {
+    caret: '#fbbf24',
+    tagBg: '#d97706',
+    tagText: '#ffffff',
+    selectionBg: 'rgba(251, 191, 36, 0.22)',
+  },
+  {
+    caret: '#fb7185',
+    tagBg: '#e11d48',
+    tagText: '#fff1f2',
+    selectionBg: 'rgba(251, 113, 133, 0.22)',
+  },
+  {
+    caret: '#60a5fa',
+    tagBg: '#2563eb',
+    tagText: '#f8fafc',
+    selectionBg: 'rgba(96, 165, 250, 0.22)',
+  },
+];
+
+/**
+ * Deterministic high-contrast collaborator cursor palette keyed by `client_id`.
+ */
+export function assignCollaboratorColor(clientId: string): CollaboratorColorToken {
+  let hash = 2166136261;
+  for (let i = 0; i < clientId.length; i += 1) {
+    hash ^= clientId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const idx = Math.abs(hash) % COLLABORATOR_PALETTE.length;
+  return COLLABORATOR_PALETTE[idx];
+}

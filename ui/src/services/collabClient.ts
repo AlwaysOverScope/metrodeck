@@ -11,10 +11,12 @@
 import type {
   CollabActor,
   CollabConfig,
+  CollabDraftAck,
   CollabDraftState,
   CollabNoteLiveState,
   CollabPresenceEntry,
   CollabScope,
+  CollabTextOp,
 } from '@/types/protocol';
 import {
   buildCollabWsUrl,
@@ -72,6 +74,7 @@ export interface CollabClientOptions {
   onPresenceUpdate: (roomId: string, peer: CollabPresenceEntry) => void;
   onPeerLeft: (roomId: string, clientId: string, userId: string) => void;
   onDraftBroadcast: (draft: CollabDraftState) => void;
+  onDraftAck?: (ack: CollabDraftAck) => void;
   onDraftCleared: (payload: {
     roomId: string;
     projectId: string;
@@ -120,8 +123,29 @@ function isValidActor(val: unknown): val is CollabActor {
   );
 }
 
+function isValidTextOp(val: unknown): val is CollabTextOp {
+  if (!isPlainRecord(val)) return false;
+  return (
+    typeof val.base_version === 'number' &&
+    Number.isFinite(val.base_version) &&
+    typeof val.index === 'number' &&
+    Number.isFinite(val.index) &&
+    typeof val.delete_count === 'number' &&
+    Number.isFinite(val.delete_count) &&
+    typeof val.insert === 'string'
+  );
+}
+
 function isValidPresenceEntry(val: unknown): val is CollabPresenceEntry {
   if (!isPlainRecord(val)) return false;
+  const csOk =
+    val.cursor_start === undefined ||
+    val.cursor_start === null ||
+    (typeof val.cursor_start === 'number' && Number.isFinite(val.cursor_start));
+  const ceOk =
+    val.cursor_end === undefined ||
+    val.cursor_end === null ||
+    (typeof val.cursor_end === 'number' && Number.isFinite(val.cursor_end));
   const cxOk =
     val.cursor_x === undefined ||
     val.cursor_x === null ||
@@ -139,11 +163,23 @@ function isValidPresenceEntry(val: unknown): val is CollabPresenceEntry {
     val.active_tool === undefined ||
     val.active_tool === null ||
     typeof val.active_tool === 'string';
-  return isValidActor(val.actor) && typeof val.activity === 'string' && cxOk && cyOk && selOk && toolOk;
+  return (
+    isValidActor(val.actor) &&
+    typeof val.activity === 'string' &&
+    csOk &&
+    ceOk &&
+    cxOk &&
+    cyOk &&
+    selOk &&
+    toolOk
+  );
 }
 
 function isValidDraftState(val: unknown): val is CollabDraftState {
   if (!isPlainRecord(val)) return false;
+  const opsOk =
+    val.ops === undefined ||
+    (Array.isArray(val.ops) && val.ops.every(isValidTextOp));
   return (
     isSafeKey(val.room_id) &&
     typeof val.project_id === 'string' &&
@@ -151,8 +187,25 @@ function isValidDraftState(val: unknown): val is CollabDraftState {
     typeof val.text === 'string' &&
     typeof val.version === 'number' &&
     Number.isFinite(val.version) &&
+    opsOk &&
     isValidActor(val.updated_by) &&
     typeof val.updated_at === 'string'
+  );
+}
+
+function isValidDraftAck(val: unknown): val is CollabDraftAck {
+  if (!isPlainRecord(val)) return false;
+  const opsOk =
+    val.ops === undefined ||
+    (Array.isArray(val.ops) && val.ops.every(isValidTextOp));
+  return (
+    isSafeKey(val.room_id) &&
+    typeof val.project_id === 'string' &&
+    typeof val.session_key === 'string' &&
+    typeof val.version === 'number' &&
+    Number.isFinite(val.version) &&
+    typeof val.text === 'string' &&
+    opsOk
   );
 }
 
@@ -197,6 +250,7 @@ export class RealtimeCollabClient {
   private connectedPeers = 0;
   private scopePeers: CollabActor[] = [];
   private activeTargetUrl: string | null = null;
+  private rejoinAttemptsThisSocket = 0;
 
   constructor(private opts: CollabClientOptions) {}
 
@@ -310,6 +364,7 @@ export class RealtimeCollabClient {
       this.backoffIdx = 0;
       this.consecutiveQuickFails = 0;
       this.consecutiveAuthFails = 0;
+      this.rejoinAttemptsThisSocket = 0;
     }
 
     if (
@@ -442,7 +497,9 @@ export class RealtimeCollabClient {
     activity: string,
     cursorLine?: number | null,
     cursorCol?: number | null,
-    canvas?: {
+    extra?: {
+      cursorStart?: number | null;
+      cursorEnd?: number | null;
       cursorX?: number | null;
       cursorY?: number | null;
       selectedIds?: string[] | null;
@@ -456,12 +513,14 @@ export class RealtimeCollabClient {
       activity,
       cursor_line: cursorLine ?? null,
       cursor_col: cursorCol ?? null,
-      ...(canvas
+      ...(extra
         ? {
-            cursor_x: canvas.cursorX ?? null,
-            cursor_y: canvas.cursorY ?? null,
-            selected_ids: canvas.selectedIds && canvas.selectedIds.length > 0 ? canvas.selectedIds : null,
-            active_tool: canvas.activeTool ?? null,
+            ...(extra.cursorStart !== undefined ? { cursor_start: extra.cursorStart } : {}),
+            ...(extra.cursorEnd !== undefined ? { cursor_end: extra.cursorEnd } : {}),
+            cursor_x: extra.cursorX ?? null,
+            cursor_y: extra.cursorY ?? null,
+            selected_ids: extra.selectedIds && extra.selectedIds.length > 0 ? extra.selectedIds : null,
+            active_tool: extra.activeTool ?? null,
           }
         : {}),
     });
@@ -475,6 +534,7 @@ export class RealtimeCollabClient {
     cursorStart?: number | null;
     cursorEnd?: number | null;
     version: number;
+    op?: CollabTextOp | null;
   }): void {
     if (!this.roomRefCounts.has(payload.roomId)) return;
     this.send({
@@ -486,6 +546,7 @@ export class RealtimeCollabClient {
       cursor_start: payload.cursorStart ?? null,
       cursor_end: payload.cursorEnd ?? null,
       version: payload.version,
+      ...(payload.op ? { op: payload.op } : {}),
     });
   }
 
@@ -635,6 +696,7 @@ export class RealtimeCollabClient {
       this.backoffIdx = 0;
       this.consecutiveQuickFails = 0;
       this.consecutiveAuthFails = 0;
+      this.rejoinAttemptsThisSocket = 0;
 
       const id = this.opts.getIdentity();
       this.send({
@@ -729,6 +791,10 @@ export class RealtimeCollabClient {
         if (isValidDraftState(frame.draft)) {
           this.opts.onDraftBroadcast(frame.draft);
         }
+      } else if (kind === 'draft_ack') {
+        if (isValidDraftAck(frame)) {
+          this.opts.onDraftAck?.(frame);
+        }
       } else if (kind === 'draft_cleared') {
         if (
           isSafeKey(frame.room_id) &&
@@ -782,6 +848,26 @@ export class RealtimeCollabClient {
           code === 'forbidden'
         ) {
           this.handleAuthFailure(msg || 'Authentication required for realtime collaboration');
+        } else if (
+          (code === 'not_joined' || code === 'hello_required') &&
+          this.rejoinAttemptsThisSocket < 3
+        ) {
+          this.rejoinAttemptsThisSocket += 1;
+          if (code === 'hello_required') {
+            const id = this.opts.getIdentity();
+            this.send({
+              type: 'hello',
+              client_id: id.clientId,
+              display_name: id.displayName,
+              device_name: id.deviceName,
+              platform: id.platform,
+              org_id: id.orgId ?? null,
+              workspace_id: id.workspaceId ?? null,
+            });
+          }
+          for (const roomId of this.roomRefCounts.keys()) {
+            this.send({ type: 'join', room_id: roomId });
+          }
         } else if (msg || code) {
           this.setState(this.state, msg || code);
         }

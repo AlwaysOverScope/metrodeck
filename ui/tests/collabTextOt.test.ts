@@ -1,0 +1,269 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyTextOp,
+  applyTextOps,
+  assignCollaboratorColor,
+  CollabDraftOtSession,
+  computeTextOp,
+  transformCursorPos,
+  transformCursorRange,
+  transformOpLists,
+} from '../src/utils/collabTextOt.ts';
+import type { CollabActor, CollabDraftAck, CollabDraftState, CollabTextOp } from '../src/types/protocol.ts';
+
+function makeActor(clientId: string, deviceName: string, userId = 'google:alex'): CollabActor {
+  return {
+    user_id: userId,
+    client_id: clientId,
+    display_name: 'Alex',
+    email: 'alex@example.com',
+    device_name: deviceName,
+    platform: 'desktop',
+    role: 'owner',
+  };
+}
+
+test('computeTextOp and applyTextOp round-trip ASCII, Unicode, and UTF-16 surrogate pairs', () => {
+  const cases: Array<[string, string]> = [
+    ['', 'Hello world'],
+    ['Hello world', ''],
+    ['Hello world', 'Hello beautiful world'],
+    ['Hello beautiful world', 'Hello world'],
+    ['a😀bcdef', 'a😀XYZef'],
+    ['line 1\nline 2', 'line 1\nmiddle\nline 2'],
+    ['same', 'same'],
+  ];
+
+  for (const [prev, next] of cases) {
+    const op = computeTextOp(prev, next, 3, 7);
+    if (prev === next) {
+      assert.equal(op, null);
+    } else {
+      assert.ok(op);
+      assert.equal(op.base_version, 3);
+      assert.equal(op.client_op_id, 7);
+      assert.equal(applyTextOp(prev, op), next);
+    }
+  }
+});
+
+test('transformOpLists satisfies TP1 convergence across insert/delete/overlap combinations', () => {
+  const base = 'abcdefghij';
+  const ops: CollabTextOp[] = [
+    { base_version: 1, index: 0, delete_count: 0, insert: 'PRE_' },
+    { base_version: 1, index: 5, delete_count: 0, insert: 'MID' },
+    { base_version: 1, index: 5, delete_count: 0, insert: 'ALT' },
+    { base_version: 1, index: 10, delete_count: 0, insert: '_SUF' },
+    { base_version: 1, index: 2, delete_count: 5, insert: '' },
+    { base_version: 1, index: 4, delete_count: 4, insert: '' },
+    { base_version: 1, index: 3, delete_count: 3, insert: 'REP' },
+    { base_version: 1, index: 0, delete_count: 10, insert: 'ALL' },
+  ];
+
+  for (const a of ops) {
+    for (const b of ops) {
+      for (const aWinsTie of [true, false]) {
+        const { aPrime, bPrime } = transformOpLists([a], [b], aWinsTie, 2);
+        const ab = applyTextOps(applyTextOp(base, a), bPrime);
+        const ba = applyTextOps(applyTextOp(base, b), aPrime);
+        assert.equal(
+          ab,
+          ba,
+          `TP1 violated for a=${JSON.stringify(a)} b=${JSON.stringify(b)} tie=${aWinsTie}`
+        );
+      }
+    }
+  }
+});
+
+test('transformCursorPos and transformCursorRange shift carets & selections cleanly', () => {
+  const insBefore: CollabTextOp = { base_version: 1, index: 0, delete_count: 0, insert: 'Hey ' };
+  assert.equal(transformCursorPos(5, insBefore, false), 9);
+
+  const insAtCaret: CollabTextOp = { base_version: 1, index: 5, delete_count: 0, insert: 'abc' };
+  assert.equal(transformCursorPos(5, insAtCaret, false), 5);
+  assert.equal(transformCursorPos(5, insAtCaret, true), 8);
+
+  const delAcross: CollabTextOp = { base_version: 1, index: 2, delete_count: 4, insert: '' };
+  assert.equal(transformCursorPos(1, delAcross, false), 1);
+  assert.equal(transformCursorPos(4, delAcross, false), 2);
+  assert.equal(transformCursorPos(8, delAcross, false), 4);
+
+  const range = transformCursorRange(3, 9, [insBefore, delAcross], 20, false);
+  assert.deepEqual(range, { start: 3, end: 9 });
+});
+
+test('CollabDraftOtSession merges concurrent Mac & Windows edits without overwriting or cursor jumps', () => {
+  const macActor = makeActor('mac-mbp', 'MacBook Pro');
+  const winActor = makeActor('win-pc', 'Windows PC');
+
+  const mac = new CollabDraftOtSession(macActor.client_id, 'Hello');
+  const win = new CollabDraftOtSession(winActor.client_id, 'Hello');
+  mac.hydrateFromSnapshot({ text: 'Hello', version: 1 });
+  win.hydrateFromSnapshot({ text: 'Hello', version: 1 });
+
+  let macCursor = 0;
+  let winCursor = 5;
+
+  // Both devices type simultaneously BEFORE either packet reaches the server:
+  // Mac prepends "Hey " at 0; Windows appends " world" at 5.
+  const macEdit1 = mac.applyLocalEdit('Hey Hello', 1000);
+  macCursor = 4;
+  assert.ok(macEdit1.opToSend);
+  assert.equal(macEdit1.opToSend.base_version, 1);
+
+  const winEdit1 = win.applyLocalEdit('Hello world', 1000);
+  winCursor = 11;
+  assert.ok(winEdit1.opToSend);
+  assert.equal(winEdit1.opToSend.base_version, 1);
+
+  // Mac even types an additional character while its first op is still in flight!
+  const macEdit2 = mac.applyLocalEdit('Hey! Hello', 1010);
+  macCursor = 5;
+  assert.equal(macEdit2.opToSend, null); // buffered in pendingOps until ack
+
+  // Simulated server commits Windows's op first (v2 -> "Hello world")
+  const winAckV2: CollabDraftAck = {
+    room_id: 'draft:p1:s1',
+    project_id: 'p1',
+    session_key: 's1',
+    version: 2,
+    client_op_id: winEdit1.opToSend.client_op_id,
+    text: 'Hello world',
+    ops: [winEdit1.opToSend],
+    cursor_start: 11,
+    cursor_end: 11,
+  };
+  const winBroadcastV2: CollabDraftState = {
+    room_id: 'draft:p1:s1',
+    project_id: 'p1',
+    session_key: 's1',
+    text: 'Hello world',
+    cursor_start: 11,
+    cursor_end: 11,
+    version: 2,
+    ops: [winEdit1.opToSend],
+    updated_by: winActor,
+    updated_at: '2026-12-15T20:00:00Z',
+  };
+
+  // Windows receives its own v2 ack
+  const winAfterAck = win.handleAck(winAckV2, 1020);
+  assert.equal(winAfterAck.nextOpToSend, null);
+  assert.equal(winAfterAck.reconciledText, null);
+
+  // Mac receives Windows's v2 broadcast WHILE Mac has both inFlight ("Hey ") and pending ("!")
+  const macAfterWinV2 = mac.handleRemoteBroadcast(winBroadcastV2);
+  assert.equal(macAfterWinV2.changed, true);
+  assert.equal(macAfterWinV2.nextLocalText, 'Hey! Hello world');
+  // Windows's remote cursor (11) shifts past Mac's local "Hey! " (len 5) -> 16!
+  assert.equal(macAfterWinV2.remoteCursorStart, 16);
+  // Mac's own caret stays cleanly at 5 (Windows edited after Mac's caret)
+  macCursor = transformCursorRange(
+    macCursor,
+    macCursor,
+    macAfterWinV2.remoteOpsAppliedToLocal,
+    macAfterWinV2.nextLocalText.length,
+    false
+  ).start;
+  assert.equal(macCursor, 5);
+
+  // Server now commits Mac's first op ("Hey " at 0 -> v3 "Hey Hello world")
+  const macOp1Committed: CollabTextOp = {
+    base_version: 2,
+    index: 0,
+    delete_count: 0,
+    insert: 'Hey ',
+    client_op_id: macEdit1.opToSend.client_op_id,
+  };
+  const macAckV3 = mac.handleAck(
+    {
+      version: 3,
+      client_op_id: macEdit1.opToSend.client_op_id,
+      text: 'Hey Hello world',
+      ops: [macOp1Committed],
+    },
+    1030
+  );
+  // Mac immediately flushes its buffered "!" edit against v3!
+  assert.ok(macAckV3.nextOpToSend);
+  assert.equal(macAckV3.nextOpToSend.base_version, 3);
+  assert.equal(macAckV3.nextOpToSend.index, 3);
+  assert.equal(macAckV3.nextOpToSend.insert, '!');
+
+  // Windows receives Mac's v3 broadcast -> Windows's text becomes "Hey Hello world" & cursor shifts 11 -> 15!
+  const winAfterMacV3 = win.handleRemoteBroadcast({
+    text: 'Hey Hello world',
+    version: 3,
+    ops: [macOp1Committed],
+    cursor_start: 4,
+    cursor_end: 4,
+    updated_by: macActor,
+  });
+  assert.equal(winAfterMacV3.nextLocalText, 'Hey Hello world');
+  winCursor = transformCursorRange(
+    winCursor,
+    winCursor,
+    winAfterMacV3.remoteOpsAppliedToLocal,
+    winAfterMacV3.nextLocalText.length,
+    false
+  ).start;
+  assert.equal(winCursor, 15);
+
+  // Server commits Mac's flushed "!" op (v4 -> "Hey! Hello world")
+  const macOp2Committed: CollabTextOp = { ...macAckV3.nextOpToSend };
+  mac.handleAck(
+    {
+      version: 4,
+      client_op_id: macOp2Committed.client_op_id,
+      text: 'Hey! Hello world',
+      ops: [macOp2Committed],
+    },
+    1040
+  );
+  const winAfterMacV4 = win.handleRemoteBroadcast({
+    text: 'Hey! Hello world',
+    version: 4,
+    ops: [macOp2Committed],
+    cursor_start: 5,
+    cursor_end: 5,
+    updated_by: macActor,
+  });
+  winCursor = transformCursorRange(
+    winCursor,
+    winCursor,
+    winAfterMacV4.remoteOpsAppliedToLocal,
+    winAfterMacV4.nextLocalText.length,
+    false
+  ).start;
+
+  // EXACT CONVERGENCE ON BOTH DEVICES!
+  assert.equal(mac.localText, 'Hey! Hello world');
+  assert.equal(win.localText, 'Hey! Hello world');
+  assert.equal(macCursor, 5);
+  assert.equal(winCursor, 16);
+  assert.equal(winAfterMacV4.remoteCursorStart, 5);
+});
+
+test('CollabDraftOtSession falls back cleanly when talking to a legacy daemon without draft_ack', () => {
+  const mac = new CollabDraftOtSession('mac-mbp', '');
+  const first = mac.applyLocalEdit('a', 1000);
+  assert.ok(first.opToSend);
+  // While within 2.5s timeout, second edit queues in pendingOps
+  const second = mac.applyLocalEdit('ab', 1050);
+  assert.equal(second.opToSend, null);
+  // After 3s with no DraftAck (older daemon), next edit auto-advances without stalling!
+  const third = mac.applyLocalEdit('abc', 4000);
+  assert.ok(third.opToSend);
+  assert.equal(applyTextOp('a', third.opToSend), 'abc');
+});
+
+test('assignCollaboratorColor is deterministic and returns valid tokens', () => {
+  const a1 = assignCollaboratorColor('mac-mbp-123');
+  const a2 = assignCollaboratorColor('mac-mbp-123');
+  assert.deepEqual(a1, a2);
+  assert.ok(a1.caret.startsWith('#'));
+  assert.ok(a1.tagBg.startsWith('#'));
+  assert.ok(a1.selectionBg.startsWith('rgba('));
+});

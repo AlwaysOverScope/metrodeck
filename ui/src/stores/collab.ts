@@ -3,11 +3,13 @@ import { computed, ref, watch } from 'vue';
 import type {
   CollabActor,
   CollabConfig,
+  CollabDraftAck,
   CollabDraftState,
   CollabNoteLiveState,
   CollabPresenceEntry,
   CollabScope,
   CollabStatusResponse,
+  CollabTextOp,
   UpdateCollabConfigRequest,
 } from '@/types/protocol';
 import { AeApiClient, ApiHttpError } from '@/services/api';
@@ -31,6 +33,7 @@ import {
   isVerifiedRelaySelfActor,
   makeDraftRoomId,
 } from '@/utils/collabReconcile';
+import { transformCursorRange } from '@/utils/collabTextOt';
 import {
   buildAutoCollabCandidates,
   computeAutoCollabCandidateSignature,
@@ -46,6 +49,7 @@ import { useAppStore } from './app';
 import { useSettingsStore } from './settings';
 
 type DraftHandler = (draft: CollabDraftState, meta?: { fromSnapshot?: boolean }) => void;
+type DraftAckHandler = (ack: CollabDraftAck) => void;
 type DraftClearHandler = (payload: {
   roomId: string;
   projectId: string;
@@ -104,8 +108,10 @@ export const useCollabStore = defineStore('collab', () => {
   const roomNotes = ref<Record<string, CollabNoteLiveState | null>>({});
 
   const draftListeners = new Map<string, Set<DraftHandler>>();
+  const draftAckListeners = new Map<string, Set<DraftAckHandler>>();
   const draftClearListeners = new Map<string, Set<DraftClearHandler>>();
   const anyDraftListeners = new Set<DraftHandler>();
+  const anyDraftAckListeners = new Set<DraftAckHandler>();
   const anyDraftClearListeners = new Set<DraftClearHandler>();
   const roomSnapshotListeners = new Map<string, Set<RoomSnapshotHandler>>();
   const noteLiveListeners = new Map<string, Set<NoteLiveHandler>>();
@@ -195,6 +201,57 @@ export const useCollabStore = defineStore('collab', () => {
     }
   }
 
+  function updatePeerCursorInRoom(
+    roomId: string,
+    clientId: string,
+    cursorStart: number | null,
+    cursorEnd: number | null
+  ) {
+    const existing = roomPeers.value[roomId];
+    if (!existing || existing.length === 0) return;
+    let changed = false;
+    const next = existing.map((p) => {
+      if (p.actor.client_id === clientId) {
+        if (p.cursor_start !== cursorStart || p.cursor_end !== cursorEnd) {
+          changed = true;
+          return { ...p, cursor_start: cursorStart, cursor_end: cursorEnd };
+        }
+      }
+      return p;
+    });
+    if (changed) {
+      roomPeers.value = { ...roomPeers.value, [roomId]: next };
+    }
+  }
+
+  function transformPeerCursorsInRoom(
+    roomId: string,
+    ops: ReadonlyArray<CollabTextOp>,
+    maxLen: number,
+    opts?: { excludeClientId?: string; onlyUserId?: string | null }
+  ) {
+    if (!ops.length) return;
+    const existing = roomPeers.value[roomId];
+    if (!existing || existing.length === 0) return;
+    let changed = false;
+    const next = existing.map((p) => {
+      if (opts?.excludeClientId && p.actor.client_id === opts.excludeClientId) return p;
+      if (opts?.onlyUserId && p.actor.user_id !== opts.onlyUserId) return p;
+      if (typeof p.cursor_start !== 'number') return p;
+      const start = p.cursor_start;
+      const end = typeof p.cursor_end === 'number' ? p.cursor_end : start;
+      const shifted = transformCursorRange(start, end, ops, maxLen, false);
+      if (shifted.start !== p.cursor_start || shifted.end !== p.cursor_end) {
+        changed = true;
+        return { ...p, cursor_start: shifted.start, cursor_end: shifted.end };
+      }
+      return p;
+    });
+    if (changed) {
+      roomPeers.value = { ...roomPeers.value, [roomId]: next };
+    }
+  }
+
   function notifyDraft(draft: CollabDraftState) {
     const curRoom = { ...(roomDrafts.value[draft.room_id] ?? {}) };
     if (draft.text) {
@@ -203,12 +260,80 @@ export const useCollabStore = defineStore('collab', () => {
       delete curRoom[draft.updated_by.user_id];
     }
     roomDrafts.value = { ...roomDrafts.value, [draft.room_id]: curRoom };
-    updatePeerActivityInRoom(
-      draft.room_id,
-      draft.updated_by.client_id,
-      draft.text.trim().length > 0 ? 'typing' : 'viewing'
-    );
+
+    // Keep the authoring peer's live cursor & activity up to date in roomPeers,
+    // and shift other same-user peers' cursors forward through the committed ops.
+    const existingPeers = roomPeers.value[draft.room_id] ?? [];
+    const authorActivity = draft.text.trim().length > 0 ? 'typing' : 'viewing';
+    const hasAuthor = existingPeers.some((p) => p.actor.client_id === draft.updated_by.client_id);
+    let nextPeers = existingPeers.map((p) => {
+      if (p.actor.client_id === draft.updated_by.client_id) {
+        return {
+          ...p,
+          activity: authorActivity,
+          cursor_start:
+            typeof draft.cursor_start === 'number' ? draft.cursor_start : p.cursor_start ?? null,
+          cursor_end:
+            typeof draft.cursor_end === 'number'
+              ? draft.cursor_end
+              : typeof draft.cursor_start === 'number'
+                ? draft.cursor_start
+                : p.cursor_end ?? null,
+          last_seen_at: draft.updated_at,
+        };
+      }
+      if (
+        p.actor.user_id === draft.updated_by.user_id &&
+        draft.ops &&
+        draft.ops.length > 0 &&
+        typeof p.cursor_start === 'number'
+      ) {
+        const end = typeof p.cursor_end === 'number' ? p.cursor_end : p.cursor_start;
+        const shifted = transformCursorRange(p.cursor_start, end, draft.ops, draft.text.length, false);
+        return { ...p, cursor_start: shifted.start, cursor_end: shifted.end };
+      }
+      return p;
+    });
+    if (!hasAuthor && draft.updated_by.client_id !== settings.clientId) {
+      nextPeers = [
+        ...nextPeers,
+        {
+          actor: draft.updated_by,
+          room_id: draft.room_id,
+          activity: authorActivity,
+          cursor_start: typeof draft.cursor_start === 'number' ? draft.cursor_start : null,
+          cursor_end:
+            typeof draft.cursor_end === 'number'
+              ? draft.cursor_end
+              : typeof draft.cursor_start === 'number'
+                ? draft.cursor_start
+                : null,
+          last_seen_at: draft.updated_at,
+        },
+      ];
+    }
+    roomPeers.value = { ...roomPeers.value, [draft.room_id]: nextPeers };
     emitDraftToListeners(draft, false);
+  }
+
+  function notifyDraftAck(ack: CollabDraftAck) {
+    const set = draftAckListeners.get(ack.room_id);
+    if (set) {
+      for (const fn of set) {
+        try {
+          fn(ack);
+        } catch {
+          // ignore listener failure
+        }
+      }
+    }
+    for (const fn of anyDraftAckListeners) {
+      try {
+        fn(ack);
+      } catch {
+        // ignore listener failure
+      }
+    }
   }
 
   function notifyNoteLive(note: CollabNoteLiveState) {
@@ -653,6 +778,9 @@ export const useCollabStore = defineStore('collab', () => {
     onDraftBroadcast: (draft) => {
       notifyDraft(draft);
     },
+    onDraftAck: (ack) => {
+      notifyDraftAck(ack);
+    },
     onDraftCleared: (payload) => {
       const curRoom = { ...(roomDrafts.value[payload.roomId] ?? {}) };
       delete curRoom[payload.clearedBy.user_id];
@@ -873,6 +1001,26 @@ export const useCollabStore = defineStore('collab', () => {
     };
   }
 
+  function onDraftAck(roomId: string, fn: DraftAckHandler): () => void {
+    let set = draftAckListeners.get(roomId);
+    if (!set) {
+      set = new Set();
+      draftAckListeners.set(roomId, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+      if (set && set.size === 0) draftAckListeners.delete(roomId);
+    };
+  }
+
+  function onAnyDraftAck(fn: DraftAckHandler): () => void {
+    anyDraftAckListeners.add(fn);
+    return () => {
+      anyDraftAckListeners.delete(fn);
+    };
+  }
+
   function onAnyDraftClear(fn: DraftClearHandler): () => void {
     anyDraftClearListeners.add(fn);
     return () => {
@@ -927,6 +1075,7 @@ export const useCollabStore = defineStore('collab', () => {
     cursorStart?: number | null;
     cursorEnd?: number | null;
     version: number;
+    op?: CollabTextOp | null;
   }) {
     if (!settings.collabEnabled || !settings.collabDraftSync) return;
     client.sendDraftUpdate(payload);
@@ -973,7 +1122,9 @@ export const useCollabStore = defineStore('collab', () => {
     activity: string,
     cursorLine?: number | null,
     cursorCol?: number | null,
-    canvas?: {
+    extra?: {
+      cursorStart?: number | null;
+      cursorEnd?: number | null;
       cursorX?: number | null;
       cursorY?: number | null;
       selectedIds?: string[] | null;
@@ -981,7 +1132,7 @@ export const useCollabStore = defineStore('collab', () => {
     }
   ) {
     if (!settings.collabEnabled) return;
-    client.sendPresence(roomId, activity, cursorLine, cursorCol, canvas);
+    client.sendPresence(roomId, activity, cursorLine, cursorCol, extra);
   }
 
   function getOtherPeersInRoom(roomId: string): CollabPresenceEntry[] {
@@ -1107,8 +1258,10 @@ export const useCollabStore = defineStore('collab', () => {
     refreshAutoHubElection,
     joinRoom,
     onDraftUpdate,
+    onDraftAck,
     onDraftClear,
     onAnyDraftUpdate,
+    onAnyDraftAck,
     onAnyDraftClear,
     onRoomSnapshot,
     onNoteLiveUpdate,
@@ -1118,6 +1271,8 @@ export const useCollabStore = defineStore('collab', () => {
     publishNoteLiveUpdate,
     publishNotePersisted,
     publishPresence,
+    updatePeerCursorInRoom,
+    transformPeerCursorsInRoom,
     getOtherPeersInRoom,
     getOtherPeersInSession,
     getProjectDrafts,

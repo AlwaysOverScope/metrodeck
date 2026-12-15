@@ -3041,6 +3041,7 @@ def test_33_two_client_live_collab_draft_sync(page: Page, h: FlowHarness) -> Non
 
         expect(composer_b).to_have_value("Half-typed prompt from PC in real time", timeout=8_000)
         expect(page_b.locator(".t3-collab-strip").first).to_contain_text("Live draft from", timeout=5_000)
+        expect(page_b.locator(".ae-collab-overlay__caret").first).to_be_visible(timeout=5_000)
 
         # 3. MBP -> PC: Client B continues editing -> mirrors live back into Client A's composer
         composer_b.click()
