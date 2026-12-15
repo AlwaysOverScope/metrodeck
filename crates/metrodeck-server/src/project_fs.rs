@@ -231,6 +231,95 @@ pub fn resolve_project_local_root(project: &Project) -> (bool, Option<PathBuf>) 
 
 /// Host-aware local folder resolver: falls back to THIS daemon's cloned repo under
 /// `state.config.workspaces_dir` when synced `git_local_path`/`workspace_seed` points to another machine.
+/// Where a project lives on one particular daemon.
+///
+/// A path belongs to a machine, not to a project, so this is the only honest way to ask the
+/// question: "where is project P on daemon D". `project.workspace_seed` cannot answer it — it is a
+/// single absolute path on a record shared by every machine, which is why it is null for most
+/// projects here and points at `/mnt/m/Development/...` for two of them, a path from a Windows box
+/// that no longer exists on any daemon in the fleet.
+///
+/// `ProjectInfraBinding::workspace_path` is already the per-daemon answer; its own doc comment
+/// gives `/srv/work/repo` vs `/mnt/m/...` as the example. This prefers it, and falls back to
+/// deriving a folder on the asking machine so a project that has never materialized on this daemon
+/// still resolves instead of failing.
+///
+/// Returns `None` only when there is no `workspaces_dir` to derive under, which means the caller
+/// has no filesystem to offer and should say so rather than guess.
+pub fn project_root_on_daemon(
+    state: &AppState,
+    project: &Project,
+    infra_id: Option<&str>,
+) -> Option<PathBuf> {
+    // 1. An explicit binding for this daemon always wins. It is the recorded answer.
+    if let Some(iid) = infra_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(bound) = project
+            .infra_bindings
+            .iter()
+            .find(|b| b.infra_id == iid)
+            .and_then(|b| b.workspace_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(expand_tilde(bound));
+        }
+    }
+
+    // 2. Whatever this machine already has: `git_local_path`, a seed that happens to be valid
+    //    here, or this daemon's own clone under `workspaces_dir`.
+    if let (_, Some(root)) = resolve_project_local_root_for_state(state, project) {
+        if root.is_dir() {
+            return Some(root);
+        }
+    }
+
+    // 3. Derive one. A project that has not materialized here yet still has an answer, and it is
+    //    named for the project rather than being wherever the daemon happens to be standing.
+    let base = state.config.workspaces_dir.clone();
+    if base.as_os_str().is_empty() {
+        return None;
+    }
+    let slug = metrodeck_protocol::slugify_name(&project.name, "project");
+    Some(base.join(slug))
+}
+
+/// Record where a project resolved on a daemon, so the next caller reads it instead of deriving.
+///
+/// Derivation is a fallback, not an answer. Writing the binding turns the first resolution into
+/// the recorded one, which is what makes a project's location on a machine inspectable rather than
+/// recomputed from slug rules that could change.
+///
+/// Idempotent: an unchanged binding is not rewritten, so this can be called on every resolve.
+pub fn record_project_root_on_daemon(
+    state: &AppState,
+    project: &Project,
+    infra_id: &str,
+    root: &Path,
+) -> bool {
+    let iid = infra_id.trim();
+    if iid.is_empty() {
+        return false;
+    }
+    let path = root.to_string_lossy().to_string();
+    let mut updated = project.clone();
+    if let Some(existing) = updated.infra_bindings.iter_mut().find(|b| b.infra_id == iid) {
+        if existing.workspace_path.as_deref() == Some(path.as_str()) {
+            return false;
+        }
+        existing.workspace_path = Some(path);
+    } else {
+        updated.infra_bindings.push(metrodeck_protocol::ProjectInfraBinding {
+            infra_id: iid.to_string(),
+            label: None,
+            workspace_path: Some(path),
+            allocation_mode: None,
+            tags: Vec::new(),
+        });
+    }
+    updated.updated_at = Utc::now();
+    state.store.update_project(updated).is_ok()
+}
+
 pub fn resolve_project_local_root_for_state(
     state: &AppState,
     project: &Project,
@@ -289,7 +378,9 @@ pub fn resolve_session_cwd(
         .and_then(|pid| state.store.get_project(pid).ok());
 
     if let Some(project) = linked_project.as_ref() {
-        if let (_, Some(root)) = resolve_project_local_root_for_state(state, project) {
+        // Ask where this project lives on *this session's* daemon, not where the project record
+        // happens to name. A session bound to another machine must not be handed a path from here.
+        if let Some(root) = project_root_on_daemon(state, project, spec.infra_id.as_deref()) {
             if root.is_dir() {
                 return Some(root.to_string_lossy().into_owned());
             }
@@ -1542,6 +1633,162 @@ mod tests {
             created_at: Some(Utc::now()),
             updated_at: Utc::now(),
         }
+    }
+
+    fn daemon_test_state(tmp: &Path) -> AppState {
+        std::fs::create_dir_all(tmp.join("workspaces")).unwrap();
+        AppState::new(
+            AppConfig {
+                workspaces_dir: tmp.join("workspaces"),
+                db_path: tmp.join("test.db"),
+                ..AppConfig::default()
+            },
+            Store::open_in_memory().unwrap(),
+        )
+    }
+
+    fn daemon_test_project(id: &str, name: &str, seed: Option<&str>) -> Project {
+        Project {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            category: String::new(),
+            status: metrodeck_protocol::ProjectStatus::Active,
+            workspace_seed: seed.map(String::from),
+            default_host_id: None,
+            default_infra_id: None,
+            infra_bindings: vec![],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: Default::default(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_projects_folder_is_asked_of_a_daemon_not_of_the_project() {
+        // A path belongs to a machine. `workspace_seed` is one absolute path on a record shared by
+        // every machine, which is why two projects on this fleet still name `/mnt/m/Development/...`
+        // from a Windows box that no daemon has.
+        let tmp = std::env::temp_dir().join(format!("ae-daemonroot-{}", uuid::Uuid::now_v7().simple()));
+        let state = daemon_test_state(&tmp);
+        let here = tmp.join("here");
+        let there = tmp.join("there");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+
+        let mut project = daemon_test_project("prj-two-daemons", "Two Daemons", None);
+        project.infra_bindings = vec![
+            metrodeck_protocol::ProjectInfraBinding {
+                infra_id: "daemon-here".into(),
+                label: None,
+                workspace_path: Some(here.to_string_lossy().into_owned()),
+                allocation_mode: None,
+                tags: vec![],
+            },
+            metrodeck_protocol::ProjectInfraBinding {
+                infra_id: "daemon-there".into(),
+                label: None,
+                workspace_path: Some(there.to_string_lossy().into_owned()),
+                allocation_mode: None,
+                tags: vec![],
+            },
+        ];
+
+        // The same project, two machines, two answers.
+        assert_eq!(
+            project_root_on_daemon(&state, &project, Some("daemon-here")),
+            Some(here.clone())
+        );
+        assert_eq!(
+            project_root_on_daemon(&state, &project, Some("daemon-there")),
+            Some(there.clone())
+        );
+
+        // A daemon with no binding still gets an answer, derived and named for the project rather
+        // than borrowed from another machine.
+        let derived = project_root_on_daemon(&state, &project, Some("daemon-unknown"))
+            .expect("an unbound daemon must still resolve");
+        assert_ne!(derived, here, "must not hand one daemon another's path");
+        assert_ne!(derived, there);
+        assert!(derived.starts_with(tmp.join("workspaces")));
+        assert!(derived.to_string_lossy().contains("two-daemons"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_binding_beats_a_seed_that_is_valid_here() {
+        // The seed may be a real directory on this machine and still be the wrong answer for a
+        // daemon that recorded its own.
+        let tmp = std::env::temp_dir().join(format!("ae-bindwins-{}", uuid::Uuid::now_v7().simple()));
+        let state = daemon_test_state(&tmp);
+        let seed = tmp.join("seed-dir");
+        let bound = tmp.join("bound-dir");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::create_dir_all(&bound).unwrap();
+
+        let mut project =
+            daemon_test_project("prj-bind", "Bind Wins", Some(&seed.to_string_lossy()));
+        project.infra_bindings = vec![metrodeck_protocol::ProjectInfraBinding {
+            infra_id: "daemon-a".into(),
+            label: None,
+            workspace_path: Some(bound.to_string_lossy().into_owned()),
+            allocation_mode: None,
+            tags: vec![],
+        }];
+
+        assert_eq!(
+            project_root_on_daemon(&state, &project, Some("daemon-a")),
+            Some(bound),
+            "an explicit binding is the recorded answer and wins"
+        );
+        // With no daemon named at all we fall back to what this machine has, which is the seed.
+        assert_eq!(
+            project_root_on_daemon(&state, &project, None).map(|p| std::fs::canonicalize(p).unwrap()),
+            Some(std::fs::canonicalize(&seed).unwrap())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recording_a_root_is_idempotent_and_does_not_disturb_other_daemons() {
+        let tmp = std::env::temp_dir().join(format!("ae-record-{}", uuid::Uuid::now_v7().simple()));
+        let state = daemon_test_state(&tmp);
+        let project = daemon_test_project("prj-record", "Record Me", None);
+        state.store.create_project(project.clone()).unwrap();
+
+        let root_a = tmp.join("a");
+        assert!(
+            record_project_root_on_daemon(&state, &project, "daemon-a", &root_a),
+            "first record writes"
+        );
+        let after = state.store.get_project("prj-record").unwrap();
+        assert_eq!(after.infra_bindings.len(), 1);
+
+        // Re-recording the same answer must not churn the record.
+        assert!(
+            !record_project_root_on_daemon(&state, &after, "daemon-a", &root_a),
+            "an unchanged binding is not rewritten"
+        );
+
+        // A second daemon adds its own without touching the first.
+        let root_b = tmp.join("b");
+        assert!(record_project_root_on_daemon(&state, &after, "daemon-b", &root_b));
+        let both = state.store.get_project("prj-record").unwrap();
+        assert_eq!(both.infra_bindings.len(), 2);
+        assert_eq!(
+            both.infra_bindings
+                .iter()
+                .find(|b| b.infra_id == "daemon-a")
+                .and_then(|b| b.workspace_path.clone()),
+            Some(root_a.to_string_lossy().into_owned()),
+            "recording for one daemon must not rewrite another's"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
