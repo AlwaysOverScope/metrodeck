@@ -166,6 +166,12 @@ pub struct CollabPresenceEntry {
     pub room_id: String,
     /// `"viewing"` | `"typing"` | `"editing"` | `"dragging"` | `"drawing"` | `"idle"`
     pub activity: String,
+    /// Optional UTF-16 character selection start inside a `draft:` prompt composer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_start: Option<u32>,
+    /// Optional UTF-16 character selection end inside a `draft:` prompt composer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_end: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +191,26 @@ pub struct CollabPresenceEntry {
     pub last_seen_at: DateTime<Utc>,
 }
 
+/// Atomic UTF-16 code-unit text splice operation for Google-Docs-style collaborative editing
+/// (Operational Transformation). Offsets match JavaScript `String` / `<textarea>` UTF-16 indices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabTextOp {
+    /// Canonical server draft version this edit was authored against.
+    pub base_version: u64,
+    /// Zero-based UTF-16 code-unit offset where the splice begins.
+    pub index: u32,
+    /// Number of UTF-16 code units deleted starting at `index`.
+    #[serde(default)]
+    pub delete_count: u32,
+    /// Replacement text inserted at `index`.
+    #[serde(default)]
+    pub insert: String,
+    /// Optional client-generated monotonic op ID echoed in `DraftAck` so the author can
+    /// acknowledge its own in-flight edit without double-applying it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<u64>,
+}
+
 /// Ephemeral prompt composer draft state synced inside a `draft:<project_id>:<session_key>` room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollabDraftState {
@@ -196,8 +222,11 @@ pub struct CollabDraftState {
     pub cursor_start: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_end: Option<u32>,
-    /// Monotonic Lamport clock per room/user to prevent echo loops and stale overwrites.
+    /// Monotonic server-assigned version per room/user for OT ordering and convergence.
     pub version: u64,
+    /// Canonical transformed edit op(s) that produced this `version` (empty for legacy snapshots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<CollabTextOp>,
     pub updated_by: CollabActor,
     pub updated_at: DateTime<Utc>,
 }
@@ -262,6 +291,10 @@ pub enum CollabClientFrame {
         room_id: String,
         activity: String,
         #[serde(default)]
+        cursor_start: Option<u32>,
+        #[serde(default)]
+        cursor_end: Option<u32>,
+        #[serde(default)]
         cursor_line: Option<u32>,
         #[serde(default)]
         cursor_col: Option<u32>,
@@ -284,6 +317,8 @@ pub enum CollabClientFrame {
         #[serde(default)]
         cursor_end: Option<u32>,
         version: u64,
+        #[serde(default)]
+        op: Option<CollabTextOp>,
     },
     DraftClear {
         room_id: String,
@@ -357,6 +392,23 @@ pub enum CollabServerFrame {
     },
     DraftBroadcast {
         draft: CollabDraftState,
+    },
+    /// Authoritative acknowledgement sent back to the author of a `DraftUpdate` carrying an OT
+    /// `op`, confirming the committed canonical `version`, transformed `ops`, and canonical `text`.
+    DraftAck {
+        room_id: String,
+        project_id: String,
+        session_key: String,
+        version: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_op_id: Option<u64>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ops: Vec<CollabTextOp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor_start: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor_end: Option<u32>,
     },
     DraftCleared {
         room_id: String,

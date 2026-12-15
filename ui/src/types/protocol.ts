@@ -3035,10 +3035,20 @@ export interface UpdateCollabConfigRequest {
   relay_url?: string | null;
 }
 
+export interface CollabTextOp {
+  base_version: number;
+  index: number;
+  delete_count: number;
+  insert: string;
+  client_op_id?: number | null;
+}
+
 export interface CollabPresenceEntry {
   actor: CollabActor;
   room_id: string;
   activity: string;
+  cursor_start?: number | null;
+  cursor_end?: number | null;
   cursor_line?: number | null;
   cursor_col?: number | null;
   cursor_x?: number | null;
@@ -3056,8 +3066,21 @@ export interface CollabDraftState {
   cursor_start?: number | null;
   cursor_end?: number | null;
   version: number;
+  ops?: CollabTextOp[];
   updated_by: CollabActor;
   updated_at: string;
+}
+
+export interface CollabDraftAck {
+  room_id: string;
+  project_id: string;
+  session_key: string;
+  version: number;
+  client_op_id?: number | null;
+  text: string;
+  ops?: CollabTextOp[];
+  cursor_start?: number | null;
+  cursor_end?: number | null;
 }
 
 export interface CollabNoteLiveState {

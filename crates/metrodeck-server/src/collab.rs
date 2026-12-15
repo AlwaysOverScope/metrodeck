@@ -28,7 +28,7 @@ use futures_util::{SinkExt, StreamExt};
 use metrodeck_protocol::{
     CollabActor, CollabClientFrame, CollabConfig, CollabDraftState, CollabNoteLiveState,
     CollabPresenceEntry, CollabRole, CollabScope, CollabServerFrame, CollabStatusResponse,
-    InfraAuthMode, UpdateCollabConfigRequest,
+    CollabTextOp, InfraAuthMode, UpdateCollabConfigRequest,
 };
 use ring::digest::{digest, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -60,6 +60,7 @@ const MAX_JOINED_ROOMS_PER_CONN: usize = 32;
 const MAX_WARM_DRAFT_ROOMS_PER_USER: usize = 16;
 const MAX_DRAFTS_PER_ROOM: usize = 32;
 const MAX_DRAFT_TEXT_BYTES: usize = 64 * 1024;
+const MAX_DRAFT_OP_HISTORY: usize = 256;
 const MAX_ROOM_ID_LEN: usize = 256;
 const MAX_TEXT_FIELD_LEN: usize = 128;
 const STALE_ROOM_DRAFT_TTL: Duration = Duration::from_secs(15 * 60);
@@ -405,18 +406,389 @@ struct ConnectedPeer {
     verified_oidc: bool,
 }
 
+#[derive(Debug, Clone)]
+struct CommittedDraftOp {
+    version: u64,
+    client_id: String,
+    ops: Vec<CollabTextOp>,
+}
+
+/// Elementary single-action UTF-16 OT operation used internally for TP1-exact transformation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ElemOp {
+    Delete { index: u32, len: u32 },
+    Insert { index: u32, text: String },
+}
+
+fn utf16_len(s: &str) -> u32 {
+    s.encode_utf16().count().min(u32::MAX as usize) as u32
+}
+
+fn utf16_offset_to_byte_index(s: &str, utf16_offset: u32) -> usize {
+    let mut acc: u32 = 0;
+    for (byte_idx, ch) in s.char_indices() {
+        if acc >= utf16_offset {
+            return byte_idx;
+        }
+        acc = acc.saturating_add(ch.len_utf16() as u32);
+    }
+    s.len()
+}
+
+fn apply_text_op(text: &str, op: &CollabTextOp) -> String {
+    let total_u16 = utf16_len(text);
+    let start_u16 = op.index.min(total_u16);
+    let end_u16 = start_u16.saturating_add(op.delete_count).min(total_u16);
+    let start_byte = utf16_offset_to_byte_index(text, start_u16);
+    let end_byte = utf16_offset_to_byte_index(text, end_u16);
+    let mut out = String::with_capacity(
+        text.len()
+            .saturating_sub(end_byte.saturating_sub(start_byte))
+            .saturating_add(op.insert.len()),
+    );
+    out.push_str(&text[..start_byte]);
+    out.push_str(&op.insert);
+    out.push_str(&text[end_byte..]);
+    out
+}
+
+fn apply_text_ops(text: &str, ops: &[CollabTextOp]) -> String {
+    let mut cur = text.to_string();
+    for op in ops {
+        cur = apply_text_op(&cur, op);
+    }
+    cur
+}
+
+fn compute_single_splice_diff(old: &str, new: &str, base_version: u64) -> CollabTextOp {
+    let old_chars: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    let mut prefix = 0usize;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix] == new_chars[prefix]
+    {
+        prefix += 1;
+    }
+    let mut old_end = old_chars.len();
+    let mut new_end = new_chars.len();
+    while old_end > prefix
+        && new_end > prefix
+        && old_chars[old_end - 1] == new_chars[new_end - 1]
+    {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    let index: u32 = old_chars[..prefix]
+        .iter()
+        .map(|c| c.len_utf16() as u32)
+        .sum();
+    let delete_count: u32 = old_chars[prefix..old_end]
+        .iter()
+        .map(|c| c.len_utf16() as u32)
+        .sum();
+    let insert: String = new_chars[prefix..new_end].iter().collect();
+    CollabTextOp {
+        base_version,
+        index,
+        delete_count,
+        insert,
+        client_op_id: None,
+    }
+}
+
+fn op_to_elems(op: &CollabTextOp) -> Vec<ElemOp> {
+    let mut out = Vec::new();
+    if op.delete_count > 0 {
+        out.push(ElemOp::Delete {
+            index: op.index,
+            len: op.delete_count,
+        });
+    }
+    if !op.insert.is_empty() {
+        out.push(ElemOp::Insert {
+            index: op.index,
+            text: op.insert.clone(),
+        });
+    }
+    out
+}
+
+fn ops_to_elems(ops: &[CollabTextOp]) -> Vec<ElemOp> {
+    let mut out = Vec::new();
+    for op in ops {
+        out.extend(op_to_elems(op));
+    }
+    out
+}
+
+fn elems_to_ops(elems: Vec<ElemOp>, base_version: u64, client_op_id: Option<u64>) -> Vec<CollabTextOp> {
+    let mut out: Vec<CollabTextOp> = Vec::new();
+    for elem in elems {
+        match elem {
+            ElemOp::Delete { index, len } if len > 0 => {
+                out.push(CollabTextOp {
+                    base_version,
+                    index,
+                    delete_count: len,
+                    insert: String::new(),
+                    client_op_id,
+                });
+            }
+            ElemOp::Insert { index, text } if !text.is_empty() => {
+                if let Some(last) = out.last_mut() {
+                    if last.insert.is_empty() && last.index == index {
+                        last.insert = text;
+                        continue;
+                    }
+                }
+                out.push(CollabTextOp {
+                    base_version,
+                    index,
+                    delete_count: 0,
+                    insert: text,
+                    client_op_id,
+                });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Transform a single pair of concurrent elementary ops `(a, b)` authored against the same state.
+/// Returns `(a_prime, b_prime)` satisfying TP1: `apply(apply(s, a), b') == apply(apply(s, b), a')`.
+fn transform_elem_pair(a: ElemOp, b: ElemOp, a_wins_tie: bool) -> (Vec<ElemOp>, Vec<ElemOp>) {
+    match (a, b) {
+        (
+            ElemOp::Insert {
+                index: ia,
+                text: sa,
+            },
+            ElemOp::Insert {
+                index: ib,
+                text: sb,
+            },
+        ) => {
+            let la = utf16_len(&sa);
+            let lb = utf16_len(&sb);
+            if ia < ib || (ia == ib && a_wins_tie) {
+                (
+                    vec![ElemOp::Insert {
+                        index: ia,
+                        text: sa,
+                    }],
+                    vec![ElemOp::Insert {
+                        index: ib.saturating_add(la),
+                        text: sb,
+                    }],
+                )
+            } else {
+                (
+                    vec![ElemOp::Insert {
+                        index: ia.saturating_add(lb),
+                        text: sa,
+                    }],
+                    vec![ElemOp::Insert {
+                        index: ib,
+                        text: sb,
+                    }],
+                )
+            }
+        }
+        (
+            ElemOp::Insert {
+                index: ia,
+                text: sa,
+            },
+            ElemOp::Delete { index: ib, len: db },
+        ) => {
+            let la = utf16_len(&sa);
+            let b_end = ib.saturating_add(db);
+            if ia <= ib {
+                (
+                    vec![ElemOp::Insert {
+                        index: ia,
+                        text: sa,
+                    }],
+                    vec![ElemOp::Delete {
+                        index: ib.saturating_add(la),
+                        len: db,
+                    }],
+                )
+            } else if ia >= b_end {
+                (
+                    vec![ElemOp::Insert {
+                        index: ia.saturating_sub(db),
+                        text: sa,
+                    }],
+                    vec![ElemOp::Delete { index: ib, len: db }],
+                )
+            } else {
+                // Insert strictly inside deleted range: preserve the insert at `ib` and split delete around it.
+                let left_len = ia.saturating_sub(ib);
+                let right_len = b_end.saturating_sub(ia);
+                let mut b_out = Vec::new();
+                if left_len > 0 {
+                    b_out.push(ElemOp::Delete {
+                        index: ib,
+                        len: left_len,
+                    });
+                }
+                if right_len > 0 {
+                    // After deleting `left_len` at `ib`, the preserved insert sits at `[ib, ib + la)`,
+                    // so the remaining right slice begins at `ib + la`.
+                    b_out.push(ElemOp::Delete {
+                        index: ib.saturating_add(la),
+                        len: right_len,
+                    });
+                }
+                (
+                    vec![ElemOp::Insert {
+                        index: ib,
+                        text: sa,
+                    }],
+                    b_out,
+                )
+            }
+        }
+        (
+            ElemOp::Delete { index: ia, len: da },
+            ElemOp::Insert {
+                index: ib,
+                text: sb,
+            },
+        ) => {
+            let (b_out, a_out) = transform_elem_pair(
+                ElemOp::Insert {
+                    index: ib,
+                    text: sb,
+                },
+                ElemOp::Delete { index: ia, len: da },
+                !a_wins_tie,
+            );
+            (a_out, b_out)
+        }
+        (ElemOp::Delete { index: ia, len: da }, ElemOp::Delete { index: ib, len: db }) => {
+            let a_end = ia.saturating_add(da);
+            let b_end = ib.saturating_add(db);
+            let ov_start = ia.max(ib);
+            let ov_end = a_end.min(b_end);
+            let ov_len = ov_end.saturating_sub(ov_start);
+
+            let new_da = da.saturating_sub(ov_len);
+            let new_ia = if ia <= ib {
+                ia
+            } else {
+                ib.saturating_add(ia.saturating_sub(b_end))
+            };
+            let new_db = db.saturating_sub(ov_len);
+            let new_ib = if ib <= ia {
+                ib
+            } else {
+                ia.saturating_add(ib.saturating_sub(a_end))
+            };
+
+            let a_out = if new_da > 0 {
+                vec![ElemOp::Delete {
+                    index: new_ia,
+                    len: new_da,
+                }]
+            } else {
+                vec![]
+            };
+            let b_out = if new_db > 0 {
+                vec![ElemOp::Delete {
+                    index: new_ib,
+                    len: new_db,
+                }]
+            } else {
+                vec![]
+            };
+            (a_out, b_out)
+        }
+    }
+}
+
+fn transform_lists(
+    as_list: Vec<ElemOp>,
+    bs_list: Vec<ElemOp>,
+    a_wins_tie: bool,
+) -> (Vec<ElemOp>, Vec<ElemOp>) {
+    if as_list.is_empty() {
+        return (Vec::new(), bs_list);
+    }
+    if bs_list.is_empty() {
+        return (as_list, Vec::new());
+    }
+    if as_list.len() == 1 && bs_list.len() == 1 {
+        let a = as_list.into_iter().next().unwrap();
+        let b = bs_list.into_iter().next().unwrap();
+        return transform_elem_pair(a, b, a_wins_tie);
+    }
+    if bs_list.len() > 1 {
+        let mut cur_as = as_list;
+        let mut out_bs = Vec::new();
+        for b in bs_list {
+            let (next_as, b_prime) = transform_lists(cur_as, vec![b], a_wins_tie);
+            cur_as = next_as;
+            out_bs.extend(b_prime);
+        }
+        return (cur_as, out_bs);
+    }
+    // bs_list.len() == 1 && as_list.len() > 1
+    let mut cur_bs = bs_list;
+    let mut out_as = Vec::new();
+    for a in as_list {
+        let (a_prime, next_bs) = transform_lists(vec![a], cur_bs, a_wins_tie);
+        out_as.extend(a_prime);
+        cur_bs = next_bs;
+    }
+    (out_as, cur_bs)
+}
+
+fn transform_cursor_pos(pos: u32, op: &CollabTextOp, bias_after_insert_at_pos: bool) -> u32 {
+    let mut p = pos;
+    if op.delete_count > 0 {
+        let del_start = op.index;
+        let del_end = op.index.saturating_add(op.delete_count);
+        if p >= del_end {
+            p = p.saturating_sub(op.delete_count);
+        } else if p > del_start {
+            p = del_start;
+        }
+    }
+    let ins_len = utf16_len(&op.insert);
+    if ins_len > 0 && (op.index < p || (bias_after_insert_at_pos && op.index == p)) {
+        p = p.saturating_add(ins_len);
+    }
+    p
+}
+
+fn transform_cursor_through_ops(
+    pos: Option<u32>,
+    ops: &[CollabTextOp],
+    max_len_u16: u32,
+    bias_after_insert_at_pos: bool,
+) -> Option<u32> {
+    let mut p = pos?;
+    for op in ops {
+        p = transform_cursor_pos(p, op, bias_after_insert_at_pos);
+    }
+    Some(p.min(max_len_u16))
+}
+
 #[derive(Debug)]
 struct RoomState {
     /// Connected peers currently joined in this room (`conn_id -> presence`).
     peers: HashMap<String, CollabPresenceEntry>,
     /// Per-user draft slots (`user_id -> latest draft`). Same-user devices share a slot and
-    /// mirror live; different users in an org keep independent slots for non-destructive previews.
+    /// collaborate live with OT; different users in an org keep independent slots for previews.
     drafts: HashMap<String, CollabDraftState>,
     /// Monotonic server-assigned draft version per user (survives `DraftClear`).
     draft_versions: HashMap<String, u64>,
-    /// Live WebSocket `conn_id` that authored each user's currently active draft so a reloaded
-    /// tab/app (same `client_id`, brand-new `conn_id`) never has its fresh local version dropped.
-    draft_source_conns: HashMap<String, String>,
+    /// Bounded recent committed OT ops per user slot for transforming concurrent edits.
+    draft_op_history: HashMap<String, VecDeque<CommittedDraftOp>>,
     /// Latest ephemeral live note buffer / cursor overlay.
     note: Option<CollabNoteLiveState>,
     /// Monotonic server-assigned note revision.
@@ -430,7 +802,7 @@ impl RoomState {
             peers: HashMap::new(),
             drafts: HashMap::new(),
             draft_versions: HashMap::new(),
-            draft_source_conns: HashMap::new(),
+            draft_op_history: HashMap::new(),
             note: None,
             note_revision: 0,
             last_activity: Instant::now(),
@@ -1229,6 +1601,8 @@ impl CollabHub {
             actor: actor.clone(),
             room_id: room_id.to_string(),
             activity: "viewing".into(),
+            cursor_start: None,
+            cursor_end: None,
             cursor_line: None,
             cursor_col: None,
             cursor_x: None,
@@ -1351,6 +1725,38 @@ impl CollabHub {
         active_tool: Option<String>,
         allow_presence: bool,
     ) -> Result<(), (&'static str, String)> {
+        self.handle_presence_with_cursors(
+            conn_id,
+            room_id,
+            activity,
+            None,
+            None,
+            cursor_line,
+            cursor_col,
+            cursor_x,
+            cursor_y,
+            selected_ids,
+            active_tool,
+            allow_presence,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_presence_with_cursors(
+        &self,
+        conn_id: &str,
+        room_id: &str,
+        activity: String,
+        cursor_start: Option<u32>,
+        cursor_end: Option<u32>,
+        cursor_line: Option<u32>,
+        cursor_col: Option<u32>,
+        cursor_x: Option<f64>,
+        cursor_y: Option<f64>,
+        selected_ids: Option<Vec<String>>,
+        active_tool: Option<String>,
+        allow_presence: bool,
+    ) -> Result<(), (&'static str, String)> {
         if !allow_presence {
             return Ok(());
         }
@@ -1368,6 +1774,9 @@ impl CollabHub {
             (Some(x), Some(y)) => (Some(x), Some(y)),
             _ => (None, None),
         };
+        let max_cursor_u16 = MAX_DRAFT_TEXT_BYTES as u32;
+        let clean_cursor_start = cursor_start.map(|v| v.min(max_cursor_u16));
+        let clean_cursor_end = cursor_end.map(|v| v.min(max_cursor_u16)).or(clean_cursor_start);
         let clean_selected: Option<Vec<String>> = selected_ids.and_then(|list| {
             let mut out = Vec::new();
             for raw in list.into_iter().take(32) {
@@ -1397,6 +1806,8 @@ impl CollabHub {
             actor,
             room_id: room_id.to_string(),
             activity: sanitize_short(&activity, "viewing"),
+            cursor_start: clean_cursor_start,
+            cursor_end: clean_cursor_end,
             cursor_line,
             cursor_col,
             cursor_x: clean_x,
@@ -1436,6 +1847,34 @@ impl CollabHub {
         version: u64,
         allow_draft_sync: bool,
     ) -> Result<(), (&'static str, String)> {
+        self.handle_draft_update_with_op(
+            conn_id,
+            room_id,
+            project_id,
+            session_key,
+            text,
+            cursor_start,
+            cursor_end,
+            version,
+            None,
+            allow_draft_sync,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_draft_update_with_op(
+        &self,
+        conn_id: &str,
+        room_id: String,
+        project_id: String,
+        session_key: String,
+        text: String,
+        cursor_start: Option<u32>,
+        cursor_end: Option<u32>,
+        version: u64,
+        op: Option<CollabTextOp>,
+        allow_draft_sync: bool,
+    ) -> Result<(), (&'static str, String)> {
         if !allow_draft_sync {
             return Err((
                 "disabled",
@@ -1462,8 +1901,10 @@ impl CollabHub {
                 ));
             }
         }
-        // Security (COL-R6-H3): Cap draft text size separately from note payload size.
-        if text.len() > MAX_DRAFT_TEXT_BYTES {
+        // Security (COL-R6-H3): Cap draft text & op insert sizes separately from note payload size.
+        if text.len() > MAX_DRAFT_TEXT_BYTES
+            || op.as_ref().is_some_and(|o| o.insert.len() > MAX_DRAFT_TEXT_BYTES)
+        {
             return Err((
                 "draft_too_large",
                 format!("draft text exceeds maximum size of {MAX_DRAFT_TEXT_BYTES} bytes"),
@@ -1491,7 +1932,94 @@ impl CollabHub {
         room.drafts
             .retain(|_, d| now_utc.signed_duration_since(d.updated_at) < draft_ttl);
 
-        if !text.is_empty()
+        let has_op = op.is_some();
+        let active_draft = room.drafts.get(&actor.user_id);
+        let current_text = active_draft.map(|d| d.text.as_str()).unwrap_or("");
+        let current_ver = active_draft
+            .map(|d| d.version)
+            .or_else(|| room.draft_versions.get(&actor.user_id).copied())
+            .unwrap_or(0);
+
+        // Legacy whole-string sentinel: version == 0 without an OT op is ignored when an active
+        // draft already exists. Never drop live edits based on stale client-side version numbers
+        // (WebSocket over TCP is strictly ordered, and concurrent multi-device edits are merged via OT).
+        if !has_op && active_draft.is_some() && version == 0 {
+            return Ok(());
+        }
+
+        let mut adj_cursor_start = cursor_start;
+        let mut adj_cursor_end = cursor_end.or(cursor_start);
+        let client_op_id = op.as_ref().and_then(|o| o.client_op_id);
+
+        let (committed_ops, next_text) = if let Some(incoming_op) = op {
+            let history = room.draft_op_history.get(&actor.user_id);
+            let can_ot_against_history = if incoming_op.base_version >= current_ver || current_text.is_empty() {
+                true
+            } else if let Some(hist) = history {
+                hist.front()
+                    .is_some_and(|first| first.version <= incoming_op.base_version.saturating_add(1))
+            } else {
+                false
+            };
+
+            if can_ot_against_history {
+                let mut elem_ops = op_to_elems(&incoming_op);
+                if incoming_op.base_version < current_ver && !current_text.is_empty() {
+                    if let Some(hist) = history {
+                        for entry in hist.iter().filter(|e| e.version > incoming_op.base_version) {
+                            let hist_elems = ops_to_elems(&entry.ops);
+                            let a_wins_tie = actor.client_id < entry.client_id;
+                            let (next_elems, _) = transform_lists(elem_ops, hist_elems, a_wins_tie);
+                            elem_ops = next_elems;
+                            adj_cursor_start = adj_cursor_start.map(|pos| {
+                                entry
+                                    .ops
+                                    .iter()
+                                    .fold(pos, |p, o| transform_cursor_pos(p, o, false))
+                            });
+                            adj_cursor_end = adj_cursor_end.map(|pos| {
+                                entry
+                                    .ops
+                                    .iter()
+                                    .fold(pos, |p, o| transform_cursor_pos(p, o, false))
+                            });
+                        }
+                    }
+                }
+                let final_ops = elems_to_ops(elem_ops, current_ver, client_op_id);
+                let merged = apply_text_ops(current_text, &final_ops);
+                (final_ops, merged)
+            } else {
+                // Gap exceeded bounded op history: reconcile cleanly via single-splice diff
+                let diff = compute_single_splice_diff(current_text, &text, current_ver);
+                let ops = if diff.delete_count == 0 && diff.insert.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![CollabTextOp {
+                        client_op_id,
+                        ..diff
+                    }]
+                };
+                (ops, text)
+            }
+        } else {
+            let diff = compute_single_splice_diff(current_text, &text, current_ver);
+            let ops = if diff.delete_count == 0 && diff.insert.is_empty() {
+                Vec::new()
+            } else {
+                vec![diff]
+            };
+            (ops, text)
+        };
+
+        if next_text.len() > MAX_DRAFT_TEXT_BYTES {
+            return Err((
+                "draft_too_large",
+                format!("draft text exceeds maximum size of {MAX_DRAFT_TEXT_BYTES} bytes"),
+            ));
+        }
+
+        if !next_text.is_empty()
             && !room.drafts.contains_key(&actor.user_id)
             && room.drafts.len() >= MAX_DRAFTS_PER_ROOM
         {
@@ -1501,24 +2029,6 @@ impl CollabHub {
             ));
         }
 
-        // Security (COL-R6-M4): Server-monotonic version (ignore strictly stale frames from the
-        // SAME device, never drop a second device starting at local version 1 or a fresh draft
-        // after clear, never accept arbitrary client jumps to u64::MAX, cap at JS MAX_SAFE_INTEGER).
-        let active_draft = room.drafts.get(&actor.user_id);
-        let current_ver = active_draft
-            .map(|d| d.version)
-            .or_else(|| room.draft_versions.get(&actor.user_id).copied())
-            .unwrap_or(0);
-        if let Some(existing) = active_draft {
-            let same_live_conn = room
-                .draft_source_conns
-                .get(&actor.user_id)
-                .map(String::as_str)
-                == Some(conn_id);
-            if version == 0 || (same_live_conn && version < existing.version) {
-                return Ok(());
-            }
-        }
         let next_version = current_ver.saturating_add(1);
         if next_version > MAX_SAFE_JS_INTEGER {
             return Err((
@@ -1526,8 +2036,27 @@ impl CollabHub {
                 "draft version exceeded maximum safe integer limit".into(),
             ));
         }
+
+        let next_len_u16 = utf16_len(&next_text);
+        adj_cursor_start = adj_cursor_start.map(|v| v.min(next_len_u16));
+        adj_cursor_end = adj_cursor_end.map(|v| v.min(next_len_u16));
+
         room.draft_versions
             .insert(actor.user_id.clone(), next_version);
+        {
+            let hist = room
+                .draft_op_history
+                .entry(actor.user_id.clone())
+                .or_default();
+            hist.push_back(CommittedDraftOp {
+                version: next_version,
+                client_id: actor.client_id.clone(),
+                ops: committed_ops.clone(),
+            });
+            while hist.len() > MAX_DRAFT_OP_HISTORY {
+                hist.pop_front();
+            }
+        }
         if room.draft_versions.len() > MAX_DRAFTS_PER_ROOM * 2 {
             let active_users: HashSet<String> = room
                 .peers
@@ -1537,36 +2066,56 @@ impl CollabHub {
                 .collect();
             room.draft_versions
                 .retain(|uid, _| uid == &actor.user_id || active_users.contains(uid));
-            room.draft_source_conns
+            room.draft_op_history
                 .retain(|uid, _| uid == &actor.user_id || active_users.contains(uid));
+        }
+
+        // Transform every other same-user peer's stored cursor through the committed ops so
+        // snapshots & presence stay aligned as collaborators type ahead of each other.
+        for (peer_conn_id, peer_entry) in room.peers.iter_mut() {
+            if peer_conn_id == conn_id {
+                peer_entry.activity = if next_text.is_empty() {
+                    "viewing".into()
+                } else {
+                    "typing".into()
+                };
+                if adj_cursor_start.is_some() {
+                    peer_entry.cursor_start = adj_cursor_start;
+                    peer_entry.cursor_end = adj_cursor_end;
+                }
+                peer_entry.last_seen_at = now_utc;
+            } else if peer_entry.actor.user_id == actor.user_id && !committed_ops.is_empty() {
+                peer_entry.cursor_start = transform_cursor_through_ops(
+                    peer_entry.cursor_start,
+                    &committed_ops,
+                    next_len_u16,
+                    false,
+                );
+                peer_entry.cursor_end = transform_cursor_through_ops(
+                    peer_entry.cursor_end,
+                    &committed_ops,
+                    next_len_u16,
+                    false,
+                );
+            }
         }
 
         let draft = CollabDraftState {
             room_id: room_id.clone(),
-            project_id,
-            session_key,
-            text,
-            cursor_start,
-            cursor_end,
+            project_id: project_id.clone(),
+            session_key: session_key.clone(),
+            text: next_text.clone(),
+            cursor_start: adj_cursor_start,
+            cursor_end: adj_cursor_end,
             version: next_version,
+            ops: committed_ops.clone(),
             updated_by: actor.clone(),
             updated_at: now_utc,
         };
         if draft.text.is_empty() {
             room.drafts.remove(&actor.user_id);
-            room.draft_source_conns.remove(&actor.user_id);
         } else {
             room.drafts.insert(actor.user_id.clone(), draft.clone());
-            room.draft_source_conns
-                .insert(actor.user_id.clone(), conn_id.to_string());
-        }
-        if let Some(p) = room.peers.get_mut(conn_id) {
-            p.activity = if draft.text.is_empty() {
-                "viewing".into()
-            } else {
-                "typing".into()
-            };
-            p.last_seen_at = now_utc;
         }
         room.last_activity = Instant::now();
 
@@ -1576,6 +2125,20 @@ impl CollabHub {
         if !recipients.is_empty() {
             let frame = CollabServerFrame::DraftBroadcast { draft };
             broadcast_or_evict_locked(&mut inner, recipients, frame);
+        }
+        if has_op {
+            let ack = CollabServerFrame::DraftAck {
+                room_id,
+                project_id,
+                session_key,
+                version: next_version,
+                client_op_id,
+                text: next_text,
+                ops: committed_ops,
+                cursor_start: adj_cursor_start,
+                cursor_end: adj_cursor_end,
+            };
+            broadcast_or_evict_locked(&mut inner, vec![conn_id.to_string()], ack);
         }
         Ok(())
     }
@@ -1635,15 +2198,8 @@ impl CollabHub {
             .map(|d| d.version)
             .or_else(|| room.draft_versions.get(&actor.user_id).copied())
             .unwrap_or(0);
-        if let Some(existing) = active_draft {
-            let same_live_conn = room
-                .draft_source_conns
-                .get(&actor.user_id)
-                .map(String::as_str)
-                == Some(conn_id);
-            if version == 0 || (same_live_conn && version < existing.version) {
-                return Ok(());
-            }
+        if active_draft.is_some() && version == 0 {
+            return Ok(());
         }
         let next_version = current_ver.saturating_add(1);
         if next_version > MAX_SAFE_JS_INTEGER {
@@ -1653,12 +2209,22 @@ impl CollabHub {
             ));
         }
         room.drafts.remove(&actor.user_id);
-        room.draft_source_conns.remove(&actor.user_id);
+        room.draft_op_history.remove(&actor.user_id);
         room.draft_versions
             .insert(actor.user_id.clone(), next_version);
-        if let Some(p) = room.peers.get_mut(conn_id) {
-            p.activity = "viewing".into();
-            p.last_seen_at = Utc::now();
+        let now_utc = Utc::now();
+        for (peer_conn_id, peer_entry) in room.peers.iter_mut() {
+            if peer_conn_id == conn_id {
+                peer_entry.activity = "viewing".into();
+                peer_entry.cursor_start = Some(0);
+                peer_entry.cursor_end = Some(0);
+                peer_entry.last_seen_at = now_utc;
+            } else if peer_entry.actor.user_id == actor.user_id {
+                if peer_entry.cursor_start.is_some() {
+                    peer_entry.cursor_start = Some(0);
+                    peer_entry.cursor_end = Some(0);
+                }
+            }
         }
         room.last_activity = Instant::now();
 
@@ -3177,6 +3743,8 @@ async fn handle_collab_ws(
                             CollabClientFrame::Presence {
                                 room_id,
                                 activity,
+                                cursor_start,
+                                cursor_end,
                                 cursor_line,
                                 cursor_col,
                                 cursor_x,
@@ -3184,18 +3752,22 @@ async fn handle_collab_ws(
                                 selected_ids,
                                 active_tool,
                             } => {
-                                if let Err((code, message)) = state.collab.handle_presence(
-                                    &conn_id,
-                                    &room_id,
-                                    activity,
-                                    cursor_line,
-                                    cursor_col,
-                                    cursor_x,
-                                    cursor_y,
-                                    selected_ids,
-                                    active_tool,
-                                    cfg.allow_presence,
-                                ) {
+                                if let Err((code, message)) =
+                                    state.collab.handle_presence_with_cursors(
+                                        &conn_id,
+                                        &room_id,
+                                        activity,
+                                        cursor_start,
+                                        cursor_end,
+                                        cursor_line,
+                                        cursor_col,
+                                        cursor_x,
+                                        cursor_y,
+                                        selected_ids,
+                                        active_tool,
+                                        cfg.allow_presence,
+                                    )
+                                {
                                     if tx.try_send(CollabServerFrame::Error {
                                         code: code.into(),
                                         message,
@@ -3212,18 +3784,22 @@ async fn handle_collab_ws(
                                 cursor_start,
                                 cursor_end,
                                 version,
+                                op,
                             } => {
-                                if let Err((code, message)) = state.collab.handle_draft_update(
-                                    &conn_id,
-                                    room_id,
-                                    project_id,
-                                    session_key,
-                                    text,
-                                    cursor_start,
-                                    cursor_end,
-                                    version,
-                                    cfg.allow_draft_sync,
-                                ) {
+                                if let Err((code, message)) =
+                                    state.collab.handle_draft_update_with_op(
+                                        &conn_id,
+                                        room_id,
+                                        project_id,
+                                        session_key,
+                                        text,
+                                        cursor_start,
+                                        cursor_end,
+                                        version,
+                                        op,
+                                        cfg.allow_draft_sync,
+                                    )
+                                {
                                     if tx.try_send(CollabServerFrame::Error {
                                         code: code.into(),
                                         message,
@@ -4970,5 +5546,310 @@ mod tests {
             rx_other.try_recv().is_err(),
             "other tenant must never receive cross-scope project drafts or presence"
         );
+    }
+
+    #[test]
+    fn ot_concurrent_edits_from_mac_and_windows_merge_and_shift_cursors() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_ot_merge".into(),
+        };
+        let (tx_win, mut rx_win) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_mac, mut rx_mac) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+
+        let (conn_win, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "win-pc", "Windows PC", CollabRole::Owner),
+                tx_win,
+            )
+            .unwrap();
+        let (conn_mac, _) = hub
+            .register_connection(
+                scope,
+                make_actor("user_alex", "mac-mbp", "MacBook Pro", CollabRole::Owner),
+                tx_mac,
+            )
+            .unwrap();
+
+        let room = "draft:proj_1:sess_ot";
+        hub.join_room(&conn_win, room, 32, true).unwrap();
+        hub.join_room(&conn_mac, room, 32, true).unwrap();
+        while rx_win.try_recv().is_ok() {}
+        while rx_mac.try_recv().is_ok() {}
+
+        // Seed shared base text "Hello" at v1
+        hub.handle_draft_update_with_op(
+            &conn_win,
+            room.into(),
+            "proj_1".into(),
+            "sess_ot".into(),
+            "Hello".into(),
+            Some(5),
+            Some(5),
+            1,
+            Some(CollabTextOp {
+                base_version: 0,
+                index: 0,
+                delete_count: 0,
+                insert: "Hello".into(),
+                client_op_id: Some(1),
+            }),
+            true,
+        )
+        .unwrap();
+        // Drain seed ack & broadcast
+        assert!(matches!(rx_win.try_recv().unwrap(), CollabServerFrame::DraftAck { version: 1, .. }));
+        assert!(matches!(rx_mac.try_recv().unwrap(), CollabServerFrame::DraftBroadcast { .. }));
+
+        // Mac places cursor at 0 via presence
+        hub.handle_presence_with_cursors(
+            &conn_mac,
+            room,
+            "viewing".into(),
+            Some(0),
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        match rx_win.try_recv().unwrap() {
+            CollabServerFrame::PresenceUpdate { peer, .. } => {
+                assert_eq!(peer.actor.client_id, "mac-mbp");
+                assert_eq!(peer.cursor_start, Some(0));
+                assert_eq!(peer.cursor_end, Some(0));
+            }
+            other => panic!("expected PresenceUpdate, got {other:?}"),
+        }
+
+        // Concurrent edits BOTH authored against base_version=1:
+        // Windows appends " world" at index 5 (cursor -> 11)
+        hub.handle_draft_update_with_op(
+            &conn_win,
+            room.into(),
+            "proj_1".into(),
+            "sess_ot".into(),
+            "Hello world".into(),
+            Some(11),
+            Some(11),
+            2,
+            Some(CollabTextOp {
+                base_version: 1,
+                index: 5,
+                delete_count: 0,
+                insert: " world".into(),
+                client_op_id: Some(2),
+            }),
+            true,
+        )
+        .unwrap();
+
+        // Mac concurrently prepends "Hey " at index 0 against base_version=1 (cursor -> 4)
+        hub.handle_draft_update_with_op(
+            &conn_mac,
+            room.into(),
+            "proj_1".into(),
+            "sess_ot".into(),
+            "Hey Hello".into(),
+            Some(4),
+            Some(4),
+            2,
+            Some(CollabTextOp {
+                base_version: 1,
+                index: 0,
+                delete_count: 0,
+                insert: "Hey ".into(),
+                client_op_id: Some(1),
+            }),
+            true,
+        )
+        .unwrap();
+
+        // Windows receives DraftAck(v2) for its own edit, then DraftBroadcast(v3) with merged text!
+        match rx_win.try_recv().unwrap() {
+            CollabServerFrame::DraftAck {
+                version,
+                client_op_id,
+                text,
+                ..
+            } => {
+                assert_eq!(version, 2);
+                assert_eq!(client_op_id, Some(2));
+                assert_eq!(text, "Hello world");
+            }
+            other => panic!("expected DraftAck v2 on Windows, got {other:?}"),
+        }
+        match rx_win.try_recv().unwrap() {
+            CollabServerFrame::DraftBroadcast { draft } => {
+                assert_eq!(draft.version, 3);
+                assert_eq!(draft.text, "Hey Hello world");
+                assert_eq!(draft.updated_by.client_id, "mac-mbp");
+                assert_eq!(draft.cursor_start, Some(4));
+                assert_eq!(draft.ops.len(), 1);
+                assert_eq!(draft.ops[0].index, 0);
+                assert_eq!(draft.ops[0].insert, "Hey ");
+            }
+            other => panic!("expected DraftBroadcast v3 on Windows, got {other:?}"),
+        }
+
+        // Mac receives Windows's DraftBroadcast(v2), then DraftAck(v3) confirming merged text!
+        match rx_mac.try_recv().unwrap() {
+            CollabServerFrame::DraftBroadcast { draft } => {
+                assert_eq!(draft.version, 2);
+                assert_eq!(draft.text, "Hello world");
+                assert_eq!(draft.cursor_start, Some(11));
+            }
+            other => panic!("expected DraftBroadcast v2 on Mac, got {other:?}"),
+        }
+        match rx_mac.try_recv().unwrap() {
+            CollabServerFrame::DraftAck {
+                version,
+                client_op_id,
+                text,
+                cursor_start,
+                ..
+            } => {
+                assert_eq!(version, 3);
+                assert_eq!(client_op_id, Some(1));
+                assert_eq!(text, "Hey Hello world");
+                assert_eq!(cursor_start, Some(4));
+            }
+            other => panic!("expected DraftAck v3 on Mac, got {other:?}"),
+        }
+
+        // Snapshot shows BOTH cursors tracked independently and Windows's cursor shifted 11 -> 15!
+        let (tx_obs, _rx_obs) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (conn_obs, _) = hub
+            .register_connection(
+                CollabScope::Personal {
+                    profile_id: "prof_ot_merge".into(),
+                },
+                make_actor("user_alex", "observer", "Phone", CollabRole::Owner),
+                tx_obs,
+            )
+            .unwrap();
+        match hub.join_room(&conn_obs, room, 32, true).unwrap() {
+            CollabServerFrame::RoomSnapshot { peers, drafts, .. } => {
+                assert_eq!(drafts.len(), 1);
+                assert_eq!(drafts[0].text, "Hey Hello world");
+                let win_peer = peers.iter().find(|p| p.actor.client_id == "win-pc").unwrap();
+                let mac_peer = peers.iter().find(|p| p.actor.client_id == "mac-mbp").unwrap();
+                assert_eq!(win_peer.cursor_start, Some(15));
+                assert_eq!(mac_peer.cursor_start, Some(4));
+            }
+            other => panic!("expected RoomSnapshot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mac_consecutive_edits_after_windows_burst_are_never_dropped() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_no_drop".into(),
+        };
+        let (tx_win, mut rx_win) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_mac, mut rx_mac) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (conn_win, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "win-pc", "Windows PC", CollabRole::Owner),
+                tx_win,
+            )
+            .unwrap();
+        let (conn_mac, _) = hub
+            .register_connection(
+                scope,
+                make_actor("user_alex", "mac-mbp", "MacBook Pro", CollabRole::Owner),
+                tx_mac,
+            )
+            .unwrap();
+
+        let room = "draft:proj_1:sess_relay";
+        hub.join_room(&conn_win, room, 32, true).unwrap();
+        hub.join_room(&conn_mac, room, 32, true).unwrap();
+        while rx_win.try_recv().is_ok() {}
+        while rx_mac.try_recv().is_ok() {}
+
+        // Windows sends 10 legacy/OT bursts -> server version reaches 10
+        for i in 1..=10u64 {
+            hub.handle_draft_update(
+                &conn_win,
+                room.into(),
+                "proj_1".into(),
+                "sess_relay".into(),
+                format!("win-{i}"),
+                Some(5),
+                Some(5),
+                i,
+                true,
+            )
+            .unwrap();
+        }
+        while rx_mac.try_recv().is_ok() {}
+
+        // Mac sends 3 consecutive edits with local versions 1, 2, 3 (< 10): ALL 3 MUST relay!
+        for (idx, body) in [(1u64, "mac-1"), (2, "mac-2"), (3, "mac-3")] {
+            hub.handle_draft_update(
+                &conn_mac,
+                room.into(),
+                "proj_1".into(),
+                "sess_relay".into(),
+                body.into(),
+                Some(body.len() as u32),
+                Some(body.len() as u32),
+                idx,
+                true,
+            )
+            .unwrap();
+            match rx_win
+                .try_recv()
+                .expect("Windows MUST receive every consecutive Mac edit")
+            {
+                CollabServerFrame::DraftBroadcast { draft } => {
+                    assert_eq!(draft.text, body);
+                    assert_eq!(draft.version, 10 + idx);
+                    assert_eq!(draft.updated_by.client_id, "mac-mbp");
+                }
+                other => panic!("expected DraftBroadcast, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ot_utf16_surrogate_pairs_and_mid_delete_insert_preserve_tp1() {
+        // Base contains a 4-byte UTF-8 / 2 UTF-16 code-unit character ("😀" = 2 UTF-16 units)
+        let base = "a😀bcdef";
+        assert_eq!(utf16_len(base), 8);
+
+        // Op A inserts "X" strictly inside Op B's deleted range ("bcde" at UTF-16 [3..7))
+        let op_a = CollabTextOp {
+            base_version: 1,
+            index: 5, // between 'c' and 'd'
+            delete_count: 0,
+            insert: "X".into(),
+            client_op_id: None,
+        };
+        let op_b = CollabTextOp {
+            base_version: 1,
+            index: 3, // starts right after "a😀"
+            delete_count: 4, // deletes "bcde"
+            insert: String::new(),
+            client_op_id: None,
+        };
+
+        let (a_prime_elems, b_prime_elems) =
+            transform_lists(op_to_elems(&op_a), op_to_elems(&op_b), true);
+        let a_prime = elems_to_ops(a_prime_elems, 2, None);
+        let b_prime = elems_to_ops(b_prime_elems, 2, None);
+
+        let path_ab = apply_text_ops(&apply_text_op(base, &op_a), &b_prime);
+        let path_ba = apply_text_ops(&apply_text_op(base, &op_b), &a_prime);
+        assert_eq!(path_ab, "a😀Xf");
+        assert_eq!(path_ba, "a😀Xf");
     }
 }
