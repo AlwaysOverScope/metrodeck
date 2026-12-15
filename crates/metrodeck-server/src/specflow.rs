@@ -354,6 +354,9 @@ pub struct SpecFlowSpecMeta {
     pub last_explore_summary: Option<String>,
     #[serde(default)]
     pub linked_agent_ids: Vec<String>,
+    /// Optional assigned owner agent ID responsible for this spec document & its exploration tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<String>,
     #[serde(default)]
     pub deterministic_tests: Vec<SpecFlowDeterministicTest>,
     #[serde(default)]
@@ -376,6 +379,7 @@ impl Default for SpecFlowSpecMeta {
             last_explored_at: None,
             last_explore_summary: None,
             linked_agent_ids: Vec::new(),
+            owner_agent_id: None,
             deterministic_tests: Vec::new(),
             comments: Vec::new(),
             auto_updates: Vec::new(),
@@ -936,6 +940,9 @@ fn merge_specflow_states(local: &SpecFlowState, remote: &SpecFlowState) -> SpecF
 
     for (path, sec_spec) in &secondary.specs {
         if let Some(pri_spec) = merged.specs.get_mut(path) {
+            if pri_spec.owner_agent_id.is_none() {
+                pri_spec.owner_agent_id = sec_spec.owner_agent_id.clone();
+            }
             pri_spec.comments = merge_comment_cards(&pri_spec.comments, &sec_spec.comments);
             for au in &sec_spec.auto_updates {
                 if !pri_spec.auto_updates.iter().any(|x| x.id == au.id) {
