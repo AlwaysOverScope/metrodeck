@@ -3130,6 +3130,9 @@ def test_34_diagram_note_export_to_pdf(page: Page, h: FlowHarness) -> None:
     assert raw_pdf.startswith(b"%PDF-1.4\n"), f"Invalid PDF header: {raw_pdf[:16]!r}"
     assert b"%%EOF" in raw_pdf, "PDF missing %%EOF trailer"
     assert b"(ArchitectureDiagram) Tj" in raw_pdf, "PDF missing diagram title"
+    pdf_toast = page.locator(".toast.toast--success", has_text="Diagram PDF saved").first
+    expect(pdf_toast).to_be_visible(timeout=5_000)
+    expect(pdf_toast).to_contain_text("ArchitectureDiagram.pdf")
 
     # 4. Also verify blank-canvas right-click "Export as PDF" triggers a valid download
     page.mouse.click(stage_box["x"] + 120, stage_box["y"] + 420, button="right")
@@ -3159,6 +3162,9 @@ def test_34_diagram_note_export_to_pdf(page: Page, h: FlowHarness) -> None:
     png_w = int.from_bytes(raw_png[16:20], "big")
     png_h = int.from_bytes(raw_png[20:24], "big")
     assert png_w > 200 and png_h > 100, f"Unexpected PNG dimensions: {png_w}x{png_h}"
+    png_toast = page.locator(".toast.toast--success", has_text="Diagram PNG saved").first
+    expect(png_toast).to_be_visible(timeout=5_000)
+    expect(png_toast).to_contain_text("ArchitectureDiagram.png")
 
     # 6. Also verify blank-canvas right-click "Export as PNG" triggers a valid PNG download
     page.mouse.click(stage_box["x"] + 120, stage_box["y"] + 420, button="right")

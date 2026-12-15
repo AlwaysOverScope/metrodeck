@@ -4188,8 +4188,8 @@ const selectedWordCount = computed(() =>
               @update:model-value="handleBoardChange"
               @collab-presence="handleBoardCollabPresence"
               @dispatch-selection="handleBoardDispatchSelection"
-              @exported-pdf="(p) => app.addToast('success', 'Exported diagram PDF', p.filename)"
-              @exported-png="(p) => app.addToast('success', 'Exported diagram PNG', p.filename)"
+              @exported-pdf="(p) => app.notifyExportLanded('PDF', p)"
+              @exported-png="(p) => app.notifyExportLanded('PNG', p)"
             />
             <!-- Live Chewing & Response Bubbles for Canvas Dispatches -->
             <div v-if="activeNoteBubbles.length > 0" class="board-bubbles-stack">
