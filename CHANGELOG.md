@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.2.40] - 2026-12-16
+
+### Performance
+
+- **work, engine**: Coalesced same-agent transcript fetches, filtered SSE updates by session, and reacted directly to JSONL writes to eliminate Chat update lag behind Tmux (#221).
+
 ## [v0.2.39] - 2026-12-16
 
 ### Fixes
