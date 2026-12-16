@@ -215,9 +215,10 @@ export async function revealSavedExportFile(path: string): Promise<boolean> {
 
 export function formatExportLandingNotification(
   kind: 'PDF' | 'PNG',
-  result: Pick<SaveExportResult, 'filename' | 'path' | 'method'>
+  result: Pick<SaveExportResult, 'filename' | 'path' | 'method'>,
+  subject: 'Diagram' | 'Note' = 'Diagram'
 ): { title: string; detail: string } {
-  const title = `Diagram ${kind} saved`;
+  const title = `${subject} ${kind} saved`;
   if (result.path) {
     return { title, detail: `Saved to ${result.path}` };
   }
