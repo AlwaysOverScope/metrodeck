@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.2.42] - 2026-12-16
+
+### Features
+
+- **notes**: Added multi-page vector PDF export for Markdown notes (#229).
+- **rail**: Added drag-and-drop reordering for sessions in the rail (#227).
+
+### Fixes & Performance
+
+- **updates**: Stopped reporting "Up to date" when the UI is behind the running daemon (#226).
+- **perf, tests**: Fixed transcript cache lock contention and added TCP chaos proxy, `DurableSyncEngine` chaos proofs, and SLA scorecard (#225).
+
 ## [v0.2.41] - 2026-12-16
 
 ### Features
