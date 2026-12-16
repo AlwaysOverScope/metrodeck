@@ -235,6 +235,7 @@ import {
 } from '@/services/androidBridge';
 import { useSettingsStore } from './settings';
 import { mergeTranscriptSnapshotForPersistence } from '@/utils/notesReconcile';
+import { applyRename, renameNeedsCorrection, revertRename } from '@/utils/optimisticRename';
 
 export type OAuthFlowPhase =
   | 'idle'
@@ -3539,19 +3540,40 @@ export const useAppStore = defineStore('app', () => {
     if (!trimmed) {
       throw new Error('Session name cannot be empty');
     }
-    const resp = await api.renameAgent(agentId, trimmed);
-    // Invalidate any in-flight `refreshAll()` fetched before this rename so a lagging
-    // `/api/v1/agents` response cannot overwrite the saved name back to the old one.
-    refreshEpoch += 1;
-    const savedName = resp.agent?.name || trimmed;
+
+    // Shown first, saved second. This used to await the round trip before changing anything, so
+    // the reader watched the old name for however long the request took and could not tell a slow
+    // save from one that had not registered. A rename only moves a label — nothing acts on it —
+    // so the honest order is to show it, then put it back if the save fails.
     const target = agents.value.find((a) => a.entity_id === agentId);
-    if (target) target.name = savedName;
-    const ct = clawtreeSessions.value.find(
-      (c) => c.entity_id === agentId || c.name === target?.clawtree_session
-    );
-    if (ct) ct.nickname = savedName;
-    const ent = entities.value.find((e) => e.id === agentId);
-    if (ent) ent.name = savedName;
+    const renameTargets = {
+      agent: target,
+      clawtree: clawtreeSessions.value.find(
+        (c) => c.entity_id === agentId || c.name === target?.clawtree_session
+      ),
+      entity: entities.value.find((e) => e.id === agentId),
+    };
+    const snapshot = applyRename(renameTargets, trimmed);
+    // Invalidate any in-flight `refreshAll()` fetched before this rename so a lagging
+    // `/api/v1/agents` response cannot overwrite the shown name back to the old one.
+    refreshEpoch += 1;
+
+    let resp: Awaited<ReturnType<typeof api.renameAgent>>;
+    try {
+      resp = await api.renameAgent(agentId, trimmed);
+    } catch (err) {
+      revertRename(renameTargets, snapshot);
+      refreshEpoch += 1;
+      scheduleOfflineSnapshotSave();
+      throw err;
+    }
+
+    // The daemon is free to save something else — deduplicated, truncated — and when it does, the
+    // name on screen is wrong and has to follow rather than be left looking accepted.
+    const savedName = resp.agent?.name || trimmed;
+    if (renameNeedsCorrection(trimmed, resp.agent?.name)) {
+      applyRename(renameTargets, savedName);
+    }
     scheduleOfflineSnapshotSave();
     return resp.agent;
   }

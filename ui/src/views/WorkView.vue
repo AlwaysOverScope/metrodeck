@@ -683,17 +683,16 @@ async function submitRenameSession() {
     app.addToast('danger', 'Rename failed', 'Reconnect to your daemon to save a session rename.');
     return;
   }
-  renamingSession.value = true;
+  // Closed before the save, not after. The store applies the new name to the rail immediately and
+  // puts it back if the request fails, so holding a modal open over a round trip only hides the
+  // result the reader is waiting to see — and a failure is surfaced by its own toast either way.
+  showRenameModal.value = false;
+  renameTargetSession.value = null;
+  renamingSession.value = false;
   try {
-    const saved = await app.renameAgent(targetEntityId, nextName);
-    const displayName = saved?.name || nextName;
-    showRenameModal.value = false;
-    renameTargetSession.value = null;
-    app.addToast('success', 'Session renamed', displayName);
+    await app.renameAgent(targetEntityId, nextName);
   } catch (err) {
     app.addToast('danger', 'Rename failed', err instanceof Error ? err.message : String(err));
-  } finally {
-    renamingSession.value = false;
   }
 }
 
