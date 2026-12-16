@@ -440,15 +440,45 @@ fn parse_tail_slice_cold_sync(
     Some(msgs)
 }
 
-fn has_warm_transcript_cache(path: &Path, kind: &TranscriptCacheKind) -> bool {
-    let guard = parsed_transcript_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(slot) = guard.get(path) else {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranscriptCacheProbe {
+    /// No cached entry yet and no background hydration currently holds the per-file lock.
+    ColdIdle,
+    /// Another task (e.g. background full hydration) is actively populating this file's cache.
+    /// Tail-limited callers should serve an instant tail slice without blocking or spawning a
+    /// duplicate hydration task.
+    Hydrating,
+    /// Full transcript is already warm in cache for this `kind`.
+    Warm,
+}
+
+fn probe_transcript_cache(path: &Path, kind: &TranscriptCacheKind) -> TranscriptCacheProbe {
+    let entry_arc = {
+        let guard = parsed_transcript_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(path).map(|slot| Arc::clone(&slot.entry))
     };
-    let entry_guard = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
-    entry_guard.as_ref().is_some_and(|e| &e.kind == kind)
+    let Some(entry_arc) = entry_arc else {
+        return TranscriptCacheProbe::ColdIdle;
+    };
+    match entry_arc.try_lock() {
+        Ok(entry_guard) => {
+            if entry_guard.as_ref().is_some_and(|e| &e.kind == kind) {
+                TranscriptCacheProbe::Warm
+            } else {
+                TranscriptCacheProbe::ColdIdle
+            }
+        }
+        Err(std::sync::TryLockError::WouldBlock) => TranscriptCacheProbe::Hydrating,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            if poisoned.into_inner().as_ref().is_some_and(|e| &e.kind == kind) {
+                TranscriptCacheProbe::Warm
+            } else {
+                TranscriptCacheProbe::ColdIdle
+            }
+        }
+    }
 }
 
 async fn load_cached_or_tail_transcript(
@@ -469,23 +499,27 @@ async fn load_cached_or_tail_transcript(
         let path_tail = path.clone();
         let kind_tail = kind.clone();
         let tail_hit = tokio::task::spawn_blocking(move || {
-            if has_warm_transcript_cache(&path_tail, &kind_tail) {
+            let probe = probe_transcript_cache(&path_tail, &kind_tail);
+            if probe == TranscriptCacheProbe::Warm {
                 return None;
             }
             parse_tail_slice_cold_sync(&path_tail, &kind_tail, min_msgs)
+                .map(|msgs| (msgs, probe == TranscriptCacheProbe::ColdIdle))
         })
         .await
         .ok()
         .flatten();
 
-        if let Some(tail_msgs) = tail_hit {
-            // Hydrate the full transcript into the cache in the background so the follow-up
-            // refresh / scroll-up immediately hits the warm cache with canonical indices.
-            let bg_path = path;
-            let bg_kind = kind;
-            tokio::task::spawn_blocking(move || {
-                let _ = parse_transcript_cached_sync(&bg_path, bg_kind);
-            });
+        if let Some((tail_msgs, should_hydrate)) = tail_hit {
+            if should_hydrate {
+                // Hydrate the full transcript into the cache in the background so the follow-up
+                // refresh / scroll-up immediately hits the warm cache with canonical indices.
+                let bg_path = path;
+                let bg_kind = kind;
+                tokio::task::spawn_blocking(move || {
+                    let _ = parse_transcript_cached_sync(&bg_path, bg_kind);
+                });
+            }
             return Ok((tail_msgs, true));
         }
     }
