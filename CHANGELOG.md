@@ -1,5 +1,19 @@
 # Changelog
 
+## [v0.2.41] - 2026-12-16
+
+### Features
+
+- **privacy**: Opted agent CLIs out of telemetry by default (#224).
+
+### Performance
+
+- **work**: Displayed session renames immediately instead of waiting for the server round trip (#223).
+
+### Fixes
+
+- **server, tests**: Eliminated daemon I/O and lock stalls, added tmux WebSocket keepalive, and added a network/sync regression suite (#222).
+
 ## [v0.2.40] - 2026-12-16
 
 ### Performance
