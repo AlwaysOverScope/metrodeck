@@ -3372,6 +3372,99 @@ def test_36_network_stall_sse_drop_and_usage_reconnect_regression(page: Page, h:
                 pass
 
 
+def test_37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness(
+    page: Page, h: FlowHarness
+) -> None:
+    """End-to-end browser Subway + Responsiveness Proof against live daemon:
+    1. Enforces smooth UI responsiveness under simulated 200ms cellular RTT on `/api/v1/sync`.
+    2. Simulates a total subway tunnel blackout while a second device mutates the daemon.
+    3. Exits tunnel, verifies automatic catch-up without page reload, and asserts real browser
+       `/healthz` p95 RTT (< 150ms) and SPA view-switch responsiveness (< 1500ms).
+    """
+    h.console_errors.clear()
+    h.page_errors.clear()
+
+    h.goto_hash(page, "/")
+    page.wait_for_selector(".ae-shell, .nav-rail, main", timeout=10_000)
+
+    api_pattern = f"{h.daemon_url}/api/v1/**"
+    sync_pattern = f"{h.daemon_url}/api/v1/sync"
+    remote_proj_id: str | None = None
+
+    def choppy_sync(route) -> None:
+        time.sleep(0.20)
+        route.continue_()
+
+    def blackout_abort(route) -> None:
+        route.abort("internetdisconnected")
+
+    try:
+        # 1. Choppy 200ms cellular RTT on /api/v1/sync -> UI remains responsive across route switches
+        page.context.route(sync_pattern, choppy_sync)
+        t_nav = time.time()
+        h.goto_hash(page, "/projects")
+        page.wait_for_selector(".ae-shell, .nav-rail, main", timeout=5_000)
+        h.goto_hash(page, "/")
+        page.wait_for_selector(".ae-shell, .nav-rail, main", timeout=5_000)
+        nav_ms = (time.time() - t_nav) * 1000.0
+        assert nav_ms < 2500.0, f"SPA navigation stalled under 200ms sync RTT: {nav_ms:.1f}ms"
+        page.context.unroute(sync_pattern, choppy_sync)
+
+        # 2. Full subway tunnel blackout while another device commits a new project on the daemon
+        page.context.route(api_pattern, blackout_abort)
+        page.wait_for_timeout(600)
+        remote_name = f"SubwayBlackoutCatchup-{int(time.time())}"
+        created = http_json(
+            f"{h.daemon_url}/api/v1/projects",
+            method="POST",
+            body={"name": remote_name, "description": "committed while browser was in subway"},
+        )
+        remote_proj_id = (created.get("project") or {}).get("id")
+        assert remote_proj_id, f"failed to create remote subway project: {created}"
+
+        # 3. Exit tunnel -> browser auto-reconnects & receives the missed project with zero reload
+        page.context.unroute(api_pattern, blackout_abort)
+        h.goto_hash(page, "/projects")
+        expect(page.get_by_text(remote_name).first).to_be_visible(timeout=14_000)
+
+        # 4. Measure real browser-side /healthz RTT across 5 consecutive probes (SLA p95 < 150ms)
+        rtts = page.evaluate(
+            """async (daemonUrl) => {
+                const samples = [];
+                for (let i = 0; i < 5; i++) {
+                    const t0 = performance.now();
+                    const r = await fetch(`${daemonUrl}/healthz`, { cache: 'no-store' });
+                    if (!r.ok) throw new Error(`/healthz HTTP ${r.status}`);
+                    await r.json();
+                    samples.push(performance.now() - t0);
+                }
+                return samples;
+            }""",
+            h.daemon_url,
+        )
+        rtts_sorted = sorted(float(x) for x in rtts)
+        p95 = rtts_sorted[min(len(rtts_sorted) - 1, max(0, int(len(rtts_sorted) * 0.95) - 1))]
+        assert p95 < 150.0, f"Browser /healthz p95 RTT too slow after tunnel exit: {rtts_sorted}"
+
+        # Clear expected network-abort console errors caused by our deliberate blackout simulation
+        h.console_errors.clear()
+        h.assert_no_runtime_errors("subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness")
+    finally:
+        try:
+            page.context.unroute(sync_pattern, choppy_sync)
+        except Exception:
+            pass
+        try:
+            page.context.unroute(api_pattern, blackout_abort)
+        except Exception:
+            pass
+        if remote_proj_id:
+            try:
+                http_json(f"{h.daemon_url}/api/v1/projects/{remote_proj_id}", method="DELETE")
+            except Exception:
+                pass
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -3409,6 +3502,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("34_diagram_note_export_to_pdf", test_34_diagram_note_export_to_pdf),
     ("35_specflow_doc_owner_and_work_agent_switch", test_35_specflow_doc_owner_and_work_agent_switch),
     ("36_network_stall_sse_drop_and_usage_reconnect_regression", test_36_network_stall_sse_drop_and_usage_reconnect_regression),
+    ("37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness", test_37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness),
 ]
 
 

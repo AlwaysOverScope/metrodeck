@@ -312,6 +312,12 @@ jobs:
             -p metrodeck-clawtree \
             -p metrodeck-server \
             -p metrodeck-cli
+      - name: Print Subway & Responsiveness SLA Scorecard
+        run: |
+          cargo test \
+            -p metrodeck-server \
+            --test subway_responsiveness_proof \
+            -- --nocapture
       - name: Verify core binaries compile
         run: cargo build --bins -p metrodeck-server -p metrodeck-cli
 
