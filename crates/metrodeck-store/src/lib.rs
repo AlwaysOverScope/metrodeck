@@ -4,6 +4,7 @@
 //! live notifications to active SSE subscribers, enabling subway-proof offline sync.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use metrodeck_protocol::{
@@ -51,6 +52,9 @@ pub type StoreResult<T> = Result<T, StoreError>;
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     event_tx: broadcast::Sender<ServerEvent>,
+    /// Monotonic cached `MAX(seq)` updated on every `append_event` so `/healthz` and lightweight
+    /// cursor checks never stall behind the SQLite write mutex during WAL checkpoints or disk I/O.
+    latest_seq_cache: Arc<AtomicI64>,
 }
 
 impl Store {
@@ -133,10 +137,14 @@ impl Store {
              PRAGMA busy_timeout = 5000;",
         )?;
         migrations::run_migrations_with_backup(&conn, db_path)?;
+        let initial_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+            .unwrap_or(0);
         let (event_tx, _) = broadcast::channel(2048);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             event_tx,
+            latest_seq_cache: Arc::new(AtomicI64::new(initial_seq)),
         })
     }
 
@@ -188,6 +196,7 @@ impl Store {
             )?;
             conn.last_insert_rowid()
         };
+        self.latest_seq_cache.fetch_max(seq, Ordering::AcqRel);
 
         let ev = ServerEvent {
             seq,
@@ -213,6 +222,8 @@ impl Store {
 
         let latest_seq: i64 = conn
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+        self.latest_seq_cache
+            .fetch_max(latest_seq, Ordering::AcqRel);
 
         let mut stmt = conn.prepare(
             "SELECT seq, event_id, event_type, entity_id, project_id, payload_json, created_at
@@ -261,11 +272,19 @@ impl Store {
         Ok((events, latest_seq, has_more))
     }
 
+    /// Lock-free read of the monotonic latest event sequence number.
+    ///
+    /// Initialized from SQLite on store open and monotonically advanced on every `append_event`,
+    /// so `/healthz` and status probes never block on SQLite mutex contention or WAL checkpoints.
     pub fn latest_seq(&self) -> StoreResult<i64> {
-        let conn = self.lock()?;
-        let seq: i64 =
-            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
-        Ok(seq)
+        Ok(self.latest_seq_cache.load(Ordering::Acquire))
+    }
+
+    /// Acquire the SQLite connection lock to run a closure directly (test/diagnostic helper).
+    #[doc(hidden)]
+    pub fn with_connection_lock_for_test<T>(&self, f: impl FnOnce() -> T) -> StoreResult<T> {
+        let _guard = self.lock()?;
+        Ok(f())
     }
 
     /// Fetch the most recent `limit` events targeting a specific `entity_id` (returned in ascending

@@ -8,8 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use metrodeck_protocol::{
     AgentBackgroundActivity, AgentBackgroundShell, AgentRuntime, AgentSubagentInfo, EntityStatus,
@@ -4695,105 +4696,155 @@ fn is_primary_agent_or_mcp_process(cmd: &str) -> bool {
     false
 }
 
-fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
+#[derive(Clone)]
+struct CachedClaudeSubagentFacts {
+    len: u64,
+    mtime: SystemTime,
+    name: String,
+    summary: Option<String>,
+    last_stop_reason: Option<String>,
+}
+
+static SUBAGENT_JSONL_DISK_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Total Claude subagent JSONL disk reads performed by this process (for metrics & regression tests).
+pub fn subagent_jsonl_disk_read_count() -> u64 {
+    SUBAGENT_JSONL_DISK_READS.load(Ordering::Relaxed)
+}
+
+fn claude_subagent_jsonl_cache() -> &'static Mutex<HashMap<PathBuf, CachedClaudeSubagentFacts>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedClaudeSubagentFacts>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
     let id = path.file_stem()?.to_string_lossy().to_string();
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let len = meta.len();
     let age_secs = SystemTime::now()
         .duration_since(mtime)
         .unwrap_or_default()
         .as_secs();
 
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = meta.len();
-    let mut head_buf = vec![0u8; len.min(8192) as usize];
-    let _ = f.read_exact(&mut head_buf);
-    let head = String::from_utf8_lossy(&head_buf);
+    let cached_facts = claude_subagent_jsonl_cache().lock().ok().and_then(|guard| {
+        guard
+            .get(path)
+            .filter(|entry| entry.len == len && entry.mtime == mtime)
+            .cloned()
+    });
 
-    let mut name = id.clone();
-    let mut first_prompt: Option<String> = None;
-    for line in head.lines().take(20) {
-        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if let Some(slug) = v
-            .get("agentName")
-            .or_else(|| v.get("agent_name"))
-            .or_else(|| v.get("subagentType"))
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            name = slug.trim().to_string();
-        }
-        if first_prompt.is_none() && v.get("type").and_then(|x| x.as_str()) == Some("user") {
-            let content = v.get("message").and_then(|m| m.get("content"));
-            let txt = match content {
-                Some(Value::String(s)) => s.trim().to_string(),
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .trim()
-                    .to_string(),
-                _ => String::new(),
-            };
-            if !txt.is_empty() {
-                first_prompt = Some(txt.chars().take(120).collect());
-            }
-        }
-    }
-
-    // Inspect tail to see if subagent already reached `end_turn` or is still running.
-    let tail_text = if len > 32 * 1024 {
-        let _ = f.seek(SeekFrom::Start(len - 32 * 1024));
-        let mut buf = Vec::new();
-        let _ = f.read_to_end(&mut buf);
-        let s = String::from_utf8_lossy(&buf);
-        match s.find('\n') {
-            Some(pos) => s[pos + 1..].to_string(),
-            None => s.into_owned(),
-        }
+    let facts = if let Some(hit) = cached_facts {
+        hit
     } else {
-        let _ = f.seek(SeekFrom::Start(0));
-        let mut buf = Vec::new();
-        let _ = f.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    };
+        SUBAGENT_JSONL_DISK_READS.fetch_add(1, Ordering::Relaxed);
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut head_buf = vec![0u8; len.min(8192) as usize];
+        let _ = f.read_exact(&mut head_buf);
+        let head = String::from_utf8_lossy(&head_buf);
 
-    let mut last_stop_reason: Option<String> = None;
-    let mut last_assistant_text: Option<String> = None;
-    for line in tail_text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if v.get("type").and_then(|x| x.as_str()) == Some("assistant") {
-            if let Some(sr) = v
-                .get("message")
-                .and_then(|m| m.get("stop_reason"))
+        let mut name = id.clone();
+        let mut first_prompt: Option<String> = None;
+        for line in head.lines().take(20) {
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if let Some(slug) = v
+                .get("agentName")
+                .or_else(|| v.get("agent_name"))
+                .or_else(|| v.get("subagentType"))
                 .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
             {
-                last_stop_reason = Some(sr.to_string());
+                name = slug.trim().to_string();
             }
-            if let Some(Value::Array(blocks)) = v.get("message").and_then(|m| m.get("content")) {
-                for b in blocks {
-                    if b.get("type").and_then(|t| t.as_str()) == Some("text") {
-                        if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
-                            let st = t.trim();
-                            if !st.is_empty() {
-                                last_assistant_text = Some(st.chars().take(140).collect());
+            if first_prompt.is_none() && v.get("type").and_then(|x| x.as_str()) == Some("user") {
+                let content = v.get("message").and_then(|m| m.get("content"));
+                let txt = match content {
+                    Some(Value::String(s)) => s.trim().to_string(),
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .trim()
+                        .to_string(),
+                    _ => String::new(),
+                };
+                if !txt.is_empty() {
+                    first_prompt = Some(txt.chars().take(120).collect());
+                }
+            }
+        }
+
+        // Inspect tail to see if subagent already reached `end_turn` or is still running.
+        let tail_text = if len > 32 * 1024 {
+            let _ = f.seek(SeekFrom::Start(len - 32 * 1024));
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            let s = String::from_utf8_lossy(&buf);
+            match s.find('\n') {
+                Some(pos) => s[pos + 1..].to_string(),
+                None => s.into_owned(),
+            }
+        } else {
+            let _ = f.seek(SeekFrom::Start(0));
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        let mut last_stop_reason: Option<String> = None;
+        let mut last_assistant_text: Option<String> = None;
+        for line in tail_text.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if v.get("type").and_then(|x| x.as_str()) == Some("assistant") {
+                if let Some(sr) = v
+                    .get("message")
+                    .and_then(|m| m.get("stop_reason"))
+                    .and_then(|x| x.as_str())
+                {
+                    last_stop_reason = Some(sr.to_string());
+                }
+                if let Some(Value::Array(blocks)) =
+                    v.get("message").and_then(|m| m.get("content"))
+                {
+                    for b in blocks {
+                        if b.get("type").and_then(|t| t.as_str()) == Some("text") {
+                            if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                let st = t.trim();
+                                if !st.is_empty() {
+                                    last_assistant_text = Some(st.chars().take(140).collect());
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
 
-    let status = if age_secs <= 15 || last_stop_reason.as_deref() == Some("tool_use") {
+        let computed = CachedClaudeSubagentFacts {
+            len,
+            mtime,
+            name,
+            summary: last_assistant_text.or(first_prompt),
+            last_stop_reason,
+        };
+        if let Ok(mut guard) = claude_subagent_jsonl_cache().lock() {
+            if guard.len() >= 2048 && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), computed.clone());
+        }
+        computed
+    };
+
+    let status = if age_secs <= 15 || facts.last_stop_reason.as_deref() == Some("tool_use") {
         "running"
-    } else if last_stop_reason.as_deref() == Some("end_turn") {
+    } else if facts.last_stop_reason.as_deref() == Some("end_turn") {
         "completed"
     } else if age_secs <= 60 {
         "running"
@@ -4804,12 +4855,12 @@ fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
     let updated_at = Some(chrono::DateTime::<chrono::Utc>::from(mtime).to_rfc3339());
     Some(AgentSubagentInfo {
         id,
-        name,
+        name: facts.name,
         kind: "claude_subagent".to_string(),
         status: status.to_string(),
-        summary: last_assistant_text.or(first_prompt),
+        summary: facts.summary,
         updated_at,
-        last_stop_reason,
+        last_stop_reason: facts.last_stop_reason,
         // Stamped once the whole snapshot is assembled, below.
         outstanding: false,
     })
@@ -5339,13 +5390,16 @@ pub async fn collect_agent_background_activity(
         }
     }
 
-    // 2. Scan Claude `<CLAUDE_CONFIG_DIR>/projects/<slug>/<cid>/subagents/*.jsonl`.
+    // 2. Scan Claude `<CLAUDE_CONFIG_DIR>/projects/<slug>/<cid>/subagents/*.jsonl` on the blocking
+    //    pool (with per-file `(len, mtime)` caching inside `inspect_claude_subagent_jsonl`) so
+    //    large subagent histories never stall Tokio async workers.
     if spec.runtime == AgentRuntime::Claude {
         if let Some(cid) = spec
             .conversation_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(String::from)
         {
             let mut claude_dirs: Vec<PathBuf> = Vec::new();
             if let Ok((_, env_map)) = state
@@ -5356,32 +5410,41 @@ pub async fn collect_agent_background_activity(
                     claude_dirs.push(PathBuf::from(dir));
                 }
             }
-            let mut seen_subagent_ids: HashSet<String> = HashSet::new();
-            for cdir in claude_dirs {
-                let projects_dir = cdir.join("projects");
-                let Ok(projs) = std::fs::read_dir(&projects_dir) else {
-                    continue;
-                };
-                for proj in projs.flatten() {
-                    let sub_dir = proj.path().join(cid).join("subagents");
-                    if !sub_dir.is_dir() {
-                        continue;
-                    }
-                    let Ok(files) = std::fs::read_dir(&sub_dir) else {
-                        continue;
-                    };
-                    for f in files.flatten() {
-                        let p = f.path();
-                        if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            if !claude_dirs.is_empty() {
+                let scanned = tokio::task::spawn_blocking(move || {
+                    let mut found = Vec::new();
+                    let mut seen_subagent_ids: HashSet<String> = HashSet::new();
+                    for cdir in claude_dirs {
+                        let projects_dir = cdir.join("projects");
+                        let Ok(projs) = std::fs::read_dir(&projects_dir) else {
                             continue;
-                        }
-                        if let Some(info) = inspect_claude_subagent_jsonl(&p) {
-                            if seen_subagent_ids.insert(info.id.clone()) {
-                                activity.subagents.push(info);
+                        };
+                        for proj in projs.flatten() {
+                            let sub_dir = proj.path().join(&cid).join("subagents");
+                            if !sub_dir.is_dir() {
+                                continue;
+                            }
+                            let Ok(files) = std::fs::read_dir(&sub_dir) else {
+                                continue;
+                            };
+                            for f in files.flatten() {
+                                let p = f.path();
+                                if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                                    continue;
+                                }
+                                if let Some(info) = inspect_claude_subagent_jsonl(&p) {
+                                    if seen_subagent_ids.insert(info.id.clone()) {
+                                        found.push(info);
+                                    }
+                                }
                             }
                         }
                     }
-                }
+                    found
+                })
+                .await
+                .unwrap_or_default();
+                activity.subagents.extend(scanned);
             }
         }
     }
@@ -5481,6 +5544,17 @@ fn default_cols() -> u16 {
 }
 fn default_rows() -> u16 {
     36
+}
+
+/// Default WebSocket Ping keepalive cadence for `/tmux/ws` (overridable via `AE_TMUX_WS_PING_MS`
+/// for tests or aggressive NAT environments; clamped to >= 50ms).
+pub fn tmux_ws_ping_interval() -> Duration {
+    if let Ok(raw) = std::env::var("AE_TMUX_WS_PING_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Duration::from_millis(ms.max(50));
+        }
+    }
+    Duration::from_secs(15)
 }
 
 #[derive(Debug, Deserialize)]
@@ -5799,27 +5873,44 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
 
     // Coalesce bursty PTY chunks over a tiny 4ms window (up to 64 KiB) into a single WebSocket
     // binary frame so full-screen ANSI redraws paint atomically with far fewer frames on mobile,
-    // while single-keystroke echo latency stays imperceptible (<4ms).
+    // while single-keystroke echo latency stays imperceptible (<4ms). Also emit periodic WebSocket
+    // Ping frames so idle LAN/Tailscale/NAT connections stay warm and dead peers are detected.
+    let ping_every = tmux_ws_ping_interval();
     let mut send_task = tokio::spawn(async move {
-        while let Some(mut chunk) = out_rx.recv().await {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(4);
-            while chunk.len() < 65536 {
-                match out_rx.try_recv() {
-                    Ok(more) => chunk.extend_from_slice(&more),
-                    Err(_) => {
-                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        match tokio::time::timeout(remaining, out_rx.recv()).await {
-                            Ok(Some(more)) => chunk.extend_from_slice(&more),
-                            _ => break,
-                        }
+        let mut ping_ticker = tokio::time::interval(ping_every);
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_ticker.tick().await; // consume immediate first tick
+        loop {
+            tokio::select! {
+                _ = ping_ticker.tick() => {
+                    if ws_tx.send(Message::Ping(b"ae-tmux".to_vec().into())).await.is_err() {
+                        break;
                     }
                 }
-            }
-            if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
-                break;
+                maybe_chunk = out_rx.recv() => {
+                    let Some(mut chunk) = maybe_chunk else {
+                        break;
+                    };
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(4);
+                    while chunk.len() < 65536 {
+                        match out_rx.try_recv() {
+                            Ok(more) => chunk.extend_from_slice(&more),
+                            Err(_) => {
+                                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                match tokio::time::timeout(remaining, out_rx.recv()).await {
+                                    Ok(Some(more)) => chunk.extend_from_slice(&more),
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                    if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
         let _ = ws_tx.send(Message::Close(None)).await;
