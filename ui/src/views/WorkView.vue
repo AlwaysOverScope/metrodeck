@@ -847,6 +847,38 @@ function sessionOrderOf(key: string): number {
   return sessionOrderRank.get(key) ?? Number.MAX_SAFE_INTEGER;
 }
 
+/**
+ * A manual rail order, read by the `sessions` comparator below.
+ *
+ * Declared *above* that computed on purpose. A watcher further down evaluates `sessions.value`
+ * during setup, so the comparator can run before this file has finished executing — and a `const`
+ * declared later is in its temporal dead zone at that moment. The getter then throws, Vue leaves
+ * the computed holding `undefined`, and the next reader gets `undefined.filter(...)` from a line
+ * nowhere near the cause.
+ */
+const MANUAL_ORDER_STORAGE_KEY = 'metrodeck.rail.manualOrder.v1';
+
+function readManualSessionOrder(): string[] {
+  try {
+    const raw = window.localStorage.getItem(MANUAL_ORDER_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed) ? parsed.filter((k): k is string => typeof k === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistManualSessionOrder(next: string[]) {
+  manualSessionOrder.value = next;
+  try {
+    window.localStorage.setItem(MANUAL_ORDER_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // A full or disabled store costs the arrangement on next load, nothing more.
+  }
+}
+
+const manualSessionOrder = ref<string[]>(readManualSessionOrder());
+
 const sessions = computed<UnifiedSession[]>(() => {
   const pid = activeProject.value?.id ?? null;
   const out: UnifiedSession[] = [];
@@ -2588,31 +2620,11 @@ function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | n
  * the drag's types and ignore anything that is not theirs, so the two gestures cannot collide.
  */
 const SESSION_DRAG_TYPE = 'application/x-metrodeck-session';
-const MANUAL_ORDER_STORAGE_KEY = 'metrodeck.rail.manualOrder.v1';
-
-const manualSessionOrder = ref<string[]>(readManualSessionOrder());
 /** The row a dragged session is currently hovering. */
 const reorderTargetKey = ref<string | null>(null);
 const draggingSessionKey = ref<string | null>(null);
 
-function readManualSessionOrder(): string[] {
-  try {
-    const raw = window.localStorage.getItem(MANUAL_ORDER_STORAGE_KEY);
-    const parsed = raw ? JSON.parse(raw) : null;
-    return Array.isArray(parsed) ? parsed.filter((k): k is string => typeof k === 'string') : [];
-  } catch {
-    return [];
-  }
-}
 
-function persistManualSessionOrder(next: string[]) {
-  manualSessionOrder.value = next;
-  try {
-    window.localStorage.setItem(MANUAL_ORDER_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // A full or disabled store costs the arrangement on next load, nothing more.
-  }
-}
 
 function dragCarriesSession(ev: DragEvent): boolean {
   return Boolean(ev.dataTransfer?.types?.includes(SESSION_DRAG_TYPE));
