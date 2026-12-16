@@ -48,6 +48,11 @@ pub struct AppConfig {
     /// using ONLY isolated credentials from Configuration -> Integrations (never host user creds).
     #[serde(default = "default_enable_local_agent_exec")]
     pub enable_local_agent_exec: bool,
+    /// Client-only (read-only local hosting) mode for mobile/thin-client cores that own local
+    /// account state, cloud sync, durable subway outbox, and peer federation, but never spawn or
+    /// host local agent sessions on this device.
+    #[serde(default)]
+    pub client_only: bool,
     /// Authentication mode for remote (non-loopback) requests to this daemon (`disabled`, `pairing_token`, `oidc`).
     #[serde(default)]
     pub auth_mode: metrodeck_protocol::InfraAuthMode,
@@ -128,6 +133,7 @@ impl Default for AppConfig {
             spi_base_url: default_spi_base_url(),
             spi_auth_token: String::new(),
             enable_local_agent_exec: default_enable_local_agent_exec(),
+            client_only: false,
             auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
             oidc_issuer: None,
             oidc_allowed_emails: Vec::new(),
@@ -143,8 +149,17 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// Whether this daemon can spawn and host local agent sessions on this machine.
+    pub fn can_host_local_sessions(&self) -> bool {
+        !self.client_only && self.enable_local_agent_exec
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
+    /// Per-instance unique daemon identifier returned by `/health` for peer federation self-loop prevention.
+    pub instance_id: String,
     pub config: AppConfig,
     pub store: Store,
     pub hosts: HostManager,
@@ -284,6 +299,7 @@ impl AppState {
         seed_builtin_orchestrator_tools(&store);
         seed_builtin_invoice_tools(&store);
         let app = Self {
+            instance_id: format!("mdt-{}", uuid::Uuid::now_v7()),
             queue_idle_streaks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             config,
             store,
@@ -358,6 +374,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             if let Some(ext_id) = tool.metadata.get("extension_id") {
                 if let Ok(ext) = self.store.get_extension(ext_id) {
                     let temp_state = AppState {
+                        instance_id: crate::peer_federation::daemon_instance_id().to_string(),
                         // Short-lived and never swept by the queue supervisor, so an empty map.
                         queue_idle_streaks: Arc::new(std::sync::Mutex::new(
                             std::collections::HashMap::new(),
@@ -418,6 +435,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
         let project_id = req_project_id.or(arg_project_id);
 
         let temp_state = AppState {
+            instance_id: crate::peer_federation::daemon_instance_id().to_string(),
             // Short-lived and never swept by the queue supervisor, so an empty map.
             queue_idle_streaks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             config: self.config.clone(),

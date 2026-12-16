@@ -3093,7 +3093,7 @@ fn normalize_prompt_text(s: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
-struct PromptEventEntry {
+pub(crate) struct PromptEventEntry {
     seq: i64,
     text: String,
     created_at: chrono::DateTime<chrono::Utc>,
@@ -3320,7 +3320,9 @@ fn overlay_unconsumed_prompted_events(
     let is_active = spec.status.is_busy();
     let mut queued =
         compute_unconsumed_queued_prompts(messages, &prompted, is_active, chrono::Utc::now());
-    // Attach parsed image URLs for any genuinely still-pending image prompts.
+    // Attach parsed image URLs AND exact `command_id` receipts onto overlaid pending prompts
+    // so both tmux and ACP clients settle optimistic bubbles by identity on the very first poll
+    // (eliminating the text-matching ambiguity window and preventing duplicate bubbles).
     for msg in &mut queued {
         if let Some(seq_str) = msg.id.strip_prefix("pending-ev-") {
             if let Ok(seq) = seq_str.parse::<i64>() {
@@ -3328,6 +3330,11 @@ fn overlay_unconsumed_prompted_events(
                     let imgs = extract_attached_image_urls(&raw.text, &spec.entity_id);
                     if !imgs.is_empty() {
                         msg.images = imgs;
+                    }
+                }
+                if msg.command_id.is_none() {
+                    if let Some(rcpt) = receipts.iter().find(|r| r.event_seq == Some(seq)) {
+                        msg.command_id = Some(rcpt.command_id.clone());
                     }
                 }
             }
@@ -3340,6 +3347,7 @@ fn build_event_fallback(state: &AppState, agent_id: &str) -> Vec<TranscriptMessa
     let Ok(events) = state.store.list_events_for_entity(agent_id, 500) else {
         return vec![];
     };
+    let receipts = receipts_for_agent(&state.store, agent_id);
     let mut out = Vec::new();
     for ev in events {
         if ev.entity_id.as_deref() != Some(agent_id) {
@@ -3350,6 +3358,10 @@ fn build_event_fallback(state: &AppState, agent_id: &str) -> Vec<TranscriptMessa
                 if let Some(p) = ev.payload.get("prompt").and_then(|x| x.as_str()) {
                     let images = extract_attached_image_urls(p, agent_id);
                     let text = strip_attached_image_markers(p);
+                    let command_id = receipts
+                        .iter()
+                        .find(|r| r.event_seq == Some(ev.seq))
+                        .map(|r| r.command_id.clone());
                     if !text.is_empty() || !images.is_empty() {
                         out.push(TranscriptMessage {
                             id: format!("ev-{}", ev.seq),
@@ -3361,7 +3373,7 @@ fn build_event_fallback(state: &AppState, agent_id: &str) -> Vec<TranscriptMessa
                             created_at: Some(ev.created_at.to_rfc3339()),
                             queued: false,
                             images,
-                            command_id: None,
+                            command_id,
                         });
                     }
                 }

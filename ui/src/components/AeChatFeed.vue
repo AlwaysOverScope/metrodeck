@@ -47,7 +47,56 @@ const emit = defineEmits<{
   (e: 'turn-contextmenu', ev: MouseEvent, item: FeedItem): void;
   (e: 'edit-queued', text: string): void;
   (e: 'revoke-queued', text: string): void;
+  (e: 'resend-pending', item: FeedItem): void;
+  (e: 'dismiss-pending', item: FeedItem): void;
 }>();
+
+function sendStatusLabel(status: NonNullable<FeedItem['sendStatus']>): string {
+  switch (status) {
+    case 'queued_offline':
+      return 'queued offline · will send on reconnect';
+    case 'sending':
+      return 'sending…';
+    case 'verifying':
+      return 'verifying delivery…';
+    case 'sent':
+      return 'delivered · waiting for agent';
+    case 'failed':
+      return 'failed to send';
+  }
+}
+
+function sendStatusTitle(item: FeedItem): string {
+  switch (item.sendStatus) {
+    case 'queued_offline':
+      return 'Saved safely on this device and will automatically send when connected';
+    case 'sending':
+      return 'Waiting for the daemon to acknowledge this prompt';
+    case 'verifying':
+      return 'Connection dropped mid-send; verifying delivery idempotently on reconnect so it cannot duplicate';
+    case 'sent':
+      return 'The daemon accepted this prompt; waiting for the agent session to pick it up';
+    case 'failed':
+      return item.sendError || 'Delivery failed. Your message is preserved — click Retry to send again.';
+    default:
+      return '';
+  }
+}
+
+function sendStatusDotClass(status: NonNullable<FeedItem['sendStatus']>): string {
+  switch (status) {
+    case 'queued_offline':
+      return 'sdot--amber sdot--pulse';
+    case 'sending':
+      return 'sdot--blue sdot--working';
+    case 'verifying':
+      return 'sdot--amber sdot--working';
+    case 'sent':
+      return 'sdot--emerald';
+    case 'failed':
+      return 'sdot--rose';
+  }
+}
 
 const expandedActivityIds = ref<Set<string>>(new Set());
 const expandedToolKey = ref<string | null>(null);
@@ -170,37 +219,68 @@ defineExpose({
           :class="{
             't3-user-bubble--queued': item.queued,
             't3-user-bubble--unconfirmed': item.unconfirmed,
+            't3-user-bubble--failed': item.sendStatus === 'failed',
           }"
         >
           <div
             v-if="item.sendStatus && !item.unconfirmed"
             class="t3-bubble-sending-tag mono"
+            :class="{ 't3-bubble-sending-tag--failed': item.sendStatus === 'failed' }"
             role="status"
             aria-live="polite"
-            :title="
-              item.sendStatus === 'sending'
-                ? 'Waiting for the daemon to acknowledge this prompt'
-                : 'The daemon has this prompt; waiting for the agent to pick it up'
-            "
+            :title="sendStatusTitle(item)"
           >
             <span
               class="sdot"
-              :class="item.sendStatus === 'sending' ? 'sdot--blue sdot--working' : 'sdot--emerald'"
+              :class="sendStatusDotClass(item.sendStatus)"
               aria-hidden="true"
             />
-            <span>{{ item.sendStatus === 'sending' ? 'sending…' : 'sent' }}</span>
+            <span>{{ sendStatusLabel(item.sendStatus) }}</span>
+            <span v-if="item.sendStatus === 'failed' && item.sendError" class="t3-bubble-error-detail">
+              · {{ item.sendError }}
+            </span>
+            <template v-if="item.sendStatus === 'failed'">
+              <button
+                type="button"
+                class="t3-bubble-inline-action"
+                @click.stop="emit('resend-pending', item)"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                class="t3-bubble-inline-action t3-bubble-inline-action--muted"
+                @click.stop="emit('dismiss-pending', item)"
+              >
+                Dismiss
+              </button>
+            </template>
           </div>
           <div
             v-if="item.unconfirmed"
             class="t3-bubble-unconfirmed-tag mono"
             role="status"
-            title="The agent has not acknowledged this message. Your text is still here — copy it or send it again."
+            title="The agent has not confirmed this message yet. Your text is safe — click Resend or Copy."
           >
             <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
               <circle cx="6" cy="6" r="4.75" stroke="currentColor" stroke-width="1.25" />
               <path d="M6 3.6v2.6M6 7.9v.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
             </svg>
-            <span>not acknowledged</span>
+            <span>not confirmed by agent</span>
+            <button
+              type="button"
+              class="t3-bubble-inline-action"
+              @click.stop="emit('resend-pending', item)"
+            >
+              Resend
+            </button>
+            <button
+              type="button"
+              class="t3-bubble-inline-action t3-bubble-inline-action--muted"
+              @click.stop="emit('dismiss-pending', item)"
+            >
+              Dismiss
+            </button>
           </div>
           <div
             v-if="item.interruptedKind"
@@ -473,6 +553,10 @@ defineExpose({
   border-color: var(--ae-amber-fg, #d8a657);
 }
 
+.t3-user-bubble--failed {
+  border-color: var(--ae-danger, #e5534b);
+}
+
 /**
  * A prompt still in flight. Quieter than the unconfirmed tag on purpose — this is the ordinary
  * case and appears on every send, so it has to read as reassurance rather than as a warning.
@@ -480,11 +564,47 @@ defineExpose({
 .t3-bubble-sending-tag {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
   margin-bottom: 4px;
   font-size: 10.5px;
   letter-spacing: 0.02em;
   color: var(--ae-text-dim, #9aa0a6);
+}
+
+.t3-bubble-sending-tag--failed {
+  color: var(--ae-danger, #e5534b);
+}
+
+.t3-bubble-error-detail {
+  opacity: 0.85;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t3-bubble-inline-action {
+  appearance: none;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-family: inherit;
+  cursor: pointer;
+  margin-left: 4px;
+  line-height: 1.4;
+}
+
+.t3-bubble-inline-action:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.t3-bubble-inline-action--muted {
+  opacity: 0.72;
+  border-color: transparent;
 }
 
 .t3-bubble-unconfirmed-tag {

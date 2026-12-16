@@ -143,14 +143,20 @@ import {
   bwsNativeTestRef,
   checkDesktopAppUpdate as tauriCheckDesktopAppUpdate,
   desktopOAuthLoopback,
+  ensureEmbeddedCore,
   ensureLocalDaemon,
   getPlatformInfo,
   isTauriRuntime,
   openEditorUri,
+  setEmbeddedCoreAuthToken,
   type DesktopAppApplyResult,
   type DesktopAppUpdateStatus,
   type PlatformInfo,
 } from '@/services/tauriBridge';
+import {
+  buildMigratedRemoteInfraPayload,
+  resolveManagedCoreBinding,
+} from '@/utils/localCorePolicy';
 import {
   clearPendingOAuthCallbackState,
   clearPendingPkce,
@@ -762,6 +768,11 @@ export const useAppStore = defineStore('app', () => {
 
   // Runtime & UI chrome
   const platform = ref<PlatformInfo | null>(null);
+  const daemonClientOnly = ref<boolean>(isAndroidNativeApp());
+  const canHostLocalSessions = ref<boolean>(!isAndroidNativeApp());
+  const embeddedCoreUrl = ref<string | null>(null);
+  let pendingMigratedRemoteUrl: string | null = null;
+  const syncedCoreInfraEndpoints = new Set<string>();
   const loading = ref<boolean>(false);
   const attachingInfra = ref<boolean>(false);
   const initialSyncDone = ref<boolean>(false);
@@ -836,11 +847,12 @@ export const useAppStore = defineStore('app', () => {
       }
     >
   >({});
-  // Pure serverless cloud-sync mode applies ONLY when signed into Google Drive with NO remote
-  // daemon configured yet — never merely because a configured remote daemon is temporarily offline
-  // in a subway tunnel (which must keep using the durable outbox and show "Offline").
+  // Pure serverless cloud-sync mode applies ONLY on mobile web browsers with no native embedded
+  // core and no remote daemon configured yet. Native Tauri Android always runs its own in-process
+  // embedded client-only core on loopback and federates with remote compute machines.
   const isCloudSyncMode = computed(
     () =>
+      !isTauriRuntime() &&
       Boolean(cloudSession.value) &&
       isAndroidNativeApp() &&
       isLocalhostUrl(settings.serverUrl) &&
@@ -1088,8 +1100,89 @@ export const useAppStore = defineStore('app', () => {
 
   let lastAutoHealAt = 0;
 
+  async function syncEmbeddedMobileAuthToken(): Promise<void> {
+    if (!isTauriRuntime() || !isAndroidNativeApp()) return;
+    const token = cloudSession.value?.idToken || settings.authToken || null;
+    await setEmbeddedCoreAuthToken(token).catch(() => false);
+  }
+
+  async function syncRemoteInfrasToLocalCore(
+    infras: ManagedInfraSpec[],
+    extraRemoteUrl?: string | null
+  ): Promise<void> {
+    if (!isTauriRuntime() || !isLocalhostUrl(settings.serverUrl) || settings.simulatedOffline) {
+      return;
+    }
+    const existingEndpoints = new Set(
+      managedInfras.value
+        .map((m) => m.endpoint.trim().replace(/\/+$/, '').toLowerCase())
+        .filter(Boolean)
+    );
+    const toRegister: Array<{
+      name: string;
+      endpoint: string;
+      mode?: 'control_plane' | 'local_hosted' | 'host_node';
+      endpoints?: ManagedInfraSpec['endpoints'];
+    }> = [];
+
+    if (extraRemoteUrl) {
+      const migrated = buildMigratedRemoteInfraPayload(extraRemoteUrl);
+      if (migrated) {
+        const key = migrated.endpoint.toLowerCase();
+        if (!syncedCoreInfraEndpoints.has(key) && !existingEndpoints.has(key)) {
+          toRegister.push(migrated);
+        }
+      }
+    }
+
+    for (const inf of infras) {
+      const ep = (inf.endpoint || '').trim().replace(/\/+$/, '');
+      if (!ep || isLocalhostUrl(ep)) continue;
+      const key = ep.toLowerCase();
+      if (syncedCoreInfraEndpoints.has(key) || existingEndpoints.has(key)) continue;
+      toRegister.push({
+        name: inf.name,
+        endpoint: ep,
+        mode: inf.mode === 'host_node' ? 'host_node' : 'control_plane',
+        endpoints: inf.endpoints,
+      });
+    }
+
+    for (const item of toRegister) {
+      const key = item.endpoint.toLowerCase();
+      syncedCoreInfraEndpoints.add(key);
+      try {
+        await api.connectInfra({
+          name: item.name,
+          endpoint: item.endpoint,
+          mode: item.mode ?? 'control_plane',
+          endpoints: item.endpoints,
+        });
+      } catch {
+        syncedCoreInfraEndpoints.delete(key);
+      }
+    }
+    if (extraRemoteUrl && pendingMigratedRemoteUrl === extraRemoteUrl) {
+      pendingMigratedRemoteUrl = null;
+    }
+  }
+
   async function tryAutoStartDesktopLocalDaemon(): Promise<boolean> {
-    if (!isTauriRuntime() || isAndroidNativeApp() || !isLocalhostUrl(settings.serverUrl)) {
+    if (!isTauriRuntime() || !isLocalhostUrl(settings.serverUrl)) {
+      return false;
+    }
+    if (isAndroidNativeApp()) {
+      const st = await withTimeout(ensureEmbeddedCore().catch(() => null), 4_000, null);
+      if (st?.running && st.url) {
+        embeddedCoreUrl.value = st.url;
+        daemonClientOnly.value = st.client_only;
+        canHostLocalSessions.value = st.can_host_local_sessions;
+        if (settings.serverUrl !== st.url) {
+          settings.setServerUrl(st.url);
+        }
+        void syncEmbeddedMobileAuthToken();
+        return true;
+      }
       return false;
     }
     if (autoStartingLocalDaemon.value) return false;
@@ -1115,10 +1208,10 @@ export const useAppStore = defineStore('app', () => {
 
   async function tryFailoverSavedEndpoint(): Promise<boolean> {
     if (settings.simulatedOffline || attachingInfra.value) return false;
-    // On Desktop Tauri, when configured for the bundled local daemon (127.0.0.1:8420),
-    // never silently fail over onto a remote machine (e.g. homelab) — local daemon startup
-    // & auto-heal own localhost, while remote machines stay connected via peer federation.
-    if (isTauriRuntime() && !isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+    // On Desktop & Android Tauri, when configured for the managed local/embedded core on loopback,
+    // never silently fail over onto a remote machine (e.g. homelab) — the local core stays online
+    // and remote compute machines connect via peer federation.
+    if (isTauriRuntime() && isLocalhostUrl(settings.serverUrl)) {
       return false;
     }
     const bearer = preferredBearerForUrl(settings.serverUrl);
@@ -1202,7 +1295,7 @@ export const useAppStore = defineStore('app', () => {
       const cooldownMs = isAndroidNativeApp() ? 10_000 : 25_000;
       if (consecutiveFailures < minFailures || now - lastAutoHealAt < cooldownMs) return;
       lastAutoHealAt = now;
-      if (isTauriRuntime() && !isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+      if (isTauriRuntime() && isLocalhostUrl(settings.serverUrl)) {
         void tryAutoStartDesktopLocalDaemon().then((started) => {
           if (started) {
             void syncEngine.forceReconnectNow().then((ok) => {
@@ -1800,10 +1893,6 @@ export const useAppStore = defineStore('app', () => {
           })
           .catch(() => {});
       }
-      if (isAndroidNativeApp() && isLocalhostUrl(nextUrl)) {
-        syncEngine.stop();
-        return;
-      }
       if (!settings.simulatedOffline) {
         syncAuthExpired.value = false;
         syncEngine.handleResume(true);
@@ -1816,12 +1905,19 @@ export const useAppStore = defineStore('app', () => {
     () => settings.authToken,
     (nextToken, prevToken) => {
       if (nextToken === prevToken) return;
-      if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return;
+      void syncEmbeddedMobileAuthToken();
       if (!settings.simulatedOffline) {
         syncAuthExpired.value = false;
         syncEngine.handleResume(true);
         void refreshAll(true);
       }
+    }
+  );
+
+  watch(
+    () => cloudSession.value?.idToken,
+    () => {
+      void syncEmbeddedMobileAuthToken();
     }
   );
 
@@ -1832,12 +1928,9 @@ export const useAppStore = defineStore('app', () => {
     if (cloudSession.value) {
       void checkCloudSessionHealth(false).catch(() => null);
     }
-    if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
-      if (managedInfras.value.length > 0 && !attachingInfra.value) {
-        const bearer = preferredBearerForUrl(settings.serverUrl);
-        void tryAttachReachableInfraFromBundle(managedInfras.value, bearer);
-      }
-      return;
+    if (isAndroidNativeApp() && isTauriRuntime() && isLocalhostUrl(settings.serverUrl)) {
+      void ensureEmbeddedCore().catch(() => null);
+      void syncEmbeddedMobileAuthToken();
     }
     syncEngine.handleResume(false);
     // Refresh account/storage status on wake (throttled to 30s) so a daemon-side Google token
@@ -1894,7 +1987,6 @@ export const useAppStore = defineStore('app', () => {
   async function prefetchActiveSessionTranscript(timeoutMs = 2600): Promise<void> {
     const agentId = pickPrimaryAgentIdForActiveProject();
     if (!agentId || settings.simulatedOffline) return;
-    if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return;
     const controller = new AbortController();
     const tid = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -1967,7 +2059,6 @@ export const useAppStore = defineStore('app', () => {
    */
   async function warmCrossProjectTranscriptsForOffline(): Promise<void> {
     if (warmingCrossProjectTranscripts || settings.simulatedOffline) return;
-    if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     warmingCrossProjectTranscripts = true;
     try {
@@ -2067,6 +2158,57 @@ export const useAppStore = defineStore('app', () => {
           .catch(() => {});
       }
       platform.value = await getPlatformInfo();
+
+      // Unified Always-Local Core Architecture:
+      // - Desktop Tauri always connects to its own local core (`127.0.0.1:8420`), unless an
+      //   explicit developer/branch remote override is set.
+      // - Android Tauri starts its in-process embedded client-only core on loopback and connects
+      //   to it immediately (sub-5ms), eliminating the "choose your core daemon" step while
+      //   preserving any previously-configured remote machine (e.g. homelab) as a peer infra.
+      if (isTauriRuntime()) {
+        const isAndroid = isAndroidNativeApp();
+        let embeddedUrl: string | null = null;
+        if (isAndroid) {
+          bootStatus.value = 'Starting embedded core…';
+          const embeddedStatus = await withTimeout(
+            ensureEmbeddedCore().catch(() => null),
+            4000,
+            null
+          );
+          if (embeddedStatus?.running && embeddedStatus.url) {
+            embeddedUrl = embeddedStatus.url;
+            embeddedCoreUrl.value = embeddedStatus.url;
+            daemonClientOnly.value = embeddedStatus.client_only;
+            canHostLocalSessions.value = embeddedStatus.can_host_local_sessions;
+          } else {
+            daemonClientOnly.value = true;
+            canHostLocalSessions.value = false;
+          }
+        }
+        const allowRemoteOverride =
+          typeof localStorage !== 'undefined' &&
+          localStorage.getItem('mdt_allow_remote_core_override') === '1';
+        const binding = resolveManagedCoreBinding({
+          isTauri: true,
+          isAndroid,
+          currentServerUrl: settings.serverUrl,
+          embeddedCoreUrl: embeddedUrl,
+          allowRemoteOverride,
+        });
+        if (binding.migratedRemoteUrl) {
+          pendingMigratedRemoteUrl = binding.migratedRemoteUrl;
+        }
+        if (binding.serverUrl && binding.serverUrl !== settings.serverUrl) {
+          settings.setServerUrl(binding.serverUrl);
+          durableStorage.setActiveServerKey(binding.serverUrl);
+        }
+        daemonClientOnly.value = binding.clientOnly;
+        canHostLocalSessions.value = binding.canHostLocalSessions;
+        if (isAndroid) {
+          void syncEmbeddedMobileAuthToken();
+        }
+      }
+
       const [cached, offlineSnap, cachedTranscripts, restoredCloud] = await Promise.all([
         syncEngine.hydrate(),
         durableStorage.loadWorkspaceSnapshot(settings.serverUrl).catch(() => null),
@@ -2154,8 +2296,9 @@ export const useAppStore = defineStore('app', () => {
         }
       }
 
+      // Only skip localhost on non-Tauri mobile web browsers (which cannot run an embedded core).
       const skipUnconfiguredMobileLocalhost =
-        isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl);
+        !isTauriRuntime() && isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl);
 
       // Instant subway-tunnel readability: if we already hydrated real local history from IndexedDB
       // on mobile, NEVER trap the user behind `AeBootScreen` for 11.7s of sequential network timeouts
@@ -2484,7 +2627,9 @@ export const useAppStore = defineStore('app', () => {
 
   async function refreshAll(silent = false): Promise<boolean> {
     if (settings.simulatedOffline) return false;
-    if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return false;
+    if (!isTauriRuntime() && isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+      return false;
+    }
     const myEpoch = ++refreshEpoch;
     if (!silent) loading.value = true;
     lastRefreshError.value = null;
@@ -2667,10 +2812,25 @@ export const useAppStore = defineStore('app', () => {
       // Auto-link an existing browser Google cloud session to the local daemon (enabling OIDC peer
       // hosting + unique `host-<machine_id>`) and auto-publish our machine to Google Drive once if
       // missing or stale so other Mac/PC devices immediately see us in Direct Machines & Collab!
+      // Client-only cores (Android embedded core) never publish themselves as compute hosts.
       if (cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
         void ensureCloudAccountLinkedToDaemon()
-          .then(() => ensureLocalMachinePublishedToCloud())
+          .then(() => {
+            if (!daemonClientOnly.value && !isAndroidNativeApp()) {
+              return ensureLocalMachinePublishedToCloud();
+            }
+          })
           .catch(() => null);
+      }
+      if (
+        isTauriRuntime() &&
+        isLocalhostUrl(settings.serverUrl) &&
+        !settings.simulatedOffline &&
+        (pendingMigratedRemoteUrl || managedInfras.value.length > 0)
+      ) {
+        void syncRemoteInfrasToLocalCore(managedInfras.value, pendingMigratedRemoteUrl).catch(
+          () => null
+        );
       }
       return true;
     } catch (err) {
@@ -2809,7 +2969,7 @@ export const useAppStore = defineStore('app', () => {
     if (syncAuthExpired.value && cloudSession.value?.refreshToken) {
       await refreshOidcAuthToken().catch(() => null);
     }
-    if (isTauriRuntime() && !isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+    if (isTauriRuntime() && isLocalhostUrl(settings.serverUrl)) {
       const quick = await withTimeout(
         checkDaemonHealth(),
         1200,
@@ -2859,6 +3019,17 @@ export const useAppStore = defineStore('app', () => {
     const start = performance.now();
     try {
       const h = await client.health();
+      const activeTarget = settings.serverUrl.replace(/\/+$/, '');
+      if (targetUrl === activeTarget) {
+        if (typeof h.client_only === 'boolean') {
+          daemonClientOnly.value = h.client_only;
+        }
+        if (typeof h.can_host_local_sessions === 'boolean') {
+          canHostLocalSessions.value = h.can_host_local_sessions;
+        } else if (typeof h.client_only === 'boolean') {
+          canHostLocalSessions.value = !h.client_only;
+        }
+      }
       return { ok: h.ok, health: h, latencyMs: Math.round(performance.now() - start) };
     } catch (err) {
       return {
@@ -3329,6 +3500,8 @@ export const useAppStore = defineStore('app', () => {
 
   async function ensureLocalMachinePublishedToCloud(): Promise<void> {
     if (
+      daemonClientOnly.value ||
+      isAndroidNativeApp() ||
       !cloudSession.value ||
       !isLocalhostUrl(settings.serverUrl) ||
       settings.simulatedOffline ||
@@ -7161,8 +7334,11 @@ export const useAppStore = defineStore('app', () => {
       const attachable = selectAttachableInfras(ordered, settings.serverUrl);
 
       const preferTailscale = isAndroidNativeApp();
-      const keepDesktopLocalDaemon =
-        isTauriRuntime() && !isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl);
+      const keepManagedLocalCore = isTauriRuntime() && isLocalhostUrl(settings.serverUrl);
+
+      if (keepManagedLocalCore && infras.length > 0) {
+        void syncRemoteInfrasToLocalCore(infras).catch(() => null);
+      }
 
       const probeResultsById = new Map<
         string,
@@ -7198,9 +7374,9 @@ export const useAppStore = defineStore('app', () => {
       );
 
       // Only point settings.serverUrl at a core ae-daemon (/api/v1/*); never at standalone ae-infra (:8430),
-      // never hijack Desktop Tauri away from its own bundled local daemon (127.0.0.1:8420),
+      // never hijack Tauri Desktop or Android away from their managed local/embedded loopback core,
       // and never switch an already-configured remote machine onto a different machine.
-      const winner = keepDesktopLocalDaemon
+      const winner = keepManagedLocalCore
         ? null
         : pickBestReachableAttachCandidate(attachable, probeResultsById);
       if (winner) {
@@ -7977,6 +8153,9 @@ export const useAppStore = defineStore('app', () => {
     linkBitwardenSecretToVault,
     cloudSession,
     cloudSyncing,
+    daemonClientOnly,
+    canHostLocalSessions,
+    embeddedCoreUrl,
     desktopSetupMissing,
     infraLiveEndpoints,
     resolveLiveEndpointForInfra,

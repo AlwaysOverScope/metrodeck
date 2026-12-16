@@ -1,0 +1,1835 @@
+//! Embedded Client-Only Core (`127.0.0.1`) for Android & Mobile Tauri Builds.
+//!
+//! Runs an in-process, pure-Rust Axum HTTP + resumable SSE control plane inside the mobile app
+//! (zero C dependencies, zero `portable-pty`, zero local tmux/CLI spawning). It gives the mobile
+//! UI the exact same always-local `127.0.0.1` architecture as Desktop:
+//! - Always-available local account state, projects, tasks, infra directory, and durable subway
+//!   outbox persisted atomically to Android app-private storage.
+//! - Read-only local hosting: explicitly refuses local session spawning (`client_only: true`,
+//!   `can_host_local_sessions: false`) and forwards all agent spawns, prompts, transcripts,
+//!   approvals, integrations, and usage summaries to the user's remote compute daemons (Homelab,
+//!   Desktop PC, MacBook).
+//! - Live upstream peer SSE relay + automatic `waiting_for_infra` subway prompt flushing when a
+//!   remote compute machine recovers from a tunnel blackout.
+
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures_util::stream::{self, Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::BroadcastStream;
+use tower_http::cors::{Any, CorsLayer};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddedCoreStatus {
+    pub supported: bool,
+    pub running: bool,
+    pub client_only: bool,
+    pub can_host_local_sessions: bool,
+    pub url: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CoreEvent {
+    seq: i64,
+    event_id: String,
+    event_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    payload: Value,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QueuedRemotePrompt {
+    id: String,
+    agent_id: String,
+    infra_id: String,
+    prompt: String,
+    source: String,
+    queued_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedCoreState {
+    latest_seq: i64,
+    events: Vec<CoreEvent>,
+    projects: Vec<Value>,
+    tasks: Vec<Value>,
+    managed_infras: Vec<Value>,
+    account_profile: Value,
+    idempotency_acks: HashMap<String, Value>,
+    waiting_prompts: Vec<QueuedRemotePrompt>,
+}
+
+#[derive(Clone)]
+struct ResolvedPeer {
+    infra_id: String,
+    infra_name: String,
+    base_url: String,
+}
+
+#[derive(Clone)]
+pub struct EmbeddedCoreState {
+    instance_id: String,
+    state_path: PathBuf,
+    inner: Arc<Mutex<PersistedCoreState>>,
+    event_tx: broadcast::Sender<CoreEvent>,
+    auth_token: Arc<Mutex<Option<String>>>,
+    agent_routes: Arc<Mutex<HashMap<String, ResolvedPeer>>>,
+    approval_routes: Arc<Mutex<HashMap<String, ResolvedPeer>>>,
+    agents_swr: Arc<Mutex<HashMap<String, (Instant, Vec<Value>)>>>,
+    http: reqwest::Client,
+}
+
+static GLOBAL_CORE: OnceLock<Mutex<Option<(String, EmbeddedCoreState)>>> = OnceLock::new();
+
+fn global_core_slot() -> &'static Mutex<Option<(String, EmbeddedCoreState)>> {
+    GLOBAL_CORE.get_or_init(|| Mutex::new(None))
+}
+
+impl EmbeddedCoreState {
+    fn open(data_dir: &Path) -> Self {
+        let _ = std::fs::create_dir_all(data_dir);
+        let state_path = data_dir.join("embedded-core-state.json");
+        let mut persisted = std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PersistedCoreState>(&raw).ok())
+            .unwrap_or_default();
+        if !persisted.account_profile.is_object() {
+            persisted.account_profile = json!({
+                "onboarding_completed": true,
+                "client_only": true,
+            });
+        }
+        let (event_tx, _) = broadcast::channel(1024);
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(12))
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            instance_id: Uuid::now_v7().to_string(),
+            state_path,
+            inner: Arc::new(Mutex::new(persisted)),
+            event_tx,
+            auth_token: Arc::new(Mutex::new(None)),
+            agent_routes: Arc::new(Mutex::new(HashMap::new())),
+            approval_routes: Arc::new(Mutex::new(HashMap::new())),
+            agents_swr: Arc::new(Mutex::new(HashMap::new())),
+            http,
+        }
+    }
+
+    fn save_locked(&self, guard: &PersistedCoreState) {
+        let tmp = self.state_path.with_extension("json.tmp");
+        if let Ok(bytes) = serde_json::to_vec(guard) {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.state_path);
+            }
+        }
+    }
+
+    fn latest_seq(&self) -> i64 {
+        self.inner
+            .lock()
+            .map(|g| g.latest_seq)
+            .unwrap_or(0)
+    }
+
+    fn set_auth_token(&self, tok: Option<String>) {
+        if let Ok(mut g) = self.auth_token.lock() {
+            *g = tok.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        }
+    }
+
+    fn current_auth_token(&self, headers: Option<&HeaderMap>) -> Option<String> {
+        if let Some(h) = headers {
+            if let Some(raw) = h.get("authorization").and_then(|v| v.to_str().ok()) {
+                if let Some(tok) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) {
+                    let trimmed = tok.trim();
+                    if !trimmed.is_empty() {
+                        self.set_auth_token(Some(trimmed.to_string()));
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        self.auth_token
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    fn append_event(
+        &self,
+        event_type: impl Into<String>,
+        entity_id: Option<String>,
+        project_id: Option<String>,
+        payload: Value,
+    ) -> CoreEvent {
+        let ev = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.latest_seq += 1;
+            let ev = CoreEvent {
+                seq: g.latest_seq,
+                event_id: Uuid::now_v7().to_string(),
+                event_type: event_type.into(),
+                entity_id,
+                project_id,
+                payload,
+                created_at: Utc::now().to_rfc3339(),
+            };
+            g.events.push(ev.clone());
+            if g.events.len() > 4000 {
+                let drop_n = g.events.len() - 4000;
+                g.events.drain(0..drop_n);
+            }
+            self.save_locked(&g);
+            ev
+        };
+        let _ = self.event_tx.send(ev.clone());
+        ev
+    }
+
+    fn peer_candidate_urls(infra: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_url = |raw: &str| {
+            let clean = raw.trim().trim_end_matches('/').to_string();
+            if (clean.starts_with("http://") || clean.starts_with("https://"))
+                && !out.contains(&clean)
+            {
+                out.push(clean);
+            }
+        };
+        if let Some(ep) = infra.get("endpoint").and_then(Value::as_str) {
+            push_url(ep);
+        }
+        if let Some(meta) = infra.get("metadata").and_then(Value::as_object) {
+            if let Some(de) = meta.get("daemon_endpoint").and_then(Value::as_str) {
+                push_url(de);
+            }
+            if let Some(des) = meta.get("daemon_endpoints").and_then(Value::as_str) {
+                for part in des.split(',') {
+                    push_url(part);
+                }
+            }
+        }
+        if let Some(arr) = infra.get("endpoints").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(u) = item.get("url").and_then(Value::as_str) {
+                    push_url(u);
+                }
+            }
+        }
+        out
+    }
+
+    async fn discover_peers(&self) -> Vec<ResolvedPeer> {
+        let infras = self
+            .inner
+            .lock()
+            .map(|g| g.managed_infras.clone())
+            .unwrap_or_default();
+        let mut futs = Vec::new();
+        for inf in infras {
+            let id = inf
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let name = inf
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_string();
+            let urls = Self::peer_candidate_urls(&inf);
+            let http = self.http.clone();
+            let self_id = self.instance_id.clone();
+            futs.push(async move {
+                for base in urls {
+                    let probe_url = format!("{base}/healthz");
+                    let Ok(Ok(resp)) = tokio::time::timeout(
+                        Duration::from_millis(1200),
+                        http.get(&probe_url).send(),
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    if !resp.status().is_success() {
+                        continue;
+                    }
+                    let Ok(body) = resp.json::<Value>().await else {
+                        continue;
+                    };
+                    if body.get("instance_id").and_then(Value::as_str) == Some(self_id.as_str()) {
+                        continue;
+                    }
+                    if body.get("ok").and_then(Value::as_bool) == Some(true) {
+                        return Some(ResolvedPeer {
+                            infra_id: id,
+                            infra_name: name,
+                            base_url: base,
+                        });
+                    }
+                }
+                None
+            });
+        }
+        futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    async fn find_peer_by_infra(&self, infra_id: &str) -> Option<ResolvedPeer> {
+        self.discover_peers()
+            .await
+            .into_iter()
+            .find(|p| p.infra_id == infra_id)
+    }
+
+    async fn proxy_peer_json(
+        &self,
+        peer: &ResolvedPeer,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        token: Option<&str>,
+    ) -> Result<Value, String> {
+        let url = format!("{}{}", peer.base_url, path);
+        let mut req = self.http.request(method, &url);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("peer '{}' unreachable: {e}", peer.infra_name))?;
+        let status = resp.status();
+        let val = resp.json::<Value>().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            let msg = val
+                .get("error")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| format!("peer '{}' returned HTTP {status}", peer.infra_name));
+            return Err(msg);
+        }
+        Ok(val)
+    }
+
+    async fn drain_waiting_prompts_for_peer(&self, peer: &ResolvedPeer) -> usize {
+        let matching: Vec<QueuedRemotePrompt> = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ready = Vec::new();
+            let mut keep = Vec::new();
+            for item in g.waiting_prompts.drain(..) {
+                if item.infra_id == peer.infra_id {
+                    ready.push(item);
+                } else {
+                    keep.push(item);
+                }
+            }
+            g.waiting_prompts = keep;
+            if !ready.is_empty() {
+                self.save_locked(&g);
+            }
+            ready
+        };
+        if matching.is_empty() {
+            return 0;
+        }
+        let tok = self.current_auth_token(None);
+        let mut flushed = 0usize;
+        let mut failed = Vec::new();
+        for item in matching {
+            let payload = json!({
+                "prompt": item.prompt,
+                "source": format!("{}:embedded_core_flush", item.source),
+            });
+            let path = format!("/api/v1/agents/{}/prompt", item.agent_id);
+            match self
+                .proxy_peer_json(peer, reqwest::Method::POST, &path, Some(&payload), tok.as_deref())
+                .await
+            {
+                Ok(_) => {
+                    flushed += 1;
+                    self.append_event(
+                        "agent.prompted",
+                        Some(item.agent_id.clone()),
+                        None,
+                        json!({
+                            "agent_id": item.agent_id,
+                            "infra_id": peer.infra_id,
+                            "flushed_from_subway_queue": true,
+                        }),
+                    );
+                }
+                Err(_) => failed.push(item),
+            }
+        }
+        if !failed.is_empty() {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            failed.extend(g.waiting_prompts.drain(..));
+            g.waiting_prompts = failed;
+            self.save_locked(&g);
+        }
+        flushed
+    }
+}
+
+fn spawn_embedded_peer_relay(state: EmbeddedCoreState) {
+    tokio::spawn(async move {
+        let cursors: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        let poll_ms = std::env::var("AE_EMBEDDED_CORE_POLL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| ms.max(100))
+            .unwrap_or(2500);
+
+        loop {
+            tasks.retain(|_, h| !h.is_finished());
+            let peers = state.discover_peers().await;
+            for peer in peers {
+                if tasks.contains_key(&peer.infra_id) {
+                    continue;
+                }
+                let st = state.clone();
+                let cur = Arc::clone(&cursors);
+                let id = peer.infra_id.clone();
+                let h = tokio::spawn(async move {
+                    let _ = st.drain_waiting_prompts_for_peer(&peer).await;
+                    let start_seq = {
+                        let existing = cur.lock().ok().and_then(|g| g.get(&peer.infra_id).copied());
+                        if let Some(s) = existing {
+                            s
+                        } else {
+                            let s = st
+                                .proxy_peer_json(
+                                    &peer,
+                                    reqwest::Method::GET,
+                                    "/healthz",
+                                    None,
+                                    st.current_auth_token(None).as_deref(),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|v| v.get("latest_seq").and_then(Value::as_i64))
+                                .unwrap_or(0);
+                            if let Ok(mut g) = cur.lock() {
+                                g.insert(peer.infra_id.clone(), s);
+                            }
+                            s
+                        }
+                    };
+
+                    let stream_client = match reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(4))
+                        .no_proxy()
+                        .build()
+                    {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    };
+                    let url = format!(
+                        "{}/api/v1/events/stream?after_seq={start_seq}&local_only=true",
+                        peer.base_url
+                    );
+                    let mut req = stream_client.get(&url).header("accept", "text/event-stream");
+                    if let Some(tok) = st.current_auth_token(None) {
+                        req = req.bearer_auth(tok);
+                    }
+                    let Ok(mut resp) = req.send().await else {
+                        return;
+                    };
+                    if !resp.status().is_success() {
+                        return;
+                    }
+                    let mut buf = String::new();
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(35), resp.chunk()).await {
+                            Ok(Ok(Some(chunk))) => {
+                                buf.push_str(&String::from_utf8_lossy(&chunk));
+                                while let Some(nl) = buf.find('\n') {
+                                    let line = buf[..nl].trim_end_matches('\r').to_string();
+                                    buf.drain(..=nl);
+                                    let Some(raw) = line.strip_prefix("data:") else {
+                                        continue;
+                                    };
+                                    let Ok(ev) = serde_json::from_str::<Value>(raw.trim()) else {
+                                        continue;
+                                    };
+                                    if let Some(seq) = ev.get("seq").and_then(Value::as_i64) {
+                                        if let Ok(mut g) = cur.lock() {
+                                            let e = g.entry(peer.infra_id.clone()).or_insert(0);
+                                            if seq > *e {
+                                                *e = seq;
+                                            }
+                                        }
+                                    }
+                                    let ev_type = ev
+                                        .get("event_type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    if !(ev_type.starts_with("agent.")
+                                        || ev_type.starts_with("approval.")
+                                        || ev_type == "entity.status_changed")
+                                    {
+                                        continue;
+                                    }
+                                    let entity_id = ev
+                                        .get("entity_id")
+                                        .and_then(Value::as_str)
+                                        .map(String::from);
+                                    let project_id = ev
+                                        .get("project_id")
+                                        .and_then(Value::as_str)
+                                        .map(String::from);
+                                    if ev_type.starts_with("agent.") {
+                                        if let Some(ref aid) = entity_id {
+                                            if let Ok(mut routes) = st.agent_routes.lock() {
+                                                routes.insert(aid.clone(), peer.clone());
+                                            }
+                                        }
+                                    }
+                                    let mut payload =
+                                        ev.get("payload").cloned().unwrap_or_else(|| json!({}));
+                                    if let Some(obj) = payload.as_object_mut() {
+                                        obj.entry("infra_id".to_string())
+                                            .or_insert_with(|| Value::String(peer.infra_id.clone()));
+                                        obj.insert(
+                                            "_relayed_from_infra_id".to_string(),
+                                            Value::String(peer.infra_id.clone()),
+                                        );
+                                    }
+                                    st.append_event(ev_type, entity_id, project_id, payload);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+                tasks.insert(id, h);
+            }
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        }
+    });
+}
+
+// -----------------------------------------------------------------------------
+// HTTP / SSE Handlers
+// -----------------------------------------------------------------------------
+
+type ApiRes = Result<Json<Value>, (StatusCode, Json<Value>)>;
+
+fn api_err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (code, Json(json!({ "ok": false, "error": msg.into() })))
+}
+
+async fn handle_health(State(st): State<EmbeddedCoreState>) -> ApiRes {
+    Ok(Json(json!({
+        "ok": true,
+        "service": "metrodeck",
+        "instance_id": st.instance_id,
+        "auth_mode": "disabled",
+        "auth_required": false,
+        "client_only": true,
+        "can_host_local_sessions": false,
+        "embedded_mobile_core": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol_version": 1,
+        "latest_seq": st.latest_seq(),
+        "time": Utc::now().to_rfc3339(),
+    })))
+}
+
+async fn handle_local_infra(State(st): State<EmbeddedCoreState>) -> ApiRes {
+    Ok(Json(json!({
+        "ok": true,
+        "client_only": true,
+        "can_host_local_sessions": false,
+        "enabled": false,
+        "instance_id": st.instance_id,
+        "detail": "Embedded mobile Core (read-only local hosting; sessions run on remote infra machines)",
+    })))
+}
+
+async fn handle_overview(State(st): State<EmbeddedCoreState>) -> ApiRes {
+    let (latest_seq, projects_n, open_tasks_n) = {
+        let g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let open = g
+            .tasks
+            .iter()
+            .filter(|t| t.get("status").and_then(Value::as_str) != Some("done"))
+            .count();
+        (g.latest_seq, g.projects.len(), open)
+    };
+    Ok(Json(json!({
+        "server_time": Utc::now().to_rfc3339(),
+        "latest_seq": latest_seq,
+        "infra_nodes": [],
+        "pending_approvals": 0,
+        "active_agents": 0,
+        "active_projects": projects_n,
+        "open_tasks": open_tasks_n,
+        "registered_tools": 0,
+    })))
+}
+
+async fn handle_list_projects(State(st): State<EmbeddedCoreState>) -> ApiRes {
+    let items = st
+        .inner
+        .lock()
+        .map(|g| g.projects.clone())
+        .unwrap_or_default();
+    Ok(Json(json!({ "projects": items })))
+}
+
+async fn handle_create_project(
+    State(st): State<EmbeddedCoreState>,
+    Json(mut body): Json<Value>,
+) -> ApiRes {
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "project name is required"))?
+        .to_string();
+    let now = Utc::now().to_rfc3339();
+    let id = format!("proj_{}", Uuid::now_v7().simple());
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("id".into(), Value::String(id.clone()));
+        obj.insert("name".into(), Value::String(name));
+        obj.entry("description".to_string())
+            .or_insert_with(|| Value::String(String::new()));
+        obj.insert("created_at".into(), Value::String(now.clone()));
+        obj.insert("updated_at".into(), Value::String(now));
+    }
+    {
+        let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.projects.push(body.clone());
+        st.save_locked(&g);
+    }
+    let ev = st.append_event("project.created", Some(id), None, body.clone());
+    Ok(Json(json!({ "project": body, "seq": ev.seq })))
+}
+
+async fn handle_delete_project(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiRes {
+    {
+        let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.projects
+            .retain(|p| p.get("id").and_then(Value::as_str) != Some(id.as_str()));
+        st.save_locked(&g);
+    }
+    let ev = st.append_event("project.deleted", Some(id.clone()), None, json!({ "id": id }));
+    Ok(Json(json!({ "ok": true, "deleted": id, "seq": ev.seq })))
+}
+
+async fn handle_list_tasks(State(st): State<EmbeddedCoreState>) -> ApiRes {
+    let items = st.inner.lock().map(|g| g.tasks.clone()).unwrap_or_default();
+    Ok(Json(json!({ "tasks": items })))
+}
+
+async fn handle_list_managed_infras(State(st): State<EmbeddedCoreState>) -> ApiRes {
+    let items = st
+        .inner
+        .lock()
+        .map(|g| g.managed_infras.clone())
+        .unwrap_or_default();
+    Ok(Json(json!({ "infras": items })))
+}
+
+async fn handle_upsert_managed_infra(
+    State(st): State<EmbeddedCoreState>,
+    Json(mut body): Json<Value>,
+) -> ApiRes {
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("infra_{}", Uuid::now_v7().simple()));
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("id".into(), Value::String(id.clone()));
+    }
+    {
+        let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = g
+            .managed_infras
+            .iter()
+            .position(|i| i.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        {
+            g.managed_infras[pos] = body.clone();
+        } else {
+            g.managed_infras.push(body.clone());
+        }
+        st.save_locked(&g);
+    }
+    let ev = st.append_event("infra.managed_upserted", Some(id), None, body.clone());
+    Ok(Json(json!({ "infra": body, "seq": ev.seq })))
+}
+
+async fn handle_delete_managed_infra(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiRes {
+    {
+        let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.managed_infras
+            .retain(|i| i.get("id").and_then(Value::as_str) != Some(id.as_str()));
+        st.save_locked(&g);
+    }
+    let ev = st.append_event("infra.managed_deleted", Some(id.clone()), None, json!({ "id": id }));
+    Ok(Json(json!({ "ok": true, "deleted": id, "seq": ev.seq })))
+}
+
+async fn handle_list_agents(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let peers = st.discover_peers().await;
+    let mut fresh_map: HashMap<String, Vec<Value>> = HashMap::new();
+    let futs = peers.into_iter().map(|peer| {
+        let st_c = st.clone();
+        let tok_c = tok.clone();
+        async move {
+            let res = st_c
+                .proxy_peer_json(
+                    &peer,
+                    reqwest::Method::GET,
+                    "/api/v1/agents?local_only=true",
+                    None,
+                    tok_c.as_deref(),
+                )
+                .await;
+            (peer, res)
+        }
+    });
+    for (peer, res) in futures_util::future::join_all(futs).await {
+        if let Ok(val) = res {
+            let mut items = val
+                .get("agents")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for item in &mut items {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.entry("infra_id".to_string())
+                        .or_insert_with(|| Value::String(peer.infra_id.clone()));
+                }
+                if let Some(aid) = item.get("entity_id").and_then(Value::as_str) {
+                    if let Ok(mut routes) = st.agent_routes.lock() {
+                        routes.insert(aid.to_string(), peer.clone());
+                    }
+                }
+            }
+            fresh_map.insert(peer.infra_id.clone(), items);
+        }
+    }
+
+    let now = Instant::now();
+    let mut merged = Vec::new();
+    let mut seen_ids = HashSet::new();
+    if let Ok(mut swr) = st.agents_swr.lock() {
+        for (iid, list) in fresh_map {
+            swr.insert(iid, (now, list));
+        }
+        swr.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Duration::from_secs(300));
+        for (_, list) in swr.values() {
+            for item in list {
+                let aid = item
+                    .get("entity_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if !aid.is_empty() && seen_ids.insert(aid) {
+                    merged.push(item.clone());
+                }
+            }
+        }
+    }
+    Ok(Json(json!({ "agents": merged })))
+}
+
+async fn handle_spawn_agent(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let target_infra = body
+        .get("infra_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local-pc"));
+    let Some(infra_id) = target_infra else {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "This device runs a client-only MetroDeck Core and cannot spawn local sessions — choose a remote infra machine.",
+        ));
+    };
+    let Some(peer) = st.find_peer_by_infra(infra_id).await else {
+        return Err(api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("Target compute machine '{infra_id}' is currently offline."),
+        ));
+    };
+    let res = st
+        .proxy_peer_json(
+            &peer,
+            reqwest::Method::POST,
+            "/api/v1/agents/spawn",
+            Some(&body),
+            tok.as_deref(),
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    if let Some(aid) = res
+        .get("agent")
+        .and_then(|a| a.get("entity_id"))
+        .and_then(Value::as_str)
+    {
+        if let Ok(mut routes) = st.agent_routes.lock() {
+            routes.insert(aid.to_string(), peer);
+        }
+    }
+    Ok(Json(res))
+}
+
+async fn resolve_agent_peer(st: &EmbeddedCoreState, agent_id: &str) -> Option<ResolvedPeer> {
+    if let Ok(routes) = st.agent_routes.lock() {
+        if let Some(p) = routes.get(agent_id) {
+            return Some(p.clone());
+        }
+    }
+    // Fallback: refresh from reachable peers once
+    let peers = st.discover_peers().await;
+    let tok = st.current_auth_token(None);
+    for peer in peers {
+        if let Ok(val) = st
+            .proxy_peer_json(
+                &peer,
+                reqwest::Method::GET,
+                "/api/v1/agents?local_only=1",
+                None,
+                tok.as_deref(),
+            )
+            .await
+        {
+            if let Some(arr) = val.get("agents").and_then(Value::as_array) {
+                for item in arr {
+                    if item.get("entity_id").and_then(Value::as_str) == Some(agent_id) {
+                        if let Ok(mut routes) = st.agent_routes.lock() {
+                            routes.insert(agent_id.to_string(), peer.clone());
+                        }
+                        return Some(peer);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn handle_prompt_agent(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let prompt_text = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let source = body
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("mobile_embedded_core")
+        .to_string();
+
+    if let Some(peer) = resolve_agent_peer(&st, &id).await {
+        match st
+            .proxy_peer_json(
+                &peer,
+                reqwest::Method::POST,
+                &format!("/api/v1/agents/{id}/prompt"),
+                Some(&body),
+                tok.as_deref(),
+            )
+            .await
+        {
+            Ok(res) => return Ok(Json(res)),
+            Err(_) => {
+                // Peer unreachable in subway -> durably queue for automatic flush on reconnect!
+                let qitem = QueuedRemotePrompt {
+                    id: format!("q_{}", Uuid::now_v7().simple()),
+                    agent_id: id.clone(),
+                    infra_id: peer.infra_id.clone(),
+                    prompt: prompt_text,
+                    source,
+                    queued_at: Utc::now().to_rfc3339(),
+                    command_id: None,
+                };
+                {
+                    let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.waiting_prompts.push(qitem.clone());
+                    st.save_locked(&g);
+                }
+                let ev = st.append_event(
+                    "agent.queue_updated",
+                    Some(id.clone()),
+                    None,
+                    json!({
+                        "agent_id": id,
+                        "waiting_for_infra": peer.infra_id,
+                        "queued_id": qitem.id,
+                    }),
+                );
+                return Ok(Json(json!({
+                    "ok": true,
+                    "result": {
+                        "queued": true,
+                        "waiting_for_infra": peer.infra_id,
+                        "queued_id": qitem.id,
+                    },
+                    "seq": ev.seq,
+                })));
+            }
+        }
+    }
+    Err(api_err(
+        StatusCode::NOT_FOUND,
+        format!("No remote compute node found hosting agent '{id}'"),
+    ))
+}
+
+async fn handle_proxy_agent_get(
+    st: &EmbeddedCoreState,
+    id: &str,
+    suffix: &str,
+    headers: &HeaderMap,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(headers));
+    let Some(peer) = resolve_agent_peer(st, id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("agent '{id}' not found on any reachable peer")));
+    };
+    let res = st
+        .proxy_peer_json(
+            &peer,
+            reqwest::Method::GET,
+            &format!("/api/v1/agents/{id}{suffix}"),
+            None,
+            tok.as_deref(),
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
+async fn handle_agent_transcript(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let qs = if q.is_empty() {
+        String::new()
+    } else {
+        let pairs: Vec<String> = q.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+        format!("?{}", pairs.join("&"))
+    };
+    handle_proxy_agent_get(&st, &id, &format!("/transcript{qs}"), &headers).await
+}
+
+async fn handle_agent_background(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> ApiRes {
+    handle_proxy_agent_get(&st, &id, "/background", &headers).await
+}
+
+async fn handle_agent_queue(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let local_waiting: Vec<Value> = st
+        .inner
+        .lock()
+        .map(|g| {
+            g.waiting_prompts
+                .iter()
+                .filter(|q| q.agent_id == id)
+                .map(|q| {
+                    json!({
+                        "id": q.id,
+                        "prompt": q.prompt,
+                        "source": q.source,
+                        "queued_at": q.queued_at,
+                        "waiting_for_infra": q.infra_id,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Ok(Json(mut remote)) = handle_proxy_agent_get(&st, &id, "/queue", &headers).await {
+        if let Some(arr) = remote.get_mut("items").and_then(Value::as_array_mut) {
+            arr.extend(local_waiting);
+        }
+        return Ok(Json(remote));
+    }
+    Ok(Json(json!({ "agent_id": id, "items": local_waiting })))
+}
+
+async fn handle_agent_tmux_ensure(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let Some(peer) = resolve_agent_peer(&st, &id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("agent '{id}' not found")));
+    };
+    let mut val = st
+        .proxy_peer_json(
+            &peer,
+            reqwest::Method::POST,
+            &format!("/api/v1/agents/{id}/tmux/ensure"),
+            None,
+            tok.as_deref(),
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("peer_base_url".into(), Value::String(peer.base_url));
+        obj.insert("peer_infra_id".into(), Value::String(peer.infra_id));
+        if let Some(t) = tok {
+            obj.insert("peer_auth_token".into(), Value::String(t));
+        }
+    }
+    Ok(Json(val))
+}
+
+async fn handle_agent_action_post(
+    st: &EmbeddedCoreState,
+    id: &str,
+    suffix: &str,
+    headers: &HeaderMap,
+    body: Option<Value>,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(headers));
+    let Some(peer) = resolve_agent_peer(st, id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("agent '{id}' not found")));
+    };
+    let res = st
+        .proxy_peer_json(
+            &peer,
+            reqwest::Method::POST,
+            &format!("/api/v1/agents/{id}{suffix}"),
+            body.as_ref(),
+            tok.as_deref(),
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
+async fn handle_agent_interrupt(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> ApiRes {
+    handle_agent_action_post(&st, &id, "/interrupt", &headers, None).await
+}
+
+async fn handle_agent_shutdown(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> ApiRes {
+    handle_agent_action_post(&st, &id, "/shutdown", &headers, None).await
+}
+
+async fn handle_agent_rename(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let Some(peer) = resolve_agent_peer(&st, &id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("agent '{id}' not found")));
+    };
+    let res = st
+        .proxy_peer_json(
+            &peer,
+            reqwest::Method::PATCH,
+            &format!("/api/v1/agents/{id}/rename"),
+            Some(&body),
+            tok.as_deref(),
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
+async fn handle_list_approvals(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let peers = st.discover_peers().await;
+    let mut out = Vec::new();
+    for peer in peers {
+        if let Ok(val) = st
+            .proxy_peer_json(
+                &peer,
+                reqwest::Method::GET,
+                "/api/v1/approvals?local_only=true",
+                None,
+                tok.as_deref(),
+            )
+            .await
+        {
+            if let Some(arr) = val.get("approvals").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(aid) = item.get("id").and_then(Value::as_str) {
+                        if let Ok(mut routes) = st.approval_routes.lock() {
+                            routes.insert(aid.to_string(), peer.clone());
+                        }
+                    }
+                    out.push(item.clone());
+                }
+            }
+        }
+    }
+    Ok(Json(json!({ "approvals": out })))
+}
+
+async fn handle_decide_approval(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let peer = st
+        .approval_routes
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&id).cloned());
+    let Some(peer) = peer else {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("approval '{id}' not found")));
+    };
+    let res = st
+        .proxy_peer_json(
+            &peer,
+            reqwest::Method::POST,
+            &format!("/api/v1/approvals/{id}/decide"),
+            Some(&body),
+            tok.as_deref(),
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
+async fn handle_list_integrations(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let peers = st.discover_peers().await;
+    let mut flat = Vec::new();
+    let mut peer_blocks = Vec::new();
+    for peer in peers {
+        if let Ok(val) = st
+            .proxy_peer_json(
+                &peer,
+                reqwest::Method::GET,
+                "/api/v1/integrations?local_only=true",
+                None,
+                tok.as_deref(),
+            )
+            .await
+        {
+            let items = val
+                .get("integrations")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for mut item in items.clone() {
+                if let Some(meta) = item
+                    .as_object_mut()
+                    .and_then(|o| o.entry("metadata").or_insert_with(|| json!({})).as_object_mut())
+                {
+                    meta.insert("infra_id".into(), Value::String(peer.infra_id.clone()));
+                    meta.insert("infra_name".into(), Value::String(peer.infra_name.clone()));
+                    meta.insert("read_only_peer".into(), Value::String("true".into()));
+                }
+                flat.push(item);
+            }
+            peer_blocks.push(json!({
+                "infra_id": peer.infra_id,
+                "infra_name": peer.infra_name,
+                "integrations": items,
+            }));
+        }
+    }
+    Ok(Json(json!({
+        "integrations": flat,
+        "peer_integrations": peer_blocks,
+        "active_logins": [],
+        "isolated_from_host_user": true,
+        "client_only": true,
+    })))
+}
+
+async fn handle_usage_summary(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let peers = st.discover_peers().await;
+    let mut subscriptions = Vec::new();
+    let mut api_integrations = Vec::new();
+    let mut total_spend = 0.0f64;
+    for peer in peers {
+        if let Ok(val) = st
+            .proxy_peer_json(
+                &peer,
+                reqwest::Method::GET,
+                "/api/v1/usage/summary?local_only=true",
+                None,
+                tok.as_deref(),
+            )
+            .await
+        {
+            if let Some(arr) = val.get("subscriptions").and_then(Value::as_array) {
+                subscriptions.extend(arr.iter().cloned());
+            }
+            if let Some(arr) = val.get("api_integrations").and_then(Value::as_array) {
+                for item in arr {
+                    total_spend += item.get("spend_usd").and_then(Value::as_f64).unwrap_or(0.0);
+                    api_integrations.push(item.clone());
+                }
+            }
+        }
+    }
+    Ok(Json(json!({
+        "generated_at": Utc::now().to_rfc3339(),
+        "subscriptions": subscriptions,
+        "api_integrations": api_integrations,
+        "api_cost_bar": {
+            "total_spend_usd": total_spend,
+            "monthly_budget_usd": 100.0,
+            "used_pct": (total_spend / 100.0 * 100.0).min(100.0),
+            "segments": [],
+        },
+    })))
+}
+
+async fn handle_get_profile(State(st): State<EmbeddedCoreState>) -> ApiRes {
+    let profile = st
+        .inner
+        .lock()
+        .map(|g| g.account_profile.clone())
+        .unwrap_or_else(|_| json!({}));
+    Ok(Json(json!({ "profile": profile, "client_only": true })))
+}
+
+async fn handle_put_profile(
+    State(st): State<EmbeddedCoreState>,
+    Json(body): Json<Value>,
+) -> ApiRes {
+    let updated = {
+        let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(dst), Some(src)) = (g.account_profile.as_object_mut(), body.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        st.save_locked(&g);
+        g.account_profile.clone()
+    };
+    Ok(Json(json!({ "ok": true, "profile": updated })))
+}
+
+async fn handle_batch_sync(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> ApiRes {
+    let _ = st.current_auth_token(Some(&headers));
+    let after_seq = req.get("after_seq").and_then(Value::as_i64).unwrap_or(0);
+    let limit = req
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let commands = req
+        .get("commands")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut acks = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        let cmd_id = cmd
+            .get("command_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if !cmd_id.is_empty() {
+            if let Ok(g) = st.inner.lock() {
+                if let Some(cached) = g.idempotency_acks.get(&cmd_id) {
+                    acks.push(cached.clone());
+                    continue;
+                }
+            }
+        }
+        let action = cmd.get("action").cloned().unwrap_or(Value::Null);
+        let action_type = action
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let ack = match action_type {
+            "create_project" => match handle_create_project(State(st.clone()), Json(action)).await {
+                Ok(Json(v)) => json!({
+                    "command_id": cmd_id,
+                    "ok": true,
+                    "seq": v.get("seq").and_then(Value::as_i64).unwrap_or(0),
+                    "result": v,
+                }),
+                Err((_, Json(e))) => json!({
+                    "command_id": cmd_id,
+                    "ok": false,
+                    "error": e.get("error").and_then(Value::as_str).unwrap_or("create_project failed"),
+                }),
+            },
+            "spawn_agent" => {
+                match handle_spawn_agent(State(st.clone()), headers.clone(), Json(action)).await {
+                    Ok(Json(v)) => json!({ "command_id": cmd_id, "ok": true, "result": v }),
+                    Err((_, Json(e))) => json!({
+                        "command_id": cmd_id,
+                        "ok": false,
+                        "error": e.get("error").and_then(Value::as_str).unwrap_or("spawn_agent failed"),
+                    }),
+                }
+            }
+            "prompt_agent" => {
+                let aid = action
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let prompt_req = action.get("request").cloned().unwrap_or_else(|| json!({}));
+                match handle_prompt_agent(
+                    State(st.clone()),
+                    AxumPath(aid),
+                    headers.clone(),
+                    Json(prompt_req),
+                )
+                .await
+                {
+                    Ok(Json(v)) => json!({
+                        "command_id": cmd_id,
+                        "ok": true,
+                        "seq": v.get("seq").and_then(Value::as_i64).unwrap_or(0),
+                        "result": v.get("result").cloned().unwrap_or(v),
+                    }),
+                    Err((_, Json(e))) => json!({
+                        "command_id": cmd_id,
+                        "ok": false,
+                        "error": e.get("error").and_then(Value::as_str).unwrap_or("prompt_agent failed"),
+                    }),
+                }
+            }
+            "decide_approval" => {
+                let aid = action
+                    .get("approval_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let dec = action.get("decision").cloned().unwrap_or_else(|| json!({}));
+                match handle_decide_approval(
+                    State(st.clone()),
+                    AxumPath(aid),
+                    headers.clone(),
+                    Json(dec),
+                )
+                .await
+                {
+                    Ok(Json(v)) => json!({ "command_id": cmd_id, "ok": true, "result": v }),
+                    Err((_, Json(e))) => json!({
+                        "command_id": cmd_id,
+                        "ok": false,
+                        "error": e.get("error").and_then(Value::as_str).unwrap_or("decide_approval failed"),
+                    }),
+                }
+            }
+            _ => json!({ "command_id": cmd_id, "ok": true, "result": { "client_only_noop": true } }),
+        };
+
+        if !cmd_id.is_empty() && ack.get("ok").and_then(Value::as_bool) == Some(true) {
+            let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.idempotency_acks.insert(cmd_id, ack.clone());
+            st.save_locked(&g);
+        }
+        acks.push(ack);
+    }
+
+    let (events, latest_seq, has_more) = {
+        let g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matching: Vec<CoreEvent> = g
+            .events
+            .iter()
+            .filter(|e| e.seq > after_seq)
+            .cloned()
+            .collect();
+        let has_more = matching.len() > limit;
+        let slice: Vec<CoreEvent> = matching.into_iter().take(limit).collect();
+        (slice, g.latest_seq, has_more)
+    };
+
+    Ok(Json(json!({
+        "server_time": Utc::now().to_rfc3339(),
+        "acks": acks,
+        "events": events,
+        "latest_seq": latest_seq,
+        "has_more": has_more,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SseQuery {
+    #[serde(default)]
+    after_seq: Option<i64>,
+}
+
+async fn handle_event_stream(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+    Query(q): Query<SseQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let header_cursor = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let start_after = q.after_seq.or(header_cursor).unwrap_or(0);
+
+    let rx = st.event_tx.subscribe();
+    let backlog: Vec<CoreEvent> = st
+        .inner
+        .lock()
+        .map(|g| {
+            g.events
+                .iter()
+                .filter(|e| e.seq > start_after)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let last_replayed = backlog.last().map(|e| e.seq).unwrap_or(start_after);
+
+    let ready = stream::once(std::future::ready(Ok::<Event, Infallible>(
+        Event::default().comment("connected"),
+    )));
+    let replay = stream::iter(backlog.into_iter().map(|ev| {
+        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+        Ok::<Event, Infallible>(
+            Event::default()
+                .id(ev.seq.to_string())
+                .event(ev.event_type)
+                .data(data),
+        )
+    }));
+    let live = BroadcastStream::new(rx).filter_map(move |msg| {
+        let out = match msg {
+            Ok(ev) if ev.seq > last_replayed => {
+                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                Some(Ok::<Event, Infallible>(
+                    Event::default()
+                        .id(ev.seq.to_string())
+                        .event(ev.event_type)
+                        .data(data),
+                ))
+            }
+            _ => None,
+        };
+        std::future::ready(out)
+    });
+
+    Sse::new(ready.chain(replay).chain(live)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(12))
+            .text("keepalive"),
+    )
+}
+
+async fn empty_list(key: &'static str) -> Json<Value> {
+    Json(json!({ key: [] }))
+}
+
+pub fn build_embedded_router(state: EmbeddedCoreState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+    Router::new()
+        .route("/healthz", get(handle_health))
+        .route("/health", get(handle_health))
+        .route("/api/v1/sync", post(handle_batch_sync))
+        .route("/api/v1/events/stream", get(handle_event_stream))
+        .route("/api/v1/overview", get(handle_overview))
+        .route("/api/v1/local-infra", get(handle_local_infra))
+        .route("/api/v1/projects", get(handle_list_projects).post(handle_create_project))
+        .route("/api/v1/projects/{id}", delete(handle_delete_project))
+        .route("/api/v1/tasks", get(handle_list_tasks))
+        .route(
+            "/api/v1/infra/managed",
+            get(handle_list_managed_infras).post(handle_upsert_managed_infra),
+        )
+        .route("/api/v1/infra/managed/{id}", delete(handle_delete_managed_infra))
+        .route("/api/v1/infras", get(handle_list_managed_infras))
+        .route("/api/v1/infras/connect", post(handle_upsert_managed_infra))
+        .route("/api/v1/infras/{id}", delete(handle_delete_managed_infra))
+        .route("/api/v1/agents", get(handle_list_agents))
+        .route("/api/v1/agents/spawn", post(handle_spawn_agent))
+        .route("/api/v1/agents/{id}/prompt", post(handle_prompt_agent))
+        .route("/api/v1/agents/{id}/transcript", get(handle_agent_transcript))
+        .route("/api/v1/agents/{id}/background", get(handle_agent_background))
+        .route("/api/v1/agents/{id}/queue", get(handle_agent_queue))
+        .route("/api/v1/agents/{id}/tmux/ensure", post(handle_agent_tmux_ensure))
+        .route("/api/v1/agents/{id}/interrupt", post(handle_agent_interrupt))
+        .route("/api/v1/agents/{id}/shutdown", post(handle_agent_shutdown))
+        .route("/api/v1/agents/{id}/rename", patch(handle_agent_rename))
+        .route("/api/v1/approvals", get(handle_list_approvals))
+        .route("/api/v1/approvals/{id}/decide", post(handle_decide_approval))
+        .route("/api/v1/integrations", get(handle_list_integrations))
+        .route("/api/v1/usage/summary", get(handle_usage_summary))
+        .route("/api/v1/usage/refresh", post(handle_usage_summary))
+        .route("/api/v1/account/profile", get(handle_get_profile).put(handle_put_profile))
+        .route("/api/v1/storage/status", get(|| async { Json(json!({ "config": { "backend": "client_cloud" } })) }))
+        .route("/api/v1/entities", get(|| empty_list("entities")))
+        .route("/api/v1/infra", get(|| empty_list("infra_nodes")))
+        .route("/api/v1/hosts", get(|| empty_list("hosts")))
+        .route("/api/v1/tools", get(|| empty_list("tools")))
+        .route("/api/v1/permissions", get(|| empty_list("rules")))
+        .route("/api/v1/notifications", get(|| empty_list("notifications")))
+        .route("/api/v1/clawtree/sessions", get(|| empty_list("sessions")))
+        .route("/api/v1/mcps", get(|| empty_list("mcps")))
+        .route("/api/v1/extensions", get(|| async { Json(json!({ "installed": [], "catalog": [] })) }))
+        .route("/api/v1/secrets/projects", get(|| async { Json(json!({ "secrets": [], "external_clis": [] })) }))
+        .with_state(state)
+        .layer(cors)
+}
+
+/// Start the embedded client-only core on loopback (`127.0.0.1:8420`, falling back to an
+/// ephemeral port if 8420 is occupied) and launch its background peer SSE relay.
+pub async fn start_embedded_core_in_dir(data_dir: PathBuf, preferred_port: u16) -> Result<(String, EmbeddedCoreState), String> {
+    let bind_preferred = format!("127.0.0.1:{preferred_port}");
+    let listener = match TcpListener::bind(&bind_preferred).await {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("failed to bind embedded client-only core on loopback: {e}"))?,
+    };
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("embedded core local_addr error: {e}"))?;
+    let url = format!("http://{addr}");
+    let state = EmbeddedCoreState::open(&data_dir);
+    spawn_embedded_peer_relay(state.clone());
+
+    let app = build_embedded_router(state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    Ok((url, state))
+}
+
+#[cfg(mobile)]
+pub fn spawn_startup_embedded_core(data_dir: PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        let already = global_core_slot()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(u, _)| u.clone()));
+        if already.is_some() {
+            return;
+        }
+        if let Ok((url, st)) = start_embedded_core_in_dir(data_dir, 8420).await {
+            if let Ok(mut guard) = global_core_slot().lock() {
+                *guard = Some((url, st));
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub fn get_embedded_core_status() -> EmbeddedCoreStatus {
+    let active_url = global_core_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(u, _)| u.clone()));
+    #[cfg(mobile)]
+    let supported = true;
+    #[cfg(not(mobile))]
+    let supported = false;
+
+    EmbeddedCoreStatus {
+        supported,
+        running: active_url.is_some(),
+        client_only: true,
+        can_host_local_sessions: false,
+        url: active_url.clone(),
+        detail: if let Some(u) = active_url {
+            format!("Embedded client-only Core running on {u}")
+        } else if supported {
+            "Embedded client-only Core starting…".to_string()
+        } else {
+            "Desktop runs the full local metrodeck-daemon Core".to_string()
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn ensure_embedded_core(app: tauri::AppHandle) -> Result<EmbeddedCoreStatus, String> {
+    if let Some(url) = global_core_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(u, _)| u.clone()))
+    {
+        return Ok(EmbeddedCoreStatus {
+            supported: true,
+            running: true,
+            client_only: true,
+            can_host_local_sessions: false,
+            url: Some(url.clone()),
+            detail: format!("Embedded client-only Core running on {url}"),
+        });
+    }
+    use tauri::Manager;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("metrodeck-mobile-core"));
+    let (url, st) = start_embedded_core_in_dir(data_dir, 8420).await?;
+    if let Ok(mut guard) = global_core_slot().lock() {
+        *guard = Some((url.clone(), st));
+    }
+    Ok(EmbeddedCoreStatus {
+        supported: true,
+        running: true,
+        client_only: true,
+        can_host_local_sessions: false,
+        url: Some(url.clone()),
+        detail: format!("Embedded client-only Core running on {url}"),
+    })
+}
+
+#[tauri::command]
+pub fn set_embedded_core_auth_token(token: Option<String>) {
+    if let Ok(guard) = global_core_slot().lock() {
+        if let Some((_, st)) = guard.as_ref() {
+            st.set_auth_token(token);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn embedded_core_enforces_client_only_spawns_and_federates_to_remote_peer() {
+        let dir = std::env::temp_dir().join(format!("mdt-emb-test-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Spawn a lightweight mock remote compute peer (simulating Homelab).
+        let peer_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pp_clone = Arc::clone(&peer_prompts);
+        let peer_app = Router::new()
+            .route(
+                "/healthz",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "service": "metrodeck",
+                        "instance_id": "mock-homelab-instance",
+                        "latest_seq": 1,
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/agents",
+                get(|| async {
+                    Json(json!({
+                        "agents": [{
+                            "entity_id": "agt-homelab-1",
+                            "name": "Homelab Coder",
+                            "status": "idle",
+                            "runtime": "claude",
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/agents/spawn",
+                post(|Json(req): Json<Value>| async move {
+                    Json(json!({
+                        "agent": {
+                            "entity_id": "agt-homelab-spawned",
+                            "name": req.get("name").and_then(Value::as_str).unwrap_or("remote"),
+                            "status": "idle",
+                            "infra_id": "homelab",
+                        },
+                        "seq": 2,
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/agents/{id}/prompt",
+                post(move |Json(req): Json<Value>| {
+                    let pp = Arc::clone(&pp_clone);
+                    async move {
+                        if let Some(p) = req.get("prompt").and_then(Value::as_str) {
+                            pp.lock().unwrap().push(p.to_string());
+                        }
+                        Json(json!({ "ok": true, "result": { "dispatched": true }, "seq": 3 }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/events/stream",
+                get(|| async {
+                    let s = stream::once(std::future::ready(Ok::<Event, Infallible>(
+                        Event::default().comment("connected"),
+                    )));
+                    Sse::new(s)
+                }),
+            );
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_url = format!("http://{}", peer_listener.local_addr().unwrap());
+        let peer_srv = tokio::spawn(async move {
+            let _ = axum::serve(peer_listener, peer_app).await;
+        });
+
+        let (core_url, _state) = start_embedded_core_in_dir(dir.clone(), 0).await.unwrap();
+        let client = reqwest::Client::new();
+
+        // 1. /healthz reports client_only=true, can_host_local_sessions=false
+        let hz: Value = client
+            .get(format!("{core_url}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hz["client_only"], json!(true));
+        assert_eq!(hz["can_host_local_sessions"], json!(false));
+
+        // 2. Local spawn (no remote infra_id) is cleanly rejected with 400
+        let bad_spawn = client
+            .post(format!("{core_url}/api/v1/agents/spawn"))
+            .json(&json!({ "name": "local-attempt", "runtime": "claude" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_spawn.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3. Register Homelab peer -> remote spawn + agent listing + prompt forwarding all work!
+        let reg = client
+            .post(format!("{core_url}/api/v1/infra/managed"))
+            .json(&json!({
+                "id": "homelab",
+                "name": "Homelab",
+                "endpoint": peer_url,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), reqwest::StatusCode::OK);
+
+        let good_spawn: Value = client
+            .post(format!("{core_url}/api/v1/agents/spawn"))
+            .json(&json!({ "name": "remote-coder", "runtime": "claude", "infra_id": "homelab" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(good_spawn["agent"]["entity_id"], json!("agt-homelab-spawned"));
+
+        let agents: Value = client
+            .get(format!("{core_url}/api/v1/agents"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(agents["agents"][0]["entity_id"], json!("agt-homelab-1"));
+
+        let prompt_res: Value = client
+            .post(format!("{core_url}/api/v1/agents/agt-homelab-1/prompt"))
+            .json(&json!({ "prompt": "hello from embedded mobile core" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(prompt_res["ok"], json!(true));
+        assert_eq!(
+            peer_prompts.lock().unwrap().as_slice(),
+            &["hello from embedded mobile core".to_string()]
+        );
+
+        peer_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
