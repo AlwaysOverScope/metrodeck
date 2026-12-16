@@ -115,6 +115,8 @@ export interface SetDaemonBackendArgs {
   auto_update?: boolean;
   custom_binary_path?: string;
   db_path?: string;
+  /** Pass `""` to clear any legacy remote server URL so Desktop supervises its own local core. */
+  remote_server_url?: string;
 }
 
 export async function getDaemonSupervisorStatus(): Promise<DaemonSupervisorStatus | null> {
@@ -173,6 +175,43 @@ export async function checkDaemonUpdate(
 ): Promise<DaemonSupervisorStatus | null> {
   if (!isTauriRuntime()) return null;
   return await invoke<DaemonSupervisorStatus>('check_daemon_update', { apply });
+}
+
+export interface EmbeddedCoreStatus {
+  supported: boolean;
+  running: boolean;
+  client_only: boolean;
+  can_host_local_sessions: boolean;
+  url?: string | null;
+  detail: string;
+}
+
+export async function getEmbeddedCoreStatus(): Promise<EmbeddedCoreStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<EmbeddedCoreStatus>('get_embedded_core_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function ensureEmbeddedCore(): Promise<EmbeddedCoreStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<EmbeddedCoreStatus>('ensure_embedded_core');
+  } catch {
+    return null;
+  }
+}
+
+export async function setEmbeddedCoreAuthToken(token: string | null): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    await invoke('set_embedded_core_auth_token', { token });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface DesktopOAuthCallbackResult {

@@ -8,8 +8,7 @@ import type {
   SyncResponse,
 } from '@/types/protocol';
 import { AeApiClient, ApiHttpError } from './api';
-import { isAndroidNativeApp } from './androidBridge';
-import { isLocalhostUrl, isSafeBearerEndpoint } from './endpointRace';
+import { isSafeBearerEndpoint } from './endpointRace';
 import { durableStorage } from './storage';
 import { generateUuidV7 } from './uuid7';
 import {
@@ -204,7 +203,6 @@ export class DurableSyncEngine {
   private isOfflineNow(): boolean {
     if (this.cb.isSimulatedOffline()) return true;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
-    if (isAndroidNativeApp() && isLocalhostUrl(this.cb.getServerUrl())) return true;
     return false;
   }
 

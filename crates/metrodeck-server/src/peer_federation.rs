@@ -280,14 +280,14 @@ fn pick_peer_endpoint(
     reachable.into_iter().next().map(|(_, url, auth, _)| (url, auth))
 }
 
-async fn probe_peer_daemon(infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
+async fn probe_peer_daemon(my_instance_id: &str, infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
     let urls = collect_daemon_candidate_urls(infra);
     if urls.is_empty() {
         return None;
     }
     let client =
         crate::net_security::build_lan_http_client(Duration::from_millis(1500), false).ok()?;
-    let my_id = daemon_instance_id().to_string();
+    let my_id = my_instance_id.to_string();
     let hosts = collect_hosts(infra);
     let fallback_auth = infra
         .metadata
@@ -587,9 +587,13 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
     }
 
     if !to_probe.is_empty() {
-        let futs = to_probe.into_iter().map(|(key, inf)| async move {
-            let peer = probe_peer_daemon(&inf).await;
-            (key, peer)
+        let my_instance_id = state.instance_id.clone();
+        let futs = to_probe.into_iter().map(|(key, inf)| {
+            let my_id = my_instance_id.clone();
+            async move {
+                let peer = probe_peer_daemon(&my_id, &inf).await;
+                (key, peer)
+            }
         });
         let probed = futures_util::future::join_all(futs).await;
         let checked_at = Instant::now();
@@ -1433,6 +1437,370 @@ pub async fn proxy_peer_delete(
         return Err(msg);
     }
     Ok(body)
+}
+
+// -----------------------------------------------------------------------------
+// Upstream Peer SSE Event Relay + Federated Integrations & Usage Aggregation
+// -----------------------------------------------------------------------------
+
+fn should_relay_peer_event(event_type: &str) -> bool {
+    event_type.starts_with("agent.")
+        || event_type.starts_with("approval.")
+        || event_type == "entity.status_changed"
+        || event_type == "usage.recorded"
+}
+
+fn peer_relay_poll_interval() -> Duration {
+    if let Ok(raw) = std::env::var("AE_PEER_RELAY_POLL_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Duration::from_millis(ms.max(100));
+        }
+    }
+    Duration::from_secs(3)
+}
+
+/// Continuously subscribe to live SSE streams from every reachable peer daemon (`?local_only=1`)
+/// and republish their live session/approval events into this local core's event stream.
+///
+/// Guarantees:
+/// - Loop-free: subscribes with `local_only=1` and tags relayed payloads with
+///   `_relayed_from_infra_id`, ignoring any incoming event that already carries that tag.
+/// - Subway-proof: remembers each peer's last seen `seq` and immediately calls
+///   `drain_prompts_waiting_for_infra` whenever a peer connects or recovers from an outage.
+pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let cursors: std::sync::Arc<Mutex<HashMap<String, i64>>> =
+            std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let mut active_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        let poll_every = peer_relay_poll_interval();
+
+        loop {
+            // Reap finished relay tasks so dropped peers reconnect on the next sweep.
+            active_tasks.retain(|_, h| !h.is_finished());
+
+            let peers = discover_peer_daemons(&state).await;
+            let live_ids: HashSet<String> = peers.iter().map(|p| p.infra_id.clone()).collect();
+            // Stop relays for infras that were deleted from `managed_infras`.
+            let configured_ids: HashSet<String> = state
+                .store
+                .list_managed_infras()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            active_tasks.retain(|id, h| {
+                if !configured_ids.contains(id) {
+                    h.abort();
+                    return false;
+                }
+                true
+            });
+
+            for peer in peers {
+                if !live_ids.contains(&peer.infra_id) {
+                    continue;
+                }
+                // Periodically drain any locally-queued `waiting_for_infra` prompts whenever a peer
+                // is healthy — even if its SSE socket stayed open across a brief HTTP blip.
+                let _ = crate::engine::drain_prompts_waiting_for_infra(&state, &peer.infra_id).await;
+                if active_tasks.contains_key(&peer.infra_id) {
+                    continue;
+                }
+                let state_bg = state.clone();
+                let cursors_bg = std::sync::Arc::clone(&cursors);
+                let infra_id = peer.infra_id.clone();
+                let handle = tokio::spawn(async move {
+                    run_single_peer_sse_relay(state_bg, peer, cursors_bg).await;
+                });
+                active_tasks.insert(infra_id, handle);
+            }
+
+            tokio::time::sleep(poll_every).await;
+        }
+    })
+}
+
+async fn run_single_peer_sse_relay(
+    state: AppState,
+    peer: PeerDaemon,
+    cursors: std::sync::Arc<Mutex<HashMap<String, i64>>>,
+) {
+    // Peer is reachable: immediately flush any locally-queued subway prompts waiting on it.
+    let _ = crate::engine::drain_prompts_waiting_for_infra(&state, &peer.infra_id).await;
+
+    // Determine starting cursor: on first connect, anchor at the peer's current `latest_seq` so
+    // we stream live changes without replaying ancient history into the local SQLite log.
+    let start_seq = {
+        let existing = cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer.infra_id)
+            .copied();
+        if let Some(seq) = existing {
+            seq
+        } else {
+            let probe_seq = proxy_peer_get(&state, &peer, "/healthz")
+                .await
+                .ok()
+                .and_then(|v| v.get("latest_seq").and_then(|n| n.as_i64()))
+                .unwrap_or(0);
+            cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(peer.infra_id.clone(), probe_seq);
+            probe_seq
+        }
+    };
+
+    let url = format!(
+        "{}/api/v1/events/stream?after_seq={start_seq}&local_only=true",
+        peer.base_url
+    );
+
+    // Build streaming client (connect timeout only; no total request timeout for long-lived SSE).
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .no_proxy()
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+
+    let mut req = client.get(&url).header("accept", "text/event-stream");
+    if peer.auth_mode != InfraAuthMode::Disabled {
+        if let Some(tok) = resolve_peer_auth_token(&state, &peer, false).await {
+            req = req.bearer_auth(tok);
+        }
+    }
+
+    let Ok(mut resp) = req.send().await else {
+        return;
+    };
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && peer.auth_mode != InfraAuthMode::Disabled
+    {
+        if let Some(fresh) = resolve_peer_auth_token(&state, &peer, true).await {
+            let Ok(r2) = client
+                .get(&url)
+                .header("accept", "text/event-stream")
+                .bearer_auth(fresh)
+                .send()
+                .await
+            else {
+                return;
+            };
+            resp = r2;
+        }
+    }
+    if !resp.status().is_success() {
+        return;
+    }
+
+    let mut line_buf = String::new();
+    let mut last_transcript_ping: HashMap<String, Instant> = HashMap::new();
+
+    loop {
+        match tokio::time::timeout(Duration::from_secs(35), resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                line_buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(nl) = line_buf.find('\n') {
+                    let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
+                    line_buf.drain(..=nl);
+                    let Some(json_str) = raw_line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let trimmed = json_str.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(ev) = serde_json::from_str::<metrodeck_protocol::ServerEvent>(trimmed)
+                    else {
+                        continue;
+                    };
+                    // Advance peer cursor unconditionally so reconnections stay gap-free.
+                    if let Ok(mut guard) = cursors.lock() {
+                        let cur = guard.entry(peer.infra_id.clone()).or_insert(0);
+                        if ev.seq > *cur {
+                            *cur = ev.seq;
+                        }
+                    }
+                    // Strict loop guard: never re-relay an already-relayed peer event.
+                    if ev.payload.get("_relayed_from_infra_id").is_some() {
+                        continue;
+                    }
+                    if !should_relay_peer_event(&ev.event_type) {
+                        continue;
+                    }
+                    // Coalesce high-frequency transcript pings per remote agent (200ms).
+                    if ev.event_type == "agent.transcript_updated" {
+                        let key = ev.entity_id.clone().unwrap_or_default();
+                        let now = Instant::now();
+                        if last_transcript_ping
+                            .get(&key)
+                            .is_some_and(|prev| now.duration_since(*prev) < Duration::from_millis(200))
+                        {
+                            continue;
+                        }
+                        last_transcript_ping.insert(key, now);
+                    }
+
+                    // Keep routing tables warm for newly spawned / updated remote agents & approvals.
+                    if ev.event_type.starts_with("agent.") {
+                        if let Some(ref aid) = ev.entity_id {
+                            if ev.event_type == "agent.shutdown" {
+                                forget_remote_session_route(aid);
+                            } else {
+                                record_remote_session_route(aid, &peer);
+                            }
+                        }
+                    } else if ev.event_type.starts_with("approval.") {
+                        if let Some(appr_id) = ev
+                            .entity_id
+                            .as_deref()
+                            .or_else(|| ev.payload.get("id").and_then(Value::as_str))
+                        {
+                            record_remote_approval_route(appr_id, &peer);
+                        }
+                    }
+
+                    let mut payload = ev.payload;
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.entry("infra_id".to_string())
+                            .or_insert_with(|| Value::String(peer.infra_id.clone()));
+                        obj.entry("infra_name".to_string())
+                            .or_insert_with(|| Value::String(peer.infra_name.clone()));
+                        obj.insert(
+                            "_relayed_from_infra_id".to_string(),
+                            Value::String(peer.infra_id.clone()),
+                        );
+                    }
+                    let _ = state.store.append_event(
+                        ev.event_type,
+                        ev.entity_id,
+                        ev.project_id,
+                        payload,
+                    );
+                }
+            }
+            // Stream closed, error, or keepalive silence > 35s -> exit task so supervisor reconnects.
+            _ => break,
+        }
+    }
+}
+
+/// Fetch connected AI/Git provider integrations from all reachable peer compute nodes
+/// (`GET /api/v1/integrations?local_only=1`) in parallel with a tight timeout.
+pub async fn federated_list_integrations(state: &AppState) -> Vec<Value> {
+    let peers = discover_peer_daemons(state).await;
+    if peers.is_empty() {
+        return Vec::new();
+    }
+    let futs = peers.into_iter().map(|peer| {
+        let st = state.clone();
+        async move {
+            let res = tokio::time::timeout(
+                Duration::from_millis(2000),
+                proxy_peer_get(&st, &peer, "/api/v1/integrations?local_only=true"),
+            )
+            .await;
+            let Ok(Ok(body)) = res else {
+                return None;
+            };
+            let items = body
+                .get("integrations")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Some(json!({
+                "infra_id": peer.infra_id,
+                "infra_name": peer.infra_name,
+                "integrations": items,
+            }))
+        }
+    });
+    futures_util::future::join_all(futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Merge remote peer subscription quotas & API usage summaries into the local `UsageSummaryResponse`
+/// so a desktop or client-only mobile core automatically displays quotas from Homelab and all other
+/// compute nodes on the user's account.
+pub async fn federated_merge_usage_summary(
+    state: &AppState,
+    mut local: metrodeck_protocol::UsageSummaryResponse,
+) -> metrodeck_protocol::UsageSummaryResponse {
+    let peers = discover_peer_daemons(state).await;
+    if peers.is_empty() {
+        return local;
+    }
+    let futs = peers.into_iter().map(|peer| {
+        let st = state.clone();
+        async move {
+            let res = tokio::time::timeout(
+                Duration::from_millis(2500),
+                proxy_peer_get(&st, &peer, "/api/v1/usage/summary?local_only=true"),
+            )
+            .await;
+            let Ok(Ok(body)) = res else {
+                return None;
+            };
+            let parsed = serde_json::from_value::<metrodeck_protocol::UsageSummaryResponse>(body).ok()?;
+            Some((peer, parsed))
+        }
+    });
+
+    let peer_summaries: Vec<(PeerDaemon, metrodeck_protocol::UsageSummaryResponse)> =
+        futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+
+    for (peer, remote) in peer_summaries {
+        for mut sub in remote.subscriptions {
+            let dup_idx = local.subscriptions.iter().position(|existing| {
+                existing.provider == sub.provider
+                    && existing.account_label.as_deref().map(str::to_ascii_lowercase)
+                        == sub.account_label.as_deref().map(str::to_ascii_lowercase)
+                    && existing.account_label.is_some()
+            });
+            if let Some(idx) = dup_idx {
+                // Prefer the side that actually has live quota windows populated.
+                if local.subscriptions[idx].windows.is_empty() && !sub.windows.is_empty() {
+                    local.subscriptions[idx] = sub;
+                }
+            } else {
+                sub.integration_id = format!("{}::{}", peer.infra_id, sub.integration_id);
+                if !sub.name.contains(&peer.infra_name) {
+                    sub.name = format!("{} ({})", sub.name, peer.infra_name);
+                }
+                local.subscriptions.push(sub);
+            }
+        }
+        for mut api_int in remote.api_integrations {
+            let exists = local.api_integrations.iter().any(|existing| {
+                existing.provider == api_int.provider
+                    && existing.account_label.as_deref() == api_int.account_label.as_deref()
+                    && existing.account_label.is_some()
+            });
+            if !exists {
+                api_int.integration_id = format!("{}::{}", peer.infra_id, api_int.integration_id);
+                if !api_int.name.contains(&peer.infra_name) {
+                    api_int.name = format!("{} ({})", api_int.name, peer.infra_name);
+                }
+                local.api_cost_bar.total_spend_usd =
+                    ((local.api_cost_bar.total_spend_usd + api_int.period_spend_usd) * 10_000.0)
+                        .round()
+                        / 10_000.0;
+                local.api_integrations.push(api_int);
+            }
+        }
+    }
+
+    local
 }
 
 #[cfg(test)]

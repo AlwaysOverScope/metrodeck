@@ -1137,6 +1137,12 @@ export interface HealthResponse {
   version: string;
   latest_seq: number;
   time: string;
+  /** True when this core runs in client-only mode (e.g. mobile embedded core) and cannot host local sessions. */
+  client_only?: boolean;
+  /** True when this core can spawn and host local agent sessions on this machine. */
+  can_host_local_sessions?: boolean;
+  /** True when served by the in-process Tauri mobile embedded core. */
+  embedded_mobile_core?: boolean;
 }
 
 // ----------------------------------------------------------------------------

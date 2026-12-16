@@ -657,6 +657,12 @@ pub async fn spawn_agent(
             .unwrap_or(target_infra_id.is_some())
     };
     let is_remote_target = target_infra_is_remote || target_host_is_remote;
+    if state.config.client_only && !is_remote_target {
+        return Err(
+            "This device runs a client-only MetroDeck Core and cannot host local agent sessions — choose a remote infra machine."
+                .into(),
+        );
+    }
 
     let looks_like_local_pc_path = |s: &str| -> bool {
         let t = s.trim();

@@ -170,6 +170,8 @@ pub struct SetDaemonBackendArgs {
     pub auto_update: Option<bool>,
     pub custom_binary_path: Option<String>,
     pub db_path: Option<String>,
+    /// Empty string clears any legacy remote server URL so Desktop supervises its own local core.
+    pub remote_server_url: Option<String>,
 }
 
 // ============================================================================
@@ -2228,6 +2230,14 @@ mod desktop {
                 reject_control_chars("db_path", &trimmed)?;
             }
             cfg.db_path = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+        if let Some(remote) = args.remote_server_url {
+            let trimmed = remote.trim();
+            cfg.remote_server_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
         save_config(&cfg)?;
         Ok(build_status(cfg, Some("Saved supervisor configuration".to_string()), false))

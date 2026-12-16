@@ -960,7 +960,7 @@ jobs:
   build-ui-android:
     name: Build UI Android (arm64-v8a APK)
     needs: [changes, test-ui]
-    if: needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui == 'true'
+    if: (needs.changes.outputs.deploy == 'true' && needs.changes.outputs.ui == 'true') || needs.changes.outputs.ui_desktop == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:

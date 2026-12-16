@@ -640,13 +640,8 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
     return;
   }
 
-  if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
-    pane.connState = 'disconnected';
-    pane.connectingSince = 0;
-    syncHeaderFromPane(pane);
-    return;
-  }
-
+  // On Tauri Android, the embedded client-only core runs on loopback (`127.0.0.1`) and resolves
+  // remote compute sessions to their peer host (`peer_base_url`) via `/tmux/ensure` below.
   if (resetBeforeConnect) {
     pane.term.reset();
     pane.hasReceivedOutput = false;
@@ -1425,7 +1420,6 @@ function reconnectActive() {
 
 async function rebuildFromTranscript() {
   if (!props.agentId || rebuilding.value) return;
-  if (isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) return;
   rebuilding.value = true;
   try {
     if (app.cloudSession) {

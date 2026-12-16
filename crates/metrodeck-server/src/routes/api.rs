@@ -37,9 +37,11 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
     let mut payload = json!({
         "ok": true,
         "service": "metrodeck",
-        "instance_id": crate::peer_federation::daemon_instance_id(),
+        "instance_id": state.instance_id,
         "auth_mode": auth_mode,
         "auth_required": auth_mode != metrodeck_protocol::InfraAuthMode::Disabled,
+        "client_only": state.config.client_only,
+        "can_host_local_sessions": state.config.can_host_local_sessions(),
         "version": env!("CARGO_PKG_VERSION"),
         "git_sha": env!("AE_GIT_SHA"),
         "git_branch": env!("AE_GIT_BRANCH"),
@@ -3687,8 +3689,30 @@ pub async fn clawtree_send(
 // AI Provider Integrations (Isolated Login & Credentials: Anthropic, Gemini/AGY, OpenAI)
 // -----------------------------------------------------------------------------
 
-pub async fn list_integrations(State(state): State<AppState>) -> ApiResult<Value> {
-    let items = state
+#[derive(Debug, Deserialize, Default)]
+pub struct LocalOnlyQuery {
+    #[serde(default)]
+    pub local_only: Option<String>,
+}
+
+impl LocalOnlyQuery {
+    fn is_local_only(&self) -> bool {
+        matches!(
+            self.local_only
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1" | "true" | "yes")
+        )
+    }
+}
+
+pub async fn list_integrations(
+    State(state): State<AppState>,
+    Query(q): Query<LocalOnlyQuery>,
+) -> ApiResult<Value> {
+    let mut items = state
         .integrations
         .list()
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -3696,10 +3720,62 @@ pub async fn list_integrations(State(state): State<AppState>) -> ApiResult<Value
         .iter()
         .filter_map(|i| state.integrations.get_login_session(&i.id))
         .collect();
+    let peer_integrations = if q.is_local_only() {
+        Vec::new()
+    } else {
+        crate::peer_federation::federated_list_integrations(&state).await
+    };
+    // On a client-only core (e.g. mobile/thin client), surface connected remote-node integrations
+    // directly whenever no local integrations are connected (SQLite seeds disconnected provider
+    // stubs by default, so checking `items.is_empty()` alone would never trigger).
+    let has_local_connected = items
+        .iter()
+        .any(|i| i.status == metrodeck_protocol::IntegrationStatus::Connected);
+    if state.config.client_only && !has_local_connected && !peer_integrations.is_empty() {
+        let mut promoted: Vec<metrodeck_protocol::ProviderIntegration> = Vec::new();
+        for peer_block in &peer_integrations {
+            let infra_id = peer_block
+                .get("infra_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let infra_name = peer_block
+                .get("infra_name")
+                .and_then(Value::as_str)
+                .unwrap_or(infra_id);
+            if let Some(arr) = peer_block.get("integrations").and_then(Value::as_array) {
+                for raw in arr {
+                    if let Ok(mut intg) =
+                        serde_json::from_value::<metrodeck_protocol::ProviderIntegration>(
+                            raw.clone(),
+                        )
+                    {
+                        if intg.status == metrodeck_protocol::IntegrationStatus::Connected {
+                            intg.metadata
+                                .insert("infra_id".into(), infra_id.to_string());
+                            intg.metadata
+                                .insert("infra_name".into(), infra_name.to_string());
+                            intg.metadata.insert("read_only_peer".into(), "true".into());
+                            promoted.push(intg);
+                        }
+                    }
+                }
+            }
+        }
+        if !promoted.is_empty() {
+            // Replace disconnected local stubs whose provider is now backed by a connected peer.
+            items.retain(|local| {
+                local.status == metrodeck_protocol::IntegrationStatus::Connected
+                    || !promoted.iter().any(|p| p.provider == local.provider)
+            });
+            items.extend(promoted);
+        }
+    }
     Ok(Json(json!({
         "integrations": items,
+        "peer_integrations": peer_integrations,
         "active_logins": active_logins,
         "isolated_from_host_user": true,
+        "client_only": state.config.client_only,
     })))
 }
 
@@ -3929,17 +4005,33 @@ pub async fn delete_mcp_integration(
 // Session Limits (Subscriptions) & Unified API Spend Bar
 // -----------------------------------------------------------------------------
 
-pub async fn get_usage_summary(State(state): State<AppState>) -> ApiResult<Value> {
-    let summary = crate::usage::build_usage_summary_live(&state, false)
+pub async fn get_usage_summary(
+    State(state): State<AppState>,
+    Query(q): Query<LocalOnlyQuery>,
+) -> ApiResult<Value> {
+    let local = crate::usage::build_usage_summary_live(&state, false)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let summary = if q.is_local_only() {
+        local
+    } else {
+        crate::peer_federation::federated_merge_usage_summary(&state, local).await
+    };
     Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
 }
 
-pub async fn refresh_usage_summary(State(state): State<AppState>) -> ApiResult<Value> {
-    let summary = crate::usage::build_usage_summary_live(&state, true)
+pub async fn refresh_usage_summary(
+    State(state): State<AppState>,
+    Query(q): Query<LocalOnlyQuery>,
+) -> ApiResult<Value> {
+    let local = crate::usage::build_usage_summary_live(&state, true)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let summary = if q.is_local_only() {
+        local
+    } else {
+        crate::peer_federation::federated_merge_usage_summary(&state, local).await
+    };
     Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
 }
 

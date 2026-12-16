@@ -31,6 +31,7 @@ import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { loadDeviceSession } from '@/services/driveSync';
 import { isLocalhostUrl } from '@/services/endpointRace';
 import { resolveAuthTokenForServerSwitch } from '@/utils/serverUrl';
+import { shouldAutoManageCoreDaemon } from '@/utils/localCorePolicy';
 
 type ChecklistSectionId = 'daemon' | 'sync' | 'providers' | 'hosting';
 
@@ -135,6 +136,14 @@ watch(
 // Concise live summaries shown on each collapsed checklist row
 const daemonSummary = computed(() => {
   const url = settings.serverUrl || 'No endpoint configured';
+  if (autoManagedCore) {
+    const modeLabel =
+      isAndroid || app.daemonClientOnly
+        ? 'Client-only · Sessions run on remote machines'
+        : 'Managed locally';
+    if (healthResult.value?.ok) return `${modeLabel} · ${healthResult.value.detail}`;
+    return daemonReady.value ? `${modeLabel} · ${url}` : `Starting local core · ${url}`;
+  }
   if (healthResult.value?.ok) return `${healthResult.value.detail} · ${url}`;
   return daemonReady.value ? url : `Not connected · ${url}`;
 });
@@ -201,14 +210,17 @@ const hostingSummary = computed(() => {
 
 // Section 1: Core Daemon Connection & Supervisor
 const isAndroid = isAndroidNativeApp();
-const daemonUrlInput = ref(
-  isAndroid && isLocalhostUrl(settings.serverUrl) ? '' : settings.serverUrl
-);
+const autoManagedCore = shouldAutoManageCoreDaemon({
+  isTauri: isTauriRuntime(),
+  isAndroid,
+});
+const showCustomCoreUrl = ref(!autoManagedCore);
+const daemonUrlInput = ref(settings.serverUrl);
 const authTokenInput = ref(settings.authToken);
 watch(
   () => settings.serverUrl,
   (nextUrl) => {
-    daemonUrlInput.value = isAndroid && isLocalhostUrl(nextUrl) ? '' : nextUrl;
+    daemonUrlInput.value = nextUrl;
   }
 );
 watch(
@@ -345,6 +357,13 @@ async function testDaemonConnection() {
   const previousToken = settings.authToken;
   settings.setServerUrl(daemonUrlInput.value);
   daemonUrlInput.value = settings.serverUrl;
+  if (typeof localStorage !== 'undefined') {
+    if (!isLocalhostUrl(settings.serverUrl)) {
+      localStorage.setItem('mdt_allow_remote_core_override', '1');
+    } else {
+      localStorage.removeItem('mdt_allow_remote_core_override');
+    }
+  }
 
   const targetDev = loadDeviceSession(settings.serverUrl);
   const usableTargetDevToken =
@@ -1141,8 +1160,16 @@ onMounted(() => {
 
           <span class="check-card__info">
             <span class="check-card__title-row">
-              <strong class="check-card__title">Core Daemon</strong>
-              <span class="check-card__tag">Required</span>
+              <strong class="check-card__title">
+                {{
+                  autoManagedCore
+                    ? isAndroid || app.daemonClientOnly
+                      ? 'Embedded Mobile Core'
+                      : 'Built-in Local Core'
+                    : 'Core Daemon'
+                }}
+              </strong>
+              <span class="check-card__tag">{{ autoManagedCore ? 'Automatic' : 'Required' }}</span>
             </span>
             <span class="check-card__summary mono">{{ daemonSummary }}</span>
           </span>
@@ -1170,7 +1197,29 @@ onMounted(() => {
         </button>
 
         <div v-if="isExpanded('daemon')" class="check-card__body">
-          <div class="ae-grid-2">
+          <div v-if="autoManagedCore" class="subform-box stack-sm">
+            <div class="inline-row" style="justify-content: space-between; align-items: center">
+              <span style="font-size: 13px; color: var(--ae-text-secondary)">
+                <template v-if="isAndroid || app.daemonClientOnly">
+                  MetroDeck runs an embedded client-only Core on this device. Your sessions execute
+                  on your desktop or remote infra machines and stay synced through your account.
+                </template>
+                <template v-else>
+                  MetroDeck runs its Core daemon locally on this machine automatically. Add remote
+                  servers or other computers under Hosting &amp; Machines to run agents there.
+                </template>
+              </span>
+              <button
+                type="button"
+                class="ae-btn ae-btn--ghost ae-btn--sm"
+                @click="showCustomCoreUrl = !showCustomCoreUrl"
+              >
+                {{ showCustomCoreUrl ? 'Hide custom URL' : 'Advanced: Custom URL' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="showCustomCoreUrl" class="ae-grid-2">
             <div class="ae-field">
               <label class="ae-label">Daemon URL</label>
               <input

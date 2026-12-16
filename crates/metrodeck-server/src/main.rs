@@ -91,6 +91,10 @@ struct Args {
     /// their side.
     #[arg(long, env = "METRODECK_ALLOW_PROVIDER_TELEMETRY")]
     allow_provider_telemetry: bool,
+    /// Run in client-only mode: owns local account state, cloud sync, durable outbox, and peer
+    /// federation, but refuses local agent spawning and skips local tmux/ACP recovery loops.
+    #[arg(long, env = "METRODECK_CLIENT_ONLY")]
+    client_only: bool,
 }
 
 /// Non-blocking `axum::serve::Listener` terminating TLS 1.3 with hybrid PQ (`X25519MLKEM768`)
@@ -281,6 +285,12 @@ async fn main() -> anyhow::Result<()> {
     if let Some(key) = args.tls_key {
         config.tls_key_path = Some(key);
     }
+    if args.client_only {
+        config.client_only = true;
+    }
+    if config.client_only {
+        config.enable_local_agent_exec = false;
+    }
     if config.tls_cert_path.is_some() != config.tls_key_path.is_some() {
         anyhow::bail!("Both --tls-cert and --tls-key must be provided together to enable native PQ TLS 1.3");
     }
@@ -342,8 +352,11 @@ async fn main() -> anyhow::Result<()> {
     // resolve which Infra this machine is. Idempotent, and a no-op when that cannot be
     // determined unambiguously.
     metrodeck_server::self_host::backfill_local_default_sessions(&state);
-    metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
-    metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
+    if !state.config.client_only {
+        metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
+        metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
+    }
+    metrodeck_server::peer_federation::spawn_peer_event_relay(state.clone());
     metrodeck_server::queue_supervisor::spawn_prompt_queue_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());

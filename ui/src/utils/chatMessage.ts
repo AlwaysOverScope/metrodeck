@@ -37,13 +37,18 @@ export interface ChatFeedItem<InterruptKindT extends string = string, SpecialT =
    */
   unconfirmed?: boolean;
   /**
-   * A prompt still on its way: `'sending'` before the daemon acks the command carrying it,
-   * `'sent'` once it has but before the agent echoes it back.
-   *
-   * Without this an in-flight prompt looked exactly like a delivered one, so the wait after it
-   * read as the app having stalled rather than as the send still happening.
+   * Honest live delivery stage of a prompt before the durable transcript copy arrives:
+   * - `'queued_offline'`: saved durably in local outbox while offline; will auto-send on reconnect.
+   * - `'sending'`: in flight to the daemon.
+   * - `'verifying'`: mid-flight network interruption; verifying idempotent delivery on reconnect.
+   * - `'sent'`: daemon acked it; waiting for the agent (tmux/ACP) to echo it into the transcript.
+   * - `'failed'`: daemon rejected it or outbox delivery failed (Retry/Dismiss offered).
    */
-  sendStatus?: 'sending' | 'sent';
+  sendStatus?: 'queued_offline' | 'sending' | 'verifying' | 'sent' | 'failed';
+  /** Optional failure reason when `sendStatus === 'failed'`. */
+  sendError?: string;
+  /** Durable outbox `command_id` backing this pending bubble (for Retry / Dismiss). */
+  pendingCommandId?: string;
   /**
    * The "new messages" divider. Rendered rather than stored: the Work view splices it into a
    * copy of the feed so the real item count keeps driving the unseen pill and the empty state.
