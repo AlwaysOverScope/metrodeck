@@ -1167,15 +1167,16 @@ onMounted(async () => {
     })();
   });
 
-  // Recover from Android WebView localStorage eviction using IndexedDB auth + connection backup
-  // BEFORE locking onto `<MobileConnectView />` so subway-tunnel cold starts stay signed in.
+  // On native Tauri Android, the in-process Embedded Mobile Core starts automatically on loopback,
+  // eliminating the legacy "choose your Core Daemon" setup wall (MobileConnectView). Still restore
+  // any IndexedDB auth/connection backup first so subway cold starts retain active sessions.
   if (recoveringMobileSession.value) {
     try {
       const [connBackup, restoredCloud] = await Promise.all([
         durableStorage.loadMobileConnectionBackup().catch(() => null),
         hydrateAuthSessionsFromDurableStorage().catch(() => null),
       ]);
-      if (connBackup?.setupComplete || restoredCloud) {
+      if (connBackup?.setupComplete || restoredCloud || isTauriShell()) {
         if (connBackup?.serverUrl) {
           settings.setServerUrl(connBackup.serverUrl);
         }

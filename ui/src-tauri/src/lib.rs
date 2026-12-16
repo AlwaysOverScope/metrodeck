@@ -1,5 +1,6 @@
 mod bitwarden_sm;
 mod daemon_supervisor;
+mod embedded_core;
 mod desktop_export;
 mod desktop_notify;
 mod desktop_oauth;
@@ -194,6 +195,16 @@ pub fn run() {
                 .build(),
         )
         .setup(|_app| {
+            #[cfg(mobile)]
+            {
+                use tauri::Manager;
+                let data_dir = _app
+                    .path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir().join("metrodeck-mobile-core"));
+                embedded_core::spawn_startup_embedded_core(data_dir);
+            }
+            #[cfg(not(mobile))]
             daemon_supervisor::spawn_startup_auto_ensure();
             #[cfg(desktop)]
             {
@@ -217,6 +228,9 @@ pub fn run() {
             daemon_supervisor::set_daemon_host_mode,
             daemon_supervisor::stop_local_daemon,
             daemon_supervisor::open_daemon_logs,
+            embedded_core::get_embedded_core_status,
+            embedded_core::ensure_embedded_core,
+            embedded_core::set_embedded_core_auth_token,
             desktop_oauth::open_external_url,
             desktop_oauth::open_editor_uri,
             desktop_notify::send_desktop_notification,

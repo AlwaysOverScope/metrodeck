@@ -36,7 +36,7 @@ use metrodeck_protocol::{
     SessionExecutionTarget, SyncRequest, SyncResponse, TaskPriority,
 };
 use metrodeck_server::recovery::{
-    apply_session_state_to_manifest, manifest_disk_write_count, update_manifest_if_dirty_async,
+    apply_session_state_to_manifest, update_manifest_if_dirty_async,
 };
 use metrodeck_server::tmux::{subagent_jsonl_disk_read_count, tmux_ws_ping_interval};
 use metrodeck_server::usage::usage_log_disk_read_count;
@@ -86,8 +86,15 @@ impl Drop for TempWorkspace {
 }
 
 async fn spawn_daemon(state: AppState) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
+    spawn_daemon_on("127.0.0.1:0", state).await
+}
+
+async fn spawn_daemon_on(
+    bind: &str,
+    state: AppState,
+) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
     let app = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind daemon");
+    let listener = TcpListener::bind(bind).await.expect("bind daemon");
     let addr = listener.local_addr().expect("daemon addr");
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -115,7 +122,11 @@ struct ChaosTcpProxy {
 
 impl ChaosTcpProxy {
     async fn start(upstream: SocketAddr) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        Self::start_on("127.0.0.1:0", upstream).await
+    }
+
+    async fn start_on(bind: &str, upstream: SocketAddr) -> Self {
+        let listener = TcpListener::bind(bind).await.expect("bind proxy");
         let addr = listener.local_addr().expect("proxy addr");
         let controls = Arc::new(ChaosControls::default());
         let ctl = Arc::clone(&controls);
@@ -1336,7 +1347,7 @@ async fn responsiveness_sla_scorecard_under_heavy_realistic_homelab_load() {
     );
 
     // --- Benchmark D: Concurrent Storm (/healthz + /sync + SSE + /usage + /transcript + manifest) ---
-    let manifest_writes_before_storm = manifest_disk_write_count();
+    let storm_manifest_write_counter = Arc::new(AtomicU64::new(0));
     let storm_stop = Arc::new(AtomicBool::new(false));
 
     // Background load: continuous SQLite event appends + steady-state manifest checks + heavy HTTP reads.
@@ -1358,10 +1369,11 @@ async fn responsiveness_sla_scorecard_under_heavy_realistic_homelab_load() {
 
     let state_manifest = state.clone();
     let stop_m = Arc::clone(&storm_stop);
+    let manifest_writes_m = Arc::clone(&storm_manifest_write_counter);
     let manifest_task = tokio::spawn(async move {
         while !stop_m.load(Ordering::Relaxed) {
             let specs_c = manifest_specs.clone();
-            let _ = update_manifest_if_dirty_async(&state_manifest, move |m| {
+            let wrote = update_manifest_if_dirty_async(&state_manifest, move |m| {
                 let mut d = false;
                 for s in &specs_c {
                     d |= apply_session_state_to_manifest(
@@ -1379,6 +1391,9 @@ async fn responsiveness_sla_scorecard_under_heavy_realistic_homelab_load() {
                 d
             })
             .await;
+            if wrote {
+                manifest_writes_m.fetch_add(1, Ordering::Relaxed);
+            }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     });
@@ -1478,7 +1493,7 @@ async fn responsiveness_sla_scorecard_under_heavy_realistic_homelab_load() {
     let hz_stats = LatencyStats::from_samples(&healthz_samples);
     let sync_stats = LatencyStats::from_samples(&sync_samples);
     let sse_stats = LatencyStats::from_samples(&sse_samples);
-    let storm_manifest_writes = manifest_disk_write_count() - manifest_writes_before_storm;
+    let storm_manifest_writes = storm_manifest_write_counter.load(Ordering::Relaxed);
 
     println!("\n================ METRODECK RESPONSIVENESS SLA SCORECARD ================");
     println!(
@@ -1544,4 +1559,486 @@ async fn responsiveness_sla_scorecard_under_heavy_realistic_homelab_load() {
     );
 
     daemon_task.abort();
+}
+
+// -----------------------------------------------------------------------------
+// PROOF 7: 2-Daemon Unified Local Core (Client-Only Core <-> Homelab Compute Node)
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_client_only_core_relays_peer_sse_and_rejects_local_spawn() {
+    let ws_client = TempWorkspace::new("fed-client-only");
+    let ws_homelab = TempWorkspace::new("fed-homelab");
+
+    let mut client_cfg = ws_client.config();
+    client_cfg.client_only = true;
+    let client_store = Store::open(&client_cfg.db_path).expect("open client store");
+    let client_state = AppState::new(client_cfg, client_store);
+
+    let mut homelab_cfg = ws_homelab.config();
+    homelab_cfg.enable_local_agent_exec = true;
+    let homelab_store = Store::open(&homelab_cfg.db_path).expect("open homelab store");
+    let homelab_state = AppState::new(homelab_cfg, homelab_store);
+
+    let (_client_addr, client_url, client_task) = spawn_daemon(client_state.clone()).await;
+    let (_homelab_addr, homelab_url, homelab_task) =
+        spawn_daemon_on("127.0.0.2:0", homelab_state.clone()).await;
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // 1. /healthz exposes client_only & can_host_local_sessions flags accurately
+    let hz_client: Value = http
+        .get(format!("{client_url}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hz_client["client_only"], json!(true));
+    assert_eq!(hz_client["can_host_local_sessions"], json!(false));
+
+    let hz_homelab: Value = http
+        .get(format!("{homelab_url}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hz_homelab["client_only"], json!(false));
+    assert_eq!(hz_homelab["can_host_local_sessions"], json!(true));
+
+    // 2. Register Homelab as a managed peer infra on the Client-Only Core
+    let connect_resp: Value = http
+        .post(format!("{client_url}/api/v1/infras/connect"))
+        .json(&json!({
+            "name": "Homelab-Compute",
+            "endpoint": homelab_url,
+            "mode": "control_plane"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let homelab_infra_id = connect_resp["infra"]["id"]
+        .as_str()
+        .expect("connected homelab infra id")
+        .to_string();
+
+    // Start the Client-Only Core's upstream peer SSE relay
+    let relay_task = metrodeck_server::peer_federation::spawn_peer_event_relay(client_state.clone());
+
+    // 3. Seed a project on Client-Only Core and verify LOCAL spawn is refused
+    let proj_sync: SyncResponse = http
+        .post(format!("{client_url}/api/v1/sync"))
+        .json(&SyncRequest {
+            client_id: "mobile-client".into(),
+            after_seq: 0,
+            limit: 50,
+            commands: vec![mk_create_project_cmd(
+                "cmd-client-only-proj",
+                "mobile-client",
+                "FederatedProj",
+            )],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(proj_sync.acks[0].ok);
+    let project_id = client_state.store.list_projects().unwrap()[0].id.clone();
+
+    let local_spawn_sync: SyncResponse = http
+        .post(format!("{client_url}/api/v1/sync"))
+        .json(&SyncRequest {
+            client_id: "mobile-client".into(),
+            after_seq: proj_sync.latest_seq,
+            limit: 50,
+            commands: vec![ClientCommand {
+                command_id: "cmd-local-spawn-refused".into(),
+                client_id: "mobile-client".into(),
+                queued_at: Utc::now(),
+                action: CommandAction::SpawnAgent(metrodeck_protocol::SpawnAgentRequest {
+                    project_id: Some(project_id.clone()),
+                    name: "ShouldFailLocal".into(),
+                    runtime: AgentRuntime::Claude,
+                    role: "worker".into(),
+                    host_id: None,
+                    infra_id: None,
+                    sandbox_id: None,
+                    integration_id: None,
+                    mcp_ids: vec![],
+                    workspace_seed: None,
+                    initial_prompt: None,
+                    yolo: false,
+                    permission_mode: None,
+                    execution_target: SessionExecutionTarget::Native,
+                    execution_distro: None,
+                    model: None,
+                    effort: None,
+                    transport: Default::default(),
+                    worktree_mode: Default::default(),
+                    worktree_branch: None,
+                    shared_worktree_agent_id: None,
+                }),
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !local_spawn_sync.acks[0].ok,
+        "client-only core must refuse local session spawn"
+    );
+    let err_msg = local_spawn_sync.acks[0].error.clone().unwrap_or_default();
+    assert!(
+        err_msg.to_lowercase().contains("client-only"),
+        "expected client-only refusal message, got: {err_msg}"
+    );
+
+    // 4. Open BOTH a normal SSE stream (for UI) and a `?local_only=1` SSE stream (for peer loop guard)
+    let start_seq = client_state.store.latest_seq().unwrap();
+    let mut ui_sse = http
+        .get(format!("{client_url}/api/v1/events/stream?after_seq={start_seq}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ui_sse.status(), reqwest::StatusCode::OK);
+
+    // Wait deterministically for the peer relay's first discovery pass (never flaky under heavy CI CPU load)
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ready_deadline {
+        if !metrodeck_server::peer_federation::discover_peer_daemons(&client_state)
+            .await
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Emit an agent status/transcript event on Homelab
+    let marker = format!("homelab-relayed-{}", uuid::Uuid::now_v7());
+    homelab_state
+        .store
+        .append_event(
+            "agent.transcript_updated",
+            Some("ag-homelab-1".to_string()),
+            Some(project_id.clone()),
+            json!({ "marker": marker, "status": "working" }),
+        )
+        .unwrap();
+
+    // UI SSE on Client-Only Core must receive the relayed event stamped with `_relayed_from_infra_id`
+    let mut ui_buf = String::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !ui_buf.contains(&marker) {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(250), ui_sse.chunk()).await
+        {
+            ui_buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    assert!(
+        ui_buf.contains(&marker) && ui_buf.contains(&homelab_infra_id),
+        "client-only core failed to relay Homelab SSE event with _relayed_from_infra_id: {ui_buf}\npeers={:?}\nclient_events={:?}\nhomelab_events={:?}",
+        metrodeck_server::peer_federation::discover_peer_daemons(&client_state).await,
+        client_state.store.list_events_after(0, 50).unwrap().0,
+        homelab_state.store.list_events_after(0, 50).unwrap().0,
+    );
+
+    // Verify `?local_only=1` replay filters out relayed events (loop prevention!)
+    let mut local_only_sse = http
+        .get(format!(
+            "{client_url}/api/v1/events/stream?after_seq={start_seq}&local_only=1"
+        ))
+        .send()
+        .await
+        .unwrap();
+    let mut lo_buf = String::new();
+    let lo_deadline = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < lo_deadline {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(Duration::from_millis(120), local_only_sse.chunk()).await
+        {
+            lo_buf.push_str(&String::from_utf8_lossy(&chunk));
+        } else {
+            break;
+        }
+    }
+    assert!(
+        !lo_buf.contains(&marker),
+        "?local_only=1 stream must NEVER re-emit relayed peer events (loop guard): {lo_buf}"
+    );
+
+    // 5. Federated Integrations: seed a connected provider on Homelab and read it via Client-Only Core
+    let now_int = Utc::now();
+    homelab_state
+        .store
+        .upsert_provider_integration(ProviderIntegration {
+            id: "int-homelab-claude".into(),
+            provider: AiProviderKind::Anthropic,
+            name: "Claude (Homelab)".into(),
+            auth_method: IntegrationAuthMethod::CliOAuth,
+            status: IntegrationStatus::Connected,
+            is_default: true,
+            account_label: Some("Homelab Pro".into()),
+            credential_hint: None,
+            cli_binary: Some("/usr/local/bin/claude".into()),
+            default_model: None,
+            isolate_from_host_user: true,
+            supported_runtimes: vec![AgentRuntime::Claude],
+            last_verified_at: Some(now_int),
+            last_error: None,
+            metadata: Default::default(),
+            created_at: now_int,
+            updated_at: now_int,
+        })
+        .unwrap();
+
+    let fed_ints: Value = http
+        .get(format!("{client_url}/api/v1/integrations"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fed_ints["client_only"], json!(true));
+    let peer_ints = fed_ints["peer_integrations"]
+        .as_array()
+        .expect("peer_integrations array");
+    assert!(
+        peer_ints.iter().any(|group| {
+            group["infra_id"] == json!(homelab_infra_id)
+                && group["integrations"]
+                    .as_array()
+                    .map(|ints| ints.iter().any(|i| i["id"] == json!("int-homelab-claude")))
+                    .unwrap_or(false)
+        }),
+        "client-only core should surface Homelab's connected integrations: {fed_ints}"
+    );
+    assert!(
+        fed_ints["integrations"]
+            .as_array()
+            .map(|ints| ints.iter().any(|i| {
+                i["id"] == json!("int-homelab-claude")
+                    && i["metadata"]["read_only_peer"] == json!("true")
+                    && i["metadata"]["infra_id"] == json!(homelab_infra_id)
+            }))
+            .unwrap_or(false),
+        "client-only core should promote connected peer integrations directly into integrations[]: {fed_ints}"
+    );
+
+    relay_task.abort();
+    client_task.abort();
+    homelab_task.abort();
+}
+
+// -----------------------------------------------------------------------------
+// PROOF 8: Federated Subway Blackout (Local Core Stays <25ms Online, Queues & Drains)
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_subway_blackout_queues_prompt_and_flushes_on_peer_recovery() {
+    let ws_local = TempWorkspace::new("fed-subway-local");
+    let ws_homelab = TempWorkspace::new("fed-subway-homelab");
+
+    let mut local_cfg = ws_local.config();
+    local_cfg.client_only = true;
+    let local_store = Store::open(&local_cfg.db_path).expect("open local store");
+    let local_state = AppState::new(local_cfg, local_store);
+    let homelab_state = ws_homelab.state();
+
+    let (_local_addr, local_url, local_task) = spawn_daemon(local_state.clone()).await;
+    let (homelab_addr, _homelab_url, homelab_task) =
+        spawn_daemon_on("127.0.0.2:0", homelab_state.clone()).await;
+
+    // Put ChaosTcpProxy BETWEEN Local Core and Homelab (bound on 127.0.0.2 so peer federation treats it as a remote peer)!
+    let peer_proxy = ChaosTcpProxy::start_on("127.0.0.2:0", homelab_addr).await;
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Register Homelab behind the chaos proxy
+    let connect_resp: Value = http
+        .post(format!("{local_url}/api/v1/infras/connect"))
+        .json(&json!({
+            "name": "Homelab-Behind-Subway",
+            "endpoint": peer_proxy.base_url(),
+            "mode": "control_plane"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let homelab_infra_id = connect_resp["infra"]["id"]
+        .as_str()
+        .expect("homelab infra id")
+        .to_string();
+
+    // Seed an agent session on Homelab and warm the peer route cache via GET /api/v1/agents
+    let proj_resp: SyncResponse = http
+        .post(format!("{}/api/v1/sync", peer_proxy.base_url()))
+        .json(&SyncRequest {
+            client_id: "homelab-seed".into(),
+            after_seq: 0,
+            limit: 50,
+            commands: vec![mk_create_project_cmd(
+                "cmd-fed-subway-proj",
+                "homelab-seed",
+                "FedSubway",
+            )],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(proj_resp.acks[0].ok);
+    let homelab_proj_id = homelab_state.store.list_projects().unwrap()[0].id.clone();
+
+    let remote_agent_id = "ag-fed-subway-1".to_string();
+    let mut remote_agent =
+        make_agent_spec(&remote_agent_id, AgentRuntime::Claude, None, None);
+    remote_agent.project_id = Some(homelab_proj_id);
+    homelab_state.store.upsert_agent_session(remote_agent).unwrap();
+
+    // Warm the federated session route table on Local Core before entering the subway blackout
+    let agents_list: Value = http
+        .get(format!("{local_url}/api/v1/agents"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        agents_list["agents"]
+            .as_array()
+            .map(|arr| arr.iter().any(|a| a["entity_id"] == json!(remote_agent_id)))
+            .unwrap_or(false),
+        "federated GET /api/v1/agents should discover Homelab's session before blackout: {agents_list}"
+    );
+
+    let relay_task = metrodeck_server::peer_federation::spawn_peer_event_relay(local_state.clone());
+
+    // Enter subway blackout between Local Core and Homelab (severing active sockets too)!
+    peer_proxy.set_blackout(true);
+    peer_proxy.guillotine_active_connections();
+
+    // 1. Local Core itself MUST remain ultra-fast (<50ms) even while Homelab is totally blacked out!
+    let t_hz = Instant::now();
+    let hz = http.get(format!("{local_url}/healthz")).send().await.unwrap();
+    assert_eq!(hz.status(), reqwest::StatusCode::OK);
+    let hz_ms = t_hz.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        hz_ms < 50.0,
+        "local core /healthz must stay instant during remote peer blackout, got {hz_ms:.1}ms"
+    );
+
+    // 2. Send a prompt to the remote Homelab agent DURING blackout -> queued safely in `waiting_for_infra`!
+    let prompt_text = "run cargo test when homelab returns";
+    let send_sync: SyncResponse = http
+        .post(format!("{local_url}/api/v1/sync"))
+        .json(&SyncRequest {
+            client_id: "phone-ui".into(),
+            after_seq: local_state.store.latest_seq().unwrap(),
+            limit: 50,
+            commands: vec![ClientCommand {
+                command_id: "cmd-fed-blackout-prompt-1".into(),
+                client_id: "phone-ui".into(),
+                queued_at: Utc::now(),
+                action: CommandAction::PromptAgent {
+                    agent_id: remote_agent_id.clone(),
+                    request: metrodeck_protocol::PromptAgentRequest {
+                        prompt: prompt_text.into(),
+                        source: Some("mobile".into()),
+                        metadata: Default::default(),
+                    },
+                },
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        send_sync.acks[0].ok,
+        "sending prompt to offline peer must queue cleanly instead of failing: {:?}",
+        send_sync.acks[0]
+    );
+    let waiting_count = local_state
+        .store
+        .list_agent_prompt_queue(&remote_agent_id)
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.get("waiting_for_infra").and_then(|x| x.as_str()) == Some(&homelab_infra_id))
+        .count();
+    assert_eq!(
+        waiting_count, 1,
+        "prompt should be durably queued with waiting_for_infra={homelab_infra_id}"
+    );
+
+    // 3. Exit subway tunnel (lift blackout) -> peer SSE relay reconnects and auto-flushes to Homelab!
+    peer_proxy.set_blackout(false);
+    let drain_deadline = Instant::now() + Duration::from_secs(8);
+    let mut drained = false;
+    while Instant::now() < drain_deadline {
+        let remaining = local_state
+            .store
+            .list_agent_prompt_queue(&remote_agent_id)
+            .unwrap()
+            .into_iter()
+            .filter(|v| {
+                v.get("waiting_for_infra").and_then(|x| x.as_str()) == Some(&homelab_infra_id)
+            })
+            .count();
+        if remaining == 0 {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        drained,
+        "waiting_for_infra prompt did not auto-flush to Homelab after blackout recovery"
+    );
+
+    // Confirm Homelab actually received the prompt (recorded in its events or prompt queue)
+    let (homelab_events, _, _) = homelab_state.store.list_events_after(0, 100).unwrap();
+    assert!(
+        homelab_events
+            .iter()
+            .any(|e| e.payload.to_string().contains(prompt_text))
+            || !homelab_state
+                .store
+                .list_agent_prompt_queue(&remote_agent_id)
+                .unwrap()
+                .is_empty(),
+        "Homelab should have received the auto-flushed prompt after recovery"
+    );
+
+    relay_task.abort();
+    local_task.abort();
+    homelab_task.abort();
 }

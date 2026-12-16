@@ -97,6 +97,17 @@ pub async fn batch_sync(
 pub struct StreamQuery {
     #[serde(default)]
     pub after_seq: Option<i64>,
+    /// When `true` or `1` (used by peer SSE relay subscribers), omit events that were already
+    /// relayed from another peer daemon so peer-to-peer relays can never form a feedback loop.
+    #[serde(default)]
+    pub local_only: Option<String>,
+}
+
+fn is_truthy_query_flag(v: Option<&str>) -> bool {
+    matches!(
+        v.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes")
+    )
 }
 
 /// Resumable Server-Sent Events stream with `Last-Event-ID` support.
@@ -114,6 +125,7 @@ pub async fn event_stream(
         .and_then(|s| s.trim().parse::<i64>().ok());
 
     let start_after = query.after_seq.or(header_cursor).unwrap_or(0);
+    let local_only = is_truthy_query_flag(query.local_only.as_deref());
 
     // Subscribe BEFORE reading backlog so zero events are lost during the handoff.
     let rx = state.store.subscribe_events();
@@ -123,7 +135,15 @@ pub async fn event_stream(
         .unwrap_or_default();
 
     let last_replayed = raw_backlog.last().map(|e| e.seq).unwrap_or(start_after);
-    let backlog = coalesce_catchup_events(raw_backlog);
+    let filtered_backlog: Vec<ServerEvent> = if local_only {
+        raw_backlog
+            .into_iter()
+            .filter(|ev| ev.payload.get("_relayed_from_infra_id").is_none())
+            .collect()
+    } else {
+        raw_backlog
+    };
+    let backlog = coalesce_catchup_events(filtered_backlog);
 
     let replay_stream = stream::iter(backlog.into_iter().map(|ev| {
         let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
@@ -137,7 +157,10 @@ pub async fn event_stream(
 
     let live_stream = BroadcastStream::new(rx).filter_map(move |msg| {
         let out = match msg {
-            Ok(ev) if ev.seq > last_replayed => {
+            Ok(ev)
+                if ev.seq > last_replayed
+                    && (!local_only || ev.payload.get("_relayed_from_infra_id").is_none()) =>
+            {
                 let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                 Some(Ok::<Event, Infallible>(
                     Event::default()
