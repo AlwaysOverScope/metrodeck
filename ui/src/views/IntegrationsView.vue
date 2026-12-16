@@ -564,16 +564,20 @@ function defaultHostnameFor(p: AiProviderKind): string {
 }
 
 function accountDisplay(acc: ProviderIntegration): string {
-  if (acc.account_label && acc.account_label.trim()) return acc.account_label;
+  const peerSuffix =
+    acc.metadata?.read_only_peer === 'true' && acc.metadata?.infra_name
+      ? ` · via ${acc.metadata.infra_name}`
+      : '';
+  if (acc.account_label && acc.account_label.trim()) return `${acc.account_label}${peerSuffix}`;
   if (
     acc.credential_hint &&
     acc.credential_hint.trim() &&
     !/^oauth(\s*\(.*\))?$/i.test(acc.credential_hint.trim())
   ) {
-    return acc.credential_hint;
+    return `${acc.credential_hint}${peerSuffix}`;
   }
   if (acc.status === 'logging_in') return 'Signing in…';
-  return acc.name || acc.id;
+  return `${acc.name || acc.id}${peerSuffix}`;
 }
 
 /** Reuse an unused disconnected slot if one exists, otherwise create a fresh account profile. */
@@ -592,6 +596,14 @@ async function acquireAccountSlot(group: IntegrationGroup): Promise<ProviderInte
 }
 
 async function addAndLoginAccount(group: IntegrationGroup) {
+  if (app.daemonClientOnly) {
+    app.addToast(
+      'info',
+      'Read-only on mobile core',
+      'Sign in to AI providers on your desktop or homelab machine — connected providers sync here automatically.'
+    );
+    return;
+  }
   if (isAndroid.value && app.syncState === 'offline') {
     app.addToast(
       'warning',

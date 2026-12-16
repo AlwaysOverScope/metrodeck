@@ -98,7 +98,7 @@ function formatOrigin(origin?: string): string {
           <span class="mono meta-val">
             {{
               isAndroid && isLocalhostUrl(settings.serverUrl)
-                ? 'Google Drive Sync'
+                ? 'Embedded Mobile Core'
                 : settings.serverUrl.replace(/^https?:\/\//, '')
             }}
           </span>

@@ -115,6 +115,8 @@ export interface SetDaemonBackendArgs {
   auto_update?: boolean;
   custom_binary_path?: string;
   db_path?: string;
+  /** Pass `""` to clear any legacy remote server URL so Desktop supervises its own local core. */
+  remote_server_url?: string;
 }
 
 export async function getDaemonSupervisorStatus(): Promise<DaemonSupervisorStatus | null> {

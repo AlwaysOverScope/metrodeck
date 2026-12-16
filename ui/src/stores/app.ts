@@ -148,6 +148,7 @@ import {
   getPlatformInfo,
   isTauriRuntime,
   openEditorUri,
+  setDaemonBackend,
   setEmbeddedCoreAuthToken,
   type DesktopAppApplyResult,
   type DesktopAppUpdateStatus,
@@ -2197,6 +2198,11 @@ export const useAppStore = defineStore('app', () => {
         });
         if (binding.migratedRemoteUrl) {
           pendingMigratedRemoteUrl = binding.migratedRemoteUrl;
+          // Clear any legacy `remote_server_url` stored in daemon_supervisor.json so Desktop
+          // supervises and auto-starts its own local core (`127.0.0.1:8420`) cleanly on upgrade.
+          if (!isAndroid) {
+            void setDaemonBackend({ remote_server_url: '' }).catch(() => null);
+          }
         }
         if (binding.serverUrl && binding.serverUrl !== settings.serverUrl) {
           settings.setServerUrl(binding.serverUrl);

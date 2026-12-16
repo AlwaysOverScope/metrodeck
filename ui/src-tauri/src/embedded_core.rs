@@ -85,6 +85,7 @@ struct ResolvedPeer {
     infra_id: String,
     infra_name: String,
     base_url: String,
+    auth_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -266,6 +267,14 @@ impl EmbeddedCoreState {
                 .unwrap_or(&id)
                 .to_string();
             let urls = Self::peer_candidate_urls(&inf);
+            let peer_token = inf
+                .get("auth_token")
+                .or_else(|| inf.get("token"))
+                .or_else(|| inf.get("pairing_token"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             let http = self.http.clone();
             let self_id = self.instance_id.clone();
             futs.push(async move {
@@ -293,6 +302,7 @@ impl EmbeddedCoreState {
                             infra_id: id,
                             infra_name: name,
                             base_url: base,
+                            auth_token: peer_token,
                         });
                     }
                 }
@@ -323,7 +333,7 @@ impl EmbeddedCoreState {
     ) -> Result<Value, String> {
         let url = format!("{}{}", peer.base_url, path);
         let mut req = self.http.request(method, &url);
-        if let Some(tok) = token {
+        if let Some(tok) = token.or(peer.auth_token.as_deref()) {
             req = req.bearer_auth(tok);
         }
         if let Some(b) = body {
@@ -465,7 +475,10 @@ fn spawn_embedded_peer_relay(state: EmbeddedCoreState) {
                         peer.base_url
                     );
                     let mut req = stream_client.get(&url).header("accept", "text/event-stream");
-                    if let Some(tok) = st.current_auth_token(None) {
+                    if let Some(tok) = st
+                        .current_auth_token(None)
+                        .or_else(|| peer.auth_token.clone())
+                    {
                         req = req.bearer_auth(tok);
                     }
                     let Ok(mut resp) = req.send().await else {
@@ -606,12 +619,47 @@ async fn handle_overview(State(st): State<EmbeddedCoreState>) -> ApiRes {
     })))
 }
 
-async fn handle_list_projects(State(st): State<EmbeddedCoreState>) -> ApiRes {
-    let items = st
+async fn handle_list_projects(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let mut items = st
         .inner
         .lock()
         .map(|g| g.projects.clone())
         .unwrap_or_default();
+    let mut seen: HashSet<String> = items
+        .iter()
+        .filter_map(|p| p.get("id").and_then(Value::as_str).map(String::from))
+        .collect();
+    let tok = st.current_auth_token(Some(&headers));
+    let peers = st.discover_peers().await;
+    let futs = peers.into_iter().map(|peer| {
+        let st_c = st.clone();
+        let tok_c = tok.clone();
+        async move {
+            st_c.proxy_peer_json(
+                &peer,
+                reqwest::Method::GET,
+                "/api/v1/projects",
+                None,
+                tok_c.as_deref(),
+            )
+            .await
+        }
+    });
+    for res in futures_util::future::join_all(futs).await {
+        if let Ok(val) = res {
+            if let Some(arr) = val.get("projects").and_then(Value::as_array) {
+                for p in arr {
+                    let pid = p.get("id").and_then(Value::as_str).unwrap_or_default();
+                    if !pid.is_empty() && seen.insert(pid.to_string()) {
+                        items.push(p.clone());
+                    }
+                }
+            }
+        }
+    }
     Ok(Json(json!({ "projects": items })))
 }
 
@@ -659,8 +707,43 @@ async fn handle_delete_project(
     Ok(Json(json!({ "ok": true, "deleted": id, "seq": ev.seq })))
 }
 
-async fn handle_list_tasks(State(st): State<EmbeddedCoreState>) -> ApiRes {
-    let items = st.inner.lock().map(|g| g.tasks.clone()).unwrap_or_default();
+async fn handle_list_tasks(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let mut items = st.inner.lock().map(|g| g.tasks.clone()).unwrap_or_default();
+    let mut seen: HashSet<String> = items
+        .iter()
+        .filter_map(|t| t.get("id").and_then(Value::as_str).map(String::from))
+        .collect();
+    let tok = st.current_auth_token(Some(&headers));
+    let peers = st.discover_peers().await;
+    let futs = peers.into_iter().map(|peer| {
+        let st_c = st.clone();
+        let tok_c = tok.clone();
+        async move {
+            st_c.proxy_peer_json(
+                &peer,
+                reqwest::Method::GET,
+                "/api/v1/tasks",
+                None,
+                tok_c.as_deref(),
+            )
+            .await
+        }
+    });
+    for res in futures_util::future::join_all(futs).await {
+        if let Ok(val) = res {
+            if let Some(arr) = val.get("tasks").and_then(Value::as_array) {
+                for t in arr {
+                    let tid = t.get("id").and_then(Value::as_str).unwrap_or_default();
+                    if !tid.is_empty() && seen.insert(tid.to_string()) {
+                        items.push(t.clone());
+                    }
+                }
+            }
+        }
+    }
     Ok(Json(json!({ "tasks": items })))
 }
 
@@ -1040,9 +1123,9 @@ async fn handle_agent_tmux_ensure(
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("peer_base_url".into(), Value::String(peer.base_url));
-        obj.insert("peer_infra_id".into(), Value::String(peer.infra_id));
-        if let Some(t) = tok {
+        obj.insert("peer_base_url".into(), Value::String(peer.base_url.clone()));
+        obj.insert("peer_infra_id".into(), Value::String(peer.infra_id.clone()));
+        if let Some(t) = tok.or(peer.auth_token) {
             obj.insert("peer_auth_token".into(), Value::String(t));
         }
     }
@@ -1110,6 +1193,237 @@ async fn handle_agent_rename(
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(res))
+}
+
+async fn handle_update_agent_queue_item(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath((id, queue_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiRes {
+    let new_prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(prompt_text) = new_prompt {
+        let mut updated_local = false;
+        if let Ok(mut g) = st.inner.lock() {
+            if let Some(item) = g
+                .waiting_prompts
+                .iter_mut()
+                .find(|w| w.agent_id == id && w.id == queue_id)
+            {
+                item.prompt = prompt_text.to_string();
+                updated_local = true;
+                st.save_locked(&g);
+            }
+        }
+        if updated_local {
+            return Ok(Json(json!({ "ok": true, "id": queue_id, "prompt": prompt_text })));
+        }
+    }
+    let tok = st.current_auth_token(Some(&headers));
+    let Some(peer) = resolve_agent_peer(&st, &id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("agent '{id}' not found")));
+    };
+    let res = st
+        .proxy_peer_json(
+            &peer,
+            reqwest::Method::PATCH,
+            &format!("/api/v1/agents/{id}/queue/{queue_id}"),
+            Some(&body),
+            tok.as_deref(),
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
+async fn handle_delete_agent_queue_item(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath((id, queue_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let mut removed_local = false;
+    if let Ok(mut g) = st.inner.lock() {
+        let before = g.waiting_prompts.len();
+        g.waiting_prompts
+            .retain(|w| !(w.agent_id == id && w.id == queue_id));
+        if g.waiting_prompts.len() != before {
+            removed_local = true;
+            st.save_locked(&g);
+        }
+    }
+    if removed_local {
+        return Ok(Json(json!({ "ok": true, "deleted": queue_id })));
+    }
+    let tok = st.current_auth_token(Some(&headers));
+    let Some(peer) = resolve_agent_peer(&st, &id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("agent '{id}' not found")));
+    };
+    let res = st
+        .proxy_peer_json(
+            &peer,
+            reqwest::Method::DELETE,
+            &format!("/api/v1/agents/{id}/queue/{queue_id}"),
+            None,
+            tok.as_deref(),
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
+async fn handle_send_queued_prompt_now(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath((id, queue_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> ApiRes {
+    handle_agent_action_post(
+        &st,
+        &id,
+        &format!("/queue/{queue_id}/send_now"),
+        &headers,
+        None,
+    )
+    .await
+}
+
+async fn handle_upload_agent_attachment(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiRes {
+    handle_agent_action_post(&st, &id, "/attachments", &headers, Some(body)).await
+}
+
+async fn handle_get_agent_attachment(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath((agent_id, filename)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, [(axum::http::header::HeaderName, String); 1], Vec<u8>), (StatusCode, Json<Value>)> {
+    let tok = st.current_auth_token(Some(&headers));
+    let Some(peer) = resolve_agent_peer(&st, &agent_id).await else {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            format!("agent '{agent_id}' not found"),
+        ));
+    };
+    let url = format!("{}/api/v1/attachments/{agent_id}/{filename}", peer.base_url);
+    let mut req = st.http.get(&url);
+    if let Some(t) = tok.as_deref().or(peer.auth_token.as_deref()) {
+        req = req.bearer_auth(t);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("attachment proxy failed: {e}")))?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let ctype = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("attachment body read failed: {e}")))?
+        .to_vec();
+    Ok((status, [(axum::http::header::CONTENT_TYPE, ctype)], bytes))
+}
+
+async fn handle_list_clawtree_sessions(
+    State(st): State<EmbeddedCoreState>,
+    headers: HeaderMap,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let peers = st.discover_peers().await;
+    let mut out = Vec::new();
+    let futs = peers.into_iter().map(|peer| {
+        let st_c = st.clone();
+        let tok_c = tok.clone();
+        async move {
+            st_c.proxy_peer_json(
+                &peer,
+                reqwest::Method::GET,
+                "/api/v1/clawtree/sessions?local_only=true",
+                None,
+                tok_c.as_deref(),
+            )
+            .await
+        }
+    });
+    for res in futures_util::future::join_all(futs).await {
+        if let Ok(val) = res {
+            if let Some(arr) = val.get("sessions").and_then(Value::as_array) {
+                out.extend(arr.iter().cloned());
+            }
+        }
+    }
+    Ok(Json(json!({ "sessions": out })))
+}
+
+async fn handle_link_account(
+    State(st): State<EmbeddedCoreState>,
+    Json(body): Json<Value>,
+) -> ApiRes {
+    if let Some(id_tok) = body
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        st.set_auth_token(Some(id_tok.to_string()));
+    }
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("google")
+        .to_string();
+    let email = body
+        .get("email")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let display_name = body
+        .get("display_name")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let linked_entry = json!({
+        "id": format!("acct_{}", Uuid::now_v7().simple()),
+        "provider": provider,
+        "email": email,
+        "display_name": display_name,
+        "is_primary": true,
+    });
+    let profile = {
+        let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(obj) = g.account_profile.as_object_mut() {
+            if let Some(ref em) = email {
+                obj.insert("primary_email".into(), Value::String(em.clone()));
+            }
+            if let Some(ref dn) = display_name {
+                obj.insert("display_name".into(), Value::String(dn.clone()));
+            }
+            let arr = obj
+                .entry("linked_accounts".to_string())
+                .or_insert_with(|| json!([]));
+            if let Some(list) = arr.as_array_mut() {
+                let exists = list.iter().any(|a| {
+                    a.get("provider").and_then(Value::as_str) == Some(provider.as_str())
+                        && a.get("email").and_then(Value::as_str) == email.as_deref()
+                });
+                if !exists {
+                    list.push(linked_entry);
+                }
+            }
+        }
+        st.save_locked(&g);
+        g.account_profile.clone()
+    };
+    Ok(Json(json!({ "ok": true, "profile": profile })))
 }
 
 async fn handle_list_approvals(
@@ -1539,6 +1853,16 @@ pub fn build_embedded_router(state: EmbeddedCoreState) -> Router {
         .route("/api/v1/agents/{id}/transcript", get(handle_agent_transcript))
         .route("/api/v1/agents/{id}/background", get(handle_agent_background))
         .route("/api/v1/agents/{id}/queue", get(handle_agent_queue))
+        .route(
+            "/api/v1/agents/{id}/queue/{queue_id}",
+            patch(handle_update_agent_queue_item).delete(handle_delete_agent_queue_item),
+        )
+        .route(
+            "/api/v1/agents/{id}/queue/{queue_id}/send_now",
+            post(handle_send_queued_prompt_now),
+        )
+        .route("/api/v1/agents/{id}/attachments", post(handle_upload_agent_attachment))
+        .route("/api/v1/attachments/{agent_id}/{filename}", get(handle_get_agent_attachment))
         .route("/api/v1/agents/{id}/tmux/ensure", post(handle_agent_tmux_ensure))
         .route("/api/v1/agents/{id}/interrupt", post(handle_agent_interrupt))
         .route("/api/v1/agents/{id}/shutdown", post(handle_agent_shutdown))
@@ -1549,6 +1873,7 @@ pub fn build_embedded_router(state: EmbeddedCoreState) -> Router {
         .route("/api/v1/usage/summary", get(handle_usage_summary))
         .route("/api/v1/usage/refresh", post(handle_usage_summary))
         .route("/api/v1/account/profile", get(handle_get_profile).put(handle_put_profile))
+        .route("/api/v1/account/link", post(handle_link_account))
         .route("/api/v1/storage/status", get(|| async { Json(json!({ "config": { "backend": "client_cloud" } })) }))
         .route("/api/v1/entities", get(|| empty_list("entities")))
         .route("/api/v1/infra", get(|| empty_list("infra_nodes")))
@@ -1556,7 +1881,7 @@ pub fn build_embedded_router(state: EmbeddedCoreState) -> Router {
         .route("/api/v1/tools", get(|| empty_list("tools")))
         .route("/api/v1/permissions", get(|| empty_list("rules")))
         .route("/api/v1/notifications", get(|| empty_list("notifications")))
-        .route("/api/v1/clawtree/sessions", get(|| empty_list("sessions")))
+        .route("/api/v1/clawtree/sessions", get(handle_list_clawtree_sessions))
         .route("/api/v1/mcps", get(|| empty_list("mcps")))
         .route("/api/v1/extensions", get(|| async { Json(json!({ "installed": [], "catalog": [] })) }))
         .route("/api/v1/secrets/projects", get(|| async { Json(json!({ "secrets": [], "external_clis": [] })) }))

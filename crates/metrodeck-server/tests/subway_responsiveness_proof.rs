@@ -1830,6 +1830,17 @@ async fn federated_client_only_core_relays_peer_sse_and_rejects_local_spawn() {
         }),
         "client-only core should surface Homelab's connected integrations: {fed_ints}"
     );
+    assert!(
+        fed_ints["integrations"]
+            .as_array()
+            .map(|ints| ints.iter().any(|i| {
+                i["id"] == json!("int-homelab-claude")
+                    && i["metadata"]["read_only_peer"] == json!("true")
+                    && i["metadata"]["infra_id"] == json!(homelab_infra_id)
+            }))
+            .unwrap_or(false),
+        "client-only core should promote connected peer integrations directly into integrations[]: {fed_ints}"
+    );
 
     relay_task.abort();
     client_task.abort();

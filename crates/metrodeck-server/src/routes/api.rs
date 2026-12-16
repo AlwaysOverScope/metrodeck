@@ -3726,8 +3726,13 @@ pub async fn list_integrations(
         crate::peer_federation::federated_list_integrations(&state).await
     };
     // On a client-only core (e.g. mobile/thin client), surface connected remote-node integrations
-    // directly when no local integrations exist so the operator sees all account providers cleanly.
-    if state.config.client_only && items.is_empty() && !peer_integrations.is_empty() {
+    // directly whenever no local integrations are connected (SQLite seeds disconnected provider
+    // stubs by default, so checking `items.is_empty()` alone would never trigger).
+    let has_local_connected = items
+        .iter()
+        .any(|i| i.status == metrodeck_protocol::IntegrationStatus::Connected);
+    if state.config.client_only && !has_local_connected && !peer_integrations.is_empty() {
+        let mut promoted: Vec<metrodeck_protocol::ProviderIntegration> = Vec::new();
         for peer_block in &peer_integrations {
             let infra_id = peer_block
                 .get("infra_id")
@@ -3744,15 +3749,25 @@ pub async fn list_integrations(
                             raw.clone(),
                         )
                     {
-                        intg.metadata
-                            .insert("infra_id".into(), infra_id.to_string());
-                        intg.metadata
-                            .insert("infra_name".into(), infra_name.to_string());
-                        intg.metadata.insert("read_only_peer".into(), "true".into());
-                        items.push(intg);
+                        if intg.status == metrodeck_protocol::IntegrationStatus::Connected {
+                            intg.metadata
+                                .insert("infra_id".into(), infra_id.to_string());
+                            intg.metadata
+                                .insert("infra_name".into(), infra_name.to_string());
+                            intg.metadata.insert("read_only_peer".into(), "true".into());
+                            promoted.push(intg);
+                        }
                     }
                 }
             }
+        }
+        if !promoted.is_empty() {
+            // Replace disconnected local stubs whose provider is now backed by a connected peer.
+            items.retain(|local| {
+                local.status == metrodeck_protocol::IntegrationStatus::Connected
+                    || !promoted.iter().any(|p| p.provider == local.provider)
+            });
+            items.extend(promoted);
         }
     }
     Ok(Json(json!({
