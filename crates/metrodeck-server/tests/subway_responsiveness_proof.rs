@@ -36,7 +36,7 @@ use metrodeck_protocol::{
     SessionExecutionTarget, SyncRequest, SyncResponse, TaskPriority,
 };
 use metrodeck_server::recovery::{
-    apply_session_state_to_manifest, manifest_disk_write_count, update_manifest_if_dirty_async,
+    apply_session_state_to_manifest, update_manifest_if_dirty_async,
 };
 use metrodeck_server::tmux::{subagent_jsonl_disk_read_count, tmux_ws_ping_interval};
 use metrodeck_server::usage::usage_log_disk_read_count;
@@ -1347,7 +1347,7 @@ async fn responsiveness_sla_scorecard_under_heavy_realistic_homelab_load() {
     );
 
     // --- Benchmark D: Concurrent Storm (/healthz + /sync + SSE + /usage + /transcript + manifest) ---
-    let manifest_writes_before_storm = manifest_disk_write_count();
+    let storm_manifest_write_counter = Arc::new(AtomicU64::new(0));
     let storm_stop = Arc::new(AtomicBool::new(false));
 
     // Background load: continuous SQLite event appends + steady-state manifest checks + heavy HTTP reads.
@@ -1369,10 +1369,11 @@ async fn responsiveness_sla_scorecard_under_heavy_realistic_homelab_load() {
 
     let state_manifest = state.clone();
     let stop_m = Arc::clone(&storm_stop);
+    let manifest_writes_m = Arc::clone(&storm_manifest_write_counter);
     let manifest_task = tokio::spawn(async move {
         while !stop_m.load(Ordering::Relaxed) {
             let specs_c = manifest_specs.clone();
-            let _ = update_manifest_if_dirty_async(&state_manifest, move |m| {
+            let wrote = update_manifest_if_dirty_async(&state_manifest, move |m| {
                 let mut d = false;
                 for s in &specs_c {
                     d |= apply_session_state_to_manifest(
@@ -1390,6 +1391,9 @@ async fn responsiveness_sla_scorecard_under_heavy_realistic_homelab_load() {
                 d
             })
             .await;
+            if wrote {
+                manifest_writes_m.fetch_add(1, Ordering::Relaxed);
+            }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     });
@@ -1489,7 +1493,7 @@ async fn responsiveness_sla_scorecard_under_heavy_realistic_homelab_load() {
     let hz_stats = LatencyStats::from_samples(&healthz_samples);
     let sync_stats = LatencyStats::from_samples(&sync_samples);
     let sse_stats = LatencyStats::from_samples(&sse_samples);
-    let storm_manifest_writes = manifest_disk_write_count() - manifest_writes_before_storm;
+    let storm_manifest_writes = storm_manifest_write_counter.load(Ordering::Relaxed);
 
     println!("\n================ METRODECK RESPONSIVENESS SLA SCORECARD ================");
     println!(

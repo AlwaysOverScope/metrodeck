@@ -3422,13 +3422,47 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
 
   
   const curEntityId = activeSession.value?.entityId;
+  const curLocalList = curEntityId ? localPendingPrompts[curEntityId] ?? [] : [];
+  const curLocalNorms = new Set(
+    curLocalList.map((lp) => normalizePromptText(lp.text)).filter(Boolean)
+  );
+  const isDisconnectedForTray =
+    isClientOffline() ||
+    app.syncState === 'offline' ||
+    app.syncState === 'reconnecting' ||
+    app.syncState === 'ambiguous_retry';
+  const isSyncingForTray = app.syncState === 'syncing';
+  const nowTrayMs = Date.now();
   // Single-home invariant: ONLY suppress a bubble for prompts actually owned by the server queue
   // or visibly rendered in the offline Queue Tray — NEVER for transient online in-flight outbox
   // commands that belong to `localPendingPrompts` (which previously caused messages to vanish
   // into the void between Enter and the tmux/ACP transcript echo!).
-  const visibleTrayOfflinePrompts = activeQueuedPrompts.value.filter(
-    (q) => q.origin === 'offline_outbox'
-  );
+  // Computed directly from `app.outbox` here (never referencing `activeQueuedPrompts`, which is
+  // declared further down in `<script setup>` and would hit a TDZ error during immediate watchers).
+  const visibleTrayOfflinePrompts: Array<{ prompt: string }> = [];
+  if (curEntityId) {
+    for (const e of app.outbox) {
+      if (e.command.action.type !== 'prompt_agent' || e.command.action.agent_id !== curEntityId) {
+        continue;
+      }
+      const pText = e.command.action.request.prompt;
+      const norm = normalizePromptText(pText);
+      if (!norm || curLocalNorms.has(norm)) continue;
+      if (
+        shouldShowOutboxEntryInQueueTray({
+          status: e.status,
+          attempts: e.attempts,
+          queuedAtMs: Date.parse(e.command.queued_at),
+          isDisconnected: isDisconnectedForTray,
+          isSyncing: isSyncingForTray,
+          nowMs: nowTrayMs,
+          isStranded: isOutboxEntryStranded(e, settings.serverUrl),
+        })
+      ) {
+        visibleTrayOfflinePrompts.push({ prompt: pText });
+      }
+    }
+  }
   const activeQueueNorms = buildChatFeedQueueNorms({
     serverQueue: curEntityId ? app.agentQueues[curEntityId] ?? [] : [],
     visibleTrayOfflinePrompts,
