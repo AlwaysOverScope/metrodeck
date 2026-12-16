@@ -78,6 +78,18 @@ pub struct AppConfig {
     /// Optional PEM private key path paired with `tls_cert_path` for native PQ TLS 1.3 server termination.
     #[serde(default)]
     pub tls_key_path: Option<PathBuf>,
+    /// Set the agent CLIs' documented telemetry opt-out variables when launching them.
+    ///
+    /// On by default: opting out costs nothing functionally, and a privacy default that has to be
+    /// found and switched on is one most people never get. Note what it cannot do — whether a
+    /// provider may train on your prompts is an account and plan setting on their side, with no
+    /// client-side switch. See `crate::privacy`.
+    #[serde(default = "default_disable_provider_telemetry")]
+    pub disable_provider_telemetry: bool,
+}
+
+fn default_disable_provider_telemetry() -> bool {
+    true
 }
 
 fn default_enable_local_agent_exec() -> bool {
@@ -126,6 +138,7 @@ impl Default for AppConfig {
             hub_refresh_token: None,
             tls_cert_path: None,
             tls_key_path: None,
+            disable_provider_telemetry: default_disable_provider_telemetry(),
         }
     }
 }

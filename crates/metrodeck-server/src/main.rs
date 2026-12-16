@@ -84,6 +84,13 @@ struct Args {
     /// Run as a stdio MCP server (used automatically by managed Claude/AGY/Codex sessions).
     #[arg(long)]
     mcp: bool,
+    /// Allow the agent CLIs to send their usual telemetry and crash reports.
+    ///
+    /// MetroDeck opts them out by default; pass this to restore each CLI's own behaviour. It does
+    /// not affect whether a provider may train on your prompts, which is an account setting on
+    /// their side.
+    #[arg(long, env = "METRODECK_ALLOW_PROVIDER_TELEMETRY")]
+    allow_provider_telemetry: bool,
 }
 
 /// Non-blocking `axum::serve::Listener` terminating TLS 1.3 with hybrid PQ (`X25519MLKEM768`)
@@ -310,6 +317,17 @@ async fn main() -> anyhow::Result<()> {
         (Some(cert), Some(key)) => Some((cert.clone(), key.clone())),
         _ => None,
     };
+    // The CLI flag only ever turns the opt-out off; config decides otherwise. Resolved before any
+    // agent can be launched, since this is read when their environment is built.
+    let disable_provider_telemetry = config.disable_provider_telemetry && !args.allow_provider_telemetry;
+    metrodeck_server::privacy::set_provider_telemetry_disabled(disable_provider_telemetry);
+    if disable_provider_telemetry {
+        tracing::info!(
+            not_covered = ?metrodeck_server::privacy::runtimes_without_telemetry_opt_out(),
+            "agent CLI telemetry opt-out enabled (provider training policy is an account setting and unaffected)"
+        );
+    }
+
     let state = AppState::new(config, store);
     if auth_mode == metrodeck_protocol::InfraAuthMode::Oidc
         && !metrodeck_server::auth::daemon_oidc_audience_configured(&state)
