@@ -3289,7 +3289,7 @@ def test_36_network_stall_sse_drop_and_usage_reconnect_regression(page: Page, h:
     h.console_errors.clear()
     h.page_errors.clear()
 
-    page.goto(f"{h.ui_url}/", wait_until="domcontentloaded")
+    h.goto_hash(page, "/")
     page.wait_for_selector(".ae-shell, .nav-rail, main", timeout=10_000)
 
     sse_pattern = f"{h.daemon_url}/api/v1/events/stream*"
@@ -3350,8 +3350,8 @@ def test_36_network_stall_sse_drop_and_usage_reconnect_regression(page: Page, h:
             f"Expected SSE to hit 2 drops and auto-recover on attempt 3, got: {sse_state}"
         )
 
-        # Navigate to Projects and verify the daemon mutation made during the SSE drop arrived cleanly.
-        page.goto(f"{h.ui_url}/projects", wait_until="domcontentloaded")
+        # Navigate via SPA hash route (no reload!) and verify the daemon mutation made during the SSE drop arrived cleanly.
+        h.goto_hash(page, "/projects")
         expect(page.get_by_text(proj_name).first).to_be_visible(timeout=10_000)
 
         # Reconnects must never explode into an unbounded /api/v1/usage/summary hydrate storm.
