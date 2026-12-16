@@ -350,6 +350,8 @@ export function sanitizePdfFilename(rawTitle?: string | null): string {
   const base = (rawTitle ?? '')
     .trim()
     .replace(/\.board\.json$/i, '')
+    .replace(/\.context\.md$/i, '.context')
+    .replace(/\.md$/i, '')
     .replace(/\.pdf$/i, '')
     .replace(/[\\/:*?"<>|]+/g, '-')
     .replace(/\s+/g, ' ')
@@ -1163,7 +1165,53 @@ export function buildBoardPdfBytes(
 // Browser Helpers (Mermaid SVG rasterization + PDF download trigger)
 // ============================================================================
 
-async function rasterizeSvgElementToJpeg(
+export async function rasterizeSvgMarkupToJpeg(
+  svgXml: string,
+  width: number,
+  height: number,
+  bgColor = '#FFFFFF'
+): Promise<EmbeddedJpegImage | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+  try {
+    const svgBlob = new Blob([svgXml], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('SVG markup load failed'));
+        el.src = url;
+      });
+      const scale = 2;
+      const maxEdge = 2048;
+      const safeScale = Math.min(scale, maxEdge / Math.max(1, width, height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(width * safeScale));
+      canvas.height = Math.max(1, Math.round(height * safeScale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = bgColor;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx < 0) return null;
+      const bin = atob(dataUrl.slice(commaIdx + 1));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      return { bytes, width: canvas.width, height: canvas.height };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function rasterizeSvgElementToJpeg(
   svgEl: SVGSVGElement,
   bgColor = '#FFFFFF'
 ): Promise<EmbeddedJpegImage | null> {
