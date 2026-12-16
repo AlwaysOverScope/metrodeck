@@ -2153,6 +2153,11 @@ exit 0
 
         let profile_root = self.ensure_profile_layout(&integration.id)?;
         let mut env = self.build_isolated_cli_env(&profile_root, None);
+        // Applied before the provider block below, so anything a specific integration needs to set
+        // deliberately still wins over the blanket opt-out.
+        if crate::privacy::provider_telemetry_disabled() {
+            env.extend(crate::privacy::provider_telemetry_opt_out_env(runtime));
+        }
         env.insert("METRODECK_INTEGRATION_ID".into(), integration.id.clone());
         env.insert(
             "METRODECK_PROVIDER".into(),
