@@ -32,6 +32,7 @@ import {
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
 import { queueTrayHint } from '@/utils/queueHint';
+import { compareManualOrder, pruneManualOrder, reorderSessionKeys } from '@/utils/sessionOrder';
 import {
   dragCarriesText,
   dropTargetRefusalMessage,
@@ -946,6 +947,10 @@ const sessions = computed<UnifiedSession[]>(() => {
       const byStatus = compareSessionStatus(a.status, b.status);
       if (byStatus !== 0) return byStatus;
     }
+    // A slot chosen by dragging outranks the first-seen one: it is the only ordering here the
+    // reader asked for explicitly. Rows never dragged return `null` and fall through unchanged.
+    const byHand = compareManualOrder(manualSessionOrder.value, a.key, b.key);
+    if (byHand !== null) return byHand;
     return sessionOrderOf(a.key) - sessionOrderOf(b.key);
   });
 });
@@ -2575,6 +2580,95 @@ function sessionLastResponseTiming(s: UnifiedSession): SessionResponseTiming | n
 }
 
 /** Takes the already-computed timing: deriving it again here doubled the rail's work per row. */
+/**
+ * Dragging a session row to a new slot in the rail.
+ *
+ * Deliberately not `text/plain`: a selection dragged onto a row is sent to that agent as a prompt
+ * (`onSessionRowDrop`), and a session being reordered must not look like one. Both handlers read
+ * the drag's types and ignore anything that is not theirs, so the two gestures cannot collide.
+ */
+const SESSION_DRAG_TYPE = 'application/x-metrodeck-session';
+const MANUAL_ORDER_STORAGE_KEY = 'metrodeck.rail.manualOrder.v1';
+
+const manualSessionOrder = ref<string[]>(readManualSessionOrder());
+/** The row a dragged session is currently hovering. */
+const reorderTargetKey = ref<string | null>(null);
+const draggingSessionKey = ref<string | null>(null);
+
+function readManualSessionOrder(): string[] {
+  try {
+    const raw = window.localStorage.getItem(MANUAL_ORDER_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return Array.isArray(parsed) ? parsed.filter((k): k is string => typeof k === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistManualSessionOrder(next: string[]) {
+  manualSessionOrder.value = next;
+  try {
+    window.localStorage.setItem(MANUAL_ORDER_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // A full or disabled store costs the arrangement on next load, nothing more.
+  }
+}
+
+function dragCarriesSession(ev: DragEvent): boolean {
+  return Boolean(ev.dataTransfer?.types?.includes(SESSION_DRAG_TYPE));
+}
+
+function onSessionRowDragStart(ev: DragEvent, s: UnifiedSession) {
+  draggingSessionKey.value = s.key;
+  // `setData` is required for the drag to carry at all; the key is also read back on drop so a
+  // drag begun in another window cannot move a row here.
+  ev.dataTransfer?.setData(SESSION_DRAG_TYPE, s.key);
+  if (ev.dataTransfer) ev.dataTransfer.effectAllowed = 'move';
+}
+
+function onSessionRowDragEnd() {
+  draggingSessionKey.value = null;
+  reorderTargetKey.value = null;
+}
+
+function onSessionRowReorderOver(ev: DragEvent, s: UnifiedSession) {
+  if (!dragCarriesSession(ev) || !draggingSessionKey.value || draggingSessionKey.value === s.key)
+    return;
+  ev.preventDefault();
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+  reorderTargetKey.value = s.key;
+}
+
+function onSessionRowReorderDrop(ev: DragEvent, s: UnifiedSession) {
+  if (!dragCarriesSession(ev)) return;
+  ev.preventDefault();
+  const moved = ev.dataTransfer?.getData(SESSION_DRAG_TYPE) || draggingSessionKey.value;
+  reorderTargetKey.value = null;
+  draggingSessionKey.value = null;
+  if (!moved || moved === s.key) return;
+  // Recorded against the rows actually on screen, so the saved arrangement is always a real one.
+  const visible = railSessionKeys();
+  persistManualSessionOrder(reorderSessionKeys(visible, moved, s.key));
+}
+
+/** Every session key in the rail, in the order currently rendered. */
+function railSessionKeys(): string[] {
+  return sessionVmFolders.value.flatMap((f) => f.sessions.map((s) => s.key));
+}
+
+// Sessions end. Keeping their keys would slowly fill the saved arrangement with rows that no
+// longer exist, and a recycled key would inherit a stranger's slot.
+watch(
+  () => sessions.value.length,
+  () => {
+    if (manualSessionOrder.value.length === 0) return;
+    const pruned = pruneManualOrder(manualSessionOrder.value, railSessionKeys());
+    if (pruned.length !== manualSessionOrder.value.length) {
+      persistManualSessionOrder(pruned);
+    }
+  }
+);
+
 /** The row a dragged selection is currently hovering, for the drop affordance. */
 const dropTargetSessionKey = ref<string | null>(null);
 
@@ -2602,6 +2696,9 @@ function onSessionRowDragLeave(s: UnifiedSession) {
 }
 
 async function onSessionRowDrop(ev: DragEvent, s: UnifiedSession) {
+  // A session being dragged to a new slot is not a prompt. Without this the reorder drop would be
+  // followed by a "Not sent — that drag carried no text" toast on every rearrange.
+  if (dragCarriesSession(ev)) return;
   ev.preventDefault();
   dropTargetSessionKey.value = null;
 
@@ -11270,6 +11367,8 @@ async function quickApproveSessionReview(approvalId: string) {
                       'session-row--notified': Boolean(rowView(s.key).notification),
                       'session-row--orchestrator': rowView(s.key).isOrchestrator,
                       'session-row--drop-target': dropTargetSessionKey === s.key,
+                      'session-row--reorder-target': reorderTargetKey === s.key,
+                      'session-row--dragging': draggingSessionKey === s.key,
                     },
                     rowView(s.key).notification
                       ? `session-row--notified-${rowView(s.key).notification!.tone}`
@@ -11278,9 +11377,18 @@ async function quickApproveSessionReview(approvalId: string) {
                   :title="rowView(s.key).tooltip"
                   @click="selectSession(s.key, { focusComposer: true })"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
-                  @dragover="onSessionRowDragOver($event, s)"
+                  draggable="true"
+                  @dragstart="onSessionRowDragStart($event, s)"
+                  @dragend="onSessionRowDragEnd"
+                  @dragover="
+                    onSessionRowReorderOver($event, s);
+                    onSessionRowDragOver($event, s);
+                  "
                   @dragleave="onSessionRowDragLeave(s)"
-                  @drop="onSessionRowDrop($event, s)"
+                  @drop="
+                    onSessionRowReorderDrop($event, s);
+                    onSessionRowDrop($event, s);
+                  "
                 >
                   <div class="session-row__top">
                     <span class="sdot" :class="rowView(s.key).dotClass" />
@@ -16328,6 +16436,25 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row--drop-target * {
   pointer-events: none;
+}
+
+/*
+ * A row being dragged to a new slot. Quieter than the send-to-agent target above, because this
+ * rearranges a list rather than delivering anything — and the two gestures land on the same rows,
+ * so they must not look alike.
+ */
+.session-row--dragging {
+  opacity: 0.45;
+}
+
+.session-row--reorder-target {
+  border-color: var(--ae-text-muted);
+  box-shadow: inset 0 2px 0 0 var(--ae-text-default);
+}
+
+.session-row[draggable='true'] {
+  /* Keeps the row's own click-to-select feel; the drag is a deliberate gesture, not a hover hint. */
+  -webkit-user-drag: element;
 }
 
 .session-row {
