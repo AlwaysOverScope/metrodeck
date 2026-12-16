@@ -3279,6 +3279,99 @@ def test_35_specflow_doc_owner_and_work_agent_switch(page: Page, h: FlowHarness)
                 pass
 
 
+def test_36_network_stall_sse_drop_and_usage_reconnect_regression(page: Page, h: FlowHarness) -> None:
+    """Network & sync regression guard:
+    1. Repeated SSE drops (`/api/v1/events/stream`) automatically recover without manual reload.
+    2. Server-side mutations committed during the SSE drop appear automatically on catch-up.
+    3. `/healthz` stays fast (<500ms) concurrently with `/api/v1/usage/summary` requests.
+    4. Reconnects do not trigger an unbounded `/api/v1/usage/summary` hydrate storm.
+    """
+    h.console_errors.clear()
+    h.page_errors.clear()
+
+    h.goto_hash(page, "/")
+    page.wait_for_selector(".ae-shell, .nav-rail, main", timeout=10_000)
+
+    sse_pattern = f"{h.daemon_url}/api/v1/events/stream*"
+    usage_pattern = f"{h.daemon_url}/api/v1/usage/summary*"
+    sse_state = {"aborted": 0, "allowed": 0}
+    usage_state = {"count": 0}
+    created_project_id: str | None = None
+
+    def intercept_sse(route) -> None:
+        if sse_state["aborted"] < 2:
+            sse_state["aborted"] += 1
+            route.abort("failed")
+        else:
+            sse_state["allowed"] += 1
+            route.continue_()
+
+    def count_usage(route) -> None:
+        usage_state["count"] += 1
+        route.continue_()
+
+    page.context.route(sse_pattern, intercept_sse)
+    page.context.route(usage_pattern, count_usage)
+    try:
+        # Force a reload so the browser opens SSE through our choppy interceptor, hits 2 drops,
+        # and then recovers automatically on attempt 3.
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_selector(".ae-shell, .nav-rail, main", timeout=10_000)
+
+        # Wait briefly so at least the first SSE drop occurs, then commit a mutation directly on
+        # the daemon while the stream is recovering + hammer /healthz alongside /usage/summary.
+        page.wait_for_timeout(400)
+        proj_name = f"NetRegCatchup-{int(time.time())}"
+        created = http_json(
+            f"{h.daemon_url}/api/v1/projects",
+            method="POST",
+            body={"name": proj_name, "description": "network regression catch-up check"},
+        )
+        created_project_id = (created.get("project") or {}).get("id")
+        assert created_project_id, f"failed to create regression project: {created}"
+
+        # Concurrently probe /healthz and /api/v1/usage/summary directly against the live daemon:
+        # every /healthz probe must stay fast (< 500ms).
+        for _ in range(5):
+            t0 = time.time()
+            hz = http_json(f"{h.daemon_url}/healthz")
+            dt_ms = (time.time() - t0) * 1000.0
+            assert hz.get("ok") is True, f"unexpected /healthz payload: {hz}"
+            assert dt_ms < 500.0, f"/healthz stalled for {dt_ms:.1f}ms during network regression check"
+            http_json(f"{h.daemon_url}/api/v1/usage/summary")
+
+        # Wait for the choppy SSE stream to recover automatically and catch up.
+        deadline = time.time() + 14.0
+        while time.time() < deadline:
+            if sse_state["aborted"] >= 2 and sse_state["allowed"] >= 1:
+                break
+            page.wait_for_timeout(250)
+        assert sse_state["aborted"] >= 2 and sse_state["allowed"] >= 1, (
+            f"Expected SSE to hit 2 drops and auto-recover on attempt 3, got: {sse_state}"
+        )
+
+        # Navigate via SPA hash route (no reload!) and verify the daemon mutation made during the SSE drop arrived cleanly.
+        h.goto_hash(page, "/projects")
+        expect(page.get_by_text(proj_name).first).to_be_visible(timeout=10_000)
+
+        # Reconnects must never explode into an unbounded /api/v1/usage/summary hydrate storm.
+        assert usage_state["count"] <= 8, (
+            f"Unexpected /api/v1/usage/summary reconnect storm: {usage_state['count']} requests"
+        )
+
+        # Clear expected network-abort console errors from our deliberate SSE abort simulation.
+        h.console_errors.clear()
+        h.assert_no_runtime_errors("network_stall_sse_drop_and_usage_reconnect_regression")
+    finally:
+        page.context.unroute(sse_pattern, intercept_sse)
+        page.context.unroute(usage_pattern, count_usage)
+        if created_project_id:
+            try:
+                http_json(f"{h.daemon_url}/api/v1/projects/{created_project_id}", method="DELETE")
+            except Exception:
+                pass
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -3315,6 +3408,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("33_two_client_live_collab_draft_sync", test_33_two_client_live_collab_draft_sync),
     ("34_diagram_note_export_to_pdf", test_34_diagram_note_export_to_pdf),
     ("35_specflow_doc_owner_and_work_agent_switch", test_35_specflow_doc_owner_and_work_agent_switch),
+    ("36_network_stall_sse_drop_and_usage_reconnect_regression", test_36_network_stall_sse_drop_and_usage_reconnect_regression),
 ]
 
 

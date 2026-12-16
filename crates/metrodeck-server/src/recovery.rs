@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -200,6 +201,35 @@ pub fn load_manifest_from(path: &Path) -> RecoveryManifest {
     serde_json::from_str::<RecoveryManifest>(&raw).unwrap_or_default()
 }
 
+/// Minimum interval (seconds) between persisting pure `last_active_at` heartbeat bumps when
+/// no other durable session metadata changed. Prevents the 20s supervisor from fsyncing on every
+/// tick across dozens/hundreds of steady-state tmux sessions.
+const MANIFEST_HEARTBEAT_FLUSH_SECS: u64 = 300;
+
+static MANIFEST_DISK_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Total atomic manifest disk writes performed by this process (for metrics & regression tests).
+pub fn manifest_disk_write_count() -> u64 {
+    MANIFEST_DISK_WRITES.load(Ordering::Relaxed)
+}
+
+fn tmux_conv_env_cache() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_tmux_conv_env_cache(sess_name: &str) {
+    if let Ok(mut guard) = tmux_conv_env_cache().lock() {
+        guard.remove(sess_name);
+    }
+}
+
+fn permission_mode_cache() -> &'static Mutex<HashMap<PathBuf, (u64, SystemTime, Option<String>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, SystemTime, Option<String>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Atomic write (temp file + fsync + rename), ported from Clawtree's `layout::save_atomic_to`.
 pub fn save_manifest_atomic(path: &Path, manifest: &RecoveryManifest) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -214,7 +244,38 @@ pub fn save_manifest_atomic(path: &Path, manifest: &RecoveryManifest) -> std::io
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    MANIFEST_DISK_WRITES.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+/// Mutate and atomically persist the recovery manifest only when `mutate` reports a change.
+pub fn update_manifest_if_dirty<F>(state: &AppState, mutate: F) -> bool
+where
+    F: FnOnce(&mut RecoveryManifest) -> bool,
+{
+    let _guard = manifest_mutex().lock().ok();
+    let path = manifest_path(state);
+    let mut manifest = load_manifest_from(&path);
+    if !mutate(&mut manifest) {
+        return false;
+    }
+    manifest.updated_at = now_secs();
+    if let Err(err) = save_manifest_atomic(&path, &manifest) {
+        tracing::warn!(error = %err, path = %path.display(), "failed to save tmux recovery manifest");
+    }
+    true
+}
+
+/// Offload a conditional manifest mutation + atomic `fsync()` onto Tokio's blocking pool so
+/// slow disk/journal commits never stall async HTTP/SSE/WebSocket worker threads.
+pub async fn update_manifest_if_dirty_async<F>(state: &AppState, mutate: F) -> bool
+where
+    F: FnOnce(&mut RecoveryManifest) -> bool + Send + 'static,
+{
+    let state_clone = state.clone();
+    tokio::task::spawn_blocking(move || update_manifest_if_dirty(&state_clone, mutate))
+        .await
+        .unwrap_or(false)
 }
 
 /// Mutate and atomically persist the recovery manifest.
@@ -222,13 +283,113 @@ pub fn update_manifest<F>(state: &AppState, mutate: F)
 where
     F: FnOnce(&mut RecoveryManifest),
 {
-    let _guard = manifest_mutex().lock().ok();
-    let path = manifest_path(state);
-    let mut manifest = load_manifest_from(&path);
-    mutate(&mut manifest);
-    manifest.updated_at = now_secs();
-    if let Err(err) = save_manifest_atomic(&path, &manifest) {
-        tracing::warn!(error = %err, path = %path.display(), "failed to save tmux recovery manifest");
+    let _ = update_manifest_if_dirty(state, |m| {
+        mutate(m);
+        true
+    });
+}
+
+/// Apply a session state update to an in-memory `RecoveryManifest`.
+/// Returns `true` only if durable fields changed (or the 5-minute activity heartbeat elapsed),
+/// allowing batched supervisor passes to skip redundant ext4 `fsync()` calls.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_session_state_to_manifest(
+    m: &mut RecoveryManifest,
+    spec: &AgentSessionSpec,
+    tmux_name: &str,
+    cwd: Option<&str>,
+    conversation_id: Option<&str>,
+    permission_mode: Option<&str>,
+    agent_mode: Option<&str>,
+    reaped_at: Option<u64>,
+    now: u64,
+) -> bool {
+    let rt_str = runtime_key(&spec.runtime);
+    if let Some(existing) = m.entries.iter_mut().find(|e| e.agent_id == spec.entity_id) {
+        let mut changed = false;
+        if existing.tmux_name != tmux_name {
+            existing.tmux_name = tmux_name.to_string();
+            changed = true;
+        }
+        if existing.project_id != spec.project_id {
+            existing.project_id = spec.project_id.clone();
+            changed = true;
+        }
+        if existing.runtime != rt_str {
+            existing.runtime = rt_str;
+            changed = true;
+        }
+        if existing.integration_id != spec.integration_id {
+            existing.integration_id = spec.integration_id.clone();
+            changed = true;
+        }
+        if let Some(c) = cwd.filter(|s| !s.trim().is_empty()) {
+            if existing.cwd.as_deref() != Some(c) {
+                existing.cwd = Some(c.to_string());
+                changed = true;
+            }
+        }
+        let next_cid = conversation_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| spec.conversation_id.as_deref().filter(|s| !s.trim().is_empty()));
+        if let Some(cid) = next_cid {
+            if existing.conversation_id.as_deref() != Some(cid) {
+                existing.conversation_id = Some(cid.to_string());
+                changed = true;
+            }
+        }
+        if let Some(pm) = permission_mode {
+            if existing.permission_mode.as_deref() != Some(pm) {
+                existing.permission_mode = Some(pm.to_string());
+                changed = true;
+            }
+            if pm == "bypassPermissions" && !existing.skip_permissions {
+                existing.skip_permissions = true;
+                changed = true;
+            }
+        }
+        if let Some(am) = agent_mode {
+            if existing.agent_mode.as_deref() != Some(am) {
+                existing.agent_mode = Some(am.to_string());
+                changed = true;
+            }
+        }
+        if existing.reaped_at != reaped_at {
+            existing.reaped_at = reaped_at;
+            changed = true;
+        }
+        if existing.explicitly_closed {
+            existing.explicitly_closed = false;
+            changed = true;
+        }
+        if changed || now.saturating_sub(existing.last_active_at) >= MANIFEST_HEARTBEAT_FLUSH_SECS {
+            existing.last_active_at = now;
+            changed = true;
+        }
+        changed
+    } else {
+        m.entries.push(RecoveryEntry {
+            agent_id: spec.entity_id.clone(),
+            tmux_name: tmux_name.to_string(),
+            project_id: spec.project_id.clone(),
+            runtime: rt_str,
+            integration_id: spec.integration_id.clone(),
+            cwd: cwd.map(String::from),
+            conversation_id: conversation_id
+                .map(String::from)
+                .or_else(|| spec.conversation_id.clone()),
+            permission_mode: permission_mode.map(String::from),
+            agent_mode: agent_mode.map(String::from),
+            skip_permissions: permission_mode == Some("bypassPermissions"),
+            created_at: now,
+            last_active_at: now,
+            reaped_at,
+            explicitly_closed: false,
+            crash_count: 0,
+            last_recovered_at: None,
+            last_crash_reason: None,
+        });
+        true
     }
 }
 
@@ -245,64 +406,34 @@ pub fn record_session_state(
     reaped_at: Option<u64>,
 ) {
     let now = now_secs();
-    let rt_str = runtime_key(&spec.runtime);
-    update_manifest(state, |m| {
-        if let Some(existing) = m.entries.iter_mut().find(|e| e.agent_id == spec.entity_id) {
-            existing.tmux_name = tmux_name.to_string();
-            existing.project_id = spec.project_id.clone();
-            existing.runtime = rt_str;
-            existing.integration_id = spec.integration_id.clone();
-            if let Some(c) = cwd.filter(|s| !s.trim().is_empty()) {
-                existing.cwd = Some(c.to_string());
-            }
-            if let Some(cid) = conversation_id.filter(|s| !s.trim().is_empty()) {
-                existing.conversation_id = Some(cid.to_string());
-            } else if let Some(cid) = spec.conversation_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                existing.conversation_id = Some(cid.to_string());
-            }
-            if let Some(pm) = permission_mode {
-                existing.permission_mode = Some(pm.to_string());
-                if pm == "bypassPermissions" {
-                    existing.skip_permissions = true;
-                }
-            }
-            if let Some(am) = agent_mode {
-                existing.agent_mode = Some(am.to_string());
-            }
-            existing.last_active_at = now;
-            existing.reaped_at = reaped_at;
-            existing.explicitly_closed = false;
-        } else {
-            m.entries.push(RecoveryEntry {
-                agent_id: spec.entity_id.clone(),
-                tmux_name: tmux_name.to_string(),
-                project_id: spec.project_id.clone(),
-                runtime: rt_str,
-                integration_id: spec.integration_id.clone(),
-                cwd: cwd.map(String::from),
-                conversation_id: conversation_id
-                    .map(String::from)
-                    .or_else(|| spec.conversation_id.clone()),
-                permission_mode: permission_mode.map(String::from),
-                agent_mode: agent_mode.map(String::from),
-                skip_permissions: permission_mode == Some("bypassPermissions"),
-                created_at: now,
-                last_active_at: now,
-                reaped_at,
-                explicitly_closed: false,
-                crash_count: 0,
-                last_recovered_at: None,
-                last_crash_reason: None,
-            });
-        }
+    let _ = update_manifest_if_dirty(state, |m| {
+        apply_session_state_to_manifest(
+            m,
+            spec,
+            tmux_name,
+            cwd,
+            conversation_id,
+            permission_mode,
+            agent_mode,
+            reaped_at,
+            now,
+        )
     });
 }
 
 /// Remove an explicitly shut-down agent from the recovery manifest (never deletes transcripts!).
 pub fn forget_session(state: &AppState, agent_id: &str) {
     reset_crash_tracker(agent_id);
-    update_manifest(state, |m| {
-        m.entries.retain(|e| e.agent_id != agent_id);
+    let _ = update_manifest_if_dirty(state, |m| {
+        let before = m.entries.len();
+        m.entries.retain(|e| {
+            let keep = e.agent_id != agent_id;
+            if !keep {
+                invalidate_tmux_conv_env_cache(&e.tmux_name);
+            }
+            keep
+        });
+        m.entries.len() != before
     });
 }
 
@@ -369,23 +500,45 @@ pub fn read_claude_last_permission_mode(transcript: &Path) -> Option<String> {
         last.filter(|m| CLAUDE_PERMISSION_MODES.contains(&m.as_str()))
     };
 
+    let meta = std::fs::metadata(transcript).ok()?;
+    let len = meta.len();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    if let Ok(guard) = permission_mode_cache().lock() {
+        if let Some((cached_len, cached_mtime, cached_mode)) = guard.get(transcript) {
+            if *cached_len == len && *cached_mtime == mtime {
+                return cached_mode.clone();
+            }
+        }
+    }
+
     let mut f = std::fs::File::open(transcript).ok()?;
-    let len = f.metadata().ok()?.len();
-    if len > TAIL {
+    let result = if len > TAIL {
         f.seek(SeekFrom::Start(len - TAIL)).ok()?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).ok()?;
         if let Some(m) = find_last(&String::from_utf8_lossy(&buf)) {
-            return Some(m);
+            Some(m)
+        } else if len > MAX_FULL {
+            None
+        } else {
+            f.seek(SeekFrom::Start(0)).ok()?;
+            let mut full_buf = Vec::new();
+            f.read_to_end(&mut full_buf).ok()?;
+            find_last(&String::from_utf8_lossy(&full_buf))
         }
-        if len > MAX_FULL {
-            return None;
+    } else {
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        find_last(&String::from_utf8_lossy(&buf))
+    };
+
+    if let Ok(mut guard) = permission_mode_cache().lock() {
+        if guard.len() >= 512 && !guard.contains_key(transcript) {
+            guard.clear();
         }
-        f.seek(SeekFrom::Start(0)).ok()?;
+        guard.insert(transcript.to_path_buf(), (len, mtime, result.clone()));
     }
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    find_last(&String::from_utf8_lossy(&buf))
+    result
 }
 
 /// Top-level `*.jsonl` transcript candidates in `cwd`'s Claude project folder modified after
@@ -1390,14 +1543,42 @@ fn idle_reap_timeout_secs() -> u64 {
         .unwrap_or(DEFAULT_IDLE_REAP_SECS)
 }
 
-/// Harvest live conversation IDs & modes from a running tmux session and persist them to
-/// SQLite + `tmux-recovery.json`.
-pub async fn harvest_live_session(state: &AppState, spec: &AgentSessionSpec, sess_name: &str) {
+/// Pending mutation to apply to `tmux-recovery.json` in a single batched write at the end of a
+/// supervisor pass (avoiding O(N) ext4 `fsync()` storms when dozens of tmux sessions are active).
+enum SupervisorManifestPatch {
+    Harvest {
+        spec: AgentSessionSpec,
+        tmux_name: String,
+        cwd: Option<String>,
+        conversation_id: Option<String>,
+        permission_mode: Option<String>,
+        agent_mode: Option<String>,
+        now: u64,
+    },
+    Recovered {
+        agent_id: String,
+        now: u64,
+        reason: String,
+    },
+    Reaped {
+        agent_id: String,
+        now: u64,
+    },
+}
+
+/// Harvest live conversation IDs & modes from a running tmux session without touching disk yet.
+/// Returns a `SupervisorManifestPatch` that callers can either persist immediately or batch across
+/// a full supervisor sweep.
+async fn harvest_live_session_patch(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    sess_name: &str,
+) -> Option<SupervisorManifestPatch> {
     let Ok((_, env_map)) = state
         .integrations
         .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
     else {
-        return;
+        return None;
     };
 
     let cwd = spec
@@ -1429,18 +1610,34 @@ pub async fn harvest_live_session(state: &AppState, spec: &AgentSessionSpec, ses
             }
         }
         AgentRuntime::Claude => {
-            if let Some(claude_dir) = env_map.get("CLAUDE_CONFIG_DIR") {
+            if let Some(claude_dir) = env_map.get("CLAUDE_CONFIG_DIR").cloned() {
                 if conv_id.is_none() {
-                    conv_id = crate::transcript::discover_conversation_id_for_agent(
-                        state, spec, &env_map,
-                    );
+                    let state_bg = state.clone();
+                    let spec_bg = spec.clone();
+                    let env_bg = env_map.clone();
+                    conv_id = tokio::task::spawn_blocking(move || {
+                        crate::transcript::discover_conversation_id_for_agent(
+                            &state_bg, &spec_bg, &env_bg,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                 }
                 if let Some(ref cid) = conv_id {
-                    if let Some(path) =
-                        claude_transcript_path(Path::new(claude_dir), cwd.as_deref().map(Path::new), cid)
-                    {
-                        permission_mode = read_claude_last_permission_mode(&path);
-                    }
+                    let cid_bg = cid.clone();
+                    let cwd_bg = cwd.clone();
+                    permission_mode = tokio::task::spawn_blocking(move || {
+                        claude_transcript_path(
+                            Path::new(&claude_dir),
+                            cwd_bg.as_deref().map(Path::new),
+                            &cid_bg,
+                        )
+                        .and_then(|path| read_claude_last_permission_mode(&path))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                 }
             }
         }
@@ -1453,28 +1650,110 @@ pub async fn harvest_live_session(state: &AppState, spec: &AgentSessionSpec, ses
             updated.conversation_id = Some(cid.clone());
             let _ = state.store.upsert_agent_session(updated);
         }
-        let _ = crate::tmux::tmux_command()
-            .args([
-                "set-environment",
-                "-t",
-                &format!("={sess_name}"),
-                "AE_CONVERSATION_ID",
-                cid,
-            ])
-            .output()
-            .await;
+        let needs_tmux_env = tmux_conv_env_cache()
+            .lock()
+            .map(|g| g.get(sess_name).map(String::as_str) != Some(cid.as_str()))
+            .unwrap_or(true);
+        if needs_tmux_env {
+            let ok = crate::tmux::tmux_command()
+                .args([
+                    "set-environment",
+                    "-t",
+                    &format!("={sess_name}"),
+                    "AE_CONVERSATION_ID",
+                    cid,
+                ])
+                .output()
+                .await
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                if let Ok(mut guard) = tmux_conv_env_cache().lock() {
+                    if guard.len() >= 1024 && !guard.contains_key(sess_name) {
+                        guard.clear();
+                    }
+                    guard.insert(sess_name.to_string(), cid.clone());
+                }
+            }
+        }
     }
 
-    record_session_state(
-        state,
-        spec,
-        sess_name,
-        cwd.as_deref(),
-        conv_id.as_deref(),
-        permission_mode.as_deref(),
-        agent_mode.as_deref(),
-        None,
-    );
+    Some(SupervisorManifestPatch::Harvest {
+        spec: spec.clone(),
+        tmux_name: sess_name.to_string(),
+        cwd,
+        conversation_id: conv_id,
+        permission_mode,
+        agent_mode,
+        now: now_secs(),
+    })
+}
+
+/// Harvest live conversation IDs & modes from a running tmux session and persist them to
+/// SQLite + `tmux-recovery.json`.
+pub async fn harvest_live_session(state: &AppState, spec: &AgentSessionSpec, sess_name: &str) {
+    if let Some(patch) = harvest_live_session_patch(state, spec, sess_name).await {
+        flush_supervisor_manifest_patches(state, vec![patch]).await;
+    }
+}
+
+async fn flush_supervisor_manifest_patches(state: &AppState, patches: Vec<SupervisorManifestPatch>) {
+    if patches.is_empty() {
+        return;
+    }
+    let _ = update_manifest_if_dirty_async(state, move |m| {
+        let mut any_dirty = false;
+        for patch in patches {
+            match patch {
+                SupervisorManifestPatch::Harvest {
+                    spec,
+                    tmux_name,
+                    cwd,
+                    conversation_id,
+                    permission_mode,
+                    agent_mode,
+                    now,
+                } => {
+                    if apply_session_state_to_manifest(
+                        m,
+                        &spec,
+                        &tmux_name,
+                        cwd.as_deref(),
+                        conversation_id.as_deref(),
+                        permission_mode.as_deref(),
+                        agent_mode.as_deref(),
+                        None,
+                        now,
+                    ) {
+                        any_dirty = true;
+                    }
+                }
+                SupervisorManifestPatch::Recovered {
+                    agent_id,
+                    now,
+                    reason,
+                } => {
+                    if let Some(e) = m.entries.iter_mut().find(|e| e.agent_id == agent_id) {
+                        e.crash_count = e.crash_count.saturating_add(1);
+                        e.last_recovered_at = Some(now);
+                        e.last_crash_reason = Some(reason);
+                        e.reaped_at = None;
+                        any_dirty = true;
+                    }
+                }
+                SupervisorManifestPatch::Reaped { agent_id, now } => {
+                    if let Some(e) = m.entries.iter_mut().find(|e| e.agent_id == agent_id) {
+                        if e.reaped_at != Some(now) {
+                            e.reaped_at = Some(now);
+                            any_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        any_dirty
+    })
+    .await;
 }
 
 /// Spawn the background tmux recovery supervisor:
@@ -1566,11 +1845,17 @@ pub async fn run_supervisor_pass(state: &AppState) {
         return;
     };
 
-    let manifest = load_manifest(state);
+    let manifest = {
+        let state_bg = state.clone();
+        tokio::task::spawn_blocking(move || load_manifest(&state_bg))
+            .await
+            .unwrap_or_default()
+    };
     let reap_secs = idle_reap_timeout_secs();
     let auto_recover = auto_recover_enabled();
     let policy = CrashRecoveryPolicy::default();
     let now = now_secs();
+    let mut pending_patches: Vec<SupervisorManifestPatch> = Vec::new();
 
     for mut spec in sessions {
         // ACP-transport sessions run over direct structured stdio (never tmux); never spawn or
@@ -1620,8 +1905,11 @@ pub async fn run_supervisor_pass(state: &AppState) {
                     json!({ "status": EntityStatus::Idle, "reason": "crash_streak_cleared" }),
                 );
             }
-            // Always harvest latest conversation ID & mode while tmux is healthy.
-            harvest_live_session(state, &spec, &sess_name).await;
+            // Always harvest latest conversation ID & mode while tmux is healthy, batching the
+            // manifest flush to a single atomic write at the end of the supervisor pass.
+            if let Some(patch) = harvest_live_session_patch(state, &spec, &sess_name).await {
+                pending_patches.push(patch);
+            }
         } else {
             // Inspect whether this crashed / missing / exited-to-shell session should auto-recover.
             let is_local_target = !crate::interop::is_cross_to_windows(spec.execution_target)
@@ -1668,6 +1956,7 @@ pub async fn run_supervisor_pass(state: &AppState) {
                         "detected crashed agent session; automatically resuming from durable recovery manifest"
                     );
                     if kill_existing_pane {
+                        invalidate_tmux_conv_env_cache(&sess_name);
                         let _ = crate::tmux::tmux_command()
                             .args(["kill-session", "-t", &format!("={sess_name}")])
                             .output()
@@ -1675,15 +1964,10 @@ pub async fn run_supervisor_pass(state: &AppState) {
                     }
                     match crate::tmux::ensure_tmux_session_detailed(state, &spec.entity_id).await {
                         Ok(res) => {
-                            update_manifest(state, |m| {
-                                if let Some(e) =
-                                    m.entries.iter_mut().find(|e| e.agent_id == spec.entity_id)
-                                {
-                                    e.crash_count = e.crash_count.saturating_add(1);
-                                    e.last_recovered_at = Some(now);
-                                    e.last_crash_reason = Some(reason.to_string());
-                                    e.reaped_at = None;
-                                }
+                            pending_patches.push(SupervisorManifestPatch::Recovered {
+                                agent_id: spec.entity_id.clone(),
+                                now,
+                                reason: reason.to_string(),
                             });
                             if spec.status == EntityStatus::Degraded
                                 || spec.status == EntityStatus::Error
@@ -1809,17 +2093,16 @@ pub async fn run_supervisor_pass(state: &AppState) {
                     .map(|o| o.status.success())
                     .unwrap_or(false);
                 if kill_ok {
+                    invalidate_tmux_conv_env_cache(&sess_name);
                     tracing::info!(
                         agent_id = %spec.entity_id,
                         tmux_session = %sess_name,
                         idle_secs = now.saturating_sub(last_seen),
                         "reaped idle unattached tmux session to dormant state (transcript preserved for recovery)"
                     );
-                    update_manifest(state, |m| {
-                        if let Some(e) = m.entries.iter_mut().find(|e| e.agent_id == spec.entity_id)
-                        {
-                            e.reaped_at = Some(now);
-                        }
+                    pending_patches.push(SupervisorManifestPatch::Reaped {
+                        agent_id: spec.entity_id.clone(),
+                        now,
                     });
                     let _ = state.store.append_event(
                         "agent.tmux_dormant",
@@ -1835,6 +2118,8 @@ pub async fn run_supervisor_pass(state: &AppState) {
             }
         }
     }
+
+    flush_supervisor_manifest_patches(state, pending_patches).await;
 }
 
 // -----------------------------------------------------------------------------

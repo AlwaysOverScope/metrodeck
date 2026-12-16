@@ -9,9 +9,11 @@
 //!    Max 20x, Codex Plus / Pro, Gemini AI Pro, monthly API budget cap, or manually synced % remaining).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration as StdDuration, Instant};
+use std::time::{Duration as StdDuration, Instant, SystemTime};
 
 use metrodeck_protocol::{
     AiProviderKind, ApiCostBarSummary, ApiSpendSegment, BillingMode, IntegrationAuthMethod,
@@ -284,7 +286,10 @@ pub async fn build_usage_summary_live(
         }
     }
 
-    build_usage_summary(state)
+    let state_bg = state.clone();
+    tokio::task::spawn_blocking(move || build_usage_summary(&state_bg))
+        .await
+        .map_err(|e| format!("usage summary worker failed: {e}"))?
 }
 
 /// Record a token / cost usage event into the durable SQLite ledger.
@@ -1101,6 +1106,7 @@ struct ScannedProfileUsage {
     secondary_rate_limit: Option<ProbedRateLimit>,
 }
 
+#[derive(Clone)]
 struct ScannedTurn {
     timestamp: DateTime<Utc>,
     input_tokens: u64,
@@ -1913,6 +1919,77 @@ fn scan_isolated_profile_usage(
     }
 }
 
+#[derive(Clone)]
+struct CachedUsageLogFile {
+    len: u64,
+    mtime: SystemTime,
+    turns: Vec<(Option<String>, ScannedTurn)>,
+    primary_rate_limit: Option<ProbedRateLimit>,
+    secondary_rate_limit: Option<ProbedRateLimit>,
+}
+
+const USAGE_CACHE_CLAUDE: u8 = 1;
+const USAGE_CACHE_CODEX: u8 = 2;
+const USAGE_CACHE_GEMINI: u8 = 3;
+
+static USAGE_LOG_FILE_DISK_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Total profile JSONL log file reads performed by usage scanning (for metrics & regression tests).
+pub fn usage_log_disk_read_count() -> u64 {
+    USAGE_LOG_FILE_DISK_READS.load(Ordering::Relaxed)
+}
+
+fn usage_log_file_cache() -> &'static Mutex<HashMap<(PathBuf, u8), CachedUsageLogFile>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u8), CachedUsageLogFile>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_or_scan_usage_file<F>(
+    path: &Path,
+    provider_tag: u8,
+    since: DateTime<Utc>,
+    parse_fn: F,
+) -> Option<CachedUsageLogFile>
+where
+    F: FnOnce(&mut BufReader<std::fs::File>) -> (Vec<(Option<String>, ScannedTurn)>, Option<ProbedRateLimit>, Option<ProbedRateLimit>),
+{
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let modified_dt: DateTime<Utc> = mtime.into();
+    if modified_dt < since {
+        return None;
+    }
+    let len = meta.len();
+    let key = (path.to_path_buf(), provider_tag);
+
+    if let Ok(guard) = usage_log_file_cache().lock() {
+        if let Some(hit) = guard.get(&key) {
+            if hit.len == len && hit.mtime == mtime {
+                return Some(hit.clone());
+            }
+        }
+    }
+
+    USAGE_LOG_FILE_DISK_READS.fetch_add(1, Ordering::Relaxed);
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let (turns, primary_rate_limit, secondary_rate_limit) = parse_fn(&mut reader);
+    let entry = CachedUsageLogFile {
+        len,
+        mtime,
+        turns,
+        primary_rate_limit,
+        secondary_rate_limit,
+    };
+    if let Ok(mut guard) = usage_log_file_cache().lock() {
+        if guard.len() >= 1024 && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, entry.clone());
+    }
+    Some(entry)
+}
+
 fn scan_claude_profile_logs(claude_dir: &Path, since: DateTime<Utc>) -> ScannedProfileUsage {
     let mut out = ScannedProfileUsage::default();
     let projects_dir = claude_dir.join("projects");
@@ -1925,86 +2002,106 @@ fn scan_claude_profile_logs(claude_dir: &Path, since: DateTime<Utc>) -> ScannedP
     let mut seen_ids = HashSet::new();
 
     for path in files {
-        if !file_modified_since(&path, since) {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in raw.lines() {
-            if !line.contains("\"usage\"") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let ts = v
-                .get("timestamp")
-                .and_then(|t| t.as_str())
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(Utc::now);
-            if ts < since {
-                continue;
-            }
-
-            if let Some(req_id) = v
-                .get("requestId")
-                .or_else(|| v.get("message").and_then(|m| m.get("id")))
-                .and_then(|s| s.as_str())
-            {
-                if !seen_ids.insert(req_id.to_string()) {
+        let Some(cached) = cached_or_scan_usage_file(&path, USAGE_CACHE_CLAUDE, since, |reader| {
+            let mut turns = Vec::new();
+            let mut file_seen_ids = HashSet::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if !line.contains("\"usage\"") {
                     continue;
                 }
-            }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let ts = v
+                    .get("timestamp")
+                    .and_then(|t| t.as_str())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
 
-            let msg = v.get("message");
-            let usage = msg.and_then(|m| m.get("usage")).or_else(|| v.get("usage"));
-            let Some(u) = usage else {
-                continue;
-            };
+                let req_id = v
+                    .get("requestId")
+                    .or_else(|| v.get("message").and_then(|m| m.get("id")))
+                    .and_then(|s| s.as_str())
+                    .map(String::from);
+                if let Some(ref rid) = req_id {
+                    if !file_seen_ids.insert(rid.clone()) {
+                        continue;
+                    }
+                }
 
-            let input_tokens = u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-            let output_tokens = u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-            let cache_read_tokens = u
-                .get("cache_read_input_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0);
-            let cache_write_tokens = u
-                .get("cache_creation_input_tokens")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0);
-            if input_tokens == 0 && output_tokens == 0 && cache_read_tokens == 0 {
-                continue;
-            }
+                let msg = v.get("message");
+                let usage = msg.and_then(|m| m.get("usage")).or_else(|| v.get("usage"));
+                let Some(u) = usage else {
+                    continue;
+                };
 
-            let model = msg
-                .and_then(|m| m.get("model"))
-                .or_else(|| v.get("model"))
-                .and_then(|s| s.as_str());
-            let cost_usd = v
-                .get("costUSD")
-                .or_else(|| v.get("cost_usd"))
-                .and_then(|c| c.as_f64())
-                .unwrap_or_else(|| {
-                    estimate_cost_usd(
-                        &AiProviderKind::Anthropic,
-                        model,
+                let input_tokens = u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                let output_tokens = u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                let cache_read_tokens = u
+                    .get("cache_read_input_tokens")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                let cache_write_tokens = u
+                    .get("cache_creation_input_tokens")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                if input_tokens == 0 && output_tokens == 0 && cache_read_tokens == 0 {
+                    continue;
+                }
+
+                let model = msg
+                    .and_then(|m| m.get("model"))
+                    .or_else(|| v.get("model"))
+                    .and_then(|s| s.as_str());
+                let cost_usd = v
+                    .get("costUSD")
+                    .or_else(|| v.get("cost_usd"))
+                    .and_then(|c| c.as_f64())
+                    .unwrap_or_else(|| {
+                        estimate_cost_usd(
+                            &AiProviderKind::Anthropic,
+                            model,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                            cache_write_tokens,
+                        )
+                    });
+
+                turns.push((
+                    req_id,
+                    ScannedTurn {
+                        timestamp: ts,
                         input_tokens,
                         output_tokens,
                         cache_read_tokens,
                         cache_write_tokens,
-                    )
-                });
+                        cost_usd,
+                    },
+                ));
+            }
+            (turns, None, None)
+        }) else {
+            continue;
+        };
 
-            out.turns.push(ScannedTurn {
-                timestamp: ts,
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                cost_usd,
-            });
+        for (req_id, turn) in cached.turns {
+            if turn.timestamp < since {
+                continue;
+            }
+            if let Some(rid) = req_id {
+                if !seen_ids.insert(rid) {
+                    continue;
+                }
+            }
+            out.turns.push(turn);
         }
     }
 
@@ -2022,88 +2119,122 @@ fn scan_codex_profile_logs(codex_dir: &Path, since: DateTime<Utc>) -> ScannedPro
     collect_files_by_ext(&sessions_dir, "jsonl", 5, &mut files);
 
     for path in files {
-        if !file_modified_since(&path, since) {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Some(cached) = cached_or_scan_usage_file(&path, USAGE_CACHE_CODEX, since, |reader| {
+            let mut turns = Vec::new();
+            let mut primary_rl: Option<ProbedRateLimit> = None;
+            let mut secondary_rl: Option<ProbedRateLimit> = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if !line.contains("token_count") && !line.contains("rate_limits") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let ts = v
+                    .get("timestamp")
+                    .and_then(|t| t.as_str())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+
+                let payload = v.get("payload").unwrap_or(&v);
+
+                // Parse Codex native `rate_limits` (`primary` 5h session & `secondary` 7d weekly).
+                if let Some(rl) = payload.get("rate_limits") {
+                    if let Some(p) = parse_codex_rate_limit(rl.get("primary"), ts) {
+                        if primary_rl
+                            .as_ref()
+                            .map(|cur| p.observed_at >= cur.observed_at)
+                            .unwrap_or(true)
+                        {
+                            primary_rl = Some(p);
+                        }
+                    }
+                    if let Some(s) = parse_codex_rate_limit(rl.get("secondary"), ts) {
+                        if secondary_rl
+                            .as_ref()
+                            .map(|cur| s.observed_at >= cur.observed_at)
+                            .unwrap_or(true)
+                        {
+                            secondary_rl = Some(s);
+                        }
+                    }
+                }
+
+                // Parse per-turn delta `last_token_usage` from Codex `token_count` events.
+                if let Some(tu) = payload
+                    .get("info")
+                    .and_then(|i| i.get("last_token_usage"))
+                    .or_else(|| payload.get("last_token_usage"))
+                {
+                    let input_tokens = tu.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                    let output_tokens = tu
+                        .get("output_tokens")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0);
+                    let cache_read_tokens = tu
+                        .get("cached_input_tokens")
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0);
+                    if input_tokens > 0 || output_tokens > 0 {
+                        let cost_usd = estimate_cost_usd(
+                            &AiProviderKind::OpenAi,
+                            None,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                            0,
+                        );
+                        turns.push((
+                            None,
+                            ScannedTurn {
+                                timestamp: ts,
+                                input_tokens,
+                                output_tokens,
+                                cache_read_tokens,
+                                cache_write_tokens: 0,
+                                cost_usd,
+                            },
+                        ));
+                    }
+                }
+            }
+            (turns, primary_rl, secondary_rl)
+        }) else {
             continue;
         };
-        for line in raw.lines() {
-            if !line.contains("token_count") && !line.contains("rate_limits") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let ts = v
-                .get("timestamp")
-                .and_then(|t| t.as_str())
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(Utc::now);
-            if ts < since {
-                continue;
-            }
 
-            let payload = v.get("payload").unwrap_or(&v);
-
-            // Parse Codex native `rate_limits` (`primary` 5h session & `secondary` 7d weekly).
-            if let Some(rl) = payload.get("rate_limits") {
-                if let Some(p) = parse_codex_rate_limit(rl.get("primary"), ts) {
-                    if out
-                        .primary_rate_limit
-                        .as_ref()
-                        .map(|cur| p.observed_at >= cur.observed_at)
-                        .unwrap_or(true)
-                    {
-                        out.primary_rate_limit = Some(p);
-                    }
-                }
-                if let Some(s) = parse_codex_rate_limit(rl.get("secondary"), ts) {
-                    if out
-                        .secondary_rate_limit
-                        .as_ref()
-                        .map(|cur| s.observed_at >= cur.observed_at)
-                        .unwrap_or(true)
-                    {
-                        out.secondary_rate_limit = Some(s);
-                    }
-                }
-            }
-
-            // Parse per-turn delta `last_token_usage` from Codex `token_count` events.
-            if let Some(tu) = payload
-                .get("info")
-                .and_then(|i| i.get("last_token_usage"))
-                .or_else(|| payload.get("last_token_usage"))
+        if let Some(p) = cached.primary_rate_limit {
+            if p.observed_at >= since
+                && out
+                    .primary_rate_limit
+                    .as_ref()
+                    .map(|cur| p.observed_at >= cur.observed_at)
+                    .unwrap_or(true)
             {
-                let input_tokens = tu.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                let output_tokens = tu
-                    .get("output_tokens")
-                    .and_then(|n| n.as_u64())
-                    .unwrap_or(0);
-                let cache_read_tokens = tu
-                    .get("cached_input_tokens")
-                    .and_then(|n| n.as_u64())
-                    .unwrap_or(0);
-                if input_tokens > 0 || output_tokens > 0 {
-                    let cost_usd = estimate_cost_usd(
-                        &AiProviderKind::OpenAi,
-                        None,
-                        input_tokens,
-                        output_tokens,
-                        cache_read_tokens,
-                        0,
-                    );
-                    out.turns.push(ScannedTurn {
-                        timestamp: ts,
-                        input_tokens,
-                        output_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens: 0,
-                        cost_usd,
-                    });
-                }
+                out.primary_rate_limit = Some(p);
+            }
+        }
+        if let Some(s) = cached.secondary_rate_limit {
+            if s.observed_at >= since
+                && out
+                    .secondary_rate_limit
+                    .as_ref()
+                    .map(|cur| s.observed_at >= cur.observed_at)
+                    .unwrap_or(true)
+            {
+                out.secondary_rate_limit = Some(s);
+            }
+        }
+        for (_, turn) in cached.turns {
+            if turn.timestamp >= since {
+                out.turns.push(turn);
             }
         }
     }
@@ -2142,60 +2273,71 @@ fn scan_gemini_logs(dir: &Path, since: DateTime<Utc>, out: &mut ScannedProfileUs
     let mut files = Vec::new();
     collect_files_by_ext(dir, "jsonl", 4, &mut files);
     for path in files {
-        if !file_modified_since(&path, since) {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Some(cached) = cached_or_scan_usage_file(&path, USAGE_CACHE_GEMINI, since, |reader| {
+            let mut turns = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if !line.contains("TokenCount") && !line.contains("input_tokens") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let ts = v
+                    .get("timestamp")
+                    .and_then(|t| t.as_str())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+                let u = v.get("usageMetadata").or_else(|| v.get("usage")).unwrap_or(&v);
+                let input_tokens = u
+                    .get("promptTokenCount")
+                    .or_else(|| u.get("input_tokens"))
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                let output_tokens = u
+                    .get("candidatesTokenCount")
+                    .or_else(|| u.get("output_tokens"))
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                let cache_read_tokens = u
+                    .get("cachedContentTokenCount")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                if input_tokens > 0 || output_tokens > 0 {
+                    let cost_usd = estimate_cost_usd(
+                        &AiProviderKind::Gemini,
+                        v.get("model").and_then(|s| s.as_str()),
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        0,
+                    );
+                    turns.push((
+                        None,
+                        ScannedTurn {
+                            timestamp: ts,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                            cache_write_tokens: 0,
+                            cost_usd,
+                        },
+                    ));
+                }
+            }
+            (turns, None, None)
+        }) else {
             continue;
         };
-        for line in raw.lines() {
-            if !line.contains("TokenCount") && !line.contains("input_tokens") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let ts = v
-                .get("timestamp")
-                .and_then(|t| t.as_str())
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(Utc::now);
-            if ts < since {
-                continue;
-            }
-            let u = v.get("usageMetadata").or_else(|| v.get("usage")).unwrap_or(&v);
-            let input_tokens = u
-                .get("promptTokenCount")
-                .or_else(|| u.get("input_tokens"))
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0);
-            let output_tokens = u
-                .get("candidatesTokenCount")
-                .or_else(|| u.get("output_tokens"))
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0);
-            let cache_read_tokens = u
-                .get("cachedContentTokenCount")
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0);
-            if input_tokens > 0 || output_tokens > 0 {
-                let cost_usd = estimate_cost_usd(
-                    &AiProviderKind::Gemini,
-                    v.get("model").and_then(|s| s.as_str()),
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    0,
-                );
-                out.turns.push(ScannedTurn {
-                    timestamp: ts,
-                    input_tokens,
-                    output_tokens,
-                    cache_read_tokens,
-                    cache_write_tokens: 0,
-                    cost_usd,
-                });
+        for (_, turn) in cached.turns {
+            if turn.timestamp >= since {
+                out.turns.push(turn);
             }
         }
     }
@@ -2216,17 +2358,6 @@ fn collect_files_by_ext(dir: &Path, ext: &str, depth: usize, out: &mut Vec<std::
             out.push(p);
         }
     }
-}
-
-fn file_modified_since(path: &Path, since: DateTime<Utc>) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    let Ok(modified) = meta.modified() else {
-        return true;
-    };
-    let dt: DateTime<Utc> = modified.into();
-    dt >= since
 }
 
 // -----------------------------------------------------------------------------
