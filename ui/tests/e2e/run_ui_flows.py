@@ -3177,6 +3177,31 @@ def test_34_diagram_note_export_to_pdf(page: Page, h: FlowHarness) -> None:
     assert ctx_png_path is not None
     assert Path(ctx_png_path).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
+    # 7. Create a Markdown spec (.md) and export it to PDF via topbar button -> downloads valid PDF + landing toast
+    page.locator("button[title='New Spec Note']").first.click()
+    md_modal_input = page.locator(".sf-modal input.sf-input").first
+    expect(md_modal_input).to_be_visible(timeout=5_000)
+    md_modal_input.fill("ReplicationSpec")
+    page.locator(".sf-modal button[type='submit']").first.click()
+
+    md_export_btn = page.get_by_test_id("sf-export-md-pdf-btn")
+    expect(md_export_btn).to_be_visible(timeout=8_000)
+    with page.expect_download(timeout=10_000) as md_dl_info:
+        md_export_btn.click()
+    md_dl = md_dl_info.value
+    assert md_dl.suggested_filename == "ReplicationSpec.pdf", (
+        f"Expected ReplicationSpec.pdf, got {md_dl.suggested_filename}"
+    )
+    md_pdf_path = md_dl.path()
+    assert md_pdf_path is not None
+    raw_md_pdf = Path(md_pdf_path).read_bytes()
+    assert raw_md_pdf.startswith(b"%PDF-1.4\n"), f"Invalid Markdown PDF header: {raw_md_pdf[:16]!r}"
+    assert b"%%EOF" in raw_md_pdf, "Markdown PDF missing %%EOF trailer"
+    assert b"(ReplicationSpec) Tj" in raw_md_pdf, "Markdown PDF missing document title"
+    md_toast = page.locator(".toast.toast--success", has_text="Note PDF saved").first
+    expect(md_toast).to_be_visible(timeout=5_000)
+    expect(md_toast).to_contain_text("ReplicationSpec.pdf")
+
     h.assert_no_runtime_errors("diagram_note_export_to_pdf")
 
 

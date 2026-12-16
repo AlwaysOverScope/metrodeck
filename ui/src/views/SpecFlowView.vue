@@ -16,6 +16,7 @@ import {
   type BoardPdfExportResult,
   type BoardPngExportResult,
 } from '@/utils/canvasPdfExport';
+import { exportMarkdownToPdf } from '@/utils/markdownPdfExport';
 import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
 import AeMarkdown from '@/components/AeMarkdown.vue';
@@ -204,6 +205,37 @@ const contextEditorRef = ref<InstanceType<typeof SfSpecEditor> | null>(null);
 const newMemDomain = ref('Core & Backend');
 const newMemItem = ref('');
 
+const exportingMdPdf = ref(false);
+
+async function handleExportActiveMarkdownPdf() {
+  overflowOpen.value = false;
+  if (!activeSpecPath.value || exportingMdPdf.value) return;
+  exportingMdPdf.value = true;
+  try {
+    const isContext = activeSubView.value === 'context';
+    const content = isContext ? sf.activeContextContent : sf.activeContent;
+    const title = isContext
+      ? `${activeBreadcrumb.value.title}.context`
+      : activeBreadcrumb.value.title;
+    const editorEl = isContext
+      ? ((contextEditorRef.value?.$el as HTMLElement | undefined) ?? null)
+      : ((specEditorRef.value?.$el as HTMLElement | undefined) ?? null);
+    const res = await exportMarkdownToPdf(content, {
+      title,
+      editorContainerEl: editorEl,
+    });
+    app.notifyExportLanded('PDF', res, 'Note');
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PDF export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    exportingMdPdf.value = false;
+  }
+}
+
 async function handleExportActiveBoardPdf() {
   overflowOpen.value = false;
   if (!activeSpecPath.value || !activeIsBoard.value) return;
@@ -223,19 +255,34 @@ async function handleExportActiveBoardPdf() {
   }
 }
 
-async function handleExportBoardEntryPdf(entry: NoteTreeEntry) {
-  if (!sf.isBoardPath(entry.rel_path)) return;
+async function handleExportEntryPdf(entry: NoteTreeEntry) {
   try {
-    if (sf.activeSpecPath === entry.rel_path && canvasBoardRef.value) {
-      await canvasBoardRef.value.exportToPdf();
+    if (sf.isBoardPath(entry.rel_path)) {
+      if (sf.activeSpecPath === entry.rel_path && canvasBoardRef.value) {
+        await canvasBoardRef.value.exportToPdf();
+        return;
+      }
+      const raw =
+        sf.activeSpecPath === entry.rel_path
+          ? sf.activeContent
+          : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
+      const res = await exportBoardJsonToPdf(raw, sf.displayNameForPath(entry.rel_path));
+      app.notifyExportLanded('PDF', res);
       return;
     }
-    const raw =
-      sf.activeSpecPath === entry.rel_path
-        ? sf.activeContent
-        : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
-    const res = await exportBoardJsonToPdf(raw, sf.displayNameForPath(entry.rel_path));
-    app.notifyExportLanded('PDF', res);
+    const isActive = sf.activeSpecPath === entry.rel_path;
+    const raw = isActive
+      ? sf.activeContent
+      : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
+    const editorEl =
+      isActive && activeSubView.value === 'doc'
+        ? ((specEditorRef.value?.$el as HTMLElement | undefined) ?? null)
+        : null;
+    const res = await exportMarkdownToPdf(raw, {
+      title: sf.displayNameForPath(entry.rel_path),
+      editorContainerEl: editorEl,
+    });
+    app.notifyExportLanded('PDF', res, 'Note');
   } catch (err) {
     app.addToast(
       'danger',
@@ -1413,7 +1460,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
         @duplicate-entry="handleDuplicateEntry"
         @explore-entry="handleExploreEntry"
         @history-entry="handleHistoryEntry"
-        @export-pdf-entry="handleExportBoardEntryPdf"
+        @export-pdf-entry="handleExportEntryPdf"
         @export-png-entry="handleExportBoardEntryPng"
         @open-new-agent="openNewAgentModal"
         @toggle-drawer="toggleDrawer"
@@ -1864,6 +1911,33 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 </span>
               </button>
 
+              <button
+                v-if="!activeIsBoard || activeSubView === 'context'"
+                type="button"
+                class="sf-icon-square sf-export-pdf-btn"
+                data-testid="sf-export-md-pdf-btn"
+                :disabled="exportingMdPdf"
+                title="Export note as PDF"
+                aria-label="Export note as PDF"
+                @click="void handleExportActiveMarkdownPdf()"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path
+                    d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                    stroke="currentColor"
+                    stroke-width="1.3"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+
               <div class="sf-menu-wrap">
                 <button
                   type="button"
@@ -1926,6 +2000,16 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                     @click="void handleExportActiveBoardPng()"
                   >
                     Export Diagram as PNG
+                  </button>
+                  <button
+                    v-if="!activeIsBoard || activeSubView === 'context'"
+                    type="button"
+                    class="sf-pop-item"
+                    data-testid="sf-overflow-export-md-pdf"
+                    :disabled="exportingMdPdf"
+                    @click="void handleExportActiveMarkdownPdf()"
+                  >
+                    Export as PDF
                   </button>
                   <button
                     v-if="!activeIsBoard || activeSubView === 'context'"
