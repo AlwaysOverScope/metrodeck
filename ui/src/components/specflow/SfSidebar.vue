@@ -384,14 +384,14 @@ function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
         icon: 'info',
         action: () => emit('history-entry', entry.rel_path),
       },
+      {
+        id: 'sf-export-pdf',
+        label: 'Export as PDF',
+        icon: 'external' as const,
+        action: () => emit('export-pdf-entry', entry),
+      },
       ...(isBoard
         ? [
-            {
-              id: 'sf-export-pdf',
-              label: 'Export as PDF',
-              icon: 'external' as const,
-              action: () => emit('export-pdf-entry', entry),
-            },
             {
               id: 'sf-export-png',
               label: 'Export as PNG',

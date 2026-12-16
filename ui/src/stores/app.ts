@@ -1050,10 +1050,11 @@ export const useAppStore = defineStore('app', () => {
 
   function notifyExportLanded(
     kind: 'PDF' | 'PNG',
-    result: Pick<SaveExportResult, 'filename' | 'path' | 'method' | 'saved' | 'cancelled'>
+    result: Pick<SaveExportResult, 'filename' | 'path' | 'method' | 'saved' | 'cancelled'>,
+    subject: 'Diagram' | 'Note' = 'Diagram'
   ) {
     if (result.cancelled || !result.saved) return;
-    const { title, detail } = formatExportLandingNotification(kind, result);
+    const { title, detail } = formatExportLandingNotification(kind, result, subject);
     const savedPath = result.path;
     addToast('success', title, detail, {
       force: true,
@@ -1064,7 +1065,7 @@ export const useAppStore = defineStore('app', () => {
       title,
       body: detail,
       level: 'done',
-      tag: `diagram-export-${kind.toLowerCase()}-${Date.now()}`,
+      tag: `${subject.toLowerCase()}-export-${kind.toLowerCase()}-${Date.now()}`,
       forceOs: true,
       preferences: {
         notificationsEnabled: settings.notificationsEnabled,
