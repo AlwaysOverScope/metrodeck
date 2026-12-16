@@ -1497,7 +1497,13 @@ pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
             });
 
             for peer in peers {
-                if !live_ids.contains(&peer.infra_id) || active_tasks.contains_key(&peer.infra_id) {
+                if !live_ids.contains(&peer.infra_id) {
+                    continue;
+                }
+                // Periodically drain any locally-queued `waiting_for_infra` prompts whenever a peer
+                // is healthy — even if its SSE socket stayed open across a brief HTTP blip.
+                let _ = crate::engine::drain_prompts_waiting_for_infra(&state, &peer.infra_id).await;
+                if active_tasks.contains_key(&peer.infra_id) {
                     continue;
                 }
                 let state_bg = state.clone();

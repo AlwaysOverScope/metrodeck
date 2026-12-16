@@ -1940,8 +1940,9 @@ async fn federated_subway_blackout_queues_prompt_and_flushes_on_peer_recovery() 
 
     let relay_task = metrodeck_server::peer_federation::spawn_peer_event_relay(local_state.clone());
 
-    // Enter subway blackout between Local Core and Homelab!
+    // Enter subway blackout between Local Core and Homelab (severing active sockets too)!
     peer_proxy.set_blackout(true);
+    peer_proxy.guillotine_active_connections();
 
     // 1. Local Core itself MUST remain ultra-fast (<50ms) even while Homelab is totally blacked out!
     let t_hz = Instant::now();
