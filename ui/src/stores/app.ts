@@ -168,7 +168,7 @@ import {
   isSessionExpiredSyncError,
   isTransientAuthRefreshMiss,
 } from '@/utils/sessionExpiry';
-import { shouldRefreshDaemonBeforeDesktopUpdate } from '@/utils/updateAction';
+import { shouldRefreshDaemonBeforeDesktopUpdate, skewNotice, uiDaemonSkew } from '@/utils/updateAction';
 import {
   clientNotesVault,
   getActiveCloudSyncProvider,
@@ -6237,8 +6237,16 @@ export const useAppStore = defineStore('app', () => {
         );
         const nextVer =
           chk?.available_version ?? desktopRes?.available_version ?? 'latest';
+        // Nothing to install is not the same as nothing to say. On the branch channel the
+        // Desktop shell is deliberately never replaced from a release, so a daemon rebuilt from
+        // source leaves the interface behind by design — and this used to call that "Up to date".
+        const skew = uiDaemonSkew(APP_VERSION, daemonVersion.value);
+        const notice =
+          !hasDaemonUpd && !hasDesktopUpd && !chk?.restart_required
+            ? skewNotice(skew, APP_VERSION, daemonVersion.value)
+            : null;
         addToast(
-          hasDaemonUpd || hasDesktopUpd || chk?.restart_required ? 'info' : 'success',
+          hasDaemonUpd || hasDesktopUpd || chk?.restart_required || notice ? 'info' : 'success',
           hasDaemonUpd && hasDesktopUpd
             ? `Update available: v${nextVer}`
             : hasDesktopUpd
@@ -6247,10 +6255,12 @@ export const useAppStore = defineStore('app', () => {
                 ? `Update available: v${nextVer}`
                 : chk?.restart_required
                   ? 'Restart required to activate new build'
-                  : 'Up to date',
-          hasDesktopUpd && !hasDaemonUpd
-            ? desktopRes?.status_message
-            : chk?.status_message ?? desktopRes?.status_message
+                  : (notice?.title ?? 'Up to date'),
+          notice
+            ? notice.detail
+            : hasDesktopUpd && !hasDaemonUpd
+              ? desktopRes?.status_message
+              : chk?.status_message ?? desktopRes?.status_message
         );
       }
       return systemUpdateStatus.value;

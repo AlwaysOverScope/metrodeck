@@ -5,6 +5,8 @@ import {
   isUpdateJobInProgress,
   planUpdateExecution,
   shouldRefreshDaemonBeforeDesktopUpdate,
+  skewNotice,
+  uiDaemonSkew,
   updateAction,
   UPDATE_JOB_IN_PROGRESS_STATES,
 } from '../src/utils/updateAction.ts';
@@ -196,4 +198,71 @@ test('shouldRefreshDaemonBeforeDesktopUpdate catches stale daemon cache before D
     }),
     false
   );
+});
+
+/**
+ * "Check for update" said **Up to date** whenever neither the daemon nor the Desktop shell had an
+ * update to install — which is a different question from whether the UI on screen matches the
+ * daemon it is talking to.
+ *
+ * On the branch channel the Desktop shell is deliberately never replaced from a GitHub release
+ * (`planUpdateExecution`), so a daemon rebuilt from source leaves the UI behind *by design* — and
+ * the check then reported everything as current. The skew was already computed for the Updates
+ * page and simply never reached the one place someone goes to ask.
+ */
+
+test('a UI older than its daemon is reported as behind', () => {
+  // THE case: daemon redeployed, interface not.
+  assert.equal(uiDaemonSkew('0.2.32', '0.2.34'), 'ui-behind');
+});
+
+test('matching versions are not skewed', () => {
+  assert.equal(uiDaemonSkew('0.2.34', '0.2.34'), 'none');
+});
+
+test('a UI newer than its daemon is reported too', () => {
+  // Normal while developing against a daemon you have not redeployed, and worth saying once: it
+  // explains features that appear to do nothing.
+  assert.equal(uiDaemonSkew('0.2.35', '0.2.34'), 'ui-ahead');
+});
+
+test('an unknown version is never guessed at', () => {
+  // Not connected yet, or a build with no stamped version. Silence beats inventing a direction.
+  for (const [ui, daemon] of [
+    ['', '0.2.34'],
+    ['0.2.34', ''],
+    [null, '0.2.34'],
+    ['0.2.34', undefined],
+    [null, null],
+  ] as [string | null | undefined, string | null | undefined][]) {
+    assert.equal(uiDaemonSkew(ui, daemon), 'unknown', `${ui} / ${daemon}`);
+  }
+});
+
+test('skew compares by version order, not string equality', () => {
+  // `0.2.9` vs `0.2.10` is the case a `!==` check gets right by accident and an ASCII compare gets
+  // backwards.
+  assert.equal(uiDaemonSkew('0.2.9', '0.2.10'), 'ui-behind');
+  assert.equal(uiDaemonSkew('0.2.10', '0.2.9'), 'ui-ahead');
+});
+
+test('a behind UI gets a notice naming both versions', () => {
+  const notice = skewNotice('ui-behind', '0.2.32', '0.2.34');
+  assert.ok(notice);
+  assert.match(notice!.title, /0\.2\.32/);
+  assert.match(notice!.title, /0\.2\.34/);
+  // The branch-channel case is the one that produces this silently, so it has to be mentioned.
+  assert.match(notice!.detail, /branch channel/i);
+});
+
+test('an ahead UI gets its own notice', () => {
+  const notice = skewNotice('ui-ahead', '0.2.35', '0.2.34');
+  assert.ok(notice);
+  assert.match(notice!.title, /newer/i);
+});
+
+test('no skew and unknown skew produce no notice at all', () => {
+  // So the caller keeps saying "Up to date" when that is actually true.
+  assert.equal(skewNotice('none', '0.2.34', '0.2.34'), null);
+  assert.equal(skewNotice('unknown', null, null), null);
 });
