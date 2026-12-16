@@ -4151,6 +4151,23 @@ async fn run_acp_agent_turn_inner(
     }
 }
 
+/// Minimum JSONL quiet window (ms) before declaring a tmux turn finished.
+/// When the pane is already back at its idle prompt AND the CLI has already committed a terminal
+/// stop reason (`end_turn`/`DONE`), 250ms is plenty; otherwise wait 600ms so trailing flushes land.
+pub(crate) fn jsonl_settle_quiet_ms(
+    ct: &crate::transcript::ClaudeJsonlTurnState,
+    idle_prompt_now: bool,
+) -> u64 {
+    if idle_prompt_now
+        && !ct.awaiting_tool_result
+        && crate::transcript::is_terminal_claude_stop_reason(ct.last_stop_reason.as_deref())
+    {
+        250
+    } else {
+        600
+    }
+}
+
 /// Option A (Unified Tmux): When `tmux` is available on the host, every prompt from Chat/Voice/Mobile
 /// is delivered directly into the agent's single persistent `tmux` session so Chat and Tmux are
 /// always two views of the exact same live session. Automatically drains queued follow-up prompts
@@ -4264,10 +4281,11 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             .checked_sub(std::time::Duration::from_secs(5))
             .unwrap_or_else(std::time::Instant::now);
         let mut last_emitted_activity: Option<metrodeck_protocol::AgentActivityInfo> = None;
+        let mut last_jsonl_stamp = crate::transcript::runtime_jsonl_file_stamp(&state, &spec);
         let max_turn_wait = std::time::Duration::from_secs(1800);
 
         while started.elapsed() < max_turn_wait {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
             if current_watcher_gen(&agent_id) != gen_id {
                 return;
             }
@@ -4283,18 +4301,29 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
             let prompt_info = crate::tmux::detect_interactive_prompt_in_pane(&cur);
             let cur_norm = normalize_pane_for_stability(&cur);
-
-            if cur_norm != last_norm {
-                last_snapshot = cur;
-                last_norm = cur_norm;
+            let cur_jsonl_stamp = crate::transcript::runtime_jsonl_file_stamp(&state, &spec);
+            let jsonl_grew = cur_jsonl_stamp.is_some() && cur_jsonl_stamp != last_jsonl_stamp;
+            if jsonl_grew {
+                last_jsonl_stamp = cur_jsonl_stamp;
                 saw_change = true;
-                stable_ticks = 0;
+            }
+
+            let pane_changed = cur_norm != last_norm;
+            if pane_changed || jsonl_grew {
+                if pane_changed {
+                    last_snapshot = cur;
+                    last_norm = cur_norm;
+                    saw_change = true;
+                    stable_ticks = 0;
+                }
                 let cur_activity =
                     resolve_live_activity_for_tmux(&state, &spec, Some(&last_snapshot), None).await;
                 let activity_changed = cur_activity != last_emitted_activity;
-                if (activity_changed
-                    && last_activity_emit.elapsed() >= std::time::Duration::from_millis(600))
-                    || last_transcript_ping.elapsed() >= std::time::Duration::from_secs(2)
+                if (jsonl_grew
+                    && last_transcript_ping.elapsed() >= std::time::Duration::from_millis(350))
+                    || (activity_changed
+                        && last_activity_emit.elapsed() >= std::time::Duration::from_millis(500))
+                    || last_transcript_ping.elapsed() >= std::time::Duration::from_secs(1)
                 {
                     last_transcript_ping = std::time::Instant::now();
                     last_activity_emit = std::time::Instant::now();
@@ -4310,7 +4339,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                         }),
                     );
                 }
-                continue;
+                if pane_changed {
+                    continue;
+                }
             }
 
             // If an interactive approval/question prompt is stably visible in the pane, surface
@@ -4402,12 +4433,22 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
             if saw_change {
                 stable_ticks += 1;
-                let required = if idle_prompt_now { 2 } else { 4 };
+                let has_terminal_jsonl = runtime_turn.as_ref().is_some_and(|ct| {
+                    !ct.awaiting_tool_result
+                        && crate::transcript::is_terminal_claude_stop_reason(
+                            ct.last_stop_reason.as_deref(),
+                        )
+                });
+                let required = if idle_prompt_now && has_terminal_jsonl {
+                    1
+                } else if idle_prompt_now {
+                    2
+                } else {
+                    4
+                };
                 if stable_ticks >= required {
-                    // Require a 1.2s JSONL quiet flush window for Claude/AGY before concluding Idle
-                    // so the client never sees "Done" while the final result is still flushing.
                     if let Some(ref ct) = runtime_turn {
-                        if ct.mtime_age_ms < 1200 {
+                        if ct.mtime_age_ms < jsonl_settle_quiet_ms(ct, idle_prompt_now) {
                             continue;
                         }
                     }
@@ -4415,7 +4456,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                 }
             } else if started.elapsed().as_secs() >= 20 {
                 if let Some(ref ct) = runtime_turn {
-                    if ct.mtime_age_ms < 1200 {
+                    if ct.mtime_age_ms < jsonl_settle_quiet_ms(ct, idle_prompt_now) {
                         continue;
                     }
                 }
@@ -4510,11 +4551,12 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             );
         }
 
-        // Guarantee Claude/AGY JSONL quiet flush window before settling / notifying SSE clients.
+        // Brief safety floor ONLY if JSONL was written within the last 250ms (the loop above
+        // already waited `jsonl_settle_quiet_ms`, so this avoids the old redundant 1.2s sleep).
         if !needs_input && matches!(spec.runtime, AgentRuntime::Claude | AgentRuntime::Agy) {
             if let Some(ct) = crate::transcript::runtime_jsonl_turn_state(&state, &spec) {
-                if !ct.awaiting_tool_result && ct.mtime_age_ms < 1200 {
-                    let wait_ms = (1200 - ct.mtime_age_ms).min(1200);
+                if !ct.awaiting_tool_result && ct.mtime_age_ms < 250 {
+                    let wait_ms = (250 - ct.mtime_age_ms).min(250);
                     tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
                     if current_watcher_gen(&agent_id) != gen_id {
                         return;
@@ -8831,5 +8873,25 @@ mod queue_drain_integration_tests {
 
         assert_eq!(list_queued_prompts(agent_id).len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jsonl_settle_quiet_ms_uses_fast_250ms_window_on_terminal_idle_prompt() {
+        let terminal = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: Some("end_turn".into()),
+            mtime_age_ms: 300,
+            active_activity: None,
+        };
+        assert_eq!(jsonl_settle_quiet_ms(&terminal, true), 250);
+        assert_eq!(jsonl_settle_quiet_ms(&terminal, false), 600);
+
+        let mid_turn = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: None,
+            mtime_age_ms: 300,
+            active_activity: None,
+        };
+        assert_eq!(jsonl_settle_quiet_ms(&mid_turn, true), 600);
     }
 }
