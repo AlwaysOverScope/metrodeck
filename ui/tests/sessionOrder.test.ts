@@ -7,6 +7,11 @@ import {
   resolveSortSessionsByStatus,
   sessionStatusRank,
 } from '../src/utils/sessionOrder.ts';
+import {
+  compareManualOrder,
+  pruneManualOrder,
+  reorderSessionKeys,
+} from '../src/utils/sessionOrder.ts';
 
 /**
  * Session list ordering.
@@ -204,4 +209,83 @@ test('a session is never equal to a different session', () => {
   const b = { key: 'agent:b', label: 'same', createdAt: T1 };
   assert.notEqual(compareSessionSeed(a, b), 0);
   assert.equal(compareSessionSeed(a, a), 0);
+});
+
+/**
+ * Dragging a session to a new slot in the rail.
+ *
+ * The rail held each session where it first appeared, which keeps rows still but gives no say in
+ * where they sit. These cover the arithmetic that is easy to get wrong — dragging downward, where
+ * the target's index shifts the moment the dragged row is removed.
+ */
+
+test('dragging a row downward lands it after the target, not before', () => {
+  // The off-by-one: removing the dragged row shifts every later index down by one, so reusing the
+  // target's original index drops it one slot short.
+  const order = reorderSessionKeys(['a', 'b', 'c', 'd'], 'a', 'c');
+  assert.deepEqual(order, ['b', 'c', 'a', 'd']);
+});
+
+test('dragging a row upward lands it before the target', () => {
+  assert.deepEqual(reorderSessionKeys(['a', 'b', 'c', 'd'], 'd', 'b'), ['a', 'd', 'b', 'c']);
+});
+
+test('dragging to the first slot works', () => {
+  assert.deepEqual(reorderSessionKeys(['a', 'b', 'c'], 'c', 'a'), ['c', 'a', 'b']);
+});
+
+test('dragging to the last slot works', () => {
+  assert.deepEqual(reorderSessionKeys(['a', 'b', 'c'], 'a', 'c'), ['b', 'c', 'a']);
+});
+
+test('dropping a row on itself changes nothing, wherever it sits', () => {
+  // The first slot is the case that matters: without the guard, removing the row makes its own
+  // key unfindable and the insert lands at the wrong end of the list.
+  assert.deepEqual(reorderSessionKeys(['a', 'b', 'c'], 'a', 'a'), ['a', 'b', 'c']);
+  assert.deepEqual(reorderSessionKeys(['a', 'b', 'c'], 'b', 'b'), ['a', 'b', 'c']);
+  assert.deepEqual(reorderSessionKeys(['a', 'b', 'c'], 'c', 'c'), ['a', 'b', 'c']);
+});
+
+test('a drop involving a row that is gone changes nothing', () => {
+  // The list can change under a drag — a session ending mid-gesture must not corrupt the order.
+  assert.deepEqual(reorderSessionKeys(['a', 'b'], 'zzz', 'a'), ['a', 'b']);
+  assert.deepEqual(reorderSessionKeys(['a', 'b'], 'a', 'zzz'), ['a', 'b']);
+});
+
+test('reordering never loses or duplicates a row', () => {
+  const keys = ['a', 'b', 'c', 'd', 'e'];
+  for (const moved of keys) {
+    for (const target of keys) {
+      const next = reorderSessionKeys(keys, moved, target);
+      assert.equal(next.length, keys.length, `${moved}->${target}`);
+      assert.deepEqual([...next].sort(), [...keys].sort(), `${moved}->${target}`);
+    }
+  }
+});
+
+test('recorded order decides between two placed rows', () => {
+  assert.ok(compareManualOrder(['b', 'a'], 'b', 'a')! < 0);
+  assert.ok(compareManualOrder(['b', 'a'], 'a', 'b')! > 0);
+});
+
+test('a placed row sits above an unplaced one', () => {
+  // Otherwise a newly spawned session could land in the middle of an arrangement made on purpose.
+  assert.ok(compareManualOrder(['a'], 'a', 'new')! < 0);
+  assert.ok(compareManualOrder(['a'], 'new', 'a')! > 0);
+});
+
+test('two unplaced rows fall through to the seed', () => {
+  // `null` means "no opinion", so the creation-order comparator still decides.
+  assert.equal(compareManualOrder(['a'], 'x', 'y'), null);
+  assert.equal(compareManualOrder([], 'a', 'b'), null);
+});
+
+test('closed sessions are pruned from the recorded order', () => {
+  // Otherwise the list fills with keys that mean nothing, and a recycled key inherits a
+  // stranger's slot.
+  assert.deepEqual(pruneManualOrder(['a', 'gone', 'b'], ['a', 'b', 'c']), ['a', 'b']);
+});
+
+test('pruning keeps the arrangement of what remains', () => {
+  assert.deepEqual(pruneManualOrder(['c', 'a', 'b'], ['a', 'b', 'c']), ['c', 'a', 'b']);
 });
