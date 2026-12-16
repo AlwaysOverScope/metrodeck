@@ -112,3 +112,69 @@ function parseSeedTime(raw: string | null | undefined): number | null {
   const ms = Date.parse(raw);
   return Number.isFinite(ms) ? ms : null;
 }
+
+/**
+ * A manual rail order, laid over the creation-order seed above.
+ *
+ * The rail holds each session in the slot it first appeared in, which keeps rows still but gives
+ * no say in where they sit. Dragging one to a new position records an explicit order for the keys
+ * involved; everything else keeps falling back to the seed.
+ *
+ * Sessions with no recorded position sort *after* the ordered ones. That matches what the seed
+ * already does — creation ascending, so the newest is at the bottom — rather than dropping a
+ * freshly spawned session into the middle of an arrangement someone made on purpose.
+ */
+
+/** Compare two keys against a recorded order. Returns `null` when the order has nothing to say. */
+export function compareManualOrder(
+  manualOrder: readonly string[],
+  aKey: string,
+  bKey: string
+): number | null {
+  const ia = manualOrder.indexOf(aKey);
+  const ib = manualOrder.indexOf(bKey);
+  if (ia >= 0 && ib >= 0) return ia - ib;
+  // One side was placed deliberately and the other was not, so the placed one keeps its slot
+  // above the unplaced remainder.
+  if (ia >= 0) return -1;
+  if (ib >= 0) return 1;
+  return null;
+}
+
+/**
+ * Move `movedKey` to sit where `targetKey` is, returning the new order.
+ *
+ * Takes the keys currently on screen so the recorded order is always a real arrangement of real
+ * rows rather than an accumulation of everything ever seen.
+ */
+export function reorderSessionKeys(
+  visibleKeys: readonly string[],
+  movedKey: string,
+  targetKey: string
+): string[] {
+  const from = visibleKeys.indexOf(movedKey);
+  const to = visibleKeys.indexOf(targetKey);
+  if (from < 0 || to < 0) return [...visibleKeys];
+  const next = [...visibleKeys];
+  next.splice(from, 1);
+  // `to` is already right in both directions once the dragged row is gone: dragging downward
+  // shifts the target down one, so landing *after* it is the same index; dragging upward leaves
+  // the target where it was, so landing *before* it is that index too. Dropping a row on itself
+  // needs no special case either — removing and reinserting at the same index is inert.
+  next.splice(to, 0, movedKey);
+  return next;
+}
+
+/**
+ * Drop keys that are no longer on screen.
+ *
+ * A recorded order that keeps every session ever closed would slowly fill with keys that mean
+ * nothing, and a recycled key would inherit a stranger's slot.
+ */
+export function pruneManualOrder(
+  manualOrder: readonly string[],
+  visibleKeys: readonly string[]
+): string[] {
+  const live = new Set(visibleKeys);
+  return manualOrder.filter((k) => live.has(k));
+}
