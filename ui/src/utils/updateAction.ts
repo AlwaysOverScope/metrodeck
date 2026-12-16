@@ -109,6 +109,64 @@ export function shouldRefreshDaemonBeforeDesktopUpdate({
   return compareSemVer(avail, dv) > 0;
 }
 
+/** How the running UI's version relates to the daemon it is talking to. */
+export type UiDaemonSkew = 'none' | 'ui-behind' | 'ui-ahead' | 'unknown';
+
+/**
+ * Whether the UI on screen is older than the daemon it is connected to.
+ *
+ * "Check for update" reported **Up to date** whenever neither the daemon nor the Desktop shell had
+ * an update to install — which is not the same question. On the branch channel the Desktop shell
+ * is deliberately never replaced from a GitHub release, so a daemon that has been rebuilt from
+ * source leaves the UI behind by design, and the check then cheerfully said everything was
+ * current. The skew was already computed for the Updates page and simply never reached the one
+ * place someone goes to ask.
+ *
+ * This does not change what gets installed. It changes what gets claimed.
+ */
+export function uiDaemonSkew(
+  uiVersion?: string | null,
+  daemonVersion?: string | null
+): UiDaemonSkew {
+  const ui = (uiVersion ?? '').trim();
+  const daemon = (daemonVersion ?? '').trim();
+  // Not connected yet, or a build without a stamped version. Silence beats a guess either way.
+  if (!ui || !daemon) return 'unknown';
+  const cmp = compareSemVer(daemon, ui);
+  if (cmp > 0) return 'ui-behind';
+  if (cmp < 0) return 'ui-ahead';
+  return 'none';
+}
+
+/**
+ * What to tell someone whose check found nothing to install.
+ *
+ * `null` when there is genuinely nothing to say, so the caller keeps its "Up to date".
+ */
+export function skewNotice(
+  skew: UiDaemonSkew,
+  uiVersion?: string | null,
+  daemonVersion?: string | null
+): { title: string; detail: string } | null {
+  if (skew === 'ui-behind') {
+    return {
+      title: `Interface is older than the daemon (v${uiVersion} vs v${daemonVersion})`,
+      detail:
+        'Reload to pick up a newer bundle. A Desktop App on the branch channel is not replaced ' +
+        'automatically — rebuild it to match.',
+    };
+  }
+  if (skew === 'ui-ahead') {
+    // Normal while developing against a daemon you have not redeployed. Worth saying once, since
+    // it explains features that appear to do nothing.
+    return {
+      title: `Interface is newer than the daemon (v${uiVersion} vs v${daemonVersion})`,
+      detail: 'Deploy the daemon to match, or expect newer UI features to have no backend yet.',
+    };
+  }
+  return null;
+}
+
 export function updateAction({
   checking = false,
   jobState = null,
