@@ -42,6 +42,8 @@ import {
   isInvalidFolderDropTarget,
 } from '@/utils/folderTree';
 import { METRODECK_ENTRY_MIME } from '@/utils/canvasDrop';
+import { exportBoardJsonToPdf, exportBoardJsonToPng } from '@/utils/canvasPdfExport';
+import { exportMarkdownToPdf } from '@/utils/markdownPdfExport';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -1120,6 +1122,20 @@ function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
       icon: 'open',
       action: () => void openNote(entry.rel_path),
     });
+    items.push({
+      id: 'export-pdf',
+      label: 'Export as PDF',
+      icon: 'external',
+      action: () => void handleExportNoteTreeEntryPdf(entry),
+    });
+    if (isBoardPath(entry.name)) {
+      items.push({
+        id: 'export-png',
+        label: 'Export as PNG',
+        icon: 'external',
+        action: () => void handleExportNoteTreeEntryPng(entry),
+      });
+    }
   }
 
   items.push({
@@ -3293,6 +3309,84 @@ function formatKeepExportPayload(raw: unknown): { title: string; markdown: strin
   };
 }
 
+const exportingNotePdf = ref(false);
+
+async function handleExportActiveNotePdf() {
+  if (exportingNotePdf.value || !activeNotePath.value) return;
+  exportingNotePdf.value = true;
+  showSyncExportMenu.value = false;
+  try {
+    const title =
+      activeNotePath.value
+        .split('/')
+        .pop()
+        ?.replace(/\.(md|board\.json)$/i, '') || 'Note';
+    if (isActiveBoard.value) {
+      const res = await exportBoardJsonToPdf(activeContent.value, title);
+      app.notifyExportLanded('PDF', res, 'Diagram');
+    } else {
+      const res = await exportMarkdownToPdf(activeContent.value, {
+        title,
+        editorContainerEl: canvasWrapRef.value,
+      });
+      app.notifyExportLanded('PDF', res, 'Note');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PDF export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    exportingNotePdf.value = false;
+  }
+}
+
+async function handleExportNoteTreeEntryPdf(entry: NoteTreeEntry) {
+  try {
+    const isActive = activeNotePath.value === entry.rel_path;
+    const raw = isActive
+      ? activeContent.value
+      : (await app.notesReadFile(entry.rel_path, activeProjectId.value)).content;
+    const title = entry.name.replace(/\.(md|board\.json)$/i, '') || 'Note';
+    if (isBoardPath(entry.rel_path)) {
+      const res = await exportBoardJsonToPdf(raw, title);
+      app.notifyExportLanded('PDF', res, 'Diagram');
+    } else {
+      const res = await exportMarkdownToPdf(raw, {
+        title,
+        editorContainerEl: isActive ? canvasWrapRef.value : null,
+      });
+      app.notifyExportLanded('PDF', res, 'Note');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PDF export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+async function handleExportNoteTreeEntryPng(entry: NoteTreeEntry) {
+  if (!isBoardPath(entry.rel_path)) return;
+  try {
+    const isActive = activeNotePath.value === entry.rel_path;
+    const raw = isActive
+      ? activeContent.value
+      : (await app.notesReadFile(entry.rel_path, activeProjectId.value)).content;
+    const title = entry.name.replace(/\.board\.json$/i, '') || 'Diagram';
+    const res = await exportBoardJsonToPng(raw, title);
+    app.notifyExportLanded('PNG', res, 'Diagram');
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PNG export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
 function downloadMarkdownFile(filename: string, content: string) {
   const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -3997,6 +4091,22 @@ const selectedWordCount = computed(() =>
               <div class="default-picker-head">
                 <span class="overline">Notes Sync &amp; Export</span>
               </div>
+              <button
+                type="button"
+                class="default-picker-item sync-export-item"
+                data-testid="notes-export-pdf-item"
+                :disabled="exportingNotePdf || !activeNotePath"
+                @click="void handleExportActiveNotePdf()"
+              >
+                <div class="sync-export-item__text">
+                  <span class="sync-export-item__title">
+                    {{ exportingNotePdf ? 'Exporting PDF…' : 'Export Note as PDF' }}
+                  </span>
+                  <span class="sync-export-item__sub">
+                    Save the active note with tables, code, and diagrams as a PDF
+                  </span>
+                </div>
+              </button>
               <button
                 type="button"
                 class="default-picker-item sync-export-item"
