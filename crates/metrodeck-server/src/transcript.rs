@@ -1748,7 +1748,7 @@ pub struct ClaudeJsonlTurnState {
     pub active_activity: Option<metrodeck_protocol::AgentActivityInfo>,
 }
 
-fn is_terminal_claude_stop_reason(reason: Option<&str>) -> bool {
+pub(crate) fn is_terminal_claude_stop_reason(reason: Option<&str>) -> bool {
     matches!(
         reason,
         Some("end_turn" | "max_tokens" | "stop_sequence" | "refusal" | "interrupted")
@@ -2130,6 +2130,35 @@ pub fn agy_jsonl_turn_state(
     };
 
     Some(parse_agy_jsonl_turn_state_str(&raw, mtime_age_ms))
+}
+
+/// Lightweight metadata-only `(byte_len, mtime_ms)` probe for a session's pinned JSONL
+/// transcript. Used by the turn watcher to push `agent.transcript_updated` to Chat the instant
+/// Claude/AGY flushes a new record to disk without re-reading or parsing the file.
+pub fn runtime_jsonl_file_stamp(
+    state: &AppState,
+    spec: &metrodeck_protocol::AgentSessionSpec,
+) -> Option<(u64, u128)> {
+    if !matches!(
+        spec.runtime,
+        AgentRuntime::Claude | AgentRuntime::Agy | AgentRuntime::Codex
+    ) {
+        return None;
+    }
+    let resolved_env = state
+        .integrations
+        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .ok()
+        .map(|(_, m)| m);
+    let (_, path) = resolve_pinned_transcript_path(state, spec, resolved_env.as_ref())?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ms))
 }
 
 /// Unified structured JSONL turn-state probe for both Claude and Gemini Antigravity (AGY).

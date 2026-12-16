@@ -2829,6 +2829,9 @@ watch(
 );
 
 
+let activeTranscriptFetchAgentId: string | null = null;
+let pendingTranscriptRefresh: { agentId: string; forceScroll: boolean } | null = null;
+
 async function fetchLiveTranscript(
   agentId: string | undefined,
   forceScroll = false,
@@ -2849,6 +2852,19 @@ async function fetchLiveTranscript(
     if (inFlightPrefetches.has(agentId)) return;
     inFlightPrefetches.add(agentId);
   } else {
+    // Coalesce bursty refresh triggers for the SAME agent instead of aborting the in-flight GET:
+    // aborting on every back-to-back SSE event (`agent.transcript_updated` + `agent.status_changed`)
+    // starved Chat whenever a fetch took >50ms. Only abort when switching to a different session.
+    if (activeTranscriptFetchAgentId === agentId) {
+      pendingTranscriptRefresh = {
+        agentId,
+        forceScroll:
+          Boolean(
+            pendingTranscriptRefresh?.agentId === agentId && pendingTranscriptRefresh.forceScroll
+          ) || forceScroll,
+      };
+      return;
+    }
     fetchToken = ++nextFetchToken;
     activeFetchTokenByAgent.set(agentId, fetchToken);
     if (!transcriptCache[agentId]) {
@@ -2856,6 +2872,10 @@ async function fetchLiveTranscript(
     }
     activeTranscriptAbort?.abort();
     activeTranscriptAbort = new AbortController();
+    activeTranscriptFetchAgentId = agentId;
+    if (pendingTranscriptRefresh?.agentId !== agentId) {
+      pendingTranscriptRefresh = null;
+    }
   }
   const signal = prefetchOnly ? undefined : activeTranscriptAbort?.signal;
   const startQueueSeq = app.getQueueMutationSeq(agentId);
@@ -3101,12 +3121,27 @@ async function fetchLiveTranscript(
     if (prefetchOnly) {
       inFlightPrefetches.delete(agentId);
     } else if (activeFetchTokenByAgent.get(agentId) === fetchToken) {
+      if (activeTranscriptFetchAgentId === agentId) {
+        activeTranscriptFetchAgentId = null;
+      }
       setTranscriptLoading(agentId, false);
       if (activeSession.value?.entityId === agentId && isFinalizingResponse.value) {
         isFinalizingResponse.value = false;
         if (finalizingResetTimer) {
           clearTimeout(finalizingResetTimer);
           finalizingResetTimer = null;
+        }
+      }
+      if (pendingTranscriptRefresh?.agentId === agentId) {
+        const queued = pendingTranscriptRefresh;
+        pendingTranscriptRefresh = null;
+        if (
+          isWorkViewActive.value &&
+          workMode.value === 'chat' &&
+          activeSession.value?.entityId === agentId &&
+          !isClientOffline()
+        ) {
+          void fetchLiveTranscript(queued.agentId, queued.forceScroll, false);
         }
       }
     }
@@ -4394,10 +4429,20 @@ watch(
 
 // React to SSE events for live transcript refresh, interactive prompts, and /goal updates
 let lastProcessedEventSeq = 0;
+let lastWatchedActiveEntityId: string | undefined;
+let lastWatchedActiveStatus: string | undefined;
 watch(
   () => [app.eventLog.length, app.eventLog[0]?.seq ?? 0, activeSession.value?.status] as const,
-  () => {
+  ([, , nextStatus]) => {
     const entityId = activeSession.value?.entityId;
+    let hasRelevantEventForActive = false;
+    const statusChangedForActive =
+      Boolean(entityId) &&
+      entityId === lastWatchedActiveEntityId &&
+      nextStatus !== lastWatchedActiveStatus;
+    lastWatchedActiveEntityId = entityId;
+    lastWatchedActiveStatus = nextStatus;
+
     if (entityId && app.eventLog.length > 0) {
       // Scan recent newest-first events in chronological order so multi-event bursts
       // (e.g. `agent.interactive_prompt` followed immediately by `agent.status_changed`) never drop the prompt!
@@ -4409,7 +4454,11 @@ watch(
         if (latest.seq > lastProcessedEventSeq) {
           lastProcessedEventSeq = latest.seq;
         }
-        if (latest.entity_id !== entityId || !latest.payload || typeof latest.payload !== 'object') {
+        if (latest.entity_id !== entityId) {
+          continue;
+        }
+        hasRelevantEventForActive = true;
+        if (!latest.payload || typeof latest.payload !== 'object') {
           continue;
         }
         const p = latest.payload as Record<string, unknown>;
@@ -4442,7 +4491,13 @@ watch(
         }
       }
     }
-    if (isWorkViewActive.value && workMode.value === 'chat' && entityId && !isClientOffline()) {
+    if (
+      (hasRelevantEventForActive || statusChangedForActive) &&
+      isWorkViewActive.value &&
+      workMode.value === 'chat' &&
+      entityId &&
+      !isClientOffline()
+    ) {
       void fetchLiveTranscript(entityId, false);
     }
   }
