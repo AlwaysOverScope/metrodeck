@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.2.39] - 2026-12-16
+
+### Fixes
+
+- **collab**: Resolved one-way Desktop PC to Mac collaboration sync drops and stalls (#219).
+- **agents, federation, ui**: Preserved session renames across status updates, peer SWR caches, and `refreshAll` races (#220).
+
 ## [v0.2.38] - 2026-12-15
 
 ### Performance
