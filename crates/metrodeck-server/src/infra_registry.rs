@@ -231,7 +231,7 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
     }
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
         fn GetTickCount64() -> u64;
         fn GetSystemTimes(
@@ -2493,35 +2493,23 @@ pub(crate) fn get_resolved_infra_endpoint(infra_id: &str) -> Option<String> {
 }
 
 pub(crate) fn classify_endpoint_transport(url: &str) -> &'static str {
-    let Some(host) = extract_url_host_lower(url) else {
-        return "lan";
-    };
-    if is_loopback_host_str(&host) {
-        return "localhost";
+    let a = crate::net_routes::assess_sync(url);
+    if let Some(mesh) = a.mesh {
+        return match mesh {
+            crate::net_routes::MeshProduct::Tailscale => "tailscale",
+            crate::net_routes::MeshProduct::Netbird => "netbird",
+            crate::net_routes::MeshProduct::Zerotier | crate::net_routes::MeshProduct::Wireguard => {
+                "tailscale"
+            }
+        };
     }
-    if host.ends_with(".ts.net") {
-        return "tailscale";
+    match a.kind {
+        crate::net_routes::RouteKind::Loopback => "localhost",
+        crate::net_routes::RouteKind::Mesh => "tailscale",
+        crate::net_routes::RouteKind::Lan => "lan",
+        crate::net_routes::RouteKind::Https | crate::net_routes::RouteKind::Public => "public",
+        crate::net_routes::RouteKind::Invalid => "lan",
     }
-    if host.ends_with(".netbird.cloud") || host.ends_with(".netbird.selfhosted") {
-        return "netbird";
-    }
-    if let Ok(std::net::IpAddr::V4(v4)) = host.parse::<std::net::IpAddr>() {
-        let oct = v4.octets();
-        // RFC 6598 CGNAT 100.64.0.0/10 used by Tailscale (and NetBird overlays)
-        if oct[0] == 100 && (oct[1] & 0b1100_0000) == 64 {
-            return "tailscale";
-        }
-        if oct[0] == 10
-            || (oct[0] == 172 && (16..=31).contains(&oct[1]))
-            || (oct[0] == 192 && oct[1] == 168)
-        {
-            return "lan";
-        }
-    }
-    if host.ends_with(".local") {
-        return "lan";
-    }
-    "public"
 }
 
 fn clear_resolved_infra_endpoint(infra_id: &str) {
