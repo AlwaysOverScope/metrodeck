@@ -289,11 +289,7 @@ async fn probe_peer_daemon(my_instance_id: &str, infra: &ManagedInfraSpec) -> Op
         crate::net_security::build_lan_http_client(Duration::from_millis(1500), false).ok()?;
     let my_id = my_instance_id.to_string();
     let hosts = collect_hosts(infra);
-    let fallback_auth = infra
-        .metadata
-        .get("daemon_auth_mode")
-        .and_then(|s| parse_auth_mode_str(s))
-        .unwrap_or(infra.auth_mode);
+    let fallback_auth = crate::infra_registry::effective_infra_auth_mode(infra);
 
     // Probe all candidate URLs in parallel so LAN responds in <10ms at home and
     // Tailscale MagicDNS responds quickly on the road without waiting on unreachable LAN IPs.
