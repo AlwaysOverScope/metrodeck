@@ -177,44 +177,121 @@ export function mergeSyncedManagedInfrasList(opts: {
   return Array.from(byId.values());
 }
 
+function extractComparableHost(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (isLoopbackUrl(trimmed)) return null;
+  let host = '';
+  try {
+    const withScheme = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
+    host = new URL(withScheme).hostname.toLowerCase();
+  } catch {
+    host = trimmed.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
+  }
+  host = host.replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0') {
+    return null;
+  }
+  // Never match on common Docker / libvirt / Hyper-V local virtual bridge gateways,
+  // since multiple physical machines can share 172.17.0.1 or 192.168.122.1.
+  if (
+    /^172\.(1[6-9]|2\d|3[01])\.\d+\.1$/.test(host) ||
+    host === '192.168.122.1' ||
+    host === '10.0.2.2'
+  ) {
+    return null;
+  }
+  return host;
+}
+
 /**
  * Returns `true` when `infra` represents *this* desktop machine itself (so Desktop UI keeps it
- * under "This Machine" while showing all other same-account Mac/PC machines under "Direct Machines").
+ * under "Local PC" / "This Machine" while showing all other same-account Mac/PC/Homelab machines).
  */
 export function isSelfDesktopMachineInfra(
   infra: Pick<ManagedInfraSpec, 'id' | 'mode' | 'endpoint' | 'endpoints' | 'metadata'>,
   localInfra: Pick<
     LocalInfraStatusResponse,
-    'machine_infra_id' | 'config' | 'detected_urls' | 'endpoints' | 'peer_listener_urls'
+    'machine_infra_id' | 'config' | 'detected_urls' | 'endpoints' | 'peer_listener_urls' | 'tailscale'
   > | null | undefined
 ): boolean {
   if (infra.id === 'local-pc' || infra.mode === 'local_hosted') return true;
   const selfId = localInfra?.machine_infra_id?.trim();
   if (selfId && infra.id === selfId) return true;
 
-  if (infra.metadata?.auto_hosted_peer === 'true' && localInfra) {
+  if (localInfra) {
     const localOrigins = new Set<string>();
+    const localHosts = new Set<string>();
     const rawLocal: Array<string | null | undefined> = [
       ...(localInfra.peer_listener_urls ?? []),
       ...(localInfra.endpoints ?? []).map((e) => e.url),
       ...(localInfra.detected_urls ?? []),
       localInfra.config?.public_url,
+      localInfra.tailscale?.ip ? `http://${localInfra.tailscale.ip}` : null,
+      localInfra.tailscale?.dns_name ? `http://${localInfra.tailscale.dns_name}` : null,
     ];
     for (const u of rawLocal) {
-      if (u && !isLoopbackUrl(u)) {
-        localOrigins.add(normalizeOrigin(u));
-      }
+      if (!u || isLoopbackUrl(u)) continue;
+      const host = extractComparableHost(u);
+      if (!host) continue;
+      localOrigins.add(normalizeOrigin(u));
+      localHosts.add(host);
     }
-    if (localOrigins.size > 0) {
+    if (localOrigins.size > 0 || localHosts.size > 0) {
+      const daemonEndpointsFromMeta = (infra.metadata?.daemon_endpoints ?? '')
+        .split(/[,;\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const infraUrls = [
         infra.endpoint,
         ...(infra.endpoints ?? []).map((e) => e.url),
+        infra.metadata?.daemon_endpoint,
+        ...daemonEndpointsFromMeta,
       ].filter((u): u is string => Boolean(u && !isLoopbackUrl(u)));
-      if (infraUrls.some((u) => localOrigins.has(normalizeOrigin(u)))) {
+      if (
+        infraUrls.some((u) => {
+          const h = extractComparableHost(u);
+          if (!h) return false;
+          return localOrigins.has(normalizeOrigin(u)) || localHosts.has(h);
+        })
+      ) {
         return true;
       }
     }
   }
+  return false;
+}
+
+/**
+ * Returns `true` for local cross-boundary sub-environments (WSL distros, Windows host interop,
+ * local shell workspace) that belong grouped under "Local PC" rather than as separate computers
+ * in the new-session Host selector.
+ */
+export function isLocalSubEnvironmentHost(target: {
+  id?: string | null;
+  host_id?: string | null;
+  transport?: string | null;
+  relation?: string | null;
+  default_driver?: string | null;
+}): boolean {
+  const id = (target.host_id ?? target.id ?? '').trim().toLowerCase();
+  if (
+    id === 'local-default' ||
+    id === 'local-workspace' ||
+    id === 'local-pc' ||
+    id === 'windows-host' ||
+    id.startsWith('wsl-')
+  ) {
+    return true;
+  }
+  const transport = (target.transport ?? '').trim().toLowerCase();
+  if (transport === 'local_shell' || transport === 'windows_host' || transport === 'wsl_distro') {
+    return true;
+  }
+  const relation = (target.relation ?? '').trim().toLowerCase();
+  if (relation === 'local_workspace') return true;
+  const driver = (target.default_driver ?? '').trim().toLowerCase();
+  if (driver === 'wsl' || driver === 'windows-interop') return true;
   return false;
 }
 
