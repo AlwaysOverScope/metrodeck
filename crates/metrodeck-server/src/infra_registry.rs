@@ -2020,6 +2020,20 @@ pub async fn infra_v1_environments(
     })))
 }
 
+/// `POST /infra/v1/update` — Embedded self-update endpoint on `metrodeck-daemon`.
+/// Protected by `daemon_auth_middleware` (OIDC / pairing token / device session / loopback)
+/// so headless `metrodeck-daemon` host nodes (e.g. Homelab) can self-update directly without
+/// needing a separate `ae-infra` binary.
+pub async fn infra_v1_update(
+    State(state): State<AppState>,
+    body: Option<Json<TriggerInfraUpdateRequest>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let result =
+        crate::updater::trigger_self_update_for_infra(&state, req.auto_restart, req.dry_run).await?;
+    Ok(Json(result))
+}
+
 // -----------------------------------------------------------------------------
 // Managed Infra Registry & 1-Click Installers (`/api/v1/infras/*`)
 // -----------------------------------------------------------------------------
@@ -5708,8 +5722,325 @@ fn find_local_ae_infra_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists() && p.is_file())
 }
 
-/// `POST /api/v1/infras/{id}/update` — Ping a remote Infra to self-update via `/infra/v1/update`,
-/// with an automatic SSH atomic binary push fallback when developing locally before a GitHub Release is published.
+async fn send_authed_infra_post(
+    state: &AppState,
+    spec: &ManagedInfraSpec,
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    payload: Option<&Value>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let url = format!("{base}{path}");
+    let token = resolve_infra_auth_token_fresh_for_endpoint(state, spec, base, false).await;
+    let mut http_req = client.post(&url);
+    if let Some(body) = payload {
+        http_req = http_req.json(body);
+    }
+    if let Some(ref t) = token {
+        http_req = http_req.bearer_auth(t);
+    }
+    let mut resp = http_req.send().await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && spec.auth_mode == InfraAuthMode::Oidc {
+        if let Some(fresh_tok) =
+            resolve_infra_auth_token_fresh_for_endpoint(state, spec, base, true).await
+        {
+            let mut retry_req = client.post(&url).bearer_auth(&fresh_tok);
+            if let Some(body) = payload {
+                retry_req = retry_req.json(body);
+            }
+            if let Ok(retry_resp) = retry_req.send().await {
+                resp = retry_resp;
+            }
+        }
+    }
+    Ok(resp)
+}
+
+/// Fallback updater for peer `metrodeck-daemon` instances that do not yet mount `/infra/v1/update`
+/// (e.g. headless Homelab nodes running `v0.2.x` or `v0.3.0`). Uses the daemon's built-in
+/// `/api/v1/system/update/check`, `/api/v1/system/update/apply`, and `/api/v1/system/restart`.
+async fn trigger_peer_daemon_system_update(
+    state: &AppState,
+    spec: &ManagedInfraSpec,
+    client: &reqwest::Client,
+    base: &str,
+    req: &TriggerInfraUpdateRequest,
+) -> Option<Value> {
+    let check_resp =
+        send_authed_infra_post(state, spec, client, base, "/api/v1/system/update/check", None)
+            .await
+            .ok()?;
+    let check_status = check_resp.status();
+    if check_status == reqwest::StatusCode::NOT_FOUND
+        || check_status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        return None;
+    }
+    let check_body = check_resp.json::<Value>().await.unwrap_or(Value::Null);
+    if !check_status.is_success() {
+        let status_label = if check_status == reqwest::StatusCode::UNAUTHORIZED
+            || check_status == reqwest::StatusCode::FORBIDDEN
+        {
+            "unauthorized"
+        } else {
+            "check_failed"
+        };
+        let err_msg = check_body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| format!("Peer daemon update check returned HTTP {check_status}."));
+        return Some(json!({
+            "ok": false,
+            "method": "peer_daemon_update",
+            "result": {
+                "status": status_label,
+                "updated": false,
+                "message": err_msg,
+            }
+        }));
+    }
+
+    let job_state = check_body
+        .get("job")
+        .and_then(|j| j.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(
+        job_state,
+        "checking" | "downloading" | "pulling" | "building" | "installing"
+    ) {
+        let msg = check_body
+            .get("job")
+            .and_then(|j| j.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("An update job is already in progress on this peer daemon.");
+        return Some(json!({
+            "ok": true,
+            "method": "peer_daemon_update",
+            "result": {
+                "status": "updating",
+                "updated": false,
+                "message": msg,
+            }
+        }));
+    }
+
+    let check = check_body.get("check").unwrap_or(&Value::Null);
+    let current_version = check
+        .get("current_version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let available_version = check.get("available_version").and_then(Value::as_str);
+    let update_available = check
+        .get("update_available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let restart_required = check
+        .get("restart_required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let status_message = check
+        .get("status_message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    if req.dry_run {
+        let status = if update_available {
+            "update_available"
+        } else if restart_required {
+            "restart_required"
+        } else {
+            "up_to_date"
+        };
+        return Some(json!({
+            "ok": true,
+            "method": "peer_daemon_update",
+            "result": {
+                "status": status,
+                "updated": false,
+                "current_version": current_version,
+                "available_version": available_version,
+                "restart_required": restart_required,
+                "message": if status_message.is_empty() {
+                    format!("Peer metrodeck-daemon is on v{}.", current_version.trim_start_matches(['v', 'V']))
+                } else {
+                    status_message.to_string()
+                },
+            }
+        }));
+    }
+
+    if !update_available && !restart_required {
+        return Some(json!({
+            "ok": true,
+            "method": "peer_daemon_update",
+            "result": {
+                "status": "up_to_date",
+                "updated": false,
+                "current_version": current_version,
+                "available_version": available_version,
+                "message": if status_message.is_empty() {
+                    format!("Peer metrodeck-daemon is already up to date (v{}).", current_version.trim_start_matches(['v', 'V']))
+                } else {
+                    status_message.to_string()
+                },
+            }
+        }));
+    }
+
+    if !update_available && restart_required {
+        if req.auto_restart {
+            match send_authed_infra_post(state, spec, client, base, "/api/v1/system/restart", None)
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    return Some(json!({
+                        "ok": true,
+                        "method": "peer_daemon_update",
+                        "result": {
+                            "status": "restarting",
+                            "updated": true,
+                            "restart_scheduled": true,
+                            "current_version": current_version,
+                            "message": "Newer metrodeck-daemon binary already installed on peer; restart scheduled (detached tmux sessions and database state are preserved).",
+                        }
+                    }));
+                }
+                Ok(r) => {
+                    let st = r.status();
+                    let body = r.json::<Value>().await.unwrap_or(Value::Null);
+                    let err = body
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("Peer restart returned HTTP {st}."));
+                    return Some(json!({
+                        "ok": false,
+                        "method": "peer_daemon_update",
+                        "result": {
+                            "status": "restart_failed",
+                            "updated": false,
+                            "message": err,
+                        }
+                    }));
+                }
+                Err(e) => {
+                    return Some(json!({
+                        "ok": false,
+                        "method": "peer_daemon_update",
+                        "result": {
+                            "status": "restart_failed",
+                            "updated": false,
+                            "message": format!("Failed to request peer daemon restart: {e}"),
+                        }
+                    }));
+                }
+            }
+        }
+        return Some(json!({
+            "ok": true,
+            "method": "peer_daemon_update",
+            "result": {
+                "status": "restart_required",
+                "updated": false,
+                "restart_scheduled": false,
+                "current_version": current_version,
+                "message": "Newer metrodeck-daemon binary is installed on peer; restart required.",
+            }
+        }));
+    }
+
+    let apply_payload = json!({
+        "strategy": "auto",
+        "rebuild_dashboard": false,
+        "auto_restart": req.auto_restart,
+    });
+    match send_authed_infra_post(
+        state,
+        spec,
+        client,
+        base,
+        "/api/v1/system/update/apply",
+        Some(&apply_payload),
+    )
+    .await
+    {
+        Ok(resp) => {
+            let st = resp.status();
+            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            if st.is_success() {
+                let target_label = available_version
+                    .map(|v| format!("v{}", v.trim_start_matches(['v', 'V'])))
+                    .unwrap_or_else(|| "latest release".to_string());
+                let status = if req.auto_restart {
+                    "updating_restarting"
+                } else {
+                    "updating"
+                };
+                Some(json!({
+                    "ok": true,
+                    "method": "peer_daemon_update",
+                    "result": {
+                        "status": status,
+                        "updated": true,
+                        "restart_scheduled": req.auto_restart,
+                        "current_version": current_version,
+                        "target_version": available_version,
+                        "job": body.get("job").cloned().unwrap_or(Value::Null),
+                        "message": format!(
+                            "Started peer metrodeck-daemon update from v{} to {}{}. Detached tmux sessions and database state are preserved.",
+                            current_version.trim_start_matches(['v', 'V']),
+                            target_label,
+                            if req.auto_restart { " with auto-restart" } else { "" }
+                        ),
+                    }
+                }))
+            } else if st == reqwest::StatusCode::CONFLICT {
+                Some(json!({
+                    "ok": true,
+                    "method": "peer_daemon_update",
+                    "result": {
+                        "status": "updating",
+                        "updated": false,
+                        "message": body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("An update job is already in progress on the peer daemon."),
+                    }
+                }))
+            } else {
+                let err = body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("Peer daemon update apply returned HTTP {st}."));
+                Some(json!({
+                    "ok": false,
+                    "method": "peer_daemon_update",
+                    "result": {
+                        "status": "update_failed",
+                        "updated": false,
+                        "message": err,
+                    }
+                }))
+            }
+        }
+        Err(e) => Some(json!({
+            "ok": false,
+            "method": "peer_daemon_update",
+            "result": {
+                "status": "update_failed",
+                "updated": false,
+                "message": format!("Failed to trigger peer daemon update: {e}"),
+            }
+        })),
+    }
+}
+
+/// `POST /api/v1/infras/{id}/update` — Ping a remote Infra or peer `metrodeck-daemon` to self-update
+/// via `/infra/v1/update`, falling back automatically to `/api/v1/system/update/*` for older peer
+/// daemons (`v0.2.x` / `v0.3.0`) and SSH atomic binary push when configured.
 pub async fn api_trigger_infra_update(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -5732,8 +6063,28 @@ pub async fn api_trigger_infra_update(
     let mut http_result: Option<Value> = None;
     if !req.prefer_ssh_push {
         let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
-        let base = resolved_base.trim_end_matches('/');
-        let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, base, false).await;
+        let primary_base = resolved_base.trim_end_matches('/').to_string();
+        let mut candidate_bases = vec![primary_base.clone()];
+        if let Some(peer) = crate::peer_federation::find_peer_for_target_infra(&state, &spec.id).await
+        {
+            let peer_base = peer.base_url.trim_end_matches('/').to_string();
+            if !peer_base.is_empty() && !candidate_bases.iter().any(|b| b == &peer_base) {
+                candidate_bases.push(peer_base);
+            }
+        }
+        // Also check explicit `daemon_endpoint` metadata in case `endpoint` points to a
+        // non-running `:8430` port while `metrodeck-daemon` is serving on `:8420`.
+        if let Some(meta_ep) = spec
+            .metadata
+            .get("daemon_endpoint")
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+        {
+            if !candidate_bases.iter().any(|b| b == &meta_ep) {
+                candidate_bases.push(meta_ep);
+            }
+        }
+
         let payload = json!({
             "target_version": req.target_version,
             "release_url": req.release_url,
@@ -5745,43 +6096,77 @@ pub async fn api_trigger_infra_update(
         if let Ok(client) =
             crate::net_security::build_lan_http_client(std::time::Duration::from_secs(60), false)
         {
-            let mut http_req = client.post(format!("{base}/infra/v1/update")).json(&payload);
-            if let Some(ref t) = token {
-                http_req = http_req.bearer_auth(t);
-            }
-            if let Ok(mut resp) = http_req.send().await {
-                if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-                    && spec.auth_mode == InfraAuthMode::Oidc
+            for base in &candidate_bases {
+                if let Ok(resp) = send_authed_infra_post(
+                    &state,
+                    &spec,
+                    &client,
+                    base,
+                    "/infra/v1/update",
+                    Some(&payload),
+                )
+                .await
                 {
-                    if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
-                        if let Ok(retry_resp) = client
-                            .post(format!("{base}/infra/v1/update"))
-                            .json(&payload)
-                            .bearer_auth(&fresh_tok)
-                            .send()
-                            .await
-                        {
-                            resp = retry_resp;
+                    let status_code = resp.status();
+                    if status_code.is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            let status_str =
+                                val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                            let updated =
+                                val.get("updated").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if updated
+                                || matches!(
+                                    status_str,
+                                    "up_to_date"
+                                        | "update_available"
+                                        | "updating"
+                                        | "updating_restarting"
+                                        | "restarting"
+                                        | "restart_required"
+                                        | "policy_disabled"
+                                )
+                                || req.dry_run
+                            {
+                                return Ok(Json(json!({
+                                    "ok": true,
+                                    "method": "http_self_update",
+                                    "result": val,
+                                })));
+                            }
+                            http_result = Some(val);
                         }
-                    }
-                }
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        let status_str = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                        let updated = val.get("updated").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if updated
-                            || status_str == "up_to_date"
-                            || status_str == "update_available"
-                            || status_str == "policy_disabled"
-                            || req.dry_run
+                    } else if matches!(
+                        status_code,
+                        reqwest::StatusCode::NOT_FOUND
+                            | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                            | reqwest::StatusCode::NOT_IMPLEMENTED
+                    ) {
+                        // Older peer `metrodeck-daemon` instances (e.g. v0.2.x / v0.3.0) do not
+                        // mount `/infra/v1/update` yet, but they already serve `/api/v1/system/update/*`.
+                        if let Some(peer_outcome) =
+                            trigger_peer_daemon_system_update(&state, &spec, &client, base, &req)
+                                .await
                         {
-                            return Ok(Json(json!({
-                                "ok": true,
-                                "method": "http_self_update",
-                                "result": val,
-                            })));
+                            return Ok(Json(peer_outcome));
                         }
-                        http_result = Some(val);
+                    } else if status_code == reqwest::StatusCode::UNAUTHORIZED
+                        || status_code == reqwest::StatusCode::FORBIDDEN
+                    {
+                        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+                        let err_msg = body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "Remote machine rejected update request (HTTP {status_code})."
+                                )
+                            });
+                        http_result = Some(json!({
+                            "status": "unauthorized",
+                            "updated": false,
+                            "message": err_msg,
+                        }));
                     }
                 }
             }
@@ -5892,7 +6277,7 @@ pub async fn api_trigger_infra_update(
         "result": http_result.unwrap_or_else(|| json!({
             "status": "unavailable",
             "updated": false,
-            "message": "Could not reach /infra/v1/update and no SSH binary push fallback was available.",
+            "message": "Could not reach /infra/v1/update or peer /api/v1/system/update/check, and no SSH binary push fallback was available.",
         })),
     })))
 }
@@ -8591,6 +8976,314 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
         assert!(
             seq_after_change > seq_after_second,
             "material endpoint change must upsert and emit infra.managed_upserted"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn sample_peer_infra(id: &str, endpoint: &str) -> ManagedInfraSpec {
+        let now = Utc::now();
+        ManagedInfraSpec {
+            id: id.into(),
+            name: "Homelab".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: endpoint.into(),
+            endpoints: vec![InfraEndpointCandidate {
+                kind: InfraEndpointKind::Localhost,
+                url: endpoint.into(),
+                priority: 10,
+            }],
+            connectivity: InfraConnectivityMode::default(),
+            auth_mode: InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: Default::default(),
+            drivers: vec!["local".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: Some(now),
+            setup_state: Some(InfraSetupState::Ready),
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: std::collections::BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn trigger_infra_update_falls_back_to_legacy_peer_daemon_system_update() {
+        use axum::{routing::post as axum_post, Json as AxumJson, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let apply_calls_clone = apply_calls.clone();
+
+        // Simulate a legacy headless Homelab `metrodeck-daemon` (e.g. v0.2.x / v0.3.0)
+        // that does NOT expose `/infra/v1/update` (404), only `/api/v1/system/update/*`.
+        let legacy_peer = Router::new()
+            .route(
+                "/api/v1/system/update/check",
+                axum_post(|| async {
+                    AxumJson(json!({
+                        "ok": true,
+                        "check": {
+                            "current_version": "0.2.21",
+                            "available_version": "0.3.0",
+                            "update_available": true,
+                            "restart_required": false,
+                            "status_message": "Update v0.3.0 available"
+                        },
+                        "job": { "state": "idle" }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/system/update/apply",
+                axum_post(move |AxumJson(body): AxumJson<Value>| {
+                    let calls = apply_calls_clone.clone();
+                    async move {
+                        assert_eq!(body.get("auto_restart").and_then(Value::as_bool), Some(true));
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        AxumJson(json!({
+                            "ok": true,
+                            "started": true,
+                            "job": { "state": "checking", "message": "Starting update…" }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, legacy_peer).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-update-legacy-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let peer_url = format!("http://{addr}");
+        let peer_spec = sample_peer_infra("homelab-legacy", &peer_url);
+        state.store.upsert_managed_infra(peer_spec).unwrap();
+
+        // 1. Dry-run should check peer daemon without triggering apply.
+        let dry_res = api_trigger_infra_update(
+            State(state.clone()),
+            AxumPath("homelab-legacy".to_string()),
+            Some(Json(TriggerInfraUpdateRequest {
+                auto_restart: true,
+                dry_run: true,
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(dry_res.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            dry_res.get("method").and_then(Value::as_str),
+            Some("peer_daemon_update")
+        );
+        assert_eq!(
+            dry_res.pointer("/result/status").and_then(Value::as_str),
+            Some("update_available")
+        );
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Live update should trigger `/api/v1/system/update/apply` with `auto_restart: true`.
+        let apply_res = api_trigger_infra_update(
+            State(state.clone()),
+            AxumPath("homelab-legacy".to_string()),
+            Some(Json(TriggerInfraUpdateRequest {
+                auto_restart: true,
+                dry_run: false,
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(apply_res.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            apply_res.get("method").and_then(Value::as_str),
+            Some("peer_daemon_update")
+        );
+        assert_eq!(
+            apply_res.pointer("/result/status").and_then(Value::as_str),
+            Some("updating_restarting")
+        );
+        assert_eq!(
+            apply_res.pointer("/result/updated").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            apply_res
+                .pointer("/result/target_version")
+                .and_then(Value::as_str),
+            Some("0.3.0")
+        );
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Also verify fallback via `metadata.daemon_endpoint` when primary endpoint is unreachable.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let mut split_port_spec =
+            sample_peer_infra("homelab-split-port", &format!("http://{dead_addr}"));
+        split_port_spec
+            .metadata
+            .insert("daemon_endpoint".into(), peer_url);
+        state.store.upsert_managed_infra(split_port_spec).unwrap();
+        let split_res = api_trigger_infra_update(
+            State(state),
+            AxumPath("homelab-split-port".to_string()),
+            Some(Json(TriggerInfraUpdateRequest {
+                auto_restart: true,
+                dry_run: true,
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(split_res.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            split_res.get("method").and_then(Value::as_str),
+            Some("peer_daemon_update")
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn trigger_infra_update_calls_embedded_infra_v1_update_on_peer_daemon() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-update-embedded-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let peer_cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("peer-creds"),
+            workspaces_dir: tmp.join("peer-ws"),
+            db_path: tmp.join("peer.db"),
+            auth_mode: InfraAuthMode::Disabled,
+            ..crate::state::AppConfig::default()
+        };
+        let peer_state = AppState::new(peer_cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        // Force peer updater into offline branch mode so test never relies on live GitHub API.
+        let mut peer_upd_cfg = crate::updater::load_update_config(&peer_state);
+        peer_upd_cfg.channel = "branch".to_string();
+        peer_state
+            .store
+            .set_system_setting("system.updater_config", &peer_upd_cfg)
+            .unwrap();
+
+        let peer_app = crate::build_router(peer_state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                peer_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let local_cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("local-creds"),
+            workspaces_dir: tmp.join("local-ws"),
+            db_path: tmp.join("local.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let local_state =
+            AppState::new(local_cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let peer_url = format!("http://{addr}");
+        let peer_spec = sample_peer_infra("homelab-peer", &peer_url);
+        local_state.store.upsert_managed_infra(peer_spec).unwrap();
+
+        let res = api_trigger_infra_update(
+            State(local_state),
+            AxumPath("homelab-peer".to_string()),
+            Some(Json(TriggerInfraUpdateRequest {
+                auto_restart: true,
+                dry_run: true,
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            res.get("method").and_then(Value::as_str),
+            Some("http_self_update")
+        );
+        assert_eq!(
+            res.pointer("/result/current_version")
+                .and_then(Value::as_str),
+            Some(crate::updater::DAEMON_VERSION)
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn embedded_infra_v1_update_requires_daemon_auth_for_remote_peers() {
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-infra-v1-update-auth-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            auth_mode: InfraAuthMode::PairingToken,
+            pairing_token: Some("super-secret-peer-token".to_string()),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let app = crate::build_router(state);
+        let remote_peer: std::net::SocketAddr = "100.64.0.22:54321".parse().unwrap();
+
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/infra/v1/update")
+            .header(header::HOST, "100.64.0.11:8420")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"dry_run":true}"#))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(remote_peer));
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "POST /infra/v1/update must reject unauthenticated non-loopback requests"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
