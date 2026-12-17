@@ -562,14 +562,35 @@ impl IntegrationManager {
         open_host_browser: bool,
     ) -> Result<(PathBuf, PathBuf), String> {
         let bin_dir = profile_root.join("bin");
-        let hook_path = bin_dir.join("ae-browser");
+        let _ = std::fs::create_dir_all(&bin_dir);
         let url_file = profile_root.join("auth_url.txt");
         if reset_url_file {
             let _ = std::fs::remove_file(&url_file);
         }
 
-        let open_block = if open_host_browser {
-            r#"  # Open in host browser in the background (WSL -> Windows browser, Linux -> xdg-open, macOS -> open)
+        #[cfg(windows)]
+        {
+            let hook_path = bin_dir.join("ae-browser.cmd");
+            let open_line = if open_host_browser {
+                "  start \"\" \"%URL%\"\r\n"
+            } else {
+                "  rem Remote/Android client mode: URL captured to auth_url.txt without popping host browser\r\n"
+            };
+            let script = format!(
+                "@echo off\r\nsetlocal\r\nset \"URL=%~1\"\r\nif not \"%URL%\"==\"\" (\r\n  >\"{url_file}\" echo %URL%\r\n{open_line})\r\nexit /b 0\r\n",
+                url_file = url_file.display(),
+                open_line = open_line,
+            );
+            std::fs::write(&hook_path, script)
+                .map_err(|e| format!("write browser hook {}: {e}", hook_path.display()))?;
+            return Ok((hook_path, url_file));
+        }
+
+        #[cfg(not(windows))]
+        {
+            let hook_path = bin_dir.join("ae-browser");
+            let open_block = if open_host_browser {
+                r#"  # Open in host browser in the background (WSL -> Windows browser, Linux -> xdg-open, macOS -> open)
   if [ -n "$WSL_DISTRO_NAME" ] || [ -x "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
     PS_BIN="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
     [ -x "$PS_BIN" ] || PS_BIN="$(command -v powershell.exe 2>/dev/null || true)"
@@ -583,12 +604,12 @@ impl IntegrationManager {
   elif [ -x "/usr/bin/open" ]; then
     /usr/bin/open "$URL" </dev/null >/dev/null 2>&1 &
   fi"#
-        } else {
-            "  # Remote/Android client mode: URL captured cleanly to auth_url.txt without popping host browser"
-        };
+            } else {
+                "  # Remote/Android client mode: URL captured cleanly to auth_url.txt without popping host browser"
+            };
 
-        let script = format!(
-            r#"#!/bin/sh
+            let script = format!(
+                r#"#!/bin/sh
 URL="$1"
 if [ -n "$URL" ]; then
   printf '%s\n' "$URL" > "{url_file}"
@@ -596,31 +617,32 @@ if [ -n "$URL" ]; then
 fi
 exit 0
 "#,
-            url_file = url_file.display(),
-            open_block = open_block
-        );
+                url_file = url_file.display(),
+                open_block = open_block
+            );
 
-        std::fs::write(&hook_path, script)
-            .map_err(|e| format!("write browser hook {}: {e}", hook_path.display()))?;
+            std::fs::write(&hook_path, script)
+                .map_err(|e| format!("write browser hook {}: {e}", hook_path.display()))?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o700));
-            for alias in [
-                "xdg-open",
-                "open",
-                "wslview",
-                "sensible-browser",
-                "x-www-browser",
-            ] {
-                let link_path = bin_dir.join(alias);
-                let _ = std::fs::remove_file(&link_path);
-                let _ = std::os::unix::fs::symlink(&hook_path, &link_path);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o700));
+                for alias in [
+                    "xdg-open",
+                    "open",
+                    "wslview",
+                    "sensible-browser",
+                    "x-www-browser",
+                ] {
+                    let link_path = bin_dir.join(alias);
+                    let _ = std::fs::remove_file(&link_path);
+                    let _ = std::os::unix::fs::symlink(&hook_path, &link_path);
+                }
             }
-        }
 
-        Ok((hook_path, url_file))
+            Ok((hook_path, url_file))
+        }
     }
 
     /// Build a strictly scrubbed environment for running provider CLI login/status/logout
@@ -631,35 +653,78 @@ exit 0
         browser_hook: Option<&Path>,
     ) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
-        let host_home = std::env::var("HOME")
+        let host_home = host_home_dir();
+        let host_appdata = std::env::var("APPDATA")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
-        let mut path_parts: Vec<String> = Vec::new();
+        let host_local_appdata = std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+
+        let mut prepend_dirs: Vec<PathBuf> = Vec::new();
         if browser_hook.is_some() {
-            path_parts.push(profile_root.join("bin").to_string_lossy().into_owned());
+            prepend_dirs.push(profile_root.join("bin"));
         }
-        let base_path =
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
-        path_parts.push(base_path.clone());
-        // Ensure user-local toolchains (~/.local/bin, ~/.cargo/bin) are always reachable under
-        // non-login/systemd daemons so claude/agy/codex/node/cargo never go missing.
-        if let Some(ref hh) = host_home {
-            for rel in [".local/bin", ".cargo/bin"] {
-                let candidate = hh.join(rel);
-                if candidate.is_dir() {
-                    let s = candidate.to_string_lossy().into_owned();
-                    if !base_path.split(':').any(|p| p == s) {
-                        path_parts.push(s);
-                    }
-                }
+        let base_path = std::env::var("PATH").unwrap_or_else(|_| {
+            if cfg!(windows) {
+                String::new()
+            } else {
+                "/usr/local/bin:/usr/bin:/bin".into()
             }
-        }
-        let effective_path = path_parts.join(":");
+        });
+        let extra_user_dirs = collect_user_cli_dirs(
+            host_home.as_deref(),
+            host_appdata.as_deref(),
+            host_local_appdata.as_deref(),
+        );
+        let effective_path =
+            build_effective_path_env(&prepend_dirs, &base_path, &extra_user_dirs);
 
         env.insert("PATH".into(), effective_path);
         env.insert("TERM".into(), "xterm-256color".into());
         env.insert("LANG".into(), "C.UTF-8".into());
+
+        // On Windows, `cmd.env_clear()` removes OS runtime essentials (`SYSTEMROOT`, `COMSPEC`,
+        // `PATHEXT`, `TEMP`, etc.) that executables, Winsock DNS, and `.cmd` shims require.
+        // Forward only safe OS/system variables while keeping `HOME`/`USERPROFILE`/`APPDATA`
+        // strictly isolated inside `profile_root`.
+        #[cfg(windows)]
+        {
+            for win_sys_key in [
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "PATHEXT",
+                "SystemDrive",
+                "OS",
+                "NUMBER_OF_PROCESSORS",
+                "PROCESSOR_ARCHITECTURE",
+                "TEMP",
+                "TMP",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "CommonProgramFiles",
+            ] {
+                if let Ok(v) = std::env::var(win_sys_key) {
+                    if !v.is_empty() {
+                        env.insert(win_sys_key.into(), v);
+                    }
+                }
+            }
+            let iso_home = profile_root.join("home");
+            let iso_roaming = profile_root.join("appdata").join("roaming");
+            let iso_local = profile_root.join("appdata").join("local");
+            let _ = std::fs::create_dir_all(&iso_roaming);
+            let _ = std::fs::create_dir_all(&iso_local);
+            env.insert("USERPROFILE".into(), iso_home.to_string_lossy().into_owned());
+            env.insert("APPDATA".into(), iso_roaming.to_string_lossy().into_owned());
+            env.insert(
+                "LOCALAPPDATA".into(),
+                iso_local.to_string_lossy().into_owned(),
+            );
+        }
 
         // Preserve host Rust toolchain homes so `cargo` / `rustc` / `rustup` keep working
         // inside isolated agent sessions even though HOME is overridden below.
@@ -1237,10 +1302,7 @@ exit 0
                 )
             })?;
 
-        let mut cmd = CommandBuilder::new(&resolved_bin);
-        for arg in &cmd_argv[1..] {
-            cmd.arg(arg);
-        }
+        let mut cmd = build_pty_command(&resolved_bin, &cmd_argv[1..]);
         cmd.cwd(&profile_root);
         cmd.env_clear();
         for (k, v) in &iso_env {
@@ -2708,28 +2770,241 @@ exit 0
     }
 }
 
-fn resolve_binary_in_path(bin: &str, path_env: Option<&str>) -> Option<PathBuf> {
-    let candidate = Path::new(bin);
-    if candidate.is_absolute() || bin.contains('/') {
-        return candidate.is_file().then(|| candidate.to_path_buf());
+fn host_home_dir() -> Option<PathBuf> {
+    if let Ok(h) = std::env::var("HOME") {
+        if !h.trim().is_empty() {
+            return Some(PathBuf::from(h));
+        }
     }
-    let search = path_env
-        .map(String::from)
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
-    for dir in std::env::split_paths(&search) {
-        let full = dir.join(bin);
+    if let Ok(h) = std::env::var("USERPROFILE") {
+        if !h.trim().is_empty() {
+            return Some(PathBuf::from(h));
+        }
+    }
+    if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+        let combined = format!("{drive}{path}");
+        if !combined.trim().is_empty() {
+            return Some(PathBuf::from(combined));
+        }
+    }
+    None
+}
+
+fn collect_user_cli_dirs(
+    host_home: Option<&Path>,
+    appdata: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(hh) = host_home {
+        for rel in [
+            ".local/bin",
+            ".claude/local",
+            ".cargo/bin",
+            ".bun/bin",
+            "scoop/shims",
+        ] {
+            let candidate = hh.join(rel);
+            if candidate.is_dir() {
+                out.push(candidate);
+            }
+        }
+    }
+    if let Some(ad) = appdata {
+        let npm = ad.join("npm");
+        if npm.is_dir() {
+            out.push(npm);
+        }
+    }
+    if let Some(lad) = local_appdata {
+        for rel in ["Microsoft/WinGet/Links", "Programs"] {
+            let candidate = lad.join(rel);
+            if candidate.is_dir() {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn prepend_dir_to_path_env(dir: &Path, cur_path: &str) -> String {
+    build_effective_path_env(&[dir.to_path_buf()], cur_path, &[])
+}
+
+fn build_effective_path_env(
+    prepend_dirs: &[PathBuf],
+    base_path: &str,
+    append_dirs: &[PathBuf],
+) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        let already = dirs.iter().any(|existing| {
+            if cfg!(windows) {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&p.to_string_lossy())
+            } else {
+                existing == &p
+            }
+        });
+        if !already {
+            dirs.push(p);
+        }
+    };
+    for p in prepend_dirs {
+        push_unique(p.clone());
+    }
+    for p in std::env::split_paths(base_path) {
+        push_unique(p);
+    }
+    for p in append_dirs {
+        push_unique(p.clone());
+    }
+    std::env::join_paths(&dirs)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            dirs.iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(sep)
+        })
+}
+
+fn candidate_executable_names(bin: &str, is_windows: bool) -> Vec<String> {
+    if !is_windows {
+        return vec![bin.to_string()];
+    }
+    let lower = bin.to_ascii_lowercase();
+    if lower.ends_with(".exe")
+        || lower.ends_with(".cmd")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".com")
+    {
+        return vec![bin.to_string()];
+    }
+    vec![
+        format!("{bin}.exe"),
+        format!("{bin}.cmd"),
+        format!("{bin}.bat"),
+        format!("{bin}.com"),
+        bin.to_string(),
+    ]
+}
+
+fn find_executable_in_dir(dir: &Path, bin: &str, is_windows: bool) -> Option<PathBuf> {
+    for name in candidate_executable_names(bin, is_windows) {
+        let full = dir.join(&name);
         if full.is_file() {
             return Some(full);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let local_bin = Path::new(&home).join(".local/bin").join(bin);
-        if local_bin.is_file() {
-            return Some(local_bin);
+    None
+}
+
+fn resolve_binary_in_dirs(
+    bin: &str,
+    search_dirs: &[PathBuf],
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let candidate = Path::new(bin);
+    if candidate.is_absolute() || bin.contains('/') || bin.contains('\\') {
+        if candidate.is_file() {
+            return Some(candidate.to_path_buf());
+        }
+        if is_windows {
+            if let (Some(parent), Some(stem)) =
+                (candidate.parent(), candidate.file_name().and_then(|s| s.to_str()))
+            {
+                return find_executable_in_dir(parent, stem, true);
+            }
+        }
+        return None;
+    }
+    for dir in search_dirs {
+        if let Some(found) = find_executable_in_dir(dir, bin, is_windows) {
+            return Some(found);
         }
     }
     None
+}
+
+pub(crate) fn resolve_binary_in_path(bin: &str, path_env: Option<&str>) -> Option<PathBuf> {
+    let search = path_env
+        .map(String::from)
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                String::new()
+            } else {
+                "/usr/local/bin:/usr/bin:/bin".into()
+            }
+        });
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&search).collect();
+    let host_home = host_home_dir();
+    let appdata = std::env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let local_appdata = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    dirs.extend(collect_user_cli_dirs(
+        host_home.as_deref(),
+        appdata.as_deref(),
+        local_appdata.as_deref(),
+    ));
+    resolve_binary_in_dirs(bin, &dirs, cfg!(windows))
+}
+
+#[cfg(windows)]
+fn is_windows_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn build_pty_command(resolved_bin: &Path, args: &[String]) -> CommandBuilder {
+    #[cfg(windows)]
+    if is_windows_batch_script(resolved_bin) {
+        let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+        let mut cmd = CommandBuilder::new(comspec);
+        cmd.arg("/C");
+        cmd.arg(resolved_bin);
+        for arg in args {
+            cmd.arg(arg);
+        }
+        return cmd;
+    }
+    let mut cmd = CommandBuilder::new(resolved_bin);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    cmd
+}
+
+fn build_tokio_cli_command(
+    bin: &str,
+    iso_env: &BTreeMap<String, String>,
+) -> Command {
+    let resolved = resolve_binary_in_path(bin, iso_env.get("PATH").map(String::as_str))
+        .unwrap_or_else(|| PathBuf::from(bin));
+    #[cfg(windows)]
+    if is_windows_batch_script(&resolved) {
+        let comspec = iso_env
+            .get("COMSPEC")
+            .cloned()
+            .or_else(|| std::env::var("COMSPEC").ok())
+            .unwrap_or_else(|_| "cmd.exe".to_string());
+        let mut cmd = Command::new(comspec);
+        cmd.arg("/C").arg(&resolved);
+        return cmd;
+    }
+    Command::new(resolved)
 }
 
 pub(crate) fn validate_provider_cli_binary(
@@ -3336,7 +3611,7 @@ async fn probe_isolated_cli_auth(
                 &integration.provider,
                 integration.cli_binary.as_deref().unwrap_or("claude"),
             )?;
-            let out = Command::new(&bin)
+            let out = build_tokio_cli_command(&bin, iso_env)
                 .args(["auth", "status", "--json"])
                 .env_clear()
                 .envs(iso_env)
@@ -3380,7 +3655,7 @@ async fn probe_isolated_cli_auth(
                 &integration.provider,
                 integration.cli_binary.as_deref().unwrap_or("codex"),
             )?;
-            let out = Command::new(&bin)
+            let out = build_tokio_cli_command(&bin, iso_env)
                 .args(["login", "status"])
                 .env_clear()
                 .envs(iso_env)
@@ -3412,7 +3687,7 @@ async fn probe_isolated_cli_auth(
                 integration.cli_binary.as_deref().unwrap_or("gh"),
             )?;
             let host = integration_hostname(integration);
-            let out = Command::new(&bin)
+            let out = build_tokio_cli_command(&bin, iso_env)
                 .args(["auth", "status", "--hostname", &host])
                 .env_clear()
                 .envs(iso_env)
@@ -3424,7 +3699,7 @@ async fn probe_isolated_cli_auth(
             let mut extra = BTreeMap::new();
             let mut label = None;
             if logged_in {
-                if let Ok(user_out) = Command::new(&bin)
+                if let Ok(user_out) = build_tokio_cli_command(&bin, iso_env)
                     .args(["api", "--hostname", &host, "user"])
                     .env_clear()
                     .envs(iso_env)
@@ -3487,7 +3762,7 @@ async fn probe_isolated_cli_auth(
                 integration.cli_binary.as_deref().unwrap_or("glab"),
             )?;
             let host = integration_hostname(integration);
-            let out = Command::new(&bin)
+            let out = build_tokio_cli_command(&bin, iso_env)
                 .args(["auth", "status", "--hostname", &host])
                 .env_clear()
                 .envs(iso_env)
@@ -3499,7 +3774,7 @@ async fn probe_isolated_cli_auth(
             let mut extra = BTreeMap::new();
             let mut label = None;
             if logged_in {
-                if let Ok(user_out) = Command::new(&bin)
+                if let Ok(user_out) = build_tokio_cli_command(&bin, iso_env)
                     .args(["api", "--hostname", &host, "user"])
                     .env_clear()
                     .envs(iso_env)
@@ -3639,7 +3914,7 @@ async fn run_isolated_cli_logout(
     };
 
     if let Some(parts) = argv {
-        let _ = Command::new(&parts[0])
+        let _ = build_tokio_cli_command(&parts[0], iso_env)
             .args(&parts[1..])
             .env_clear()
             .envs(iso_env)
@@ -4176,6 +4451,61 @@ pub(crate) fn inspect_oauth_login_expiry(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_cli_resolution_finds_exe_and_cmd_in_user_toolchain_dirs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "md-win-cli-resolve-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let user_home = tmp.join("user");
+        let local_bin = user_home.join(".local").join("bin");
+        let appdata = tmp.join("appdata");
+        let npm_bin = appdata.join("npm");
+        let local_appdata = tmp.join("localappdata");
+        let winget_links = local_appdata.join("Microsoft").join("WinGet").join("Links");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&npm_bin).unwrap();
+        std::fs::create_dir_all(&winget_links).unwrap();
+
+        let claude_exe = local_bin.join("claude.exe");
+        let codex_cmd = npm_bin.join("codex.cmd");
+        let gh_exe = winget_links.join("gh.exe");
+        std::fs::write(&claude_exe, b"stub").unwrap();
+        std::fs::write(&codex_cmd, b"@echo off\r\n").unwrap();
+        std::fs::write(&gh_exe, b"stub").unwrap();
+
+        let dirs = super::collect_user_cli_dirs(
+            Some(&user_home),
+            Some(&appdata),
+            Some(&local_appdata),
+        );
+        assert_eq!(
+            super::resolve_binary_in_dirs("claude", &dirs, true),
+            Some(claude_exe)
+        );
+        assert_eq!(
+            super::resolve_binary_in_dirs("codex", &dirs, true),
+            Some(codex_cmd)
+        );
+        assert_eq!(
+            super::resolve_binary_in_dirs("gh", &dirs, true),
+            Some(gh_exe)
+        );
+        // Unix mode must require exact filename (no `.exe` match).
+        assert_eq!(super::resolve_binary_in_dirs("claude", &dirs, false), None);
+
+        // Prepending a shim dir preserves platform PATH semantics without duplicates.
+        let shim_dir = tmp.join("shim");
+        let combined = super::prepend_dir_to_path_env(&shim_dir, &local_bin.to_string_lossy());
+        let parsed: Vec<std::path::PathBuf> = std::env::split_paths(&combined).collect();
+        assert_eq!(parsed, vec![shim_dir.clone(), local_bin.clone()]);
+        let deduped = super::prepend_dir_to_path_env(&shim_dir, &combined);
+        let parsed2: Vec<std::path::PathBuf> = std::env::split_paths(&deduped).collect();
+        assert_eq!(parsed2, vec![shim_dir, local_bin]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Claude Code on macOS saves its login in the Keychain. Under the isolated HOME macOS must
     /// still find the user's login keychain, or `claude auth login` fails with
     /// "A default keychain could not be found".
