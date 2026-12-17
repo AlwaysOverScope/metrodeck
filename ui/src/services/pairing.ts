@@ -244,11 +244,15 @@ export async function probeRemoteInfra(
         : typeof d.mode === 'string'
           ? d.mode
           : undefined;
+      const isUnifiedDaemon =
+        d.service === 'metrodeck-daemon' ||
+        d.service === 'metrodeck' ||
+        detectedMode === 'local_hosted';
       return {
         reachable: true,
         url,
         latencyMs,
-        kind: detectedMode === 'local_hosted' ? 'ae-daemon' : 'ae-infra',
+        kind: isUnifiedDaemon ? 'ae-daemon' : 'ae-infra',
         name: String(d.name ?? d.hostname ?? new URL(url).host),
         version: typeof d.version === 'string' ? d.version : undefined,
         mode: detectedMode,

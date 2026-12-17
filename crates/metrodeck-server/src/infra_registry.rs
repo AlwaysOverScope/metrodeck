@@ -1869,6 +1869,15 @@ pub(crate) async fn check_local_infra_auth(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<String, (StatusCode, Json<Value>)> {
+    if state.config.headless {
+        // Headless Standalone Machines (`metrodeck-daemon --headless`) always expose embedded
+        // `/infra/v1/*` endpoints to callers already authenticated by `daemon_auth_middleware`.
+        return Ok(if state.config.auth_mode == InfraAuthMode::Disabled {
+            "shared".into()
+        } else {
+            "owner".into()
+        });
+    }
     let cfg = get_local_infra_config(state);
     if !cfg.enabled {
         return Err((
@@ -1940,33 +1949,83 @@ pub(crate) async fn check_local_infra_auth(
     }
 }
 
-/// `GET /infra/v1/info` — Public discovery endpoint matching standalone `ae-infra`.
+/// `GET /infra/v1/info` — Public discovery endpoint for unified `metrodeck-daemon`
+/// (both Desktop Local Hosting and headless Standalone Machines).
 /// Never exposes private OIDC allowlists (`allowed_subjects`, `allowed_emails`).
 pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
     let cfg = get_local_infra_config(&state);
+    let effective_bind = if state.config.headless {
+        state.config.bind_addr.as_str()
+    } else {
+        cfg.bind_addr.as_str()
+    };
     let endpoints = detect_local_endpoints_with_tls(
-        &cfg.bind_addr,
+        effective_bind,
         cfg.public_url.as_deref(),
         state_tls_enabled(&state),
     );
-    let public_oidc = cfg.oidc.as_ref().map(|o| {
+    let effective_auth_mode = if state.config.headless
+        && state.config.auth_mode != InfraAuthMode::Disabled
+    {
+        state.config.auth_mode
+    } else {
+        cfg.auth_mode
+    };
+    let oidc_issuer = cfg
+        .oidc
+        .as_ref()
+        .map(|o| o.issuer_url.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state
+                .config
+                .oidc_issuer
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            if effective_auth_mode == InfraAuthMode::Oidc {
+                Some("https://accounts.google.com".to_string())
+            } else {
+                None
+            }
+        });
+    let oidc_client_id = cfg
+        .oidc
+        .as_ref()
+        .map(|o| o.client_id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| state.config.oidc_audiences.first().cloned());
+    let public_oidc = oidc_issuer.as_ref().map(|issuer| {
         json!({
-            "issuer_url": o.issuer_url,
-            "client_id": o.client_id,
+            "issuer_url": issuer,
+            "client_id": oidc_client_id.clone().unwrap_or_default(),
         })
     });
+    let machine_name = if state.config.headless {
+        detect_os_hostname_raw().unwrap_or_else(|| "Standalone Machine (MetroDeck)".to_string())
+    } else {
+        "Local PC (MetroDeck Hosted Machine)".to_string()
+    };
+    let effective_mode = if state.config.headless {
+        "host_node"
+    } else {
+        "local_hosted"
+    };
     Json(json!({
         "ok": true,
-        "id": "local-pc",
-        "name": "Local PC (MetroDeck Hosted Machine)",
-        "mode": "local_hosted",
-        "enabled": cfg.enabled,
-        "auth_mode": cfg.auth_mode,
+        "id": if state.config.headless { state.instance_id.as_str() } else { "local-pc" },
+        "service": "metrodeck-daemon",
+        "headless": state.config.headless,
+        "name": machine_name,
+        "mode": effective_mode,
+        "enabled": state.config.headless || cfg.enabled,
+        "auth_mode": effective_auth_mode,
         "connectivity": cfg.connectivity,
         "endpoints": endpoints,
         "oidc": public_oidc,
-        "oidc_issuer": cfg.oidc.as_ref().map(|o| o.issuer_url.clone()),
-        "oidc_client_id": cfg.oidc.as_ref().map(|o| o.client_id.clone()),
+        "oidc_issuer": oidc_issuer,
+        "oidc_client_id": oidc_client_id,
         "allocation_mode": "shared_host",
         "drivers": ["local", "tmux"],
         "version": env!("CARGO_PKG_VERSION"),
@@ -5712,6 +5771,26 @@ fn default_true_flag_local() -> bool {
     true
 }
 
+fn find_local_metrodeck_daemon_binary() -> Option<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from("target/release/metrodeck-daemon"),
+        PathBuf::from("target/debug/metrodeck-daemon"),
+        PathBuf::from("../target/release/metrodeck-daemon"),
+        PathBuf::from("../target/debug/metrodeck-daemon"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        let name = exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name == "metrodeck-daemon" {
+            candidates.push(exe);
+        }
+    }
+    candidates.into_iter().find(|p| p.exists() && p.is_file())
+}
+
 fn find_local_ae_infra_binary() -> Option<PathBuf> {
     let candidates = [
         PathBuf::from("../metrodeck-infra/main/target/release/metrodeck-infra"),
@@ -6173,10 +6252,29 @@ pub async fn api_trigger_infra_update(
         }
     }
 
-    // Fallback: SSH atomic binary push when a local compiled `ae-infra` binary + ssh_target are available.
-    if let (Some(ssh_target), Some(local_bin)) = (
+    // Fallback: SSH atomic binary push when a local compiled `metrodeck-daemon` (preferred, Model A)
+    // or legacy `ae-infra` binary + ssh_target are available.
+    let push_candidate: Option<(PathBuf, bool)> = spec
+        .metadata
+        .get("ssh_target")
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|_| {
+            let prefers_legacy_infra = spec.endpoint.contains(":8430")
+                && !spec.metadata.contains_key("daemon_endpoint");
+            if prefers_legacy_infra {
+                find_local_ae_infra_binary()
+                    .map(|p| (p, false))
+                    .or_else(|| find_local_metrodeck_daemon_binary().map(|p| (p, true)))
+            } else {
+                find_local_metrodeck_daemon_binary()
+                    .map(|p| (p, true))
+                    .or_else(|| find_local_ae_infra_binary().map(|p| (p, false)))
+            }
+        });
+
+    if let (Some(ssh_target), Some((local_bin, is_daemon_bin))) = (
         spec.metadata.get("ssh_target").filter(|s| !s.trim().is_empty()),
-        find_local_ae_infra_binary(),
+        push_candidate,
     ) {
         let ssh_port: u16 = spec
             .metadata
@@ -6204,32 +6302,61 @@ pub async fn api_trigger_infra_update(
 
         let ssh_target = validate_ssh_target(ssh_target)
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
+        let remote_staging = if is_daemon_bin {
+            "~/.local/bin/metrodeck-daemon.new"
+        } else {
+            "~/.local/bin/ae-infra.new"
+        };
         let mut scp = Command::new("scp");
         ssh_auth.apply_common(&mut scp, "-P", ssh_port);
         scp.arg("--")
             .arg(&local_bin)
-            .arg(format!("{ssh_target}:~/.local/bin/ae-infra.new"));
+            .arg(format!("{ssh_target}:{remote_staging}"));
         if let Ok(scp_out) = scp.output().await {
             if scp_out.status.success() {
                 // Security (OPS-04): Atomically swap binary and restart ONLY via an existing
-                // systemd unit (preserving configured auth flags). NEVER fall back to bare
-                // `nohup ae-infra --bind 0.0.0.0:8430` without auth flags.
-                let swap_cmd = concat!(
-                    "set -e; ",
-                    "mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; ",
-                    "chmod +x ~/.local/bin/ae-infra.new; ",
-                    "cp -f ~/.local/bin/ae-infra ~/.local/bin/ae-infra.bak 2>/dev/null || true; ",
-                    "mv -f ~/.local/bin/ae-infra.new ~/.local/bin/ae-infra; ",
-                    "if systemctl is-active --quiet ae-infra 2>/dev/null || systemctl cat ae-infra >/dev/null 2>&1; then ",
-                    "  sudo -n systemctl restart ae-infra; ",
-                    "elif systemctl --user is-active --quiet ae-infra 2>/dev/null || systemctl --user cat ae-infra >/dev/null 2>&1; then ",
-                    "  systemctl --user restart ae-infra; ",
-                    "else ",
-                    "  echo 'Updated ~/.local/bin/ae-infra, but no systemd ae-infra unit was found to restart safely; refusing to start unauthenticated ae-infra on 0.0.0.0:8430.' >&2; ",
-                    "  exit 1; ",
-                    "fi; ",
-                    "sleep 1; ~/.local/bin/ae-infra --version 2>/dev/null || true"
-                );
+                // systemd unit (preserving configured auth flags, DB, and detached tmux sessions).
+                let swap_cmd = if is_daemon_bin {
+                    concat!(
+                        "set -e; ",
+                        "mkdir -p ~/.local/bin ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; ",
+                        "chmod +x ~/.local/bin/metrodeck-daemon.new; ",
+                        "LIVE_BIN=\"$(systemctl --user show -p ExecStart --value ae-daemon.service 2>/dev/null | sed -n 's/.*path=\\([^ ;]*\\).*/\\1/p' | head -n 1)\"; ",
+                        "[ -z \"$LIVE_BIN\" ] && LIVE_BIN=\"$HOME/.local/bin/metrodeck-daemon\"; ",
+                        "cp -f \"$LIVE_BIN\" \"${LIVE_BIN}.prev\" 2>/dev/null || true; ",
+                        "mv -f ~/.local/bin/metrodeck-daemon.new \"$LIVE_BIN\"; ",
+                        "if systemctl --user is-active --quiet ae-daemon.service 2>/dev/null || systemctl --user cat ae-daemon.service >/dev/null 2>&1; then ",
+                        "  systemctl --user restart ae-daemon.service; ",
+                        "elif systemctl is-active --quiet ae-daemon.service 2>/dev/null || systemctl cat ae-daemon.service >/dev/null 2>&1; then ",
+                        "  sudo -n systemctl restart ae-daemon.service; ",
+                        "elif systemctl --user is-active --quiet metrodeck-daemon.service 2>/dev/null || systemctl --user cat metrodeck-daemon.service >/dev/null 2>&1; then ",
+                        "  systemctl --user restart metrodeck-daemon.service; ",
+                        "elif systemctl is-active --quiet metrodeck-daemon.service 2>/dev/null || systemctl cat metrodeck-daemon.service >/dev/null 2>&1; then ",
+                        "  sudo -n systemctl restart metrodeck-daemon.service; ",
+                        "else ",
+                        "  echo 'Updated metrodeck-daemon binary, but no systemd ae-daemon/metrodeck-daemon unit was found to restart safely.' >&2; ",
+                        "  exit 1; ",
+                        "fi; ",
+                        "sleep 1; \"$LIVE_BIN\" --version 2>/dev/null || true"
+                    )
+                } else {
+                    concat!(
+                        "set -e; ",
+                        "mkdir -p ~/.local/state/metrodeck && chmod 700 ~/.local/state/metrodeck; ",
+                        "chmod +x ~/.local/bin/ae-infra.new; ",
+                        "cp -f ~/.local/bin/ae-infra ~/.local/bin/ae-infra.bak 2>/dev/null || true; ",
+                        "mv -f ~/.local/bin/ae-infra.new ~/.local/bin/ae-infra; ",
+                        "if systemctl is-active --quiet ae-infra 2>/dev/null || systemctl cat ae-infra >/dev/null 2>&1; then ",
+                        "  sudo -n systemctl restart ae-infra; ",
+                        "elif systemctl --user is-active --quiet ae-infra 2>/dev/null || systemctl --user cat ae-infra >/dev/null 2>&1; then ",
+                        "  systemctl --user restart ae-infra; ",
+                        "else ",
+                        "  echo 'Updated ~/.local/bin/ae-infra, but no systemd ae-infra unit was found to restart safely; refusing to start unauthenticated ae-infra on 0.0.0.0:8430.' >&2; ",
+                        "  exit 1; ",
+                        "fi; ",
+                        "sleep 1; ~/.local/bin/ae-infra --version 2>/dev/null || true"
+                    )
+                };
                 let mut ssh = Command::new("ssh");
                 ssh_auth.apply_common(&mut ssh, "-p", ssh_port);
                 ssh.arg("--").arg(ssh_target).arg(swap_cmd);
@@ -6237,6 +6364,11 @@ pub async fn api_trigger_infra_update(
                 drop(ssh_auth);
                 if let Ok(so) = swap_res {
                     if so.status.success() {
+                        let bin_label = if is_daemon_bin {
+                            "metrodeck-daemon (detached tmux sessions & database preserved)"
+                        } else {
+                            "ae-infra"
+                        };
                         return Ok(Json(json!({
                             "ok": true,
                             "method": "ssh_binary_push",
@@ -6245,7 +6377,7 @@ pub async fn api_trigger_infra_update(
                                 "updated": true,
                                 "restart_scheduled": true,
                                 "rollback_supported": true,
-                                "message": format!("Pushed {} via SSH, backed up previous binary (.bak), and restarted ae-infra.", local_bin.display()),
+                                "message": format!("Pushed {} via SSH, backed up previous binary, and restarted {bin_label}.", local_bin.display()),
                             }
                         })));
                     } else {
@@ -9285,6 +9417,42 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
             StatusCode::UNAUTHORIZED,
             "POST /infra/v1/update must reject unauthenticated non-loopback requests"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn headless_standalone_daemon_advertises_host_node_and_serves_telemetry_without_ui_toggle()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-headless-standalone-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            bind_addr: "0.0.0.0:8420".to_string(),
+            auth_mode: InfraAuthMode::Disabled,
+            headless: true,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let info = infra_v1_info(State(state.clone())).await.0;
+        assert_eq!(
+            info.get("service").and_then(Value::as_str),
+            Some("metrodeck-daemon")
+        );
+        assert_eq!(info.get("headless").and_then(Value::as_bool), Some(true));
+        assert_eq!(info.get("mode").and_then(Value::as_str), Some("host_node"));
+        assert_eq!(info.get("enabled").and_then(Value::as_bool), Some(true));
+
+        let telemetry = infra_v1_telemetry(State(state), HeaderMap::new())
+            .await
+            .expect("headless standalone daemon must serve /infra/v1/telemetry without Desktop UI toggle")
+            .0;
+        assert_eq!(telemetry.get("ok").and_then(Value::as_bool), Some(true));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
