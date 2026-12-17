@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.3.1] - 2026-12-17
+
+### Features
+
+- unified standalone metrodeck-daemon machines & remote peer self-updates (#231)
+
 ## [v0.2.42] - 2026-12-16
 
 ### Features
