@@ -95,6 +95,10 @@ struct Args {
     /// federation, but refuses local agent spawning and skips local tmux/ACP recovery loops.
     #[arg(long, env = "METRODECK_CLIENT_ONLY")]
     client_only: bool,
+    /// Run as a headless Standalone Machine (Homelab / VPS / Linux server) hosting remote agents,
+    /// projects, telemetry, and self-updates under your account without requiring a Desktop UI.
+    #[arg(long, env = "METRODECK_HEADLESS")]
+    headless: bool,
 }
 
 /// Non-blocking `axum::serve::Listener` terminating TLS 1.3 with hybrid PQ (`X25519MLKEM768`)
@@ -287,6 +291,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if args.client_only {
         config.client_only = true;
+    }
+    if args.headless {
+        config.headless = true;
     }
     if config.client_only {
         config.enable_local_agent_exec = false;

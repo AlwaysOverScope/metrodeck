@@ -41,6 +41,7 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
         "auth_mode": auth_mode,
         "auth_required": auth_mode != metrodeck_protocol::InfraAuthMode::Disabled,
         "client_only": state.config.client_only,
+        "headless": state.config.headless,
         "can_host_local_sessions": state.config.can_host_local_sessions(),
         "version": env!("CARGO_PKG_VERSION"),
         "git_sha": env!("AE_GIT_SHA"),

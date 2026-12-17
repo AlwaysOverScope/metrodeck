@@ -510,6 +510,10 @@ pub fn router(state: AppState) -> Router {
             get(crate::infra_registry::infra_v1_environments),
         )
         .route(
+            "/infra/v1/update",
+            post(crate::infra_registry::infra_v1_update),
+        )
+        .route(
             "/infra/v1/compute/capabilities",
             get(crate::compute::infra_v1_compute_capabilities),
         )

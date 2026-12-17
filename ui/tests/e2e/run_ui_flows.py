@@ -248,7 +248,7 @@ def test_02_add_infra_validation_and_registration(page: Page, h: FlowHarness) ->
     modal.get_by_role("button", name="Manual Command").click()
 
     name_input = modal.locator("input[placeholder*='Homelab GPU Box']")
-    endpoint_input = modal.locator("input[placeholder*='http://192.168.1.50:8430']")
+    endpoint_input = modal.locator("input[placeholder*='http://192.168.1.50:8420']")
     expect(name_input).to_be_visible()
     expect(endpoint_input).to_be_visible()
 

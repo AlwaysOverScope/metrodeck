@@ -114,7 +114,6 @@ const simpleForm = reactive({
 
 const simpleManualInstallCmd = computed(() => {
   const hostName = sanitizeShellHostName(simpleForm.name);
-  const modeFlag = simpleForm.usage_style === 'isolated_vms' ? '--mode control-plane' : '--mode host-node';
   const netFlag =
     simpleForm.network === 'netbird'
       ? '--connectivity netbird'
@@ -123,7 +122,7 @@ const simpleManualInstallCmd = computed(() => {
         : simpleForm.network === 'wireguard'
           ? '--connectivity lan'
           : '--connectivity public-port';
-  return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck-infra/main/scripts/install.sh | sudo bash -s -- --name '${hostName}' ${modeFlag} ${netFlag} --auth oidc`;
+  return `curl -fsSL https://raw.githubusercontent.com/AlwaysOverScope/metrodeck/main/scripts/install-standalone.sh | bash -s -- --name '${hostName}' ${netFlag} --auth oidc`;
 });
 
 // Host This Station Step 2: Workspace & Local VM Paths
@@ -488,7 +487,7 @@ async function submitSimpleStation() {
       ssh_port: 22,
       ssh_auth_mode: useSecretKey ? 'ssh_key' : 'auto',
       ssh_secret_id: useSecretKey ? simpleForm.ssh_secret_id : null,
-      infra_port: 8430,
+      infra_port: 8420,
       mode,
       auth_mode: 'oidc',
       use_account_oidc: true,
@@ -912,7 +911,7 @@ async function saveInfraUpdatePolicy(patch: { auto_update?: boolean; allow_clien
     auto_update: false,
     allow_client_ping_update: true,
     channel: 'stable',
-    github_repo: 'AlwaysOverScope/metrodeck-infra',
+    github_repo: 'AlwaysOverScope/metrodeck',
     check_interval_minutes: 60,
     ...(next.update_policy ?? {}),
     ...patch,
@@ -1094,10 +1093,10 @@ const addInfraOutput = ref<{
 
 const connectForm = reactive({
   name: '',
-  endpoint: 'http://192.168.1.50:8430',
+  endpoint: 'http://192.168.1.50:8420',
   mode: 'host_node' as ManagedInfraMode,
-  auth_mode: 'disabled' as InfraAuthMode,
-  use_account_oidc: false,
+  auth_mode: 'oidc' as InfraAuthMode,
+  use_account_oidc: true,
   connectivity: 'tailscale' as InfraConnectivityMode,
   auth_token: '',
   allocation_mode: 'shared_host' as SessionAllocationMode,
@@ -1121,7 +1120,7 @@ const sshInstallForm = reactive({
   ssh_key_vault_target: '',
   ssh_external_ref: '',
   bootstrap_ssh_key: true,
-  infra_port: 8430,
+  infra_port: 8420,
   mode: 'host_node' as ManagedInfraMode,
   auth_mode: 'oidc' as InfraAuthMode,
   use_account_oidc: true,
@@ -2018,7 +2017,7 @@ async function submitAddInfra() {
             : null,
         bootstrap_ssh_key:
           sshInstallForm.ssh_auth_mode === 'password' && sshInstallForm.bootstrap_ssh_key,
-        infra_port: Number(sshInstallForm.infra_port) || 8430,
+        infra_port: Number(sshInstallForm.infra_port) || 8420,
         mode: sshInstallForm.mode,
         auth_mode: sshInstallForm.use_account_oidc ? 'oidc' : sshInstallForm.auth_mode,
         use_account_oidc: sshInstallForm.use_account_oidc,
@@ -4447,12 +4446,12 @@ onUnmounted(() => {
                 </span>
               </div>
 
-              <!-- 1. Station Agent (ae-infra) -->
+              <!-- 1. Standalone Machine Daemon (metrodeck-daemon) -->
               <div class="node-service-row">
                 <div class="node-service-head">
                   <div>
-                    <div class="node-service-title">Machine Agent <span class="mono muted">(metrodeck-infra)</span></div>
-                    <div class="muted" style="font-size: 11px">Host telemetry, VM/Docker provisioning &amp; Tailscale routing</div>
+                    <div class="node-service-title">Standalone Daemon <span class="mono muted">(metrodeck-daemon)</span></div>
+                    <div class="muted" style="font-size: 11px">Agent sessions, projects, transcripts, host telemetry &amp; Tailscale routing</div>
                   </div>
                   <AeStatusBadge :value="inspectingInfra.health" variant="health" />
                 </div>
@@ -4890,7 +4889,7 @@ onUnmounted(() => {
                   <strong style="font-size: 12.5px">Machine Version &amp; Auto-Update</strong>
                   <div class="muted mono" style="font-size: 11px">
                     Running: v{{ inspectingInfra.version || 'unknown' }} · Repo:
-                    {{ remoteConfigObj?.update_policy?.github_repo || 'AlwaysOverScope/metrodeck-infra' }}
+                    {{ remoteConfigObj?.update_policy?.github_repo || 'AlwaysOverScope/metrodeck' }}
                   </div>
                 </div>
                 <div style="display: flex; gap: 6px; flex-wrap: wrap">
@@ -4907,7 +4906,7 @@ onUnmounted(() => {
                     type="button"
                     class="ae-btn ae-btn--ghost ae-btn--sm"
                     :disabled="infraUpdateBusy"
-                    title="Push locally compiled metrodeck-infra binary over SSH with automatic .bak rollback"
+                    title="Push locally compiled metrodeck-daemon binary over SSH with automatic .prev rollback (preserves tmux sessions & DB)"
                     @click="runInfraUpdateNow(inspectingInfra.id, true)"
                   >
                     Push Local Build (SSH)
@@ -5090,7 +5089,7 @@ onUnmounted(() => {
                     v-model="simpleForm.manual_endpoint"
                     type="url"
                     class="ae-input mono"
-                    placeholder="http://192.168.1.50:8430"
+                    placeholder="http://192.168.1.50:8420"
                     required
                   />
                 </div>
@@ -5279,7 +5278,7 @@ onUnmounted(() => {
                 </div>
                 <p class="conn-type-desc">
                   Connect to any Linux server or VM over SSH using a key from your Secrets Vault to automatically install, configure, and pair
-                  <code class="mono">metrodeck-infra</code> with multi-network connectivity (Tailscale + LAN).
+                  <code class="mono">metrodeck-daemon</code> in standalone headless mode with multi-network connectivity (Tailscale + LAN).
                 </p>
               </button>
 
@@ -5294,7 +5293,7 @@ onUnmounted(() => {
                   <span class="ae-pill">Manual URL</span>
                 </div>
                 <p class="conn-type-desc">
-                  Register a machine that is already running <code class="mono">metrodeck-infra</code> by entering its endpoint URL and auth credentials.
+                  Register a standalone machine already running <code class="mono">metrodeck-daemon</code> by entering its endpoint URL (same-account OIDC sessions &amp; projects sync automatically).
                 </p>
               </button>
 
@@ -5884,7 +5883,7 @@ onUnmounted(() => {
                   v-model="sshInstallForm.tailscale_endpoint"
                   type="text"
                   class="ae-input ae-input--sm mono"
-                  placeholder="Optional Tailscale URL override (auto-detected if left blank, e.g. http://100.x.y.z:8430)"
+                  placeholder="Optional Tailscale URL override (auto-detected if left blank, e.g. http://100.x.y.z:8420)"
                 />
                 <div
                   v-if="sshInstallForm.connectivity_methods.includes('tailscale')"
@@ -5948,7 +5947,7 @@ onUnmounted(() => {
                   v-model="sshInstallForm.netbird_endpoint"
                   type="text"
                   class="ae-input ae-input--sm mono"
-                  placeholder="Optional NetBird URL override (auto-detected if left blank, e.g. http://node.netbird.cloud:8430)"
+                  placeholder="Optional NetBird URL override (auto-detected if left blank, e.g. http://node.netbird.cloud:8420)"
                 />
                 <div
                   v-if="sshInstallForm.connectivity_methods.includes('netbird')"
@@ -6107,7 +6106,7 @@ onUnmounted(() => {
                   v-model="connectForm.endpoint"
                   type="url"
                   class="ae-input mono"
-                  placeholder="http://192.168.1.50:8430"
+                  placeholder="http://192.168.1.50:8420"
                   required
                 />
               </div>
@@ -6178,7 +6177,7 @@ onUnmounted(() => {
                   v-model="connectForm.oidc_client_id"
                   type="text"
                   class="ae-input mono"
-                  placeholder="metrodeck-infra"
+                  placeholder="metrodeck"
                 />
               </div>
             </div>
