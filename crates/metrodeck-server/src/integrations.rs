@@ -2999,7 +2999,7 @@ fn build_tokio_cli_command(
             .get("COMSPEC")
             .cloned()
             .or_else(|| std::env::var("COMSPEC").ok())
-            .unwrap_or_else(|_| "cmd.exe".to_string());
+            .unwrap_or_else(|| "cmd.exe".to_string());
         let mut cmd = Command::new(comspec);
         cmd.arg("/C").arg(&resolved);
         return cmd;
