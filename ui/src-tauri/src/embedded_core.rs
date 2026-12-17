@@ -641,7 +641,7 @@ async fn handle_list_projects(
             st_c.proxy_peer_json(
                 &peer,
                 reqwest::Method::GET,
-                "/api/v1/projects",
+                "/api/v1/projects?local_only=true",
                 None,
                 tok_c.as_deref(),
             )

@@ -155,7 +155,7 @@ import {
   type PlatformInfo,
 } from '@/services/tauriBridge';
 import {
-  buildMigratedRemoteInfraPayload,
+  planLocalCoreInfraRegistrations,
   resolveManagedCoreBinding,
 } from '@/utils/localCorePolicy';
 import {
@@ -1109,57 +1109,37 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function syncRemoteInfrasToLocalCore(
-    infras: ManagedInfraSpec[],
+    daemonInfras: ManagedInfraSpec[],
+    cloudInfras: ManagedInfraSpec[],
     extraRemoteUrl?: string | null
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (!isTauriRuntime() || !isLocalhostUrl(settings.serverUrl) || settings.simulatedOffline) {
-      return;
+      return false;
     }
-    const existingEndpoints = new Set(
-      managedInfras.value
-        .map((m) => m.endpoint.trim().replace(/\/+$/, '').toLowerCase())
-        .filter(Boolean)
-    );
-    const toRegister: Array<{
-      name: string;
-      endpoint: string;
-      mode?: 'control_plane' | 'local_hosted' | 'host_node';
-      endpoints?: ManagedInfraSpec['endpoints'];
-    }> = [];
+    const planned = planLocalCoreInfraRegistrations({
+      daemonInfras,
+      cloudInfras,
+      savedProfiles: loadSavedInfras(),
+      migratedRemoteUrl: extraRemoteUrl,
+      alreadyAttemptedEndpoints: syncedCoreInfraEndpoints,
+      hasCloudOidcSession: Boolean(cloudSession.value?.idToken || cloudSession.value?.email),
+    });
 
-    if (extraRemoteUrl) {
-      const migrated = buildMigratedRemoteInfraPayload(extraRemoteUrl);
-      if (migrated) {
-        const key = migrated.endpoint.toLowerCase();
-        if (!syncedCoreInfraEndpoints.has(key) && !existingEndpoints.has(key)) {
-          toRegister.push(migrated);
-        }
-      }
-    }
-
-    for (const inf of infras) {
-      const ep = (inf.endpoint || '').trim().replace(/\/+$/, '');
-      if (!ep || isLocalhostUrl(ep)) continue;
-      const key = ep.toLowerCase();
-      if (syncedCoreInfraEndpoints.has(key) || existingEndpoints.has(key)) continue;
-      toRegister.push({
-        name: inf.name,
-        endpoint: ep,
-        mode: inf.mode === 'host_node' ? 'host_node' : 'control_plane',
-        endpoints: inf.endpoints,
-      });
-    }
-
-    for (const item of toRegister) {
+    let registeredAny = false;
+    for (const item of planned) {
       const key = item.endpoint.toLowerCase();
       syncedCoreInfraEndpoints.add(key);
       try {
         await api.connectInfra({
           name: item.name,
           endpoint: item.endpoint,
-          mode: item.mode ?? 'control_plane',
-          endpoints: item.endpoints,
+          mode: item.mode,
+          endpoints: item.endpoints as ManagedInfraSpec['endpoints'],
+          auth_mode: item.auth_mode,
+          use_account_oidc: item.use_account_oidc,
+          auth_token: item.auth_token,
         });
+        registeredAny = true;
       } catch {
         syncedCoreInfraEndpoints.delete(key);
       }
@@ -1167,6 +1147,10 @@ export const useAppStore = defineStore('app', () => {
     if (extraRemoteUrl && pendingMigratedRemoteUrl === extraRemoteUrl) {
       pendingMigratedRemoteUrl = null;
     }
+    if (registeredAny) {
+      void refreshAll(true);
+    }
+    return registeredAny;
   }
 
   async function tryAutoStartDesktopLocalDaemon(): Promise<boolean> {
@@ -2832,12 +2816,18 @@ export const useAppStore = defineStore('app', () => {
       if (
         isTauriRuntime() &&
         isLocalhostUrl(settings.serverUrl) &&
-        !settings.simulatedOffline &&
-        (pendingMigratedRemoteUrl || managedInfras.value.length > 0)
+        !settings.simulatedOffline
       ) {
-        void syncRemoteInfrasToLocalCore(managedInfras.value, pendingMigratedRemoteUrl).catch(
-          () => null
-        );
+        const cloudBundleInfras =
+          lastPulledCloudBundle?.managed_infras ??
+          cachedCloudBundle?.managed_infras ??
+          loadCachedDriveBundle()?.managed_infras ??
+          [];
+        void syncRemoteInfrasToLocalCore(
+          managedInfraList,
+          cloudBundleInfras,
+          pendingMigratedRemoteUrl
+        ).catch(() => null);
       }
       return true;
     } catch (err) {
@@ -7344,7 +7334,11 @@ export const useAppStore = defineStore('app', () => {
       const keepManagedLocalCore = isTauriRuntime() && isLocalhostUrl(settings.serverUrl);
 
       if (keepManagedLocalCore && infras.length > 0) {
-        void syncRemoteInfrasToLocalCore(infras).catch(() => null);
+        void api
+          .listManagedInfras()
+          .catch(() => [] as ManagedInfraSpec[])
+          .then((daemonList) => syncRemoteInfrasToLocalCore(daemonList, infras, pendingMigratedRemoteUrl))
+          .catch(() => null);
       }
 
       const probeResultsById = new Map<
