@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.3.0] - 2026-12-17
+
+### Features
+
+- unified always-local core, embedded mobile client-only core, and zero-loss chat delivery (#228)
+
+### Fixes
+
+- seamless homelab OIDC migration to local core and federated peer projects (#230)
+
 ## [v0.2.42] - 2026-12-16
 
 ### Features
