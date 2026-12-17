@@ -11,6 +11,8 @@ import {
   reconcileIncomingDraftClear,
 } from '@/utils/collabReconcile';
 import {
+  dedupeLegacyHostsAgainstInfras,
+  dedupeManagedInfrasByHost,
   isLocalSubEnvironmentHost,
   isSelfDesktopMachineInfra,
 } from '@/utils/cloudPeerMerge';
@@ -10040,12 +10042,18 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     });
   }
 
-  for (const inf of app.managedInfras) {
-    if (inf.mode === 'local_hosted' || inf.id === 'local-pc') continue;
-    if (!isConnectedToRemoteServer && isSelfDesktopMachineInfra(inf, app.localInfra)) {
-      seenInfraIds.add(inf.id);
-      continue;
-    }
+  const remoteCandidateInfras = dedupeManagedInfrasByHost(
+    app.managedInfras.filter((inf) => {
+      if (inf.mode === 'local_hosted' || inf.id === 'local-pc') return false;
+      if (!isConnectedToRemoteServer && isSelfDesktopMachineInfra(inf, app.localInfra)) {
+        seenInfraIds.add(inf.id);
+        return false;
+      }
+      return true;
+    })
+  );
+
+  for (const inf of remoteCandidateInfras) {
     seenInfraIds.add(inf.id);
     const b = bindingMap.get(inf.id);
     const liveEp = app.infraLiveEndpoints[inf.id];
@@ -10053,12 +10061,14 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     const preferredEpUrl =
       liveEp?.online
         ? liveEp.url
-        : isAndroidMobile.value
+        : isAndroidMobile.value || inf.auth_mode === 'oidc'
           ? inf.endpoints?.find((e) => e.kind === 'tailscale' || e.kind === 'netbird')?.url ?? inf.endpoint
           : inf.endpoint;
     const hostHint = shortHostFromEndpoint(preferredEpUrl);
     const healthLabel = liveEp?.online
-      ? `${liveEp.kind} · ${liveEp.latencyMs}ms`
+      ? liveEp.latencyMs > 0
+        ? `${liveEp.kind} · ${liveEp.latencyMs}ms`
+        : liveEp.kind
       : locallyOnline
         ? 'connected'
         : inf.health === 'offline'
@@ -10119,7 +10129,7 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
       isDefault: proj?.default_host_id === vm.host_id,
     });
   }
-  for (const h of app.hosts) {
+  for (const h of dedupeLegacyHostsAgainstInfras(app.hosts, app.managedInfras)) {
     if (isLocalSubEnvironmentHost(h) || seenHostIds.has(h.id)) continue;
     seenHostIds.add(h.id);
     const prov = String(h.provider);
@@ -10163,9 +10173,23 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
 const selectedSpawnTarget = computed<SpawnTargetOption>(() => {
   return (
     spawnTargetOptions.value.find((t) => t.key === spawnForm.target_key) ??
+    spawnTargetOptions.value.find((t) => t.isDefault) ??
     spawnTargetOptions.value[0]
   );
 });
+
+watch(
+  spawnTargetOptions,
+  (opts) => {
+    if (opts.length === 0) return;
+    if (!opts.some((t) => t.key === spawnForm.target_key)) {
+      const next = opts.find((t) => t.isDefault) ?? opts[0];
+      spawnForm.target_key = next.key;
+      spawnForm.infra_id = next.kind === 'infra' ? next.id : '';
+    }
+  },
+  { immediate: true }
+);
 
 const SHARED_HOST_SANDBOX_IDS = new Set([
   '',
@@ -10704,6 +10728,14 @@ function prepareSpawnDefaults(seedOverride?: string, targetKeyOverride?: string)
     (isAndroidMobile.value ? linkedResourceInfra?.id ?? firstRemoteInfra?.id ?? null : null) ??
     '';
 
+  const resolvedDefaultInfraId = (() => {
+    if (!defaultInfraId || defaultInfraId === 'local-pc') return '';
+    const match = app.managedInfras.find((m) => m.id === defaultInfraId);
+    if (match && isSelfDesktopMachineInfra(match, app.localInfra)) return '';
+    return defaultInfraId;
+  })();
+
+  let preselectWslDistro = '';
   if (targetKeyOverride) {
     spawnForm.target_key = targetKeyOverride;
     if (targetKeyOverride.startsWith('infra:')) {
@@ -10713,14 +10745,21 @@ function prepareSpawnDefaults(seedOverride?: string, targetKeyOverride?: string)
     } else {
       spawnForm.infra_id = '';
     }
-  } else if (defaultInfraId && defaultInfraId !== 'local-pc') {
-    spawnForm.target_key = `infra:${defaultInfraId}`;
-    spawnForm.infra_id = defaultInfraId;
-    void loadSpawnInfraEnvs(defaultInfraId);
-  } else if (
-    preferredHost &&
-    !['local-default', 'local-workspace', 'local-pc', 'windows-host'].includes(preferredHost)
-  ) {
+  } else if (resolvedDefaultInfraId) {
+    spawnForm.target_key = `infra:${resolvedDefaultInfraId}`;
+    spawnForm.infra_id = resolvedDefaultInfraId;
+    void loadSpawnInfraEnvs(resolvedDefaultInfraId);
+  } else if (preferredHost && isLocalSubEnvironmentHost({ id: preferredHost })) {
+    spawnForm.target_key = 'local';
+    spawnForm.infra_id = '';
+    if (preferredHost.toLowerCase().startsWith('wsl-')) {
+      const rawDistro = preferredHost.slice('wsl-'.length).toLowerCase();
+      preselectWslDistro =
+        usableWslDistros.value.find((d) => d.toLowerCase() === rawDistro) ??
+        usableWslDistros.value[0] ??
+        '';
+    }
+  } else if (preferredHost) {
     spawnForm.target_key = `host:${preferredHost}`;
     spawnForm.infra_id = '';
   } else if (isAndroidMobile.value) {
@@ -10735,9 +10774,19 @@ function prepareSpawnDefaults(seedOverride?: string, targetKeyOverride?: string)
     spawnForm.infra_id = '';
   }
 
+  // Always snap `spawnForm.target_key` onto a valid rendered `<option>` so the Host <select>
+  // is never blank when a stored default refers to a removed, deduplicated, or local-only host.
   const initialTarget =
     spawnTargetOptions.value.find((t) => t.key === spawnForm.target_key) ??
+    spawnTargetOptions.value.find((t) => t.isDefault) ??
     spawnTargetOptions.value[0];
+  if (initialTarget && spawnForm.target_key !== initialTarget.key) {
+    spawnForm.target_key = initialTarget.key;
+    spawnForm.infra_id = initialTarget.kind === 'infra' ? initialTarget.id : '';
+    if (initialTarget.kind === 'infra' && initialTarget.id) {
+      void loadSpawnInfraEnvs(initialTarget.id);
+    }
+  }
   spawnForm.workspace_seed = resolveDefaultWorkspaceSeedForTarget(initialTarget, seedOverride);
 
   spawnForm.initial_prompt = '';
@@ -10748,8 +10797,8 @@ function prepareSpawnDefaults(seedOverride?: string, targetKeyOverride?: string)
   // panel silently carried into the next spawn — including a keyboard one, where there is no UI
   // to notice it in.
   spawnForm.worktree_choice = 'isolated';
-  spawnForm.execution_target = 'native';
-  spawnForm.execution_distro = usableWslDistros.value[0] ?? '';
+  spawnForm.execution_target = preselectWslDistro ? 'wsl' : 'native';
+  spawnForm.execution_distro = preselectWslDistro || usableWslDistros.value[0] || '';
   if (!hostEnv.value) {
     void app.refreshHostEnvironments();
   }

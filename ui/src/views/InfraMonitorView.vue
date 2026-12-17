@@ -20,6 +20,7 @@ import {
   type SessionAllocationMode,
   type SetupNetbirdResponse,
   type SetupTailscaleResponse,
+  type TelemetryHistoryPoint,
   type UpsTelemetry,
 } from '@/types/protocol';
 import AeStatusBadge from '@/components/AeStatusBadge.vue';
@@ -30,7 +31,19 @@ import AeAllocationModePicker, {
   describeAllocationMode,
 } from '@/components/AeAllocationModePicker.vue';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
-import { isSelfDesktopMachineInfra } from '@/utils/cloudPeerMerge';
+import {
+  dedupeLegacyHostsAgainstInfras,
+  dedupeManagedInfrasByHost,
+  isSelfDesktopMachineInfra,
+} from '@/utils/cloudPeerMerge';
+import {
+  buildUtilizationPaths,
+  dedupeStandaloneInfraNodes,
+  extractMetricValues,
+  mergeTelemetryHistory,
+  telemetryToHistoryPoint,
+  type UtilizationMetric,
+} from '@/utils/resourceUtilization';
 import { safeHttpUrl, sanitizeShellHostName } from '@/utils/urlSafety';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
@@ -1463,11 +1476,14 @@ const localPcInfra = computed(
 const remoteManagedInfras = computed(() => {
   if (isAndroid) {
     const hasUniqueHosts = app.managedInfras.some((i) => i.id !== 'local-pc');
-    return hasUniqueHosts
+    const filtered = hasUniqueHosts
       ? app.managedInfras.filter((i) => i.id !== 'local-pc')
       : app.managedInfras;
+    return dedupeManagedInfrasByHost(filtered);
   }
-  return app.managedInfras.filter((i) => !isSelfDesktopMachineInfra(i, app.localInfra));
+  return dedupeManagedInfrasByHost(
+    app.managedInfras.filter((i) => !isSelfDesktopMachineInfra(i, app.localInfra))
+  );
 });
 
 const syncingDirectMachines = ref(false);
@@ -1844,6 +1860,7 @@ async function probeInfra(id: string) {
   busyInfraId.value = id;
   try {
     await app.probeManagedInfra(id);
+    await refreshComputeCatalog();
   } catch (err) {
     app.addToast('danger', 'Machine probe failed', String(err));
   } finally {
@@ -2235,19 +2252,36 @@ const selectedRowKey = ref<string | null>(null);
  * telemetry of its own.
  */
 const computeCatalog = ref<Record<string, ComputeCatalogEntry>>({});
-/** Rolling CPU samples per row, newest last, so rows can show a trend not just a number. */
-const cpuHistory = ref<Record<string, number[]>>({});
-const CPU_HISTORY_MAX = 24;
+/** Rolling telemetry samples per row (oldest -> newest), hydrated from daemon history + live polls. */
+const telemetryHistoryMap = ref<Record<string, TelemetryHistoryPoint[]>>({});
+const TELEMETRY_HISTORY_MAX = 60;
+const refreshingCatalog = ref(false);
+const utilizationMetric = ref<UtilizationMetric>('cpu');
+const focusedUtilKey = ref<string | null>(null);
 let catalogTimer: ReturnType<typeof setInterval> | null = null;
 
-function recordCpuSample(key: string, pct: number | null | undefined) {
-  if (pct == null || !Number.isFinite(pct)) return;
-  const prev = cpuHistory.value[key] ?? [];
-  const next = [...prev, Math.max(0, Math.min(100, pct))];
-  cpuHistory.value[key] = next.length > CPU_HISTORY_MAX ? next.slice(-CPU_HISTORY_MAX) : next;
+function mergeRowHistory(key: string, incoming: readonly TelemetryHistoryPoint[] | undefined) {
+  if (!incoming || incoming.length === 0) return;
+  telemetryHistoryMap.value[key] = mergeTelemetryHistory(
+    telemetryHistoryMap.value[key],
+    incoming,
+    TELEMETRY_HISTORY_MAX
+  );
+}
+
+function recordTelemetrySample(
+  key: string,
+  telemetry: ComputeTelemetry | null | undefined,
+  observedAt?: string
+) {
+  const pt = telemetryToHistoryPoint(telemetry, observedAt);
+  if (!pt) return;
+  mergeRowHistory(key, [pt]);
 }
 
 async function refreshComputeCatalog() {
+  if (refreshingCatalog.value) return;
+  refreshingCatalog.value = true;
   try {
     const resp = await fetch(`${stationApiBase()}/api/v1/compute/catalog?include_paused=true`, {
       headers: stationAuthHeaders(),
@@ -2255,13 +2289,30 @@ async function refreshComputeCatalog() {
     if (!resp.ok) return;
     const data = (await resp.json()) as { entries?: ComputeCatalogEntry[] };
     const next: Record<string, ComputeCatalogEntry> = {};
+    const nowIso = new Date().toISOString();
     for (const entry of data.entries ?? []) {
       next[entry.infra_id] = entry;
-      recordCpuSample(`infra:${entry.infra_id}`, entry.compute_telemetry?.cpu_usage_pct);
+      const key = `infra:${entry.infra_id}`;
+      if (entry.active_endpoint && !entry.is_local) {
+        app.recordDaemonActiveEndpoint(
+          entry.infra_id,
+          entry.active_endpoint,
+          entry.active_transport,
+          entry.health !== 'offline'
+        );
+      }
+      if (entry.telemetry_history && entry.telemetry_history.length > 0) {
+        mergeRowHistory(key, entry.telemetry_history);
+      }
+      if (entry.compute_telemetry) {
+        recordTelemetrySample(key, entry.compute_telemetry, nowIso);
+      }
     }
     computeCatalog.value = next;
   } catch {
     // Non-fatal: rows fall back to "no telemetry" rather than blocking the page.
+  } finally {
+    refreshingCatalog.value = false;
   }
 }
 
@@ -2350,20 +2401,34 @@ function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
   }
 
   const availability = describeAvailability(inf.compute_policy);
+  const matchingSnap = app.infraNodes.find(
+    (n) => n.node_id === inf.id || (!n.ups && n.name.trim().toLowerCase() === inf.name.trim().toLowerCase())
+  );
+  const telemetry = entry?.compute_telemetry ?? matchingSnap?.compute ?? null;
+  const rowHistory = extractMetricValues(telemetryHistoryMap.value[`infra:${inf.id}`], 'cpu');
+
+  const activeEndpointUrl =
+    entry?.active_endpoint || (live?.online ? live.url : null) || inf.endpoint;
+  const activeRouteLabel =
+    entry?.active_transport || (live?.online ? live.kind : null) || inf.connectivity || null;
+  const displayAddress = activeEndpointUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
 
   return {
     key: `infra:${inf.id}`,
     role,
     name: inf.name,
-    address: live?.online ? live.url : inf.endpoint,
+    address:
+      activeRouteLabel && activeRouteLabel !== 'local' && activeRouteLabel !== 'localhost'
+        ? `${displayAddress} · ${activeRouteLabel}`
+        : displayAddress,
     stateLabel,
     stateTone,
     live: inf.health === 'healthy' || setupState === 'installing',
     availability: availability?.label ?? null,
     availabilityTone: availability?.tone ?? 'muted',
-    capacity: capacityFromTelemetry(entry?.compute_telemetry, entry?.capabilities?.cpu_cores ?? null),
+    capacity: capacityFromTelemetry(telemetry, entry?.capabilities?.cpu_cores ?? null),
     battery: null,
-    history: cpuHistory.value[`infra:${inf.id}`] ?? [],
+    history: rowHistory,
     agents: agentCountForInfra(inf.id),
     jobs: entry?.active_jobs ?? 0,
     note,
@@ -2385,7 +2450,7 @@ function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
     lastSeen: inf.last_seen_at ?? null,
     auth: inf.auth_mode,
     allocation: inf.allocation_mode,
-    network: inf.connectivity ?? null,
+    network: activeRouteLabel ?? inf.connectivity ?? null,
     strictMode: getStationStrictMode(inf),
     directSsh: Boolean(inf.compute_policy?.allow_direct_ssh),
   };
@@ -2411,7 +2476,7 @@ function buildSelfRow(): FleetRow {
     availabilityTone: availability?.tone ?? 'muted',
     capacity: capacityFromTelemetry(entry?.compute_telemetry, entry?.capabilities?.cpu_cores ?? null),
     battery: null,
-    history: cpuHistory.value['infra:local-pc'] ?? [],
+    history: extractMetricValues(telemetryHistoryMap.value['infra:local-pc'], 'cpu'),
     agents: inf ? agentCountForInfra(inf.id) : 0,
     jobs: entry?.active_jobs ?? 0,
     note: hosted
@@ -2492,7 +2557,7 @@ function buildNodeRow(n: InfraSnapshot): FleetRow {
     availabilityTone: isPower && n.ups?.status.toUpperCase().includes('OB') ? 'rose' : 'muted',
     capacity: n.compute ? capacityFromTelemetry(n.compute, null) : null,
     battery: n.ups ?? null,
-    history: cpuHistory.value[`node:${n.node_id}`] ?? [],
+    history: extractMetricValues(telemetryHistoryMap.value[`node:${n.node_id}`], 'cpu'),
     agents: 0,
     jobs: n.compute?.active_vms ?? 0,
     note: n.alerts.length > 0 ? n.alerts[0] : null,
@@ -2515,14 +2580,132 @@ function buildNodeRow(n: InfraSnapshot): FleetRow {
   };
 }
 
+const standaloneInfraNodes = computed(() =>
+  dedupeStandaloneInfraNodes(app.infraNodes, app.managedInfras, localPcInfra.value?.id)
+);
+
+const dedupedLegacyHosts = computed(() =>
+  dedupeLegacyHostsAgainstInfras(app.hosts, app.managedInfras)
+);
+
 const fleetRows = computed<FleetRow[]>(() => {
   const rows: FleetRow[] = [];
   if (!isAndroid) rows.push(buildSelfRow());
   for (const inf of directMachineInfras.value) rows.push(buildInfraRow(inf, 'host'));
   for (const inf of vmOrchestratorInfras.value) rows.push(buildInfraRow(inf, 'orchestrator'));
-  for (const h of app.hosts) rows.push(buildHostRow(h));
-  for (const n of app.infraNodes) rows.push(buildNodeRow(n));
+  for (const h of dedupedLegacyHosts.value) rows.push(buildHostRow(h));
+  for (const n of standaloneInfraNodes.value) rows.push(buildNodeRow(n));
   return rows;
+});
+
+const UTIL_SERIES_PALETTE = [
+  'var(--ae-emerald-fg)',
+  'var(--ae-cyan-fg)',
+  'var(--ae-accent-primary)',
+  'var(--ae-amber-fg)',
+  'var(--ae-rose-fg)',
+];
+
+interface UtilizationChartSeries {
+  key: string;
+  name: string;
+  color: string;
+  currentPct: number;
+  readout: string;
+  linePath: string;
+  areaPath: string;
+  lastPoint: { x: number; y: number; value: number } | null;
+  pointCount: number;
+  isSelf: boolean;
+}
+
+const utilizationSeries = computed<UtilizationChartSeries[]>(() => {
+  const metric = utilizationMetric.value;
+  // Prioritize remote compute hosts (e.g. homelab) alongside This machine so homelab is front-and-center.
+  const orderedRows = [...fleetRows.value]
+    .filter((r) => r.role !== 'power')
+    .sort((a, b) => {
+      if (a.role === 'host' && b.role !== 'host') return -1;
+      if (b.role === 'host' && a.role !== 'host') return 1;
+      if (a.isSelf && !b.isSelf) return -1;
+      if (b.isSelf && !a.isSelf) return 1;
+      return a.name.localeCompare(b.name);
+    });
+
+  const series: UtilizationChartSeries[] = [];
+  for (const row of orderedRows) {
+    const rawHistory = telemetryHistoryMap.value[row.key] ?? [];
+    let values = extractMetricValues(rawHistory, metric);
+    if (values.length === 0) {
+      const fallbackVal =
+        metric === 'cpu'
+          ? row.capacity?.cpuPct ?? null
+          : row.capacity?.ramUsedMb != null && row.capacity?.ramTotalMb
+            ? Math.round((row.capacity.ramUsedMb / row.capacity.ramTotalMb) * 1000) / 10
+            : null;
+      if (fallbackVal != null && Number.isFinite(fallbackVal)) {
+        values = [Math.max(0, Math.min(100, fallbackVal))];
+      }
+    }
+    if (values.length === 0) continue;
+
+    const geom = buildUtilizationPaths(values, 640, 128, 10, 8);
+    if (!geom.linePath) continue;
+    const currentPct = values[values.length - 1];
+    const readout =
+      metric === 'cpu'
+        ? `${Math.round(currentPct)}%`
+        : row.capacity?.ramUsedMb != null && row.capacity?.ramTotalMb
+          ? `${(row.capacity.ramUsedMb / 1024).toFixed(1)}/${(row.capacity.ramTotalMb / 1024).toFixed(0)} GB (${Math.round(currentPct)}%)`
+          : `${Math.round(currentPct)}%`;
+
+    series.push({
+      key: row.key,
+      name: row.name,
+      color: UTIL_SERIES_PALETTE[series.length % UTIL_SERIES_PALETTE.length],
+      currentPct,
+      readout,
+      linePath: geom.linePath,
+      areaPath: geom.areaPath,
+      lastPoint: geom.lastPoint,
+      pointCount: geom.pointCount,
+      isSelf: row.isSelf,
+    });
+  }
+  return series;
+});
+
+const effectiveFocusedUtilKey = computed<string | null>(() => {
+  if (!focusedUtilKey.value) return null;
+  return utilizationSeries.value.some((s) => s.key === focusedUtilKey.value)
+    ? focusedUtilKey.value
+    : null;
+});
+
+function toggleUtilFocus(key: string) {
+  if (focusedUtilKey.value === key) {
+    focusedUtilKey.value = null;
+  } else {
+    focusedUtilKey.value = key;
+    const match = fleetRows.value.find((r) => r.key === key);
+    if (match) selectedRowKey.value = match.key;
+  }
+}
+
+const selectedRowTrend = computed(() => {
+  const row = selectedRow.value;
+  if (!row) return null;
+  const values = extractMetricValues(telemetryHistoryMap.value[row.key], utilizationMetric.value);
+  if (values.length === 0) return null;
+  const geom = buildUtilizationPaths(values, 280, 56, 6, 4);
+  if (!geom.linePath) return null;
+  const latest = values[values.length - 1];
+  return {
+    ...geom,
+    latest,
+    tone: loadTone(latest),
+    label: utilizationMetric.value === 'cpu' ? 'CPU trend' : 'Memory trend',
+  };
 });
 
 const filteredFleetRows = computed(() => {
@@ -2643,9 +2826,9 @@ function loadTone(pct: number): StateTone {
   return 'emerald';
 }
 
-/** Trend needs at least a couple of samples before a line means anything. */
+/** Render a crisp trend line as soon as 2+ samples are available. */
 function sparkPath(points: number[], width: number, height: number): string {
-  if (points.length < 3) return '';
+  if (points.length < 2) return '';
   const step = width / (points.length - 1);
   return points
     .map(
@@ -2962,8 +3145,10 @@ watch(
 watch(
   () => app.infraNodes.map((n) => `${n.node_id}:${n.observed_at}:${n.compute?.cpu_usage_pct ?? ''}`).join('|'),
   () => {
+    const managedIds = new Set(app.managedInfras.map((i) => i.id));
     for (const n of app.infraNodes) {
-      recordCpuSample(`node:${n.node_id}`, n.compute?.cpu_usage_pct);
+      const targetKey = managedIds.has(n.node_id) ? `infra:${n.node_id}` : `node:${n.node_id}`;
+      recordTelemetrySample(targetKey, n.compute, n.observed_at);
     }
   },
   { immediate: true }
@@ -2973,9 +3158,8 @@ onMounted(() => {
   window.addEventListener('keydown', handleInfraKeydown);
   void app.refreshHostEnvironments().catch(() => {});
   void refreshComputeCatalog();
-  // Each poll appends one CPU sample per host, which is what turns the row
-  // readouts into a trend rather than a single instantaneous number.
-  catalogTimer = setInterval(() => void refreshComputeCatalog(), 15_000);
+  // Poll every 10s so the fleet resource utilization graph & sparklines stay responsive.
+  catalogTimer = setInterval(() => void refreshComputeCatalog(), 10_000);
   applyInfraRouteAction();
 });
 
@@ -3099,6 +3283,140 @@ onUnmounted(() => {
         UPS Online
       </button>
     </div>
+
+    <!-- Live Fleet Resource Utilization Graph -->
+    <section class="fleet-util" aria-label="Resource utilization">
+      <div class="fleet-util__head">
+        <div class="fleet-util__title-group">
+          <h2 class="fleet-util__title">Resource utilization</h2>
+          <span class="fleet-util__sub">
+            <template v-if="utilizationSeries.length > 0">
+              Live {{ utilizationMetric === 'cpu' ? 'CPU' : 'memory' }} across
+              {{ utilizationSeries.length }} {{ utilizationSeries.length === 1 ? 'machine' : 'machines' }}
+            </template>
+            <template v-else>
+              {{ refreshingCatalog ? 'Collecting live machine telemetry…' : 'No live telemetry yet' }}
+            </template>
+          </span>
+        </div>
+
+        <div class="fleet-util__controls">
+          <div class="fleet-util__segmented" role="tablist" aria-label="Utilization metric">
+            <button
+              type="button"
+              role="tab"
+              class="fleet-util__seg-btn"
+              :class="{ 'fleet-util__seg-btn--active': utilizationMetric === 'cpu' }"
+              :aria-selected="utilizationMetric === 'cpu'"
+              @click="utilizationMetric = 'cpu'"
+            >
+              CPU
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="fleet-util__seg-btn"
+              :class="{ 'fleet-util__seg-btn--active': utilizationMetric === 'memory' }"
+              :aria-selected="utilizationMetric === 'memory'"
+              @click="utilizationMetric = 'memory'"
+            >
+              Memory
+            </button>
+          </div>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="refreshingCatalog"
+            @click="refreshComputeCatalog()"
+          >
+            {{ refreshingCatalog ? 'Updating…' : 'Refresh' }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="utilizationSeries.length > 0" class="fleet-util__body">
+        <div class="fleet-util__canvas">
+          <div class="fleet-util__yaxis mono tabular" aria-hidden="true">
+            <span>100%</span>
+            <span>50%</span>
+            <span>0%</span>
+          </div>
+          <div class="fleet-util__svg-wrap">
+            <svg
+              class="fleet-util__svg"
+              viewBox="0 0 640 128"
+              preserveAspectRatio="none"
+              role="img"
+              :aria-label="`Live ${utilizationMetric} utilization graph`"
+            >
+              <line x1="0" y1="10" x2="640" y2="10" class="fleet-util__grid" vector-effect="non-scaling-stroke" />
+              <line x1="0" y1="65" x2="640" y2="65" class="fleet-util__grid" vector-effect="non-scaling-stroke" />
+              <line x1="0" y1="120" x2="640" y2="120" class="fleet-util__grid fleet-util__grid--base" vector-effect="non-scaling-stroke" />
+
+              <g
+                v-for="s in utilizationSeries"
+                :key="s.key"
+                :style="{
+                  color: s.color,
+                  opacity: effectiveFocusedUtilKey && effectiveFocusedUtilKey !== s.key ? 0.22 : 1,
+                }"
+                class="fleet-util__series"
+              >
+                <path
+                  v-if="effectiveFocusedUtilKey === s.key || utilizationSeries.length <= 2"
+                  :d="s.areaPath"
+                  fill="currentColor"
+                  :fill-opacity="effectiveFocusedUtilKey === s.key ? 0.14 : 0.08"
+                />
+                <path
+                  :d="s.linePath"
+                  fill="none"
+                  stroke="currentColor"
+                  :stroke-width="effectiveFocusedUtilKey === s.key ? 2.4 : 1.9"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  vector-effect="non-scaling-stroke"
+                />
+              </g>
+            </svg>
+          </div>
+        </div>
+
+        <div class="fleet-util__legend">
+          <button
+            v-if="utilizationSeries.length > 1"
+            type="button"
+            class="fleet-util__chip"
+            :class="{ 'fleet-util__chip--active': effectiveFocusedUtilKey === null }"
+            @click="focusedUtilKey = null"
+          >
+            All ({{ utilizationSeries.length }})
+          </button>
+          <button
+            v-for="s in utilizationSeries"
+            :key="s.key"
+            type="button"
+            class="fleet-util__chip"
+            :class="{ 'fleet-util__chip--active': effectiveFocusedUtilKey === s.key }"
+            @click="toggleUtilFocus(s.key)"
+          >
+            <span class="fleet-util__swatch" :style="{ backgroundColor: s.color }" aria-hidden="true" />
+            <span class="fleet-util__chip-name">{{ s.name }}</span>
+            <span class="fleet-util__chip-val mono tabular">{{ s.readout }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-else class="fleet-util__empty">
+        <span class="muted">
+          {{
+            refreshingCatalog
+              ? 'Fetching live CPU and memory samples from online machines…'
+              : 'No online machines have reported CPU or memory telemetry yet.'
+          }}
+        </span>
+      </div>
+    </section>
 
     <div class="fleet-body">
       <nav class="fleet-rail" aria-label="Filter machines">
@@ -3254,6 +3572,35 @@ onUnmounted(() => {
         <p v-if="selectedRow.note" class="fleet-detail__note">{{ selectedRow.note }}</p>
 
         <div v-if="selectedRow.capacity || selectedRow.battery" class="fleet-detail__meters">
+          <div v-if="selectedRowTrend" class="fleet-detail__trend">
+            <div class="fleet-meter__head">
+              <span class="fleet-meter__label">{{ selectedRowTrend.label }}</span>
+              <span class="fleet-meter__readout mono tabular">
+                {{ Math.round(selectedRowTrend.latest) }}% · {{ selectedRowTrend.pointCount }}
+                {{ selectedRowTrend.pointCount === 1 ? 'sample' : 'samples' }}
+              </span>
+            </div>
+            <svg
+              class="fleet-detail__spark"
+              :class="`fleet-spark--${selectedRowTrend.tone}`"
+              viewBox="0 0 280 56"
+              preserveAspectRatio="none"
+              aria-hidden="true"
+            >
+              <line x1="0" y1="28" x2="280" y2="28" class="fleet-util__grid" vector-effect="non-scaling-stroke" />
+              <path :d="selectedRowTrend.areaPath" fill="currentColor" fill-opacity="0.12" />
+              <path
+                :d="selectedRowTrend.linePath"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                vector-effect="non-scaling-stroke"
+              />
+            </svg>
+          </div>
+
           <div v-if="selectedRow.capacity?.cpuPct != null" class="fleet-meter">
             <div class="fleet-meter__head">
               <span class="fleet-meter__label">CPU</span>
@@ -6744,6 +7091,205 @@ onUnmounted(() => {
   font-size: var(--ae-text-xs);
   color: var(--ae-text-muted);
   line-height: 1.35;
+}
+
+.fleet-util {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-md);
+  background: var(--ae-bg-elevated);
+}
+
+.fleet-util__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fleet-util__title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.fleet-util__title {
+  margin: 0;
+  font-size: var(--ae-text-sm);
+  font-weight: 600;
+  color: var(--ae-text-primary);
+}
+
+.fleet-util__sub {
+  font-size: var(--ae-text-xs);
+  color: var(--ae-text-muted);
+}
+
+.fleet-util__controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fleet-util__segmented {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+}
+
+.fleet-util__seg-btn {
+  padding: 3px 10px;
+  border: 0;
+  border-radius: calc(var(--ae-radius-sm) - 2px);
+  background: transparent;
+  color: var(--ae-text-muted);
+  font: inherit;
+  font-size: var(--ae-text-xs);
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color var(--ae-duration-fast) var(--ae-ease-standard),
+    color var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.fleet-util__seg-btn:hover {
+  color: var(--ae-text-primary);
+}
+
+.fleet-util__seg-btn--active {
+  background: var(--ae-bg-elevated);
+  color: var(--ae-text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+
+.fleet-util__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fleet-util__canvas {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 8px;
+  align-items: stretch;
+}
+
+.fleet-util__yaxis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 4px 0;
+  font-size: var(--ae-text-2xs);
+  color: var(--ae-text-muted);
+  text-align: right;
+  user-select: none;
+}
+
+.fleet-util__svg-wrap {
+  position: relative;
+  height: 128px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  overflow: hidden;
+}
+
+.fleet-util__svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.fleet-util__grid {
+  stroke: var(--ae-border-subtle);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.fleet-util__grid--base {
+  stroke-dasharray: none;
+}
+
+.fleet-util__series {
+  transition: opacity var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.fleet-util__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.fleet-util__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border: 1px solid var(--ae-border-subtle);
+  border-radius: var(--ae-radius-full);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-secondary);
+  font: inherit;
+  font-size: var(--ae-text-xs);
+  cursor: pointer;
+  transition: border-color var(--ae-duration-fast) var(--ae-ease-standard),
+    background-color var(--ae-duration-fast) var(--ae-ease-standard),
+    color var(--ae-duration-fast) var(--ae-ease-standard);
+}
+
+.fleet-util__chip:hover {
+  border-color: var(--ae-border-default);
+  color: var(--ae-text-primary);
+}
+
+.fleet-util__chip--active {
+  border-color: var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-text-primary);
+}
+
+.fleet-util__swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.fleet-util__chip-name {
+  font-weight: 550;
+}
+
+.fleet-util__chip-val {
+  color: var(--ae-text-muted);
+  font-size: var(--ae-text-2xs);
+}
+
+.fleet-util__empty {
+  padding: 14px 12px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
+  font-size: var(--ae-text-xs);
+  text-align: center;
+}
+
+.fleet-detail__trend {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fleet-detail__spark {
+  display: block;
+  width: 100%;
+  height: 56px;
+  border-radius: var(--ae-radius-sm);
+  background: var(--ae-bg-sunken);
 }
 
 .fleet-body {

@@ -1655,9 +1655,29 @@ export class AeApiClient {
     );
   }
 
+  async listManagedInfrasDetailed(): Promise<{
+    infras: ManagedInfraSpec[];
+    resolved_endpoints: Record<
+      string,
+      { url: string; kind: 'tailscale' | 'netbird' | 'lan' | 'public' | 'localhost'; online: boolean }
+    >;
+  }> {
+    const data = await this.request<{
+      infras?: ManagedInfraSpec[];
+      resolved_endpoints?: Record<
+        string,
+        { url: string; kind: 'tailscale' | 'netbird' | 'lan' | 'public' | 'localhost'; online: boolean }
+      >;
+    }>('/api/v1/infras');
+    return {
+      infras: data.infras ?? [],
+      resolved_endpoints: data.resolved_endpoints ?? {},
+    };
+  }
+
   async listManagedInfras(): Promise<ManagedInfraSpec[]> {
-    const data = await this.request<{ infras: ManagedInfraSpec[] }>('/api/v1/infras');
-    return data.infras ?? [];
+    const data = await this.listManagedInfrasDetailed();
+    return data.infras;
   }
 
   async connectInfra(

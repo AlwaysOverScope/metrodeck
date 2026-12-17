@@ -265,6 +265,22 @@ pub struct ComputeCapabilities {
     pub probed_at: DateTime<Utc>,
 }
 
+/// Single time-series sample in a machine's rolling resource utilization history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryHistoryPoint {
+    pub observed_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usage_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_pct: Option<f64>,
+}
+
 /// One station / VM / host entry in the permission-aware Compute Infrastructure Catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeCatalogEntry {
@@ -282,6 +298,15 @@ pub struct ComputeCatalogEntry {
     pub capabilities: Option<ComputeCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_telemetry: Option<ComputeTelemetry>,
+    /// Rolling recent utilization samples collected by the daemon (oldest -> newest).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub telemetry_history: Vec<TelemetryHistoryPoint>,
+    /// Active endpoint URL this daemon is currently using to reach this machine (e.g. Tailscale or LAN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_endpoint: Option<String>,
+    /// Active transport route kind for `active_endpoint` (`tailscale`, `netbird`, `lan`, `public`, `local`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_transport: Option<String>,
     #[serde(default)]
     pub supported_isolations: Vec<ComputeIsolationMode>,
     pub allow_isolated_builds: bool,

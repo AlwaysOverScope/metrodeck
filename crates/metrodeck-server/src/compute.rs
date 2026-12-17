@@ -28,9 +28,10 @@ use metrodeck_policy::{EvalContext, PolicyProver};
 use metrodeck_protocol::{
     ComputeAccessTier, ComputeCapabilities, ComputeCatalogEntry, ComputeCatalogResponse,
     ComputeExecRequest, ComputeHostPolicy, ComputeIsolationMode, ComputeJobRecord,
-    ComputeJobStatus, ComputeWorkspaceSyncMode, HealthState, HostComputeMode, KillSwitchRequest,
-    KillSwitchResponse, ManagedInfraMode, ManagedInfraSpec, OwnerActivityRequest, PolicyDecision,
-    PolicyEffect, UpdateComputePolicyRequest,
+    ComputeJobStatus, ComputeTelemetry, ComputeWorkspaceSyncMode, HealthState, HostComputeMode,
+    InfraAuthMode, KillSwitchRequest, KillSwitchResponse, ManagedInfraMode, ManagedInfraSpec,
+    OwnerActivityRequest, PolicyDecision, PolicyEffect, TelemetryHistoryPoint,
+    UpdateComputePolicyRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -40,13 +41,20 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::infra_registry::{
-    check_local_infra_auth, collect_local_compute_telemetry, get_local_infra_config,
-    resolve_infra_auth_token_fresh, shell_single_quote, validate_ssh_target,
+    check_local_infra_auth, classify_endpoint_transport, collect_local_compute_telemetry,
+    effective_infra_auth_mode, fetch_remote_infra_telemetry_for_spec, get_local_infra_config,
+    get_resolved_infra_endpoint, maybe_persist_infra_telemetry_snapshot,
+    resolve_active_infra_base_url, resolve_infra_auth_token_fresh,
+    resolve_infra_auth_token_fresh_for_endpoint, shell_single_quote, validate_ssh_target,
     LOCAL_INFRA_SETTING_KEY,
 };
 use crate::state::AppState;
 
 const MAX_RETAINED_JOBS: usize = 250;
+const MAX_TELEMETRY_HISTORY_POINTS: usize = 60;
+const MAX_TELEMETRY_TRACKED_MACHINES: usize = 128;
+const MIN_TELEMETRY_SAMPLE_GAP_SECS: i64 = 3;
+const REMOTE_CAPS_CACHE_TTL_SECS: i64 = 60;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 3600;
 const MIN_TIMEOUT_SECS: u64 = 5;
@@ -98,17 +106,110 @@ struct ActiveJobEntry {
     cancel_tx: watch::Sender<Option<(ComputeJobStatus, String)>>,
 }
 
-/// Runtime manager tracking live offloaded compute jobs, kill switch signals, and local capability cache.
+/// Runtime manager tracking live offloaded compute jobs, kill switch signals, capability caches,
+/// and a rolling in-memory telemetry ring buffer per machine (`local-pc` + remote peers).
 #[derive(Clone, Default)]
 pub struct ComputeManager {
     active: Arc<Mutex<HashMap<String, ActiveJobEntry>>>,
     jobs: Arc<Mutex<VecDeque<ComputeJobRecord>>>,
     local_caps_cache: Arc<Mutex<Option<(DateTime<Utc>, ComputeCapabilities)>>>,
+    remote_caps_cache: Arc<Mutex<HashMap<String, (DateTime<Utc>, ComputeCapabilities)>>>,
+    telemetry_history: Arc<Mutex<HashMap<String, VecDeque<TelemetryHistoryPoint>>>>,
 }
 
 impl ComputeManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record a live resource utilization sample into the per-machine rolling ring buffer.
+    /// Samples arriving within `MIN_TELEMETRY_SAMPLE_GAP_SECS` update the newest point in-place
+    /// so bursty catalog requests never distort the time axis.
+    pub fn record_telemetry_sample(
+        &self,
+        infra_id: &str,
+        telemetry: &ComputeTelemetry,
+        observed_at: DateTime<Utc>,
+    ) {
+        let cpu_usage_pct = telemetry
+            .cpu_usage_pct
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+        let memory_pct = match (telemetry.memory_used_mb, telemetry.memory_total_mb) {
+            (Some(used), Some(total)) if total > 0 => {
+                let pct = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                Some((pct * 10.0).round() / 10.0)
+            }
+            _ => None,
+        };
+        let disk_pct = match (telemetry.disk_used_gb, telemetry.disk_total_gb) {
+            (Some(used), Some(total)) if total > 0.0 && used.is_finite() && total.is_finite() => {
+                let pct = ((used / total) * 100.0).clamp(0.0, 100.0);
+                Some((pct * 10.0).round() / 10.0)
+            }
+            _ => None,
+        };
+        if cpu_usage_pct.is_none() && memory_pct.is_none() && disk_pct.is_none() {
+            return;
+        }
+        let point = TelemetryHistoryPoint {
+            observed_at,
+            cpu_usage_pct,
+            memory_pct,
+            memory_used_mb: telemetry.memory_used_mb,
+            memory_total_mb: telemetry.memory_total_mb,
+            disk_pct,
+        };
+        let mut guard = self.telemetry_history.lock().unwrap_or_else(|e| e.into_inner());
+        // Hard-cap total tracked machines so long-running daemons never accumulate unbounded RAM
+        // even if ephemeral machines or VMs are repeatedly added and deleted.
+        if !guard.contains_key(infra_id) && guard.len() >= MAX_TELEMETRY_TRACKED_MACHINES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, ring)| ring.back().map(|p| p.observed_at))
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        let ring = guard.entry(infra_id.to_string()).or_default();
+        if let Some(last) = ring.back_mut() {
+            let delta = observed_at
+                .signed_duration_since(last.observed_at)
+                .num_seconds();
+            if delta < MIN_TELEMETRY_SAMPLE_GAP_SECS {
+                *last = point;
+                return;
+            }
+        }
+        ring.push_back(point);
+        while ring.len() > MAX_TELEMETRY_HISTORY_POINTS {
+            ring.pop_front();
+        }
+    }
+
+    /// Return the rolling telemetry history for `infra_id` (oldest -> newest).
+    pub fn telemetry_history(&self, infra_id: &str) -> Vec<TelemetryHistoryPoint> {
+        let guard = self.telemetry_history.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(infra_id)
+            .map(|ring| ring.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn cached_remote_capabilities(&self, infra_id: &str) -> Option<ComputeCapabilities> {
+        let guard = self.remote_caps_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (ts, caps) = guard.get(infra_id)?;
+        if Utc::now().signed_duration_since(*ts).num_seconds() < REMOTE_CAPS_CACHE_TTL_SECS {
+            Some(caps.clone())
+        } else {
+            None
+        }
+    }
+
+    fn put_remote_capabilities(&self, infra_id: &str, caps: ComputeCapabilities) {
+        let mut guard = self.remote_caps_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(infra_id.to_string(), (Utc::now(), caps));
     }
 
     pub fn list_jobs(
@@ -992,7 +1093,11 @@ async fn fetch_remote_capabilities(
     infra: &ManagedInfraSpec,
     http: &reqwest::Client,
 ) -> Option<ComputeCapabilities> {
-    let base = infra.endpoint.trim().trim_end_matches('/');
+    if let Some(cached) = state.compute.cached_remote_capabilities(&infra.id) {
+        return Some(cached);
+    }
+    let base = resolve_active_infra_base_url(state, infra).await;
+    let base = base.trim().trim_end_matches('/');
     if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
         return None;
     }
@@ -1001,20 +1106,40 @@ async fn fetch_remote_capabilities(
     if crate::extensions::validate_outbound_http_url(base, &[]).is_err() {
         return None;
     }
-    let mut req = http.get(format!("{base}/infra/v1/compute/capabilities"));
-    if let Some(tok) = resolve_infra_auth_token_fresh(state, infra, false).await {
-        req = req.bearer_auth(tok);
+    let send_once = |tok: Option<String>| {
+        let mut req = http.get(format!("{base}/infra/v1/compute/capabilities"));
+        if let Some(t) = tok {
+            if !t.is_empty() {
+                req = req.bearer_auth(t);
+            }
+        }
+        req.send()
+    };
+    let tok = resolve_infra_auth_token_fresh_for_endpoint(state, infra, base, false).await;
+    let mut resp = send_once(tok).await.ok()?;
+    if !resp.status().is_success() && effective_infra_auth_mode(infra) == InfraAuthMode::Oidc {
+        if let Ok(Some(fresh_tok)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            resolve_infra_auth_token_fresh_for_endpoint(state, infra, base, true),
+        )
+        .await
+        {
+            if let Ok(retry_resp) = send_once(Some(fresh_tok)).await {
+                resp = retry_resp;
+            }
+        }
     }
-    let resp = req.send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let body = resp.json::<Value>().await.ok()?;
-    if let Some(caps_val) = body.get("capabilities") {
+    let caps = if let Some(caps_val) = body.get("capabilities") {
         serde_json::from_value::<ComputeCapabilities>(caps_val.clone()).ok()
     } else {
         serde_json::from_value::<ComputeCapabilities>(body).ok()
-    }
+    }?;
+    state.compute.put_remote_capabilities(&infra.id, caps.clone());
+    Some(caps)
 }
 
 pub async fn build_compute_catalog(
@@ -1087,7 +1212,13 @@ pub async fn build_compute_catalog(
                     caps.toolchains
                         .retain(|t| policy.allowed_toolchains.contains(&t.to_ascii_lowercase()));
                 }
-                let telemetry = collect_local_compute_telemetry();
+                let telemetry = tokio::task::spawn_blocking(collect_local_compute_telemetry)
+                    .await
+                    .unwrap_or_else(|_| collect_local_compute_telemetry());
+                state
+                    .compute
+                    .record_telemetry_sample("local-pc", &telemetry, Utc::now());
+                let telemetry_history = state.compute.telemetry_history("local-pc");
                 let mut supported = Vec::new();
                 if policy.allow_isolated_builds {
                     if caps.docker_available {
@@ -1156,6 +1287,9 @@ pub async fn build_compute_catalog(
                     owner_present: policy.owner_present,
                     capabilities: Some(caps),
                     compute_telemetry: Some(telemetry),
+                    telemetry_history,
+                    active_endpoint: None,
+                    active_transport: Some("local".into()),
                     supported_isolations: supported,
                     allow_isolated_builds: policy.allow_isolated_builds,
                     allow_direct_ssh: policy.allow_direct_ssh,
@@ -1175,6 +1309,9 @@ pub async fn build_compute_catalog(
     }
 
     // 2. Remote Managed Infras (VMs, Homelab Servers, Cloud Control Planes, Shared Hosts)
+    // Concurrently fetch live telemetry + (cached) capabilities for all non-offline peers so
+    // the Machines resource utilization graph always shows homelab & peers without stalling.
+    let mut visible_remote_infras: Vec<&ManagedInfraSpec> = Vec::new();
     for infra in &managed_infras {
         if crate::infra_registry::is_self_machine_infra(state, infra) {
             continue;
@@ -1187,25 +1324,60 @@ pub async fn build_compute_catalog(
             }
             continue;
         }
-
-        let (accepting, avail_reason) = policy.availability();
+        let (accepting, _) = policy.availability();
         if !opts.include_paused && !accepting && !opts.operator_mode {
             continue;
         }
+        visible_remote_infras.push(infra);
+    }
+
+    let mut live_remote_data: HashMap<String, (Option<ComputeCapabilities>, Option<ComputeTelemetry>)> =
+        HashMap::new();
+    if let Some(ref client) = http {
+        let mut set = tokio::task::JoinSet::new();
+        for infra in &visible_remote_infras {
+            if infra.health == HealthState::Offline {
+                continue;
+            }
+            let st = state.clone();
+            let inf = (*infra).clone();
+            let cl = client.clone();
+            let prev_obs = snapshots
+                .iter()
+                .find(|s| s.node_id == inf.id || s.name.eq_ignore_ascii_case(&inf.name))
+                .map(|s| s.observed_at);
+            set.spawn(async move {
+                let (caps, telem_res) = tokio::join!(
+                    fetch_remote_capabilities(&st, &inf, &cl),
+                    fetch_remote_infra_telemetry_for_spec(&st, &inf, &cl),
+                );
+                let live_telem = telem_res.map(|(compute, raw)| {
+                    st.compute
+                        .record_telemetry_sample(&inf.id, &compute, Utc::now());
+                    maybe_persist_infra_telemetry_snapshot(&st, &inf, &compute, &raw, prev_obs);
+                    compute
+                });
+                (inf.id, caps, live_telem)
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok((id, caps, telem)) = res {
+                live_remote_data.insert(id, (caps, telem));
+            }
+        }
+    }
+
+    for infra in visible_remote_infras {
+        let policy = &infra.compute_policy;
+        let (accepting, avail_reason) = policy.availability();
 
         let snap = snapshots
             .iter()
             .find(|s| s.node_id == infra.id || s.name.eq_ignore_ascii_case(&infra.name));
 
-        let mut caps = if matches!(infra.health, HealthState::Healthy | HealthState::Warning) {
-            if let Some(ref client) = http {
-                fetch_remote_capabilities(state, infra, client).await
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let (mut caps, live_telemetry) = live_remote_data
+            .remove(&infra.id)
+            .unwrap_or((None, None));
 
         if let Some(ref mut c) = caps {
             if !policy.allowed_toolchains.is_empty() {
@@ -1262,7 +1434,20 @@ pub async fn build_compute_catalog(
             authorized_tiers.push(ComputeAccessTier::DirectSsh);
         }
 
-        let telemetry = snap.and_then(|s| s.compute.clone());
+        let telemetry = live_telemetry.or_else(|| snap.and_then(|s| s.compute.clone()));
+        if let (Some(t), Some(s)) = (&telemetry, snap) {
+            // Seed history ring buffer with stored snapshot if ring buffer is still empty
+            if state.compute.telemetry_history(&infra.id).is_empty() {
+                state
+                    .compute
+                    .record_telemetry_sample(&infra.id, t, s.observed_at);
+            }
+        }
+        let telemetry_history = state.compute.telemetry_history(&infra.id);
+        let active_endpoint = get_resolved_infra_endpoint(&infra.id);
+        let active_transport = active_endpoint
+            .as_deref()
+            .map(|u| classify_endpoint_transport(u).to_string());
         let score = score_catalog_entry(
             infra.health,
             accepting,
@@ -1290,6 +1475,9 @@ pub async fn build_compute_catalog(
             owner_present: policy.owner_present,
             capabilities: caps,
             compute_telemetry: telemetry,
+            telemetry_history,
+            active_endpoint,
+            active_transport,
             supported_isolations: supported,
             allow_isolated_builds: policy.allow_isolated_builds,
             allow_direct_ssh: policy.allow_direct_ssh,
@@ -3825,6 +4013,187 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn telemetry_history_ring_buffer_dedups_bursts_and_caps_at_max() {
+        let mgr = ComputeManager::new();
+        let t0 = Utc::now();
+        let sample = |cpu: f64, mem_used: u64, mem_total: u64| ComputeTelemetry {
+            cpu_usage_pct: Some(cpu),
+            memory_used_mb: Some(mem_used),
+            memory_total_mb: Some(mem_total),
+            disk_used_gb: Some(250.0),
+            disk_total_gb: Some(1000.0),
+            temperature_c: None,
+            uptime_sec: Some(3600),
+            active_vms: None,
+        };
+
+        // First sample recorded
+        mgr.record_telemetry_sample("homelab", &sample(12.34, 8192, 32768), t0);
+        // Sample within 1 second updates in-place instead of adding a duplicate
+        mgr.record_telemetry_sample(
+            "homelab",
+            &sample(24.66, 16384, 32768),
+            t0 + chrono::Duration::seconds(1),
+        );
+        let hist = mgr.telemetry_history("homelab");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].cpu_usage_pct, Some(24.7));
+        assert_eq!(hist[0].memory_pct, Some(50.0));
+        assert_eq!(hist[0].disk_pct, Some(25.0));
+
+        // 70 spaced samples -> capped at MAX_TELEMETRY_HISTORY_POINTS (60), keeping newest
+        for i in 1..=70 {
+            mgr.record_telemetry_sample(
+                "homelab",
+                &sample(i as f64, 8192, 32768),
+                t0 + chrono::Duration::seconds((i as i64) * 15),
+            );
+        }
+        let hist = mgr.telemetry_history("homelab");
+        assert_eq!(hist.len(), MAX_TELEMETRY_HISTORY_POINTS);
+        assert_eq!(hist.first().and_then(|p| p.cpu_usage_pct), Some(11.0));
+        assert_eq!(hist.last().and_then(|p| p.cpu_usage_pct), Some(70.0));
+    }
+
+    #[tokio::test]
+    async fn build_compute_catalog_fetches_live_remote_telemetry_and_history_for_homelab() {
+        use axum::{routing::get, Router};
+
+        let mock_app = Router::new()
+            .route(
+                "/infra/v1/telemetry",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "health": "healthy",
+                        "compute": {
+                            "cpu_usage_pct": 34.5,
+                            "memory_used_mb": 24576,
+                            "memory_total_mb": 65536,
+                            "disk_used_gb": 420.0,
+                            "disk_total_gb": 2000.0,
+                            "uptime_sec": 86400
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/infra/v1/compute/capabilities",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "capabilities": {
+                            "hostname": "homelab",
+                            "os": "linux",
+                            "arch": "x86_64",
+                            "cpu_cores": 16,
+                            "toolchains": ["rust", "node", "docker"],
+                            "gpu_name": "NVIDIA RTX 4090",
+                            "gpu_vram_mb": 24576,
+                            "docker_available": true,
+                            "proxmox_available": false,
+                            "lockai_available": false,
+                            "probed_at": Utc::now().to_rfc3339()
+                        }
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-compute-homelab-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+        let spec = ManagedInfraSpec {
+            id: "infra-homelab-test".into(),
+            name: "homelab".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: format!("http://{addr}"),
+            endpoints: vec![],
+            connectivity: Default::default(),
+            auth_mode: InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into(), "tmux".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.3.3".into()),
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: ComputeHostPolicy::default(),
+            tags: vec!["homelab".into()],
+            metadata: BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(spec).unwrap();
+
+        // Notice: `infra_snapshots` in SQLite is completely EMPTY before calling build_compute_catalog!
+        assert!(state.store.list_infra_snapshots().unwrap().is_empty());
+
+        let catalog = build_compute_catalog(
+            &state,
+            &CatalogQueryOptions {
+                requester_entity_id: None,
+                project_id: None,
+                toolchain: None,
+                min_memory_mb: None,
+                include_paused: true,
+                operator_mode: true,
+            },
+        )
+        .await;
+
+        let homelab = catalog
+            .entries
+            .iter()
+            .find(|e| e.infra_id == "infra-homelab-test")
+            .expect("homelab must appear in compute catalog");
+        let telem = homelab
+            .compute_telemetry
+            .as_ref()
+            .expect("homelab must have live compute_telemetry fetched");
+        assert_eq!(telem.cpu_usage_pct, Some(34.5));
+        assert_eq!(telem.memory_used_mb, Some(24576));
+        assert_eq!(telem.memory_total_mb, Some(65536));
+        assert_eq!(homelab.capabilities.as_ref().map(|c| c.cpu_cores), Some(16));
+        assert_eq!(homelab.telemetry_history.len(), 1);
+        assert_eq!(homelab.telemetry_history[0].cpu_usage_pct, Some(34.5));
+        assert_eq!(homelab.telemetry_history[0].memory_pct, Some(37.5));
+
+        // Snapshot should also have been persisted for Dashboard/MCP freshness
+        let snaps = state.store.list_infra_snapshots().unwrap();
+        assert!(
+            snaps.iter().any(|s| s.node_id == "infra-homelab-test"),
+            "live catalog fetch must persist initial infra snapshot"
+        );
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
