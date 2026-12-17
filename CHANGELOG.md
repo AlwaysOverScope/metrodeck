@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.3.2] - 2026-12-17
+
+### Fixes
+
+- preserve OIDC auth on peer probes and route remote updates over verified endpoints (#232)
+
 ## [v0.2.42] - 2026-12-16
 
 ### Features
