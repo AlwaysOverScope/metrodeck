@@ -892,10 +892,13 @@ function formatDate(iso?: string | null): string {
               <template v-if="tool.installed">
                 <span class="ae-pill mono" :class="tool.update_available ? 'ae-pill--warning' : 'ae-pill--success'">
                   <template v-if="tool.update_available">
-                    {{ formatShortVersion(tool.installed_version) }} → {{ formatShortVersion(tool.latest_version) }}
+                    {{ tool.installed_version ? formatShortVersion(tool.installed_version) : 'Unknown' }} → {{ formatShortVersion(tool.latest_version) }}
+                  </template>
+                  <template v-else-if="tool.installed_version">
+                    {{ formatShortVersion(tool.installed_version) }} · up to date
                   </template>
                   <template v-else>
-                    {{ formatShortVersion(tool.installed_version ?? tool.latest_version) }} · up to date
+                    Installed
                   </template>
                 </span>
                 <span

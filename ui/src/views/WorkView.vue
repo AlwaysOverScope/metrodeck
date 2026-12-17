@@ -11,6 +11,10 @@ import {
   reconcileIncomingDraftClear,
 } from '@/utils/collabReconcile';
 import {
+  isLocalSubEnvironmentHost,
+  isSelfDesktopMachineInfra,
+} from '@/utils/cloudPeerMerge';
+import {
   assignCollaboratorColor,
   CollabDraftOtSession,
   transformCursorRange,
@@ -10038,6 +10042,10 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
 
   for (const inf of app.managedInfras) {
     if (inf.mode === 'local_hosted' || inf.id === 'local-pc') continue;
+    if (!isConnectedToRemoteServer && isSelfDesktopMachineInfra(inf, app.localInfra)) {
+      seenInfraIds.add(inf.id);
+      continue;
+    }
     seenInfraIds.add(inf.id);
     const b = bindingMap.get(inf.id);
     const liveEp = app.infraLiveEndpoints[inf.id];
@@ -10091,11 +10099,12 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     });
   }
 
-  // Include registered non-local compute Hosts / VMs (Proxmox, Docker, SSH, AWS, GCP, etc.)
-  const skipHostIds = new Set(['local-default', 'local-workspace', 'local-pc', 'windows-host']);
+  // Include registered non-local compute Hosts / VMs (Proxmox, Docker, SSH, AWS, GCP, etc.).
+  // Local cross-boundary sub-environments (WSL distros, Windows host interop) are grouped under
+  // "Local PC" via the Windows/WSL execution toggle rather than listed as separate computers.
   const seenHostIds = new Set<string>(seenInfraIds);
   for (const vm of spawnProjectVms.value) {
-    if (skipHostIds.has(vm.host_id) || seenHostIds.has(vm.host_id)) continue;
+    if (isLocalSubEnvironmentHost(vm) || seenHostIds.has(vm.host_id)) continue;
     seenHostIds.add(vm.host_id);
     const prov = String(vm.provider);
     const isOrch = ORCHESTRATOR_PROVIDERS_OR_DRIVERS.has(prov.trim().toLowerCase());
@@ -10111,7 +10120,7 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     });
   }
   for (const h of app.hosts) {
-    if (skipHostIds.has(h.id) || seenHostIds.has(h.id)) continue;
+    if (isLocalSubEnvironmentHost(h) || seenHostIds.has(h.id)) continue;
     seenHostIds.add(h.id);
     const prov = String(h.provider);
     const isOrch =
@@ -14880,7 +14889,7 @@ async function quickApproveSessionReview(approvalId: string) {
                       }
                     "
                   >
-                    WSL
+                    WSL{{ usableWslDistros.length === 1 ? ` · ${usableWslDistros[0]}` : '' }}
                   </button>
                 </template>
               </div>

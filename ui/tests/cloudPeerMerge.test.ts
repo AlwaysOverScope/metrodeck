@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   extractLocalCollabEndpoints,
+  isLocalSubEnvironmentHost,
   isSelfDesktopMachineInfra,
   mergeSyncedDevicesList,
   mergeSyncedManagedInfrasList,
@@ -299,6 +300,79 @@ describe('cloudPeerMerge — Mac & PC Direct Machines and collab discovery', () 
         selfClientId: 'mac-client-1',
       }),
       true
+    );
+  });
+
+  it('isSelfDesktopMachineInfra deduplicates this PC remote-access entry by LAN/Tailscale host without false-matching other hosts or bridges', () => {
+    const windowsLocalInfra = {
+      machine_infra_id: 'host-sorrer-current',
+      detected_urls: ['http://192.168.50.129:8420', 'http://172.17.0.1:8420'],
+      peer_listener_urls: ['http://192.168.50.129:8420'],
+      tailscale: { ip: '100.101.132.99', dns_name: 'sorrer.tailnet.ts.net' },
+    };
+
+    // Remote-access record for THIS PC (even with a different ID, port, or missing auto_hosted_peer)
+    const selfRemoteEntry = makeInfra({
+      id: 'infra-sorrer-legacy',
+      name: 'SORRER',
+      endpoint: 'http://192.168.50.129:8430',
+      endpoints: [{ kind: 'lan', url: 'http://192.168.50.129:8430', priority: 10 }],
+      metadata: {},
+    });
+    const selfByTailscale = makeInfra({
+      id: 'infra-sorrer-ts',
+      name: 'SORRER',
+      endpoint: 'http://100.101.132.99:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.101.132.99:8420', priority: 20 }],
+      metadata: {},
+    });
+
+    // Other real computers on the same account must remain visible
+    const homelab = makeInfra({
+      id: 'infra-homelab',
+      name: 'homelab',
+      endpoint: 'http://192.168.50.95:8420',
+      endpoints: [
+        { kind: 'lan', url: 'http://192.168.50.95:8420', priority: 10 },
+        { kind: 'lan', url: 'http://172.17.0.1:8420', priority: 50 },
+      ],
+      metadata: {},
+    });
+    const macbook = makeInfra({
+      id: 'infra-mbp',
+      name: 'Alexanders-MBP',
+      endpoint: 'http://100.101.132.27:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.101.132.27:8420', priority: 20 }],
+      metadata: {},
+    });
+
+    assert.equal(isSelfDesktopMachineInfra(selfRemoteEntry, windowsLocalInfra), true);
+    assert.equal(isSelfDesktopMachineInfra(selfByTailscale, windowsLocalInfra), true);
+    assert.equal(isSelfDesktopMachineInfra(homelab, windowsLocalInfra), false);
+    assert.equal(isSelfDesktopMachineInfra(macbook, windowsLocalInfra), false);
+  });
+
+  it('isLocalSubEnvironmentHost groups local WSL distros and Windows interop under Local PC while keeping remote hosts', () => {
+    assert.equal(
+      isLocalSubEnvironmentHost({
+        host_id: 'wsl-Ubuntu',
+        transport: 'wsl_distro',
+        relation: 'local_workspace',
+        default_driver: 'wsl',
+      }),
+      true
+    );
+    assert.equal(isLocalSubEnvironmentHost({ id: 'wsl-Debian' }), true);
+    assert.equal(isLocalSubEnvironmentHost({ host_id: 'windows-host', transport: 'windows_host' }), true);
+    assert.equal(isLocalSubEnvironmentHost({ id: 'local-default' }), true);
+    assert.equal(
+      isLocalSubEnvironmentHost({
+        host_id: 'proxmox-homelab',
+        transport: 'ssh',
+        relation: 'remote',
+        default_driver: 'proxmox',
+      }),
+      false
     );
   });
 });

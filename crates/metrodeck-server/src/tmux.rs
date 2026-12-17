@@ -3228,10 +3228,10 @@ pub async fn ensure_tmux_session_detailed(
                 .get("PATH")
                 .cloned()
                 .unwrap_or_else(|| base_path_env.clone());
-            let bin_str = bin_dir.to_string_lossy();
-            if !cur_path.split(':').any(|p| p == bin_str.as_ref()) {
-                merged.insert("PATH".into(), format!("{bin_str}:{cur_path}"));
-            }
+            merged.insert(
+                "PATH".into(),
+                crate::integrations::prepend_dir_to_path_env(bin_dir, &cur_path),
+            );
         }
         if let Some(ref pid) = spec.project_id {
             merged.insert("AE_PROJECT_ID".into(), pid.clone());
