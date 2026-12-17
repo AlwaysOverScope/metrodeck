@@ -3153,6 +3153,159 @@ pub async fn api_update_apply(
     })))
 }
 
+/// Shared self-update entry point used by embedded `POST /infra/v1/update` so remote
+/// peers and Hosting & Machines can check/apply `metrodeck-daemon` updates directly
+/// over the `/infra/v1/*` protocol without requiring a separate `ae-infra` binary.
+pub async fn trigger_self_update_for_infra(
+    state: &AppState,
+    auto_restart: bool,
+    dry_run: bool,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    if state.config.client_only {
+        return Ok(json!({
+            "ok": false,
+            "status": "unsupported",
+            "updated": false,
+            "message": "Embedded client-only Core updates with its host application rather than daemon self-update.",
+        }));
+    }
+
+    if let Ok(guard) = runtime_state().lock() {
+        if matches!(
+            guard.job.state.as_str(),
+            "checking" | "downloading" | "pulling" | "building" | "installing"
+        ) {
+            return Ok(json!({
+                "ok": true,
+                "status": "updating",
+                "updated": false,
+                "current_version": DAEMON_VERSION,
+                "message": guard
+                    .job
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "An update job is already in progress.".to_string()),
+                "job": guard.job,
+            }));
+        }
+    }
+
+    let check = run_update_check(state).await;
+    if dry_run {
+        let status = if check.update_available {
+            "update_available"
+        } else if check.restart_required {
+            "restart_required"
+        } else {
+            "up_to_date"
+        };
+        return Ok(json!({
+            "ok": true,
+            "status": status,
+            "updated": false,
+            "current_version": check.current_version,
+            "available_version": check.available_version,
+            "restart_required": check.restart_required,
+            "message": check.status_message,
+        }));
+    }
+
+    if !check.update_available && !check.restart_required {
+        return Ok(json!({
+            "ok": true,
+            "status": "up_to_date",
+            "updated": false,
+            "current_version": check.current_version,
+            "available_version": check.available_version,
+            "message": if check.status_message.trim().is_empty() {
+                format!("Already running latest version (v{}).", check.current_version)
+            } else {
+                check.status_message
+            },
+        }));
+    }
+
+    if !check.update_available && check.restart_required {
+        if auto_restart {
+            schedule_self_restart().map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            })?;
+            return Ok(json!({
+                "ok": true,
+                "status": "restarting",
+                "updated": true,
+                "restart_scheduled": true,
+                "current_version": check.current_version,
+                "message": "Newer metrodeck-daemon binary already installed on disk; scheduled restart (detached tmux sessions and database state are preserved).",
+            }));
+        }
+        return Ok(json!({
+            "ok": true,
+            "status": "restart_required",
+            "updated": false,
+            "restart_scheduled": false,
+            "current_version": check.current_version,
+            "message": "Newer metrodeck-daemon binary is already installed on disk; restart required.",
+        }));
+    }
+
+    let target_version = check.available_version.clone();
+    let current_version = check.current_version.clone();
+    let apply_res = api_update_apply(
+        State(state.clone()),
+        Json(ApplyUpdateRequest {
+            strategy: Some("auto".to_string()),
+            rebuild_dashboard: false,
+            auto_restart,
+        }),
+    )
+    .await;
+
+    match apply_res {
+        Ok(Json(val)) => {
+            let status = if auto_restart {
+                "updating_restarting"
+            } else {
+                "updating"
+            };
+            let target_label = target_version
+                .as_deref()
+                .map(|v| format!("v{}", v.trim_start_matches(['v', 'V'])))
+                .unwrap_or_else(|| "latest release".to_string());
+            Ok(json!({
+                "ok": true,
+                "status": status,
+                "updated": true,
+                "restart_scheduled": auto_restart,
+                "current_version": current_version,
+                "target_version": target_version,
+                "job": val.get("job").cloned().unwrap_or(Value::Null),
+                "message": format!(
+                    "Started metrodeck-daemon update from v{} to {}{}. Detached tmux sessions and database state are preserved.",
+                    current_version.trim_start_matches(['v', 'V']),
+                    target_label,
+                    if auto_restart { " with auto-restart" } else { "" }
+                ),
+            }))
+        }
+        Err((StatusCode::CONFLICT, Json(val))) => Ok(json!({
+            "ok": true,
+            "status": "updating",
+            "updated": false,
+            "current_version": current_version,
+            "job": val.get("job").cloned().unwrap_or(Value::Null),
+            "message": val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("An update job is already in progress."),
+        })),
+        Err(other) => Err(other),
+    }
+}
+
 /// `POST /api/v1/system/update/rollback`
 pub async fn api_update_rollback() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     match rollback_to_backup() {

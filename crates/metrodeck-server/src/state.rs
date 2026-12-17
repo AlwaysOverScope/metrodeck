@@ -53,6 +53,11 @@ pub struct AppConfig {
     /// host local agent sessions on this device.
     #[serde(default)]
     pub client_only: bool,
+    /// Headless Standalone Machine mode for servers/homelabs running `metrodeck-daemon` without a
+    /// local desktop shell: exposes `/infra/v1/*` telemetry, environments, and self-update by
+    /// default and advertises itself as a `host_node` (`metrodeck-daemon`).
+    #[serde(default)]
+    pub headless: bool,
     /// Authentication mode for remote (non-loopback) requests to this daemon (`disabled`, `pairing_token`, `oidc`).
     #[serde(default)]
     pub auth_mode: metrodeck_protocol::InfraAuthMode,
@@ -134,6 +139,7 @@ impl Default for AppConfig {
             spi_auth_token: String::new(),
             enable_local_agent_exec: default_enable_local_agent_exec(),
             client_only: false,
+            headless: false,
             auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
             oidc_issuer: None,
             oidc_allowed_emails: Vec::new(),
