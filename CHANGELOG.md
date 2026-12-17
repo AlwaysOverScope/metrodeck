@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.3.4] - 2026-12-17
+
+### Fixes
+
+- Machines resource utilization graph, active endpoint display, same-IP dedup & New Session default (#235)
+- **collab**: auto-upgrade LAN peer-ws-ticket to Tailscale/HTTPS and auto-link Google OIDC on local core (#234)
+
 ## [v0.2.42] - 2026-12-16
 
 ### Features
