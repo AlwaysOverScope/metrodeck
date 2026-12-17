@@ -3088,7 +3088,8 @@ async fn resolve_peer_ws_ticket_bearer(
 
 /// Core daemon (`:8420`) base URLs for an infra, secure transports first (HTTPS, Tailscale
 /// MagicDNS, Tailscale IPs), then everything else. Standalone infra-agent `:8430` endpoints are
-/// mapped to the daemon port on the same host.
+/// mapped to the daemon port on the same host, and direct `:8420` / `https://` endpoints on
+/// unified standalone daemons & migrated peers are preserved too.
 fn secure_daemon_url_candidates(infra: &metrodeck_protocol::ManagedInfraSpec) -> Vec<String> {
     let mut raw: Vec<String> = Vec::new();
     if let Some(list) = infra.metadata.get("daemon_endpoints") {
@@ -3099,10 +3100,13 @@ fn secure_daemon_url_candidates(infra: &metrodeck_protocol::ManagedInfraSpec) ->
     }
     for url in infra.endpoints.iter().map(|e| e.url.clone()).chain([infra.endpoint.clone()]) {
         if let Ok(mut u) = reqwest::Url::parse(url.trim()) {
+            if !matches!(u.scheme(), "http" | "https") {
+                continue;
+            }
             if u.port() == Some(8430) {
                 let _ = u.set_port(Some(8420));
-                raw.push(u.as_str().to_string());
             }
+            raw.push(u.as_str().to_string());
         }
     }
     let mut out: Vec<String> = Vec::new();
@@ -3114,6 +3118,43 @@ fn secure_daemon_url_candidates(infra: &metrodeck_protocol::ManagedInfraSpec) ->
     }
     // One ranking for all of Core: HTTPS, connected mesh, ..., plaintext LAN last.
     crate::net_routes::rank_sync(&out).into_iter().map(|a| a.url).collect()
+}
+
+fn secure_peer_url_candidates_for_target(
+    state: &AppState,
+    target: &AuthorizedPeerTarget,
+    clean_base: &str,
+) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    if let Some(infra) = target
+        .infra_id
+        .as_deref()
+        .and_then(|id| state.store.get_managed_infra(id).ok())
+    {
+        raw.extend(secure_daemon_url_candidates(&infra));
+    }
+    if let Some(target_origin) = url_origin_key(clean_base) {
+        let profile = crate::account_sync::get_or_init_profile(state);
+        for dev in &profile.devices {
+            if dev
+                .collab_endpoints
+                .iter()
+                .filter_map(|u| url_origin_key(u))
+                .any(|orig| orig == target_origin)
+            {
+                for ep in &dev.collab_endpoints {
+                    let clean = ep.trim().trim_end_matches('/').to_string();
+                    if !clean.is_empty() && !raw.iter().any(|o| o.eq_ignore_ascii_case(&clean)) {
+                        raw.push(clean);
+                    }
+                }
+            }
+        }
+    }
+    crate::net_routes::rank_sync(&raw)
+        .into_iter()
+        .map(|a| a.url)
+        .collect()
 }
 
 fn format_missing_peer_token_error(
@@ -3206,34 +3247,34 @@ pub async fn api_collab_peer_ws_ticket(
     // the same machine's mesh IP instead (`net_routes::webview_blocks_plaintext`).
     let mut hub_url: Option<String> = None;
     let base_blocked_in_webview = crate::net_routes::webview_blocks_plaintext(&clean_base);
-    if (oidc_transport.is_none() && target.auth_mode == InfraAuthMode::Oidc)
-        || base_blocked_in_webview
-    {
-        if let Some(infra) = target
-            .infra_id
-            .as_deref()
-            .and_then(|id| state.store.get_managed_infra(id).ok())
-        {
-            for candidate in secure_daemon_url_candidates(&infra) {
-                // Candidates come ranked, IP forms first; only a name-for-name swap is pointless.
-                if candidate.eq_ignore_ascii_case(&clean_base)
-                    || (base_blocked_in_webview
-                        && crate::net_routes::webview_blocks_plaintext(&candidate))
-                {
-                    continue;
-                }
-                let alt_ticket = format!("{candidate}/api/v1/collab/ws-ticket");
-                if crate::extensions::validate_outbound_http_url(&alt_ticket, &[]).is_err() {
-                    continue;
-                }
-                if let Some(tr) =
-                    crate::peer_federation::resolve_secure_oidc_peer_transport(&alt_ticket).await
-                {
-                    oidc_transport = Some(tr);
-                    ticket_url = alt_ticket;
-                    hub_url = Some(candidate);
-                    break;
-                }
+    let has_saved_pairing_token = target
+        .infra_id
+        .as_deref()
+        .and_then(|id| crate::infra_registry::load_infra_token(&state, id))
+        .is_some();
+    let needs_secure_oidc_upgrade = oidc_transport.is_none()
+        && (target.auth_mode == InfraAuthMode::Oidc
+            || !has_saved_pairing_token);
+    if needs_secure_oidc_upgrade || base_blocked_in_webview {
+        for candidate in secure_peer_url_candidates_for_target(&state, &target, &clean_base) {
+            // Candidates come ranked, IP forms first; only a name-for-name swap is pointless.
+            if candidate.eq_ignore_ascii_case(&clean_base)
+                || (base_blocked_in_webview
+                    && crate::net_routes::webview_blocks_plaintext(&candidate))
+            {
+                continue;
+            }
+            let alt_ticket = format!("{candidate}/api/v1/collab/ws-ticket");
+            if crate::extensions::validate_outbound_http_url(&alt_ticket, &[]).is_err() {
+                continue;
+            }
+            if let Some(tr) =
+                crate::peer_federation::resolve_secure_oidc_peer_transport(&alt_ticket).await
+            {
+                oidc_transport = Some(tr);
+                ticket_url = alt_ticket;
+                hub_url = Some(candidate);
+                break;
             }
         }
     }
@@ -4038,6 +4079,33 @@ mod tests {
         assert_eq!(c.last().unwrap(), "http://192.168.77.95:8420", "LAN last: {c:?}");
         assert!(c[..2].contains(&"http://labhost.tailabc123.ts.net:8420".to_string()));
         assert!(c[..2].contains(&"http://100.86.10.5:8420".to_string()));
+
+        // Unified standalone / migrated daemons store direct :8420 / https:// URLs in `endpoints`
+        // without `metadata.daemon_endpoints` — secure candidates must preserve and rank them too!
+        let mut unified_homelab = infra.clone();
+        unified_homelab.metadata.clear();
+        unified_homelab.endpoint = "http://192.168.50.95:8420".into();
+        unified_homelab.endpoints = vec![
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Lan,
+                url: "http://192.168.50.95:8420".into(),
+                priority: 1,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: "http://100.86.10.5:8420".into(),
+                priority: 2,
+            },
+        ];
+        let u = secure_daemon_url_candidates(&unified_homelab);
+        assert_eq!(
+            u,
+            vec![
+                "http://100.86.10.5:8420".to_string(),
+                "http://192.168.50.95:8420".to_string(),
+            ],
+            "direct :8420 Tailscale endpoint must be preserved and ranked ahead of LAN: {u:?}"
+        );
     }
 
     use super::*;
