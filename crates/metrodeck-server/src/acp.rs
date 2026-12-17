@@ -3428,10 +3428,10 @@ async fn build_acp_spawn_config(
             .get("PATH")
             .cloned()
             .unwrap_or_else(|| base_path_env.clone());
-        let bin_str = bin_dir.to_string_lossy();
-        if !cur_path.split(':').any(|p| p == bin_str.as_ref()) {
-            env_map.insert("PATH".into(), format!("{bin_str}:{cur_path}"));
-        }
+        env_map.insert(
+            "PATH".into(),
+            crate::integrations::prepend_dir_to_path_env(bin_dir, &cur_path),
+        );
     }
 
     let yolo_enabled = spec.yolo || spec.permission_mode.as_deref() == Some("yolo");
@@ -3569,9 +3569,16 @@ async fn build_acp_spawn_config(
         }
     };
 
+    let resolved_bin = crate::integrations::resolve_binary_in_path(
+        &bin,
+        env_map.get("PATH").map(String::as_str),
+    )
+    .map(|p| p.to_string_lossy().into_owned())
+    .unwrap_or(bin);
+
     Ok(AcpSpawnConfig {
         protocol,
-        bin,
+        bin: resolved_bin,
         args,
         cwd,
         env_map,

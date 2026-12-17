@@ -1001,18 +1001,54 @@ pub fn parse_version_from_cli_output(output: &str) -> Option<String> {
     None
 }
 
+/// Returns `true` when a discovered `metrodeck` binary is actually the Tauri Desktop GUI
+/// executable (`MetroDeck.exe` on case-insensitive Windows NTFS or `MetroDeck.app/Contents/MacOS/MetroDeck`
+/// on macOS) rather than the standalone `metrodeck` CLI binary.
+///
+/// Preventing this false match avoids both bogus `v0.0.0 → vX.Y.Z` UI badges (because the GUI
+/// binary does not implement CLI `--version`) and accidentally overwriting the Desktop GUI binary
+/// during companion CLI auto-updates.
+fn is_desktop_gui_bundle_binary(bin_name: &str, candidate: &Path) -> bool {
+    if !bin_name.eq_ignore_ascii_case("metrodeck") {
+        return false;
+    }
+    let norm = candidate.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if norm.contains(".app/contents/macos/") {
+        return true;
+    }
+    if let Some(dir) = candidate.parent() {
+        // Windows Tauri Desktop installs place `MetroDeck.exe` alongside `WebView2Loader.dll`
+        // or NSIS `uninstall.exe` (and the bundled `metrodeck-daemon.exe` sidecar).
+        if dir.join("WebView2Loader.dll").is_file() || dir.join("uninstall.exe").is_file() {
+            return true;
+        }
+        // Check actual directory entry casing: the Tauri GUI productName is `MetroDeck.exe`,
+        // whereas the CLI release binary is lowercase `metrodeck.exe`.
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name == "MetroDeck.exe" || name == "MetroDeck" {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn locate_companion_binary(bin_name: &str, sibling_dir: Option<&Path>) -> Option<PathBuf> {
     let fname = companion_binary_filename(bin_name);
     if let Some(dir) = sibling_dir {
         let candidate = dir.join(&fname);
-        if candidate.is_file() {
+        if candidate.is_file() && !is_desktop_gui_bundle_binary(bin_name, &candidate) {
             return Some(candidate);
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(&fname);
-            if candidate.is_file() {
+            if candidate.is_file() && !is_desktop_gui_bundle_binary(bin_name, &candidate) {
                 return Some(candidate);
             }
         }
@@ -1059,7 +1095,6 @@ async fn discover_companion_tools(
                 &latest_sv,
             ) {
                 (Some(cur), Some(lat)) => lat > &cur,
-                (None, Some(_)) => true,
                 _ => false,
             }
         } else {
@@ -2439,11 +2474,11 @@ async fn update_installed_companion_tools_from_release(
     let mut updated_names = Vec::new();
     let mut per_tool_status: HashMap<String, String> = HashMap::new();
 
-    // 1. Standalone Core CLI (`metrodeck`) if installed
+    // 1. Standalone Core CLI (`metrodeck`) if installed and version-verified as a CLI binary
     if let Some(cli) = check
         .companion_tools
         .iter()
-        .find(|t| t.bundle_group == "core" && t.installed)
+        .find(|t| t.bundle_group == "core" && t.installed && t.installed_version.is_some())
     {
         match (
             cli.installed_path.as_deref(),
@@ -3729,5 +3764,32 @@ mod tests {
             resolve_changelog_excerpt(Some(dev_disk), embedded, "0.2.27").as_deref(),
             Some("- Dev notes")
         );
+    }
+
+    #[test]
+    fn desktop_gui_bundle_binary_is_not_misidentified_as_metrodeck_cli() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-gui-bundle-guard-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let gui_exe = tmp.join("MetroDeck.exe");
+        std::fs::write(&gui_exe, b"gui-stub").unwrap();
+        std::fs::write(tmp.join("WebView2Loader.dll"), b"dll-stub").unwrap();
+
+        assert!(is_desktop_gui_bundle_binary("metrodeck", &gui_exe));
+        assert!(is_desktop_gui_bundle_binary(
+            "metrodeck",
+            Path::new("/Applications/MetroDeck.app/Contents/MacOS/MetroDeck")
+        ));
+        assert!(!is_desktop_gui_bundle_binary("mdt", &tmp.join("mdt.exe")));
+
+        let cli_dir = tmp.join("cli-only");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let cli_bin = cli_dir.join("metrodeck");
+        std::fs::write(&cli_bin, b"cli-stub").unwrap();
+        assert!(!is_desktop_gui_bundle_binary("metrodeck", &cli_bin));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
