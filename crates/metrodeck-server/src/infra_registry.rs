@@ -124,9 +124,307 @@ fn mask_token(token: &str) -> String {
 }
 
 // -----------------------------------------------------------------------------
-// Local Host Telemetry Probe (Linux /proc + fallback)
+// Local Host Telemetry Probe (Linux /proc, Windows kernel32, macOS sysctl)
 // -----------------------------------------------------------------------------
 
+/// Parse `df -k /` (POSIX 1024-byte blocks) into `(used_gb, total_gb)` rounded to 0.1 GB.
+fn parse_df_k_output(raw: &str) -> (Option<f64>, Option<f64>) {
+    // Handle wrapped lines (long device name on line 1, metrics on line 2).
+    let lines: Vec<&str> = raw.lines().skip(1).collect();
+    let joined = lines.join(" ");
+    let cols: Vec<&str> = joined.split_whitespace().collect();
+    if cols.len() >= 4 {
+        let total_kb = cols[1].parse::<f64>().ok();
+        let used_kb = cols[2].parse::<f64>().ok();
+        let to_gb = |kb: f64| ((kb / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+        return (used_kb.map(to_gb), total_kb.map(to_gb));
+    }
+    (None, None)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_vm_stat_used_mb(raw: &str) -> Option<u64> {
+    let mut page_size: u64 = 4096;
+    let mut active: u64 = 0;
+    let mut wired: u64 = 0;
+    let mut compressed: u64 = 0;
+    let mut found_any = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find("page size of ") {
+            let rest = &trimmed[idx + "page size of ".len()..];
+            if let Some(ps) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                if ps > 0 {
+                    page_size = ps;
+                }
+            }
+            continue;
+        }
+        let parse_pages = |prefix: &str| -> Option<u64> {
+            trimmed
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.trim().trim_end_matches('.').parse::<u64>().ok())
+        };
+        if let Some(v) = parse_pages("Pages active:") {
+            active = v;
+            found_any = true;
+        } else if let Some(v) = parse_pages("Pages wired down:") {
+            wired = v;
+            found_any = true;
+        } else if let Some(v) = parse_pages("Pages occupied by compressor:") {
+            compressed = v;
+            found_any = true;
+        }
+    }
+    if !found_any {
+        return None;
+    }
+    let bytes = active
+        .saturating_add(wired)
+        .saturating_add(compressed)
+        .saturating_mul(page_size);
+    Some(bytes / (1024 * 1024))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_loadavg_pct(raw: &str, cores: f64) -> Option<f64> {
+    let cleaned = raw.trim().trim_start_matches('{').trim_end_matches('}').trim();
+    let load1 = cleaned.split_whitespace().next()?.parse::<f64>().ok()?;
+    let denom = if cores > 0.0 { cores } else { 4.0 };
+    Some((((load1 / denom) * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn compute_win_cpu_pct(prev: (u64, u64, u64), curr: (u64, u64, u64)) -> Option<f64> {
+    let idle_delta = curr.0.saturating_sub(prev.0);
+    let kernel_delta = curr.1.saturating_sub(prev.1);
+    let user_delta = curr.2.saturating_sub(prev.2);
+    // On Windows, `kernel_time` includes `idle_time`.
+    let total = kernel_delta.saturating_add(user_delta);
+    if total == 0 {
+        return None;
+    }
+    let busy = total.saturating_sub(idle_delta);
+    let pct = ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+    Some((pct * 10.0).round() / 10.0)
+}
+
+#[cfg(target_os = "windows")]
+pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
+    #[repr(C)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        fn GetTickCount64() -> u64;
+        fn GetSystemTimes(
+            lp_idle_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    fn read_win_system_times() -> Option<(u64, u64, u64)> {
+        let mut idle = FileTime { low_date_time: 0, high_date_time: 0 };
+        let mut kernel = FileTime { low_date_time: 0, high_date_time: 0 };
+        let mut user = FileTime { low_date_time: 0, high_date_time: 0 };
+        let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        if ok == 0 {
+            return None;
+        }
+        let to_u64 = |ft: &FileTime| ((ft.high_date_time as u64) << 32) | (ft.low_date_time as u64);
+        Some((to_u64(&idle), to_u64(&kernel), to_u64(&user)))
+    }
+
+    // Memory via GlobalMemoryStatusEx
+    let mut memory_total_mb = None;
+    let mut memory_used_mb = None;
+    {
+        let mut ms = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 && ms.ull_total_phys > 0 {
+            memory_total_mb = Some(ms.ull_total_phys / (1024 * 1024));
+            memory_used_mb = Some(ms.ull_total_phys.saturating_sub(ms.ull_avail_phys) / (1024 * 1024));
+        }
+    }
+
+    // Uptime via GetTickCount64
+    let uptime_sec = Some(unsafe { GetTickCount64() } / 1000);
+
+    // CPU % via GetSystemTimes delta across polls (brief 80ms warm-up on very first sample)
+    static WIN_CPU_STATE: std::sync::OnceLock<std::sync::Mutex<(Option<(u64, u64, u64)>, Option<f64>)>> =
+        std::sync::OnceLock::new();
+    let cpu_usage_pct = {
+        let cell = WIN_CPU_STATE.get_or_init(|| std::sync::Mutex::new((None, None)));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0.is_none() {
+            let first = read_win_system_times();
+            if let Some(t1) = first {
+                drop(guard);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let second = read_win_system_times();
+                let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(t2) = second {
+                    let pct = compute_win_cpu_pct(t1, t2);
+                    guard.0 = Some(t2);
+                    if pct.is_some() {
+                        guard.1 = pct;
+                    }
+                    guard.1
+                } else {
+                    guard.0 = Some(t1);
+                    guard.1
+                }
+            } else {
+                guard.1
+            }
+        } else if let Some(curr) = read_win_system_times() {
+            let pct = guard.0.and_then(|prev| compute_win_cpu_pct(prev, curr));
+            if let Some(p) = pct {
+                guard.0 = Some(curr);
+                guard.1 = Some(p);
+            }
+            guard.1
+        } else {
+            guard.1
+        }
+    };
+
+    // Disk via GetDiskFreeSpaceExW on SystemDrive (e.g. C:\)
+    let mut disk_total_gb = None;
+    let mut disk_used_gb = None;
+    {
+        let drive = std::env::var("SystemDrive")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "C:".to_string());
+        let root = if drive.ends_with('\\') {
+            drive
+        } else {
+            format!("{drive}\\")
+        };
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) } != 0
+            && total > 0
+        {
+            let to_gb = |b: u64| (((b as f64) / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0;
+            disk_total_gb = Some(to_gb(total));
+            disk_used_gb = Some(to_gb(total.saturating_sub(free)));
+        }
+    }
+
+    ComputeTelemetry {
+        cpu_usage_pct,
+        memory_used_mb,
+        memory_total_mb,
+        disk_used_gb,
+        disk_total_gb,
+        temperature_c: None,
+        uptime_sec,
+        active_vms: None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
+    let memory_total_mb = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+        .map(|b| b / (1024 * 1024));
+
+    let memory_used_mb = std::process::Command::new("vm_stat")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_macos_vm_stat_used_mb(&String::from_utf8_lossy(&o.stdout)))
+        .map(|used| match memory_total_mb {
+            Some(total) => used.min(total),
+            None => used,
+        });
+
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(4.0);
+    let cpu_usage_pct = std::process::Command::new("sysctl")
+        .args(["-n", "vm.loadavg"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_macos_loadavg_pct(&String::from_utf8_lossy(&o.stdout), cores));
+
+    let uptime_sec = std::process::Command::new("sysctl")
+        .args(["-n", "kern.boottime"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            let sec_idx = txt.find("sec = ")?;
+            let rest = &txt[sec_idx + "sec = ".len()..];
+            let boot_sec = rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<i64>().ok()?;
+            let now = Utc::now().timestamp();
+            Some(now.saturating_sub(boot_sec) as u64)
+        });
+
+    let (disk_used_gb, disk_total_gb) = std::process::Command::new("df")
+        .args(["-k", "/"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_df_k_output(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or((None, None));
+
+    ComputeTelemetry {
+        cpu_usage_pct,
+        memory_used_mb,
+        memory_total_mb,
+        disk_used_gb,
+        disk_total_gb,
+        temperature_c: None,
+        uptime_sec,
+        active_vms: None,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
     let mut mem_total_kb: Option<u64> = None;
     let mut mem_avail_kb: Option<u64> = None;
@@ -157,7 +455,7 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
             let cores = std::thread::available_parallelism()
                 .map(|n| n.get() as f64)
                 .unwrap_or(4.0);
-            ((load1 / cores) * 100.0).clamp(0.0, 100.0)
+            (((load1 / cores) * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0
         });
 
     let mut disk_total_gb = None;
@@ -170,6 +468,19 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
                 if cols.len() >= 4 {
                     disk_total_gb = cols[1].trim_end_matches('G').parse::<f64>().ok();
                     disk_used_gb = cols[2].trim_end_matches('G').parse::<f64>().ok();
+                }
+            }
+        }
+    }
+    if disk_total_gb.is_none() || disk_used_gb.is_none() {
+        if let Ok(out) = std::process::Command::new("df").args(["-k", "/"]).output() {
+            if out.status.success() {
+                let (u, t) = parse_df_k_output(&String::from_utf8_lossy(&out.stdout));
+                if disk_used_gb.is_none() {
+                    disk_used_gb = u;
+                }
+                if disk_total_gb.is_none() {
+                    disk_total_gb = t;
                 }
             }
         }
@@ -2101,10 +2412,25 @@ pub async fn api_list_infras(State(state): State<AppState>) -> Result<Json<Value
         .list_managed_infras()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let local_cfg = get_local_infra_config(&state);
+    let mut resolved_endpoints = serde_json::Map::new();
+    for inf in &infras {
+        if let Some(url) = get_resolved_infra_endpoint(&inf.id) {
+            let kind = classify_endpoint_transport(&url);
+            resolved_endpoints.insert(
+                inf.id.clone(),
+                json!({
+                    "url": url,
+                    "kind": kind,
+                    "online": inf.health != HealthState::Offline,
+                }),
+            );
+        }
+    }
     Ok(Json(json!({
         "ok": true,
         "infras": infras,
         "local_infra": local_cfg,
+        "resolved_endpoints": resolved_endpoints,
     })))
 }
 
@@ -2148,7 +2474,7 @@ fn resolved_infra_endpoints_map(
     RESOLVED_INFRA_ENDPOINTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn remember_resolved_infra_endpoint(infra_id: &str, url: &str) {
+pub(crate) fn remember_resolved_infra_endpoint(infra_id: &str, url: &str) {
     let clean = url.trim().trim_end_matches('/').to_string();
     if clean.is_empty() {
         return;
@@ -2159,11 +2485,43 @@ fn remember_resolved_infra_endpoint(infra_id: &str, url: &str) {
     guard.insert(infra_id.to_string(), clean);
 }
 
-fn get_resolved_infra_endpoint(infra_id: &str) -> Option<String> {
+pub(crate) fn get_resolved_infra_endpoint(infra_id: &str) -> Option<String> {
     let guard = resolved_infra_endpoints_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     guard.get(infra_id).cloned()
+}
+
+pub(crate) fn classify_endpoint_transport(url: &str) -> &'static str {
+    let Some(host) = extract_url_host_lower(url) else {
+        return "lan";
+    };
+    if is_loopback_host_str(&host) {
+        return "localhost";
+    }
+    if host.ends_with(".ts.net") {
+        return "tailscale";
+    }
+    if host.ends_with(".netbird.cloud") || host.ends_with(".netbird.selfhosted") {
+        return "netbird";
+    }
+    if let Ok(std::net::IpAddr::V4(v4)) = host.parse::<std::net::IpAddr>() {
+        let oct = v4.octets();
+        // RFC 6598 CGNAT 100.64.0.0/10 used by Tailscale (and NetBird overlays)
+        if oct[0] == 100 && (oct[1] & 0b1100_0000) == 64 {
+            return "tailscale";
+        }
+        if oct[0] == 10
+            || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+            || (oct[0] == 192 && oct[1] == 168)
+        {
+            return "lan";
+        }
+    }
+    if host.ends_with(".local") {
+        return "lan";
+    }
+    "public"
 }
 
 fn clear_resolved_infra_endpoint(infra_id: &str) {
@@ -2956,6 +3314,11 @@ pub async fn api_probe_infra(
         let compute: Option<ComputeTelemetry> = t
             .get("compute")
             .and_then(|c| serde_json::from_value(c.clone()).ok());
+        if let Some(ref c) = compute {
+            state
+                .compute
+                .record_telemetry_sample(&saved.id, c, Utc::now());
+        }
         let ups = t
             .get("ups")
             .and_then(|u| serde_json::from_value(u.clone()).ok());
@@ -3529,12 +3892,127 @@ pub async fn verify_infra_online_fast(state: &AppState, infra: &ManagedInfraSpec
     ok
 }
 
-/// Lightweight background Infra heartbeat task (runs every 30s) so Desktop & Android
-/// stay converged on Infra connectivity and auto-drain queued prompts on reconnect.
+/// Fetch live `/infra/v1/telemetry` from a remote machine using its best active secure route
+/// (Tailscale/HTTPS for OIDC peers, LAN otherwise) with automatic OIDC refresh retry.
+pub(crate) async fn fetch_remote_infra_telemetry_for_spec(
+    state: &AppState,
+    spec: &ManagedInfraSpec,
+    client: &reqwest::Client,
+) -> Option<(ComputeTelemetry, Value)> {
+    let base = resolve_active_infra_base_url(state, spec).await;
+    if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
+        return None;
+    }
+    let token = resolve_infra_auth_token_fresh_for_endpoint(state, spec, &base, false).await;
+    let mut res = fetch_remote_infra_telemetry_with_client(client, &base, token.as_deref()).await;
+    if res.is_err() && effective_infra_auth_mode(spec) == InfraAuthMode::Oidc {
+        if let Ok(Some(fresh_tok)) = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            resolve_infra_auth_token_fresh_for_endpoint(state, spec, &base, true),
+        )
+        .await
+        {
+            res = fetch_remote_infra_telemetry_with_client(client, &base, Some(fresh_tok.as_str()))
+                .await;
+        }
+    }
+    let raw = res.ok()?;
+    let compute: ComputeTelemetry = raw
+        .get("compute")
+        .and_then(|c| serde_json::from_value(c.clone()).ok())
+        .or_else(|| serde_json::from_value(raw.clone()).ok())?;
+    Some((compute, raw))
+}
+
+/// Persist a refreshed telemetry snapshot into SQLite when none exists yet or the existing
+/// snapshot is older than 60s (keeps Dashboard & MCP tools live without flooding `events`).
+pub(crate) fn maybe_persist_infra_telemetry_snapshot(
+    state: &AppState,
+    spec: &ManagedInfraSpec,
+    compute: &ComputeTelemetry,
+    raw: &Value,
+    existing_observed_at: Option<chrono::DateTime<Utc>>,
+) {
+    let should_persist = existing_observed_at
+        .map(|ts| Utc::now().signed_duration_since(ts).num_seconds() >= 60)
+        .unwrap_or(true);
+    if !should_persist {
+        return;
+    }
+    let ups = raw
+        .get("ups")
+        .and_then(|u| serde_json::from_value(u.clone()).ok());
+    let kind = match spec.mode {
+        ManagedInfraMode::ControlPlane => InfraKind::ProxmoxNode,
+        ManagedInfraMode::LocalHosted | ManagedInfraMode::HostNode => InfraKind::HomelabHost,
+    };
+    let _ = state.store.upsert_infra_snapshot_quiet(InfraTelemetryIngest {
+        node_id: spec.id.clone(),
+        name: spec.name.clone(),
+        kind,
+        health: Some(HealthState::Healthy),
+        compute: Some(compute.clone()),
+        ups,
+        labels: spec.metadata.clone(),
+        extra: raw.clone(),
+    });
+}
+
+async fn sample_local_and_remote_telemetry_once(state: &AppState) {
+    let local_telemetry = tokio::task::spawn_blocking(collect_local_compute_telemetry)
+        .await
+        .ok();
+    if let Some(ref t) = local_telemetry {
+        state.compute.record_telemetry_sample("local-pc", t, Utc::now());
+    }
+
+    let Ok(client) = crate::net_security::build_lan_http_client(std::time::Duration::from_secs(3), false) else {
+        return;
+    };
+    let infras = state.store.list_managed_infras().unwrap_or_default();
+    let existing_snaps: std::collections::HashMap<String, chrono::DateTime<Utc>> = state
+        .store
+        .list_infra_snapshots()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.node_id, s.observed_at))
+        .collect();
+
+    let mut set = tokio::task::JoinSet::new();
+    for infra in infras {
+        if is_self_machine_infra(state, &infra) {
+            continue;
+        }
+        let st = state.clone();
+        let cl = client.clone();
+        let prev_obs = existing_snaps.get(&infra.id).copied();
+        set.spawn(async move {
+            let online = verify_infra_online_fast(&st, &infra).await;
+            if !online {
+                return;
+            }
+            if let Some((compute, raw)) = fetch_remote_infra_telemetry_for_spec(&st, &infra, &cl).await {
+                st.compute
+                    .record_telemetry_sample(&infra.id, &compute, Utc::now());
+                maybe_persist_infra_telemetry_snapshot(&st, &infra, &compute, &raw, prev_obs);
+            }
+        });
+    }
+    while set.join_next().await.is_some() {}
+}
+
+/// Lightweight background Infra heartbeat & telemetry sampler (runs every 30s, plus an early
+/// startup warm-up) so Desktop & Android stay converged on Infra connectivity, auto-drain queued
+/// prompts on reconnect, and keep the Machines resource utilization graph populated immediately.
 pub fn spawn_infra_health_watcher(state: AppState) {
     tokio::spawn(async move {
+        // Early warm-up so local + reachable peer telemetry (e.g. homelab) is populated immediately
+        // when the user opens the Machines page after launch.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        sample_local_and_remote_telemetry_once(&state).await;
+
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        // Skip immediate tick on startup
+        // Skip immediate tick since warm-up just ran
         interval.tick().await;
         loop {
             interval.tick().await;
@@ -3544,13 +4022,7 @@ pub fn spawn_infra_health_watcher(state: AppState) {
             if local_cfg.enabled {
                 let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
             }
-            let infras = state.store.list_managed_infras().unwrap_or_default();
-            for infra in infras {
-                if is_self_machine_infra(&state, &infra) {
-                    continue;
-                }
-                let _ = verify_infra_online_fast(&state, &infra).await;
-            }
+            sample_local_and_remote_telemetry_once(&state).await;
         }
     });
 }
@@ -9840,5 +10312,37 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cross_platform_telemetry_parsers_compute_accurate_values() {
+        // Windows GetSystemTimes delta: kernel includes idle
+        let pct = compute_win_cpu_pct((1000, 2000, 500), (1500, 2900, 600));
+        // kernel_delta = 900, user_delta = 100 -> total = 1000, idle_delta = 500 -> busy = 500 -> 50.0%
+        assert_eq!(pct, Some(50.0));
+        assert_eq!(compute_win_cpu_pct((100, 200, 300), (100, 200, 300)), None);
+
+        // macOS vm_stat parser (16384-byte Apple Silicon pages)
+        let vm_stat = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               10000.
+Pages active:                             65536.
+Pages inactive:                           20000.
+Pages wired down:                         32768.
+Pages occupied by compressor:             32768.
+";
+        // (65536 + 32768 + 32768) * 16384 / (1024 * 1024) = 131072 / 64 = 2048 MB
+        assert_eq!(parse_macos_vm_stat_used_mb(vm_stat), Some(2048));
+
+        // macOS vm.loadavg parser
+        assert_eq!(parse_macos_loadavg_pct("{ 4.00 3.50 3.10 }", 8.0), Some(50.0));
+        assert_eq!(parse_macos_loadavg_pct("{ 16.00 12.00 10.00 }", 8.0), Some(100.0));
+
+        // POSIX df -k / parser
+        let df_out = "\
+Filesystem     1024-blocks      Used Available Capacity Mounted on
+/dev/disk3s1s1   524288000 262144000 262144000      50% /
+";
+        assert_eq!(parse_df_k_output(df_out), (Some(250.0), Some(500.0)));
     }
 }

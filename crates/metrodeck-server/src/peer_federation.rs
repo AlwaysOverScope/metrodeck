@@ -344,6 +344,7 @@ async fn probe_peer_daemon(my_instance_id: &str, infra: &ManagedInfraSpec) -> Op
         .flatten()
         .collect();
     let (base_url, auth_mode) = pick_peer_endpoint(winners, fallback_auth)?;
+    crate::infra_registry::remember_resolved_infra_endpoint(&infra.id, &base_url);
     Some(PeerDaemon {
         infra_id: infra.id.clone(),
         infra_name: infra.name.clone(),

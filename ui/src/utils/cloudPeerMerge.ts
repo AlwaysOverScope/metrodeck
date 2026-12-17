@@ -4,6 +4,7 @@
  */
 
 import type {
+  HostSpec,
   InfraEndpointCandidate,
   LocalInfraStatusResponse,
   ManagedInfraSpec,
@@ -177,10 +178,9 @@ export function mergeSyncedManagedInfrasList(opts: {
   return Array.from(byId.values());
 }
 
-function extractComparableHost(raw: string): string | null {
+export function extractComparableHost(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (isLoopbackUrl(trimmed)) return null;
   let host = '';
   try {
     const withScheme = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
@@ -293,6 +293,142 @@ export function isLocalSubEnvironmentHost(target: {
   const driver = (target.default_driver ?? '').trim().toLowerCase();
   if (driver === 'wsl' || driver === 'windows-interop') return true;
   return false;
+}
+
+function isRawIpOrUrlName(name: string | null | undefined): boolean {
+  const trimmed = (name ?? '').trim();
+  if (!trimmed) return true;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  const hostPart = trimmed.replace(/:\d+$/, '');
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostPart)) return true;
+  if (/^\[?[0-9a-f:]+\]?$/i.test(hostPart) && hostPart.includes(':')) return true;
+  return false;
+}
+
+export function extractMachineComparableHosts(
+  infra: Pick<ManagedInfraSpec, 'endpoint' | 'endpoints' | 'metadata'>
+): string[] {
+  const daemonEndpointsFromMeta = (infra.metadata?.daemon_endpoints ?? '')
+    .split(/[,;\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const rawUrls = [
+    infra.endpoint,
+    ...(infra.endpoints ?? []).map((e) => e.url),
+    infra.metadata?.daemon_endpoint,
+    ...daemonEndpointsFromMeta,
+  ].filter((u): u is string => Boolean(u && !isLoopbackUrl(u)));
+  const hosts = new Set<string>();
+  for (const u of rawUrls) {
+    const h = extractComparableHost(u);
+    if (h) hosts.add(h);
+  }
+  return Array.from(hosts);
+}
+
+function scoreInfraDuplicateCandidate(inf: ManagedInfraSpec): number {
+  let score = 0;
+  if (!isRawIpOrUrlName(inf.name)) score += 100;
+  if (inf.health === 'healthy') score += 40;
+  else if (inf.health === 'warning') score += 20;
+  if (inf.auth_mode === 'oidc') score += 15;
+  if ((inf.endpoints ?? []).some((e) => e.kind === 'tailscale' || e.kind === 'netbird')) score += 15;
+  if (/:8420(\/|$)/.test(inf.endpoint || '')) score += 10;
+  score += Math.min(10, (inf.endpoints ?? []).length * 2);
+  return score;
+}
+
+/**
+ * Collapses duplicate `ManagedInfraSpec` records that represent the exact same physical remote
+ * machine (sharing a non-virtual, non-loopback LAN or Tailscale IP/hostname — e.g. an IP-named
+ * `192.168.50.95` entry alongside a named `homelab` entry), preferring the human-named healthy
+ * daemon record while preserving unique endpoints from all duplicates.
+ */
+export function dedupeManagedInfrasByHost(
+  infras: ReadonlyArray<ManagedInfraSpec>
+): ManagedInfraSpec[] {
+  const groups: Array<{ hostSet: Set<string>; items: ManagedInfraSpec[] }> = [];
+
+  for (const inf of infras) {
+    const hosts = extractMachineComparableHosts(inf);
+    if (hosts.length === 0) {
+      groups.push({ hostSet: new Set(), items: [inf] });
+      continue;
+    }
+    // Find all existing groups sharing any host with `inf` (handles transitive LAN <-> Tailscale overlap).
+    const matchingIdxs: number[] = [];
+    for (let i = 0; i < groups.length; i++) {
+      if (hosts.some((h) => groups[i].hostSet.has(h))) {
+        matchingIdxs.push(i);
+      }
+    }
+    if (matchingIdxs.length === 0) {
+      groups.push({ hostSet: new Set(hosts), items: [inf] });
+    } else {
+      const target = groups[matchingIdxs[0]];
+      target.items.push(inf);
+      for (const h of hosts) target.hostSet.add(h);
+      for (let m = matchingIdxs.length - 1; m >= 1; m--) {
+        const other = groups[matchingIdxs[m]];
+        target.items.push(...other.items);
+        for (const h of other.hostSet) target.hostSet.add(h);
+        groups.splice(matchingIdxs[m], 1);
+      }
+    }
+  }
+
+  return groups.map((g) => {
+    if (g.items.length === 1) return g.items[0];
+    const sorted = [...g.items].sort((a, b) => {
+      const diff = scoreInfraDuplicateCandidate(b) - scoreInfraDuplicateCandidate(a);
+      if (diff !== 0) return diff;
+      return (b.updated_at || '').localeCompare(a.updated_at || '');
+    });
+    const winner = sorted[0];
+    const allEndpoints: InfraEndpointCandidate[] = [];
+    for (const item of sorted) {
+      for (const ep of item.endpoints ?? []) allEndpoints.push(ep);
+      if (item.endpoint) {
+        allEndpoints.push({
+          kind: item.endpoint.includes('.ts.net') || /100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(item.endpoint)
+            ? 'tailscale'
+            : 'lan',
+          url: item.endpoint,
+          priority: 25,
+        });
+      }
+    }
+    return {
+      ...winner,
+      endpoints: dedupEndpoints(allEndpoints),
+    };
+  });
+}
+
+/**
+ * Filters legacy `HostSpec` entries whose `lockai_endpoint` points to the same non-virtual host IP
+ * or hostname as an already-registered `ManagedInfraSpec` (preventing e.g. `192.168.50.95` and
+ * `homelab` from showing up as two separate machines).
+ */
+export function dedupeLegacyHostsAgainstInfras(
+  hosts: ReadonlyArray<HostSpec>,
+  managedInfras: ReadonlyArray<ManagedInfraSpec>
+): HostSpec[] {
+  const infraHosts = new Set<string>();
+  const infraNames = new Set<string>();
+  for (const inf of managedInfras) {
+    if (inf.name.trim()) infraNames.add(inf.name.trim().toLowerCase());
+    for (const h of extractMachineComparableHosts(inf)) infraHosts.add(h);
+  }
+  return hosts.filter((h) => {
+    const epHost = extractComparableHost(h.lockai_endpoint || '');
+    if (epHost && infraHosts.has(epHost)) return false;
+    const nameHost = extractComparableHost(h.name || '');
+    if (nameHost && infraHosts.has(nameHost)) return false;
+    const normName = (h.name || '').trim().toLowerCase();
+    if (normName && infraNames.has(normName)) return false;
+    return true;
+  });
 }
 
 /**
