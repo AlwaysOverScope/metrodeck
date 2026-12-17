@@ -1964,9 +1964,7 @@ pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
         cfg.public_url.as_deref(),
         state_tls_enabled(&state),
     );
-    let effective_auth_mode = if state.config.headless
-        && state.config.auth_mode != InfraAuthMode::Disabled
-    {
+    let effective_auth_mode = if state.config.auth_mode != InfraAuthMode::Disabled {
         state.config.auth_mode
     } else {
         cfg.auth_mode
@@ -2423,7 +2421,7 @@ pub(crate) async fn probe_remote_infra_endpoints(
         return Err("no endpoint candidates configured for infra".into());
     }
     let client = crate::net_security::build_lan_http_client(timeout, false)?;
-    let needs_secure_oidc = spec.auth_mode == InfraAuthMode::Oidc;
+    let needs_secure_oidc = effective_infra_auth_mode(spec) == InfraAuthMode::Oidc;
     if candidates.len() == 1 {
         let ep = candidates.into_iter().next().unwrap();
         let eff_tok = if needs_secure_oidc
@@ -2529,7 +2527,7 @@ pub(crate) async fn resolve_active_infra_base_url(
     let candidates = collect_infra_probe_candidates(spec);
     if let Some(cached) = get_resolved_infra_endpoint(&spec.id) {
         if candidates.iter().any(|c| c == &cached) {
-            let needs_upgrade = spec.auth_mode == InfraAuthMode::Oidc
+            let needs_upgrade = effective_infra_auth_mode(spec) == InfraAuthMode::Oidc
                 && !crate::peer_federation::is_secure_oidc_peer_transport(&cached).await
                 && candidates.len() > 1;
             if !needs_upgrade {
@@ -2612,7 +2610,9 @@ pub async fn api_connect_infra(
                 .or(req.mode)
                 .unwrap_or(ManagedInfraMode::HostNode);
             // Security (SRV-R6-H1): NEVER allow unauthenticated `/infra/v1/info` to automatically
-            // upgrade `auth_mode` to `InfraAuthMode::Oidc` unless explicitly requested by the operator.
+            // upgrade `auth_mode` to `InfraAuthMode::Oidc` unless explicitly requested by the operator,
+            // and NEVER allow a legacy headless daemon's default `disabled` `/infra/v1/info` to
+            // downgrade an explicitly requested OIDC or PairingToken configuration.
             let discovered_auth = match info
                 .get("auth_mode")
                 .and_then(|v| serde_json::from_value::<InfraAuthMode>(v.clone()).ok())
@@ -2623,6 +2623,12 @@ pub async fn api_connect_infra(
                     } else {
                         InfraAuthMode::Disabled
                     })
+                }
+                Some(InfraAuthMode::Disabled) if explicit_oidc_requested => InfraAuthMode::Oidc,
+                Some(InfraAuthMode::Disabled)
+                    if req.auth_mode == Some(InfraAuthMode::PairingToken) || has_creds =>
+                {
+                    InfraAuthMode::PairingToken
                 }
                 Some(other) => other,
                 None => req.auth_mode.unwrap_or(if explicit_oidc_requested {
@@ -2802,7 +2808,7 @@ pub async fn api_probe_infra(
                     token.as_deref(),
                 )
                 .await;
-                if res.is_err() && spec.auth_mode == InfraAuthMode::Oidc {
+                if res.is_err() && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc {
                     if let Ok(Some(fresh_tok)) = tokio::time::timeout(
                         std::time::Duration::from_secs(5),
                         resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, active_ep, true),
@@ -2838,10 +2844,23 @@ pub async fn api_probe_infra(
             if let Some(d) = info.get("drivers").and_then(|x| serde_json::from_value::<Vec<String>>(x.clone()).ok()) {
                 spec.drivers = d;
             }
-            if let Some(m) = info.get("auth_mode").and_then(|x| serde_json::from_value::<InfraAuthMode>(x.clone()).ok()) {
+            let existing_eff_auth = effective_infra_auth_mode(&spec);
+            if existing_eff_auth != spec.auth_mode {
+                spec.auth_mode = existing_eff_auth;
+            }
+            if let Some(m) = info
+                .get("auth_mode")
+                .and_then(|x| serde_json::from_value::<InfraAuthMode>(x.clone()).ok())
+            {
                 // Security (SRV-R6-H1): NEVER allow unauthenticated `/infra/v1/info` to
-                // automatically upgrade `auth_mode` to `InfraAuthMode::Oidc`.
-                if m != InfraAuthMode::Oidc || spec.auth_mode == InfraAuthMode::Oidc {
+                // automatically upgrade `auth_mode` to `InfraAuthMode::Oidc`, and NEVER let a
+                // legacy headless daemon's default `local_infra.auth_mode = disabled` downgrade
+                // an explicitly configured OIDC or PairingToken machine.
+                let is_unsafe_upgrade =
+                    m == InfraAuthMode::Oidc && spec.auth_mode != InfraAuthMode::Oidc;
+                let is_downgrade_to_disabled =
+                    m == InfraAuthMode::Disabled && spec.auth_mode != InfraAuthMode::Disabled;
+                if !is_unsafe_upgrade && !is_downgrade_to_disabled {
                     spec.auth_mode = m;
                 }
             }
@@ -2998,8 +3017,28 @@ pub async fn api_probe_infra(
     })))
 }
 
+/// Effective authentication mode for a remote `ManagedInfraSpec`:
+/// - Respects explicit `metadata.daemon_auth_mode` (`oidc` / `pairing_token`), matching
+///   `peer_federation.rs` and `InfraMonitorView.vue`.
+/// - Auto-heals specs that carry explicit operator `spec.oidc = Some(...)` config but were
+///   previously downgraded to `Disabled` by an older headless daemon's `/infra/v1/info`.
+/// - Never upgrades an unconfigured `Disabled` spec to `Oidc` (preserves SRV-R6-H1).
+pub(crate) fn effective_infra_auth_mode(infra: &ManagedInfraSpec) -> InfraAuthMode {
+    if let Some(raw) = infra.metadata.get("daemon_auth_mode") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "oidc" | "google" | "jwt" => return InfraAuthMode::Oidc,
+            "pairing_token" | "pairing" | "token" => return InfraAuthMode::PairingToken,
+            _ => {}
+        }
+    }
+    if infra.auth_mode == InfraAuthMode::Disabled && infra.oidc.is_some() {
+        return InfraAuthMode::Oidc;
+    }
+    infra.auth_mode
+}
+
 /// Resolve bearer token for a remote `ManagedInfraSpec`:
-/// - When `auth_mode == Oidc`: ALWAYS prefer the user's live vaulted OIDC `id_token` from
+/// - When effective auth mode is `Oidc`: ALWAYS prefer the user's live vaulted OIDC `id_token` from
 ///   Setup Account Sign-In so an older saved per-Infra token file (e.g. an expired JWT from
 ///   initial pairing) never shadows fresh OIDC credentials; fall back to `load_infra_token`
 ///   only when no OIDC account token is present.
@@ -3009,7 +3048,7 @@ pub fn resolve_infra_auth_token_for_endpoint(
     infra: &ManagedInfraSpec,
     target_endpoint: &str,
 ) -> Option<String> {
-    if infra.auth_mode == InfraAuthMode::Oidc {
+    if effective_infra_auth_mode(infra) == InfraAuthMode::Oidc {
         // Security (SRV-R6-H1): Never return an OIDC bearer token for an insecure plaintext
         // public/LAN `http://` endpoint (only HTTPS, loopback, or active Tailscale tunnel).
         if !crate::peer_federation::is_secure_oidc_peer_url_sync(target_endpoint) {
@@ -3051,7 +3090,7 @@ pub(crate) async fn resolve_infra_auth_token_fresh_for_endpoint(
     target_endpoint: &str,
     force_refresh: bool,
 ) -> Option<String> {
-    if infra.auth_mode == InfraAuthMode::Oidc {
+    if effective_infra_auth_mode(infra) == InfraAuthMode::Oidc {
         // Security (SRV-R6-H1): Enforce secure transport (HTTPS, loopback, or verified
         // Tailscale tunnel) against the actual endpoint being contacted.
         if !crate::peer_federation::is_secure_oidc_peer_transport(target_endpoint).await {
@@ -5657,7 +5696,9 @@ pub async fn api_infra_power_action(
         .send()
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && spec.auth_mode == InfraAuthMode::Oidc {
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+    {
         if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
             resp = client
                 .post(format!("{base}/infra/v1/power/{clean_action}"))
@@ -5698,7 +5739,9 @@ pub async fn api_get_infra_remote_config(
         .send()
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && spec.auth_mode == InfraAuthMode::Oidc {
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+    {
         if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
             resp = client
                 .get(format!("{base}/infra/v1/config"))
@@ -5735,7 +5778,9 @@ pub async fn api_put_infra_remote_config(
         .send()
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && spec.auth_mode == InfraAuthMode::Oidc {
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc
+    {
         if let Some(fresh_tok) = resolve_infra_auth_token_fresh(&state, &spec, true).await {
             resp = client
                 .put(format!("{base}/infra/v1/config"))
@@ -5810,8 +5855,24 @@ async fn send_authed_infra_post(
     payload: Option<&Value>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let url = format!("{base}{path}");
+    let effective_auth = effective_infra_auth_mode(spec);
+    let pinned_client = if effective_auth == InfraAuthMode::Oidc {
+        match crate::peer_federation::resolve_secure_oidc_peer_transport(&url).await {
+            Some(crate::peer_federation::ValidatedOidcTransport::HttpsOrLoopback) => None,
+            Some(tr @ crate::peer_federation::ValidatedOidcTransport::PinnedMesh { .. }) => {
+                crate::peer_federation::build_pinned_oidc_client(
+                    &tr,
+                    std::time::Duration::from_secs(60),
+                )
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let effective_client = pinned_client.as_ref().unwrap_or(client);
     let token = resolve_infra_auth_token_fresh_for_endpoint(state, spec, base, false).await;
-    let mut http_req = client.post(&url);
+    let mut http_req = effective_client.post(&url);
     if let Some(body) = payload {
         http_req = http_req.json(body);
     }
@@ -5819,11 +5880,11 @@ async fn send_authed_infra_post(
         http_req = http_req.bearer_auth(t);
     }
     let mut resp = http_req.send().await?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && spec.auth_mode == InfraAuthMode::Oidc {
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && effective_auth == InfraAuthMode::Oidc {
         if let Some(fresh_tok) =
             resolve_infra_auth_token_fresh_for_endpoint(state, spec, base, true).await
         {
-            let mut retry_req = client.post(&url).bearer_auth(&fresh_tok);
+            let mut retry_req = effective_client.post(&url).bearer_auth(&fresh_tok);
             if let Some(body) = payload {
                 retry_req = retry_req.json(body);
             }
@@ -6141,27 +6202,69 @@ pub async fn api_trigger_infra_update(
 
     let mut http_result: Option<Value> = None;
     if !req.prefer_ssh_push {
-        let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
-        let primary_base = resolved_base.trim_end_matches('/').to_string();
-        let mut candidate_bases = vec![primary_base.clone()];
+        let effective_auth = effective_infra_auth_mode(&spec);
+        let mut raw_candidates: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let norm = raw.trim().trim_end_matches('/').to_string();
+            if !norm.is_empty() && !raw_candidates.iter().any(|c| c == &norm) {
+                raw_candidates.push(norm);
+            }
+        };
+
+        // 1. Prefer the live peer daemon URL already verified by `peer_federation` (which
+        //    automatically selects the secure Tailscale/HTTPS route for OIDC peers).
         if let Some(peer) = crate::peer_federation::find_peer_for_target_infra(&state, &spec.id).await
         {
-            let peer_base = peer.base_url.trim_end_matches('/').to_string();
-            if !peer_base.is_empty() && !candidate_bases.iter().any(|b| b == &peer_base) {
-                candidate_bases.push(peer_base);
+            push_unique(&peer.base_url);
+        }
+        // 2. Include active resolved infra base URL, all configured endpoints, and daemon metadata.
+        let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
+        push_unique(&resolved_base);
+        for ep in collect_infra_probe_candidates(&spec) {
+            push_unique(&ep);
+        }
+        if let Some(meta_ep) = spec.metadata.get("daemon_endpoint") {
+            push_unique(meta_ep);
+        }
+        if let Some(meta_eps) = spec.metadata.get("daemon_endpoints") {
+            for ep in meta_eps.split(',') {
+                push_unique(ep);
             }
         }
-        // Also check explicit `daemon_endpoint` metadata in case `endpoint` points to a
-        // non-running `:8430` port while `metrodeck-daemon` is serving on `:8420`.
-        if let Some(meta_ep) = spec
-            .metadata
-            .get("daemon_endpoint")
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-        {
-            if !candidate_bases.iter().any(|b| b == &meta_ep) {
-                candidate_bases.push(meta_ep);
+
+        // For OIDC peers, prefer verified secure transports (HTTPS / Tailscale / loopback) and
+        // skip plaintext LAN HTTP whenever at least one secure endpoint exists so we never
+        // fire an unauthenticated POST to plaintext LAN and overwrite a real auth result.
+        let mut candidate_bases: Vec<String> = Vec::new();
+        let mut skipped_insecure_oidc_bases: Vec<String> = Vec::new();
+        if effective_auth == InfraAuthMode::Oidc {
+            let mut secure_bases = Vec::new();
+            let mut insecure_bases = Vec::new();
+            for base in raw_candidates {
+                if crate::peer_federation::is_secure_oidc_peer_transport(&base).await {
+                    secure_bases.push(base);
+                } else {
+                    insecure_bases.push(base);
+                }
             }
+            if !secure_bases.is_empty() {
+                candidate_bases = secure_bases;
+            } else {
+                skipped_insecure_oidc_bases = insecure_bases;
+            }
+        } else {
+            candidate_bases = raw_candidates;
+        }
+
+        if candidate_bases.is_empty() && !skipped_insecure_oidc_bases.is_empty() {
+            http_result = Some(json!({
+                "status": "unauthorized",
+                "updated": false,
+                "message": format!(
+                    "Refused to send OIDC bearer token over plaintext HTTP ({}). Add an HTTPS or Tailscale endpoint for this machine.",
+                    skipped_insecure_oidc_bases.join(", ")
+                ),
+            }));
         }
 
         let payload = json!({
@@ -6172,80 +6275,91 @@ pub async fn api_trigger_infra_update(
             "auto_restart": req.auto_restart,
             "dry_run": req.dry_run,
         });
-        if let Ok(client) =
-            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(60), false)
-        {
-            for base in &candidate_bases {
-                if let Ok(resp) = send_authed_infra_post(
-                    &state,
-                    &spec,
-                    &client,
-                    base,
-                    "/infra/v1/update",
-                    Some(&payload),
-                )
-                .await
-                {
-                    let status_code = resp.status();
-                    if status_code.is_success() {
-                        if let Ok(val) = resp.json::<Value>().await {
-                            let status_str =
-                                val.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                            let updated =
-                                val.get("updated").and_then(|v| v.as_bool()).unwrap_or(false);
-                            if updated
-                                || matches!(
-                                    status_str,
-                                    "up_to_date"
-                                        | "update_available"
-                                        | "updating"
-                                        | "updating_restarting"
-                                        | "restarting"
-                                        | "restart_required"
-                                        | "policy_disabled"
-                                )
-                                || req.dry_run
-                            {
-                                return Ok(Json(json!({
-                                    "ok": true,
-                                    "method": "http_self_update",
-                                    "result": val,
-                                })));
-                            }
-                            http_result = Some(val);
-                        }
-                    } else if matches!(
-                        status_code,
-                        reqwest::StatusCode::NOT_FOUND
-                            | reqwest::StatusCode::METHOD_NOT_ALLOWED
-                            | reqwest::StatusCode::NOT_IMPLEMENTED
-                    ) {
-                        // Older peer `metrodeck-daemon` instances (e.g. v0.2.x / v0.3.0) do not
-                        // mount `/infra/v1/update` yet, but they already serve `/api/v1/system/update/*`.
-                        if let Some(peer_outcome) =
-                            trigger_peer_daemon_system_update(&state, &spec, &client, base, &req)
-                                .await
-                        {
-                            return Ok(Json(peer_outcome));
-                        }
-                    } else if status_code == reqwest::StatusCode::UNAUTHORIZED
-                        || status_code == reqwest::StatusCode::FORBIDDEN
+        if !candidate_bases.is_empty() {
+            if let Ok(client) =
+                crate::net_security::build_lan_http_client(std::time::Duration::from_secs(60), false)
+            {
+                for base in &candidate_bases {
+                    if let Ok(resp) = send_authed_infra_post(
+                        &state,
+                        &spec,
+                        &client,
+                        base,
+                        "/infra/v1/update",
+                        Some(&payload),
+                    )
+                    .await
                     {
-                        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
-                        let err_msg = body
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .map(String::from)
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "Remote machine rejected update request (HTTP {status_code})."
-                                )
-                            });
-                        http_result = Some(json!({
-                            "status": "unauthorized",
-                            "updated": false,
-                            "message": err_msg,
-                        }));
+                        let status_code = resp.status();
+                        if status_code.is_success() {
+                            if let Ok(val) = resp.json::<Value>().await {
+                                let status_str =
+                                    val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                                let updated =
+                                    val.get("updated").and_then(|v| v.as_bool()).unwrap_or(false);
+                                if updated
+                                    || matches!(
+                                        status_str,
+                                        "up_to_date"
+                                            | "update_available"
+                                            | "updating"
+                                            | "updating_restarting"
+                                            | "restarting"
+                                            | "restart_required"
+                                            | "policy_disabled"
+                                    )
+                                    || req.dry_run
+                                {
+                                    return Ok(Json(json!({
+                                        "ok": true,
+                                        "method": "http_self_update",
+                                        "result": val,
+                                    })));
+                                }
+                                http_result = Some(val);
+                            }
+                        } else if matches!(
+                            status_code,
+                            reqwest::StatusCode::NOT_FOUND
+                                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                                | reqwest::StatusCode::NOT_IMPLEMENTED
+                        ) {
+                            // Older peer `metrodeck-daemon` instances (e.g. v0.2.x / v0.3.0) do not
+                            // mount `/infra/v1/update` yet, but they already serve `/api/v1/system/update/*`.
+                            if let Some(peer_outcome) =
+                                trigger_peer_daemon_system_update(&state, &spec, &client, base, &req)
+                                    .await
+                            {
+                                return Ok(Json(peer_outcome));
+                            }
+                        } else if status_code == reqwest::StatusCode::UNAUTHORIZED
+                            || status_code == reqwest::StatusCode::FORBIDDEN
+                        {
+                            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+                            let raw_err = body
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "Remote machine rejected update request (HTTP {status_code})."
+                                    )
+                                });
+                            let hint = if effective_auth == InfraAuthMode::Disabled {
+                                " (This machine's saved auth mode is 'disabled'; reconnect with OIDC or Pairing Token.)"
+                            } else if effective_auth == InfraAuthMode::Oidc
+                                && raw_err.contains("missing Authorization")
+                            {
+                                " (No Google/OIDC ID token was available in this device's local vault — sign in under Settings → Account.)"
+                            } else {
+                                ""
+                            };
+                            http_result = Some(json!({
+                                "status": "unauthorized",
+                                "updated": false,
+                                "message": format!("{raw_err}{hint}"),
+                            }));
+                        }
                     }
                 }
             }
@@ -9454,6 +9568,277 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
             .0;
         assert_eq!(telemetry.get("ok").and_then(Value::as_bool), Some(true));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn infra_v1_info_advertises_daemon_oidc_auth_mode_even_without_headless_flag() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-info-daemon-oidc-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            auth_mode: InfraAuthMode::Oidc,
+            headless: false,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let info = infra_v1_info(State(state)).await.0;
+        assert_eq!(
+            info.get("auth_mode").and_then(Value::as_str),
+            Some("oidc"),
+            "/infra/v1/info must advertise daemon OIDC auth mode even when local_infra defaults to disabled"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn probe_never_downgrades_oidc_auth_mode_and_heals_downgraded_oidc_spec() {
+        use axum::{routing::get as axum_get, Json as AxumJson, Router};
+
+        let mock_legacy_homelab = Router::new().route(
+            "/infra/v1/info",
+            axum_get(|| async {
+                AxumJson(json!({
+                    "ok": true,
+                    "mode": "local_hosted",
+                    "auth_mode": "disabled",
+                    "version": "0.3.0",
+                    "drivers": ["local", "tmux"]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_legacy_homelab).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-probe-no-downgrade-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let peer_url = format!("http://{addr}");
+
+        // 1. Explicit OIDC spec must not be downgraded to `disabled` by legacy `/infra/v1/info`.
+        let mut oidc_spec = sample_peer_infra("homelab-oidc-keep", &peer_url);
+        oidc_spec.auth_mode = InfraAuthMode::Oidc;
+        oidc_spec.oidc = Some(InfraOidcSettings {
+            issuer_url: "https://accounts.google.com".into(),
+            client_id: "test-client".into(),
+            ..Default::default()
+        });
+        state.store.upsert_managed_infra(oidc_spec).unwrap();
+
+        let _ = api_probe_infra(
+            State(state.clone()),
+            AxumPath("homelab-oidc-keep".to_string()),
+        )
+        .await
+        .unwrap();
+        let kept = state.store.get_managed_infra("homelab-oidc-keep").unwrap();
+        assert_eq!(kept.auth_mode, InfraAuthMode::Oidc);
+
+        // 2. Previously downgraded spec (`auth_mode: Disabled` + `oidc: Some(...)`) must auto-heal to `Oidc`.
+        let mut downgraded_spec = sample_peer_infra("homelab-oidc-heal", &peer_url);
+        downgraded_spec.auth_mode = InfraAuthMode::Disabled;
+        downgraded_spec.oidc = Some(InfraOidcSettings {
+            issuer_url: "https://accounts.google.com".into(),
+            client_id: "test-client".into(),
+            ..Default::default()
+        });
+        state.store.upsert_managed_infra(downgraded_spec).unwrap();
+
+        let _ = api_probe_infra(
+            State(state.clone()),
+            AxumPath("homelab-oidc-heal".to_string()),
+        )
+        .await
+        .unwrap();
+        let healed = state.store.get_managed_infra("homelab-oidc-heal").unwrap();
+        assert_eq!(healed.auth_mode, InfraAuthMode::Oidc);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn trigger_infra_update_uses_daemon_auth_mode_and_skips_plaintext_lan_for_oidc() {
+        use axum::{routing::post as axum_post, Json as AxumJson, Router};
+
+        let expected_token = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEiLCJleHAiOjQxMDI0NDQ4MDB9.sig";
+        let expected_hdr = format!("Bearer {expected_token}");
+        let authed_peer = Router::new().route(
+            "/api/v1/system/update/check",
+            axum_post(move |headers: HeaderMap| {
+                let want = expected_hdr.clone();
+                async move {
+                    let got = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if got != want {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            AxumJson(json!({
+                                "ok": false,
+                                "error": "missing Authorization: Bearer token (or ?token=)"
+                            })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "ok": true,
+                            "check": {
+                                "current_version": "0.3.0",
+                                "available_version": "0.3.1",
+                                "update_available": true,
+                                "restart_required": false,
+                                "status_message": "Update v0.3.1 available"
+                            },
+                            "job": { "state": "idle" }
+                        })),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, authed_peer).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-update-oidc-routing-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. Plaintext LAN-only OIDC spec must fail closed with an explicit transport message
+        //    rather than sending an unauthenticated request.
+        let mut plaintext_only = sample_peer_infra("homelab-oidc-lan-only", "http://192.0.2.50:8420");
+        plaintext_only.auth_mode = InfraAuthMode::Disabled;
+        plaintext_only
+            .metadata
+            .insert("daemon_auth_mode".into(), "oidc".into());
+        state.store.upsert_managed_infra(plaintext_only).unwrap();
+        let lan_res = api_trigger_infra_update(
+            State(state.clone()),
+            AxumPath("homelab-oidc-lan-only".to_string()),
+            Some(Json(TriggerInfraUpdateRequest {
+                auto_restart: true,
+                dry_run: true,
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(lan_res.get("ok").and_then(Value::as_bool), Some(false));
+        assert!(
+            lan_res
+                .pointer("/result/message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains("plaintext HTTP"),
+            "expected explicit plaintext HTTP OIDC refusal, got {lan_res}"
+        );
+
+        // Seed a fresh vaulted Google OIDC ID token in the local Setup Account profile
+        // (matching how real Desktop local Core stores same-account OIDC credentials).
+        let now = Utc::now();
+        let mut profile = crate::account_sync::get_or_init_profile(&state);
+        profile.linked_accounts.push(metrodeck_protocol::LinkedIdentityAccount {
+            id: "acct-google-update-test".into(),
+            provider: metrodeck_protocol::SyncIdentityProvider::Google,
+            subject: "user-1".into(),
+            email: Some("owner@example.com".into()),
+            display_name: "Owner".into(),
+            avatar_url: None,
+            is_primary: true,
+            integration_id: None,
+            oidc_issuer_url: Some("https://accounts.google.com".into()),
+            oidc_client_id: None,
+            linked_at: now,
+            has_vault_token: true,
+        });
+        state
+            .store
+            .set_system_setting(crate::account_sync::PROFILE_SETTING_KEY, &profile)
+            .unwrap();
+        let acct_dir = vault_root_dir(&state).join("account-sync");
+        std::fs::create_dir_all(&acct_dir).unwrap();
+        std::fs::write(
+            acct_dir.join("acct-google-update-test.json"),
+            serde_json::to_string(&json!({
+                "access_token": "fresh-access-tok",
+                "id_token": expected_token,
+                "saved_at": now.to_rfc3339(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Primary endpoint is plaintext LAN HTTP (which must NOT receive OIDC tokens),
+        //    while `daemon_endpoint` is loopback (secure OIDC transport), and `auth_mode` was
+        //    downgraded to `Disabled` while `daemon_auth_mode = "oidc"` is set.
+        let secure_url = format!("http://{addr}");
+        let mut spec = sample_peer_infra("homelab-oidc-update", "http://192.0.2.50:8420");
+        spec.auth_mode = InfraAuthMode::Disabled;
+        spec.metadata
+            .insert("daemon_auth_mode".into(), "oidc".into());
+        spec.metadata
+            .insert("daemon_endpoint".into(), secure_url);
+        state.store.upsert_managed_infra(spec).unwrap();
+
+        let res = api_trigger_infra_update(
+            State(state),
+            AxumPath("homelab-oidc-update".to_string()),
+            Some(Json(TriggerInfraUpdateRequest {
+                auto_restart: true,
+                dry_run: true,
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        assert_eq!(
+            res.get("ok").and_then(Value::as_bool),
+            Some(true),
+            "expected successful OIDC peer update via secure daemon_endpoint, got {res}"
+        );
+        assert_eq!(
+            res.get("method").and_then(Value::as_str),
+            Some("peer_daemon_update")
+        );
+        assert_eq!(
+            res.pointer("/result/status").and_then(Value::as_str),
+            Some("update_available")
+        );
+
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
