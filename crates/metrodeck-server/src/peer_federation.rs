@@ -1688,6 +1688,49 @@ async fn run_single_peer_sse_relay(
     }
 }
 
+/// Fetch projects from all reachable peer compute nodes (`GET /api/v1/projects?local_only=true`)
+/// in parallel with a tight timeout so a fresh local desktop core or client-only core immediately
+/// sees Homelab projects even before cloud Drive sync finishes.
+pub async fn federated_list_projects(state: &AppState) -> Vec<metrodeck_protocol::Project> {
+    let peers = discover_peer_daemons(state).await;
+    if peers.is_empty() {
+        return Vec::new();
+    }
+    let futs = peers.into_iter().map(|peer| {
+        let st = state.clone();
+        async move {
+            let res = tokio::time::timeout(
+                Duration::from_millis(2000),
+                proxy_peer_get(&st, &peer, "/api/v1/projects?local_only=true"),
+            )
+            .await;
+            let Ok(Ok(body)) = res else {
+                return Vec::new();
+            };
+            body.get("projects")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            serde_json::from_value::<metrodeck_protocol::Project>(v.clone()).ok()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        }
+    });
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for list in futures_util::future::join_all(futs).await {
+        for proj in list {
+            if seen.insert(proj.id.clone()) {
+                out.push(proj);
+            }
+        }
+    }
+    out
+}
+
 /// Fetch connected AI/Git provider integrations from all reachable peer compute nodes
 /// (`GET /api/v1/integrations?local_only=1`) in parallel with a tight timeout.
 pub async fn federated_list_integrations(state: &AppState) -> Vec<Value> {

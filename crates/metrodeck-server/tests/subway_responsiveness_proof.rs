@@ -1842,6 +1842,42 @@ async fn federated_client_only_core_relays_peer_sse_and_rejects_local_spawn() {
         "client-only core should promote connected peer integrations directly into integrations[]: {fed_ints}"
     );
 
+    // 6. Federated Projects: seed a Homelab-only project and verify Client-Only Core discovers it
+    let hl_proj_sync: SyncResponse = http
+        .post(format!("{homelab_url}/api/v1/sync"))
+        .json(&SyncRequest {
+            client_id: "homelab-direct".into(),
+            after_seq: 0,
+            limit: 50,
+            commands: vec![mk_create_project_cmd(
+                "cmd-homelab-only-proj",
+                "homelab-direct",
+                "HomelabOnlyProject",
+            )],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hl_proj_sync.acks[0].ok);
+    let fed_projs: Value = http
+        .get(format!("{client_url}/api/v1/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        fed_projs["projects"]
+            .as_array()
+            .map(|arr| arr.iter().any(|p| p["name"] == json!("HomelabOnlyProject")))
+            .unwrap_or(false),
+        "local/client-only core should merge peer projects from Homelab: {fed_projs}"
+    );
+
     relay_task.abort();
     client_task.abort();
     homelab_task.abort();

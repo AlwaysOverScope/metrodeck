@@ -151,11 +151,23 @@ pub async fn upsert_entity(
 // Projects & Tasks
 // -----------------------------------------------------------------------------
 
-pub async fn list_projects(State(state): State<AppState>) -> ApiResult<Value> {
-    let items = state
+pub async fn list_projects(
+    State(state): State<AppState>,
+    Query(q): Query<LocalOnlyQuery>,
+) -> ApiResult<Value> {
+    let mut items = state
         .store
         .list_projects()
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if !q.is_local_only() {
+        let mut seen: std::collections::HashSet<String> =
+            items.iter().map(|p| p.id.clone()).collect();
+        for peer_proj in crate::peer_federation::federated_list_projects(&state).await {
+            if seen.insert(peer_proj.id.clone()) {
+                items.push(peer_proj);
+            }
+        }
+    }
     Ok(Json(json!({ "projects": items })))
 }
 

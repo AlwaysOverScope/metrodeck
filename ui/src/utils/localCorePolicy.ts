@@ -149,3 +149,166 @@ export function buildMigratedRemoteInfraPayload(remoteUrl: string): {
     mode: 'control_plane',
   };
 }
+
+export interface InfraLikeForSync {
+  name: string;
+  endpoint: string;
+  mode?: 'control_plane' | 'local_hosted' | 'host_node' | string;
+  auth_mode?: 'disabled' | 'pairing_token' | 'oidc' | string;
+  endpoints?: Array<{ kind: string; url: string; priority: number }>;
+  token?: string | null;
+}
+
+export interface PlannedLocalCoreInfraRegistration {
+  name: string;
+  endpoint: string;
+  mode: 'control_plane' | 'host_node';
+  endpoints?: Array<{ kind: string; url: string; priority: number }>;
+  auth_mode?: 'disabled' | 'pairing_token' | 'oidc';
+  use_account_oidc?: boolean;
+  auth_token?: string | null;
+}
+
+function collectNormalizedEndpointKeys(inf: {
+  endpoint?: string;
+  endpoints?: Array<{ url: string }>;
+}): string[] {
+  const keys: string[] = [];
+  const primary = normalizeUrl(inf.endpoint || '').toLowerCase();
+  if (primary) keys.push(primary);
+  for (const e of inf.endpoints ?? []) {
+    const u = normalizeUrl(e.url || '').toLowerCase();
+    if (u && !keys.includes(u)) keys.push(u);
+  }
+  return keys;
+}
+
+/**
+ * Pure planner that computes which remote infras (from a legacy migrated `serverUrl`, Google Drive
+ * cloud sync bundle, or saved local pairing profiles) are missing from the local/embedded core's
+ * own daemon list and must be registered via `POST /api/v1/infras/connect`.
+ *
+ * Crucially compares ONLY against `daemonInfras` (what the local daemon actually has persisted),
+ * NEVER against cloud-hydrated UI state — and preserves `auth_mode: 'oidc'` / `use_account_oidc`
+ * or saved pairing tokens so migrated Homelab machines authenticate cleanly on the very first call.
+ */
+export function planLocalCoreInfraRegistrations(opts: {
+  daemonInfras: ReadonlyArray<{ endpoint: string; endpoints?: Array<{ url: string }> }>;
+  cloudInfras?: ReadonlyArray<InfraLikeForSync>;
+  savedProfiles?: ReadonlyArray<{ name: string; url: string; token?: string; endpoints?: Array<{ kind: string; url: string; priority: number }> }>;
+  migratedRemoteUrl?: string | null;
+  alreadyAttemptedEndpoints?: ReadonlySet<string>;
+  hasCloudOidcSession?: boolean;
+}): PlannedLocalCoreInfraRegistration[] {
+  const daemonEndpointSet = new Set<string>();
+  for (const d of opts.daemonInfras) {
+    for (const k of collectNormalizedEndpointKeys(d)) {
+      daemonEndpointSet.add(k);
+    }
+  }
+
+  const savedTokenByUrl = new Map<string, string>();
+  for (const p of opts.savedProfiles ?? []) {
+    const tok = (p.token || '').trim();
+    if (!tok) continue;
+    for (const k of collectNormalizedEndpointKeys({ endpoint: p.url, endpoints: p.endpoints })) {
+      savedTokenByUrl.set(k, tok);
+    }
+  }
+
+  const plannedKeys = new Set<string>();
+  const out: PlannedLocalCoreInfraRegistration[] = [];
+
+  const isKnown = (keys: string[]) =>
+    keys.some(
+      (k) =>
+        daemonEndpointSet.has(k) ||
+        plannedKeys.has(k) ||
+        Boolean(opts.alreadyAttemptedEndpoints?.has(k))
+    );
+
+  const markKeys = (keys: string[]) => {
+    for (const k of keys) plannedKeys.add(k);
+  };
+
+  // 1. Cloud-synced infras carry the richest metadata (multi-endpoint LAN+Tailscale, auth_mode, name)
+  for (const inf of opts.cloudInfras ?? []) {
+    const ep = normalizeUrl(inf.endpoint || '');
+    if (!ep || isLoopbackUrl(ep)) continue;
+    if (inf.mode === 'local_hosted') continue;
+    const keys = collectNormalizedEndpointKeys(inf);
+    if (keys.length === 0 || isKnown(keys)) continue;
+    markKeys(keys);
+
+    const savedTok = keys.map((k) => savedTokenByUrl.get(k)).find(Boolean) ?? inf.token ?? null;
+    let authMode: 'disabled' | 'pairing_token' | 'oidc' | undefined;
+    if (inf.auth_mode === 'oidc' || inf.auth_mode === 'pairing_token' || inf.auth_mode === 'disabled') {
+      authMode = inf.auth_mode;
+    } else if (opts.hasCloudOidcSession) {
+      authMode = 'oidc';
+    } else if (savedTok) {
+      authMode = 'pairing_token';
+    }
+
+    out.push({
+      name: inf.name,
+      endpoint: ep,
+      mode: inf.mode === 'host_node' ? 'host_node' : 'control_plane',
+      endpoints: inf.endpoints,
+      auth_mode: authMode,
+      use_account_oidc: authMode === 'oidc' ? true : undefined,
+      auth_token: authMode === 'pairing_token' ? savedTok : undefined,
+    });
+  }
+
+  // 2. Saved local profiles (from previous desktop/mobile sessions before cloud sync finishes)
+  for (const prof of opts.savedProfiles ?? []) {
+    const ep = normalizeUrl(prof.url || '');
+    if (!ep || isLoopbackUrl(ep)) continue;
+    const keys = collectNormalizedEndpointKeys({ endpoint: ep, endpoints: prof.endpoints });
+    if (keys.length === 0 || isKnown(keys)) continue;
+    markKeys(keys);
+
+    const tok = (prof.token || '').trim() || null;
+    const isJwt = Boolean(tok && tok.startsWith('eyJ'));
+    const authMode: 'oidc' | 'pairing_token' | undefined =
+      opts.hasCloudOidcSession || isJwt ? 'oidc' : tok ? 'pairing_token' : undefined;
+
+    out.push({
+      name: prof.name || buildMigratedRemoteInfraPayload(ep)?.name || 'Remote Machine',
+      endpoint: ep,
+      mode: 'control_plane',
+      endpoints: prof.endpoints,
+      auth_mode: authMode,
+      use_account_oidc: authMode === 'oidc' ? true : undefined,
+      auth_token: authMode === 'pairing_token' ? tok : undefined,
+    });
+  }
+
+  // 3. Fallback: explicitly migrated legacy `settings.serverUrl` (e.g., direct homelab URL)
+  if (opts.migratedRemoteUrl) {
+    const migrated = buildMigratedRemoteInfraPayload(opts.migratedRemoteUrl);
+    if (migrated) {
+      const key = migrated.endpoint.toLowerCase();
+      if (!isKnown([key])) {
+        markKeys([key]);
+        const savedTok = savedTokenByUrl.get(key) ?? null;
+        const authMode: 'oidc' | 'pairing_token' | undefined = opts.hasCloudOidcSession
+          ? 'oidc'
+          : savedTok
+            ? 'pairing_token'
+            : undefined;
+        out.push({
+          name: migrated.name,
+          endpoint: migrated.endpoint,
+          mode: 'control_plane',
+          auth_mode: authMode,
+          use_account_oidc: authMode === 'oidc' ? true : undefined,
+          auth_token: authMode === 'pairing_token' ? savedTok : undefined,
+        });
+      }
+    }
+  }
+
+  return out;
+}

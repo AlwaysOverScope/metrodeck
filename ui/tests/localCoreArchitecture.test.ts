@@ -4,6 +4,7 @@ import {
   buildMigratedRemoteInfraPayload,
   canCoreHostLocalSessions,
   DESKTOP_LOCAL_CORE_URL,
+  planLocalCoreInfraRegistrations,
   resolveManagedCoreBinding,
   shouldAutoManageCoreDaemon,
 } from '../src/utils/localCorePolicy.ts';
@@ -116,4 +117,72 @@ test('Migrated remote infra payload extracts clean hostname and ignores localhos
       mode: 'control_plane',
     }
   );
+});
+
+test('planLocalCoreInfraRegistrations registers cloud Homelab with OIDC auth when missing from fresh local daemon', () => {
+  const planned = planLocalCoreInfraRegistrations({
+    daemonInfras: [],
+    cloudInfras: [
+      {
+        name: 'Homelab',
+        endpoint: 'https://homelab.tail123.ts.net:8420',
+        mode: 'control_plane',
+        auth_mode: 'oidc',
+        endpoints: [
+          { kind: 'tailscale', url: 'https://homelab.tail123.ts.net:8420', priority: 1 },
+          { kind: 'lan', url: 'http://192.168.1.50:8420', priority: 2 },
+        ],
+      },
+    ],
+    migratedRemoteUrl: 'https://homelab.tail123.ts.net:8420',
+    hasCloudOidcSession: true,
+  });
+
+  assert.equal(planned.length, 1);
+  assert.equal(planned[0].name, 'Homelab');
+  assert.equal(planned[0].auth_mode, 'oidc');
+  assert.equal(planned[0].use_account_oidc, true);
+  assert.equal(planned[0].endpoints?.length, 2);
+});
+
+test('planLocalCoreInfraRegistrations attaches OIDC or saved pairing token to migrated legacy serverUrl', () => {
+  const oidcPlanned = planLocalCoreInfraRegistrations({
+    daemonInfras: [],
+    migratedRemoteUrl: 'http://homelab.tail123.ts.net:8420/',
+    hasCloudOidcSession: true,
+  });
+  assert.equal(oidcPlanned.length, 1);
+  assert.equal(oidcPlanned[0].auth_mode, 'oidc');
+  assert.equal(oidcPlanned[0].use_account_oidc, true);
+
+  const tokenPlanned = planLocalCoreInfraRegistrations({
+    daemonInfras: [],
+    savedProfiles: [
+      { name: 'Homelab LAN', url: 'http://192.168.1.50:8420', token: 'pair_secret_123' },
+    ],
+    migratedRemoteUrl: 'http://192.168.1.50:8420',
+    hasCloudOidcSession: false,
+  });
+  assert.equal(tokenPlanned.length, 1);
+  assert.equal(tokenPlanned[0].name, 'Homelab LAN');
+  assert.equal(tokenPlanned[0].auth_mode, 'pairing_token');
+  assert.equal(tokenPlanned[0].auth_token, 'pair_secret_123');
+});
+
+test('planLocalCoreInfraRegistrations skips infras already persisted on the local daemon', () => {
+  const planned = planLocalCoreInfraRegistrations({
+    daemonInfras: [
+      {
+        endpoint: 'http://192.168.1.50:8420',
+        endpoints: [{ url: 'https://homelab.tail123.ts.net:8420' }],
+      },
+    ],
+    cloudInfras: [
+      { name: 'Homelab', endpoint: 'https://homelab.tail123.ts.net:8420', auth_mode: 'oidc' },
+    ],
+    migratedRemoteUrl: 'http://192.168.1.50:8420',
+    hasCloudOidcSession: true,
+  });
+
+  assert.equal(planned.length, 0);
 });
