@@ -1748,6 +1748,15 @@ export interface ComputeCapabilities {
   probed_at: string;
 }
 
+export interface TelemetryHistoryPoint {
+  observed_at: string;
+  cpu_usage_pct?: number | null;
+  memory_pct?: number | null;
+  memory_used_mb?: number | null;
+  memory_total_mb?: number | null;
+  disk_pct?: number | null;
+}
+
 export interface ComputeCatalogEntry {
   infra_id: string;
   name: string;
@@ -1761,6 +1770,9 @@ export interface ComputeCatalogEntry {
   owner_present: boolean;
   capabilities?: ComputeCapabilities | null;
   compute_telemetry?: ComputeTelemetry | null;
+  telemetry_history?: TelemetryHistoryPoint[];
+  active_endpoint?: string | null;
+  active_transport?: string | null;
   supported_isolations: ComputeIsolationMode[];
   allow_isolated_builds: boolean;
   allow_direct_ssh: boolean;

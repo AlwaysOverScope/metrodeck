@@ -1979,6 +1979,104 @@ impl Store {
         Ok((snapshot, ev.seq))
     }
 
+    /// Quietly refresh the single `infra_snapshots` row for a machine without appending routine
+    /// `infra.telemetry` rows to the append-only `events` table (preventing unbounded SQLite DB
+    /// growth). Only emits an `infra.alert` event if a threshold alert fires.
+    pub fn upsert_infra_snapshot_quiet(
+        &self,
+        ingest: InfraTelemetryIngest,
+    ) -> StoreResult<InfraSnapshot> {
+        let mut alerts = Vec::new();
+        let mut derived_health = ingest.health.unwrap_or(HealthState::Healthy);
+
+        if let Some(ups) = &ingest.ups {
+            let st = ups.status.to_uppercase();
+            if st.contains("OB") || st.contains("ONBATT") {
+                alerts.push(format!("UPS {} is ON BATTERY ({})", ingest.name, ups.status));
+                derived_health = HealthState::Warning;
+            }
+            if let Some(pct) = ups.battery_charge_pct {
+                if pct <= 25.0 {
+                    alerts.push(format!("UPS {} battery critical: {:.1}%", ingest.name, pct));
+                    derived_health = HealthState::Critical;
+                } else if pct <= 50.0 && derived_health == HealthState::Healthy {
+                    alerts.push(format!("UPS {} battery low: {:.1}%", ingest.name, pct));
+                    derived_health = HealthState::Warning;
+                }
+            }
+            if let Some(load) = ups.load_pct {
+                if load >= 85.0 {
+                    alerts.push(format!("UPS {} high load: {:.1}%", ingest.name, load));
+                    if derived_health == HealthState::Healthy {
+                        derived_health = HealthState::Warning;
+                    }
+                }
+            }
+        }
+
+        if let Some(comp) = &ingest.compute {
+            if let Some(temp) = comp.temperature_c {
+                if temp >= 85.0 {
+                    alerts.push(format!("Node {} high temperature: {:.1}C", ingest.name, temp));
+                    derived_health = HealthState::Critical;
+                } else if temp >= 75.0 && derived_health == HealthState::Healthy {
+                    alerts.push(format!("Node {} warm temperature: {:.1}C", ingest.name, temp));
+                    derived_health = HealthState::Warning;
+                }
+            }
+            if let (Some(used), Some(total)) = (comp.disk_used_gb, comp.disk_total_gb) {
+                if total > 0.0 && (used / total) >= 0.90 {
+                    alerts.push(format!(
+                        "Node {} disk usage above 90% ({:.1}/{:.1} GB)",
+                        ingest.name, used, total
+                    ));
+                    if derived_health == HealthState::Healthy {
+                        derived_health = HealthState::Warning;
+                    }
+                }
+            }
+        }
+
+        let snapshot = InfraSnapshot {
+            node_id: ingest.node_id.clone(),
+            name: ingest.name,
+            kind: ingest.kind,
+            health: derived_health,
+            compute: ingest.compute,
+            ups: ingest.ups,
+            labels: ingest.labels,
+            extra: ingest.extra,
+            alerts,
+            observed_at: Utc::now(),
+        };
+
+        {
+            let conn = self.lock()?;
+            conn.execute(
+                "INSERT INTO infra_snapshots (node_id, payload_json, observed_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                   payload_json = excluded.payload_json,
+                   observed_at = excluded.observed_at",
+                params![
+                    snapshot.node_id,
+                    serde_json::to_string(&snapshot)?,
+                    snapshot.observed_at.to_rfc3339(),
+                ],
+            )?;
+        }
+
+        if !snapshot.alerts.is_empty() {
+            let _ = self.append_event(
+                "infra.alert",
+                Some(snapshot.node_id.clone()),
+                None,
+                serde_json::to_value(&snapshot)?,
+            );
+        }
+        Ok(snapshot)
+    }
+
     pub fn list_infra_snapshots(&self) -> StoreResult<Vec<InfraSnapshot>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(

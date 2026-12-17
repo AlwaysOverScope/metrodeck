@@ -845,9 +845,61 @@ export const useAppStore = defineStore('app', () => {
         online: boolean;
         isDaemon: boolean;
         version?: string;
+        source?: 'daemon' | 'client';
       }
     >
   >({});
+
+  function inferEndpointKindFromUrl(url: string): InfraEndpointKind {
+    try {
+      const host = new URL(url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return 'localhost';
+      if (host.endsWith('.ts.net') || /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(host)) {
+        return 'tailscale';
+      }
+      if (host.endsWith('.netbird.cloud') || host.endsWith('.netbird.selfhosted')) {
+        return 'netbird';
+      }
+      if (
+        host.endsWith('.local') ||
+        host.startsWith('10.') ||
+        host.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        return 'lan';
+      }
+      return 'public';
+    } catch {
+      return 'lan';
+    }
+  }
+
+  function recordDaemonActiveEndpoint(
+    infraId: string,
+    url: string,
+    kind?: string | null,
+    online = true
+  ) {
+    const clean = url.trim().replace(/\/+$/, '');
+    if (!infraId || !clean) return;
+    const prev = infraLiveEndpoints.value[infraId];
+    const resolvedKind: InfraEndpointKind =
+      kind === 'tailscale' || kind === 'netbird' || kind === 'lan' || kind === 'public' || kind === 'localhost'
+        ? kind
+        : inferEndpointKindFromUrl(clean);
+    infraLiveEndpoints.value = {
+      ...infraLiveEndpoints.value,
+      [infraId]: {
+        url: clean,
+        kind: resolvedKind,
+        latencyMs: prev?.url === clean ? prev.latencyMs : 0,
+        online,
+        isDaemon: true,
+        version: prev?.version,
+        source: 'daemon',
+      },
+    };
+  }
   // Pure serverless cloud-sync mode applies ONLY on mobile web browsers with no native embedded
   // core and no remote daemon configured yet. Native Tauri Android always runs its own in-process
   // embedded client-only core on loopback and federates with remote compute machines.
@@ -2642,7 +2694,7 @@ export const useAppStore = defineStore('app', () => {
         intRes,
         mcpRes,
         usageRes,
-        managedInfraList,
+        managedInfraRes,
         localInfraRes,
         storageRes,
         extRes,
@@ -2667,7 +2719,13 @@ export const useAppStore = defineStore('app', () => {
         })),
         api.listMcpIntegrations().catch(() => ({ mcps: [] as McpServerIntegration[] })),
         api.getUsageSummary().catch(() => null),
-        api.listManagedInfras().catch(() => [] as ManagedInfraSpec[]),
+        api.listManagedInfrasDetailed().catch(() => ({
+          infras: [] as ManagedInfraSpec[],
+          resolved_endpoints: {} as Record<
+            string,
+            { url: string; kind: InfraEndpointKind; online: boolean }
+          >,
+        })),
         api.getLocalInfra().catch(() => null),
         api.getStorageStatus().catch(() => null),
         api.listExtensions().catch(() => null),
@@ -2751,6 +2809,14 @@ export const useAppStore = defineStore('app', () => {
       activeLogins.value = loginMap;
       if (usageRes) {
         usageSummary.value = usageRes;
+      }
+      const managedInfraList = managedInfraRes.infras;
+      if (managedInfraRes.resolved_endpoints) {
+        for (const [infId, ep] of Object.entries(managedInfraRes.resolved_endpoints)) {
+          if (ep?.url) {
+            recordDaemonActiveEndpoint(infId, ep.url, ep.kind, ep.online);
+          }
+        }
       }
       managedInfras.value = managedInfraList.map((inf) =>
         isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
@@ -5547,6 +5613,9 @@ export const useAppStore = defineStore('app', () => {
         return { ...res, ok: true, infra: patched };
       }
     }
+    if (daemonReportedHealthy && res.probed_endpoint) {
+      recordDaemonActiveEndpoint(id, res.probed_endpoint, null, true);
+    }
     const routeHint = res.probed_endpoint
       ? (() => {
           try {
@@ -7372,22 +7441,30 @@ export const useAppStore = defineStore('app', () => {
         ordered.map(async (infra) => {
           const candidates = collectInfraCandidates(infra).filter((c) => c.kind !== 'localhost');
           if (candidates.length === 0) return;
+          const usePreferTailscale =
+            preferTailscale ||
+            infra.auth_mode === 'oidc' ||
+            infra.metadata?.daemon_auth_mode === 'oidc';
           const race = await raceInfraEndpoints(candidates, bearerToken, 2400, {
-            preferTailscale,
-            fastFailover: preferTailscale,
+            preferTailscale: usePreferTailscale,
+            fastFailover: usePreferTailscale,
           });
           probeResultsById.set(infra.id, race);
-          infraLiveEndpoints.value = {
-            ...infraLiveEndpoints.value,
-            [infra.id]: {
-              url: race.reachable ? race.url : infra.endpoint,
-              kind: race.kind,
-              latencyMs: race.latencyMs,
-              online: race.reachable,
-              isDaemon: race.isDaemon,
-              version: typeof race.info?.version === 'string' ? race.info.version : undefined,
-            },
-          };
+          const existingLive = infraLiveEndpoints.value[infra.id];
+          if (!(existingLive?.source === 'daemon' && existingLive.online)) {
+            infraLiveEndpoints.value = {
+              ...infraLiveEndpoints.value,
+              [infra.id]: {
+                url: race.reachable ? race.url : infra.endpoint,
+                kind: race.kind,
+                latencyMs: race.latencyMs,
+                online: race.reachable,
+                isDaemon: race.isDaemon,
+                version: typeof race.info?.version === 'string' ? race.info.version : undefined,
+                source: 'client',
+              },
+            };
+          }
           if (race.reachable) {
             managedInfras.value = managedInfras.value.map((m) =>
               m.id === infra.id ? { ...m, health: 'healthy' } : m
@@ -8181,6 +8258,7 @@ export const useAppStore = defineStore('app', () => {
     embeddedCoreUrl,
     desktopSetupMissing,
     infraLiveEndpoints,
+    recordDaemonActiveEndpoint,
     resolveLiveEndpointForInfra,
     isInfraReachableLocally,
     isCloudSyncMode,
