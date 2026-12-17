@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.3.3] - 2026-12-17
+
+### Fixes
+
+- Windows CLI discovery/PATH, new-session host dedup & WSL grouping, and metrodeck CLI v0.0.0 badge (#233)
+
 ## [v0.2.42] - 2026-12-16
 
 ### Features
