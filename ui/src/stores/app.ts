@@ -3451,25 +3451,37 @@ export const useAppStore = defineStore('app', () => {
     }, 45_000);
   }
 
-  async function ensureCloudAccountLinkedToDaemon(): Promise<void> {
-    const session = cloudSession.value;
+  async function ensureCloudAccountLinkedToDaemon(force = false): Promise<boolean> {
+    let session = cloudSession.value;
     if (!session?.email || !isLocalhostUrl(settings.serverUrl) || settings.simulatedOffline) {
-      return;
+      return false;
     }
     const emailNorm = session.email.trim().toLowerCase();
     const linkKey = `${settings.serverUrl}|${emailNorm}`;
-    if (cloudAccountAutoLinkedKey === linkKey) return;
+    if (!force && cloudAccountAutoLinkedKey === linkKey) return true;
 
     const linked = accountProfileRes.value?.profile?.linked_accounts ?? [];
     const alreadyLinked = linked.some(
       (a) =>
         a.provider === 'google' &&
+        a.has_vault_token &&
         (a.email?.trim().toLowerCase() === emailNorm || a.is_primary)
     );
     const localOidcReady = Boolean(localInfra.value?.account_oidc_available);
-    if (alreadyLinked && localOidcReady) {
+    if (!force && alreadyLinked && localOidcReady) {
       cloudAccountAutoLinkedKey = linkKey;
-      return;
+      return true;
+    }
+
+    // Refresh expired/missing OIDC id_token before pushing to the local daemon Vault so peer
+    // collab brokering immediately has a valid JWT without waiting for a separate refresh cycle.
+    const idExp = session.idToken ? getJwtExpMs(session.idToken) : null;
+    if (session.refreshToken && (!session.idToken || (idExp !== null && idExp <= Date.now() + 60_000))) {
+      const refreshed = await getFreshCloudSession(false).catch(() => null);
+      if (refreshed?.email) {
+        cloudSession.value = refreshed;
+        session = refreshed;
+      }
     }
 
     cloudAccountAutoLinkedKey = linkKey;
@@ -3483,15 +3495,25 @@ export const useAppStore = defineStore('app', () => {
         id_token: session.idToken ?? null,
         make_primary: true,
       });
-      await refreshLocalInfra();
+      await Promise.all([
+        refreshLocalInfra(),
+        api
+          .getAccountProfile()
+          .then((res) => {
+            if (res) accountProfileRes.value = res;
+          })
+          .catch(() => null),
+      ]);
       const refreshedInfras = await api.listManagedInfras().catch(() => null);
       if (Array.isArray(refreshedInfras) && refreshedInfras.length > 0) {
         managedInfras.value = refreshedInfras.map((inf) =>
           isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
         );
       }
+      return true;
     } catch {
       cloudAccountAutoLinkedKey = null;
+      return false;
     }
   }
 
@@ -8178,6 +8200,7 @@ export const useAppStore = defineStore('app', () => {
     consumeOpenVmTerminalHostId,
     setCloudSession,
     signOutCloudSession,
+    ensureCloudAccountLinkedToDaemon,
     hydrateFromCloudBundle,
     activeCloudProviderId,
     isClientCloudNotesActive,

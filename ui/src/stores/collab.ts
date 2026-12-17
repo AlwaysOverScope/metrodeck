@@ -566,7 +566,7 @@ export const useCollabStore = defineStore('collab', () => {
         return { status: 'error', error: 'Invalid collab WS ticket response' };
       };
 
-      const callLocalDaemonPeerBroker = async (): Promise<CollabWsTicketResult | null> => {
+      const callLocalDaemonPeerBroker = async (allowAutoLinkRetry = true): Promise<CollabWsTicketResult | null> => {
         try {
           const res = await api.mintPeerCollabWsTicket({
             target_url: cleanTarget,
@@ -594,6 +594,18 @@ export const useCollabStore = defineStore('collab', () => {
               return null;
             }
             if (brokerErr.status === 401 || brokerErr.status === 403) {
+              // On fresh always-local Core boots, collab election can fire before the WebView's
+              // Google cloud session finishes linking to the local daemon Vault. Link once and retry.
+              if (
+                allowAutoLinkRetry &&
+                isLocalhostUrl(settings.serverUrl) &&
+                app.cloudSession?.email
+              ) {
+                const linked = await app.ensureCloudAccountLinkedToDaemon(true).catch(() => false);
+                if (linked) {
+                  return callLocalDaemonPeerBroker(false);
+                }
+              }
               return { status: 'unauthorized', error: brokerErr.message };
             }
             return { status: 'error', error: brokerErr.message };
@@ -627,7 +639,18 @@ export const useCollabStore = defineStore('collab', () => {
           }
           if (err.status === 401 || err.status === 403) {
             // Retry once after force-refreshing target device session or Google OIDC ID token
-            const retryToken = await refreshBearer(true, effectiveToken);
+            let retryToken = await refreshBearer(true, effectiveToken);
+            // If a stale device session or saved pairing token was rejected, fall back to a
+            // fresh Google OIDC ID token from cloudSession before escalating to the daemon broker.
+            if (isRemoteTarget && (!retryToken || retryToken === effectiveToken) && app.cloudSession) {
+              const updated = app.cloudSession.refreshToken
+                ? await getFreshCloudSession(true).catch(() => null)
+                : app.cloudSession;
+              if (updated?.idToken?.trim() && updated.idToken.trim() !== effectiveToken) {
+                if (updated !== app.cloudSession) app.cloudSession = updated;
+                retryToken = updated.idToken.trim();
+              }
+            }
             if (retryToken && retryToken !== effectiveToken) {
               try {
                 return await callMint(retryToken);
@@ -952,15 +975,20 @@ export const useCollabStore = defineStore('collab', () => {
     { deep: true }
   );
 
-  // Re-try auto-collab authentication when credentials or linked accounts actually change
+  // Re-try auto-collab authentication when credentials, local daemon OIDC readiness, or linked accounts change
   watch(
     [
       () => app.cloudSession?.idToken,
       () => app.accountProfile?.linked_accounts?.map((a) => `${a.id}:${a.has_vault_token}`).join(','),
+      () => app.localInfra?.account_oidc_available ?? false,
     ],
     (nextVals, prevVals) => {
       if (!settings.collabEnabled || settings.collabEndpointMode !== 'auto') return;
-      if (nextVals[0] !== prevVals?.[0] || nextVals[1] !== prevVals?.[1]) {
+      if (
+        nextVals[0] !== prevVals?.[0] ||
+        nextVals[1] !== prevVals?.[1] ||
+        nextVals[2] !== prevVals?.[2]
+      ) {
         scheduleAutoHubElection(true, 250);
       }
     }
