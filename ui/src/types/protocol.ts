@@ -72,6 +72,7 @@ export interface HostEnvironmentCapabilities {
   windows_interop_available: boolean;
   windows_shell?: string | null;
   windows_clis: Record<string, string | null>;
+  wsl_clis?: Record<string, string | null>;
   wsl_available: boolean;
   wsl_distros: string[];
   supported_targets: SessionExecutionTarget[];

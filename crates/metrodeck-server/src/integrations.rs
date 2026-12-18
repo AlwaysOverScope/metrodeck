@@ -571,16 +571,7 @@ impl IntegrationManager {
         #[cfg(windows)]
         {
             let hook_path = bin_dir.join("ae-browser.cmd");
-            let open_line = if open_host_browser {
-                "  start \"\" \"%URL%\"\r\n"
-            } else {
-                "  rem Remote/Android client mode: URL captured to auth_url.txt without popping host browser\r\n"
-            };
-            let script = format!(
-                "@echo off\r\nsetlocal\r\nset \"URL=%~1\"\r\nif not \"%URL%\"==\"\" (\r\n  >\"{url_file}\" echo %URL%\r\n{open_line})\r\nexit /b 0\r\n",
-                url_file = url_file.display(),
-                open_line = open_line,
-            );
+            let script = render_windows_browser_hook_script(&url_file, open_host_browser);
             std::fs::write(&hook_path, script)
                 .map_err(|e| format!("write browser hook {}: {e}", hook_path.display()))?;
             return Ok((hook_path, url_file));
@@ -588,60 +579,7 @@ impl IntegrationManager {
 
         #[cfg(not(windows))]
         {
-            let hook_path = bin_dir.join("ae-browser");
-            let open_block = if open_host_browser {
-                r#"  # Open in host browser in the background (WSL -> Windows browser, Linux -> xdg-open, macOS -> open)
-  if [ -n "$WSL_DISTRO_NAME" ] || [ -x "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
-    PS_BIN="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
-    [ -x "$PS_BIN" ] || PS_BIN="$(command -v powershell.exe 2>/dev/null || true)"
-    if [ -n "$PS_BIN" ]; then
-      WSLENV="AE_OPEN_URL" AE_OPEN_URL="$URL" "$PS_BIN" -NoProfile -NonInteractive -InputFormat None -Command 'Start-Process -FilePath $env:AE_OPEN_URL' </dev/null >/dev/null 2>&1 &
-    elif [ -x "/mnt/c/Windows/System32/rundll32.exe" ]; then
-      /mnt/c/Windows/System32/rundll32.exe url.dll,FileProtocolHandler "$URL" </dev/null >/dev/null 2>&1 &
-    fi
-  elif [ -x "/usr/bin/xdg-open" ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ]; then
-    /usr/bin/xdg-open "$URL" </dev/null >/dev/null 2>&1 &
-  elif [ -x "/usr/bin/open" ]; then
-    /usr/bin/open "$URL" </dev/null >/dev/null 2>&1 &
-  fi"#
-            } else {
-                "  # Remote/Android client mode: URL captured cleanly to auth_url.txt without popping host browser"
-            };
-
-            let script = format!(
-                r#"#!/bin/sh
-URL="$1"
-if [ -n "$URL" ]; then
-  printf '%s\n' "$URL" > "{url_file}"
-{open_block}
-fi
-exit 0
-"#,
-                url_file = url_file.display(),
-                open_block = open_block
-            );
-
-            std::fs::write(&hook_path, script)
-                .map_err(|e| format!("write browser hook {}: {e}", hook_path.display()))?;
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o700));
-                for alias in [
-                    "xdg-open",
-                    "open",
-                    "wslview",
-                    "sensible-browser",
-                    "x-www-browser",
-                ] {
-                    let link_path = bin_dir.join(alias);
-                    let _ = std::fs::remove_file(&link_path);
-                    let _ = std::os::unix::fs::symlink(&hook_path, &link_path);
-                }
-            }
-
-            Ok((hook_path, url_file))
+            write_posix_browser_hook(&bin_dir, &url_file, open_host_browser)
         }
     }
 
@@ -1285,29 +1223,113 @@ exit 0
         let iso_env = self.build_isolated_cli_env(&profile_root, Some(&hook_path));
 
         let pty_system = native_pty_system();
+        // Use a wide PTY (1024 cols) so ~380-character OAuth URLs (e.g. Claude `authorize?...`)
+        // never hard-wrap across multiple lines and truncate `client_id`/`state`/`code_challenge`.
         let pair = pty_system
             .openpty(PtySize {
                 rows: 36,
-                cols: 120,
+                cols: 1024,
                 pixel_width: 0,
                 pixel_height: 0,
             })
             .map_err(|e| format!("open login PTY: {e}"))?;
 
-        let resolved_bin = resolve_binary_in_path(&cmd_argv[0], iso_env.get("PATH").map(|s| s.as_str()))
-            .ok_or_else(|| {
-                format!(
+        let resolved_bin = resolve_binary_in_path(&cmd_argv[0], iso_env.get("PATH").map(|s| s.as_str()));
+
+        let cmd = if let Some(ref bin_path) = resolved_bin {
+            let mut c = build_pty_command(bin_path, &cmd_argv[1..]);
+            c.cwd(&profile_root);
+            c.env_clear();
+            for (k, v) in &iso_env {
+                c.env(k, v);
+            }
+            c
+        } else {
+            #[cfg(windows)]
+            {
+                // On Windows, if a CLI (such as `agy`) is installed inside WSL rather than native
+                // Windows, run the isolated login inside the default WSL distro targeting the exact
+                // same `<profile_root>` (translated via `/mnt/<drive>/...`) so credentials are
+                // immediately usable by WSL sessions without leaving MetroDeck's isolated vault.
+                let env_caps = crate::interop::detect_environment_capabilities();
+                let wsl_distro = env_caps.wsl_distros.first().cloned();
+                let in_wsl = env_caps
+                    .wsl_clis
+                    .get(&cmd_argv[0])
+                    .and_then(|v| v.as_deref())
+                    .is_some();
+                if env_caps.wsl_available && in_wsl {
+                    let bin_dir = profile_root.join("bin");
+                    let _ = std::fs::create_dir_all(&bin_dir);
+                    let wsl_url_file = crate::interop::windows_to_wsl_path(&url_file.to_string_lossy());
+                    let (posix_hook, _) =
+                        write_posix_browser_hook_with_url_path(&bin_dir, &url_file, &wsl_url_file, !remote_client)?;
+                    let wsl_hook = crate::interop::windows_to_wsl_path(&posix_hook.to_string_lossy());
+                    let wsl_bin_dir = crate::interop::windows_to_wsl_path(&bin_dir.to_string_lossy());
+                    let wsl_profile = crate::interop::windows_to_wsl_path(&profile_root.to_string_lossy());
+                    let mut exports = vec![
+                        format!("export PATH={}:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH", crate::infra_registry::shell_single_quote(&wsl_bin_dir)),
+                        format!("export BROWSER={}", crate::infra_registry::shell_single_quote(&wsl_hook)),
+                        format!("export GH_BROWSER={}", crate::infra_registry::shell_single_quote(&wsl_hook)),
+                    ];
+                    for (k, v) in &iso_env {
+                        if matches!(
+                            k.as_str(),
+                            "HOME"
+                                | "XDG_CONFIG_HOME"
+                                | "XDG_DATA_HOME"
+                                | "XDG_CACHE_HOME"
+                                | "CLAUDE_CONFIG_DIR"
+                                | "CODEX_HOME"
+                                | "GEMINI_CLI_HOME"
+                                | "AGY_HOME"
+                                | "GH_CONFIG_DIR"
+                                | "GLAB_CONFIG_DIR"
+                                | "GIT_CONFIG_GLOBAL"
+                        ) {
+                            let wv = crate::interop::windows_to_wsl_path(v);
+                            exports.push(format!(
+                                "export {k}={}",
+                                crate::infra_registry::shell_single_quote(&wv)
+                            ));
+                        }
+                    }
+                    let quoted_cmd: Vec<String> = cmd_argv
+                        .iter()
+                        .map(|a| crate::infra_registry::shell_single_quote(a))
+                        .collect();
+                    let full_script = format!(
+                        "chmod +x {} 2>/dev/null || true; {}; cd {}; exec {}",
+                        crate::infra_registry::shell_single_quote(&wsl_hook),
+                        exports.join("; "),
+                        crate::infra_registry::shell_single_quote(&wsl_profile),
+                        quoted_cmd.join(" "),
+                    );
+                    let mut c = CommandBuilder::new("wsl.exe");
+                    if let Some(d) = wsl_distro {
+                        c.arg("-d");
+                        c.arg(d);
+                    }
+                    c.arg("--");
+                    c.arg("sh");
+                    c.arg("-lc");
+                    c.arg(full_script);
+                    c
+                } else {
+                    return Err(format!(
+                        "CLI binary `{}` not found on Windows PATH or WSL. Install it or set a custom binary path.",
+                        cmd_argv[0]
+                    ));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(format!(
                     "CLI binary `{}` not found on PATH. Install it or set a custom binary path.",
                     cmd_argv[0]
-                )
-            })?;
-
-        let mut cmd = build_pty_command(&resolved_bin, &cmd_argv[1..]);
-        cmd.cwd(&profile_root);
-        cmd.env_clear();
-        for (k, v) in &iso_env {
-            cmd.env(k, v);
-        }
+                ));
+            }
+        };
 
         let mut child = match pair.slave.spawn_command(cmd) {
             Ok(c) => c,
@@ -1472,12 +1494,11 @@ exit 0
                                             || u.contains("/oauth/device")
                                         {
                                             opened_device_url = true;
-                                            let _ = std::process::Command::new(&hook_for_browser)
-                                                .arg(&u)
-                                                .stdin(std::process::Stdio::null())
-                                                .env_clear()
-                                                .envs(&env_for_browser)
-                                                .spawn();
+                                            let _ = spawn_host_browser_open(
+                                                &hook_for_browser,
+                                                &u,
+                                                &env_for_browser,
+                                            );
                                         }
                                     }
                                 }
@@ -1584,13 +1605,7 @@ exit 0
         let profile_root = self.ensure_profile_layout(id)?;
         let (hook_path, _) = self.write_browser_hook(&profile_root, false, true)?;
         let iso_env = self.build_isolated_cli_env(&profile_root, Some(&hook_path));
-        std::process::Command::new(&hook_path)
-            .arg(&url)
-            .stdin(std::process::Stdio::null())
-            .env_clear()
-            .envs(&iso_env)
-            .spawn()
-            .map_err(|e| format!("failed to open host browser: {e}"))?;
+        spawn_host_browser_open(&hook_path, &url, &iso_env)?;
         Ok(url)
     }
 
@@ -2659,8 +2674,8 @@ exit 0
                 if handle.state.session_id != session_id {
                     return;
                 }
-                if handle.state.auth_url.is_none() {
-                    if let Some(u) = maybe_url {
+                if let Some(u) = maybe_url {
+                    if should_replace_login_auth_url(handle.state.auth_url.as_deref(), &u) {
                         handle.state.auth_url = Some(u);
                     }
                 }
@@ -4321,7 +4336,17 @@ pub(crate) fn inspect_oauth_login_expiry(
                 profile_root.join("home").join(".claude").join(".credentials.json"),
             ];
             let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
-                return Some("OAuth credentials missing — sign in again".into());
+                // On Windows and macOS, Claude Code can store OAuth sessions in OS Credential
+                // Manager / Keychain rather than `.credentials.json`, so an absent file is not
+                // definitive proof of sign-out once `claude auth status --json` succeeded.
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    return None;
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                {
+                    return Some("OAuth credentials missing — sign in again".into());
+                }
             };
             let raw = std::fs::read_to_string(&path).ok()?;
             let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -4912,6 +4937,173 @@ mod tests {
         assert!(parse_matching_loopback_callback("http://localhost:1455/?code=abc", 1455, "/").is_some());
         assert!(parse_matching_loopback_callback("http://localhost:1455/api/v1/projects", 1455, "/").is_none());
     }
+
+    #[test]
+    fn windows_browser_hook_preserves_oauth_ampersands_and_url_upgrade_replaces_truncated() {
+        let script = render_windows_browser_hook_script(
+            Path::new(r"C:\Users\sorre\AppData\Local\MetroDeck\credentials\int_anthropic\auth_url.txt"),
+            true,
+        );
+        // Must NEVER use raw `echo %URL%` or `start "" "%URL%"`, which truncate at the first `&` in cmd.exe.
+        assert!(!script.contains("echo %URL%"));
+        assert!(!script.contains("start \"\" \"%URL%\""));
+        assert!(script.contains("DisableDelayedExpansion"));
+        assert!(script.contains("AE_OPEN_URL=%~1"));
+        assert!(script.contains("WriteAllText($env:AE_URL_FILE, $env:AE_OPEN_URL)"));
+        assert!(script.contains("Start-Process -FilePath $env:AE_OPEN_URL"));
+
+        let remote_script = render_windows_browser_hook_script(
+            Path::new(r"C:\temp\auth_url.txt"),
+            false,
+        );
+        assert!(remote_script.contains("WriteAllText($env:AE_URL_FILE, $env:AE_OPEN_URL)"));
+        assert!(!remote_script.contains("Start-Process"));
+
+        // Truncated PTY fragment must be upgraded by the full unbroken Claude OAuth URL
+        let truncated = "https://claude.ai/oauth/authorize?code=true";
+        let full = "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=abc123";
+        assert!(should_replace_login_auth_url(None, truncated));
+        assert!(should_replace_login_auth_url(Some(truncated), full));
+        assert!(!should_replace_login_auth_url(Some(full), truncated));
+    }
+}
+
+/// Build the Windows `ae-browser.cmd` hook script without `echo %URL%` or `start "" "%URL%"`,
+/// both of which split OAuth URLs at the first `&` in `cmd.exe` (dropping `client_id`, `state`,
+/// `code_challenge`, and `redirect_uri`). Passing the URL through `AE_OPEN_URL` into PowerShell
+/// preserves every URL character verbatim.
+#[cfg(any(windows, test))]
+fn render_windows_browser_hook_script(url_file: &Path, open_host_browser: bool) -> String {
+    let ps_cmd = if open_host_browser {
+        "[System.IO.File]::WriteAllText($env:AE_URL_FILE, $env:AE_OPEN_URL); Start-Process -FilePath $env:AE_OPEN_URL"
+    } else {
+        "[System.IO.File]::WriteAllText($env:AE_URL_FILE, $env:AE_OPEN_URL)"
+    };
+    format!(
+        "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset \"AE_OPEN_URL=%~1\"\r\nset \"AE_URL_FILE={url_file}\"\r\nif not defined AE_OPEN_URL exit /b 0\r\npowershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"{ps_cmd}\"\r\nexit /b 0\r\n",
+        url_file = url_file.display(),
+        ps_cmd = ps_cmd,
+    )
+}
+
+#[cfg(not(windows))]
+fn write_posix_browser_hook(
+    bin_dir: &Path,
+    url_file: &Path,
+    open_host_browser: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let url_str = url_file.to_string_lossy().into_owned();
+    write_posix_browser_hook_with_url_path(bin_dir, url_file, &url_str, open_host_browser)
+}
+
+fn write_posix_browser_hook_with_url_path(
+    bin_dir: &Path,
+    host_url_file: &Path,
+    posix_url_file: &str,
+    open_host_browser: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let hook_path = bin_dir.join("ae-browser");
+    let open_block = if open_host_browser {
+        r#"  # Open in host browser in the background (WSL -> Windows browser, Linux -> xdg-open, macOS -> open)
+  if [ -n "$WSL_DISTRO_NAME" ] || [ -x "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
+    PS_BIN="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    [ -x "$PS_BIN" ] || PS_BIN="$(command -v powershell.exe 2>/dev/null || true)"
+    if [ -n "$PS_BIN" ]; then
+      WSLENV="AE_OPEN_URL" AE_OPEN_URL="$URL" "$PS_BIN" -NoProfile -NonInteractive -InputFormat None -Command 'Start-Process -FilePath $env:AE_OPEN_URL' </dev/null >/dev/null 2>&1 &
+    elif [ -x "/mnt/c/Windows/System32/rundll32.exe" ]; then
+      /mnt/c/Windows/System32/rundll32.exe url.dll,FileProtocolHandler "$URL" </dev/null >/dev/null 2>&1 &
+    fi
+  elif [ -x "/usr/bin/xdg-open" ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ]; then
+    /usr/bin/xdg-open "$URL" </dev/null >/dev/null 2>&1 &
+  elif [ -x "/usr/bin/open" ]; then
+    /usr/bin/open "$URL" </dev/null >/dev/null 2>&1 &
+  fi"#
+    } else {
+        "  # Remote/Android client mode: URL captured cleanly to auth_url.txt without popping host browser"
+    };
+
+    let script = format!(
+        "#!/bin/sh\nURL=\"$1\"\nif [ -n \"$URL\" ]; then\n  printf '%s\\n' \"$URL\" > \"{url_file}\"\n{open_block}\nfi\nexit 0\n",
+        url_file = posix_url_file,
+        open_block = open_block
+    );
+
+    std::fs::write(&hook_path, script)
+        .map_err(|e| format!("write browser hook {}: {e}", hook_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o700));
+        for alias in [
+            "xdg-open",
+            "open",
+            "wslview",
+            "sensible-browser",
+            "x-www-browser",
+        ] {
+            let link_path = bin_dir.join(alias);
+            let _ = std::fs::remove_file(&link_path);
+            let _ = std::os::unix::fs::symlink(&hook_path, &link_path);
+        }
+    }
+
+    Ok((hook_path, host_url_file.to_path_buf()))
+}
+
+fn spawn_host_browser_open(
+    hook_path: &Path,
+    url: &str,
+    iso_env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let _ = (hook_path, iso_env);
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Process -FilePath $env:AE_OPEN_URL",
+            ])
+            .env("AE_OPEN_URL", url)
+            .stdin(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("failed to open host browser: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new(hook_path)
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .env_clear()
+            .envs(iso_env)
+            .spawn()
+            .map_err(|e| format!("failed to open host browser: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Prefer a fuller OAuth URL when a previous PTY capture was truncated by line wrapping or `&`.
+fn should_replace_login_auth_url(existing: Option<&str>, candidate: &str) -> bool {
+    let Some(prev) = existing else {
+        return true;
+    };
+    if candidate.len() <= prev.len() {
+        return false;
+    }
+    if candidate.starts_with(prev) {
+        return true;
+    }
+    let has_oauth_params = |u: &str| {
+        u.contains("client_id=") || u.contains("state=") || u.contains("code_challenge=")
+    };
+    !has_oauth_params(prev) && has_oauth_params(candidate)
 }
 
 fn validate_git_credential_host(host: &str) -> Result<(), String> {
