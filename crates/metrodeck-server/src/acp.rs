@@ -3339,7 +3339,7 @@ fn wrap_acp_command_for_wsl(
         env_map.insert("WSLENV".into(), wslenv);
     }
     let exec_script = format!("{}; exec \"$@\"", crate::interop::WSL_PATH_BOOTSTRAP);
-    wsl_args.extend(["--".into(), "sh".into(), "-lc".into(), exec_script, "_".into()]);
+    wsl_args.extend(["--exec".into(), "sh".into(), "-lc".into(), exec_script, "_".into()]);
     wsl_args.push(bin.to_string());
     wsl_args.extend(args);
     (wsl_bin, wsl_args)
@@ -5646,7 +5646,7 @@ for line in sys.stdin:
         assert_eq!(args[1], "Ubuntu");
         assert_eq!(args[2], "--cd");
         assert_eq!(args[3], "/mnt/m/Development/home/metrodeck");
-        assert_eq!(args[4], "--");
+        assert_eq!(args[4], "--exec");
         assert_eq!(args[5], "sh");
         assert_eq!(args[6], "-lc");
         assert!(args[7].contains("exec \"$@\""));

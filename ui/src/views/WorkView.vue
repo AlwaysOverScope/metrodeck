@@ -1008,6 +1008,23 @@ const projectResources = computed<ProjectResource[]>(
 );
 
 // Integration IDs actively used by sessions in the currently selected project
+function runtimeToUsageProviderKey(runtime: string): string | null {
+  const rt = runtime.trim().toLowerCase();
+  if (rt === 'claude') return 'anthropic';
+  if (rt === 'agy' || rt === 'gemini') return 'gemini';
+  if (rt === 'codex') return 'openai';
+  return null;
+}
+
+const activeProjectUsageProviders = computed<string[]>(() => {
+  const provs = new Set<string>();
+  for (const s of sessions.value) {
+    const prov = runtimeToUsageProviderKey(s.runtime);
+    if (prov) provs.add(prov);
+  }
+  return Array.from(provs);
+});
+
 const activeProjectIntegrationIds = computed<string[]>(() => {
   const ids = new Set<string>();
   const defaultByProvider = new Map<string, string>();
@@ -1019,19 +1036,26 @@ const activeProjectIntegrationIds = computed<string[]>(() => {
     }
   }
   for (const s of sessions.value) {
+    const infraPrefix = s.infraId && s.infraId !== 'local-pc' ? s.infraId : null;
     if (s.integrationId) {
       ids.add(s.integrationId);
+      if (infraPrefix && !s.integrationId.includes('::')) {
+        ids.add(`${infraPrefix}::${s.integrationId}`);
+      }
     } else {
-      const rt = s.runtime.toLowerCase();
-      const prov =
-        rt === 'claude'
-          ? 'anthropic'
-          : rt === 'agy' || rt === 'gemini'
-            ? 'gemini'
-            : rt === 'codex'
-              ? 'openai'
-              : null;
-      const fallback = prov ? defaultByProvider.get(prov) : undefined;
+      const prov = runtimeToUsageProviderKey(s.runtime);
+      if (!prov) continue;
+      if (infraPrefix) {
+        const peerMatch = (app.peerIntegrationsByInfra[infraPrefix] ?? []).find(
+          (i) => i.status === 'connected' && formatKind(i.provider) === prov
+        );
+        if (peerMatch) {
+          ids.add(`${infraPrefix}::${peerMatch.id}`);
+          ids.add(peerMatch.id);
+          continue;
+        }
+      }
+      const fallback = defaultByProvider.get(prov);
       if (fallback) ids.add(fallback);
     }
   }
@@ -12103,6 +12127,7 @@ async function quickApproveSessionReview(approvalId: string) {
       <AeUsageLimitsPanel
         compact
         :filter-integration-ids="activeProjectIntegrationIds"
+        :filter-providers="activeProjectUsageProviders"
         :project-scoped="true"
       />
     </aside>

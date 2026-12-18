@@ -4992,7 +4992,7 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
             c.args(["--cd", &crate::interop::windows_to_wsl_path(dir)]);
         }
         let exec_script = format!("{}; exec \"$@\"", crate::interop::WSL_PATH_BOOTSTRAP);
-        c.args(["--", "sh", "-lc", &exec_script, "_"])
+        c.args(["--exec", "sh", "-lc", &exec_script, "_"])
             .arg(&bin_name)
             .args(&cli_args);
         let wslenv = crate::interop::build_wslenv_for_wsl_child(&effective_env);

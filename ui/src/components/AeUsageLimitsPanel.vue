@@ -9,6 +9,7 @@ import {
 } from '@/types/protocol';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import {
+  filterProjectUsageSubscriptions,
   filterUsedApiSpendSegments,
   formatUsageWindowTag,
   isUsageBarActive,
@@ -20,6 +21,8 @@ const props = withDefaults(
     showEmptyCta?: boolean;
     /** Restrict displayed subscriptions to these integration IDs (active project's accounts). */
     filterIntegrationIds?: string[];
+    /** Provider keys active in the project (matches remote/host-native sessions cleanly). */
+    filterProviders?: string[];
     /** True when scoped to the current project's active sessions. */
     projectScoped?: boolean;
   }>(),
@@ -34,12 +37,13 @@ const app = useAppStore();
 
 const summary = computed(() => app.usageSummary);
 const allSubscriptions = computed(() => summary.value?.subscriptions ?? []);
-const subscriptions = computed(() => {
-  if (!props.projectScoped) return allSubscriptions.value;
-  const allowed = new Set(props.filterIntegrationIds ?? []);
-  if (allowed.size === 0) return [];
-  return allSubscriptions.value.filter((s) => allowed.has(s.integration_id));
-});
+const subscriptions = computed(() =>
+  filterProjectUsageSubscriptions(allSubscriptions.value, {
+    projectScoped: props.projectScoped,
+    filterIntegrationIds: props.filterIntegrationIds,
+    filterProviders: props.filterProviders,
+  })
+);
 const apiCostBar = computed(() => summary.value?.api_cost_bar ?? null);
 const apiSegments = computed<ApiSpendSegment[]>(() =>
   filterUsedApiSpendSegments(apiCostBar.value?.segments ?? [])

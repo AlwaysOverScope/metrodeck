@@ -1765,82 +1765,272 @@ pub async fn federated_list_integrations(state: &AppState) -> Vec<Value> {
         .collect()
 }
 
+fn normalize_usage_account_label(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip redundant parenthetical org suffix like "alex@example.com (alex@example.com's Organization)"
+    if let Some((before_paren, _)) = trimmed.split_once('(') {
+        let candidate = before_paren.trim();
+        if candidate.contains('@') && !candidate.contains(' ') {
+            return Some(candidate.to_ascii_lowercase());
+        }
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn subscription_richness_score(sub: &metrodeck_protocol::IntegrationUsageSummary) -> (u8, usize, u8, chrono::DateTime<chrono::Utc>) {
+    let has_active_pct = u8::from(
+        sub.windows.iter().any(|w| w.used_pct >= 0.5)
+            || sub.session_window.as_ref().is_some_and(|w| w.used_pct >= 0.5)
+            || sub.weekly_window.as_ref().is_some_and(|w| w.used_pct >= 0.5),
+    );
+    let win_count = if !sub.windows.is_empty() {
+        sub.windows.len()
+    } else {
+        usize::from(sub.session_window.is_some()) + usize::from(sub.weekly_window.is_some())
+    };
+    let has_plan = u8::from(sub.plan_label.as_deref().is_some_and(|p| !p.trim().is_empty()));
+    (has_active_pct, win_count, has_plan, sub.last_updated_at)
+}
+
+fn strip_peer_suffix(name: &str, peer_name: &str) -> String {
+    let suffix = format!(" ({peer_name})");
+    name.strip_suffix(&suffix).unwrap_or(name).trim().to_string()
+}
+
+pub(crate) fn merge_peer_usage_summaries(
+    mut local: metrodeck_protocol::UsageSummaryResponse,
+    peer_summaries: Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)>,
+) -> metrodeck_protocol::UsageSummaryResponse {
+    let mut existing_sub_keys: Vec<(
+        metrodeck_protocol::AiProviderKind,
+        Option<String>,
+        bool, // true if sourced from a remote peer only so far
+        String, // original peer name if remote-only
+    )> = local
+        .subscriptions
+        .iter()
+        .map(|s| {
+            (
+                s.provider.clone(),
+                normalize_usage_account_label(s.account_label.as_deref()),
+                false,
+                String::new(),
+            )
+        })
+        .collect();
+
+    for (peer_id, peer_name, remote) in peer_summaries {
+        for mut sub in remote.subscriptions {
+            let norm_account = normalize_usage_account_label(sub.account_label.as_deref());
+            let dup_idx = existing_sub_keys.iter().position(|(prov, acc, _, _)| {
+                *prov == sub.provider && acc.is_some() && *acc == norm_account
+            });
+            if let Some(idx) = dup_idx {
+                let current_score = subscription_richness_score(&local.subscriptions[idx]);
+                let remote_score = subscription_richness_score(&sub);
+                let existing_id = local.subscriptions[idx].integration_id.clone();
+                let existing_name = local.subscriptions[idx].name.clone();
+                let existing_plan = local.subscriptions[idx].plan_label.clone();
+                let existing_account = local.subscriptions[idx].account_label.clone();
+                let was_remote_only = existing_sub_keys[idx].2;
+                let prev_peer_name = existing_sub_keys[idx].3.clone();
+
+                if remote_score > current_score {
+                    sub.integration_id = existing_id;
+                    if sub.plan_label.is_none() {
+                        sub.plan_label = existing_plan;
+                    }
+                    if sub.account_label.is_none() {
+                        sub.account_label = existing_account;
+                    }
+                    sub.name = if was_remote_only && prev_peer_name != peer_name {
+                        strip_peer_suffix(&existing_name, &prev_peer_name)
+                    } else {
+                        existing_name
+                    };
+                    local.subscriptions[idx] = sub;
+                } else if was_remote_only && prev_peer_name != peer_name {
+                    // Collapsed across multiple peers -> drop the single-peer "(homelab)" suffix
+                    local.subscriptions[idx].name =
+                        strip_peer_suffix(&existing_name, &prev_peer_name);
+                }
+                existing_sub_keys[idx].2 = false;
+            } else {
+                sub.integration_id = format!("{}::{}", peer_id, sub.integration_id);
+                if !peer_name.is_empty() && !sub.name.contains(&peer_name) {
+                    sub.name = format!("{} ({})", sub.name, peer_name);
+                }
+                existing_sub_keys.push((
+                    sub.provider.clone(),
+                    norm_account,
+                    true,
+                    peer_name.clone(),
+                ));
+                local.subscriptions.push(sub);
+            }
+        }
+
+        let mut added_api_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for mut api_int in remote.api_integrations {
+            let norm_account = normalize_usage_account_label(api_int.account_label.as_deref());
+            let dup_idx = local.api_integrations.iter().position(|existing| {
+                existing.provider == api_int.provider
+                    && norm_account.is_some()
+                    && normalize_usage_account_label(existing.account_label.as_deref())
+                        == norm_account
+            });
+            if let Some(idx) = dup_idx {
+                // Same billed API account across machines — keep the higher reported period totals
+                // rather than double-counting identical org spend.
+                let ex = &mut local.api_integrations[idx];
+                if api_int.period_spend_usd > ex.period_spend_usd {
+                    let delta_usd = api_int.period_spend_usd - ex.period_spend_usd;
+                    ex.period_spend_usd = api_int.period_spend_usd;
+                    ex.input_tokens = ex.input_tokens.max(api_int.input_tokens);
+                    ex.output_tokens = ex.output_tokens.max(api_int.output_tokens);
+                    ex.request_count = ex.request_count.max(api_int.request_count);
+                    let pkey = ex.provider.as_str().to_string();
+                    if let Some(seg) = local
+                        .api_cost_bar
+                        .segments
+                        .iter_mut()
+                        .find(|s| s.provider_key == pkey)
+                    {
+                        seg.spend_usd = ((seg.spend_usd + delta_usd) * 10_000.0).round() / 10_000.0;
+                    }
+                }
+            } else {
+                let raw_id = api_int.integration_id.clone();
+                added_api_ids.insert(raw_id);
+                api_int.integration_id = format!("{}::{}", peer_id, api_int.integration_id);
+                if !peer_name.is_empty() && !api_int.name.contains(&peer_name) {
+                    api_int.name = format!("{} ({})", api_int.name, peer_name);
+                }
+                local.api_integrations.push(api_int);
+            }
+        }
+
+        // Merge distinct remote API spend segments into the unified API cost bar.
+        for seg in remote.api_cost_bar.segments {
+            let seg_matches_added = seg.integration_ids.is_empty()
+                || seg.integration_ids.iter().any(|id| added_api_ids.contains(id));
+            if !seg_matches_added || seg.spend_usd <= 0.0 {
+                continue;
+            }
+            if let Some(existing) = local
+                .api_cost_bar
+                .segments
+                .iter_mut()
+                .find(|s| s.provider_key == seg.provider_key)
+            {
+                existing.spend_usd =
+                    ((existing.spend_usd + seg.spend_usd) * 10_000.0).round() / 10_000.0;
+                existing.input_tokens = existing.input_tokens.saturating_add(seg.input_tokens);
+                existing.output_tokens = existing.output_tokens.saturating_add(seg.output_tokens);
+                existing.request_count = existing.request_count.saturating_add(seg.request_count);
+                for id in seg.integration_ids {
+                    let prefixed = format!("{peer_id}::{id}");
+                    if !existing.integration_ids.contains(&prefixed) {
+                        existing.integration_ids.push(prefixed);
+                    }
+                }
+            } else {
+                let mut merged_seg = seg;
+                merged_seg.integration_ids = merged_seg
+                    .integration_ids
+                    .into_iter()
+                    .map(|id| format!("{peer_id}::{id}"))
+                    .collect();
+                local.api_cost_bar.segments.push(merged_seg);
+            }
+        }
+    }
+
+    // Recompute unified API cost bar totals and percentage shares cleanly.
+    let seg_total: f64 = local
+        .api_cost_bar
+        .segments
+        .iter()
+        .map(|s| s.spend_usd.max(0.0))
+        .sum();
+    let total_spend = ((seg_total.max(local.api_cost_bar.total_spend_usd)) * 10_000.0).round() / 10_000.0;
+    local.api_cost_bar.total_spend_usd = total_spend;
+    let budget = local.api_cost_bar.budget_usd.max(0.0);
+    local.api_cost_bar.remaining_budget_usd = if budget > 0.0 {
+        ((budget - total_spend).max(0.0) * 10_000.0).round() / 10_000.0
+    } else {
+        0.0
+    };
+    local.api_cost_bar.budget_used_pct = if budget > 0.0 {
+        ((total_spend / budget) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    for seg in &mut local.api_cost_bar.segments {
+        seg.share_of_spend_pct = if total_spend > 0.0 {
+            ((seg.spend_usd / total_spend) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        seg.share_of_budget_pct = if budget > 0.0 {
+            ((seg.spend_usd / budget) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+    }
+
+    local
+}
+
 /// Merge remote peer subscription quotas & API usage summaries into the local `UsageSummaryResponse`
 /// so a desktop or client-only mobile core automatically displays quotas from Homelab and all other
-/// compute nodes on the user's account.
+/// compute nodes on the user's account, collapsing identical provider + account rows cleanly.
 pub async fn federated_merge_usage_summary(
     state: &AppState,
-    mut local: metrodeck_protocol::UsageSummaryResponse,
+    local: metrodeck_protocol::UsageSummaryResponse,
+    force_refresh: bool,
 ) -> metrodeck_protocol::UsageSummaryResponse {
     let peers = discover_peer_daemons(state).await;
     if peers.is_empty() {
         return local;
     }
+    let timeout_ms = if force_refresh { 6000 } else { 4500 };
     let futs = peers.into_iter().map(|peer| {
         let st = state.clone();
         async move {
-            let res = tokio::time::timeout(
-                Duration::from_millis(2500),
-                proxy_peer_get(&st, &peer, "/api/v1/usage/summary?local_only=true"),
-            )
-            .await;
+            let res = if force_refresh {
+                tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    proxy_peer_post(&st, &peer, "/api/v1/usage/refresh?local_only=true", None),
+                )
+                .await
+            } else {
+                tokio::time::timeout(
+                    Duration::from_millis(timeout_ms),
+                    proxy_peer_get(&st, &peer, "/api/v1/usage/summary?local_only=true"),
+                )
+                .await
+            };
             let Ok(Ok(body)) = res else {
                 return None;
             };
             let parsed = serde_json::from_value::<metrodeck_protocol::UsageSummaryResponse>(body).ok()?;
-            Some((peer, parsed))
+            Some((peer.infra_id, peer.infra_name, parsed))
         }
     });
 
-    let peer_summaries: Vec<(PeerDaemon, metrodeck_protocol::UsageSummaryResponse)> =
+    let peer_summaries: Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)> =
         futures_util::future::join_all(futs)
             .await
             .into_iter()
             .flatten()
             .collect();
 
-    for (peer, remote) in peer_summaries {
-        for mut sub in remote.subscriptions {
-            let dup_idx = local.subscriptions.iter().position(|existing| {
-                existing.provider == sub.provider
-                    && existing.account_label.as_deref().map(str::to_ascii_lowercase)
-                        == sub.account_label.as_deref().map(str::to_ascii_lowercase)
-                    && existing.account_label.is_some()
-            });
-            if let Some(idx) = dup_idx {
-                // Prefer the side that actually has live quota windows populated.
-                if local.subscriptions[idx].windows.is_empty() && !sub.windows.is_empty() {
-                    local.subscriptions[idx] = sub;
-                }
-            } else {
-                sub.integration_id = format!("{}::{}", peer.infra_id, sub.integration_id);
-                if !sub.name.contains(&peer.infra_name) {
-                    sub.name = format!("{} ({})", sub.name, peer.infra_name);
-                }
-                local.subscriptions.push(sub);
-            }
-        }
-        for mut api_int in remote.api_integrations {
-            let exists = local.api_integrations.iter().any(|existing| {
-                existing.provider == api_int.provider
-                    && existing.account_label.as_deref() == api_int.account_label.as_deref()
-                    && existing.account_label.is_some()
-            });
-            if !exists {
-                api_int.integration_id = format!("{}::{}", peer.infra_id, api_int.integration_id);
-                if !api_int.name.contains(&peer.infra_name) {
-                    api_int.name = format!("{} ({})", api_int.name, peer.infra_name);
-                }
-                local.api_cost_bar.total_spend_usd =
-                    ((local.api_cost_bar.total_spend_usd + api_int.period_spend_usd) * 10_000.0)
-                        .round()
-                        / 10_000.0;
-                local.api_integrations.push(api_int);
-            }
-        }
-    }
-
-    local
+    merge_peer_usage_summaries(local, peer_summaries)
 }
 
 #[cfg(test)]
@@ -2164,5 +2354,148 @@ mod tests {
             let mut cache = federated_agents_cache().lock().unwrap_or_else(|e| e.into_inner());
             assert!(cache.remove(&infra).unwrap().1.is_empty());
         }
+    }
+
+    #[test]
+    fn merge_peer_usage_summaries_collapses_same_account_and_merges_remote_spend() {
+        use metrodeck_protocol::{
+            AiProviderKind, ApiCostBarSummary, ApiSpendSegment, BillingMode, IntegrationStatus,
+            IntegrationUsageSummary, UsageLimitWindow, UsageSummaryResponse,
+        };
+        let now = chrono::Utc::now();
+        let make_sub = |id: &str, name: &str, provider: AiProviderKind, account: Option<&str>, pct: f64| {
+            let win = UsageLimitWindow {
+                label: "5h".into(),
+                window_minutes: 300,
+                used_pct: pct,
+                remaining_pct: (100.0 - pct).max(0.0),
+                used_tokens: 0,
+                limit_tokens: None,
+                used_requests: 0,
+                resets_at: None,
+                source: "live_api".into(),
+            };
+            IntegrationUsageSummary {
+                integration_id: id.into(),
+                name: name.into(),
+                provider,
+                account_label: account.map(String::from),
+                status: IntegrationStatus::Connected,
+                billing_mode: BillingMode::Subscription,
+                plan_label: Some("Max 20x".into()),
+                session_window: Some(win.clone()),
+                weekly_window: None,
+                windows: if pct > 0.0 { vec![win] } else { vec![] },
+                period_spend_usd: 0.0,
+                period_budget_usd: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                request_count: 0,
+                last_updated_at: now,
+            }
+        };
+
+        let local = UsageSummaryResponse {
+            generated_at: now,
+            subscriptions: vec![make_sub(
+                "int_claude_local",
+                "Claude Code",
+                AiProviderKind::Anthropic,
+                Some("alex@example.com (alex@example.com's Organization)"),
+                0.0,
+            )],
+            api_integrations: vec![],
+            api_cost_bar: ApiCostBarSummary {
+                period_label: "Dec 2026".into(),
+                period_start: now,
+                total_spend_usd: 0.0,
+                budget_usd: 100.0,
+                remaining_budget_usd: 100.0,
+                budget_used_pct: 0.0,
+                segments: vec![],
+            },
+        };
+
+        let remote_homelab = UsageSummaryResponse {
+            generated_at: now,
+            subscriptions: vec![
+                // Same Anthropic account (normalized without org suffix), fresher live 34% quota
+                make_sub(
+                    "int_claude_hl",
+                    "Claude Code",
+                    AiProviderKind::Anthropic,
+                    Some("alex@example.com"),
+                    34.0,
+                ),
+                // Distinct Gemini account only on homelab
+                make_sub(
+                    "int_agy_hl",
+                    "Gemini AGY",
+                    AiProviderKind::Gemini,
+                    Some("alex@gmail.com"),
+                    18.0,
+                ),
+            ],
+            api_integrations: vec![IntegrationUsageSummary {
+                integration_id: "int_openai_api".into(),
+                name: "OpenAI API".into(),
+                provider: AiProviderKind::OpenAi,
+                account_label: Some("org-prod".into()),
+                status: IntegrationStatus::Connected,
+                billing_mode: BillingMode::ApiKey,
+                plan_label: None,
+                session_window: None,
+                weekly_window: None,
+                windows: vec![],
+                period_spend_usd: 4.5,
+                period_budget_usd: None,
+                input_tokens: 10_000,
+                output_tokens: 2_000,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                request_count: 12,
+                last_updated_at: now,
+            }],
+            api_cost_bar: ApiCostBarSummary {
+                period_label: "Dec 2026".into(),
+                period_start: now,
+                total_spend_usd: 4.5,
+                budget_usd: 100.0,
+                remaining_budget_usd: 95.5,
+                budget_used_pct: 4.5,
+                segments: vec![ApiSpendSegment {
+                    provider: AiProviderKind::OpenAi,
+                    provider_key: "openai".into(),
+                    label: "OpenAI".into(),
+                    color: "#10A37F".into(),
+                    spend_usd: 4.5,
+                    share_of_spend_pct: 100.0,
+                    share_of_budget_pct: 4.5,
+                    input_tokens: 10_000,
+                    output_tokens: 2_000,
+                    request_count: 12,
+                    integration_ids: vec!["int_openai_api".into()],
+                }],
+            },
+        };
+
+        let merged = merge_peer_usage_summaries(
+            local,
+            vec![("host-homelab".into(), "homelab".into(), remote_homelab)],
+        );
+
+        // Claude collapsed into 1 row with homelab's richer 34% window; Gemini added for homelab.
+        assert_eq!(merged.subscriptions.len(), 2);
+        assert_eq!(merged.subscriptions[0].integration_id, "int_claude_local");
+        assert_eq!(merged.subscriptions[0].windows[0].used_pct, 34.0);
+        assert_eq!(merged.subscriptions[1].integration_id, "host-homelab::int_agy_hl");
+        assert_eq!(merged.subscriptions[1].windows[0].used_pct, 18.0);
+        // Remote API cost bar segment merged cleanly
+        assert_eq!(merged.api_cost_bar.total_spend_usd, 4.5);
+        assert_eq!(merged.api_cost_bar.segments.len(), 1);
+        assert_eq!(merged.api_cost_bar.segments[0].provider_key, "openai");
+        assert_eq!(merged.api_cost_bar.segments[0].spend_usd, 4.5);
     }
 }

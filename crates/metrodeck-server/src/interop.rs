@@ -306,7 +306,7 @@ pub fn attach_windows_git_credential_bridge(
         ("GIT_CONFIG_KEY_1", "credential.helper".into()),
         (
             "GIT_CONFIG_VALUE_1",
-            format!("!wsl.exe -d {distro} -- {helper_str}"),
+            format!("!wsl.exe -d {distro} --exec {helper_str}"),
         ),
         ("GIT_CONFIG_KEY_2", "safe.directory".into()),
         ("GIT_CONFIG_VALUE_2", "*".into()),
@@ -355,7 +355,7 @@ fn which_in_path(bin: &str) -> Option<PathBuf> {
 
 /// Rich PATH bootstrap used when invoking WSL commands from Windows so version-managed CLIs
 /// (`nvm`, `fnm`, `volta`, `bun`, `cargo`, `~/.local/bin`, `~/.npm-global/bin`) are always found.
-pub const WSL_PATH_BOOTSTRAP: &str = r#"for d in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin" "$HOME/.volta/bin" "$HOME/.local/share/fnm/aliases/default/bin" "$HOME/.asdf/shims" "$HOME/.local/share/mise/shims" /usr/local/bin /usr/bin /bin; do [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac; done; if [ -d "$HOME/.nvm/versions/node" ]; then nvm_latest=$(ls -1d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | sort -V | tail -n 1); [ -n "$nvm_latest" ] && case ":$PATH:" in *":$nvm_latest:"*) ;; *) PATH="$nvm_latest:$PATH" ;; esac; fi; export PATH"#;
+pub const WSL_PATH_BOOTSTRAP: &str = r#"for d in "$HOME/.gemini/antigravity-cli/bin" "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin" "$HOME/.volta/bin" "$HOME/.local/share/fnm/aliases/default/bin" "$HOME/.local/share/pnpm" "$HOME/.asdf/shims" "$HOME/.local/share/mise/shims" "$HOME/bin" /usr/local/bin /usr/bin /bin; do [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac; done; if [ -d "$HOME/.nvm/versions/node" ]; then nvm_latest=$(ls -1d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | sort -V | tail -n 1); [ -n "$nvm_latest" ] && case ":$PATH:" in *":$nvm_latest:"*) ;; *) PATH="$nvm_latest:$PATH" ;; esac; fi; export PATH"#;
 
 /// Resolve `wsl.exe` reliably on both native Windows (`C:\Windows\System32\wsl.exe`) and WSL.
 pub fn resolve_wsl_exe() -> Option<PathBuf> {
@@ -683,7 +683,7 @@ pub fn write_windows_mcp_config_from_wsl(
         "mcpServers": {
             "metrodeck": {
                 "command": "wsl.exe",
-                "args": ["-d", distro, "--", daemon_exe_posix, "--mcp"],
+                "args": ["-d", distro, "--exec", daemon_exe_posix, "--mcp"],
                 "env": env_obj,
             }
         }
@@ -775,7 +775,7 @@ fn probe_wsl_clis_and_auth_from_windows(
         if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
             cmd.args(["-d", d]);
         }
-        cmd.args(["--", "sh", "-lc", &script]).stdin(Stdio::null());
+        cmd.args(["--exec", "sh", "-lc", &script]).stdin(Stdio::null());
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);

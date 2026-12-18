@@ -82,7 +82,7 @@ pub fn tmux_command_for(target: SessionExecutionTarget, distro: Option<&str>) ->
         if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
             cmd.args(["-d", d]);
         }
-        cmd.args(["--", "tmux"]);
+        cmd.args(["--exec", "tmux"]);
         cmd
     } else {
         Command::new("tmux")
@@ -107,7 +107,7 @@ fn tmux_pty_attach_command(
             c.arg("-d");
             c.arg(d);
         }
-        c.arg("--");
+        c.arg("--exec");
         c.arg("tmux");
         c
     } else {
