@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.3.7] - 2026-12-17
+
+### Fixes
+
+- **windows, wsl**: Switched all Windows → WSL `wsl.exe` invocations (CLI & auth probing, ACP sessions, tmux sessions, headless runs, OAuth fallback login, and MCP/Git bridges) from `--` to `--exec` so `wsl.exe` no longer passes arguments through an intermediate shell that stripped `$HOME`/`$@` variables and caused WSL CLIs to report `"Not in WSL"`, and added `~/.gemini/antigravity-cli/bin`, `~/bin`, and `~/.local/share/pnpm` to the WSL PATH bootstrap.
+
 ## [v0.3.6] - 2026-12-17
 
 ### Features
