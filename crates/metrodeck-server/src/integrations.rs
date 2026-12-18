@@ -1268,9 +1268,18 @@ impl IntegrationManager {
                     let wsl_bin_dir = crate::interop::windows_to_wsl_path(&bin_dir.to_string_lossy());
                     let wsl_profile = crate::interop::windows_to_wsl_path(&profile_root.to_string_lossy());
                     let mut exports = vec![
-                        format!("export PATH={}:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH", crate::infra_registry::shell_single_quote(&wsl_bin_dir)),
-                        format!("export BROWSER={}", crate::infra_registry::shell_single_quote(&wsl_hook)),
-                        format!("export GH_BROWSER={}", crate::infra_registry::shell_single_quote(&wsl_hook)),
+                        format!(
+                            "export PATH={}:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH",
+                            crate::infra_registry::shell_single_quote(&wsl_bin_dir)?
+                        ),
+                        format!(
+                            "export BROWSER={}",
+                            crate::infra_registry::shell_single_quote(&wsl_hook)?
+                        ),
+                        format!(
+                            "export GH_BROWSER={}",
+                            crate::infra_registry::shell_single_quote(&wsl_hook)?
+                        ),
                     ];
                     for (k, v) in &iso_env {
                         if matches!(
@@ -1290,19 +1299,19 @@ impl IntegrationManager {
                             let wv = crate::interop::windows_to_wsl_path(v);
                             exports.push(format!(
                                 "export {k}={}",
-                                crate::infra_registry::shell_single_quote(&wv)
+                                crate::infra_registry::shell_single_quote(&wv)?
                             ));
                         }
                     }
                     let quoted_cmd: Vec<String> = cmd_argv
                         .iter()
                         .map(|a| crate::infra_registry::shell_single_quote(a))
-                        .collect();
+                        .collect::<Result<Vec<_>, _>>()?;
                     let full_script = format!(
                         "chmod +x {} 2>/dev/null || true; {}; cd {}; exec {}",
-                        crate::infra_registry::shell_single_quote(&wsl_hook),
+                        crate::infra_registry::shell_single_quote(&wsl_hook)?,
                         exports.join("; "),
-                        crate::infra_registry::shell_single_quote(&wsl_profile),
+                        crate::infra_registry::shell_single_quote(&wsl_profile)?,
                         quoted_cmd.join(" "),
                     );
                     let mut c = CommandBuilder::new("wsl.exe");
