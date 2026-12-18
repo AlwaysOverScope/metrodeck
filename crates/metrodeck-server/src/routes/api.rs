@@ -2418,11 +2418,26 @@ pub async fn get_agent_background(
         return Ok(Json(res));
     }
     let activity = crate::tmux::collect_agent_background_activity(&state, &id).await;
-    if activity.active_count == 0 {
-        if let Ok(spec) = state.store.get_agent_session(&id) {
-            if spec.status == EntityStatus::WaitingOnSubagents {
-                let _ = crate::engine::reconcile_working_status_from_tmux(&state, &spec).await;
-            }
+    if let Ok(spec) = state.store.get_agent_session(&id) {
+        if activity.active_count == 0 && spec.status == EntityStatus::WaitingOnSubagents {
+            let _ = crate::engine::reconcile_working_status_from_tmux(&state, &spec).await;
+        } else if activity.active_count > 0 && spec.status == EntityStatus::Idle {
+            let _ = state
+                .store
+                .update_agent_session_status(&id, EntityStatus::WaitingOnSubagents);
+            let _ = state
+                .store
+                .update_entity_status(&id, EntityStatus::WaitingOnSubagents);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(id.clone()),
+                spec.project_id.clone(),
+                json!({
+                    "status": EntityStatus::WaitingOnSubagents,
+                    "background_active_count": activity.active_count,
+                }),
+            );
+            crate::engine::arm_bg_completion_watcher(state.clone(), id.clone());
         }
     }
     Ok(Json(serde_json::to_value(activity).unwrap_or(Value::Null)))
