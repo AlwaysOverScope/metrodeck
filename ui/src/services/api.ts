@@ -246,11 +246,15 @@ export class AeApiClient {
   }
 
   async health(): Promise<HealthResponse> {
-    return this.request<HealthResponse>('/health', undefined, 8_000);
+    return this.request<HealthResponse>('/health', undefined, 6_000);
   }
 
-  async overview(): Promise<DashboardOverview> {
-    return this.request<DashboardOverview>('/api/v1/dashboard/overview');
+  async overview(signal?: AbortSignal): Promise<DashboardOverview> {
+    return this.request<DashboardOverview>(
+      '/api/v1/dashboard/overview',
+      signal ? { signal } : undefined,
+      6_000
+    );
   }
 
   async sync(req: SyncRequest, signal?: AbortSignal): Promise<SyncResponse> {
@@ -272,8 +276,12 @@ export class AeApiClient {
     return data.entities ?? [];
   }
 
-  async listProjects(): Promise<Project[]> {
-    const data = await this.request<{ projects: Project[] }>('/api/v1/projects');
+  async listProjects(signal?: AbortSignal): Promise<Project[]> {
+    const data = await this.request<{ projects: Project[] }>(
+      '/api/v1/projects',
+      signal ? { signal } : undefined,
+      6_000
+    );
     return data.projects ?? [];
   }
 
@@ -321,18 +329,26 @@ export class AeApiClient {
 
   async listTasks(projectId?: string): Promise<TaskItem[]> {
     const q = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
-    const data = await this.request<{ tasks: TaskItem[] }>(`/api/v1/tasks${q}`);
+    const data = await this.request<{ tasks: TaskItem[] }>(`/api/v1/tasks${q}`, undefined, 10_000);
     return data.tasks ?? [];
   }
 
-  async listAgents(): Promise<AgentSessionSpec[]> {
-    const data = await this.request<{ agents: AgentSessionSpec[] }>('/api/v1/agents');
+  async listAgents(signal?: AbortSignal): Promise<AgentSessionSpec[]> {
+    const data = await this.request<{ agents: AgentSessionSpec[] }>(
+      '/api/v1/agents',
+      signal ? { signal } : undefined,
+      6_000
+    );
     return data.agents ?? [];
   }
 
-  async listApprovals(pendingOnly = false): Promise<ApprovalItem[]> {
+  async listApprovals(pendingOnly = false, signal?: AbortSignal): Promise<ApprovalItem[]> {
     const q = pendingOnly ? '?pending_only=true' : '';
-    const data = await this.request<{ approvals: ApprovalItem[] }>(`/api/v1/approvals${q}`);
+    const data = await this.request<{ approvals: ApprovalItem[] }>(
+      `/api/v1/approvals${q}`,
+      signal ? { signal } : undefined,
+      6_000
+    );
     return data.approvals ?? [];
   }
 
@@ -487,7 +503,7 @@ export class AeApiClient {
     items: Array<{ id: string; agent_id: string; prompt: string; source: string; created_at: string }>;
     count: number;
   }> {
-    return this.request(`/api/v1/agents/${encodeURIComponent(id)}/queue`);
+    return this.request(`/api/v1/agents/${encodeURIComponent(id)}/queue`, undefined, 6_000);
   }
 
   async sendQueuedPromptNow(
@@ -576,7 +592,7 @@ export class AeApiClient {
   async getAgentBackground(
     agentId: string
   ): Promise<{ ok?: boolean } & AgentBackgroundActivity> {
-    return this.request(`/api/v1/agents/${encodeURIComponent(agentId)}/background`);
+    return this.request(`/api/v1/agents/${encodeURIComponent(agentId)}/background`, undefined, 10_000);
   }
 
   async respondAgentApproval(
@@ -643,7 +659,8 @@ export class AeApiClient {
     const suffix = qs ? `?${qs}` : '';
     return this.request<AgentTranscriptResponse>(
       `/api/v1/agents/${encodeURIComponent(id)}/transcript${suffix}`,
-      opts?.signal ? { signal: opts.signal } : undefined
+      opts?.signal ? { signal: opts.signal } : undefined,
+      10_000
     );
   }
 
@@ -702,8 +719,12 @@ export class AeApiClient {
     });
   }
 
-  async listClawtreeSessions(): Promise<ClawtreeSession[]> {
-    const data = await this.request<{ sessions: ClawtreeSession[] }>('/api/v1/clawtree/sessions');
+  async listClawtreeSessions(signal?: AbortSignal): Promise<ClawtreeSession[]> {
+    const data = await this.request<{ sessions: ClawtreeSession[] }>(
+      '/api/v1/clawtree/sessions',
+      signal ? { signal } : undefined,
+      6_000
+    );
     return data.sessions ?? [];
   }
 
@@ -737,7 +758,7 @@ export class AeApiClient {
         infra_name: string;
         integrations: ProviderIntegration[];
       }>;
-    }>('/api/v1/integrations');
+    }>('/api/v1/integrations', undefined, 10_000);
   }
 
   async upsertIntegration(
@@ -1358,13 +1379,17 @@ export class AeApiClient {
   // --------------------------------------------------------------------------
 
   async getUsageSummary(): Promise<UsageSummaryResponse> {
-    return this.request<UsageSummaryResponse>('/api/v1/usage/summary');
+    return this.request<UsageSummaryResponse>('/api/v1/usage/summary', undefined, 10_000);
   }
 
   async refreshUsageSummary(): Promise<UsageSummaryResponse> {
-    return this.request<UsageSummaryResponse>('/api/v1/usage/refresh', {
-      method: 'POST',
-    });
+    return this.request<UsageSummaryResponse>(
+      '/api/v1/usage/refresh',
+      {
+        method: 'POST',
+      },
+      10_000
+    );
   }
 
   async recordUsage(
@@ -1615,7 +1640,7 @@ export class AeApiClient {
   // --------------------------------------------------------------------------
 
   async getLocalInfra(): Promise<LocalInfraStatusResponse> {
-    return this.request<LocalInfraStatusResponse>('/api/v1/local-infra');
+    return this.request<LocalInfraStatusResponse>('/api/v1/local-infra', undefined, 6_000);
   }
 
   async updateLocalInfra(req: UpdateLocalInfraRequest): Promise<LocalInfraStatusResponse> {
@@ -1665,7 +1690,7 @@ export class AeApiClient {
     );
   }
 
-  async listManagedInfrasDetailed(): Promise<{
+  async listManagedInfrasDetailed(signal?: AbortSignal): Promise<{
     infras: ManagedInfraSpec[];
     resolved_endpoints: Record<
       string,
@@ -1678,7 +1703,7 @@ export class AeApiClient {
         string,
         { url: string; kind: 'tailscale' | 'netbird' | 'lan' | 'public' | 'localhost'; online: boolean }
       >;
-    }>('/api/v1/infras');
+    }>('/api/v1/infras', signal ? { signal } : undefined, 6_000);
     return {
       infras: data.infras ?? [],
       resolved_endpoints: data.resolved_endpoints ?? {},
@@ -1928,7 +1953,7 @@ export class AeApiClient {
   }
 
   async getStorageStatus(): Promise<StorageStatusResponse> {
-    return this.request<StorageStatusResponse>('/api/v1/storage/status');
+    return this.request<StorageStatusResponse>('/api/v1/storage/status', undefined, 10_000);
   }
 
   async migrateStorage(req: MigrateStorageRequest): Promise<{
@@ -2123,7 +2148,7 @@ export class AeApiClient {
   // --------------------------------------------------------------------------
 
   async getAccountProfile(): Promise<AccountProfileResponse> {
-    return this.request<AccountProfileResponse>('/api/v1/account/profile');
+    return this.request<AccountProfileResponse>('/api/v1/account/profile', undefined, 10_000);
   }
 
   async completeOnboarding(

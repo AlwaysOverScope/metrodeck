@@ -553,3 +553,51 @@ test('Subway Proof 5: 401 JWT expiry refreshes token transparently and lower ser
     await chaos.close();
   }
 });
+
+test('Resiliency Proof 6: fastForwardCursor skips boot pagination and onAuthTokenRotated preserves in-flight sync', async () => {
+  installMemoryLocalStorage();
+  const chaos = await startChaosSyncServer();
+  for (let i = 1; i <= 300; i++) {
+    chaos.appendEvent('history.boot', { i });
+  }
+  try {
+    let lastSeq = 0;
+    let currentToken = 'token-v1';
+    let transportMode = 'sse';
+    const engine = new DurableSyncEngineCtor({
+      getServerUrl: () => chaos.url,
+      getAuthToken: () => currentToken,
+      getClientId: () => 'fast-boot-client',
+      isSimulatedOffline: () => false,
+      onStateChange: (_s: string, _r?: number, _e?: string | null, meta?: { transportMode?: string }) => {
+        if (meta?.transportMode) transportMode = meta.transportMode;
+      },
+      onSyncSnapshot: (snap: { lastSeenSeq: number }) => {
+        lastSeq = snap.lastSeenSeq;
+      },
+      onEvents: () => {},
+      onAcks: () => {},
+    });
+    await engine.hydrate();
+    // Simulate refreshAll() returning overview.latest_seq = 300 before syncNow() finishes paginating
+    engine.fastForwardCursor(300);
+    assert.equal(lastSeq, 300);
+
+    engine.start();
+    await waitUntil(() => engine.getState() === 'live_sse', 4000, 'fast-forwarded live_sse');
+    assert.equal(transportMode, 'sse');
+    // Sync requests started from after_seq=300 (never replayed 1..300)
+    assert.ok(
+      chaos.syncRequests.every((r) => r.afterSeq >= 300),
+      `expected sync requests to start at >=300, got ${JSON.stringify(chaos.syncRequests)}`
+    );
+
+    // Rotate token in place: must keep engine live without demoting or dropping state
+    currentToken = 'token-v2';
+    engine.onAuthTokenRotated();
+    await waitUntil(() => engine.getState() === 'live_sse', 4000, 'live_sse after in-place token rotation');
+    engine.stop(true);
+  } finally {
+    await chaos.close();
+  }
+});

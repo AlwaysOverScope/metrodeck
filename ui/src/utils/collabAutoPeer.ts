@@ -1,3 +1,5 @@
+import { raceInfraEndpoints } from '../services/endpointRace.ts';
+
 /**
  * Deterministic Same-Account Collab Hub Election for Standalone Multi-PC Setups.
  *
@@ -347,6 +349,82 @@ export function computeAutoCollabCandidateSignature(opts: {
 }
 
 /**
+ * Early-exit priority race across candidate URLs using a custom `probeDaemonUrl`:
+ * resolves immediately as soon as index 0 responds `true`, or after a short grace window
+ * when a lower-priority URL responds `true`, without waiting on dead 3s timeouts.
+ */
+async function raceProbeDaemonUrls(
+  urls: readonly string[],
+  probeDaemonUrl: (url: string) => Promise<boolean>,
+  graceWindowMs = 120
+): Promise<string | null> {
+  if (urls.length === 0) return null;
+  if (urls.length === 1) {
+    const ok = await probeDaemonUrl(urls[0]).catch(() => false);
+    return ok ? urls[0] : null;
+  }
+  return await new Promise<string | null>((resolve) => {
+    let settled = false;
+    let remaining = urls.length;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    const healthyByIdx = new Map<number, string>();
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      for (let i = 0; i < urls.length; i += 1) {
+        const match = healthyByIdx.get(i);
+        if (match) {
+          resolve(match);
+          return;
+        }
+      }
+      resolve(null);
+    };
+
+    urls.forEach((url, idx) => {
+      void probeDaemonUrl(url)
+        .catch(() => false)
+        .then((ok) => {
+          remaining -= 1;
+          if (ok && !settled) {
+            healthyByIdx.set(idx, url);
+            // Highest-priority URL succeeded — win immediately without waiting on dead URLs
+            if (idx === 0) {
+              finish();
+              return;
+            }
+            if (!graceTimer) {
+              graceTimer = setTimeout(finish, graceWindowMs);
+            }
+          }
+          if (remaining <= 0) {
+            finish();
+          }
+        });
+    });
+  });
+}
+
+function classifyCollabCandidateKind(url: string): 'tailscale' | 'netbird' | 'public' | 'lan' {
+  try {
+    const u = new URL(url);
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (h.endsWith('.netbird.cloud') || h.endsWith('.netbird.selfhosted') || h.includes('.netbird.')) {
+      return 'netbird';
+    }
+    if (h.endsWith('.ts.net') || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) {
+      return 'tailscale';
+    }
+    if (u.protocol === 'https:') return 'public';
+    return 'lan';
+  } catch {
+    return 'lan';
+  }
+}
+
+/**
  * Deterministically elects the collaboration hub for two or more standalone computers signed into
  * the same account.
  */
@@ -354,7 +432,9 @@ export async function electAutoCollabHub(opts: {
   serverUrl: string;
   daemonRelayUrl?: string | null;
   candidates: AutoCollabCandidate[];
-  probeDaemonUrl: (url: string) => Promise<boolean>;
+  probeDaemonUrl?: (url: string) => Promise<boolean>;
+  /** Early-exit candidate URL racer (defaults to `raceInfraEndpoints` with 1500ms timeout). */
+  raceCandidateUrls?: (urls: string[]) => Promise<string | null>;
   /** Core's route ranking; when given it decides the order (see `applyCoreRouteRanking`). */
   rankRoutes?: (urls: string[]) => Promise<RankedRoute[] | null>;
 }): Promise<AutoCollabElectionResult> {
@@ -391,6 +471,23 @@ export async function electAutoCollabHub(opts: {
   }
   const routeLabelFor = (url: string) =>
     ranked.find((r) => normalizeRouteKey(r.url) === normalizeRouteKey(url))?.label;
+
+  const raceUrls = async (urls: string[]): Promise<string | null> => {
+    if (opts.raceCandidateUrls) {
+      return opts.raceCandidateUrls(urls).catch(() => null);
+    }
+    if (opts.probeDaemonUrl) {
+      return raceProbeDaemonUrls(urls, opts.probeDaemonUrl);
+    }
+    const epCands = urls.map((url, idx) => ({
+      kind: classifyCollabCandidateKind(url),
+      url,
+      priority: idx + 1,
+    }));
+    const race = await raceInfraEndpoints(epCands, undefined, 1500, { fastFailover: true });
+    return race.reachable && race.isDaemon ? race.url : null;
+  };
+
   for (const cand of candidates) {
     if (cand.isSelf) {
       return {
@@ -403,24 +500,19 @@ export async function electAutoCollabHub(opts: {
       };
     }
 
-    // Probe candidate URLs in parallel and pick the first healthy daemon endpoint (in priority order)
-    const results = await Promise.all(
-      cand.urls.map(async (url) => ({
-        url,
-        ok: await opts.probeDaemonUrl(url).catch(() => false),
-      }))
-    );
-    const winner = results.find((r) => r.ok);
-    if (winner) {
+    // Early-exit race across candidate URLs (1500ms cap via raceInfraEndpoints) instead of
+    // blocking on Promise.all waiting for dead bridge/offline URLs to time out.
+    const winnerUrl = await raceUrls(cand.urls);
+    if (winnerUrl) {
       return {
         source: 'auto_peer',
-        targetUrl: winner.url,
+        targetUrl: winnerUrl,
         hubLabel: cand.name,
         isRemotePeer: true,
         infraId: cand.infraId,
         authMode: cand.authMode,
         candidateId: cand.id,
-        routeLabel: routeLabelFor(winner.url),
+        routeLabel: routeLabelFor(winnerUrl),
       };
     }
   }

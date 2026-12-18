@@ -3091,7 +3091,7 @@ pub async fn resolve_live_activity_for_tmux(
     let turn_ref = match precomputed_turn {
         Some(t) => Some(t),
         None => {
-            owned_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
+            owned_turn = crate::transcript::runtime_jsonl_turn_state_async(state, spec).await;
             owned_turn.as_ref()
         }
     };
@@ -3133,7 +3133,30 @@ pub async fn resolve_live_activity_for_tmux(
     None
 }
 
+#[derive(Clone)]
+struct CachedLiveReconcile {
+    at: std::time::Instant,
+    input_status: EntityStatus,
+    input_updated_at: chrono::DateTime<Utc>,
+    status: EntityStatus,
+    prompt: Option<metrodeck_protocol::InteractivePromptInfo>,
+    activity: Option<metrodeck_protocol::AgentActivityInfo>,
+}
+
+fn live_reconcile_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedLiveReconcile>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, CachedLiveReconcile>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Reconcile authoritative agent status, interactive prompt, and live descriptive activity.
+///
+/// Reuses the single `tmux capture-pane` output captured during status reconciliation instead of
+/// spawning `capture-pane` twice, and throttles per-agent tmux captures (`900ms` for active
+/// `Working`/`WaitingOnSubagents`, `4500ms` for `Idle`) whenever the stored status/timestamp has
+/// not changed.
 pub async fn reconcile_live_state_from_tmux(
     state: &AppState,
     spec: &AgentSessionSpec,
@@ -3142,28 +3165,69 @@ pub async fn reconcile_live_state_from_tmux(
     Option<metrodeck_protocol::InteractivePromptInfo>,
     Option<metrodeck_protocol::AgentActivityInfo>,
 ) {
-    let (status, prompt) = reconcile_status_and_prompt_from_tmux(state, spec).await;
-    if status != EntityStatus::Working {
-        return (status, prompt, None);
+    let is_acp = spec.transport == metrodeck_protocol::AgentTransport::Acp;
+    let throttle_ttl = if is_acp {
+        None
+    } else {
+        match spec.status {
+            EntityStatus::Working | EntityStatus::WaitingOnSubagents => {
+                Some(std::time::Duration::from_millis(900))
+            }
+            EntityStatus::Idle => Some(std::time::Duration::from_millis(4500)),
+            _ => None,
+        }
+    };
+
+    if let Some(ttl) = throttle_ttl {
+        if let Ok(guard) = live_reconcile_cache().lock() {
+            if let Some(cached) = guard.get(&spec.entity_id) {
+                if cached.input_status == spec.status
+                    && cached.input_updated_at == spec.updated_at
+                    && cached.at.elapsed() < ttl
+                {
+                    return (
+                        cached.status,
+                        cached.prompt.clone(),
+                        cached.activity.clone(),
+                    );
+                }
+            }
+        }
     }
-    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-        let act = state
+
+    let (status, prompt, captured_pane) = reconcile_status_and_prompt_with_pane(state, spec).await;
+    let act = if status != EntityStatus::Working {
+        None
+    } else if is_acp {
+        state
             .acp
             .live_snapshot(&spec.entity_id)
             .await
-            .and_then(|s| s.activity);
-        return (status, prompt, act);
+            .and_then(|s| s.activity)
+    } else {
+        resolve_live_activity_for_tmux(state, spec, captured_pane.as_deref(), None).await
+    };
+
+    if !is_acp {
+        if let Ok(mut guard) = live_reconcile_cache().lock() {
+            if guard.len() > 512 {
+                let cutoff = std::time::Duration::from_secs(60);
+                guard.retain(|_, v| v.at.elapsed() < cutoff);
+            }
+            guard.insert(
+                spec.entity_id.clone(),
+                CachedLiveReconcile {
+                    at: std::time::Instant::now(),
+                    input_status: spec.status,
+                    input_updated_at: spec.updated_at,
+                    status,
+                    prompt: prompt.clone(),
+                    activity: act.clone(),
+                },
+            );
+        }
     }
-    let sess_name =
-        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
-    let pane = crate::tmux::capture_pane_plain_for(
-        &sess_name,
-        spec.execution_target,
-        spec.execution_distro.as_deref(),
-    )
-    .await
-    .ok();
-    let act = resolve_live_activity_for_tmux(state, spec, pane.as_deref(), None).await;
+
     (status, prompt, act)
 }
 
@@ -3171,6 +3235,18 @@ pub async fn reconcile_status_and_prompt_from_tmux(
     state: &AppState,
     spec: &AgentSessionSpec,
 ) -> (EntityStatus, Option<metrodeck_protocol::InteractivePromptInfo>) {
+    let (status, prompt, _) = reconcile_status_and_prompt_with_pane(state, spec).await;
+    (status, prompt)
+}
+
+async fn reconcile_status_and_prompt_with_pane(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+) -> (
+    EntityStatus,
+    Option<metrodeck_protocol::InteractivePromptInfo>,
+    Option<String>,
+) {
     if !matches!(
         spec.status,
         EntityStatus::Idle
@@ -3178,7 +3254,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             | EntityStatus::WaitingOnSubagents
             | EntityStatus::NeedsInput
     ) {
-        return (spec.status, None);
+        return (spec.status, None, None);
     }
 
     let age_secs = Utc::now().signed_duration_since(spec.updated_at).num_seconds();
@@ -3198,7 +3274,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 && spec.status.is_mid_turn()
                 && live_status == EntityStatus::Idle;
             if settling {
-                return (spec.status, snap.interactive_prompt);
+                return (spec.status, snap.interactive_prompt, None);
             }
 
             // An ACP turn ending is not the same as the work being over: Claude Code returns
@@ -3238,9 +3314,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                         }),
                     );
                 }
-                return (next_status, None);
+                return (next_status, None, None);
             }
-            return (live_status, snap.interactive_prompt);
+            return (live_status, snap.interactive_prompt, None);
         }
         // No live ACP child owns this agent (e.g. the daemon restarted, or the session was
         // closed mid-turn): a lingering busy status is stale and must not strand prompts.
@@ -3267,9 +3343,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     "reason": "acp_session_closed",
                 }),
             );
-            return (EntityStatus::Idle, None);
+            return (EntityStatus::Idle, None, None);
         }
-        return (spec.status, None);
+        return (spec.status, None, None);
     }
 
     // Handle `Idle`: if the live tmux pane is actually actively working (e.g. after a daemon
@@ -3286,7 +3362,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         )
         .await
         else {
-            return (EntityStatus::Idle, None);
+            return (EntityStatus::Idle, None, None);
         };
 
         if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
@@ -3302,7 +3378,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 spec.project_id.clone(),
                 json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
             );
-            return (EntityStatus::NeedsInput, Some(prompt_info));
+            return (EntityStatus::NeedsInput, Some(prompt_info), Some(pane));
         }
 
         if pane_looks_busy(&pane) {
@@ -3318,13 +3394,13 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 spec.project_id.clone(),
                 json!({ "status": EntityStatus::Working, "reconciled_from_tmux": true }),
             );
-            return (EntityStatus::Working, None);
+            return (EntityStatus::Working, None, Some(pane));
         }
 
         // Also check structured AGY/Claude JSONL turn state: if the session is actively awaiting
         // a tool result or streaming a step written within the last 25s, promote back to Working
         // even if tmux was mid-redraw or showing a tall steps checklist.
-        if let Some(ct) = crate::transcript::runtime_jsonl_turn_state(state, spec) {
+        if let Some(ct) = crate::transcript::runtime_jsonl_turn_state_async(state, spec).await {
             if ct.awaiting_tool_result && ct.mtime_age_ms < 25_000 {
                 let _ = state
                     .store
@@ -3338,7 +3414,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     spec.project_id.clone(),
                     json!({ "status": EntityStatus::Working, "reconciled_from_jsonl": true }),
                 );
-                return (EntityStatus::Working, None);
+                return (EntityStatus::Working, None, Some(pane));
             }
         }
 
@@ -3363,11 +3439,11 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                         "background_active_count": bg_total,
                     }),
                 );
-                return (EntityStatus::WaitingOnSubagents, None);
+                return (EntityStatus::WaitingOnSubagents, None, Some(pane));
             }
         }
 
-        return (EntityStatus::Idle, None);
+        return (EntityStatus::Idle, None, Some(pane));
     }
 
     // Handle `NeedsInput`: verify whether an MCP ask_user/access_request is still pending OR
@@ -3376,7 +3452,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
     // to `Working` (if busy) or `Idle` and notify clients to clear stale permission cards!
     if spec.status == EntityStatus::NeedsInput {
         if has_pending_agent_question_or_access(state, &spec.entity_id) {
-            return (EntityStatus::NeedsInput, None);
+            return (EntityStatus::NeedsInput, None, None);
         }
         let sess_name =
             crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
@@ -3389,7 +3465,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         .ok();
         if let Some(ref pane) = pane_opt {
             if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(pane) {
-                return (EntityStatus::NeedsInput, Some(prompt_info));
+                return (EntityStatus::NeedsInput, Some(prompt_info), pane_opt);
             }
         }
         // Grace window right after status flipped to NeedsInput unless pane is clearly idle.
@@ -3398,7 +3474,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             .map(pane_looks_idle_prompt)
             .unwrap_or(false);
         if age_secs < 2 && !clearly_idle {
-            return (EntityStatus::NeedsInput, None);
+            return (EntityStatus::NeedsInput, None, pane_opt);
         }
         let next_status = match pane_opt.as_deref() {
             Some(p) if pane_looks_busy(p) && !pane_looks_idle_prompt(p) => EntityStatus::Working,
@@ -3430,7 +3506,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 "reason": "interactive_prompt_cleared",
             }),
         );
-        return (next_status, None);
+        return (next_status, None, pane_opt);
     }
 
     // Handle `WaitingOnSubagents`: if the main turn woke up reactively (busy chrome visible),
@@ -3460,7 +3536,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     spec.project_id.clone(),
                     json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
                 );
-                return (EntityStatus::NeedsInput, Some(prompt_info));
+                return (EntityStatus::NeedsInput, Some(prompt_info), pane_opt);
             }
             if pane_looks_busy(pane) {
                 let _ = state
@@ -3475,15 +3551,15 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     spec.project_id.clone(),
                     json!({ "status": EntityStatus::Working, "reconciled_from_tmux": true }),
                 );
-                return (EntityStatus::Working, None);
+                return (EntityStatus::Working, None, pane_opt);
             }
         }
         if age_secs < 3 {
-            return (EntityStatus::WaitingOnSubagents, None);
+            return (EntityStatus::WaitingOnSubagents, None, pane_opt);
         }
         let act = crate::tmux::collect_agent_background_activity(state, &spec.entity_id).await;
         if act.active_count > 0 {
-            return (EntityStatus::WaitingOnSubagents, None);
+            return (EntityStatus::WaitingOnSubagents, None, pane_opt);
         }
         // `collect_agent_background_activity` sees OS shells and child sessions; Claude Code's
         // own in-flight agents only ever show up on screen, so check the pane too before healing.
@@ -3491,7 +3567,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             .as_deref()
             .is_some_and(crate::tmux::pane_has_running_subagents)
         {
-            return (EntityStatus::WaitingOnSubagents, None);
+            return (EntityStatus::WaitingOnSubagents, None, pane_opt);
         }
         let (next_status, live_prompt) = match pane_opt.as_deref() {
             Some(pane) => match crate::tmux::detect_interactive_prompt_in_pane(pane) {
@@ -3517,7 +3593,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 "background_activity": serde_json::Value::Null,
             }),
         );
-        return (next_status, live_prompt);
+        return (next_status, live_prompt, pane_opt);
     }
 
     let sess_name =
@@ -3548,9 +3624,9 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                     "reason": "tmux_unavailable",
                 }),
             );
-            return (EntityStatus::Idle, None);
+            return (EntityStatus::Idle, None, None);
         }
-        return (EntityStatus::Working, None);
+        return (EntityStatus::Working, None, None);
     };
 
     if let Some(prompt_info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
@@ -3567,7 +3643,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
             spec.project_id.clone(),
             json!({ "status": EntityStatus::NeedsInput, "reconciled_from_tmux": true }),
         );
-        return (EntityStatus::NeedsInput, Some(prompt_info));
+        return (EntityStatus::NeedsInput, Some(prompt_info), Some(pane));
     }
 
     // Grace window right after a prompt is submitted (or while an active turn watcher is
@@ -3578,11 +3654,11 @@ pub async fn reconcile_status_and_prompt_from_tmux(
         .any(|q| q.waiting_for_infra.is_none());
     let watcher_active = is_turn_watcher_active(&spec.entity_id);
     if age_secs < 4 || (has_runnable_queued && watcher_active) {
-        return (EntityStatus::Working, None);
+        return (EntityStatus::Working, None, Some(pane));
     }
 
     if pane_looks_idle_prompt(&pane) {
-        let runtime_turn = crate::transcript::runtime_jsonl_turn_state(state, spec);
+        let runtime_turn = crate::transcript::runtime_jsonl_turn_state_async(state, spec).await;
         let jsonl_quiet = match runtime_turn {
             None => true,
             Some(ref ct) => {
@@ -3603,7 +3679,7 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 && state.config.enable_local_agent_exec
                 && dispatch_next_queued_prompt(state, spec)
             {
-                return (EntityStatus::Working, None);
+                return (EntityStatus::Working, None, Some(pane));
             }
             let has_dock_bg = matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
                 && (crate::tmux::parse_tui_background_dock(&pane).2 > 0
@@ -3626,11 +3702,11 @@ pub async fn reconcile_status_and_prompt_from_tmux(
                 spec.project_id.clone(),
                 json!({ "status": next_status, "reconciled_from_tmux": true }),
             );
-            return (next_status, None);
+            return (next_status, None, Some(pane));
         }
     }
 
-    (EntityStatus::Working, None)
+    (EntityStatus::Working, None, Some(pane))
 }
 
 /// Reconcile a session stuck in `EntityStatus::Working`, `EntityStatus::WaitingOnSubagents`,
@@ -3751,7 +3827,7 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
             if looks_idle {
                 // ACP turn completion is explicit, so there is no JSONL flush to wait out.
                 let jsonl_quiet = is_acp || {
-                    match crate::transcript::runtime_jsonl_turn_state(&state, &spec) {
+                    match crate::transcript::runtime_jsonl_turn_state_async(&state, &spec).await {
                         None => true,
                         Some(ref ct) => {
                             (!ct.awaiting_tool_result && ct.mtime_age_ms >= 1500)
@@ -4456,7 +4532,8 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             .checked_sub(std::time::Duration::from_secs(5))
             .unwrap_or_else(std::time::Instant::now);
         let mut last_emitted_activity: Option<metrodeck_protocol::AgentActivityInfo> = None;
-        let mut last_jsonl_stamp = crate::transcript::runtime_jsonl_file_stamp(&state, &spec);
+        let mut last_jsonl_stamp =
+            crate::transcript::runtime_jsonl_file_stamp_async(&state, &spec).await;
         let max_turn_wait = std::time::Duration::from_secs(1800);
 
         while started.elapsed() < max_turn_wait {
@@ -4476,7 +4553,8 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
             let prompt_info = crate::tmux::detect_interactive_prompt_in_pane(&cur);
             let cur_norm = normalize_pane_for_stability(&cur);
-            let cur_jsonl_stamp = crate::transcript::runtime_jsonl_file_stamp(&state, &spec);
+            let cur_jsonl_stamp =
+                crate::transcript::runtime_jsonl_file_stamp_async(&state, &spec).await;
             let jsonl_grew = cur_jsonl_stamp.is_some() && cur_jsonl_stamp != last_jsonl_stamp;
             if jsonl_grew {
                 last_jsonl_stamp = cur_jsonl_stamp;
@@ -4535,7 +4613,8 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             // EXCEPT if the live tmux pane has been stably at its idle prompt for >=2s AND the JSONL
             // has been quiet for >=3.5s (e.g. user pressed Esc in tmux or a tool aborted cleanly).
             let idle_prompt_now = pane_looks_idle_prompt(&last_snapshot);
-            let runtime_turn = crate::transcript::runtime_jsonl_turn_state(&state, &spec);
+            let runtime_turn =
+                crate::transcript::runtime_jsonl_turn_state_async(&state, &spec).await;
             if let Some(ref ct) = runtime_turn {
                 let jsonl_active =
                     ct.awaiting_tool_result || ct.last_stop_reason.as_deref() == Some("tool_use");
@@ -4729,7 +4808,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         // Brief safety floor ONLY if JSONL was written within the last 250ms (the loop above
         // already waited `jsonl_settle_quiet_ms`, so this avoids the old redundant 1.2s sleep).
         if !needs_input && matches!(spec.runtime, AgentRuntime::Claude | AgentRuntime::Agy) {
-            if let Some(ct) = crate::transcript::runtime_jsonl_turn_state(&state, &spec) {
+            if let Some(ct) =
+                crate::transcript::runtime_jsonl_turn_state_async(&state, &spec).await
+            {
                 if !ct.awaiting_tool_result && ct.mtime_age_ms < 250 {
                     let wait_ms = (250 - ct.mtime_age_ms).min(250);
                     tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;

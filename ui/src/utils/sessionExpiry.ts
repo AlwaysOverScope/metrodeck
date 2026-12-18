@@ -4,6 +4,7 @@
  */
 
 export type CloudRefreshOutcomeLike = 'ok' | 'revoked' | 'no_refresh_token' | 'transient_error';
+export type AccountProfileSource = 'daemon' | 'cloud_bundle' | null;
 
 export interface LinkedAccountLike {
   provider: string;
@@ -45,11 +46,19 @@ export function isCloudSessionRefreshExpired(
  * True when the daemon's primary non-local sync account (e.g. Google Drive) no longer has a
  * valid token in its local 0600 vault (expired, revoked, or cleared), OR when a linked Google
  * account's active Google Drive sync backend is failing with an auth-expired status.
+ *
+ * Authoritative source guard: when `profileSource` is supplied, ONLY live `'daemon'` responses
+ * may trigger auth expiry — secret-free `'cloud_bundle'` snapshots from Google Drive strip vault
+ * tokens (`has_vault_token: false`) and must NEVER falsely lock the user out.
  */
 export function isPrimaryAccountSessionExpired(
   profile: AccountProfileLike | null | undefined,
-  storageConfig?: StorageConfigLike | null
+  storageConfig?: StorageConfigLike | null,
+  profileSource?: AccountProfileSource
 ): boolean {
+  if (profileSource !== undefined && profileSource !== 'daemon') {
+    return false;
+  }
   const accounts = profile?.linked_accounts ?? [];
   if (accounts.length === 0) return false;
   const primary = accounts.find((a) => a.is_primary) ?? accounts[0];

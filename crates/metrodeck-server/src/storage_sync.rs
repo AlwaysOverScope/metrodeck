@@ -268,6 +268,18 @@ pub fn export_portable_tree(state: &AppState, target_dir: &Path) -> Result<usize
     Ok(count)
 }
 
+/// Offload synchronous `export_portable_tree` file I/O onto Tokio's blocking thread pool so
+/// background sync tasks never stall async HTTP worker threads.
+pub async fn export_portable_tree_async(
+    state: &AppState,
+    target_dir: PathBuf,
+) -> Result<usize, String> {
+    let state_bg = state.clone();
+    tokio::task::spawn_blocking(move || export_portable_tree(&state_bg, &target_dir))
+        .await
+        .map_err(|e| format!("export_portable_tree worker failed: {e}"))?
+}
+
 fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> {
     fn walk_non_hidden(src: &Path, dst: &Path) -> Result<usize, String> {
         let mut written = 0usize;
@@ -740,7 +752,7 @@ async fn run_git_sync(state: &AppState, cfg: &StorageBackendConfig) -> Result<(u
         let _ = set_url.output().await;
     }
 
-    let files = export_portable_tree(state, &sync_dir)?;
+    let files = export_portable_tree_async(state, sync_dir.clone()).await?;
     let e2ee_note = if cfg.include_e2ee_vault {
         match crate::secrets::sync_e2ee_envelopes_with_dir(state, &sync_dir) {
             Ok((total, pulled)) if total > 0 => {
@@ -858,7 +870,7 @@ async fn run_homelab_peer_sync(
 
     // 2. Push our merged portable bundle to the peer daemon
     let dir = default_portable_dir(state);
-    let files = export_portable_tree(state, &dir)?;
+    let files = export_portable_tree_async(state, dir).await?;
     let profile = crate::account_sync::get_or_init_profile(state);
     let bundle = crate::account_sync::build_sync_bundle_async(state, profile).await;
     let mut post_req = client
@@ -1729,7 +1741,7 @@ async fn run_google_drive_sync(
     let Some(mut access_token) =
         crate::account_sync::load_fresh_google_drive_token(state, false).await
     else {
-        let files = export_portable_tree(state, &dir)?;
+        let files = export_portable_tree_async(state, dir.clone()).await?;
         let bundle = crate::account_sync::build_sync_bundle_pub_async(state).await;
         let bundle_json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
         scan_for_secrets(&bundle_json)?;
@@ -1843,7 +1855,7 @@ async fn run_google_drive_sync(
     // Seed any legacy pre-migration disk notes read-only into memory once (without writing back to disk),
     // then build the canonical merged bundle in memory.
     state.cloud_vault.seed_legacy_disk_notes_once(state).await;
-    let files = export_portable_tree(state, &dir)?;
+    let files = export_portable_tree_async(state, dir.clone()).await?;
     let bundle = crate::account_sync::build_sync_bundle_pub_async(state).await;
     let bundle_json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
     if bundle_json.len() > MAX_DRIVE_BUNDLE_JSON_BYTES {
@@ -2139,7 +2151,7 @@ pub async fn execute_storage_sync(
     let (files, msg) = match cfg.backend {
         StorageBackendKind::Local => {
             let dir = default_portable_dir(state);
-            let n = export_portable_tree(state, &dir)?;
+            let n = export_portable_tree_async(state, dir.clone()).await?;
             (n, format!("Tier 1 Local-Only: exported {n} portable files to {}", dir.display()))
         }
         StorageBackendKind::ReplicatedDir => {
@@ -2152,7 +2164,7 @@ pub async fn execute_storage_sync(
             crate::routes::api::validate_workspace_seed(state, target)
                 .map_err(|e| format!("invalid replicated_dir: {e}"))?;
             let dir = PathBuf::from(target);
-            let n = export_portable_tree(state, &dir)?;
+            let n = export_portable_tree_async(state, dir.clone()).await?;
             let copy_raw_db = std::env::var("METRODECK_REPLICATED_DIR_COPY_RAW_DB")
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false);
@@ -2201,7 +2213,7 @@ pub async fn execute_storage_sync(
         StorageBackendKind::HomelabPeer => run_homelab_peer_sync(state, cfg).await?,
         StorageBackendKind::ExternalDb => {
             let dir = default_portable_dir(state);
-            let n = export_portable_tree(state, &dir)?;
+            let n = export_portable_tree_async(state, dir).await?;
             let plugin_note = if let Some(transport) = state.vault_plugins.enterprise_sync_transport() {
                 let envelopes = crate::secrets::load_merged_e2ee_envelopes(state);
                 match transport.push_envelopes(&envelopes).await {

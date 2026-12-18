@@ -57,6 +57,8 @@ const hasApiData = computed(
 const refreshing = ref(false);
 const hoveredSegmentKey = ref<string | null>(null);
 let usagePollTimer: ReturnType<typeof setInterval> | null = null;
+let initialUsageTimer: ReturnType<typeof setTimeout> | null = null;
+let hasActivatedOnce = false;
 
 function handleUsageKeydown(ev: KeyboardEvent) {
   if (ev.key === 'Escape' && configuringSub.value) {
@@ -81,6 +83,10 @@ function startUsagePoll() {
 }
 
 function stopUsagePoll() {
+  if (initialUsageTimer) {
+    clearTimeout(initialUsageTimer);
+    initialUsageTimer = null;
+  }
   if (usagePollTimer) {
     clearInterval(usagePollTimer);
     usagePollTimer = null;
@@ -89,11 +95,20 @@ function stopUsagePoll() {
 
 onMounted(() => {
   window.addEventListener('keydown', handleUsageKeydown);
-  pollUsageIfStale();
+  // Defer initial usage fetch by 1500ms so the active session's chat transcript & queue
+  // always win the HTTP/1.1 connection pool first.
+  initialUsageTimer = setTimeout(() => {
+    initialUsageTimer = null;
+    pollUsageIfStale();
+  }, 1500);
   startUsagePoll();
 });
 
 onActivated(() => {
+  if (!hasActivatedOnce) {
+    hasActivatedOnce = true;
+    return;
+  }
   pollUsageIfStale();
   startUsagePoll();
 });

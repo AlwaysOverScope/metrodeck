@@ -507,6 +507,89 @@ impl IntegrationManager {
         self.credentials_dir.join(safe)
     }
 
+    /// Compute the isolated profile path env vars (`HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+    /// `GEMINI_CLI_HOME`, `AGY_HOME`, etc.) purely in memory with zero filesystem syscalls.
+    /// Use on read-only hot paths (e.g. `GET /transcript`, JSONL turn-state probes) instead of
+    /// `ensure_profile_layout` + `resolve_local_exec_env`.
+    pub fn profile_env_readonly(&self, integration_id: &str) -> BTreeMap<String, String> {
+        let profile_root = self.profile_dir(integration_id);
+        let mut env = BTreeMap::new();
+        env.insert(
+            "HOME".into(),
+            profile_root.join("home").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "XDG_CONFIG_HOME".into(),
+            profile_root.join("config").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "XDG_DATA_HOME".into(),
+            profile_root.join("data").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "XDG_CACHE_HOME".into(),
+            profile_root.join("cache").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            profile_root.join("claude").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "CODEX_HOME".into(),
+            profile_root.join("codex").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "GEMINI_CLI_HOME".into(),
+            profile_root.join("gemini").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "AGY_HOME".into(),
+            profile_root.join("agy").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "GH_CONFIG_DIR".into(),
+            profile_root.join("gh").to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "GLAB_CONFIG_DIR".into(),
+            profile_root.join("glab").to_string_lossy().into_owned(),
+        );
+        env
+    }
+
+    /// Read-only counterpart to `resolve_local_exec_env` for transcript / JSONL lookup paths.
+    /// Resolves the target integration and computes isolated profile paths purely in memory
+    /// without invoking `ensure_profile_layout`'s directory creation or symlink checks.
+    pub fn resolve_local_exec_env_readonly(
+        &self,
+        runtime: &AgentRuntime,
+        requested_integration_id: Option<&str>,
+    ) -> Result<(String, BTreeMap<String, String>), String> {
+        let integration = if let Some(id) = requested_integration_id.filter(|s| !s.trim().is_empty())
+        {
+            let item = self.get(id)?;
+            if item.status != IntegrationStatus::Connected {
+                return Err(format!(
+                    "Integration '{}' is not signed in. Log in under Configuration → Integrations.",
+                    item.name
+                ));
+            }
+            item
+        } else {
+            self.store
+                .resolve_default_integration_for_runtime(runtime)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "No signed-in provider for `{}`. Log in under Configuration → Integrations.",
+                        runtime.default_command()
+                    )
+                })?
+        };
+        let env = self.profile_env_readonly(&integration.id);
+        Ok((integration.id, env))
+    }
+
     /// Create (and harden) an integration's private profile tree, returning its root.
     ///
     /// `pub(crate)` so commit signing can place a key beside the account's own gitconfig using
