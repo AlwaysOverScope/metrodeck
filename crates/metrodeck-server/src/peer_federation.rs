@@ -82,6 +82,53 @@ fn peer_cache() -> &'static Mutex<HashMap<String, CachedPeerEntry>> {
     PEER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn peer_discovery_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn shared_peer_lan_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_secs(20), false))
+        .clone()
+}
+
+fn shared_peer_probe_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_millis(1500), false))
+        .clone()
+}
+
+fn shared_peer_fast_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_millis(2500), false))
+        .clone()
+}
+
+/// Inspect a JWT's unverified `exp` claim to proactively refresh expiring OIDC tokens before
+/// peer calls start returning `401 Unauthorized` and starving federated session caches.
+pub(crate) fn jwt_expires_within_secs(token: &str, margin_secs: i64) -> bool {
+    use base64::Engine as _;
+    let mut parts = token.split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(exp) = val.get("exp").and_then(|v| v.as_i64()) else {
+        return false;
+    };
+    exp <= chrono::Utc::now().timestamp() + margin_secs
+}
+
 fn session_routes() -> &'static Mutex<HashMap<String, PeerDaemon>> {
     REMOTE_SESSION_ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -113,7 +160,11 @@ fn record_remote_session_route_checked(state: &AppState, agent_id: &str, peer: &
     let mut guard = session_routes().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.get(agent_id) {
         if existing.infra_id != peer.infra_id {
-            return false;
+            // Allow updating a stale route if the previous infra_id was consolidated/deleted
+            // (so sessions are never silently hidden until daemon restart).
+            if state.store.get_managed_infra(&existing.infra_id).is_ok() {
+                return false;
+            }
         }
     }
     guard.insert(agent_id.to_string(), peer.clone());
@@ -281,68 +332,102 @@ fn pick_peer_endpoint(
 }
 
 async fn probe_peer_daemon(my_instance_id: &str, infra: &ManagedInfraSpec) -> Option<PeerDaemon> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
     let urls = collect_daemon_candidate_urls(infra);
     if urls.is_empty() {
         return None;
     }
-    let client =
-        crate::net_security::build_lan_http_client(Duration::from_millis(1500), false).ok()?;
+    let client = shared_peer_probe_client().ok()?;
     let my_id = my_instance_id.to_string();
     let hosts = collect_hosts(infra);
     let fallback_auth = crate::infra_registry::effective_infra_auth_mode(infra);
 
-    // Probe all candidate URLs in parallel so LAN responds in <10ms at home and
-    // Tailscale MagicDNS responds quickly on the road without waiting on unreachable LAN IPs.
-    let futs = urls.into_iter().enumerate().map(|(idx, url)| {
-        let client = client.clone();
-        let my_id = my_id.clone();
-        async move {
-            // Security (SRV-R6-H1): Pre-validate candidate URL before sending any HTTP request
-            // so literal metadata IPs (169.254.169.254, [fd00:ec2::254], 100.100.100.200) are blocked.
-            if crate::extensions::validate_outbound_http_url(&url, &[]).is_err() {
-                return None;
-            }
-            let health_url = format!("{url}/health");
-            let resp = client.get(&health_url).send().await.ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let body = resp.json::<Value>().await.ok()?;
-            let is_core_daemon =
-                body.get("service").and_then(Value::as_str) == Some("metrodeck");
-            if !is_core_daemon {
-                // Standalone ae-infra (:8430) — skip, do not fail the whole node.
-                return None;
-            }
-            if body.get("instance_id").and_then(Value::as_str) == Some(my_id.as_str()) {
-                // Self-loop guard: never federate with our own process.
-                return None;
-            }
-            let reported_auth = body
-                .get("auth_mode")
-                .and_then(Value::as_str)
-                .and_then(parse_auth_mode_str);
-            let secure = is_secure_oidc_peer_transport(&url).await;
-            // Never allow an unauthenticated `/health` response to upgrade a peer to OIDC auth
-            // (which would leak Google/OIDC ID tokens to an untrusted or plaintext endpoint).
-            let auth_mode = match reported_auth {
-                Some(InfraAuthMode::Oidc) if fallback_auth == InfraAuthMode::Oidc && secure =>
-                {
-                    InfraAuthMode::Oidc
-                }
-                Some(InfraAuthMode::Oidc) => fallback_auth,
-                Some(other) => other,
-                None => fallback_auth,
-            };
-            Some((idx, url, auth_mode, secure))
-        }
-    });
-
-    let winners: Vec<(usize, String, InfraAuthMode, bool)> = futures_util::future::join_all(futs)
-        .await
+    // Probe all candidate URLs in parallel with early-exit racing: return immediately once the
+    // best-priority usable candidate responds (or after a short 220ms grace window once any
+    // candidate responds) so unreachable/firewalled IPs never stall discovery for 1,500ms.
+    let mut pending: FuturesUnordered<_> = urls
         .into_iter()
-        .flatten()
+        .enumerate()
+        .map(|(idx, url)| {
+            let client = client.clone();
+            let my_id = my_id.clone();
+            async move {
+                // Security (SRV-R6-H1): Pre-validate candidate URL before sending any HTTP request
+                // so literal metadata IPs (169.254.169.254, [fd00:ec2::254], 100.100.100.200) are blocked.
+                if crate::extensions::validate_outbound_http_url(&url, &[]).is_err() {
+                    return None;
+                }
+                let health_url = format!("{url}/health");
+                let resp = client.get(&health_url).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let body = resp.json::<Value>().await.ok()?;
+                let is_core_daemon =
+                    body.get("service").and_then(Value::as_str) == Some("metrodeck");
+                if !is_core_daemon {
+                    // Standalone ae-infra (:8430) — skip, do not fail the whole node.
+                    return None;
+                }
+                if body.get("instance_id").and_then(Value::as_str) == Some(my_id.as_str()) {
+                    // Self-loop guard: never federate with our own process.
+                    return None;
+                }
+                let reported_auth = body
+                    .get("auth_mode")
+                    .and_then(Value::as_str)
+                    .and_then(parse_auth_mode_str);
+                let secure = is_secure_oidc_peer_transport(&url).await;
+                // Never allow an unauthenticated `/health` response to upgrade a peer to OIDC auth
+                // (which would leak Google/OIDC ID tokens to an untrusted or plaintext endpoint).
+                let auth_mode = match reported_auth {
+                    Some(InfraAuthMode::Oidc) if fallback_auth == InfraAuthMode::Oidc && secure =>
+                    {
+                        InfraAuthMode::Oidc
+                    }
+                    Some(InfraAuthMode::Oidc) => fallback_auth,
+                    Some(other) => other,
+                    None => fallback_auth,
+                };
+                Some((idx, url, auth_mode, secure))
+            }
+        })
         .collect();
+
+    let needs_secure = fallback_auth == InfraAuthMode::Oidc;
+    let mut winners: Vec<(usize, String, InfraAuthMode, bool)> = Vec::new();
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_item = if let Some(deadline) = grace_deadline {
+            match tokio::time::timeout_at(deadline, pending.next()).await {
+                Ok(item) => item,
+                Err(_) => break,
+            }
+        } else {
+            pending.next().await
+        };
+        let Some(maybe_win) = next_item else {
+            break;
+        };
+        if let Some(win) = maybe_win {
+            let is_preferred = (!needs_secure || win.3)
+                && !crate::net_routes::webview_blocks_plaintext(&win.1);
+            let is_top_priority = win.0 == 0 && is_preferred;
+            winners.push(win);
+            if is_top_priority {
+                break;
+            }
+            if grace_deadline.is_none() {
+                // Give faster/higher-priority or secure endpoints a brief window to finish,
+                // without waiting the full 1,500ms on dead routes.
+                let grace_ms = if is_preferred { 180 } else { 350 };
+                grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(grace_ms));
+            }
+        }
+    }
+
     let (base_url, auth_mode) = pick_peer_endpoint(winners, fallback_auth)?;
     crate::infra_registry::remember_resolved_infra_endpoint(&infra.id, &base_url);
     Some(PeerDaemon {
@@ -379,6 +464,12 @@ async fn resolve_peer_auth_token_with_verified_transport(
                 let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
             }
             if let Some(tok) = crate::account_sync::load_oidc_id_token(state) {
+                if !force_refresh && jwt_expires_within_secs(&tok, 120) {
+                    let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+                    if let Some(fresh) = crate::account_sync::load_oidc_id_token(state) {
+                        return Some(fresh);
+                    }
+                }
                 return Some(tok);
             }
             // If no cached ID token yet, trigger a single refresh from the stored Google refresh token.
@@ -493,8 +584,8 @@ async fn send_peer_request(
     unreachable!()
 }
 
-/// Discover all currently reachable peer `ae-daemon` nodes from `managed_infras` (20s positive / 25s negative cached).
-const PEER_PROBE_POSITIVE_TTL: Duration = Duration::from_secs(20);
+/// Discover all currently reachable peer `ae-daemon` nodes from `managed_infras` (45s positive / 25s negative cached).
+const PEER_PROBE_POSITIVE_TTL: Duration = Duration::from_secs(45);
 const PEER_PROBE_NEGATIVE_TTL: Duration = Duration::from_secs(25);
 const FEDERATED_SWR_FRESH: Duration = Duration::from_secs(5);
 const FEDERATED_SWR_STALE: Duration = Duration::from_secs(60);
@@ -555,6 +646,42 @@ fn peer_scope_key(state: &AppState) -> (String, HashSet<String>) {
 
 pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
     let infras = state.store.list_managed_infras().unwrap_or_default();
+    let now = Instant::now();
+    let mut needs_probe = false;
+    let mut active: Vec<PeerDaemon> = Vec::new();
+
+    {
+        let cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for inf in &infras {
+            if crate::infra_registry::is_self_machine_infra(state, inf) {
+                continue;
+            }
+            let key = infra_probe_cache_key(inf);
+            if let Some(entry) = cache.get(&key) {
+                let ttl = if entry.peer.is_some() {
+                    PEER_PROBE_POSITIVE_TTL
+                } else {
+                    PEER_PROBE_NEGATIVE_TTL
+                };
+                if now.saturating_duration_since(entry.checked_at) < ttl {
+                    if let Some(ref p) = entry.peer {
+                        active.push(p.clone());
+                    }
+                    continue;
+                }
+            }
+            needs_probe = true;
+            break;
+        }
+    }
+
+    if !needs_probe {
+        return active;
+    }
+
+    // Single-flight gate: when `/agents`, `/approvals`, `/clawtree/sessions`, and `/usage/summary`
+    // miss the cache simultaneously, only one task probes the network and the others reuse its result.
+    let _gate = peer_discovery_gate().lock().await;
     let now = Instant::now();
     let mut to_probe: Vec<(String, ManagedInfraSpec)> = Vec::new();
     let mut active: Vec<PeerDaemon> = Vec::new();
@@ -627,7 +754,7 @@ pub async fn find_peer_for_target_infra(state: &AppState, target_infra_id: &str)
 /// How long a peer's last-known sessions are still shown after it stops answering. Covers the
 /// seconds after waking from sleep (Wi-Fi and Tailscale reconnecting) and brief network blips,
 /// so the session list doesn't empty out and stay empty until the next refresh.
-const FEDERATED_AGENTS_GRACE: Duration = Duration::from_secs(5 * 60);
+const FEDERATED_AGENTS_GRACE: Duration = Duration::from_secs(10 * 60);
 
 type AgentsCache = Mutex<HashMap<String, (Instant, Vec<AgentSessionSpec>)>>;
 
@@ -862,9 +989,7 @@ async fn fetch_federated_agents_fresh(state: &AppState) -> HashMap<String, Vec<A
     if peers.is_empty() {
         return HashMap::new();
     }
-    let Ok(client) =
-        crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
-    else {
+    let Ok(client) = shared_peer_fast_client() else {
         return HashMap::new();
     };
 
@@ -997,9 +1122,7 @@ async fn fetch_federated_approvals_now(state: &AppState, pending_only: bool) -> 
     if peers.is_empty() {
         return Vec::new();
     }
-    let Ok(client) =
-        crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
-    else {
+    let Ok(client) = shared_peer_fast_client() else {
         return Vec::new();
     };
 
@@ -1159,9 +1282,7 @@ async fn fetch_federated_clawtree_sessions_now(state: &AppState) -> Vec<Clawtree
     if peers.is_empty() {
         return Vec::new();
     }
-    let Ok(client) =
-        crate::net_security::build_lan_http_client(Duration::from_millis(1600), false)
-    else {
+    let Ok(client) = shared_peer_fast_client() else {
         return Vec::new();
     };
 
@@ -1254,7 +1375,7 @@ pub async fn spawn_agent_on_peer(
     req.execution_target = metrodeck_protocol::SessionExecutionTarget::Native;
     req.execution_distro = None;
 
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
+    let client = shared_peer_lan_client()?;
     let url = format!("{}/api/v1/agents", peer.base_url);
     let payload = serde_json::to_value(&req).map_err(|e| e.to_string())?;
     let resp = send_peer_request(
@@ -1344,7 +1465,7 @@ pub async fn proxy_peer_get(
     path_and_query: &str,
 ) -> Result<Value, String> {
     validate_peer_proxy_path(path_and_query)?;
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(12), false)?;
+    let client = shared_peer_lan_client()?;
     let url = format!("{}{}", peer.base_url, path_and_query);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::GET, &url, None)
         .await
@@ -1369,7 +1490,7 @@ pub async fn proxy_peer_post(
     payload: Option<&Value>,
 ) -> Result<Value, String> {
     validate_peer_proxy_path(path)?;
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
+    let client = shared_peer_lan_client()?;
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::POST, &url, payload)
         .await
@@ -1394,7 +1515,7 @@ pub async fn proxy_peer_patch(
     payload: Option<&Value>,
 ) -> Result<Value, String> {
     validate_peer_proxy_path(path)?;
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(20), false)?;
+    let client = shared_peer_lan_client()?;
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::PATCH, &url, payload)
         .await
@@ -1418,7 +1539,7 @@ pub async fn proxy_peer_delete(
     path: &str,
 ) -> Result<Value, String> {
     validate_peer_proxy_path(path)?;
-    let client = crate::net_security::build_lan_http_client(Duration::from_secs(12), false)?;
+    let client = shared_peer_lan_client()?;
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request(state, peer, &client, reqwest::Method::DELETE, &url, None)
         .await
@@ -2645,5 +2766,64 @@ mod tests {
             &known,
         );
         assert!(round4.is_empty());
+    }
+
+    #[test]
+    fn jwt_expires_within_secs_detects_expiring_and_valid_tokens() {
+        use base64::Engine as _;
+        let make_jwt = |exp: i64| {
+            let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+            let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!(r#"{{"exp":{exp}}}"#));
+            format!("{hdr}.{pay}.sig")
+        };
+        let now = chrono::Utc::now().timestamp();
+        assert!(jwt_expires_within_secs(&make_jwt(now - 10), 120));
+        assert!(jwt_expires_within_secs(&make_jwt(now + 60), 120));
+        assert!(!jwt_expires_within_secs(&make_jwt(now + 1800), 120));
+        assert!(!jwt_expires_within_secs("not-a-jwt", 120));
+    }
+
+    #[test]
+    fn record_remote_session_route_allows_rebind_when_old_infra_was_deleted() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-rebind-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+        let agent_id = format!("agt-rebind-{}", uuid::Uuid::now_v7().simple());
+
+        let old_peer = PeerDaemon {
+            infra_id: "legacy-192-id".into(),
+            infra_name: "192".into(),
+            base_url: "http://100.70.189.55:8420".into(),
+            hosts: vec!["100.70.189.55".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+        };
+        let canonical_peer = PeerDaemon {
+            infra_id: "host-homelab-canonical".into(),
+            infra_name: "homelab".into(),
+            base_url: "http://100.70.189.55:8420".into(),
+            hosts: vec!["100.70.189.55".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+        };
+
+        assert!(record_remote_session_route_checked(&state, &agent_id, &old_peer));
+        // Since `legacy-192-id` is NOT in `managed_infras`, rebinding to canonical succeeds!
+        assert!(record_remote_session_route_checked(&state, &agent_id, &canonical_peer));
+        assert_eq!(
+            cached_remote_session_route(&agent_id).unwrap().infra_id,
+            "host-homelab-canonical"
+        );
+        forget_remote_session_route(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
