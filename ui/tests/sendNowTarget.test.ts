@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { resolveSendNowTarget, type SendNowInput } from '../src/utils/sendNowTarget.ts';
+import {
+  resolveComposerCtrlCue,
+  resolveSendNowTarget,
+  type SendNowInput,
+} from '../src/utils/sendNowTarget.ts';
 
 /**
  * What Ctrl/Cmd+Enter acts on.
@@ -119,6 +123,78 @@ test('two prompts queued in the same instant resolve to the later one', () => {
     ],
   });
   assert.deepEqual(out, { kind: 'queued', id: 'later' });
+});
+
+test('Ctrl held with empty composer and queued messages shows double arrow and arms send-queued', () => {
+  const cue = resolveComposerCtrlCue({
+    ctrlHeld: true,
+    isSessionBusy: true,
+    composerHasContent: false,
+    isRecalling: false,
+    queued: [
+      { id: 'q1', createdAt: T(1) },
+      { id: 'q2', createdAt: T(2) },
+    ],
+  });
+  assert.equal(cue.armed, true);
+  assert.deepEqual(cue.target, { kind: 'queued', id: 'q2' });
+  assert.equal(cue.showDoubleArrow, true);
+  assert.equal(cue.forceShowSubmitForQueued, true);
+  assert.equal(cue.highlightSendNow, false);
+  assert.equal(cue.demoteSubmitButton, false);
+});
+
+test('Ctrl held with text on a busy session flips highlight onto Send now and demotes the double-arrow submit button', () => {
+  const cue = resolveComposerCtrlCue({
+    ctrlHeld: true,
+    isSessionBusy: true,
+    composerHasContent: true,
+    isRecalling: false,
+    queued: [],
+  });
+  assert.equal(cue.armed, true);
+  assert.deepEqual(cue.target, { kind: 'composer' });
+  assert.equal(cue.showDoubleArrow, true);
+  assert.equal(cue.highlightSendNow, true);
+  assert.equal(cue.demoteSubmitButton, true);
+  assert.equal(cue.forceShowSubmitForQueued, false);
+});
+
+test('Ctrl held with text on an idle session shows double arrow without demoting submit', () => {
+  const cue = resolveComposerCtrlCue({
+    ctrlHeld: true,
+    isSessionBusy: false,
+    composerHasContent: true,
+    isRecalling: false,
+    queued: [],
+  });
+  assert.equal(cue.armed, true);
+  assert.equal(cue.showDoubleArrow, true);
+  assert.equal(cue.highlightSendNow, false);
+  assert.equal(cue.demoteSubmitButton, false);
+});
+
+test('Ctrl released or mid-recall leaves composer buttons in their default state', () => {
+  assert.equal(
+    resolveComposerCtrlCue({
+      ctrlHeld: false,
+      isSessionBusy: true,
+      composerHasContent: true,
+      isRecalling: false,
+      queued: [{ id: 'q1', createdAt: T(1) }],
+    }).armed,
+    false
+  );
+  assert.equal(
+    resolveComposerCtrlCue({
+      ctrlHeld: true,
+      isSessionBusy: true,
+      composerHasContent: true,
+      isRecalling: true,
+      queued: [{ id: 'q1', createdAt: T(1) }],
+    }).armed,
+    false
+  );
 });
 
 test('a malformed timestamp does not win over a real one', () => {
