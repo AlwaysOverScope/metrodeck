@@ -3443,6 +3443,10 @@ pub async fn ensure_tmux_session_detailed(
                         agent_mode,
                         ..
                     } => {
+                        crate::routes::api::maybe_repair_agy_conversation_db(
+                            merged_env.get("HOME").map(String::as_str),
+                            &id,
+                        );
                         create.args(["--conversation", &id]);
                         if !yolo_enabled && !explicit_agy_mode_set {
                             resolved_agent_mode = agent_mode.clone();

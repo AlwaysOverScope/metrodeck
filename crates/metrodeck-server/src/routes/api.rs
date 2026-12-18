@@ -1534,7 +1534,7 @@ fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
 /// Without rewriting `trajectory_meta.cascade_id` / `trajectory_id`, AGY loads the copied file
 /// under the old source cascade_id and fails every turn with:
 /// `trajectory <new_uuid> loaded but executor not found in map` / `not_found: trajectory not found`.
-fn clone_agy_conversation_db(
+pub(crate) fn clone_agy_conversation_db(
     src_db: &std::path::Path,
     dst_db: &std::path::Path,
     src_cid: &str,
@@ -1782,6 +1782,13 @@ fn clone_agy_conversation_db(
         }
 
         std::fs::rename(&tmp_db, dst_db).map_err(|e| format!("rename cloned AGY DB: {e}"))?;
+        // Remove any stale WAL/SHM/journal sidecars on `dst_db` (critical for in-place repair:
+        // the SQLite online backup already merged all live WAL pages into the new DELETE-mode DB).
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut os = dst_db.as_os_str().to_os_string();
+            os.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(os));
+        }
         Ok(())
     })();
 
@@ -1789,6 +1796,95 @@ fn clone_agy_conversation_db(
         cleanup(&tmp_db);
     }
     result
+}
+
+/// Inspect an Antigravity (`agy`) SQLite conversation DB at `db_path` and atomically repair it
+/// in-place if its `trajectory_meta.cascade_id` does not match `expected_cid` (e.g. a legacy
+/// forked DB copied before `cascade_id`/`trajectory_id` rewriting was introduced).
+///
+/// Fast-path for healthy DBs: a single read-only `SELECT cascade_id FROM trajectory_meta` returns
+/// `Ok(false)` in <1ms without taking a write lock or modifying the file.
+pub(crate) fn repair_agy_conversation_db_if_mismatched(
+    db_path: &std::path::Path,
+    expected_cid: &str,
+) -> Result<bool, String> {
+    let expected = expected_cid.trim();
+    if expected.is_empty() || !db_path.is_file() {
+        return Ok(false);
+    }
+    let mismatched_cid: Option<String> = {
+        let conn = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("open AGY DB for cascade_id check: {e}"))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+        if !sqlite_table_exists(&conn, "trajectory_meta") {
+            return Ok(false);
+        }
+        let mut stmt = conn
+            .prepare("SELECT cascade_id FROM trajectory_meta")
+            .map_err(|e| format!("prepare trajectory_meta cascade_id check: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query trajectory_meta cascade_id: {e}"))?;
+        let mut found_mismatch = None;
+        for row in rows {
+            let cid = row.map_err(|e| format!("read trajectory_meta cascade_id: {e}"))?;
+            if !cid.trim().is_empty() && cid != expected {
+                found_mismatch = Some(cid);
+                break;
+            }
+        }
+        found_mismatch
+    };
+
+    let Some(old_cid) = mismatched_cid else {
+        return Ok(false);
+    };
+
+    clone_agy_conversation_db(db_path, db_path, &old_cid, expected)?;
+    tracing::info!(
+        db_path = %db_path.display(),
+        old_cascade_id = %old_cid,
+        expected_cascade_id = %expected,
+        "repaired mismatched AGY conversation DB trajectory_meta cascade_id before resume"
+    );
+    Ok(true)
+}
+
+/// Best-effort pre-launch check that repairs `<home>/.gemini/antigravity-cli/conversations/<cid>.db`
+/// if its internal `trajectory_meta.cascade_id` disagrees with `expected_cid`.
+pub(crate) fn maybe_repair_agy_conversation_db(home: Option<&str>, expected_cid: &str) {
+    let cid = expected_cid.trim();
+    if cid.is_empty()
+        || cid.contains('/')
+        || cid.contains('\\')
+        || cid.contains("..")
+    {
+        return;
+    }
+    let home_dir = home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from));
+    let Some(home_dir) = home_dir else {
+        return;
+    };
+    let db_path = home_dir
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversations")
+        .join(format!("{cid}.db"));
+    if let Err(err) = repair_agy_conversation_db_if_mismatched(&db_path, cid) {
+        tracing::warn!(
+            db_path = %db_path.display(),
+            conversation_id = %cid,
+            error = %err,
+            "failed to auto-repair AGY conversation DB cascade_id"
+        );
+    }
 }
 
 /// `POST /api/v1/agents/{id}/fork` — Fork an existing agent session into a new unique agent ID
@@ -4649,6 +4745,81 @@ mod security_tests {
 
         drop(dst_conn);
         drop(src_conn);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn repair_agy_conversation_db_if_mismatched_fixes_legacy_fork_and_skips_healthy_db() {
+        let tmp = std::env::temp_dir().join(format!("mdt-agy-repair-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_cid = "0d71055d-83ce-4dca-96f8-60f0a36bfde4";
+        let src_tid = "a4e3aeb4-ee60-4595-bee8-01b88dd245a6";
+        let expected_cid = "8bdb7508-9ca3-4df6-bd4a-97501e49e2d5";
+
+        let db_path = tmp.join(format!("{expected_cid}.db"));
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, has_subtrajectory NUMERIC NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_meta (trajectory_id, cascade_id, trajectory_type, source) VALUES (?1, ?2, 4, 17)",
+                rusqlite::params![src_tid, src_cid],
+            )
+            .unwrap();
+            let blob = format!("pb:{src_cid}:{src_tid}").into_bytes();
+            conn.execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                rusqlite::params![&blob],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, metadata, step_payload) VALUES (0, ?1, ?1)",
+                rusqlite::params![&blob],
+            )
+            .unwrap();
+        }
+
+        // First call detects cascade_id mismatch (0d71055d != 8bdb7508) and atomically repairs it.
+        let repaired = repair_agy_conversation_db_if_mismatched(&db_path, expected_cid)
+            .expect("repair should succeed");
+        assert!(repaired, "legacy forked DB must be repaired in-place");
+
+        // Sidecar -wal/-shm files must be cleaned so SQLite never replays old WAL pages.
+        assert!(!tmp.join(format!("{expected_cid}.db-wal")).exists());
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (got_tid, got_cid): (String, String) = conn
+            .query_row(
+                "SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(got_cid, expected_cid);
+        assert_ne!(got_tid, src_tid);
+
+        let got_blob: Vec<u8> = conn
+            .query_row(
+                "SELECT step_payload FROM steps WHERE idx = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(got_blob.windows(36).any(|w| w == expected_cid.as_bytes()));
+        assert!(got_blob.windows(36).any(|w| w == got_tid.as_bytes()));
+        assert!(!got_blob.windows(36).any(|w| w == src_cid.as_bytes()));
+        drop(conn);
+
+        // Second call sees healthy matching cascade_id and returns Ok(false) without rewriting.
+        let repaired_again = repair_agy_conversation_db_if_mismatched(&db_path, expected_cid)
+            .expect("second check should succeed");
+        assert!(!repaired_again, "healthy DB must fast-path without rewriting");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

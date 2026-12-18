@@ -613,6 +613,19 @@ impl AcpManager {
             }
             other => other,
         };
+        if spec.runtime == AgentRuntime::Agy {
+            if let Some(ref cid) = initial_cid {
+                let home_opt = spawn_cfg.env_map.get("HOME").cloned();
+                let cid_owned = cid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::routes::api::maybe_repair_agy_conversation_db(
+                        home_opt.as_deref(),
+                        &cid_owned,
+                    );
+                })
+                .await;
+            }
+        }
 
         let handle = Arc::new(AcpSessionHandle {
             agent_id: agent_id.to_string(),
