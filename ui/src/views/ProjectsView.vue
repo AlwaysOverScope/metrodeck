@@ -295,6 +295,7 @@ const isActiveBoard = computed(() => isBoardPath(activeNotePath.value));
 
 // Shared Obsidian Live-Preview Editor ref (unified with SpecFlow)
 const obsidianEditorRef = ref<InstanceType<typeof AeObsidianEditor> | null>(null);
+const projectsCanvasBoardRef = ref<InstanceType<typeof AeCanvasBoard> | null>(null);
 const activeBlockIdx = computed<number | null>({
   get: () => obsidianEditorRef.value?.getActiveBlockIdx() ?? null,
   set: (val) => {
@@ -3310,6 +3311,7 @@ function formatKeepExportPayload(raw: unknown): { title: string; markdown: strin
 }
 
 const exportingNotePdf = ref(false);
+const exportingNotePng = ref(false);
 
 async function handleExportActiveNotePdf() {
   if (exportingNotePdf.value || !activeNotePath.value) return;
@@ -3322,6 +3324,10 @@ async function handleExportActiveNotePdf() {
         .pop()
         ?.replace(/\.(md|board\.json)$/i, '') || 'Note';
     if (isActiveBoard.value) {
+      if (projectsCanvasBoardRef.value) {
+        await projectsCanvasBoardRef.value.exportToPdf();
+        return;
+      }
       const res = await exportBoardJsonToPdf(activeContent.value, title);
       app.notifyExportLanded('PDF', res, 'Diagram');
     } else {
@@ -3339,6 +3345,33 @@ async function handleExportActiveNotePdf() {
     );
   } finally {
     exportingNotePdf.value = false;
+  }
+}
+
+async function handleExportActiveBoardPng() {
+  if (exportingNotePng.value || !activeNotePath.value || !isActiveBoard.value) return;
+  exportingNotePng.value = true;
+  showSyncExportMenu.value = false;
+  try {
+    if (projectsCanvasBoardRef.value) {
+      await projectsCanvasBoardRef.value.exportToPng();
+      return;
+    }
+    const title =
+      activeNotePath.value
+        .split('/')
+        .pop()
+        ?.replace(/\.board\.json$/i, '') || 'Diagram';
+    const res = await exportBoardJsonToPng(activeContent.value, title);
+    app.notifyExportLanded('PNG', res, 'Diagram');
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PNG export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    exportingNotePng.value = false;
   }
 }
 
@@ -4100,10 +4133,37 @@ const selectedWordCount = computed(() =>
               >
                 <div class="sync-export-item__text">
                   <span class="sync-export-item__title">
-                    {{ exportingNotePdf ? 'Exporting PDF…' : 'Export Note as PDF' }}
+                    {{
+                      exportingNotePdf
+                        ? 'Exporting PDF…'
+                        : isActiveBoard
+                          ? 'Export Diagram as PDF'
+                          : 'Export Note as PDF'
+                    }}
                   </span>
                   <span class="sync-export-item__sub">
-                    Save the active note with tables, code, and diagrams as a PDF
+                    {{
+                      isActiveBoard
+                        ? 'Save the active diagram board as a vector PDF'
+                        : 'Save the active note with tables, code, and diagrams as a PDF'
+                    }}
+                  </span>
+                </div>
+              </button>
+              <button
+                v-if="isActiveBoard"
+                type="button"
+                class="default-picker-item sync-export-item"
+                data-testid="notes-export-png-item"
+                :disabled="exportingNotePng || !activeNotePath"
+                @click="void handleExportActiveBoardPng()"
+              >
+                <div class="sync-export-item__text">
+                  <span class="sync-export-item__title">
+                    {{ exportingNotePng ? 'Exporting PNG…' : 'Export Diagram as PNG (2x)' }}
+                  </span>
+                  <span class="sync-export-item__sub">
+                    Save the active diagram board as a high-resolution PNG image
                   </span>
                 </div>
               </button>
@@ -4285,6 +4345,7 @@ const selectedWordCount = computed(() =>
           <!-- FigJam-Style Infinite Canvas Board (.board.json) -->
           <template v-if="isActiveBoard">
             <AeCanvasBoard
+              ref="projectsCanvasBoardRef"
               :key="activeNotePath"
               :model-value="activeContent"
               :board-title="

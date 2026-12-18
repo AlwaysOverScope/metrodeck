@@ -71,6 +71,8 @@ const fullscreenMenuOpen = ref(false);
 const overflowOpen = ref(false);
 const ownerMenuOpen = ref(false);
 const ownerMenuWrapEl = ref<HTMLElement | null>(null);
+const exportMenuOpen = ref(false);
+const exportMenuWrapEl = ref<HTMLElement | null>(null);
 const isSpecFlowActive = ref(true);
 
 const activeSpecOwnerId = computed(() => sf.getSpecOwnerId(sf.activeSpecPath));
@@ -254,6 +256,7 @@ async function handleExportActiveMarkdownPdf() {
 
 async function handleExportActiveBoardPdf() {
   overflowOpen.value = false;
+  exportMenuOpen.value = false;
   if (!activeSpecPath.value || !activeIsBoard.value) return;
   try {
     if (canvasBoardRef.value) {
@@ -314,6 +317,7 @@ function handleBoardExportedPdf(payload: BoardPdfExportResult) {
 
 async function handleExportActiveBoardPng() {
   overflowOpen.value = false;
+  exportMenuOpen.value = false;
   if (!activeSpecPath.value || !activeIsBoard.value) return;
   try {
     if (canvasBoardRef.value) {
@@ -821,13 +825,16 @@ watch(activeSpecPath, () => {
   activeCommentId.value = null;
   overflowOpen.value = false;
   ownerMenuOpen.value = false;
+  exportMenuOpen.value = false;
 });
 
 function handleOwnerOutsidePointer(ev: MouseEvent) {
-  if (!ownerMenuOpen.value) return;
   const target = ev.target as Node | null;
-  if (ownerMenuWrapEl.value && target && !ownerMenuWrapEl.value.contains(target)) {
+  if (ownerMenuOpen.value && ownerMenuWrapEl.value && target && !ownerMenuWrapEl.value.contains(target)) {
     ownerMenuOpen.value = false;
+  }
+  if (exportMenuOpen.value && exportMenuWrapEl.value && target && !exportMenuWrapEl.value.contains(target)) {
+    exportMenuOpen.value = false;
   }
 }
 
@@ -931,6 +938,7 @@ function handleKeydown(ev: KeyboardEvent) {
     else if (shipModal.value) shipModal.value = null;
     else if (newAgentModal.value) newAgentModal.value = null;
     else if (ownerMenuOpen.value) ownerMenuOpen.value = false;
+    else if (exportMenuOpen.value) exportMenuOpen.value = false;
     else if (overflowOpen.value) overflowOpen.value = false;
     else if (fullscreenCommentId.value) fullscreenCommentId.value = null;
     else if (activeDrawer.value) activeDrawer.value = null;
@@ -1843,7 +1851,10 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   :aria-expanded="ownerMenuOpen"
                   @click="
                     ownerMenuOpen = !ownerMenuOpen;
-                    if (ownerMenuOpen) overflowOpen = false;
+                    if (ownerMenuOpen) {
+                      overflowOpen = false;
+                      exportMenuOpen = false;
+                    }
                   "
                 >
                   <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -1980,8 +1991,101 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 </span>
               </button>
 
+              <div
+                v-if="activeIsBoard && activeSubView !== 'context'"
+                ref="exportMenuWrapEl"
+                class="sf-menu-wrap"
+              >
+                <button
+                  type="button"
+                  class="sf-icon-square sf-export-pdf-btn"
+                  data-testid="sf-export-board-btn"
+                  title="Export diagram (PDF / PNG)"
+                  aria-label="Export diagram"
+                  aria-haspopup="menu"
+                  :aria-expanded="exportMenuOpen"
+                  @click.stop="
+                    exportMenuOpen = !exportMenuOpen;
+                    if (exportMenuOpen) {
+                      overflowOpen = false;
+                      ownerMenuOpen = false;
+                    }
+                  "
+                >
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                    <path
+                      d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                      stroke="currentColor"
+                      stroke-width="1.35"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+                <div v-if="exportMenuOpen" class="sf-pop-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="board-export-pdf-btn"
+                    @click="void handleExportActiveBoardPdf()"
+                  >
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                      <path
+                        d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                        stroke="currentColor"
+                        stroke-width="1.35"
+                        stroke-linejoin="round"
+                      />
+                      <path
+                        d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                        stroke="currentColor"
+                        stroke-width="1.3"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <span>Export as PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="sf-pop-item"
+                    data-testid="board-export-png-btn"
+                    @click="void handleExportActiveBoardPng()"
+                  >
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                      <rect
+                        x="2.2"
+                        y="2.6"
+                        width="11.6"
+                        height="10.8"
+                        rx="1.6"
+                        stroke="currentColor"
+                        stroke-width="1.35"
+                      />
+                      <circle cx="5.7" cy="6" r="1.15" stroke="currentColor" stroke-width="1.2" />
+                      <path
+                        d="M3.2 11.8 6.4 8.7l2.2 2.1 2-2.2 2.2 3.2"
+                        stroke="currentColor"
+                        stroke-width="1.25"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                    <span>Export as PNG (2x)</span>
+                  </button>
+                </div>
+              </div>
+
               <button
-                v-if="!activeIsBoard || activeSubView === 'context'"
+                v-else
                 type="button"
                 class="sf-icon-square sf-export-pdf-btn"
                 data-testid="sf-export-md-pdf-btn"
@@ -2012,7 +2116,13 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   type="button"
                   class="sf-icon-square"
                   aria-label="Spec actions"
-                  @click="overflowOpen = !overflowOpen"
+                  @click="
+                    overflowOpen = !overflowOpen;
+                    if (overflowOpen) {
+                      ownerMenuOpen = false;
+                      exportMenuOpen = false;
+                    }
+                  "
                 >
                   ···
                 </button>
