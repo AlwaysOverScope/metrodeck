@@ -1537,6 +1537,371 @@ fn delete_and_tombstone_managed_infra(state: &AppState, infra_id: &str) -> bool 
     true
 }
 
+pub(crate) fn is_raw_ip_or_url_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return true;
+    }
+    let host_part = trimmed
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        .map(|(h, _)| h)
+        .unwrap_or(trimmed);
+    let stripped_suffix = host_part
+        .split([' ', '-', '_', '·'])
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let core = if stripped_suffix.len() == 2
+        && matches!(
+            stripped_suffix[1].to_ascii_lowercase().as_str(),
+            "tailscale" | "netbird" | "lan" | "local" | "vpn" | "host" | "node" | "peer" | "http" | "https"
+        ) {
+        stripped_suffix[0]
+    } else {
+        host_part
+    };
+    let octets: Vec<&str> = core.split('.').collect();
+    if (1..=4).contains(&octets.len())
+        && octets
+            .iter()
+            .all(|o| !o.is_empty() && o.len() <= 3 && o.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    let unbracketed = core.trim_start_matches('[').trim_end_matches(']');
+    if unbracketed.contains(':')
+        && unbracketed
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':')
+    {
+        return true;
+    }
+    false
+}
+
+fn collect_comparable_hosts_for_infra(inf: &ManagedInfraSpec) -> Vec<String> {
+    let mut hosts = std::collections::BTreeSet::new();
+    if let Some(h) = extract_non_loopback_host(&inf.endpoint) {
+        hosts.insert(h);
+    }
+    for ep in &inf.endpoints {
+        if let Some(h) = extract_non_loopback_host(&ep.url) {
+            hosts.insert(h);
+        }
+    }
+    for key in ["daemon_endpoint", "public_url", "tailscale_dns", "tailscale_ip", "lan_ip"] {
+        if let Some(val) = inf.metadata.get(key) {
+            if let Some(h) = extract_non_loopback_host(val) {
+                hosts.insert(h);
+            }
+        }
+    }
+    if let Some(list) = inf.metadata.get("daemon_endpoints") {
+        for part in list.split([',', ';', '\n']) {
+            if let Some(h) = extract_non_loopback_host(part) {
+                hosts.insert(h);
+            }
+        }
+    }
+    hosts.into_iter().collect()
+}
+
+fn merge_endpoint_candidate_lists(
+    lists: Vec<Vec<InfraEndpointCandidate>>,
+) -> Vec<InfraEndpointCandidate> {
+    let mut by_url: std::collections::BTreeMap<String, InfraEndpointCandidate> =
+        std::collections::BTreeMap::new();
+    for list in lists {
+        for ep in list {
+            let clean = ep.url.trim().trim_end_matches('/').to_string();
+            if clean.is_empty() {
+                continue;
+            }
+            let key = clean.to_ascii_lowercase();
+            by_url
+                .entry(key)
+                .and_modify(|existing| {
+                    if ep.priority < existing.priority {
+                        existing.priority = ep.priority;
+                        existing.kind = ep.kind;
+                    }
+                })
+                .or_insert(InfraEndpointCandidate {
+                    kind: ep.kind,
+                    url: clean,
+                    priority: ep.priority,
+                });
+        }
+    }
+    let mut out = prune_virtual_bridge_candidates(by_url.into_values().collect());
+    out.sort_by_key(|e| e.priority);
+    out
+}
+
+fn endpoint_kind_from_url(url: &str) -> InfraEndpointKind {
+    match classify_endpoint_transport(url) {
+        "tailscale" => InfraEndpointKind::Tailscale,
+        "netbird" => InfraEndpointKind::Netbird,
+        "localhost" => InfraEndpointKind::Localhost,
+        "public" => InfraEndpointKind::Public,
+        _ => InfraEndpointKind::Lan,
+    }
+}
+
+fn infer_friendly_machine_name(
+    current: &str,
+    metadata: &std::collections::BTreeMap<String, String>,
+    primary_endpoint: &str,
+    endpoints: &[InfraEndpointCandidate],
+) -> String {
+    if !is_raw_ip_or_url_name(current) {
+        return current.trim().to_string();
+    }
+    for key in ["node_name", "hostname"] {
+        if let Some(val) = metadata.get(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !is_raw_ip_or_url_name(trimmed) {
+                return trimmed.to_string();
+            }
+        }
+    }
+    for url in std::iter::once(primary_endpoint).chain(endpoints.iter().map(|e| e.url.as_str())) {
+        let assessed = crate::net_routes::assess_sync(url);
+        if assessed.mesh.is_some() {
+            if let Ok(parsed) = reqwest::Url::parse(url) {
+                if let Some(host) = parsed.host_str() {
+                    if !is_raw_ip_or_url_name(host) {
+                        if let Some(first) = host.split('.').next().map(str::trim) {
+                            if !first.is_empty() && !is_raw_ip_or_url_name(first) {
+                                return first.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    current.trim().to_string()
+}
+
+fn score_consolidation_candidate(inf: &ManagedInfraSpec, self_machine_id: &str) -> i32 {
+    let mut score = 0i32;
+    if inf.id == self_machine_id {
+        score += 500;
+    }
+    if !is_raw_ip_or_url_name(&inf.name) {
+        score += 200;
+    }
+    if inf.id.starts_with("host-") {
+        score += 50;
+    }
+    match inf.health {
+        HealthState::Healthy => score += 30,
+        HealthState::Warning => score += 15,
+        HealthState::Offline | HealthState::Critical | HealthState::Unknown => {}
+    }
+    if inf.auth_mode == InfraAuthMode::Oidc {
+        score += 15;
+    }
+    if inf.endpoints.iter().any(|e| {
+        matches!(
+            e.kind,
+            InfraEndpointKind::Tailscale | InfraEndpointKind::Netbird
+        )
+    }) {
+        score += 15;
+    }
+    if inf.endpoint.contains(":8420") {
+        score += 10;
+    }
+    score += (inf.endpoints.len().min(10)) as i32;
+    score
+}
+
+/// Consolidate duplicate `ManagedInfraSpec` rows in SQLite that represent the same physical
+/// machine (sharing a canonical `machine_infra_id` or a non-virtual, non-loopback LAN/Tailscale
+/// IP/hostname — e.g. a legacy `"192"` migration row alongside `"homelab"`).
+///
+/// Merges all unique endpoints into the canonical record, rewrites any project `default_infra_id`
+/// and `infra_bindings` references, and tombstones dropped duplicate IDs so Cloud Sync propagates
+/// the cleanup to every device.
+pub fn consolidate_duplicate_managed_infras(state: &AppState) -> usize {
+    let Ok(all_infras) = state.store.list_managed_infras() else {
+        return 0;
+    };
+    let self_machine_id = get_or_create_local_machine_infra_id(state);
+
+    let mut groups: Vec<(std::collections::HashSet<String>, Vec<ManagedInfraSpec>)> = Vec::new();
+    for inf in all_infras {
+        if inf.id == "local-pc" || inf.mode == ManagedInfraMode::LocalHosted {
+            continue;
+        }
+        let mut keys: Vec<String> = collect_comparable_hosts_for_infra(&inf);
+        if let Some(mid) = inf
+            .metadata
+            .get("machine_infra_id")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "local-pc")
+        {
+            keys.push(format!("mid:{mid}"));
+        }
+        if inf.id.starts_with("host-") {
+            keys.push(format!("mid:{}", inf.id));
+        }
+
+        if keys.is_empty() {
+            groups.push((std::collections::HashSet::new(), vec![inf]));
+            continue;
+        }
+
+        let mut matching: Vec<usize> = Vec::new();
+        for (idx, (key_set, _)) in groups.iter().enumerate() {
+            if keys.iter().any(|k| key_set.contains(k)) {
+                matching.push(idx);
+            }
+        }
+        if matching.is_empty() {
+            groups.push((keys.into_iter().collect(), vec![inf]));
+        } else {
+            let first = matching[0];
+            groups[first].1.push(inf);
+            for k in keys {
+                groups[first].0.insert(k);
+            }
+            for &extra_idx in matching[1..].iter().rev() {
+                let (other_keys, other_items) = groups.remove(extra_idx);
+                groups[first].0.extend(other_keys);
+                groups[first].1.extend(other_items);
+            }
+        }
+    }
+
+    let mut id_rewrites: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut consolidated = 0usize;
+
+    for (_, mut items) in groups {
+        if items.len() == 1 {
+            let mut single = items.remove(0);
+            let upgraded = infer_friendly_machine_name(
+                &single.name,
+                &single.metadata,
+                &single.endpoint,
+                &single.endpoints,
+            );
+            if upgraded != single.name {
+                single.name = upgraded;
+                single.updated_at = Utc::now();
+                if state.store.upsert_managed_infra(single).is_ok() {
+                    consolidated += 1;
+                }
+            }
+            continue;
+        }
+
+        items.sort_by(|a, b| {
+            let sa = score_consolidation_candidate(a, &self_machine_id);
+            let sb = score_consolidation_candidate(b, &self_machine_id);
+            sb.cmp(&sa).then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        let mut winner = items.remove(0);
+        let mut endpoint_lists = vec![winner.endpoints.clone()];
+        if !winner.endpoint.trim().is_empty() {
+            endpoint_lists.push(vec![InfraEndpointCandidate {
+                kind: endpoint_kind_from_url(&winner.endpoint),
+                url: winner.endpoint.clone(),
+                priority: 15,
+            }]);
+        }
+
+        for loser in items {
+            endpoint_lists.push(loser.endpoints.clone());
+            if !loser.endpoint.trim().is_empty() {
+                endpoint_lists.push(vec![InfraEndpointCandidate {
+                    kind: endpoint_kind_from_url(&loser.endpoint),
+                    url: loser.endpoint.clone(),
+                    priority: 25,
+                }]);
+            }
+            for tag in loser.tags {
+                if !winner.tags.contains(&tag) {
+                    winner.tags.push(tag);
+                }
+            }
+            for (k, v) in loser.metadata {
+                winner.metadata.entry(k).or_insert(v);
+            }
+            id_rewrites.insert(loser.id.clone(), winner.id.clone());
+            if delete_and_tombstone_managed_infra(state, &loser.id) {
+                consolidated += 1;
+            }
+        }
+
+        winner.endpoints = merge_endpoint_candidate_lists(endpoint_lists);
+        let upgraded_name = infer_friendly_machine_name(
+            &winner.name,
+            &winner.metadata,
+            &winner.endpoint,
+            &winner.endpoints,
+        );
+        if !upgraded_name.is_empty() {
+            winner.name = upgraded_name;
+        }
+        winner.updated_at = Utc::now();
+        let _ = state.store.upsert_managed_infra(winner);
+    }
+
+    if !id_rewrites.is_empty() {
+        if let Ok(projects) = state.store.list_projects() {
+            for mut proj in projects {
+                let mut proj_changed = false;
+                if let Some(ref def_id) = proj.default_infra_id {
+                    if let Some(target_id) = id_rewrites.get(def_id) {
+                        proj.default_infra_id = Some(target_id.clone());
+                        proj_changed = true;
+                    }
+                }
+                let mut seen_bindings = std::collections::HashSet::new();
+                let mut new_bindings = Vec::with_capacity(proj.infra_bindings.len());
+                for mut b in proj.infra_bindings.drain(..) {
+                    if let Some(target_id) = id_rewrites.get(&b.infra_id) {
+                        b.infra_id = target_id.clone();
+                        if b.label.as_deref().map(is_raw_ip_or_url_name).unwrap_or(false) {
+                            b.label = None;
+                        }
+                        proj_changed = true;
+                    }
+                    if seen_bindings.insert(b.infra_id.clone()) {
+                        new_bindings.push(b);
+                    } else {
+                        proj_changed = true;
+                    }
+                }
+                proj.infra_bindings = new_bindings;
+                if proj_changed {
+                    proj.updated_at = Utc::now();
+                    let _ = state.store.update_project(proj);
+                }
+            }
+        }
+    }
+
+    if consolidated > 0 {
+        tracing::info!(
+            consolidated = consolidated,
+            rewrites = id_rewrites.len(),
+            "consolidated duplicate managed_infra records into canonical machine entries"
+        );
+        crate::storage_sync::mark_storage_dirty("infra_consolidate_duplicates");
+    }
+    consolidated
+}
+
 /// Returns an existing explicitly registered (non-`auto_hosted_peer`) `ManagedInfraSpec` that
 /// already represents *this* machine (e.g. a `ControlPlane` `"Homelab"` record sharing this
 /// server's LAN/Tailscale/public IP or hostname). When present, we must NOT create a duplicate
@@ -1997,11 +2362,12 @@ pub fn ensure_auto_local_hosting_for_account(state: &AppState) -> bool {
     let _ = upsert_local_hosted_infra_records(state, &cfg);
     let has_peer_record = state.store.get_managed_infra(&machine_id).is_ok();
     let peer_record_changed = had_peer_record != has_peer_record;
+    let consolidated = consolidate_duplicate_managed_infras(state);
     state.peer_listener.reconcile(state);
-    if changed || peer_record_changed {
+    if changed || peer_record_changed || consolidated > 0 {
         crate::storage_sync::mark_storage_dirty("local_infra_auto_host");
     }
-    changed || peer_record_changed
+    changed || peer_record_changed || consolidated > 0
 }
 
 #[derive(Debug, Deserialize)]
@@ -2927,23 +3293,29 @@ pub async fn api_connect_infra(
         })?;
     }
 
-    let id = metrodeck_protocol::unique_id(&req.name, "infra");
     let has_creds = req
         .auth_token
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    if let Some(tok) = req.auth_token.as_deref().filter(|s| !s.trim().is_empty()) {
-        save_infra_token(&state, &id, tok)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
-    }
 
     let probed = fetch_remote_infra_info(&endpoint, req.auth_token.as_deref()).await;
     let now = Utc::now();
     let explicit_oidc_requested =
         req.use_account_oidc || req.auth_mode == Some(InfraAuthMode::Oidc);
 
-    let (mode, auth_mode, drivers, version, health, last_seen_at, discovered_endpoints, probe_detail) = match probed {
+    let (
+        mode,
+        auth_mode,
+        drivers,
+        version,
+        health,
+        last_seen_at,
+        discovered_endpoints,
+        probe_detail,
+        probed_machine_id,
+        probed_name,
+    ) = match probed {
         Ok(info) => {
             // A machine explicitly registered via `/api/v1/infras/connect` is a remote/peer
             // target — never misclassify it as *this* machine's `LocalHosted` record even if
@@ -3002,6 +3374,26 @@ pub async fn api_connect_infra(
                 &req.endpoints,
                 raw_eps,
             ));
+            let machine_id = info
+                .get("machine_infra_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && *s != "local-pc"
+                        && s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                })
+                .map(String::from);
+            let node_name = info
+                .get("node_name")
+                .or_else(|| info.get("name"))
+                .or_else(|| info.get("hostname"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_raw_ip_or_url_name(s))
+                .map(String::from);
             (
                 discovered_mode,
                 discovered_auth,
@@ -3011,6 +3403,8 @@ pub async fn api_connect_infra(
                 Some(now),
                 eps,
                 "Connected and verified /infra/v1/info".to_string(),
+                machine_id,
+                node_name,
             )
         }
         Err(err_msg) => (
@@ -3028,6 +3422,8 @@ pub async fn api_connect_infra(
             None,
             Vec::new(),
             format!("Saved Infra (offline during initial probe: {err_msg})"),
+            None,
+            None,
         ),
     };
 
@@ -3042,14 +3438,8 @@ pub async fn api_connect_infra(
                 && endpoint.contains("://100."))
         {
             InfraEndpointKind::Netbird
-        } else if endpoint.contains(".ts.net") || endpoint.contains("://100.") {
-            InfraEndpointKind::Tailscale
-        } else if endpoint.contains("127.0.0.1") || endpoint.contains("localhost") {
-            InfraEndpointKind::Localhost
-        } else if endpoint.starts_with("https://") {
-            InfraEndpointKind::Public
         } else {
-            InfraEndpointKind::Lan
+            endpoint_kind_from_url(&endpoint)
         };
         endpoints.push(InfraEndpointCandidate {
             kind,
@@ -3059,15 +3449,98 @@ pub async fn api_connect_infra(
     }
     endpoints.sort_by_key(|e| e.priority);
 
+    // Match an existing physical machine record by canonical `machine_infra_id` or shared
+    // non-virtual host IP/hostname so connecting via a LAN or Tailscale IP updates that single
+    // machine's route list instead of minting a duplicate `infra-*` row!
+    let mut incoming_hosts = std::collections::HashSet::new();
+    if let Some(h) = extract_non_loopback_host(&endpoint) {
+        incoming_hosts.insert(h);
+    }
+    for ep in &endpoints {
+        if let Some(h) = extract_non_loopback_host(&ep.url) {
+            incoming_hosts.insert(h);
+        }
+    }
+    let existing_match = state
+        .store
+        .list_managed_infras()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.id != "local-pc" && m.mode != ManagedInfraMode::LocalHosted)
+        .find(|m| {
+            if let Some(ref mid) = probed_machine_id {
+                if m.id == *mid || m.metadata.get("machine_infra_id") == Some(mid) {
+                    return true;
+                }
+            }
+            collect_comparable_hosts_for_infra(m)
+                .iter()
+                .any(|h| incoming_hosts.contains(h))
+        });
+
+    let requested_name = req.name.trim();
+    let resolved_name = if let Some(ref existing) = existing_match {
+        if !is_raw_ip_or_url_name(&existing.name) && is_raw_ip_or_url_name(requested_name) {
+            existing.name.clone()
+        } else if !is_raw_ip_or_url_name(requested_name) {
+            requested_name.to_string()
+        } else if let Some(ref pn) = probed_name {
+            pn.clone()
+        } else {
+            existing.name.clone()
+        }
+    } else if !is_raw_ip_or_url_name(requested_name) {
+        requested_name.to_string()
+    } else if let Some(ref pn) = probed_name {
+        pn.clone()
+    } else {
+        infer_friendly_machine_name(requested_name, &Default::default(), &endpoint, &endpoints)
+    };
+
+    let id = existing_match
+        .as_ref()
+        .map(|m| m.id.clone())
+        .or_else(|| probed_machine_id.clone())
+        .unwrap_or_else(|| metrodeck_protocol::unique_id(&resolved_name, "infra"));
+
+    if let Some(tok) = req.auth_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        save_infra_token(&state, &id, tok)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
+    }
+
+    if let Some(ref existing) = existing_match {
+        endpoints = merge_endpoint_candidate_lists(vec![existing.endpoints.clone(), endpoints]);
+    }
+
     let resolved_oidc = if req.use_account_oidc || auth_mode == InfraAuthMode::Oidc {
         req.oidc.or_else(|| resolve_account_oidc_settings(&state))
     } else {
         req.oidc
     };
 
+    let mut metadata = existing_match
+        .as_ref()
+        .map(|m| m.metadata.clone())
+        .unwrap_or_default();
+    if let Some(ref mid) = probed_machine_id {
+        metadata.insert("machine_infra_id".into(), mid.clone());
+    }
+    if let Some(ref pn) = probed_name {
+        metadata.insert("node_name".into(), pn.clone());
+    }
+    let mut tags = existing_match
+        .as_ref()
+        .map(|m| m.tags.clone())
+        .unwrap_or_default();
+    for t in req.tags {
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
+    }
+
     let spec = ManagedInfraSpec {
         id: id.clone(),
-        name: req.name.trim().to_string(),
+        name: resolved_name,
         mode,
         endpoint,
         endpoints,
@@ -3080,7 +3553,7 @@ pub async fn api_connect_infra(
         oidc: resolved_oidc,
         allocation_mode: req.allocation_mode.unwrap_or_default(),
         drivers,
-        has_credentials: has_creds,
+        has_credentials: has_creds || existing_match.as_ref().map(|m| m.has_credentials).unwrap_or(false),
         health,
         version,
         last_seen_at,
@@ -3096,14 +3569,17 @@ pub async fn api_connect_infra(
         },
         setup_steps: Vec::new(),
         last_setup_at: Some(now),
-        strict_mode: false,
-        ssh_target: None,
-        ssh_port: None,
-        ssh_secret_id: None,
-        compute_policy: Default::default(),
-        tags: req.tags,
-        metadata: Default::default(),
-        created_at: now,
+        strict_mode: existing_match.as_ref().map(|m| m.strict_mode).unwrap_or(false),
+        ssh_target: existing_match.as_ref().and_then(|m| m.ssh_target.clone()),
+        ssh_port: existing_match.as_ref().and_then(|m| m.ssh_port),
+        ssh_secret_id: existing_match.as_ref().and_then(|m| m.ssh_secret_id.clone()),
+        compute_policy: existing_match
+            .as_ref()
+            .map(|m| m.compute_policy.clone())
+            .unwrap_or_default(),
+        tags,
+        metadata,
+        created_at: existing_match.as_ref().map(|m| m.created_at).unwrap_or(now),
         updated_at: now,
     };
 
@@ -3111,6 +3587,7 @@ pub async fn api_connect_infra(
         .store
         .upsert_managed_infra(spec)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+    let _ = consolidate_duplicate_managed_infras(&state);
     crate::storage_sync::mark_storage_dirty("infra_connect");
 
     Ok(Json(json!({
@@ -10332,5 +10809,142 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
 /dev/disk3s1s1   524288000 262144000 262144000      50% /
 ";
         assert_eq!(parse_df_k_output(df_out), (Some(250.0), Some(500.0)));
+    }
+
+    #[test]
+    fn consolidate_duplicate_managed_infras_merges_192_into_homelab_and_rewrites_bindings() {
+        assert!(is_raw_ip_or_url_name("192"));
+        assert!(is_raw_ip_or_url_name("192-tailscale"));
+        assert!(is_raw_ip_or_url_name("192.168.50.95"));
+        assert!(!is_raw_ip_or_url_name("homelab"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-consolidate-infra-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+
+        let dup_192 = ManagedInfraSpec {
+            id: "infra-192-legacy".into(),
+            name: "192".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "http://192.168.50.95:8420".into(),
+            endpoints: vec![InfraEndpointCandidate {
+                kind: InfraEndpointKind::Lan,
+                url: "http://192.168.50.95:8420".into(),
+                priority: 10,
+            }],
+            connectivity: InfraConnectivityMode::LanOnly,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.3.5".into()),
+            last_seen_at: Some(now),
+            setup_state: Some(InfraSetupState::Ready),
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: Some(now),
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let homelab = ManagedInfraSpec {
+            id: "host-homelab-abc123".into(),
+            name: "homelab".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "http://100.70.189.55:8420".into(),
+            endpoints: vec![
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Tailscale,
+                    url: "http://100.70.189.55:8420".into(),
+                    priority: 5,
+                },
+                InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: "http://192.168.50.95:8420".into(),
+                    priority: 20,
+                },
+            ],
+            ..dup_192.clone()
+        };
+
+        state.store.upsert_managed_infra(dup_192).unwrap();
+        state.store.upsert_managed_infra(homelab).unwrap();
+
+        let proj = metrodeck_protocol::Project {
+            id: "proj-test".into(),
+            name: "Test".into(),
+            description: String::new(),
+            category: String::new(),
+            status: Default::default(),
+            workspace_seed: None,
+            default_host_id: None,
+            default_infra_id: Some("infra-192-legacy".into()),
+            infra_bindings: vec![metrodeck_protocol::ProjectInfraBinding {
+                infra_id: "infra-192-legacy".into(),
+                label: Some("192".into()),
+                workspace_path: None,
+                allocation_mode: None,
+                tags: vec![],
+            }],
+            allowed_capabilities: vec![],
+            resources: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.create_project(proj).unwrap();
+
+        let count = consolidate_duplicate_managed_infras(&state);
+        assert_eq!(count, 1);
+
+        let remaining = state.store.list_managed_infras().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "host-homelab-abc123");
+        assert_eq!(remaining[0].name, "homelab");
+        assert!(remaining[0]
+            .endpoints
+            .iter()
+            .any(|e| e.url == "http://100.70.189.55:8420"));
+        assert!(remaining[0]
+            .endpoints
+            .iter()
+            .any(|e| e.url == "http://192.168.50.95:8420"));
+
+        let updated_proj = state.store.get_project("proj-test").unwrap();
+        assert_eq!(
+            updated_proj.default_infra_id.as_deref(),
+            Some("host-homelab-abc123")
+        );
+        assert_eq!(updated_proj.infra_bindings.len(), 1);
+        assert_eq!(updated_proj.infra_bindings[0].infra_id, "host-homelab-abc123");
+        assert_eq!(updated_proj.infra_bindings[0].label, None);
+
+        let tombstones = state
+            .store
+            .get_system_setting::<std::collections::BTreeMap<String, chrono::DateTime<Utc>>>(
+                "sync_tombstones",
+            )
+            .unwrap()
+            .unwrap_or_default();
+        assert!(tombstones.contains_key("infra-192-legacy"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
