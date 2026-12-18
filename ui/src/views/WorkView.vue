@@ -924,7 +924,9 @@ const sessions = computed<UnifiedSession[]>(() => {
     const effectiveStatus: ClawtreeStatus =
       rawStatus === 'waiting_on_subagents' && knownBg && knownBg.active_count === 0
         ? 'idle'
-        : rawStatus;
+        : rawStatus === 'idle' && knownBg && knownBg.active_count > 0
+          ? 'waiting_on_subagents'
+          : rawStatus;
     out.push({
       key: `agent:${a.entity_id}`,
       label: displayLabel,
@@ -7444,14 +7446,20 @@ const verifiedWaitingBgAt = new Map<string, string>();
 watch(
   () =>
     app.agents
-      .filter((a) => mapEntityStatusToClawtree(a.status) === 'waiting_on_subagents')
-      .map((a) => `${a.entity_id}:${a.updated_at}`)
+      .filter(
+        (a) =>
+          mapEntityStatusToClawtree(a.status) === 'waiting_on_subagents' ||
+          (bgActivityByAgent[a.entity_id]?.active_count ?? 0) > 0
+      )
+      .map((a) => `${a.entity_id}:${a.status}:${a.updated_at}`)
       .join(','),
   () => {
     if (!isWorkViewActive.value) return;
     for (const a of app.agents) {
-      if (mapEntityStatusToClawtree(a.status) !== 'waiting_on_subagents') continue;
-      const stamp = String(a.updated_at ?? '');
+      const mapped = mapEntityStatusToClawtree(a.status);
+      const hasCachedBg = (bgActivityByAgent[a.entity_id]?.active_count ?? 0) > 0;
+      if (mapped !== 'waiting_on_subagents' && !hasCachedBg) continue;
+      const stamp = `${a.status}:${String(a.updated_at ?? '')}`;
       if (verifiedWaitingBgAt.get(a.entity_id) === stamp) continue;
       verifiedWaitingBgAt.set(a.entity_id, stamp);
       void fetchBackgroundActivity(a.entity_id);

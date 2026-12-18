@@ -3285,8 +3285,11 @@ async fn reconcile_status_and_prompt_with_pane(
             // accepting `Idle`. Scoped to the busy -> idle transition (and to polling an
             // already-awaiting session) so a genuinely idle ACP session stays cheap.
             let was_busy = spec.status.is_mid_turn();
+            let check_idle_bg = spec.status == EntityStatus::Idle
+                && spec.conversation_id.is_some()
+                && matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude);
             if live_status == EntityStatus::Idle
-                && was_busy
+                && (was_busy || check_idle_bg)
                 && snap.interactive_prompt.is_none()
             {
                 let act =
@@ -3313,6 +3316,9 @@ async fn reconcile_status_and_prompt_with_pane(
                             "background_active_count": act.active_count,
                         }),
                     );
+                    if next_status == EntityStatus::WaitingOnSubagents {
+                        arm_bg_completion_watcher(state.clone(), spec.entity_id.clone());
+                    }
                 }
                 return (next_status, None, None);
             }
@@ -3717,6 +3723,13 @@ pub async fn reconcile_working_status_from_tmux(
     spec: &AgentSessionSpec,
 ) -> EntityStatus {
     reconcile_status_and_prompt_from_tmux(state, spec).await.0
+}
+
+/// Arm a background completion watcher for a session promoted to `WaitingOnSubagents`
+/// outside the turn runner (e.g. via `/background` or ACP/tmux reconcile).
+pub(crate) fn arm_bg_completion_watcher(state: AppState, agent_id: String) {
+    let gen_id = current_watcher_gen(&agent_id);
+    spawn_bg_completion_watcher(state, agent_id, gen_id);
 }
 
 /// Poll an agent in `EntityStatus::WaitingOnSubagents` every few seconds until its background
