@@ -8,6 +8,7 @@ import {
   MAX_MERMAID_SOURCE_CHARS,
   MERMAID_RENDER_TIMEOUT_MS,
   renderMermaidToSvg,
+  repairMermaidSequenceSemicolons,
   sanitizeMermaidSvg,
   sanitizeSvgCss,
 } from '../src/utils/mermaidRenderer.ts';
@@ -204,4 +205,59 @@ test('UI-R6-M2: sanitizeSvgCss blocks backslash escapes, image-set, @font-face, 
   }
   assert.ok(out.includes('#ae-mmd-1 .node rect'));
   assert.ok(out.includes('url(#arrow-safe)'));
+});
+
+test('repairMermaidSequenceSemicolons fixes sequenceDiagram semicolon parse errors without touching non-sequence diagrams or existing #entities', async () => {
+  const { default: mermaid } = await import('mermaid');
+
+  const broken = `sequenceDiagram
+    participant S as Spoke PoP (Farvegur Leader)
+    participant H as Hub MongoDB Shard Primary (140 ms RTT away)
+
+    Note over S,H: Batch 1 (t = 0 ms)
+    S->>H: TCP flush: [bulkWrite(B1) + commitTransaction(B1)] (70 ms ->)
+    activate H
+    Note right of H: WiredTiger tx OPEN (~2 ms commit + ocean flight)
+    H-->>S: [bulkWrite OK + commit OK] (<- 70 ms)
+    deactivate H
+    Note over S: t = 142 ms (1 full WAN RTT elapsed; Hub primary idle during 140 ms flight)
+
+    Note over S,H: Batch 2 (cannot pipeline commitTransaction while B1 open)
+    S->>H: TCP flush: [bulkWrite(B2) + commitTransaction(B2)] (70 ms ->)
+    activate H
+    Note right of H: WiredTiger tx OPEN
+    H-->>S: [bulkWrite OK + commit OK] (<- 70 ms)
+    deactivate H
+    Note over S: t = 284 ms (2 batches = 284 ms -> 142 ms/batch)
+
+    Note over S,H: Batch 3 & 4 repeat serially -> 4 batches = ~568 ms`;
+
+  // Confirm raw source reproduces the exact Mermaid sequenceDiagram parse failure first
+  await assert.rejects(() => mermaid.parse(broken), /Parse error on line 11/);
+
+  const repaired = repairMermaidSequenceSemicolons(broken);
+  assert.ok(repaired.includes('elapsed#59; Hub primary idle'));
+  await mermaid.parse(repaired);
+
+  // Preserves existing #59; entities and escapes bare semicolons across notes, messages, aliases, and block headers
+  const multi = [
+    'sequenceDiagram',
+    '  %% comment; stays untouched',
+    '  participant S as Spoke; Leader',
+    '  S->>H: step 1; step 2; #59; done',
+    '  loop Every 5s; retry on timeout',
+    '    Note over S: wait; check',
+    '  end',
+  ].join('\n');
+  const multiRepaired = repairMermaidSequenceSemicolons(multi);
+  assert.ok(multiRepaired.includes('%% comment; stays untouched'));
+  assert.ok(multiRepaired.includes('participant S as Spoke#59; Leader'));
+  assert.ok(multiRepaired.includes('S->>H: step 1#59; step 2#59; #59; done'));
+  assert.ok(multiRepaired.includes('loop Every 5s#59; retry on timeout'));
+  assert.ok(multiRepaired.includes('Note over S: wait#59; check'));
+  await mermaid.parse(multiRepaired);
+
+  // Non-sequence diagrams are left untouched
+  const flowchart = 'flowchart LR\n  A[Start; step] --> B[End];';
+  assert.equal(repairMermaidSequenceSemicolons(flowchart), flowchart);
 });
