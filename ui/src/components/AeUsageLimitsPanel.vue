@@ -8,6 +8,11 @@ import {
   type UsageLimitWindow,
 } from '@/types/protocol';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
+import {
+  filterUsedApiSpendSegments,
+  formatUsageWindowTag,
+  isUsageBarActive,
+} from '@/utils/usageLimits';
 
 const props = withDefaults(
   defineProps<{
@@ -36,7 +41,9 @@ const subscriptions = computed(() => {
   return allSubscriptions.value.filter((s) => allowed.has(s.integration_id));
 });
 const apiCostBar = computed(() => summary.value?.api_cost_bar ?? null);
-const apiSegments = computed<ApiSpendSegment[]>(() => apiCostBar.value?.segments ?? []);
+const apiSegments = computed<ApiSpendSegment[]>(() =>
+  filterUsedApiSpendSegments(apiCostBar.value?.segments ?? [])
+);
 const hasApiData = computed(
   () =>
     (summary.value?.api_integrations.length ?? 0) > 0 ||
@@ -133,16 +140,7 @@ function accountDisplayName(item: IntegrationUsageSummary): string {
 }
 
 function windowTag(win: UsageLimitWindow): string {
-  const lbl = win.label?.trim();
-  if (lbl) {
-    // Keep concise provider labels like "7d", "5h", "Fable 7d", "Opus 7d", "3p 5h"
-    const stripped = lbl.replace(/\s+(Session|Weekly)$/i, '').trim();
-    if (stripped) return stripped;
-  }
-  if (win.window_minutes >= 1440) {
-    return `${Math.max(1, Math.round(win.window_minutes / 1440))}d`;
-  }
-  return `${Math.max(1, Math.round(win.window_minutes / 60))}h`;
+  return formatUsageWindowTag(win);
 }
 
 function activeWindows(
@@ -165,15 +163,29 @@ function activeWindows(
   return out;
 }
 
-function maxUsedPct(sub: IntegrationUsageSummary): number {
-  const wins = activeWindows(sub);
-  if (wins.length === 0) return 0;
-  return Math.max(...wins.map((w) => w.win.used_pct));
+function visibleWindows(
+  sub: IntegrationUsageSummary
+): Array<{ key: string; tag: string; win: UsageLimitWindow }> {
+  return activeWindows(sub).filter((entry) => isUsageBarActive(entry.win.used_pct));
+}
+
+function windowTooltip(entry: { tag: string; win: UsageLimitWindow }): string {
+  const pct = `${Math.round(entry.win.used_pct)}% used`;
+  if (entry.win.resets_at) {
+    return `${entry.tag}: ${pct} · ${formatResetCountdown(entry.win.resets_at)}`;
+  }
+  return `${entry.tag}: ${pct}`;
+}
+
+function showPlanBadge(sub: IntegrationUsageSummary): boolean {
+  const plan = sub.plan_label?.trim();
+  if (!plan) return false;
+  return plan.toLowerCase() !== accountDisplayName(sub).trim().toLowerCase();
 }
 
 function compactTitle(sub: IntegrationUsageSummary): string {
   const wins = activeWindows(sub)
-    .map((w) => `${w.tag}: ${Math.round(w.win.used_pct)}% used`)
+    .map((w) => windowTooltip(w))
     .join(' · ');
   const who = accountDisplayName(sub);
   return wins ? `${who} (${sub.plan_label || 'Sub'}) — ${wins}` : `${who} (${sub.plan_label || 'Sub'})`;
@@ -326,44 +338,35 @@ async function clearSubOverride() {
               :style="{ background: providerColor(formatKind(sub.provider)) }"
             />
             <span class="ct-sub-mini__name">{{ accountDisplayName(sub) }}</span>
-            <span v-if="sub.plan_label" class="ct-sub-mini__plan mono">{{ sub.plan_label }}</span>
+            <span v-if="showPlanBadge(sub)" class="ct-sub-mini__plan mono">{{ sub.plan_label }}</span>
           </span>
-          <span
-            v-if="activeWindows(sub).length > 0"
-            class="mono ct-sub-mini__pct"
-            :style="{ color: limitBarTone(maxUsedPct(sub)) }"
-          >
-            <template v-for="(entry, idx) in activeWindows(sub)" :key="entry.key">
-              <span v-if="idx > 0" class="muted"> · </span>
-              <span>{{ Math.round(entry.win.used_pct) }}% {{ entry.tag }}</span>
-            </template>
-          </span>
-          <span v-else class="mono muted ct-sub-mini__pct">re-auth</span>
+          <span v-if="activeWindows(sub).length === 0" class="mono muted ct-sub-mini__pct">re-auth</span>
+          <span v-else-if="visibleWindows(sub).length === 0" class="mono muted ct-sub-mini__pct">0%</span>
         </div>
-        <div
-          v-for="(entry, idx) in activeWindows(sub)"
-          :key="entry.key"
-          class="ct-track ct-track--xs"
-          :style="idx > 0 ? { opacity: 0.85 } : undefined"
-        >
+        <div v-if="visibleWindows(sub).length > 0" class="ct-inline-bars">
           <div
-            class="ct-fill"
-            :style="{
-              width: `${Math.min(100, Math.max(0, entry.win.used_pct))}%`,
-              background: limitBarTone(entry.win.used_pct),
-            }"
-          />
-        </div>
-        <div
-          v-if="activeWindows(sub).some((e) => e.win.resets_at)"
-          class="ct-sub-mini__foot mono"
-        >
-          <span
-            v-for="entry in activeWindows(sub).filter((e) => e.win.resets_at)"
+            v-for="entry in visibleWindows(sub)"
             :key="entry.key"
+            class="ct-inline-bar mono"
+            :title="windowTooltip(entry)"
           >
-            {{ entry.tag }} {{ formatResetCountdown(entry.win.resets_at) }}
-          </span>
+            <span class="ct-inline-bar__label">{{ entry.tag }}</span>
+            <div class="ct-track ct-track--xs ct-inline-bar__track">
+              <div
+                class="ct-fill"
+                :style="{
+                  width: `${Math.min(100, Math.max(0, entry.win.used_pct))}%`,
+                  background: limitBarTone(entry.win.used_pct),
+                }"
+              />
+            </div>
+            <span
+              class="ct-inline-bar__pct"
+              :style="{ color: limitBarTone(entry.win.used_pct) }"
+            >
+              {{ Math.round(entry.win.used_pct) }}%
+            </span>
+          </div>
         </div>
       </RouterLink>
     </div>
@@ -380,7 +383,7 @@ async function clearSubOverride() {
         </span>
       </div>
 
-      <div class="ct-seg-bar ct-seg-bar--xs">
+      <div v-if="apiSegments.length > 0" class="ct-seg-bar ct-seg-bar--xs">
         <div
           v-for="seg in apiSegments"
           :key="seg.provider_key"
@@ -466,48 +469,62 @@ async function clearSubOverride() {
             </button>
           </div>
 
-          <!-- Dynamic Limit Windows (renders only windows active on this subscription) -->
+          <!-- Dynamic Limit Windows (hides 0% unused bars; label + % inline with each bar) -->
           <div
-            v-for="(entry, idx) in activeWindows(sub)"
+            v-for="(entry, idx) in visibleWindows(sub)"
             :key="entry.key"
             class="ct-meter-block"
             :class="{ 'ct-meter-block--secondary': idx > 0 }"
+            :title="windowTooltip(entry)"
           >
-            <div class="ct-meter-row">
-              <span class="ct-meter-label mono">{{ entry.win.label }}</span>
-              <span class="ct-meter-readout mono">
-                <strong
-                  :style="{ color: limitBarTone(entry.win.used_pct) }"
-                >
-                  {{ entry.win.used_pct.toFixed(0) }}% used
-                </strong>
-                <span v-if="entry.win.resets_at" class="muted">
-                  · {{ formatResetCountdown(entry.win.resets_at) }}
-                </span>
+            <div class="ct-inline-bar ct-inline-bar--full mono">
+              <span class="ct-inline-bar__label ct-inline-bar__label--full">{{ entry.tag }}</span>
+              <div class="ct-track ct-inline-bar__track">
+                <div
+                  class="ct-fill"
+                  :style="{
+                    width: `${Math.min(100, Math.max(0, entry.win.used_pct))}%`,
+                    background: limitBarTone(entry.win.used_pct),
+                  }"
+                />
+              </div>
+              <span
+                class="ct-inline-bar__pct ct-inline-bar__pct--full"
+                :style="{ color: limitBarTone(entry.win.used_pct) }"
+              >
+                {{ Math.round(entry.win.used_pct) }}%
               </span>
             </div>
-            <div class="ct-track" :class="{ 'ct-track--xs': idx > 0 }">
-              <div
-                class="ct-fill"
-                :style="{
-                  width: `${Math.min(100, Math.max(0, entry.win.used_pct))}%`,
-                  background: limitBarTone(entry.win.used_pct),
-                }"
-              />
-            </div>
-            <div v-if="idx === 0" class="ct-meter-foot mono">
-              <span>
+            <div
+              v-if="entry.win.resets_at || (idx === 0 && (entry.win.used_tokens > 0 || entry.win.used_requests > 0))"
+              class="ct-meter-foot mono"
+            >
+              <span v-if="entry.win.resets_at">
+                {{ formatResetCountdown(entry.win.resets_at) }}
+              </span>
+              <span v-else />
+              <span v-if="idx === 0 && (entry.win.used_tokens > 0 || entry.win.used_requests > 0)">
                 {{ formatTokens(entry.win.used_tokens) }}
                 <template v-if="entry.win.limit_tokens">
                   / {{ formatTokens(entry.win.limit_tokens) }} tok
                 </template>
+                <template v-if="entry.win.used_requests > 0">
+                  · {{ entry.win.used_requests }} turns
+                </template>
               </span>
-              <span>{{ entry.win.used_requests }} turns · {{ entry.win.source }}</span>
             </div>
           </div>
 
           <div
-            v-if="activeWindows(sub).length === 0"
+            v-if="activeWindows(sub).length > 0 && visibleWindows(sub).length === 0"
+            class="ct-meter-foot mono"
+            style="padding-top: 2px"
+          >
+            <span class="muted">0% used across active windows</span>
+          </div>
+
+          <div
+            v-else-if="activeWindows(sub).length === 0"
             class="ct-meter-foot mono"
             style="padding-top: 4px"
           >
@@ -559,7 +576,12 @@ async function clearSubOverride() {
       </div>
 
       <!-- ONE UNIFIED SEGMENTED BAR (Claude + Gemini + OpenAI + Custom) -->
-      <div class="ct-seg-bar" role="img" :aria-label="`Estimated API spend ${formatUsd(apiCostBar.total_spend_usd)}`">
+      <div
+        v-if="apiSegments.length > 0"
+        class="ct-seg-bar"
+        role="img"
+        :aria-label="`Estimated API spend ${formatUsd(apiCostBar.total_spend_usd)}`"
+      >
         <div
           v-for="seg in apiSegments"
           :key="seg.provider_key"
@@ -864,6 +886,56 @@ async function clearSubOverride() {
   justify-content: space-between;
   font-size: 10px;
   color: var(--ae-text-muted);
+}
+
+.ct-inline-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.ct-inline-bar {
+  display: grid;
+  grid-template-columns: minmax(28px, auto) 1fr 28px;
+  align-items: center;
+  gap: 7px;
+  font-size: 10.5px;
+  line-height: 1.1;
+}
+
+.ct-inline-bar--full {
+  grid-template-columns: minmax(38px, auto) 1fr 34px;
+  gap: 10px;
+  font-size: 11.5px;
+}
+
+.ct-inline-bar__label {
+  color: var(--ae-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 68px;
+}
+
+.ct-inline-bar__label--full {
+  font-weight: 500;
+  max-width: 110px;
+}
+
+.ct-inline-bar__track {
+  min-width: 0;
+}
+
+.ct-inline-bar__pct {
+  text-align: right;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ct-inline-bar__pct--full {
+  font-size: 12px;
 }
 
 .ct-mini-legend {

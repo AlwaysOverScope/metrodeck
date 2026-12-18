@@ -4,6 +4,12 @@ import { useRouter } from 'vue-router';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { compareSessionStatus } from '@/utils/sessionOrder';
+import { shouldTriggerHoverRenameKey } from '@/utils/hoverRenameShortcut';
+import {
+  filterUsedApiSpendSegments,
+  filterUsedLimitWindows,
+  formatUsageWindowTag,
+} from '@/utils/usageLimits';
 import {
   formatKind,
   type AgentRuntime,
@@ -1042,6 +1048,14 @@ function activeWindowsForSub(sub: IntegrationUsageSummary): UsageLimitWindow[] {
   return out;
 }
 
+function visibleWindowsForSub(sub: IntegrationUsageSummary): UsageLimitWindow[] {
+  return filterUsedLimitWindows(activeWindowsForSub(sub));
+}
+
+const usedApiSpendSegments = computed(() =>
+  filterUsedApiSpendSegments(apiCostBar.value?.segments ?? [])
+);
+
 function maxUsedPctForSub(sub: IntegrationUsageSummary): number {
   const wins = activeWindowsForSub(sub);
   return wins.length ? Math.max(...wins.map((w) => w.used_pct)) : 0;
@@ -1064,9 +1078,7 @@ function shortAccountLabel(label?: string | null, fallback?: string): string {
 }
 
 function windowLabel(w: UsageLimitWindow): string {
-  if (w.label) return w.label;
-  if (w.window_minutes <= 360) return '5h Session';
-  return '7d Weekly';
+  return formatUsageWindowTag(w);
 }
 
 // ============================================================================
@@ -1249,13 +1261,82 @@ let isDashboardActive = true;
 
 function onGlobalKeydown(e: KeyboardEvent) {
   if (!isDashboardActive) return;
+  const hovered = hoveredAgent.value;
+  if (
+    shouldTriggerHoverRenameKey(e, {
+      hasHoveredTarget: Boolean(hovered?.entityId),
+      overlayOpen: Boolean(inspectingApproval.value) || showSpawnModal.value || app.commandPaletteOpen,
+      alreadyRenaming: Boolean(renamingAgentId.value),
+    }) &&
+    hovered?.entityId
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    startInlineAgentRename(hovered);
+    return;
+  }
   const tag = (e.target as HTMLElement | null)?.tagName;
   if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
     e.preventDefault();
     searchInputEl.value?.focus();
   } else if (e.key === 'Escape') {
+    if (renamingAgentId.value) {
+      cancelInlineAgentRename();
+      return;
+    }
     openMenuKey.value = null;
     showCustomize.value = false;
+  }
+}
+
+function onDashboardWindowBlur() {
+  hoveredAgent.value = null;
+}
+
+const hoveredAgent = ref<FleetAgent | null>(null);
+function clearHoveredAgent(key: string) {
+  if (hoveredAgent.value?.key === key) {
+    hoveredAgent.value = null;
+  }
+}
+const renamingAgentId = ref<string | null>(null);
+const renameAgentDraft = ref('');
+const renameAgentInputEl = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+let renameAgentFinalized = false;
+
+function startInlineAgentRename(agent: FleetAgent) {
+  if (!agent.entityId) return;
+  renamingAgentId.value = agent.entityId;
+  renameAgentDraft.value = agent.label;
+  renameAgentFinalized = false;
+  void nextTick(() => {
+    const raw = renameAgentInputEl.value;
+    const el = Array.isArray(raw) ? raw[0] ?? null : raw;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  });
+}
+
+function cancelInlineAgentRename() {
+  renameAgentFinalized = true;
+  renamingAgentId.value = null;
+  renameAgentDraft.value = '';
+}
+
+async function commitInlineAgentRename(agent: FleetAgent) {
+  if (renameAgentFinalized || !agent.entityId || renamingAgentId.value !== agent.entityId) return;
+  renameAgentFinalized = true;
+  const nextName = renameAgentDraft.value.trim();
+  renamingAgentId.value = null;
+  renameAgentDraft.value = '';
+  if (!nextName || nextName === agent.label) return;
+  try {
+    await app.renameAgent(agent.entityId, nextName);
+    app.addToast('success', 'Session renamed', nextName);
+  } catch (err) {
+    app.addToast('danger', 'Rename failed', err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -1298,6 +1379,7 @@ onMounted(() => {
   void app.refreshUsage().catch(() => null);
   startDashboardTimers();
   window.addEventListener('keydown', onGlobalKeydown);
+  window.addEventListener('blur', onDashboardWindowBlur);
   window.addEventListener('click', onDocClick);
 });
 
@@ -1310,13 +1392,16 @@ onActivated(() => {
 
 onDeactivated(() => {
   isDashboardActive = false;
+  hoveredAgent.value = null;
   stopDashboardTimers();
 });
 
 onUnmounted(() => {
   isDashboardActive = false;
+  hoveredAgent.value = null;
   stopDashboardTimers();
   window.removeEventListener('keydown', onGlobalKeydown);
+  window.removeEventListener('blur', onDashboardWindowBlur);
   window.removeEventListener('click', onDocClick);
 });
 
@@ -1462,6 +1547,13 @@ function openDashboardAgentContextMenu(ev: MouseEvent, agent: FleetAgent) {
         label: expandedPeeks.value.has(agent.key) ? 'Hide Recent Turns' : 'Peek Recent Turns',
         icon: 'open',
         action: () => togglePeek(agent),
+      },
+      {
+        id: 'rename',
+        label: 'Rename Session',
+        hint: 'F2',
+        icon: 'edit',
+        action: () => startInlineAgentRename(agent),
       },
       {
         id: 'fork',
@@ -1978,12 +2070,32 @@ function openDashboardGitRowContextMenu(
                   'agent-row--blue': agent.status === 'working',
                   'agent-row--violet': agent.status === 'waiting_on_subagents',
                 }"
+                @mouseenter="hoveredAgent = agent"
+                @mouseleave="clearHoveredAgent(agent.key)"
                 @contextmenu="openDashboardAgentContextMenu($event, agent)"
               >
                 <div class="agent-row__top">
                   <div class="agent-row__who">
                     <AeProviderLogo :provider="agent.runtime" size="sm" />
-                    <button type="button" class="agent-row__name" @click="jumpToAgent(agent, 'chat')">
+                    <input
+                      v-if="agent.entityId && renamingAgentId === agent.entityId"
+                      ref="renameAgentInputEl"
+                      v-model="renameAgentDraft"
+                      type="text"
+                      class="agent-row__rename-input"
+                      aria-label="Rename session"
+                      @click.stop
+                      @keydown.enter.prevent="commitInlineAgentRename(agent)"
+                      @keydown.esc.prevent="cancelInlineAgentRename"
+                      @blur="commitInlineAgentRename(agent)"
+                    />
+                    <button
+                      v-else
+                      type="button"
+                      class="agent-row__name"
+                      :title="agent.entityId ? `${agent.label} — click to open, F2 to rename` : agent.label"
+                      @click="jumpToAgent(agent, 'chat')"
+                    >
                       {{ agent.label }}
                     </button>
                     <span class="mini-tag">{{ agent.projectName }}</span>
@@ -2407,14 +2519,14 @@ function openDashboardGitRowContextMenu(
                     <span v-if="sub.plan_label" class="mini-tag">{{ sub.plan_label }}</span>
                   </div>
                   <span
-                    v-if="activeWindowsForSub(sub).length > 0"
-                    class="mono"
-                    style="font-size: 11.5px; font-weight: 600"
+                    v-if="activeWindowsForSub(sub).length > 0 && visibleWindowsForSub(sub).length === 0"
+                    class="mono muted"
+                    style="font-size: 11px; font-weight: 600"
                   >
-                    {{ Math.round(maxUsedPctForSub(sub)) }}% max
+                    0%
                   </span>
                   <RouterLink
-                    v-else
+                    v-else-if="activeWindowsForSub(sub).length === 0"
                     to="/integrations"
                     class="widget-link"
                     style="font-size: 11px"
@@ -2423,22 +2535,19 @@ function openDashboardGitRowContextMenu(
                   </RouterLink>
                 </div>
 
-                <div v-if="activeWindowsForSub(sub).length > 0" class="quota-windows">
+                <div v-if="visibleWindowsForSub(sub).length > 0" class="quota-windows">
                   <div
-                    v-for="(win, idx) in activeWindowsForSub(sub)"
+                    v-for="(win, idx) in visibleWindowsForSub(sub)"
                     :key="`${idx}:${win.label}`"
-                    class="quota-win"
+                    class="quota-win-inline mono"
+                    :title="
+                      win.resets_at
+                        ? `${windowLabel(win)}: ${Math.round(win.used_pct)}% used · resets ${formatCountdown(win.resets_at)}`
+                        : `${windowLabel(win)}: ${Math.round(win.used_pct)}% used`
+                    "
                   >
-                    <div class="quota-win__meta mono">
-                      <span>{{ windowLabel(win) }}</span>
-                      <span>
-                        {{ Math.round(win.used_pct) }}%
-                        <template v-if="win.resets_at">
-                          · resets {{ formatCountdown(win.resets_at) }}
-                        </template>
-                      </span>
-                    </div>
-                    <div class="bar-track">
+                    <span class="quota-win-inline__label">{{ windowLabel(win) }}</span>
+                    <div class="bar-track quota-win-inline__track">
                       <div
                         class="bar-fill"
                         :style="{
@@ -2447,15 +2556,25 @@ function openDashboardGitRowContextMenu(
                         }"
                       />
                     </div>
+                    <span
+                      class="quota-win-inline__pct"
+                      :style="{ color: quotaBarColor(win.used_pct) }"
+                    >
+                      {{ Math.round(win.used_pct) }}%
+                    </span>
                   </div>
                 </div>
-                <div v-else class="mono muted" style="font-size: 11px; padding-top: 2px">
+                <div
+                  v-else-if="activeWindowsForSub(sub).length === 0"
+                  class="mono muted"
+                  style="font-size: 11px; padding-top: 2px"
+                >
                   Live quota unavailable — re-authenticate in Integrations
                 </div>
               </div>
 
               <!-- API Cost Breakdown Bar -->
-              <div v-if="apiCostBar && (apiCostBar.total_spend_usd > 0 || apiCostBar.segments.length > 0)" class="spend-card">
+              <div v-if="apiCostBar && apiCostBar.total_spend_usd > 0 && usedApiSpendSegments.length > 0" class="spend-card">
                 <div class="quota-win__meta mono">
                   <span>API Spend ({{ apiCostBar.period_label }})</span>
                   <strong>
@@ -2467,7 +2586,7 @@ function openDashboardGitRowContextMenu(
                 </div>
                 <div class="spend-bar">
                   <div
-                    v-for="seg in apiCostBar.segments"
+                    v-for="seg in usedApiSpendSegments"
                     :key="seg.provider_key"
                     class="spend-bar__seg"
                     :style="{
@@ -2478,7 +2597,7 @@ function openDashboardGitRowContextMenu(
                   />
                 </div>
                 <div class="spend-legend mono">
-                  <span v-for="seg in apiCostBar.segments" :key="seg.provider_key" class="spend-legend__item">
+                  <span v-for="seg in usedApiSpendSegments" :key="seg.provider_key" class="spend-legend__item">
                     <span class="spend-swatch" :style="{ background: seg.color || 'var(--ae-accent-primary)' }" />
                     <span>{{ seg.label }} ${{ seg.spend_usd.toFixed(2) }}</span>
                   </span>
@@ -3238,6 +3357,21 @@ button.kpi-chip:hover {
   color: var(--ae-accent-primary);
 }
 
+.agent-row__rename-input {
+  height: 22px;
+  min-width: 110px;
+  max-width: 220px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-accent-primary);
+  background: var(--ae-bg-canvas);
+  color: var(--ae-text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
+}
+
 .agent-row__actions {
   display: flex;
   align-items: center;
@@ -3556,9 +3690,37 @@ button.kpi-chip:hover {
 }
 
 .quota-windows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quota-win-inline {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: minmax(38px, auto) 1fr 32px;
+  align-items: center;
   gap: 8px;
+  font-size: 11px;
+  line-height: 1.1;
+}
+
+.quota-win-inline__label {
+  color: var(--ae-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 96px;
+}
+
+.quota-win-inline__track {
+  min-width: 0;
+}
+
+.quota-win-inline__pct {
+  text-align: right;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .quota-win {

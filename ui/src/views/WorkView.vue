@@ -112,8 +112,14 @@ import {
 } from '@/utils/sessionNotifications';
 import { compareSessionSeed, compareSessionStatus } from '@/utils/sessionOrder';
 import { DRAFT_TYPING_IDLE_MS, draftTypingVisible } from '@/utils/draftTyping';
-import { resolveSendNowTarget } from '@/utils/sendNowTarget';
+import { resolveComposerCtrlCue, resolveSendNowTarget } from '@/utils/sendNowTarget';
 import { canCoreHostLocalSessions } from '@/utils/localCorePolicy';
+import {
+  buildUserQuestionPayload,
+  isMultiSelectQuestion,
+  toggleQuestionSelection,
+} from '@/utils/userQuestion';
+import { shouldTriggerHoverRenameKey } from '@/utils/hoverRenameShortcut';
 import { interpretPromptAck } from '@/utils/promptAck';
 import {
   newestFeedTimestamp,
@@ -160,6 +166,7 @@ import {
 import {
   formatPromptPreview,
   parsePromptMessage,
+  parsePromptMessageSegments,
   type SpecialChatMessage,
 } from '@/utils/specialChatMessages';
 import { reconcileChatAgentStatus } from '@/utils/agentTurnStatus';
@@ -398,6 +405,8 @@ const renameTargetSession = ref<UnifiedSession | null>(null);
 const renameDraft = ref('');
 const renameInputEl = ref<HTMLInputElement | null>(null);
 const renamingSession = ref(false);
+const hoveredSessionKey = ref<string | null>(null);
+const ctrlHeld = ref(false);
 const interrupting = ref(false);
 
 const projectDefaultSessionId = computed(
@@ -2262,6 +2271,7 @@ function updateLiveInteractivePrompt(
 const isFinalizingResponse = ref(false);
 let finalizingResetTimer: ReturnType<typeof setTimeout> | null = null;
 const qaFreeAnswer = ref('');
+const qaSelectedOptions = ref<string[]>([]);
 const locallySettledIdleFp = reactive<Record<string, string>>({});
 const suppressNextFinalizingByAgent = new Set<string>();
 const lastFinalizingAtByAgent = new Map<string, number>();
@@ -3611,21 +3621,27 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       if (stage !== null) {
         const attachedInterrupt = pendingInterrupt?.kind;
         pendingInterrupt = null;
-        items.push({
-          id: lp.id,
-          role: 'user',
-          text: lp.text,
-          calls: [],
-          thoughts: [],
-          notes: [],
-          created_at: lp.createdAt,
-          queued: false,
-          interruptedKind: attachedInterrupt,
-          unconfirmed: stage === 'unconfirmed',
-          sendStatus: stage === 'unconfirmed' ? undefined : stage,
-          sendError: stage === 'failed' ? effectiveError : undefined,
-          pendingCommandId: lp.commandId,
-        });
+        const segments = parsePromptMessageSegments(lp.text);
+        for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+          const parsedPrompt = segments[segIdx];
+          items.push({
+            id: segIdx === 0 ? lp.id : `${lp.id}#seg-${segIdx}`,
+            role: 'user',
+            text: parsedPrompt.cleanText,
+            calls: [],
+            thoughts: [],
+            notes: [],
+            created_at: lp.createdAt,
+            queued: false,
+            interruptedKind: segIdx === 0 ? attachedInterrupt : undefined,
+            specialMessage: parsedPrompt.special ?? undefined,
+            systemNotice: parsedPrompt.systemNotice ?? undefined,
+            unconfirmed: stage === 'unconfirmed',
+            sendStatus: stage === 'unconfirmed' ? undefined : stage,
+            sendError: stage === 'failed' ? effectiveError : undefined,
+            pendingCommandId: lp.commandId,
+          });
+        }
       }
     }
   }
@@ -3664,20 +3680,29 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
         isOffline: clientOfflineNow,
       });
       if (stage !== null) {
-        items.push({
-          id: `outbox-bubble:${entry.commandId}`,
-          role: 'user',
-          text: entry.prompt,
-          calls: [],
-          thoughts: [],
-          notes: [],
-          created_at: entry.queuedAt,
-          queued: false,
-          unconfirmed: stage === 'unconfirmed',
-          sendStatus: stage === 'unconfirmed' ? undefined : stage,
-          sendError: stage === 'failed' ? entry.lastError || 'Delivery failed' : undefined,
-          pendingCommandId: entry.commandId,
-        });
+        const segments = parsePromptMessageSegments(entry.prompt);
+        for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+          const parsedPrompt = segments[segIdx];
+          items.push({
+            id:
+              segIdx === 0
+                ? `outbox-bubble:${entry.commandId}`
+                : `outbox-bubble:${entry.commandId}#seg-${segIdx}`,
+            role: 'user',
+            text: parsedPrompt.cleanText,
+            calls: [],
+            thoughts: [],
+            notes: [],
+            created_at: entry.queuedAt,
+            queued: false,
+            specialMessage: parsedPrompt.special ?? undefined,
+            systemNotice: parsedPrompt.systemNotice ?? undefined,
+            unconfirmed: stage === 'unconfirmed',
+            sendStatus: stage === 'unconfirmed' ? undefined : stage,
+            sendError: stage === 'failed' ? entry.lastError || 'Delivery failed' : undefined,
+            pendingCommandId: entry.commandId,
+          });
+        }
       }
     }
   }
@@ -5136,8 +5161,52 @@ function onMicClick() {
   }
 }
 
+const composerCtrlCue = computed(() =>
+  resolveComposerCtrlCue({
+    ctrlHeld: ctrlHeld.value && !anyOverlayOpen() && workMode.value === 'chat',
+    isSessionBusy: isSessionActivelyWorking.value,
+    composerHasContent: Boolean(promptText.value.trim()) || pastedImages.value.length > 0,
+    isRecalling: isRecalling.value,
+    queued: activeQueuedPrompts.value.map((q) => ({
+      id: q.id,
+      createdAt: q.created_at,
+      waitingForInfra: q.waiting_for_infra,
+    })),
+  })
+);
+
+function handleComposerSubmit() {
+  if (isRecalling.value) {
+    void saveQueueRecallEdit();
+    return;
+  }
+  const cue = composerCtrlCue.value;
+  if (cue.forceShowSubmitForQueued && cue.target.kind === 'queued') {
+    const targetId = cue.target.id;
+    const item = activeQueuedPrompts.value.find((q) => q.id === targetId);
+    if (item) {
+      void quickSendQueuedPrompt(item);
+      return;
+    }
+  }
+  if (cue.armed && cue.target.kind === 'composer') {
+    void sendPrompt(true);
+    return;
+  }
+  void sendPrompt(false);
+}
+
+function clearHoveredSession(key: string) {
+  if (hoveredSessionKey.value === key) {
+    hoveredSessionKey.value = null;
+  }
+}
+
 function onKeyDown(e: KeyboardEvent) {
   if (!isWorkViewActive.value) return;
+  if (e.ctrlKey || e.metaKey || e.key === 'Control' || e.key === 'Meta') {
+    ctrlHeld.value = true;
+  }
   if (capturingHotkey.value) {
     e.preventDefault();
     e.stopPropagation();
@@ -5257,6 +5326,22 @@ function onKeyDown(e: KeyboardEvent) {
     }
   }
 
+  if (
+    shouldTriggerHoverRenameKey(e, {
+      hasHoveredTarget: Boolean(hoveredSessionKey.value),
+      overlayOpen: anyOverlayOpen(),
+      alreadyRenaming: showRenameModal.value,
+    })
+  ) {
+    const hovered = sessions.value.find((s) => s.key === hoveredSessionKey.value);
+    if (hovered && (hovered.entityId || hovered.pending)) {
+      e.preventDefault();
+      e.stopPropagation();
+      openRenameModal(hovered);
+      return;
+    }
+  }
+
   if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
   if (anyOverlayOpen()) return;
 
@@ -5363,7 +5448,8 @@ const HOTKEY_HELP_ROWS: Array<{ keys: string; label: string }> = [
   { keys: 'J / K', label: 'Next / previous session' },
   { keys: 'Ctrl + \\', label: 'Toggle the session rail' },
   { keys: '', label: 'This session' },
-  { keys: 'R', label: 'Rename' },
+  { keys: 'R', label: 'Rename active session' },
+  { keys: 'F2', label: 'Rename hovered session or project' },
   { keys: 'Esc', label: 'Interrupt the current turn' },
   { keys: 'Enter', label: 'Send  ·  Ctrl + Enter sends past a running turn' },
   { keys: '↑ at the top', label: 'Edit a queued message  ·  ↑↓ to browse, Esc to cancel' },
@@ -5372,6 +5458,7 @@ const HOTKEY_HELP_ROWS: Array<{ keys: string; label: string }> = [
 
 function onKeyUp(e: KeyboardEvent) {
   if (!isWorkViewActive.value) return;
+  ctrlHeld.value = Boolean(e.ctrlKey || e.metaKey);
   if (settings.voiceMode === 'hold' && (hotkeyHeld.value || recordingVoice.value) && matchesHotkeyUp(e, settings.voiceHotkey)) {
     e.preventDefault();
     e.stopPropagation();
@@ -5380,6 +5467,8 @@ function onKeyUp(e: KeyboardEvent) {
 }
 
 function onWindowBlur() {
+  ctrlHeld.value = false;
+  hoveredSessionKey.value = null;
   if (hotkeyHeld.value || (settings.voiceMode === 'hold' && recordingVoice.value)) {
     stopVoice();
   }
@@ -5694,6 +5783,8 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
+  ctrlHeld.value = false;
+  hoveredSessionKey.value = null;
   flushCurrentDraft();
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
@@ -6837,6 +6928,18 @@ function approvalAllowsFreeText(item: { preview: unknown }): boolean {
   return p.allow_free_text !== false;
 }
 
+function approvalIsMultiSelect(item: { preview: unknown }): boolean {
+  return isMultiSelectQuestion(approvalPreviewObj(item));
+}
+
+watch(
+  () => activeSessionInteractiveApproval.value?.id ?? null,
+  () => {
+    qaSelectedOptions.value = [];
+    qaFreeAnswer.value = '';
+  }
+);
+
 const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() => {
   const s = activeSession.value;
   const aid = s?.entityId;
@@ -7013,12 +7116,40 @@ function approvalQuestionOptions(item: { preview: unknown }): string[] {
   return [...keyed, ...unkeyed].map((x) => x.text);
 }
 
+function onInlineQuestionOptionClick(
+  approval: { id: string; preview: unknown },
+  opt: string
+) {
+  if (approvalIsMultiSelect(approval)) {
+    qaSelectedOptions.value = toggleQuestionSelection(qaSelectedOptions.value, opt);
+    return;
+  }
+  void submitUserQuestionAnswer(approval.id, opt);
+}
+
 async function submitUserQuestionAnswer(approvalId: string, answerText?: string) {
-  const answer = (answerText ?? qaFreeAnswer.value).trim();
-  if (!answer || submittingInteractive.value) return;
+  if (submittingInteractive.value) return;
+  let answer = '';
+  let selectedOptions: string[] = [];
+  if (answerText !== undefined) {
+    answer = answerText.trim();
+  } else {
+    const active = activeSessionInteractiveApproval.value;
+    const multi = Boolean(active && active.id === approvalId && approvalIsMultiSelect(active));
+    const payload = buildUserQuestionPayload({
+      multiSelect: multi,
+      selectedOptions: multi ? qaSelectedOptions.value : [],
+      freeText: qaFreeAnswer.value,
+    });
+    if (!payload) return;
+    answer = payload.answer;
+    selectedOptions = payload.selectedOptions;
+  }
+  if (!answer) return;
   const aid = activeSession.value?.entityId ?? null;
   submittingInteractive.value = true;
   qaFreeAnswer.value = '';
+  qaSelectedOptions.value = [];
   if (answeredBannerTimer) clearTimeout(answeredBannerTimer);
   if (aid) {
     recentlyAnsweredBanner.value = { agentId: aid, answer, sending: true };
@@ -7034,7 +7165,10 @@ async function submitUserQuestionAnswer(approvalId: string, answerText?: string)
     await app.decideApproval(approvalId, {
       approve: true,
       note: answer,
-      override_args: { answer },
+      override_args:
+        selectedOptions.length > 0
+          ? { answer, selected_options: selectedOptions }
+          : { answer },
     });
     if (recentlyAnsweredBanner.value && recentlyAnsweredBanner.value.agentId === aid) {
       recentlyAnsweredBanner.value = { agentId: aid!, answer, sending: false };
@@ -11713,6 +11847,8 @@ async function quickApproveSessionReview(approvalId: string) {
                   ]"
                   :title="rowView(s.key).tooltip"
                   @click="selectSession(s.key, { focusComposer: true })"
+                  @mouseenter="hoveredSessionKey = s.key"
+                  @mouseleave="clearHoveredSession(s.key)"
                   @contextmenu.prevent="openSessionContextMenu($event, s)"
                   draggable="true"
                   @dragstart="onSessionRowDragStart($event, s)"
@@ -13269,6 +13405,16 @@ async function quickApproveSessionReview(approvalId: string) {
               <span class="t3-interactive-title">
                 {{ activeSessionInteractiveApproval.title }}
               </span>
+              <span
+                v-if="
+                  formatKind(activeSessionInteractiveApproval.kind) === 'user_question' &&
+                  approvalIsMultiSelect(activeSessionInteractiveApproval) &&
+                  approvalQuestionOptions(activeSessionInteractiveApproval).length > 0
+                "
+                class="t3-qa-multi-tag mono"
+              >
+                Select all that apply
+              </span>
             </div>
 
             <div
@@ -13316,10 +13462,43 @@ async function quickApproveSessionReview(approvalId: string) {
                   :key="opt"
                   type="button"
                   class="t3-qa-opt-btn"
-                  :class="{ 't3-qa-opt-btn--recommended': isRecommendedOption(opt) }"
+                  :role="approvalIsMultiSelect(activeSessionInteractiveApproval) ? 'checkbox' : undefined"
+                  :aria-checked="
+                    approvalIsMultiSelect(activeSessionInteractiveApproval)
+                      ? qaSelectedOptions.includes(opt)
+                      : undefined
+                  "
+                  :class="{
+                    't3-qa-opt-btn--recommended': isRecommendedOption(opt),
+                    't3-qa-opt-btn--selected':
+                      approvalIsMultiSelect(activeSessionInteractiveApproval) &&
+                      qaSelectedOptions.includes(opt),
+                  }"
                   :disabled="submittingInteractive"
-                  @click="submitUserQuestionAnswer(activeSessionInteractiveApproval.id, opt)"
+                  @click="onInlineQuestionOptionClick(activeSessionInteractiveApproval, opt)"
                 >
+                  <span
+                    v-if="approvalIsMultiSelect(activeSessionInteractiveApproval)"
+                    class="t3-qa-opt-check"
+                    :class="{ 't3-qa-opt-check--on': qaSelectedOptions.includes(opt) }"
+                    aria-hidden="true"
+                  >
+                    <svg
+                      v-if="qaSelectedOptions.includes(opt)"
+                      viewBox="0 0 12 12"
+                      width="10"
+                      height="10"
+                      fill="none"
+                    >
+                      <path
+                        d="M2.4 6.2L5 8.8L9.6 3.5"
+                        stroke="currentColor"
+                        stroke-width="1.75"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  </span>
                   <span class="t3-qa-opt-num mono">{{ optIdx + 1 }}</span>
                   <span class="t3-qa-opt-label">{{ displayQuestionOptionLabel(opt) }}</span>
                 </button>
@@ -13336,15 +13515,32 @@ async function quickApproveSessionReview(approvalId: string) {
                   v-model="qaFreeAnswer"
                   type="text"
                   class="ae-input t3-qa-input"
-                  placeholder="Type your answer…"
+                  :placeholder="
+                    approvalIsMultiSelect(activeSessionInteractiveApproval) &&
+                    approvalQuestionOptions(activeSessionInteractiveApproval).length > 0
+                      ? 'Add optional note…'
+                      : 'Type your answer…'
+                  "
                   :disabled="submittingInteractive"
                 />
                 <button
                   type="submit"
                   class="ae-btn ae-btn--primary ae-btn--sm"
-                  :disabled="submittingInteractive || !qaFreeAnswer.trim()"
+                  :disabled="
+                    submittingInteractive ||
+                    (approvalIsMultiSelect(activeSessionInteractiveApproval)
+                      ? qaSelectedOptions.length === 0 && !qaFreeAnswer.trim()
+                      : !qaFreeAnswer.trim())
+                  "
                 >
-                  {{ submittingInteractive ? 'Sending…' : 'Submit' }}
+                  {{
+                    submittingInteractive
+                      ? 'Sending…'
+                      : approvalIsMultiSelect(activeSessionInteractiveApproval) &&
+                          qaSelectedOptions.length > 0
+                        ? `Submit (${qaSelectedOptions.length})`
+                        : 'Submit'
+                  }}
                 </button>
                 <button
                   type="button"
@@ -13356,6 +13552,21 @@ async function quickApproveSessionReview(approvalId: string) {
                 </button>
               </form>
               <div v-else class="t3-interactive-actions">
+                <button
+                  v-if="approvalIsMultiSelect(activeSessionInteractiveApproval)"
+                  type="button"
+                  class="ae-btn ae-btn--primary ae-btn--sm"
+                  :disabled="submittingInteractive || qaSelectedOptions.length === 0"
+                  @click="submitUserQuestionAnswer(activeSessionInteractiveApproval.id)"
+                >
+                  {{
+                    submittingInteractive
+                      ? 'Sending…'
+                      : qaSelectedOptions.length > 0
+                        ? `Submit (${qaSelectedOptions.length})`
+                        : 'Submit'
+                  }}
+                </button>
                 <button
                   type="button"
                   class="ae-btn ae-btn--ghost ae-btn--sm"
@@ -13579,7 +13790,12 @@ async function quickApproveSessionReview(approvalId: string) {
                       "
                       type="button"
                       class="t3-queue-send-btn"
-                      :class="{ 't3-queue-send-btn--sending': sendingQueueIds.has(qItem.id) }"
+                      :class="{
+                        't3-queue-send-btn--sending': sendingQueueIds.has(qItem.id),
+                        't3-queue-send-btn--armed':
+                          composerCtrlCue.target.kind === 'queued' &&
+                          composerCtrlCue.target.id === qItem.id,
+                      }"
                       :disabled="sendingQueueIds.has(qItem.id)"
                       :title="
                         qItem.outboxStatus === 'failed'
@@ -13650,7 +13866,7 @@ async function quickApproveSessionReview(approvalId: string) {
           <form
             class="t3-composer-box"
             :class="{ 't3-composer-box--drag': dragOverComposer }"
-            @submit.prevent="sendPrompt(false)"
+            @submit.prevent="handleComposerSubmit"
             @dragover="onComposerDragOver"
             @dragleave="onComposerDragLeave"
             @drop="onComposerDrop"
@@ -13872,6 +14088,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   "
                   type="button"
                   class="t3-quick-send-btn"
+                  :class="{ 't3-quick-send-btn--armed': composerCtrlCue.highlightSendNow }"
                   :disabled="composerSendProgress.busy"
                   :aria-busy="composerSendProgress.busy"
                   title="Interrupt current turn & send immediately (Ctrl+Enter)"
@@ -13894,22 +14111,54 @@ async function quickApproveSessionReview(approvalId: string) {
                 </button>
 
                 <button
-                  v-if="promptText.trim() || pastedImages.length > 0 || !isSessionActivelyWorking"
+                  v-if="
+                    promptText.trim() ||
+                    pastedImages.length > 0 ||
+                    !isSessionActivelyWorking ||
+                    composerCtrlCue.forceShowSubmitForQueued
+                  "
                   type="submit"
                   class="t3-send-btn"
-                  :class="{ 't3-send-btn--queue': isSessionActivelyWorking }"
+                  :class="{
+                    't3-send-btn--queue':
+                      isSessionActivelyWorking &&
+                      !composerCtrlCue.demoteSubmitButton &&
+                      !composerCtrlCue.forceShowSubmitForQueued,
+                    't3-send-btn--demoted': composerCtrlCue.demoteSubmitButton,
+                    't3-send-btn--force-queued': composerCtrlCue.forceShowSubmitForQueued,
+                  }"
                   :disabled="
-                    (!promptText.trim() && pastedImages.length === 0) || composerSendProgress.busy
+                    (!promptText.trim() &&
+                      pastedImages.length === 0 &&
+                      !composerCtrlCue.forceShowSubmitForQueued) ||
+                    composerSendProgress.busy
                   "
                   :aria-busy="composerSendProgress.busy"
                   :aria-label="composerSendProgress.label"
-                  :title="composerSendProgress.title"
+                  :title="
+                    composerSendProgress.busy
+                      ? composerSendProgress.title
+                      : composerCtrlCue.forceShowSubmitForQueued
+                        ? 'Send queued message now (Ctrl+Enter)'
+                        : composerCtrlCue.highlightSendNow
+                          ? 'Queue follow-up (Enter) — Ctrl+Enter sends now'
+                          : composerSendProgress.title
+                  "
                 >
                   <span
                     v-if="composerSendProgress.busy"
                     class="stream-loading__spinner"
                     aria-hidden="true"
                   />
+                  <svg v-else-if="composerCtrlCue.showDoubleArrow" viewBox="0 0 16 16" width="14" height="14" fill="none">
+                    <path
+                      d="M4.2 11.4L8 7.6l3.8 3.8M4.2 7.2L8 3.4l3.8 3.8"
+                      stroke="currentColor"
+                      stroke-width="1.75"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
                   <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
                     <path
                       d="M8 12.5V3.5M8 3.5L4.2 7.3M8 3.5L11.8 7.3"
@@ -18685,29 +18934,53 @@ async function quickApproveSessionReview(approvalId: string) {
   transition: background-color 110ms ease, color 110ms ease;
 }
 
-.t3-quick-send-btn:hover {
+.t3-quick-send-btn:hover,
+.t3-quick-send-btn--armed {
   background: var(--ae-accent-primary);
   border-color: var(--ae-accent-primary);
   color: var(--ae-text-inverse);
+}
+
+.t3-quick-send-btn--armed {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ae-accent-primary) 26%, transparent);
 }
 
 .t3-send-btn {
   width: 28px;
   height: 28px;
   border-radius: 99px;
-  border: none;
+  border: 1px solid transparent;
   background: var(--ae-accent-primary);
   color: var(--ae-text-inverse);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: opacity 0.12s ease, transform 0.1s ease;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease, opacity 0.12s ease, transform 0.1s ease, box-shadow 110ms ease;
 }
 
 .t3-send-btn--queue {
   background: var(--ae-amber-fg);
   color: #101218;
+}
+
+.t3-send-btn--demoted {
+  background: var(--ae-bg-elevated);
+  border-color: var(--ae-border-default);
+  color: var(--ae-text-muted);
+}
+
+.t3-send-btn--force-queued {
+  background: var(--ae-accent-primary);
+  color: var(--ae-text-inverse);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ae-accent-primary) 26%, transparent);
+}
+
+.t3-queue-send-btn--armed {
+  background: var(--ae-accent-primary);
+  border-color: var(--ae-accent-primary);
+  color: var(--ae-text-inverse);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ae-accent-primary) 24%, transparent);
 }
 
 .t3-send-btn:hover:not(:disabled) {
@@ -19975,6 +20248,49 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-qa-opt-btn--recommended:hover:not(:disabled) {
   background: var(--ae-emerald-fg);
   color: #ffffff;
+}
+
+.t3-qa-multi-tag {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--ae-bg-sunken);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-muted);
+  flex-shrink: 0;
+}
+
+.t3-qa-opt-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.5px solid currentColor;
+  background: transparent;
+  flex-shrink: 0;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.t3-qa-opt-check--on {
+  background: var(--ae-accent-primary);
+  border-color: var(--ae-accent-primary);
+  color: var(--ae-text-inverse);
+}
+
+.t3-qa-opt-btn--selected {
+  border-color: var(--ae-accent-primary);
+  background: color-mix(in srgb, var(--ae-accent-primary) 22%, var(--ae-bg-elevated));
+  color: var(--ae-text-primary);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ae-accent-primary) 40%, transparent);
+}
+
+.t3-qa-opt-btn--selected:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ae-accent-primary) 30%, var(--ae-bg-elevated));
+  color: var(--ae-text-primary);
 }
 
 .t3-answered-pill {

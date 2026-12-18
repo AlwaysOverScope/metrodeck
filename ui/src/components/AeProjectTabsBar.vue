@@ -5,6 +5,7 @@ import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { isAndroidNativeApp, triggerHaptic } from '@/services/androidBridge';
 import type { ClawtreeStatus, Project } from '@/types/protocol';
+import { shouldTriggerHoverRenameKey } from '@/utils/hoverRenameShortcut';
 import {
   buildProjectContextMenu,
   closeContextMenu,
@@ -198,11 +199,20 @@ function toggleProjectList() {
 
 function closeProjectList() {
   cancelListDrag();
+  if (hoveredProject.value?.surface === 'list') {
+    hoveredProject.value = null;
+  }
+  if (renameSurface.value === 'list') {
+    cancelInlineRename();
+  }
   settings.setProjectSwitcherPreview(null);
   projectListOpen.value = false;
 }
 
 function selectProjectFromList(project: Project) {
+  if (renamingProjectId.value === project.id && renameSurface.value === 'list') {
+    return;
+  }
   if (suppressNextListClick) {
     suppressNextListClick = false;
     return;
@@ -264,21 +274,35 @@ function dotClass(status: ClawtreeStatus): string {
 }
 
 // --------------------------------------------------------------------------
-// Inline Double-Click / Context-Menu Rename
+// Inline Double-Click / Context-Menu / Hover-F2 Rename
 // --------------------------------------------------------------------------
+type ProjectRenameSurface = 'tab' | 'list' | 'trigger';
 const renamingProjectId = ref<string | null>(null);
+const renameSurface = ref<ProjectRenameSurface | null>(null);
+const hoveredProject = ref<{ id: string; surface: ProjectRenameSurface } | null>(null);
 const renameDraft = ref('');
 const renameInputEl = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
 let renameFinalized = false;
+
+function setHoveredProject(projectId: string, surface: ProjectRenameSurface) {
+  hoveredProject.value = { id: projectId, surface };
+}
+
+function clearHoveredProject(projectId: string, surface: ProjectRenameSurface) {
+  if (hoveredProject.value?.id === projectId && hoveredProject.value?.surface === surface) {
+    hoveredProject.value = null;
+  }
+}
 
 function getRenameInput(): HTMLInputElement | null {
   if (!renameInputEl.value) return null;
   return Array.isArray(renameInputEl.value) ? renameInputEl.value[0] ?? null : renameInputEl.value;
 }
 
-function startInlineRename(project: Project) {
+function startInlineRename(project: Project, surface: ProjectRenameSurface = 'tab') {
   closeTabContextMenu();
   renamingProjectId.value = project.id;
+  renameSurface.value = surface;
   renameDraft.value = project.name;
   renameFinalized = false;
   void nextTick(() => {
@@ -293,6 +317,7 @@ function startInlineRename(project: Project) {
 function cancelInlineRename() {
   renameFinalized = true;
   renamingProjectId.value = null;
+  renameSurface.value = null;
   renameDraft.value = '';
 }
 
@@ -301,6 +326,7 @@ async function commitInlineRename(project: Project) {
   renameFinalized = true;
   const nextName = renameDraft.value.trim();
   renamingProjectId.value = null;
+  renameSurface.value = null;
   renameDraft.value = '';
   if (!nextName || nextName === project.name) return;
   try {
@@ -435,7 +461,7 @@ function canRowDragInPopover(projectId: string): boolean {
 function onListRowPointerDown(ev: PointerEvent, project: Project, fromHandle = false) {
   if (ev.button !== 0 || !canRowDragInPopover(project.id)) return;
   const target = ev.target as HTMLElement | null;
-  if (!fromHandle && target?.closest('.plist-star')) return;
+  if (!fromHandle && (target?.closest('.plist-star') || target?.closest('input'))) return;
 
   pendingDrag = {
     mode: 'list',
@@ -715,16 +741,9 @@ function openProjectContextMenu(
   const menu = buildProjectContextMenu(project, {
     app,
     router,
-    onRename:
-      source === 'tab'
-        ? (p) => startInlineRename(p)
-        : (p) => {
-            app.setActiveProject(p.id);
-            closeProjectList();
-            void router.push('/project-info');
-          },
+    onRename: (p) => startInlineRename(p, source),
     afterAction: () => {
-      if (source === 'list') closeProjectList();
+      if (source === 'list' && renamingProjectId.value !== project.id) closeProjectList();
     },
   });
 
@@ -806,14 +825,37 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
       onWindowDragPointerCancel();
       return;
     }
+    if (renamingProjectId.value) {
+      cancelInlineRename();
+      return;
+    }
     if (showProjectModal.value) showProjectModal.value = false;
     closeContextMenu();
     if (projectListOpen.value) closeProjectList();
+    return;
+  }
+
+  const hovered = hoveredProject.value;
+  if (
+    shouldTriggerHoverRenameKey(ev, {
+      hasHoveredTarget: Boolean(hovered),
+      overlayOpen: showProjectModal.value || app.commandPaletteOpen,
+      alreadyRenaming: Boolean(renamingProjectId.value),
+      allowInsideProjectList: hovered?.surface === 'list',
+    }) &&
+    hovered
+  ) {
+    const targetProject = app.projects.find((p) => p.id === hovered.id);
+    if (!targetProject) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    startInlineRename(targetProject, hovered.surface);
   }
 }
 
 function onWindowBlur() {
   onWindowDragPointerCancel();
+  hoveredProject.value = null;
   closeTabContextMenu();
   closeProjectList();
 }
@@ -900,8 +942,10 @@ async function submitProject() {
       class="plist-trigger plist-trigger--titlebar"
       :class="{ 'plist-trigger--open': projectListOpen }"
       :aria-expanded="projectListOpen"
-      :title="activeProject ? `Project: ${activeProject.name} — click to switch, right-click for actions` : 'Switch project'"
-      @click="toggleProjectList"
+      :title="activeProject ? `Project: ${activeProject.name} — click to switch, F2 to rename, right-click for actions` : 'Switch project'"
+      @click="!(activeProject && renamingProjectId === activeProject.id && renameSurface === 'trigger') && toggleProjectList()"
+      @mouseenter="activeProject && setHoveredProject(activeProject.id, 'trigger')"
+      @mouseleave="activeProject && clearHoveredProject(activeProject.id, 'trigger')"
       @contextmenu="activeProject && openProjectContextMenu($event, activeProject, 'trigger')"
     >
       <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true" class="plist-trigger__grid">
@@ -910,7 +954,20 @@ async function submitProject() {
         <rect x="2" y="9" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
         <rect x="9.2" y="9" width="4.8" height="4.5" rx="1.1" stroke="currentColor" stroke-width="1.35" />
       </svg>
-      <span class="plist-trigger__label plist-trigger__label--titlebar">
+      <input
+        v-if="activeProject && renamingProjectId === activeProject.id && renameSurface === 'trigger'"
+        ref="renameInputEl"
+        v-model="renameDraft"
+        type="text"
+        class="chrome-tab__rename-input"
+        aria-label="Rename project"
+        @click.stop
+        @dblclick.stop
+        @keydown.enter.prevent="commitInlineRename(activeProject)"
+        @keydown.esc.prevent="cancelInlineRename"
+        @blur="commitInlineRename(activeProject)"
+      />
+      <span v-else class="plist-trigger__label plist-trigger__label--titlebar">
         {{ activeProject?.name || 'Projects' }}
       </span>
       <span
@@ -1011,7 +1068,9 @@ async function submitProject() {
         :aria-selected="activeProject?.id === p.id"
         :title="projectTabTitle(p)"
         @click="selectProjectTab(p.id)"
-        @dblclick.stop="startInlineRename(p)"
+        @dblclick.stop="startInlineRename(p, 'tab')"
+        @mouseenter="setHoveredProject(p.id, 'tab')"
+        @mouseleave="clearHoveredProject(p.id, 'tab')"
         @contextmenu.prevent.stop="openTabContextMenu($event, p)"
         @pointerdown="onTabPointerDown($event, p)"
       >
@@ -1021,7 +1080,7 @@ async function submitProject() {
           :class="dotClass(projectTabStatus(p.id)!)"
         />
         <input
-          v-if="renamingProjectId === p.id"
+          v-if="renamingProjectId === p.id && renameSurface === 'tab'"
           ref="renameInputEl"
           v-model="renameDraft"
           type="text"
@@ -1035,7 +1094,7 @@ async function submitProject() {
         />
         <span v-else class="chrome-tab__name">{{ p.name }}</span>
         <span
-          v-if="renamingProjectId !== p.id && projectNotification(p.id)"
+          v-if="!(renamingProjectId === p.id && renameSurface === 'tab') && projectNotification(p.id)"
           class="chrome-tab__notified mono"
           :class="`chrome-tab__notified--${projectNotification(p.id)!.tone}`"
           role="button"
@@ -1058,7 +1117,7 @@ async function submitProject() {
           <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
         </span>
         <span
-          v-if="renamingProjectId !== p.id && isTemporaryTab(p.id)"
+          v-if="!(renamingProjectId === p.id && renameSurface === 'tab') && isTemporaryTab(p.id)"
           class="chrome-tab__pin"
           role="button"
           tabindex="0"
@@ -1069,7 +1128,7 @@ async function submitProject() {
         >
           ☆
         </span>
-        <span v-if="renamingProjectId !== p.id && projectSessionCount(p.id) > 0" class="chrome-tab__count mono">
+        <span v-if="!(renamingProjectId === p.id && renameSurface === 'tab') && projectSessionCount(p.id) > 0" class="chrome-tab__count mono">
           {{ projectSessionCount(p.id) }}
         </span>
       </button>
@@ -1161,7 +1220,10 @@ async function submitProject() {
                 'plist-row--drop-bottom': listDragOverProjectId === p.id && listDragOverSide === 'bottom',
               }"
               :data-plist-project-id="p.id"
+              :title="`${p.name} — click to switch, F2 to rename, right-click for actions`"
               @click="selectProjectFromList(p)"
+              @mouseenter="setHoveredProject(p.id, 'list')"
+              @mouseleave="clearHoveredProject(p.id, 'list')"
               @contextmenu="openProjectContextMenu($event, p, 'list')"
               @pointerdown="onListRowPointerDown($event, p, false)"
             >
@@ -1196,9 +1258,22 @@ async function submitProject() {
                 class="sdot"
                 :class="dotClass(projectTabStatus(p.id)!)"
               />
-              <span class="plist-row__name">{{ p.name }}</span>
+              <input
+                v-if="renamingProjectId === p.id && renameSurface === 'list'"
+                ref="renameInputEl"
+                v-model="renameDraft"
+                type="text"
+                class="plist-row__rename-input"
+                aria-label="Rename project"
+                @click.stop
+                @dblclick.stop
+                @keydown.enter.prevent="commitInlineRename(p)"
+                @keydown.esc.prevent="cancelInlineRename"
+                @blur="commitInlineRename(p)"
+              />
+              <span v-else class="plist-row__name">{{ p.name }}</span>
               <span
-                v-if="projectNotification(p.id)"
+                v-if="!(renamingProjectId === p.id && renameSurface === 'list') && projectNotification(p.id)"
                 class="plist-row__notified mono"
                 :class="`plist-row__notified--${projectNotification(p.id)!.tone}`"
                 :title="projectNotification(p.id)!.tooltip"
@@ -1214,7 +1289,7 @@ async function submitProject() {
                 </svg>
                 <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
               </span>
-              <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
+              <span v-if="!(renamingProjectId === p.id && renameSurface === 'list') && projectSessionCount(p.id) > 0" class="plist-row__count mono">
                 {{ projectSessionCount(p.id) }}
               </span>
             </div>
@@ -1234,7 +1309,10 @@ async function submitProject() {
                 'plist-row--drop-bottom': listDragOverProjectId === p.id && listDragOverSide === 'bottom',
               }"
               :data-plist-project-id="p.id"
+              :title="`${p.name} — click to switch, F2 to rename, right-click for actions`"
               @click="selectProjectFromList(p)"
+              @mouseenter="setHoveredProject(p.id, 'list')"
+              @mouseleave="clearHoveredProject(p.id, 'list')"
               @contextmenu="openProjectContextMenu($event, p, 'list')"
               @pointerdown="onListRowPointerDown($event, p, false)"
             >
@@ -1269,9 +1347,22 @@ async function submitProject() {
                 class="sdot"
                 :class="dotClass(projectTabStatus(p.id)!)"
               />
-              <span class="plist-row__name">{{ p.name }}</span>
+              <input
+                v-if="renamingProjectId === p.id && renameSurface === 'list'"
+                ref="renameInputEl"
+                v-model="renameDraft"
+                type="text"
+                class="plist-row__rename-input"
+                aria-label="Rename project"
+                @click.stop
+                @dblclick.stop
+                @keydown.enter.prevent="commitInlineRename(p)"
+                @keydown.esc.prevent="cancelInlineRename"
+                @blur="commitInlineRename(p)"
+              />
+              <span v-else class="plist-row__name">{{ p.name }}</span>
               <span
-                v-if="projectNotification(p.id)"
+                v-if="!(renamingProjectId === p.id && renameSurface === 'list') && projectNotification(p.id)"
                 class="plist-row__notified mono"
                 :class="`plist-row__notified--${projectNotification(p.id)!.tone}`"
                 :title="projectNotification(p.id)!.tooltip"
@@ -1287,7 +1378,7 @@ async function submitProject() {
                 </svg>
                 <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
               </span>
-              <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
+              <span v-if="!(renamingProjectId === p.id && renameSurface === 'list') && projectSessionCount(p.id) > 0" class="plist-row__count mono">
                 {{ projectSessionCount(p.id) }}
               </span>
             </div>
@@ -1306,7 +1397,10 @@ async function submitProject() {
                 'plist-row--drop-bottom': listDragOverProjectId === p.id && listDragOverSide === 'bottom',
               }"
               :data-plist-project-id="p.id"
+              :title="`${p.name} — click to switch, F2 to rename, right-click for actions`"
               @click="selectProjectFromList(p)"
+              @mouseenter="setHoveredProject(p.id, 'list')"
+              @mouseleave="clearHoveredProject(p.id, 'list')"
               @contextmenu="openProjectContextMenu($event, p, 'list')"
               @pointerdown="onListRowPointerDown($event, p, false)"
             >
@@ -1342,9 +1436,22 @@ async function submitProject() {
                 class="sdot"
                 :class="dotClass(projectTabStatus(p.id)!)"
               />
-              <span class="plist-row__name">{{ p.name }}</span>
+              <input
+                v-if="renamingProjectId === p.id && renameSurface === 'list'"
+                ref="renameInputEl"
+                v-model="renameDraft"
+                type="text"
+                class="plist-row__rename-input"
+                aria-label="Rename project"
+                @click.stop
+                @dblclick.stop
+                @keydown.enter.prevent="commitInlineRename(p)"
+                @keydown.esc.prevent="cancelInlineRename"
+                @blur="commitInlineRename(p)"
+              />
+              <span v-else class="plist-row__name">{{ p.name }}</span>
               <span
-                v-if="projectNotification(p.id)"
+                v-if="!(renamingProjectId === p.id && renameSurface === 'list') && projectNotification(p.id)"
                 class="plist-row__notified mono"
                 :class="`plist-row__notified--${projectNotification(p.id)!.tone}`"
                 :title="projectNotification(p.id)!.tooltip"
@@ -1360,7 +1467,7 @@ async function submitProject() {
                 </svg>
                 <span v-if="projectNotification(p.id)!.count > 1">{{ projectNotification(p.id)!.count }}</span>
               </span>
-              <span v-if="projectSessionCount(p.id) > 0" class="plist-row__count mono">
+              <span v-if="!(renamingProjectId === p.id && renameSurface === 'list') && projectSessionCount(p.id) > 0" class="plist-row__count mono">
                 {{ projectSessionCount(p.id) }}
               </span>
             </div>
@@ -2233,6 +2340,21 @@ async function submitProject() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.plist-row__rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-accent-primary);
+  background: var(--ae-bg-canvas);
+  color: var(--ae-text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  outline: none;
 }
 
 .plist-row__count {

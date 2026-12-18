@@ -51,6 +51,7 @@ import {
   queueIndexForCursor,
   recallPositionLabel,
 } from '@/utils/queueRecall';
+import { resolveComposerCtrlCue, resolveSendNowTarget } from '@/utils/sendNowTarget';
 import type { QueuedPromptItem } from '@/stores/app';
 import { buildQueuedPromptNormSet, findQueueItemForText } from '@/utils/chatQueueDedup';
 
@@ -183,11 +184,26 @@ function onAgentComposerKeydown(e: KeyboardEvent) {
     return;
   }
 
-  // Ctrl/Cmd+Enter sends past a running turn; plain Enter sends; Shift+Enter is a newline.
+  // Ctrl/Cmd+Enter sends past a running turn (composer text or newest queued prompt); plain Enter sends; Shift+Enter is a newline.
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     if (isRecalling.value) return void saveQueueRecallEdit();
-    void sendDirectAgentMessage(true);
+    const target = resolveSendNowTarget({
+      composerHasContent: Boolean(agentComposer.value.trim()),
+      isRecalling: isRecalling.value,
+      queued: selectedAgentQueue.value.map((q) => ({
+        id: q.id,
+        createdAt: q.created_at,
+      })),
+    });
+    if (target.kind === 'composer') {
+      void sendDirectAgentMessage(true);
+      return;
+    }
+    if (target.kind === 'queued') {
+      const item = selectedAgentQueue.value.find((q) => q.id === target.id);
+      if (item) void sendQueuedNow(item);
+    }
     return;
   }
   if (e.key === 'Enter' && !e.shiftKey) {
@@ -830,8 +846,47 @@ function isNonEditorInput(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
+const sfCtrlHeld = ref(false);
+
+const sfComposerCtrlCue = computed(() =>
+  resolveComposerCtrlCue({
+    ctrlHeld: sfCtrlHeld.value && sidebarMode.value === 'agents',
+    isSessionBusy: selectedAgentBusy.value,
+    composerHasContent: Boolean(agentComposer.value.trim()),
+    isRecalling: isRecalling.value,
+    queued: selectedAgentQueue.value.map((q) => ({
+      id: q.id,
+      createdAt: q.created_at,
+    })),
+  })
+);
+
+function handleAgentComposerSubmit() {
+  if (isRecalling.value) {
+    void saveQueueRecallEdit();
+    return;
+  }
+  const cue = sfComposerCtrlCue.value;
+  if (cue.forceShowSubmitForQueued && cue.target.kind === 'queued') {
+    const targetId = cue.target.id;
+    const item = selectedAgentQueue.value.find((q) => q.id === targetId);
+    if (item) {
+      void sendQueuedNow(item);
+      return;
+    }
+  }
+  if (cue.armed && cue.target.kind === 'composer') {
+    void sendDirectAgentMessage(true);
+    return;
+  }
+  void sendDirectAgentMessage(false);
+}
+
 function handleKeydown(ev: KeyboardEvent) {
   if (!isSpecFlowActive.value) return;
+  if (ev.ctrlKey || ev.metaKey || ev.key === 'Control' || ev.key === 'Meta') {
+    sfCtrlHeld.value = true;
+  }
   const isMod = ev.metaKey || ev.ctrlKey;
   if (isMod && ev.key.toLowerCase() === 'k') {
     ev.preventDefault();
@@ -900,10 +955,20 @@ async function handleRedoActive() {
   }
 }
 
+function handleKeyup(ev: KeyboardEvent) {
+  sfCtrlHeld.value = Boolean(ev.ctrlKey || ev.metaKey);
+}
+
+function handleSpecFlowWindowBlur() {
+  sfCtrlHeld.value = false;
+}
+
 onMounted(async () => {
   isSpecFlowActive.value = true;
   window.addEventListener('keydown', handleKeydown);
   document.addEventListener('mousedown', handleOwnerOutsidePointer);
+  window.addEventListener('keyup', handleKeyup);
+  window.addEventListener('blur', handleSpecFlowWindowBlur);
   await sf.loadProject();
   sf.startBackgroundSync();
   if (!selectedAgentId.value && sf.projectAgents[0]) {
@@ -924,6 +989,7 @@ onDeactivated(() => {
   isSpecFlowActive.value = false;
   ownerMenuOpen.value = false;
   overflowOpen.value = false;
+  sfCtrlHeld.value = false;
   sf.stopBackgroundSync();
   void sf.flushActiveContent();
   void sf.flushActiveContext();
@@ -931,7 +997,10 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   isSpecFlowActive.value = false;
+  sfCtrlHeld.value = false;
   window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('keyup', handleKeyup);
+  window.removeEventListener('blur', handleSpecFlowWindowBlur);
   document.removeEventListener('mousedown', handleOwnerOutsidePointer);
   sf.stopBackgroundSync();
   void sf.flushActiveContent();
@@ -2567,7 +2636,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
               </div>
             </div>
 
-            <form class="sf-fs-composer" @submit.prevent="sendDirectAgentMessage(false)">
+            <form class="sf-fs-composer" @submit.prevent="handleAgentComposerSubmit">
               <!-- Editing a queued prompt recalled with Up: Enter saves it, it does not send -->
               <div v-if="isRecalling" class="sf-recall-bar">
                 <span class="sf-queue-dot" aria-hidden="true" />
@@ -2595,6 +2664,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   v-if="selectedAgentBusy && agentComposer.trim()"
                   type="button"
                   class="sf-btn-ghost sf-composer-now"
+                  :class="{ 'sf-composer-now--armed': sfComposerCtrlCue.highlightSendNow }"
                   title="Send now, interrupting the current turn (Ctrl/Cmd + Enter)"
                   :disabled="agentSending"
                   @click="sendDirectAgentMessage(true)"
@@ -2604,17 +2674,31 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 <button
                   type="submit"
                   class="sf-btn-primary"
-                  :disabled="!agentComposer.trim() || agentSendProgress.busy"
+                  :class="{
+                    'sf-btn-primary--demoted': sfComposerCtrlCue.demoteSubmitButton,
+                    'sf-btn-primary--force-queued': sfComposerCtrlCue.forceShowSubmitForQueued,
+                  }"
+                  :disabled="(!agentComposer.trim() && !sfComposerCtrlCue.forceShowSubmitForQueued) || agentSendProgress.busy"
                   :aria-busy="agentSendProgress.busy"
-                  :title="agentSendProgress.title"
+                  :title="
+                    agentSendProgress.busy
+                      ? agentSendProgress.title
+                      : sfComposerCtrlCue.forceShowSubmitForQueued
+                        ? 'Send queued message now (Ctrl/Cmd + Enter)'
+                        : selectedAgentBusy
+                          ? 'Queue follow-up (Enter)'
+                          : 'Send message (Enter)'
+                  "
                 >
                   <span v-if="agentSendProgress.busy" class="sf-send-spinner" aria-hidden="true" />
                   {{
                     agentSendProgress.busy
                       ? agentSendProgress.label
-                      : selectedAgentBusy
-                        ? 'Queue'
-                        : 'Send'
+                      : sfComposerCtrlCue.forceShowSubmitForQueued
+                        ? 'Send all'
+                        : selectedAgentBusy
+                          ? 'Queue'
+                          : 'Send'
                   }}
                 </button>
               </div>
@@ -4347,6 +4431,26 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
 
 .sf-composer-now {
   flex: 0 0 auto;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease, box-shadow 110ms ease;
+}
+
+.sf-composer-now--armed {
+  background: var(--ae-accent-primary, #8b7dff);
+  border-color: var(--ae-accent-primary, #8b7dff);
+  color: #0b0d12;
+  font-weight: 700;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 26%, transparent);
+}
+
+.sf-btn-primary--demoted {
+  background: transparent;
+  border: 1px solid var(--ae-border-default, rgba(255, 255, 255, 0.16));
+  color: var(--ae-text-muted, #8a92a6);
+  font-weight: 600;
+}
+
+.sf-btn-primary--force-queued {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 26%, transparent);
 }
 
 .sf-muted-pill {

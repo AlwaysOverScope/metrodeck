@@ -79,3 +79,71 @@ function parseTime(raw: string | null | undefined): number | null {
   const ms = Date.parse(raw);
   return Number.isFinite(ms) ? ms : null;
 }
+
+export interface ComposerCtrlCueInput extends SendNowInput {
+  /** Whether Ctrl (or Cmd on macOS) is currently held down. */
+  ctrlHeld: boolean;
+  /** Whether the session is actively working (so the separate "Send now" button appears for typed text). */
+  isSessionBusy: boolean;
+}
+
+export interface ComposerCtrlCue {
+  /** True when Ctrl+Enter has a live force-send target right now. */
+  armed: boolean;
+  /** The exact target Ctrl+Enter would force-send. */
+  target: SendNowTarget;
+  /** Render the double-up-arrow ("send all / force now") icon on the submit button. */
+  showDoubleArrow: boolean;
+  /** Flip the "Send now" pill to the solid highlighted primary accent. */
+  highlightSendNow: boolean;
+  /** Flip the submit arrow button to muted/outlined so "Send now" reads as the primary action. */
+  demoteSubmitButton: boolean;
+  /** Keep the submit button visible & enabled when composer is empty but a queued item can be force-sent. */
+  forceShowSubmitForQueued: boolean;
+}
+
+export function resolveComposerCtrlCue(input: ComposerCtrlCueInput): ComposerCtrlCue {
+  if (!input.ctrlHeld || input.isRecalling) {
+    return {
+      armed: false,
+      target: { kind: 'none' },
+      showDoubleArrow: false,
+      highlightSendNow: false,
+      demoteSubmitButton: false,
+      forceShowSubmitForQueued: false,
+    };
+  }
+
+  const target = resolveSendNowTarget(input);
+  if (target.kind === 'none') {
+    return {
+      armed: false,
+      target,
+      showDoubleArrow: false,
+      highlightSendNow: false,
+      demoteSubmitButton: false,
+      forceShowSubmitForQueued: false,
+    };
+  }
+
+  if (target.kind === 'composer') {
+    return {
+      armed: true,
+      target,
+      showDoubleArrow: true,
+      highlightSendNow: input.isSessionBusy,
+      demoteSubmitButton: input.isSessionBusy,
+      forceShowSubmitForQueued: false,
+    };
+  }
+
+  // target.kind === 'queued' (composer is empty, queued prompt(s) ready to force-send)
+  return {
+    armed: true,
+    target,
+    showDoubleArrow: true,
+    highlightSendNow: false,
+    demoteSubmitButton: false,
+    forceShowSubmitForQueued: true,
+  };
+}

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  correlateTranscript,
   formatChatTime,
   parseUserMessageParts,
   summarizeActivityCalls,
@@ -80,4 +81,34 @@ test('summarizeActivityCalls reports thinking when there are no tool calls', () 
 
 test('formatChatTime returns empty string rather than throwing on junk', () => {
   assert.equal(formatChatTime('not-a-date'), '');
+});
+
+test('correlateTranscript renders consecutive Inbox Q&A answers as separate overlay cards', () => {
+  const { items } = correlateTranscript([
+    {
+      id: 'u1',
+      role: 'user',
+      text: '[User answered your question "First question?"]: First answer',
+    },
+    {
+      id: 'u2',
+      role: 'user',
+      text: '[User answered your question "You said "anecdotes" — clarify?"]: Second answer',
+    },
+    {
+      id: 'u3',
+      role: 'user',
+      text: '[User answered your question "Q3"]: A3\n\n[User answered your question "Q4"]: A4',
+    },
+  ]);
+
+  assert.equal(items.length, 4);
+  assert.equal(items[0].specialMessage?.kind, 'approval_answer');
+  assert.equal(items[0].specialMessage?.title, 'First question?');
+  assert.equal(items[1].specialMessage?.kind, 'approval_answer');
+  assert.equal(items[1].specialMessage?.title, 'You said "anecdotes" — clarify?');
+  assert.equal(items[2].id, 'u3');
+  assert.equal(items[2].specialMessage?.title, 'Q3');
+  assert.equal(items[3].id, 'u3#seg-1');
+  assert.equal(items[3].specialMessage?.title, 'Q4');
 });

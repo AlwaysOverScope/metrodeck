@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   formatPromptPreview,
   parsePromptMessage,
+  parsePromptMessageSegments,
 } from '../src/utils/specialChatMessages.ts';
 
 test('normal user messages remain untouched and never false-positive on brackets', () => {
@@ -130,4 +131,46 @@ test('parses Autonomous /goal prompts and daemon restart recovery notices', () =
   );
   assert.equal(resumed.special?.kind, 'system');
   assert.equal(resumed.special?.badge, 'Auto-Resumed');
+});
+
+test('parses Inbox Q&A answers whose question title contains embedded double quotes', () => {
+  const quoted = parsePromptMessage(
+    '[User answered your question "You said "lets build for better anecdotes and such" — I want to make sure I build the right thin"]: Well all of it to be honest would be great.'
+  );
+  assert.equal(quoted.special?.kind, 'approval_answer');
+  assert.equal(quoted.special?.badge, 'Inbox Answer');
+  assert.equal(quoted.special?.subBadge, 'Answered');
+  assert.equal(
+    quoted.special?.title,
+    'You said "lets build for better anecdotes and such" — I want to make sure I build the right thin'
+  );
+  assert.equal(quoted.special?.body, 'Well all of it to be honest would be great.');
+});
+
+test('parsePromptMessageSegments splits consecutive Inbox Q&A answers in one turn', () => {
+  const combined = [
+    '[User answered your question "Which stack?"]: Web + WebGPU\nNote: Keep desktop fallback',
+    '',
+    '[User answered your question "You said "anecdotes" — clarify?"]: Physically based lighting',
+  ].join('\n');
+
+  const segments = parsePromptMessageSegments(combined);
+  assert.equal(segments.length, 2);
+  assert.equal(segments[0].special?.kind, 'approval_answer');
+  assert.equal(segments[0].special?.title, 'Which stack?');
+  assert.equal(segments[0].special?.body, 'Web + WebGPU\nNote: Keep desktop fallback');
+  assert.equal(segments[1].special?.kind, 'approval_answer');
+  assert.equal(segments[1].special?.title, 'You said "anecdotes" — clarify?');
+  assert.equal(segments[1].special?.body, 'Physically based lighting');
+});
+
+test('parsePromptMessageSegments splits a normal user message followed by an Inbox Q&A answer', () => {
+  const combined = 'Quick follow-up\n\n[User answered your question "Run tests?"]: Unit tests, Build';
+  const segments = parsePromptMessageSegments(combined);
+  assert.equal(segments.length, 2);
+  assert.equal(segments[0].special, null);
+  assert.equal(segments[0].cleanText, 'Quick follow-up');
+  assert.equal(segments[1].special?.kind, 'approval_answer');
+  assert.equal(segments[1].special?.title, 'Run tests?');
+  assert.equal(segments[1].special?.body, 'Unit tests, Build');
 });

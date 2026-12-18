@@ -14,6 +14,11 @@ import AeReviewSummary from './AeReviewSummary.vue';
 import AeDiffViewer from './AeDiffViewer.vue';
 import { isAndroidNativeApp, openAuthBrowser, triggerHaptic } from '@/services/androidBridge';
 import { safeHttpUrl } from '@/utils/urlSafety';
+import {
+  buildUserQuestionPayload,
+  isMultiSelectQuestion,
+  toggleQuestionSelection,
+} from '@/utils/userQuestion';
 import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/composables/useContextMenu';
 
 const router = useRouter();
@@ -136,6 +141,7 @@ const questionContext = computed(() =>
   pickString(previewObj.value.context, previewObj.value.details, previewObj.value.background)
 );
 const allowFreeText = computed(() => previewObj.value.allow_free_text !== false);
+const isMultiSelect = computed(() => isMultiSelectQuestion(previewObj.value));
 
 function questionOptionSortKey(opt: string): [number, number] | null {
   const trimmed = opt.trim().replace(/^option\s+/i, '');
@@ -195,10 +201,33 @@ const questionOptions = computed<QuestionOption[]>(() => {
   return [...keyed, ...unkeyed].map((x) => x.opt);
 });
 const questionAnswer = ref('');
+const selectedQuestionOptions = ref<string[]>([]);
+
+function isQuestionOptionSelected(opt: QuestionOption): boolean {
+  if (isMultiSelect.value) {
+    return selectedQuestionOptions.value.includes(opt.value);
+  }
+  return questionAnswer.value === opt.value;
+}
 
 function selectQuestionOption(opt: QuestionOption) {
+  if (isMultiSelect.value) {
+    selectedQuestionOptions.value = toggleQuestionSelection(
+      selectedQuestionOptions.value,
+      opt.value
+    );
+    return;
+  }
   questionAnswer.value = opt.value;
 }
+
+const questionSubmitPayload = computed(() =>
+  buildUserQuestionPayload({
+    multiSelect: isMultiSelect.value,
+    selectedOptions: selectedQuestionOptions.value,
+    freeText: questionAnswer.value,
+  })
+);
 
 // Suggestion Box (`suggestion`)
 const suggestionProposal = computed(() =>
@@ -417,6 +446,7 @@ watch(
     memoOverride.value = String(previewObj.value.memo ?? '');
     decisionNote.value = '';
     questionAnswer.value = '';
+    selectedQuestionOptions.value = [];
     selectedAccessTtl.value = accessInitialTtl.value ?? 900;
     selectedReviewAction.value =
       (codeReviewPreview.value?.action as CodeReviewAction) ||
@@ -434,7 +464,12 @@ const ttlOptions = [
 const isPending = computed(() => props.item.status === 'pending');
 
 const approveButtonLabel = computed(() => {
-  if (isUserQuestion.value) return 'Send Answer';
+  if (isUserQuestion.value) {
+    if (isMultiSelect.value && selectedQuestionOptions.value.length > 0) {
+      return `Send Answers (${selectedQuestionOptions.value.length})`;
+    }
+    return 'Send Answer';
+  }
   if (isSuggestion.value) return 'Approve & Create PR';
   if (isAccessRequest.value) return 'Grant Access';
   if (isComputeAccess.value) {
@@ -457,21 +492,24 @@ const denyButtonLabel = computed(() => {
 
 const approveDisabled = computed(() => {
   if (Boolean(props.queuedCommandId)) return true;
-  if (isUserQuestion.value && !questionAnswer.value.trim()) return true;
+  if (isUserQuestion.value && !questionSubmitPayload.value) return true;
   return false;
 });
 
 function submitDecision(approve: boolean) {
-  if (approve && isUserQuestion.value && !questionAnswer.value.trim()) return;
+  if (approve && isUserQuestion.value && !questionSubmitPayload.value) return;
   triggerHaptic(approve ? 'approve' : 'deny');
   const decision: DecideApprovalRequest = {
     approve,
     note: decisionNote.value.trim() || null,
   };
   if (approve && isUserQuestion.value) {
-    const answer = questionAnswer.value.trim();
-    decision.note = answer;
-    decision.override_args = { answer };
+    const payload = questionSubmitPayload.value!;
+    decision.note = payload.answer;
+    decision.override_args =
+      payload.selectedOptions.length > 0
+        ? { answer: payload.answer, selected_options: payload.selectedOptions }
+        : { answer: payload.answer };
   }
   if (approve && isAccessRequest.value) {
     decision.override_args =
@@ -715,7 +753,12 @@ function openApprovalContextMenu(ev: MouseEvent) {
 
     <!-- Inline Actionable Surface for Q&A, Suggestion, Access & Extension Cards -->
     <div v-if="isUserQuestion" class="detail-box qa-box">
-      <div class="overline">Agent Question</div>
+      <div class="qa-head-row">
+        <div class="overline">Agent Question</div>
+        <span v-if="isMultiSelect && questionOptions.length > 0" class="qa-multi-hint mono">
+          Select all that apply
+        </span>
+      </div>
       <p class="qa-question">{{ questionText }}</p>
       <p v-if="questionContext && questionContext !== questionText" class="qa-context">
         {{ questionContext }}
@@ -727,14 +770,38 @@ function openApprovalContextMenu(ev: MouseEvent) {
           :key="opt.value"
           type="button"
           class="qa-opt-pill"
+          :role="isMultiSelect ? 'checkbox' : undefined"
+          :aria-checked="isMultiSelect ? isQuestionOptionSelected(opt) : undefined"
           :class="{
-            'qa-opt-pill--selected': questionAnswer === opt.value,
+            'qa-opt-pill--selected': isQuestionOptionSelected(opt),
             'qa-opt-pill--recommended': isRecommendedOption(opt.label),
           }"
           :title="opt.description"
           @click="selectQuestionOption(opt)"
         >
           <span class="qa-opt-row">
+            <span
+              v-if="isMultiSelect"
+              class="qa-opt-check"
+              :class="{ 'qa-opt-check--on': isQuestionOptionSelected(opt) }"
+              aria-hidden="true"
+            >
+              <svg
+                v-if="isQuestionOptionSelected(opt)"
+                viewBox="0 0 12 12"
+                width="10"
+                height="10"
+                fill="none"
+              >
+                <path
+                  d="M2.4 6.2L5 8.8L9.6 3.5"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
             <span class="qa-opt-num mono">{{ optIdx + 1 }}</span>
             <span>{{ displayOptionLabel(opt.label) }}</span>
           </span>
@@ -743,12 +810,18 @@ function openApprovalContextMenu(ev: MouseEvent) {
       </div>
 
       <div v-if="isPending && (allowFreeText || questionOptions.length === 0)" class="ae-field" style="margin-top: 8px">
-        <label class="ae-label">Your Answer</label>
+        <label class="ae-label">
+          {{ isMultiSelect && questionOptions.length > 0 ? 'Additional Note (optional)' : 'Your Answer' }}
+        </label>
         <textarea
           v-model="questionAnswer"
           rows="2"
           class="ae-textarea"
-          placeholder="Select an option above or type your answer…"
+          :placeholder="
+            isMultiSelect && questionOptions.length > 0
+              ? 'Add optional custom note or details…'
+              : 'Select an option above or type your answer…'
+          "
           @keydown.meta.enter.prevent="submitDecision(true)"
           @keydown.ctrl.enter.prevent="submitDecision(true)"
         />
@@ -1704,6 +1777,43 @@ function openApprovalContextMenu(ev: MouseEvent) {
   border-color: var(--ae-accent-primary);
   background: var(--ae-accent-primary-soft);
   color: var(--ae-accent-primary);
+}
+
+.qa-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qa-multi-hint {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ae-text-muted);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--ae-bg-elevated);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.qa-opt-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.5px solid var(--ae-border-strong);
+  background: var(--ae-bg-canvas);
+  color: var(--ae-text-inverse);
+  flex-shrink: 0;
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+
+.qa-opt-check--on {
+  border-color: var(--ae-accent-primary);
+  background: var(--ae-accent-primary);
 }
 
 .qa-opt-desc {
