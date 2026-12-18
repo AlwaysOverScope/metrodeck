@@ -17,6 +17,12 @@ import {
   isSelfDesktopMachineInfra,
 } from '@/utils/cloudPeerMerge';
 import {
+  evaluateSpawnRuntimeAvailability,
+  pickPreferredEnabledRuntime,
+  type SpawnRuntimeAvailability,
+  type SpawnRuntimeId,
+} from '@/utils/spawnRuntimeAuth';
+import {
   assignCollaboratorColor,
   CollabDraftOtSession,
   transformCursorRange,
@@ -357,20 +363,6 @@ function mapEntityStatusToClawtree(s: string): ClawtreeStatus {
   if (s === 'working' || s === 'provisioning') return 'working';
   if (s === 'needs_input') return 'needs_input';
   return 'idle';
-}
-
-function isRuntimeAuthenticated(rt: string): boolean {
-  const normalized = rt.toLowerCase();
-  if (normalized !== 'agy' && normalized !== 'claude' && normalized !== 'codex') {
-    return true;
-  }
-  return app.connectedIntegrations.some((i) => {
-    const p = formatKind(i.provider);
-    if (normalized === 'claude') return p === 'anthropic' || i.supported_runtimes.includes('claude');
-    if (normalized === 'agy') return p === 'gemini' || i.supported_runtimes.includes('agy');
-    if (normalized === 'codex') return p === 'openai' || i.supported_runtimes.includes('codex');
-    return false;
-  });
 }
 
 // Track Clawtree-style "Completed" highlight: when a session finishes a turn (working -> idle),
@@ -2065,12 +2057,6 @@ watch(
   },
   { immediate: true }
 );
-
-const activeSessionNeedsAuth = computed(() => {
-  const s = activeSession.value;
-  if (!s) return false;
-  return !isRuntimeAuthenticated(s.runtime);
-});
 
 const activeSessionDegraded = computed(() => {
   const aid = activeSession.value?.entityId;
@@ -10608,6 +10594,73 @@ const selectedSpawnRuntimeTitle = computed(
   () => SPAWN_AGENT_OPTIONS.find((o) => o.id === selectedSpawnRuntime.value)?.title ?? 'Session'
 );
 
+const spawnRuntimeAvailabilityMap = computed<Record<SpawnRuntimeId, SpawnRuntimeAvailability>>(() => {
+  const target = selectedSpawnTarget.value;
+  const targetOffline = Boolean(selectedSpawnInfraOffline.value) || Boolean(target.isOffline);
+  const base = {
+    targetKind: target.kind,
+    targetId: target.id,
+    targetLabel: target.label,
+    targetOffline,
+    executionTarget: spawnForm.execution_target,
+    localIntegrations: app.integrations,
+    peerIntegrationsByInfra: app.peerIntegrationsByInfra,
+    hostEnv: hostEnv.value,
+  };
+  return {
+    agy: evaluateSpawnRuntimeAvailability({ ...base, runtime: 'agy' }),
+    claude: evaluateSpawnRuntimeAvailability({ ...base, runtime: 'claude' }),
+    codex: evaluateSpawnRuntimeAvailability({ ...base, runtime: 'codex' }),
+    custom: evaluateSpawnRuntimeAvailability({ ...base, runtime: 'custom' }),
+  };
+});
+
+const selectedSpawnRuntimeAvailability = computed<SpawnRuntimeAvailability>(
+  () => spawnRuntimeAvailabilityMap.value[selectedSpawnRuntime.value]
+);
+
+watch(
+  () => [spawnForm.target_key, spawnForm.execution_target, showSpawnModal.value] as const,
+  ([, , open]) => {
+    if (!open) return;
+    selectedSpawnRuntime.value = pickPreferredEnabledRuntime(
+      selectedSpawnRuntime.value,
+      spawnRuntimeAvailabilityMap.value
+    );
+  }
+);
+
+function openSpawnRuntimeSignIn(avail: SpawnRuntimeAvailability) {
+  showSpawnModal.value = false;
+  if (avail.providerKey && selectedSpawnTarget.value.kind === 'local') {
+    void router.push({ path: '/integrations', query: { login: avail.providerKey } });
+  } else {
+    void router.push({ path: '/integrations' });
+  }
+}
+
+function switchSpawnTargetToWsl() {
+  spawnForm.execution_target = 'wsl';
+  if (!spawnForm.execution_distro && usableWslDistros.value.length > 0) {
+    spawnForm.execution_distro = usableWslDistros.value[0];
+  }
+}
+
+function handleSpawnPrimaryAction() {
+  const avail = selectedSpawnRuntimeAvailability.value;
+  if (avail.enabled) {
+    void spawnWithRuntime(selectedSpawnRuntime.value);
+    return;
+  }
+  if (avail.switchToWslHint) {
+    switchSpawnTargetToWsl();
+    return;
+  }
+  if (avail.canSignIn) {
+    openSpawnRuntimeSignIn(avail);
+  }
+}
+
 // One-line digest of everything tucked behind "More options"
 const spawnOptionsSummary = computed(() => {
   const parts: string[] = [];
@@ -10821,6 +10874,11 @@ function prepareSpawnDefaults(seedOverride?: string, targetKeyOverride?: string)
 
 function openSpawnModal(seedOverride?: string, targetKeyOverride?: string) {
   prepareSpawnDefaults(seedOverride, targetKeyOverride);
+  void app.refreshIntegrations().catch(() => {});
+  selectedSpawnRuntime.value = pickPreferredEnabledRuntime(
+    selectedSpawnRuntime.value,
+    spawnRuntimeAvailabilityMap.value
+  );
   showSpawnModal.value = true;
 }
 
@@ -12810,17 +12868,6 @@ async function quickApproveSessionReview(approvalId: string) {
         </div>
       </div>
 
-      <!-- Unauthenticated Runtime Guard Banner -->
-      <div v-if="activeSession && activeSessionNeedsAuth" class="unauth-banner">
-        <span>
-          <strong class="mono">{{ activeSession.runtime }}</strong> is not signed in yet. Sign in under
-          Configuration → Integrations to launch the agent.
-        </span>
-        <RouterLink to="/integrations" class="ae-btn ae-btn--primary ae-btn--sm">
-          Log in →
-        </RouterLink>
-      </div>
-
       <!-- Voice Live Bar (Chat mode on Desktop; Android uses native keyboard dictation) -->
       <div
         v-if="activeSession && workMode === 'chat' && !isAndroidMobile && (recordingVoice || voiceProcessing)"
@@ -14676,7 +14723,7 @@ async function quickApproveSessionReview(approvalId: string) {
             </button>
           </div>
 
-          <!-- 1. Agent -->
+          <!-- 1. Agent (dynamically enabled/disabled for the selected Host machine) -->
           <div class="spawn-step">
             <span class="spawn-step__label">Agent</span>
             <div class="spawn-agent-grid">
@@ -14687,11 +14734,28 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="spawn-agent-card"
                 :class="[
                   `spawn-agent-card--${opt.accent}`,
-                  { 'spawn-agent-card--selected': selectedSpawnRuntime === opt.id },
+                  {
+                    'spawn-agent-card--selected': selectedSpawnRuntime === opt.id,
+                    'spawn-agent-card--unready': !spawnRuntimeAvailabilityMap[opt.id].enabled,
+                  },
                 ]"
                 :aria-pressed="selectedSpawnRuntime === opt.id"
+                :aria-disabled="!spawnRuntimeAvailabilityMap[opt.id].enabled"
+                :title="
+                  spawnRuntimeAvailabilityMap[opt.id].accountLabel ||
+                  spawnRuntimeAvailabilityMap[opt.id].statusLabel ||
+                  opt.title
+                "
                 @click="selectedSpawnRuntime = opt.id"
-                @dblclick="spawnWithRuntime(opt.id)"
+                @dblclick="
+                  spawnRuntimeAvailabilityMap[opt.id].enabled
+                    ? spawnWithRuntime(opt.id)
+                    : spawnRuntimeAvailabilityMap[opt.id].switchToWslHint
+                      ? switchSpawnTargetToWsl()
+                      : spawnRuntimeAvailabilityMap[opt.id].canSignIn
+                        ? openSpawnRuntimeSignIn(spawnRuntimeAvailabilityMap[opt.id])
+                        : undefined
+                "
               >
                 <div class="spawn-agent-icon" :class="`spawn-agent-icon--${opt.accent}`" aria-hidden="true">
                   <!-- AGY Spark Icon -->
@@ -14733,14 +14797,61 @@ async function quickApproveSessionReview(approvalId: string) {
                     />
                   </svg>
                 </div>
-                <span class="spawn-agent-title">{{ opt.title }}</span>
-                <span
-                  v-if="spawnWindowsCliHint(opt.id)"
-                  class="spawn-win-chip mono"
-                  :class="{ 'spawn-win-chip--ready': spawnWindowsCliHint(opt.id)?.endsWith('.exe') }"
-                >
-                  {{ spawnWindowsCliHint(opt.id) }}
+                <span class="spawn-agent-meta">
+                  <span class="spawn-agent-title">{{ opt.title }}</span>
+                  <span
+                    v-if="spawnRuntimeAvailabilityMap[opt.id].statusLabel"
+                    class="spawn-agent-status mono"
+                    :class="{
+                      'spawn-agent-status--wsl': spawnRuntimeAvailabilityMap[opt.id].switchToWslHint,
+                    }"
+                  >
+                    {{ spawnRuntimeAvailabilityMap[opt.id].statusLabel }}
+                  </span>
+                  <span
+                    v-else-if="spawnWindowsCliHint(opt.id)"
+                    class="spawn-win-chip mono"
+                    :class="{ 'spawn-win-chip--ready': spawnWindowsCliHint(opt.id)?.endsWith('.exe') }"
+                  >
+                    {{ spawnWindowsCliHint(opt.id) }}
+                  </span>
                 </span>
+              </button>
+            </div>
+
+            <!-- Inline action strip when selected agent is unavailable on the selected Host -->
+            <div
+              v-if="!selectedSpawnRuntimeAvailability.enabled && !selectedSpawnInfraOffline"
+              class="spawn-auth-notice"
+            >
+              <span class="spawn-auth-notice__text">
+                <template v-if="selectedSpawnRuntimeAvailability.reason === 'wsl_only'">
+                  <strong>{{ selectedSpawnRuntimeTitle }}</strong> is installed in WSL
+                  <template v-if="usableWslDistros[0]">({{ usableWslDistros[0] }})</template>, not native Windows.
+                </template>
+                <template v-else-if="selectedSpawnRuntimeAvailability.reason === 'not_signed_in'">
+                  <strong>{{ selectedSpawnRuntimeTitle }}</strong> isn't signed in on
+                  <strong>{{ selectedSpawnTarget.label }}</strong> yet.
+                </template>
+                <template v-else-if="selectedSpawnRuntimeAvailability.reason === 'not_installed'">
+                  <strong>{{ selectedSpawnRuntimeTitle }}</strong> CLI wasn't detected on this target.
+                </template>
+              </span>
+              <button
+                v-if="selectedSpawnRuntimeAvailability.switchToWslHint"
+                type="button"
+                class="ae-btn ae-btn--primary ae-btn--xs"
+                @click="switchSpawnTargetToWsl"
+              >
+                Switch to WSL
+              </button>
+              <button
+                v-else-if="selectedSpawnRuntimeAvailability.canSignIn"
+                type="button"
+                class="ae-btn ae-btn--primary ae-btn--xs"
+                @click="openSpawnRuntimeSignIn(selectedSpawnRuntimeAvailability)"
+              >
+                Sign in
               </button>
             </div>
           </div>
@@ -15201,10 +15312,28 @@ async function quickApproveSessionReview(approvalId: string) {
           <button
             type="button"
             class="ae-btn ae-btn--primary spawn-start-btn"
-            :disabled="Boolean(spawningRuntime) || Boolean(selectedSpawnInfraOffline)"
-            @click="spawnWithRuntime(selectedSpawnRuntime)"
+            :disabled="
+              Boolean(spawningRuntime) ||
+              Boolean(selectedSpawnInfraOffline) ||
+              (!selectedSpawnRuntimeAvailability.enabled &&
+                !selectedSpawnRuntimeAvailability.canSignIn &&
+                !selectedSpawnRuntimeAvailability.switchToWslHint)
+            "
+            @click="handleSpawnPrimaryAction"
           >
-            {{ spawningRuntime ? 'Starting…' : `Start ${selectedSpawnRuntimeTitle}` }}
+            <template v-if="spawningRuntime">Starting…</template>
+            <template v-else-if="selectedSpawnRuntimeAvailability.enabled">
+              Start {{ selectedSpawnRuntimeTitle }}
+            </template>
+            <template v-else-if="selectedSpawnRuntimeAvailability.switchToWslHint">
+              Switch to WSL{{ usableWslDistros[0] ? ` · ${usableWslDistros[0]}` : '' }}
+            </template>
+            <template v-else-if="selectedSpawnRuntimeAvailability.canSignIn">
+              Sign in to {{ selectedSpawnRuntimeTitle }}
+            </template>
+            <template v-else>
+              {{ selectedSpawnRuntimeTitle }} unavailable
+            </template>
           </button>
         </div>
       </div>
@@ -21260,6 +21389,51 @@ async function quickApproveSessionReview(approvalId: string) {
 .spawn-agent-card:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+.spawn-agent-card--unready {
+  opacity: 0.58;
+  border-style: dashed;
+}
+
+.spawn-agent-card--unready.spawn-agent-card--selected {
+  opacity: 0.9;
+}
+
+.spawn-agent-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.spawn-agent-status {
+  font-size: 10px;
+  color: var(--ae-text-muted);
+  line-height: 1.2;
+}
+
+.spawn-agent-status--wsl {
+  color: var(--ae-cyan-fg);
+}
+
+.spawn-auth-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  font-size: 12px;
+  color: var(--ae-text-secondary);
+}
+
+.spawn-auth-notice__text {
+  min-width: 0;
+  line-height: 1.4;
 }
 
 .spawn-agent-icon {
