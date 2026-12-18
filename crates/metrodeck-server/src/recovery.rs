@@ -2270,43 +2270,174 @@ pub struct RecoverOneBody {
     pub force: bool,
 }
 
-/// `POST /api/v1/agents/{id}/tmux/recover` — rebuild a dead/dormant (or force-restarted) tmux
-/// session with its full conversation transcript and saved permission/agent mode.
+fn clear_recovered_error_status(
+    state: &AppState,
+    agent_id: &str,
+    project_id: Option<String>,
+    prev_status: EntityStatus,
+    reason: &str,
+    transport: &str,
+) {
+    if matches!(prev_status, EntityStatus::Degraded | EntityStatus::Error) {
+        let _ = state
+            .store
+            .update_agent_session_status(agent_id, EntityStatus::Idle);
+        let _ = state
+            .store
+            .update_entity_status(agent_id, EntityStatus::Idle);
+        let _ = state.store.append_event(
+            "agent.status_changed",
+            Some(agent_id.to_string()),
+            project_id,
+            json!({
+                "agent_id": agent_id,
+                "status": EntityStatus::Idle,
+                "reason": reason,
+                "transport": transport,
+            }),
+        );
+    }
+}
+
+/// `POST /api/v1/agents/{id}/tmux/recover` — rebuild a dead/dormant (or force-restarted) agent
+/// session with its full conversation transcript and saved permission/agent mode, resetting any
+/// tripped crash-loop circuit breaker or `Degraded`/`Error` status.
 pub async fn api_tmux_recover_one(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
     body: Option<Json<RecoverOneBody>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let payload = json!({ "force": force });
+        let val = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/tmux/recover"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| {
+            if e.to_ascii_lowercase().contains("not found: agent session") {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "ended": true, "error": format!("session ended: {e}") })),
+                )
+            } else {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            }
+        })?;
+        crate::peer_federation::update_cached_federated_agent_status(&id, EntityStatus::Idle);
+        return Ok(Json(val));
+    }
+
     let spec = state
         .store
         .get_agent_session(&id)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
-    let sess_name = crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
     // Explicit manual recovery resets any tripped crash-loop circuit breaker.
     reset_crash_tracker(&id);
+
+    // Native ACP sessions run over direct structured stdio (never tmux): recover by tearing down
+    // any dead/errored ACP child handle (preserving retained transcript) and resuming in a fresh child.
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        crate::engine::cancel_watcher(&id);
+        crate::engine::clear_acp_inflight_checkpoint(&state, &id);
+        if force {
+            state.acp.recycle_session_preserving_transcript(&id).await;
+        }
+        match state.acp.ensure_session(&state, &id).await {
+            Ok(_) => {
+                clear_recovered_error_status(
+                    &state,
+                    &id,
+                    spec.project_id.clone(),
+                    spec.status,
+                    "manual_recovery",
+                    "acp",
+                );
+                state.acp.set_live_status(&id, EntityStatus::Idle).await;
+                let fresh_cid = state
+                    .acp
+                    .live_snapshot(&id)
+                    .await
+                    .and_then(|s| s.session_id)
+                    .or_else(|| {
+                        state
+                            .store
+                            .get_agent_session(&id)
+                            .ok()
+                            .and_then(|s| s.conversation_id)
+                    })
+                    .or(spec.conversation_id.clone());
+                let recovered = fresh_cid.is_some();
+                return Ok(Json(json!({
+                    "ok": true,
+                    "agent_id": id,
+                    "transport": "acp",
+                    "created": true,
+                    "recovered": recovered,
+                    "conversation_id": fresh_cid,
+                    "resume_source": if recovered { "acp_resume" } else { "acp_fresh" },
+                })));
+            }
+            Err(e) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                ));
+            }
+        }
+    }
+
+    let sess_name = crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
 
     if force {
         // Harvest latest conversation_id & mode BEFORE killing so rebuild preserves everything.
         harvest_live_session(&state, &spec, &sess_name).await;
-        let _ = crate::tmux::tmux_command()
-            .args(["kill-session", "-t", &format!("={sess_name}")])
-            .output()
-            .await;
+        crate::tmux::mark_tmux_session_unconfigured(&sess_name);
+        let _ = crate::tmux::tmux_command_for(
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .args(["kill-session", "-t", &format!("={sess_name}")])
+        .output()
+        .await;
     }
 
     match crate::tmux::ensure_tmux_session_detailed(&state, &id).await {
-        Ok(res) => Ok(Json(json!({
-            "ok": true,
-            "agent_id": id,
-            "tmux_session": res.session_name,
-            "created": res.created,
-            "recovered": res.recovered,
-            "conversation_id": res.conversation_id,
-            "resume_source": res.resume_source,
-            "mode": res.mode,
-            "attach_command": format!("tmux attach -t {}", res.session_name),
-        }))),
+        Ok(res) => {
+            clear_recovered_error_status(
+                &state,
+                &id,
+                spec.project_id.clone(),
+                spec.status,
+                "manual_recovery",
+                "tmux",
+            );
+            let now = now_secs();
+            update_manifest(&state, |m| {
+                if let Some(e) = m.entries.iter_mut().find(|e| e.agent_id == id) {
+                    e.last_recovered_at = Some(now);
+                    e.reaped_at = None;
+                }
+            });
+            Ok(Json(json!({
+                "ok": true,
+                "agent_id": id,
+                "transport": "tmux",
+                "tmux_session": res.session_name,
+                "created": res.created,
+                "recovered": res.recovered,
+                "conversation_id": res.conversation_id,
+                "resume_source": res.resume_source,
+                "mode": res.mode,
+                "attach_command": res.attach_command,
+            })))
+        }
         Err(e) => Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
@@ -2338,6 +2469,9 @@ pub async fn api_tmux_recover_all(
     let mut errors = Vec::new();
 
     for spec in sessions {
+        if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            continue;
+        }
         if let Some(ref pid) = project_filter {
             if spec.project_id.as_deref() != Some(pid.as_str()) {
                 continue;
@@ -2361,20 +2495,34 @@ pub async fn api_tmux_recover_all(
         }
         reset_crash_tracker(&spec.entity_id);
         if matches!(health, PaneHealth::PaneDead | PaneHealth::AgentProcessExitedToShell) {
-            let _ = crate::tmux::tmux_command()
-                .args(["kill-session", "-t", &format!("={sess_name}")])
-                .output()
-                .await;
+            crate::tmux::mark_tmux_session_unconfigured(&sess_name);
+            let _ = crate::tmux::tmux_command_for(
+                spec.execution_target,
+                spec.execution_distro.as_deref(),
+            )
+            .args(["kill-session", "-t", &format!("={sess_name}")])
+            .output()
+            .await;
         }
         match crate::tmux::ensure_tmux_session_detailed(&state, &spec.entity_id).await {
-            Ok(res) => recovered.push(json!({
-                "agent_id": spec.entity_id,
-                "tmux_session": res.session_name,
-                "recovered": res.recovered,
-                "conversation_id": res.conversation_id,
-                "resume_source": res.resume_source,
-                "mode": res.mode,
-            })),
+            Ok(res) => {
+                clear_recovered_error_status(
+                    &state,
+                    &spec.entity_id,
+                    spec.project_id.clone(),
+                    spec.status,
+                    "manual_recover_all",
+                    "tmux",
+                );
+                recovered.push(json!({
+                    "agent_id": spec.entity_id,
+                    "tmux_session": res.session_name,
+                    "recovered": res.recovered,
+                    "conversation_id": res.conversation_id,
+                    "resume_source": res.resume_source,
+                    "mode": res.mode,
+                }));
+            }
             Err(err) => errors.push(json!({
                 "agent_id": spec.entity_id,
                 "error": err,
@@ -3179,6 +3327,213 @@ mod tests {
                 skip_permissions: false,
                 source: "session_id",
             }
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_tmux_recover_one_proxies_federated_agent_to_peer() {
+        use axum::{routing::post, Router};
+
+        let tmp = std::env::temp_dir().join(format!("ae-rec-fed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("hub.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = crate::AppState::new(cfg, store);
+
+        let peer_app = Router::new().route(
+            "/api/v1/agents/{id}/tmux/recover",
+            post(
+                |AxumPath(id): AxumPath<String>, body: Option<Json<RecoverOneBody>>| async move {
+                    let force = body.map(|Json(b)| b.force).unwrap_or(false);
+                    Json(json!({
+                        "ok": true,
+                        "agent_id": id,
+                        "proxied": true,
+                        "force": force,
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, peer_app).await;
+        });
+
+        let remote_id = format!("agt-remote-recover-{}", uuid::Uuid::new_v4());
+        let peer = crate::peer_federation::PeerDaemon {
+            infra_id: "infra-peer-recover".into(),
+            infra_name: "Peer Recover".into(),
+            base_url: format!("http://{addr}"),
+            hosts: vec!["127.0.0.1".into()],
+            auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+        };
+        crate::peer_federation::record_remote_session_route(&remote_id, &peer);
+
+        let res = api_tmux_recover_one(
+            State(state),
+            AxumPath(remote_id.clone()),
+            Some(Json(RecoverOneBody { force: true })),
+        )
+        .await
+        .expect("federated session recovery must proxy to owning peer instead of 404");
+
+        assert_eq!(res.0["ok"], json!(true));
+        assert_eq!(res.0["proxied"], json!(true));
+        assert_eq!(res.0["force"], json!(true));
+        assert_eq!(res.0["agent_id"], json!(remote_id));
+
+        crate::peer_federation::forget_remote_session_route(&remote_id);
+        peer_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_tmux_recover_one_recovers_acp_session_and_clears_error_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("ae-rec-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("acp.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = crate::AppState::new(cfg, store);
+
+        let mock_bin = tmp.join("mock_acp_recover.py");
+        std::fs::write(
+            &mock_bin,
+            r#"#!/usr/bin/env python3
+import sys, json
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}), flush=True)
+    elif m == "session/load":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": msg["params"]["sessionId"]}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fresh-acp-cid"}}), flush=True)
+    elif m == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).unwrap();
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = format!("agt-acp-recover-{}", uuid::Uuid::new_v4());
+        let mut spec = dummy_spec(&agent_id, AgentRuntime::Agy, EntityStatus::Error);
+        spec.transport = metrodeck_protocol::AgentTransport::Acp;
+        spec.conversation_id = Some("existing-acp-cid".into());
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+        state
+            .store
+            .upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+                id: Some(agent_id.clone()),
+                kind: metrodeck_protocol::EntityKind::Agent,
+                name: spec.name.clone(),
+                status: EntityStatus::Error,
+                parent_id: None,
+                labels: BTreeMap::new(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let res = api_tmux_recover_one(
+            State(state.clone()),
+            AxumPath(agent_id.clone()),
+            Some(Json(RecoverOneBody { force: true })),
+        )
+        .await
+        .expect("ACP recovery must succeed without spawning tmux");
+
+        assert_eq!(res.0["ok"], json!(true));
+        assert_eq!(res.0["transport"], json!("acp"));
+        assert_eq!(res.0["recovered"], json!(true));
+        assert_eq!(res.0["conversation_id"], json!("existing-acp-cid"));
+
+        let healed = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(
+            healed.status,
+            EntityStatus::Idle,
+            "manual recovery must reset Error/Degraded status back to Idle in SQLite"
+        );
+        let healed_entity = state.store.get_entity(&agent_id).unwrap();
+        assert_eq!(healed_entity.status, EntityStatus::Idle);
+        let snap = state
+            .acp
+            .live_snapshot(&agent_id)
+            .await
+            .expect("recovered ACP child should be live");
+        assert_eq!(snap.status, Some(EntityStatus::Idle));
+
+        state.acp.close_session(&agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clear_recovered_error_status_heals_degraded_and_error_only() {
+        let tmp = std::env::temp_dir().join(format!("ae-rec-heal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("heal.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = crate::AppState::new(cfg, store);
+
+        let spec = dummy_spec("agt-degraded", AgentRuntime::Claude, EntityStatus::Degraded);
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+        state
+            .store
+            .upsert_entity(metrodeck_protocol::UpsertEntityRequest {
+                id: Some(spec.entity_id.clone()),
+                kind: metrodeck_protocol::EntityKind::Agent,
+                name: spec.name.clone(),
+                status: EntityStatus::Degraded,
+                parent_id: None,
+                labels: BTreeMap::new(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        clear_recovered_error_status(
+            &state,
+            &spec.entity_id,
+            spec.project_id.clone(),
+            EntityStatus::Degraded,
+            "manual_recovery",
+            "tmux",
+        );
+
+        assert_eq!(
+            state.store.get_agent_session(&spec.entity_id).unwrap().status,
+            EntityStatus::Idle
+        );
+        assert_eq!(
+            state.store.get_entity(&spec.entity_id).unwrap().status,
+            EntityStatus::Idle
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

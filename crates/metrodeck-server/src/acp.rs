@@ -14,7 +14,7 @@
 //!   Native JSON-RPC 2.0 (`initialize`, `thread/start|resume`, `turn/start`, `turn/interrupt`,
 //!   `item/agentMessage/delta`, `item/reasoning/*Delta`, `item/commandExecution|fileChange/requestApproval`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -343,7 +343,20 @@ pub struct AcpManager {
     /// the error message and any partial answer explaining what happened — and the next
     /// session re-numbers every message, so the UI re-keys the whole feed and loses scroll.
     retained: RwLock<HashMap<String, RetainedTranscript>>,
+    /// Remote session/trajectory IDs explicitly rejected by an ACP child (e.g. `trajectory not found`),
+    /// skipped on subsequent `session/load` attempts so recovery opens a fresh working session instead
+    /// of looping on a dead trajectory ID.
+    stale_session_ids: RwLock<HashSet<String>>,
     turn_timeout_override: RwLock<Option<Duration>>,
+}
+
+fn is_acp_stale_session_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("trajectory not found")
+        || lower.contains("session not found")
+        || lower.contains("thread not found")
+        || lower.contains("unknown session")
+        || lower.contains("invalid session")
 }
 
 /// Cap on retained messages per agent, so a long-lived session cannot grow without bound.
@@ -360,6 +373,7 @@ impl AcpManager {
     pub fn new() -> Self {
         Self {
             retained: RwLock::new(HashMap::new()),
+            stale_session_ids: RwLock::new(HashSet::new()),
             sessions: RwLock::new(HashMap::new()),
             bin_override: RwLock::new(None),
             turn_timeout_override: RwLock::new(None),
@@ -582,12 +596,23 @@ impl AcpManager {
             .ok_or_else(|| "ACP child missing stdout pipe".to_string())?;
         let stderr = child.stderr.take();
 
-        let initial_cid = spec
+        let raw_initial_cid = spec
             .conversation_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        let initial_cid = match raw_initial_cid {
+            Some(cid) if self.stale_session_ids.read().await.contains(&cid) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    conversation_id = %cid,
+                    "skipping stale ACP session id previously rejected by backend; starting fresh session"
+                );
+                None
+            }
+            other => other,
+        };
 
         let handle = Arc::new(AcpSessionHandle {
             agent_id: agent_id.to_string(),
@@ -1000,19 +1025,40 @@ impl AcpManager {
                     )
                     .await;
                 }
+                if is_acp_stale_session_error(&err_msg) {
+                    let stale_sid = handle.session_id.read().await.clone();
+                    if !stale_sid.trim().is_empty() {
+                        self.stale_session_ids.write().await.insert(stale_sid);
+                    }
+                }
+                // Retain the transcript BEFORE recycling so the error message and any partial
+                // reply always survive even when the child process is torn down.
+                self.retain_transcript(&handle).await;
                 if timed_out {
                     tracing::warn!(
                         agent_id = %agent_id,
                         protocol = handle.protocol.as_str(),
                         "ACP turn timed out; recycling unresponsive child process so the next turn resumes cleanly"
                     );
-                    self.recycle_timed_out_handle(agent_id, &handle).await;
-                }
-                // The reader loop retains the transcript when the child exits, which happens
-                // BEFORE this error path records the failure. Retain again so the marker and
-                // the partial reply are what survive, not the state from a moment earlier.
-                if handle.closed.load(Ordering::Relaxed) {
-                    self.retain_transcript(&handle).await;
+                    self.recycle_failed_handle(
+                        agent_id,
+                        &handle,
+                        "ACP turn timed out; recycling child process",
+                    )
+                    .await;
+                } else if !handle.closed.load(Ordering::Relaxed) {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        protocol = handle.protocol.as_str(),
+                        error = %err_msg,
+                        "ACP turn failed on live child; recycling handle so the next turn starts cleanly"
+                    );
+                    self.recycle_failed_handle(
+                        agent_id,
+                        &handle,
+                        "ACP turn failed; recycling child process",
+                    )
+                    .await;
                 }
                 Err(err_msg)
             }
@@ -1248,9 +1294,14 @@ impl AcpManager {
         Ok(true)
     }
 
-    /// Terminate and evict a specific handle whose turn timed out, so a deadlocked child
-    /// (e.g. Claude stuck in an unanswered tool/MCP call) is never reused by subsequent prompts.
-    async fn recycle_timed_out_handle(&self, agent_id: &str, handle: &Arc<AcpSessionHandle>) {
+    /// Terminate and evict a specific handle whose turn timed out or failed, so a deadlocked or
+    /// desynchronized child is never reused by subsequent prompts.
+    async fn recycle_failed_handle(
+        &self,
+        agent_id: &str,
+        handle: &Arc<AcpSessionHandle>,
+        reason: &str,
+    ) {
         {
             let mut sessions = self.sessions.write().await;
             if let Some(cur) = sessions.get(agent_id) {
@@ -1260,8 +1311,21 @@ impl AcpManager {
             }
         }
         handle.closed.store(true, Ordering::Relaxed);
+        handle.fail_all_pending(reason).await;
+        let _ = handle.child.lock().await.kill().await;
+    }
+
+    /// Tear down any live ACP child for `agent_id` while preserving its retained transcript
+    /// (used by explicit crash/session recovery so the chat history stays visible).
+    pub async fn recycle_session_preserving_transcript(&self, agent_id: &str) {
+        let removed = { self.sessions.write().await.remove(agent_id) };
+        let Some(handle) = removed else {
+            return;
+        };
+        self.retain_transcript(&handle).await;
+        handle.closed.store(true, Ordering::Relaxed);
         handle
-            .fail_all_pending("ACP turn timed out; recycling child process")
+            .fail_all_pending("ACP session recycled for recovery")
             .await;
         let _ = handle.child.lock().await.kill().await;
     }
@@ -3345,18 +3409,52 @@ fn wrap_acp_command_for_wsl(
     (wsl_bin, wsl_args)
 }
 
-fn claude_conversation_exists_on_disk(env_map: &BTreeMap<String, String>, cid: &str) -> bool {
-    let Some(claude_dir) = env_map.get("CLAUDE_CONFIG_DIR") else {
-        return false;
-    };
-    let projects_dir = PathBuf::from(claude_dir).join("projects");
-    let Ok(entries) = std::fs::read_dir(projects_dir) else {
-        return false;
-    };
+fn claude_conversation_exists_on_disk(
+    env_map: &BTreeMap<String, String>,
+    cid: &str,
+    preserve_host_env: bool,
+) -> bool {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = env_map
+        .get("CLAUDE_CONFIG_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        candidate_dirs.push(PathBuf::from(dir));
+    } else if preserve_host_env {
+        if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+            if !dir.trim().is_empty() {
+                candidate_dirs.push(PathBuf::from(dir.trim()));
+            }
+        }
+        if let Some(home) = env_map
+            .get("HOME")
+            .cloned()
+            .or_else(|| std::env::var("HOME").ok())
+            .or_else(|| std::env::var("USERPROFILE").ok())
+        {
+            if !home.trim().is_empty() {
+                candidate_dirs.push(PathBuf::from(home.trim()).join(".claude"));
+            }
+        }
+    } else if let Some(home) = env_map
+        .get("HOME")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        candidate_dirs.push(PathBuf::from(home).join(".claude"));
+    }
+
     let target_file = format!("{cid}.jsonl");
-    for entry in entries.flatten() {
-        if entry.path().join(&target_file).is_file() {
-            return true;
+    for claude_dir in candidate_dirs {
+        let projects_dir = claude_dir.join("projects");
+        let Ok(entries) = std::fs::read_dir(projects_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.path().join(&target_file).is_file() {
+                return true;
+            }
         }
     }
     false
@@ -3573,7 +3671,9 @@ async fn build_acp_spawn_config(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    if claude_conversation_exists_on_disk(&env_map, cid) {
+                    if cross_to_wsl
+                        || claude_conversation_exists_on_disk(&env_map, cid, preserve_host_env)
+                    {
                         args.extend(["--resume".into(), cid.to_string()]);
                     } else if uuid::Uuid::parse_str(cid).is_ok() {
                         args.extend(["--session-id".into(), cid.to_string()]);
@@ -5656,7 +5756,140 @@ for line in sys.stdin:
         assert!(!env_map.contains_key("PATH"));
         assert!(!env_map.contains_key("HOME"));
         let wslenv = env_map.get("WSLENV").expect("WSLENV should be set");
-        assert!(wslenv.contains("CLAUDE_CONFIG_DIR/p/u"));
+        assert_eq!(wslenv.contains("CLAUDE_CONFIG_DIR/p/u"), true);
         assert!(wslenv.contains("AE_AGENT_ID/u"));
+    }
+
+    #[test]
+    fn claude_conversation_exists_on_disk_supports_host_home_fallback() {
+        let tmp = std::env::temp_dir().join(format!("mdt-claude-home-{}", uuid::Uuid::new_v4()));
+        let cid = "11111111-2222-3333-4444-555555555555";
+        let proj = tmp.join(".claude").join("projects").join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join(format!("{cid}.jsonl")), "{}\n").unwrap();
+
+        let mut env_with_home = BTreeMap::new();
+        env_with_home.insert("HOME".into(), tmp.to_string_lossy().into_owned());
+        assert!(
+            claude_conversation_exists_on_disk(&env_with_home, cid, false),
+            "should find conversation under HOME/.claude when CLAUDE_CONFIG_DIR is unset"
+        );
+        assert!(
+            claude_conversation_exists_on_disk(&env_with_home, cid, true),
+            "host-native mode should also find existing conversation under HOME/.claude"
+        );
+        assert!(!claude_conversation_exists_on_disk(
+            &env_with_home,
+            "99999999-9999-9999-9999-999999999999",
+            true
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_trajectory_not_found_error_recycles_handle_and_recovers_on_next_turn() {
+        let tmp = std::env::temp_dir().join(format!("mdt-acp-traj-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, store);
+
+        // Mock ACP child that lazily accepts `session/load` for a dead trajectory ID, then fails
+        // `session/prompt` with `not_found: trajectory not found` — and succeeds once MetroDeck
+        // recycles the handle and starts a fresh `session/new`.
+        let mock = write_exec_script(
+            &tmp,
+            "mock_acp_traj.py",
+            r#"#!/usr/bin/env python3
+import sys, json
+cur_sid = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}), flush=True)
+    elif m == "session/load":
+        cur_sid = msg["params"]["sessionId"]
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": cur_sid}}), flush=True)
+    elif m == "session/new":
+        cur_sid = "fresh-traj-999"
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": cur_sid}}), flush=True)
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        if sid == "dead-traj-123":
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "not_found: trajectory not found: dead-traj-123"}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Recovered cleanly"}}}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+        state
+            .acp
+            .set_bin_override(Some(mock.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt-traj-recover";
+        let mut spec = make_acp_spec(agent_id, AgentRuntime::Agy);
+        spec.conversation_id = Some("dead-traj-123".into());
+        state.store.upsert_agent_session(spec).unwrap();
+
+        // Turn 1 hits `trajectory not found` -> must fail AND recycle the dead handle
+        let err = state
+            .acp
+            .run_prompt(&state, agent_id, "hello")
+            .await
+            .expect_err("first turn against dead trajectory should return error");
+        assert!(
+            err.contains("trajectory not found"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !state.acp.has_live_handle(agent_id).await,
+            "failed ACP child must be recycled instead of staying wedged"
+        );
+
+        // Retained transcript preserves the error message so the user sees what happened
+        let snap = state
+            .acp
+            .live_snapshot(agent_id)
+            .await
+            .expect("retained transcript should survive recycle");
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.role == "error" && m.text.contains("trajectory not found")),
+            "error message should remain in retained transcript"
+        );
+
+        // Turn 2 skips the known-stale `dead-traj-123`, opens `session/new`, and succeeds!
+        let (reply, reason) = state
+            .acp
+            .run_prompt(&state, agent_id, "try again")
+            .await
+            .expect("second turn must recover automatically in a fresh ACP session");
+        assert_eq!(reason, "end_turn");
+        assert_eq!(reply, "Recovered cleanly");
+        assert_eq!(
+            state
+                .store
+                .get_agent_session(agent_id)
+                .unwrap()
+                .conversation_id
+                .as_deref(),
+            Some("fresh-traj-999")
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
