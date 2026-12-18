@@ -633,6 +633,76 @@ function initMermaidForTheme(
   });
 }
 
+/**
+ * Escape bare `;` inside Mermaid `sequenceDiagram` text payloads as `#59;` (Mermaid's native
+ * entity escape) while preserving existing Mermaid `#<entity>;` sequences.
+ *
+ * Mermaid's sequenceDiagram lexer treats unescaped `;` as a statement separator even inside
+ * `Note ...: ...`, message labels, participant aliases, and block labels, causing cryptic
+ * `Expecting 'SOLID_ARROW'..., got 'NEWLINE'` parse errors whenever prose includes a semicolon.
+ */
+function escapeSequenceSemicolons(text: string): string {
+  return text.replace(/(#(?:\d+|x[0-9a-fA-F]+|[a-zA-Z]+);)|;/g, (_match, entity?: string) =>
+    entity ? entity : '#59;'
+  );
+}
+
+const SEQ_COLON_TEXT_RE =
+  /^(?:Note\s+(?:left\s+of|right\s+of|over)\b|title\b|[^\s;]+?\s*(?:<<-->>|<<->>|-->>|--x|--\)|--<<|->>|-x|-\)|-<<|-->|->))/i;
+const SEQ_ALIAS_RE =
+  /^(\s*(?:(?:create\s+)?(?:participant|actor))\s+\S+\s+as\s+)(.*)$/i;
+const SEQ_BLOCK_LABEL_RE =
+  /^(\s*(?:loop|alt|else|opt|par|and|critical|option|break)\s+)(.*)$/i;
+
+export function repairMermaidSequenceSemicolons(source: string): string {
+  if (!source || !source.includes(';')) return source;
+  if (detectMermaidDiagramKind(source) !== 'Sequence') return source;
+
+  const normalized = source.replace(/\r\n/g, '\n');
+  let changed = false;
+  const out = normalized.split('\n').map((line) => {
+    if (!line.includes(';')) return line;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('%%')) return line;
+
+    const colonIdx = line.indexOf(':');
+    if (colonIdx !== -1 && SEQ_COLON_TEXT_RE.test(trimmed)) {
+      const head = line.slice(0, colonIdx + 1);
+      const tail = line.slice(colonIdx + 1);
+      const fixedTail = escapeSequenceSemicolons(tail);
+      if (fixedTail !== tail) {
+        changed = true;
+        return head + fixedTail;
+      }
+      return line;
+    }
+
+    const aliasMatch = line.match(SEQ_ALIAS_RE);
+    if (aliasMatch) {
+      const fixedAlias = escapeSequenceSemicolons(aliasMatch[2]);
+      if (fixedAlias !== aliasMatch[2]) {
+        changed = true;
+        return aliasMatch[1] + fixedAlias;
+      }
+      return line;
+    }
+
+    const blockMatch = line.match(SEQ_BLOCK_LABEL_RE);
+    if (blockMatch) {
+      const fixedLabel = escapeSequenceSemicolons(blockMatch[2]);
+      if (fixedLabel !== blockMatch[2]) {
+        changed = true;
+        return blockMatch[1] + fixedLabel;
+      }
+      return line;
+    }
+
+    return line;
+  });
+
+  return changed ? out.join('\n') : source;
+}
+
 function cleanupOrphanMermaidNode(id: string) {
   if (typeof document === 'undefined') return;
   document.getElementById(id)?.remove();
@@ -673,17 +743,31 @@ export async function renderMermaidToSvg(
         return;
       }
       const id = `ae-mmd-${++renderSeq}-${Math.random().toString(36).slice(2, 7)}`;
+      let retryId: string | null = null;
       let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
         const mermaid = await loadMermaid();
         initMermaidForTheme(mermaid, themeMode);
-        const renderPromise = mermaid.render(id, code);
         const timeoutPromise = new Promise<never>((_resolve, reject) => {
           timeoutHandle = setTimeout(() => {
             reject(new Error('Mermaid diagram render timed out'));
           }, MERMAID_RENDER_TIMEOUT_MS);
         });
-        const { svg } = await Promise.race([renderPromise, timeoutPromise]);
+        let svg: string;
+        try {
+          ({ svg } = await Promise.race([mermaid.render(id, code), timeoutPromise]));
+        } catch (firstErr) {
+          cleanupOrphanMermaidNode(id);
+          const repaired = repairMermaidSequenceSemicolons(code);
+          if (repaired === code) throw firstErr;
+          retryId = `ae-mmd-${++renderSeq}-${Math.random().toString(36).slice(2, 7)}`;
+          try {
+            ({ svg } = await Promise.race([mermaid.render(retryId, repaired), timeoutPromise]));
+          } catch {
+            cleanupOrphanMermaidNode(retryId);
+            throw firstErr;
+          }
+        }
         const sanitizedSvg = sanitizeMermaidSvg(svg);
         if (!sanitizedSvg) {
           resolveResult({ ok: false, error: 'Mermaid diagram produced empty or invalid SVG output' });
@@ -698,6 +782,7 @@ export async function renderMermaidToSvg(
         resolveResult({ ok: true, svg: cleanSvg });
       } catch (err) {
         cleanupOrphanMermaidNode(id);
+        if (retryId) cleanupOrphanMermaidNode(retryId);
         const message = err instanceof Error ? err.message : String(err);
         resolveResult({ ok: false, error: message || 'Invalid Mermaid syntax' });
       } finally {
