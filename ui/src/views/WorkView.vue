@@ -177,6 +177,12 @@ import {
   inferActivityFromTranscriptMessages,
 } from '@/utils/agentActivity';
 import {
+  isPalerThinkingStatus,
+  resolveSessionRowStateLabel,
+  resolveSessionStateClass,
+  resolveSessionStatusDotClass,
+} from '@/utils/sessionStatusDisplay';
+import {
   correlateTranscript,
   parseUserMessageParts,
   trailingInterruptDivider,
@@ -2854,6 +2860,7 @@ interface SessionRowView {
     tooltip: string;
   } | null;
   dotClass: string;
+  palerThinking: boolean;
   stateLabel: string;
   stateClass: string;
   tooltip: string;
@@ -2870,14 +2877,6 @@ interface SessionRowView {
   timing: SessionResponseTiming | null;
 }
 
-function sessionRowStateLabel(s: UnifiedSession, completed: boolean): string {
-  if (s.pending) return 'starting';
-  if (s.status === 'working') return 'working';
-  if (s.status === 'needs_input') return 'input';
-  if (s.status === 'waiting_on_subagents') return 'waiting';
-  return completed ? 'done' : s.runtime;
-}
-
 function liveActivityForSession(s: UnifiedSession | null | undefined) {
   if (!s || s.pending || s.status !== 'working' || !s.entityId) return null;
   return (
@@ -2891,6 +2890,37 @@ const activeSessionWorkingDisplay = computed(() =>
     activeSession.value?.runtime ?? 'agent',
     liveActivityForSession(activeSession.value)
   )
+);
+
+const activeSessionStatusVisual = computed(() => {
+  const s = activeSession.value;
+  if (!s) {
+    return {
+      status: 'idle' as ClawtreeStatus,
+      completed: false,
+      activityKind: null as string | null,
+      activeBackgroundCount: 0,
+    };
+  }
+  const liveActivity = liveActivityForSession(s);
+  return {
+    status: s.status,
+    completed: isCompleted(s),
+    activityKind: liveActivity?.kind ?? null,
+    activeBackgroundCount: s.entityId ? (bgActivityByAgent[s.entityId]?.active_count ?? 0) : 0,
+  };
+});
+
+const isActiveSessionPalerThinking = computed(() =>
+  isPalerThinkingStatus(activeSessionStatusVisual.value)
+);
+
+const activeSessionDotClass = computed(() =>
+  resolveSessionStatusDotClass(activeSessionStatusVisual.value)
+);
+
+const activeSessionStateClass = computed(() =>
+  resolveSessionStateClass(activeSessionStatusVisual.value)
 );
 
 const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
@@ -2927,12 +2957,24 @@ const sessionRowViews = computed<Map<string, SessionRowView>>(() => {
         : null;
     const timing = sessionLastResponseTiming(s);
     const liveActivity = liveActivityForSession(s);
+    const activeBackgroundCount = s.entityId ? (bgActivityByAgent[s.entityId]?.active_count ?? 0) : 0;
+    const statusVisual = {
+      status: s.status,
+      completed,
+      activityKind: liveActivity?.kind ?? null,
+      activeBackgroundCount,
+    };
     out.set(s.key, {
       completed,
       notification,
-      dotClass: statusDotClass(s.status, completed),
-      stateLabel: sessionRowStateLabel(s, completed),
-      stateClass: completed ? 'state-text--completed' : `state-text--${s.status}`,
+      dotClass: resolveSessionStatusDotClass(statusVisual),
+      palerThinking: isPalerThinkingStatus(statusVisual),
+      stateLabel: resolveSessionRowStateLabel({
+        ...statusVisual,
+        pending: s.pending,
+        runtime: s.runtime,
+      }),
+      stateClass: resolveSessionStateClass(statusVisual),
       tooltip: sessionRowTooltip(s, timing, notifAlert),
       isOrchestrator: app.isOrchestratorRole(s.role),
       isDefaultTarget: Boolean(s.entityId && s.entityId === defaultTargetId),
@@ -2954,6 +2996,7 @@ const FALLBACK_ROW_VIEW: SessionRowView = {
   completed: false,
   notification: null,
   dotClass: 'sdot--idle',
+  palerThinking: false,
   stateLabel: '',
   stateClass: 'state-text--idle',
   tooltip: '',
@@ -8901,14 +8944,6 @@ onUnmounted(() => {
   }
 });
 
-function statusDotClass(st: ClawtreeStatus, completed = false) {
-  if (st === 'needs_input') return 'sdot--amber sdot--pulse';
-  if (st === 'working') return 'sdot--blue sdot--working';
-  if (st === 'waiting_on_subagents') return 'sdot--violet sdot--pulse';
-  if (completed) return 'sdot--emerald sdot--completed';
-  return 'sdot--idle';
-}
-
 function statusLabel(st: ClawtreeStatus, completed = false) {
   if (st === 'needs_input') return 'Needs input';
   if (st === 'working') return 'Working';
@@ -11993,6 +12028,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     <span
                       v-else-if="rowView(s.key).activityLabel"
                       class="session-row__preview-text session-row__preview-text--activity"
+                      :class="{ 'session-row__preview-text--activity-pale': rowView(s.key).palerThinking }"
                       :title="rowView(s.key).activityLabel!"
                     >
                       {{ rowView(s.key).activityLabel }}
@@ -12246,7 +12282,7 @@ async function quickApproveSessionReview(approvalId: string) {
               @pointercancel="onSessionHeaderPointerUp"
               @contextmenu.prevent="openSessionContextMenu($event, activeSession)"
             >
-              <span class="sdot" :class="statusDotClass(activeSession.status, isCompleted(activeSession))" />
+              <span class="sdot" :class="activeSessionDotClass" />
               <span class="stage-title">{{ activeSession.label }}</span>
               <svg
                 viewBox="0 0 12 12"
@@ -12262,7 +12298,7 @@ async function quickApproveSessionReview(approvalId: string) {
             <span class="stage-rt mono">{{ activeSession.runtime }}</span>
             <span
               class="stage-status"
-              :class="isCompleted(activeSession) ? 'state-text--completed' : `state-text--${activeSession.status}`"
+              :class="activeSessionStateClass"
             >
               {{ statusLabel(activeSession.status, isCompleted(activeSession)) }}
             </span>
@@ -12885,7 +12921,7 @@ async function quickApproveSessionReview(approvalId: string) {
             <div class="bg-panel__subhead mono">SUBAGENTS</div>
             <div v-for="sa in activeBgSplit.activeSubagents" :key="sa.id" class="bg-item">
               <div class="bg-item__row">
-                <span class="sdot sdot--violet sdot--pulse" />
+                <span class="sdot sdot--working-pale" />
                 <span class="bg-item__name">{{ sa.name }}</span>
                 <span v-if="sa.kind" class="bg-item__tag mono">{{ sa.kind }}</span>
                 <span class="bg-item__meta mono">{{ sa.status || 'active' }}</span>
@@ -13226,13 +13262,13 @@ async function quickApproveSessionReview(approvalId: string) {
             <div
               v-if="isSessionRunning"
               class="t3-working-row"
-              :class="{ 't3-working-row--awaiting': isSessionAwaitingBackgroundWork }"
+              :class="{ 't3-working-row--awaiting': isSessionAwaitingBackgroundWork || isActiveSessionPalerThinking }"
             >
               <span
                 class="sdot"
                 :class="
-                  isSessionAwaitingBackgroundWork
-                    ? 'sdot--violet sdot--pulse'
+                  isSessionAwaitingBackgroundWork || isActiveSessionPalerThinking
+                    ? 'sdot--working-pale'
                     : 'sdot--blue sdot--working'
                 "
               />
@@ -13266,7 +13302,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 :title="`Show background shells & subagents (${activeSessionBackgroundBadge})`"
                 @click="showBgPanel = true; void fetchBackgroundActivity(activeSession.entityId, false)"
               >
-                <span class="sdot sdot--violet sdot--pulse" />
+                <span class="sdot sdot--working-pale" />
                 <span>{{ activeSessionBackgroundBadge }}</span>
               </button>
               <button
@@ -17274,6 +17310,11 @@ async function quickApproveSessionReview(approvalId: string) {
   font-weight: 500;
 }
 
+.session-row__preview-text--activity-pale {
+  color: var(--ae-working-pale);
+  font-weight: 450;
+}
+
 .resource-row {
   width: 100%;
   text-align: left;
@@ -17340,8 +17381,9 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .state-text--working { color: var(--ae-accent-primary); font-weight: 600; }
+.state-text--working-pale,
+.state-text--waiting_on_subagents { color: var(--ae-working-pale); font-weight: 500; }
 .state-text--needs_input { color: var(--ae-amber-fg); font-weight: 600; }
-.state-text--waiting_on_subagents { color: var(--ae-violet-fg); font-weight: 600; }
 .state-text--completed { color: var(--ae-emerald-fg); font-weight: 600; }
 .state-text--idle { color: var(--ae-text-muted); }
 
@@ -18379,16 +18421,16 @@ async function quickApproveSessionReview(approvalId: string) {
   margin-left: 2px;
   padding: 1px 7px;
   border-radius: 999px;
-  border: 1px solid var(--ae-violet-border, rgba(139, 125, 255, 0.3));
-  background: var(--ae-violet-bg, rgba(139, 125, 255, 0.1));
-  color: var(--ae-violet-fg, #a78bfa);
+  border: 1px solid var(--ae-working-pale-border);
+  background: var(--ae-working-pale-bg);
+  color: var(--ae-working-pale);
   font: inherit;
   font-size: 10.5px;
   cursor: pointer;
 }
 
 .t3-bg-badge:hover {
-  border-color: var(--ae-violet-fg, #a78bfa);
+  border-color: var(--ae-working-pale);
 }
 
 .t3-working-dots {
