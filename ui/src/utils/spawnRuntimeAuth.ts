@@ -129,11 +129,12 @@ export function evaluateSpawnRuntimeAvailability(
 
     if (effectiveWindows && hasWinProbe && !installedOnWin) {
       if (env?.wsl_available && hasWslProbe && installedOnWsl) {
+        const wslAuthed = Boolean(env?.wsl_cli_auth?.[runtime]);
         return {
           runtime,
           enabled: false,
           reason: 'wsl_only',
-          statusLabel: 'WSL only',
+          statusLabel: wslAuthed ? 'WSL ready' : 'WSL only',
           accountLabel: null,
           canSignIn: false,
           switchToWslHint: true,
@@ -173,6 +174,34 @@ export function evaluateSpawnRuntimeAvailability(
         reason: 'ready',
         statusLabel: null,
         accountLabel: connected.account_label || null,
+        canSignIn: false,
+        switchToWslHint: false,
+        providerKey,
+      };
+    }
+
+    const hostCliSignedIn = effectiveWindows
+      ? Boolean(
+          env?.windows_cli_auth?.[runtime] ??
+            (daemonOs === 'windows' ? env?.local_cli_auth?.[runtime] : false)
+        )
+      : effectiveWsl
+        ? Boolean(
+            env?.wsl_cli_auth?.[runtime] ??
+              (daemonOs === 'wsl' ? env?.local_cli_auth?.[runtime] : false)
+          )
+        : Boolean(env?.local_cli_auth?.[runtime]);
+    if (hostCliSignedIn) {
+      return {
+        runtime,
+        enabled: true,
+        reason: 'ready',
+        statusLabel: null,
+        accountLabel: effectiveWsl
+          ? 'WSL login'
+          : effectiveWindows
+            ? 'Windows login'
+            : 'Host login',
         canSignIn: false,
         switchToWslHint: false,
         providerKey,

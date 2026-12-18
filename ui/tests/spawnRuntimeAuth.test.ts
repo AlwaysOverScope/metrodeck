@@ -166,4 +166,77 @@ describe('spawnRuntimeAuth per-machine availability', () => {
     });
     assert.equal(picked, 'claude');
   });
+
+  it('enables Claude on Windows and Claude + AGY in WSL when native host CLI logins are detected', () => {
+    const localDisconnected = [
+      makeIntegration('anthropic', 'disconnected'),
+      makeIntegration('gemini', 'disconnected'),
+      makeIntegration('openai', 'disconnected'),
+    ];
+    const hostAuthedEnv: HostEnvironmentCapabilities = {
+      ...winWithWslEnv,
+      windows_cli_auth: { claude: true, agy: false, codex: false },
+      wsl_cli_auth: { claude: true, agy: true, codex: false },
+      local_cli_auth: { claude: true, agy: false, codex: false },
+    };
+
+    const winClaude = evaluateSpawnRuntimeAvailability({
+      runtime: 'claude',
+      targetKind: 'local',
+      targetId: 'local-pc',
+      targetLabel: 'Local PC',
+      targetOffline: false,
+      executionTarget: 'native',
+      localIntegrations: localDisconnected,
+      peerIntegrationsByInfra: {},
+      hostEnv: hostAuthedEnv,
+    });
+    assert.equal(winClaude.enabled, true);
+    assert.equal(winClaude.reason, 'ready');
+    assert.equal(winClaude.accountLabel, 'Windows login');
+
+    const winAgy = evaluateSpawnRuntimeAvailability({
+      runtime: 'agy',
+      targetKind: 'local',
+      targetId: 'local-pc',
+      targetLabel: 'Local PC',
+      targetOffline: false,
+      executionTarget: 'native',
+      localIntegrations: localDisconnected,
+      peerIntegrationsByInfra: {},
+      hostEnv: hostAuthedEnv,
+    });
+    assert.equal(winAgy.enabled, false);
+    assert.equal(winAgy.reason, 'wsl_only');
+    assert.equal(winAgy.statusLabel, 'WSL ready');
+    assert.equal(winAgy.switchToWslHint, true);
+
+    const wslClaude = evaluateSpawnRuntimeAvailability({
+      runtime: 'claude',
+      targetKind: 'local',
+      targetId: 'local-pc',
+      targetLabel: 'Local PC',
+      targetOffline: false,
+      executionTarget: 'wsl',
+      localIntegrations: localDisconnected,
+      peerIntegrationsByInfra: {},
+      hostEnv: hostAuthedEnv,
+    });
+    assert.equal(wslClaude.enabled, true);
+    assert.equal(wslClaude.accountLabel, 'WSL login');
+
+    const wslAgy = evaluateSpawnRuntimeAvailability({
+      runtime: 'agy',
+      targetKind: 'local',
+      targetId: 'local-pc',
+      targetLabel: 'Local PC',
+      targetOffline: false,
+      executionTarget: 'wsl',
+      localIntegrations: localDisconnected,
+      peerIntegrationsByInfra: {},
+      hostEnv: hostAuthedEnv,
+    });
+    assert.equal(wslAgy.enabled, true);
+    assert.equal(wslAgy.accountLabel, 'WSL login');
+  });
 });

@@ -520,21 +520,28 @@ impl AcpManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
         if let Some(ref dir) = spawn_cfg.cwd {
             cmd.current_dir(dir);
         }
-        // Scrub ambient host provider/git secrets before applying MetroDeck's isolated env map.
-        for key in [
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "OPENAI_API_KEY",
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "GITLAB_TOKEN",
-            "GITLAB_ACCESS_TOKEN",
-        ] {
-            cmd.env_remove(key);
+        // Scrub ambient host provider/git secrets before applying MetroDeck's isolated env map,
+        // unless this session is explicitly using the host's native CLI login.
+        if !spawn_cfg.preserve_host_env {
+            for key in [
+                "ANTHROPIC_API_KEY",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "OPENAI_API_KEY",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GITLAB_TOKEN",
+                "GITLAB_ACCESS_TOKEN",
+            ] {
+                cmd.env_remove(key);
+            }
         }
         for (k, v) in &spawn_cfg.env_map {
             cmd.env(k, v);
@@ -3302,6 +3309,40 @@ struct AcpSpawnConfig {
     cwd: Option<String>,
     env_map: BTreeMap<String, String>,
     yolo_enabled: bool,
+    preserve_host_env: bool,
+}
+
+fn wrap_acp_command_for_wsl(
+    bin: &str,
+    args: Vec<String>,
+    cwd: Option<&str>,
+    distro: Option<&str>,
+    env_map: &mut BTreeMap<String, String>,
+) -> (String, Vec<String>) {
+    let wsl_bin = crate::interop::resolve_wsl_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "wsl.exe".to_string());
+    let mut wsl_args: Vec<String> = Vec::new();
+    if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
+        wsl_args.push("-d".into());
+        wsl_args.push(d.to_string());
+    }
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        wsl_args.push("--cd".into());
+        wsl_args.push(crate::interop::windows_to_wsl_path(dir));
+    }
+    // Never leak Windows PATH/HOME into WSL; bootstrap WSL PATH cleanly and exec "$@" with zero quoting loss.
+    env_map.remove("PATH");
+    env_map.remove("HOME");
+    let wslenv = crate::interop::build_wslenv_for_wsl_child(env_map);
+    if !wslenv.is_empty() {
+        env_map.insert("WSLENV".into(), wslenv);
+    }
+    let exec_script = format!("{}; exec \"$@\"", crate::interop::WSL_PATH_BOOTSTRAP);
+    wsl_args.extend(["--".into(), "sh".into(), "-lc".into(), exec_script, "_".into()]);
+    wsl_args.push(bin.to_string());
+    wsl_args.extend(args);
+    (wsl_bin, wsl_args)
 }
 
 fn claude_conversation_exists_on_disk(env_map: &BTreeMap<String, String>, cid: &str) -> bool {
@@ -3347,16 +3388,25 @@ async fn build_acp_spawn_config(
         .ok()
         .flatten();
 
-    let (mut env_map, mut mcp_config_path) = match state
+    let cross_to_wsl = crate::interop::is_cross_to_wsl(spec.execution_target);
+
+    let (mut env_map, mut mcp_config_path, preserve_host_env) = match state
         .integrations
-        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .resolve_local_exec_env_for_target(
+            &spec.runtime,
+            spec.integration_id.as_deref(),
+            spec.execution_target,
+        )
     {
-        Ok((_, m)) => {
-            crate::tmux::seed_runtime_onboarding_defaults(state, spec, &m, cwd.as_deref());
+        Ok((int_id, m)) => {
+            let host_native = int_id == "host-native";
+            if !host_native {
+                crate::tmux::seed_runtime_onboarding_defaults(state, spec, &m, cwd.as_deref());
+            }
             let mcp_cfg = crate::tmux::seed_session_mcp_config(state, spec, &m);
-            (m, mcp_cfg)
+            (m, mcp_cfg, host_native)
         }
-        Err(_) => (BTreeMap::new(), None),
+        Err(_) => (BTreeMap::new(), None, false),
     };
     if mcp_config_path.is_none() {
         mcp_config_path = crate::tmux::seed_session_mcp_config(state, spec, &env_map);
@@ -3423,21 +3473,27 @@ async fn build_acp_spawn_config(
     if let Some(ref pid) = spec.project_id {
         env_map.insert("AE_PROJECT_ID".into(), pid.clone());
     }
-    if let Some(ref bin_dir) = git_shim_bin_dir {
-        let cur_path = env_map
-            .get("PATH")
-            .cloned()
-            .unwrap_or_else(|| base_path_env.clone());
-        env_map.insert(
-            "PATH".into(),
-            crate::integrations::prepend_dir_to_path_env(bin_dir, &cur_path),
-        );
+    if !cross_to_wsl {
+        if let Some(ref bin_dir) = git_shim_bin_dir {
+            let cur_path = env_map
+                .get("PATH")
+                .cloned()
+                .unwrap_or_else(|| base_path_env.clone());
+            env_map.insert(
+                "PATH".into(),
+                crate::integrations::prepend_dir_to_path_env(bin_dir, &cur_path),
+            );
+        }
     }
 
     let yolo_enabled = spec.yolo || spec.permission_mode.as_deref() == Some("yolo");
     let uploads_dir = crate::routes::api::uploads_root_dir(state);
     let _ = std::fs::create_dir_all(&uploads_dir);
-    let uploads_arg = uploads_dir.to_string_lossy().into_owned();
+    let uploads_arg = if cross_to_wsl {
+        crate::interop::windows_to_wsl_path(&uploads_dir.to_string_lossy())
+    } else {
+        uploads_dir.to_string_lossy().into_owned()
+    };
 
     let env_bin = |key: &str| -> Option<String> {
         std::env::var(key)
@@ -3483,10 +3539,12 @@ async fn build_acp_spawn_config(
                     uploads_arg,
                 ];
                 if let Some(ref mcp_path) = mcp_config_path {
-                    args.extend([
-                        "--mcp-config".into(),
-                        mcp_path.to_string_lossy().into_owned(),
-                    ]);
+                    let mcp_arg = if cross_to_wsl {
+                        crate::interop::windows_to_wsl_path(&mcp_path.to_string_lossy())
+                    } else {
+                        mcp_path.to_string_lossy().into_owned()
+                    };
+                    args.extend(["--mcp-config".into(), mcp_arg]);
                 }
                 if yolo_enabled {
                     args.push("--dangerously-skip-permissions".into());
@@ -3569,20 +3627,33 @@ async fn build_acp_spawn_config(
         }
     };
 
-    let resolved_bin = crate::integrations::resolve_binary_in_path(
-        &bin,
-        env_map.get("PATH").map(String::as_str),
-    )
-    .map(|p| p.to_string_lossy().into_owned())
-    .unwrap_or(bin);
+    let (final_bin, final_args, final_cwd) = if cross_to_wsl {
+        let (wsl_bin, wsl_args) = wrap_acp_command_for_wsl(
+            &bin,
+            args,
+            cwd.as_deref(),
+            spec.execution_distro.as_deref(),
+            &mut env_map,
+        );
+        (wsl_bin, wsl_args, None)
+    } else {
+        let resolved_bin = crate::integrations::resolve_binary_in_path(
+            &bin,
+            env_map.get("PATH").map(String::as_str),
+        )
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(bin);
+        (resolved_bin, args, cwd)
+    };
 
     Ok(AcpSpawnConfig {
         protocol,
-        bin: resolved_bin,
-        args,
-        cwd,
+        bin: final_bin,
+        args: final_args,
+        cwd: final_cwd,
         env_map,
         yolo_enabled,
+        preserve_host_env,
     })
 }
 
@@ -5549,5 +5620,43 @@ for line in sys.stdin:
         assert!(parsed_big.image_entries.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wraps_acp_command_for_wsl_with_path_translation_and_wslenv() {
+        let mut env_map = BTreeMap::from([
+            ("PATH".to_string(), r"C:\Windows\System32;C:\Users\dev\.local\bin".to_string()),
+            ("HOME".to_string(), r"C:\Users\dev".to_string()),
+            ("AE_DAEMON_URL".to_string(), "http://127.0.0.1:8420".to_string()),
+            ("AE_AGENT_ID".to_string(), "agt-wsl-1".to_string()),
+            ("CLAUDE_CONFIG_DIR".to_string(), r"C:\Users\dev\.metrodeck\creds\claude".to_string()),
+        ]);
+        let (bin, args) = wrap_acp_command_for_wsl(
+            "claude",
+            vec!["--print".into(), "--output-format=stream-json".into()],
+            Some(r"M:\Development\home\metrodeck"),
+            Some("Ubuntu"),
+            &mut env_map,
+        );
+        assert!(
+            bin.ends_with("wsl.exe"),
+            "expected wsl.exe wrapper binary, got {bin}"
+        );
+        assert_eq!(args[0], "-d");
+        assert_eq!(args[1], "Ubuntu");
+        assert_eq!(args[2], "--cd");
+        assert_eq!(args[3], "/mnt/m/Development/home/metrodeck");
+        assert_eq!(args[4], "--");
+        assert_eq!(args[5], "sh");
+        assert_eq!(args[6], "-lc");
+        assert!(args[7].contains("exec \"$@\""));
+        assert_eq!(args[8], "_");
+        assert_eq!(args[9], "claude");
+        assert_eq!(args[10], "--print");
+        assert!(!env_map.contains_key("PATH"));
+        assert!(!env_map.contains_key("HOME"));
+        let wslenv = env_map.get("WSLENV").expect("WSLENV should be set");
+        assert!(wslenv.contains("CLAUDE_CONFIG_DIR/p/u"));
+        assert!(wslenv.contains("AE_AGENT_ID/u"));
     }
 }

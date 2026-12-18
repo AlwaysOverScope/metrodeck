@@ -1,5 +1,57 @@
 # Changelog
 
+## [v0.3.6] - 2026-12-17
+
+### Features
+
+- **work, specflow, mcp**: Added F2 hover-rename on session rows, `Ctrl` Send-now composer cue, multi-select `ask_user` questions, consecutive Inbox Answer overlays, and simplified Limits & Spend bars (#183).
+- **windows, wsl**: Added full first-class Windows-to-WSL access across ACP sessions, tmux sessions, headless runs, MCP bridging, and WSL terminals with reliable `wsl.exe` discovery and version-manager PATH resolution (`nvm`, `fnm`, `volta`, `bun`, `cargo`, `~/.local/bin`) (#237).
+- **auth**: Auto-detected native Windows, WSL, and host CLI logins (`claude`, `agy`, `codex`) so authenticated local CLIs are immediately ready in New Session without requiring a duplicate sign-in (#237).
+
+### Fixes
+
+- **machines, sync**: Upserted connected peers by their canonical `machine_infra_id`, added automatic daemon-side duplicate machine consolidation (merging legacy `"192"` / IP-named duplicates into their canonical machine and rewriting project bindings across SQLite + Cloud Sync), and prevented IPv4 addresses from truncating into `"192"` (#237).
+
+## [v0.3.5] - 2026-12-17
+
+### Fixes
+
+- **windows, oauth**: Fixed `cmd.exe` splitting Claude OAuth URLs at `&` by launching via PowerShell environment variables, widened the login PTY to prevent URL wrapping, and avoided false expired flags on Windows/macOS Keychain-backed Claude logins (#236).
+- **work, auth**: Removed the persistent top sign-in banner and gated New Session agent cards dynamically per selected machine (`Local PC · Windows`, `Local PC · WSL`, remote peers) with inline **Sign in** and **Switch to WSL** actions (#236).
+- **wsl**: Probed `wsl_clis` alongside `windows_clis` and added automatic WSL fallback login on Windows for WSL-only CLIs like `agy` (#236).
+
+## [v0.3.4] - 2026-12-17
+
+### Features & Fixes
+
+- **machines**: Added live cross-platform resource utilization graphs (CPU, memory, disk) for `homelab` and Windows/macOS/Linux machines with strictly bounded in-memory ring-buffer telemetry history (#235).
+- **network, machines**: Displayed each machine's active connected endpoint and transport (Tailscale vs LAN), deduplicated same-IP machine entries, and fixed blank New Session default host selection (#235).
+- **collab**: Auto-upgraded LAN peer WebSocket ticket requests to Tailscale/HTTPS and auto-linked Google OIDC on the local core (#234).
+
+## [v0.3.3] - 2026-12-17
+
+### Fixes
+
+- **windows, work**: Fixed Windows CLI discovery/PATH resolution, grouped local Windows and WSL environments cleanly under Local PC in New Session, and hid the false `v0.0.0` Desktop GUI update badge on the `metrodeck` CLI row (#233).
+
+## [v0.3.2] - 2026-12-17
+
+### Fixes
+
+- **machines, updates**: Preserved OIDC Bearer authentication on peer probes and routed remote self-updates over verified HTTPS/Tailscale endpoints (#232).
+
+## [v0.3.1] - 2026-12-17
+
+### Features
+
+- **machines, updates**: Unified standalone `metrodeck-daemon` peer machines and enabled one-click remote peer self-updates (#231).
+
+## [v0.3.0] - 2026-12-16
+
+### Features
+
+- **architecture**: Introduced the Always-Local Core daemon on Desktop, embedded client-only core on Android, zero-loss outbox chat delivery, seamless homelab OIDC migration, and federated peer projects (#228, #230).
+
 ## [v0.2.42] - 2026-12-16
 
 ### Features

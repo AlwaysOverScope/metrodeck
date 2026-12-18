@@ -353,15 +353,112 @@ fn which_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
+/// Rich PATH bootstrap used when invoking WSL commands from Windows so version-managed CLIs
+/// (`nvm`, `fnm`, `volta`, `bun`, `cargo`, `~/.local/bin`, `~/.npm-global/bin`) are always found.
+pub const WSL_PATH_BOOTSTRAP: &str = r#"for d in "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin" "$HOME/.volta/bin" "$HOME/.local/share/fnm/aliases/default/bin" "$HOME/.asdf/shims" "$HOME/.local/share/mise/shims" /usr/local/bin /usr/bin /bin; do [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac; done; if [ -d "$HOME/.nvm/versions/node" ]; then nvm_latest=$(ls -1d "$HOME/.nvm/versions/node"/*/bin 2>/dev/null | sort -V | tail -n 1); [ -n "$nvm_latest" ] && case ":$PATH:" in *":$nvm_latest:"*) ;; *) PATH="$nvm_latest:$PATH" ;; esac; fi; export PATH"#;
+
+/// Resolve `wsl.exe` reliably on both native Windows (`C:\Windows\System32\wsl.exe`) and WSL.
+pub fn resolve_wsl_exe() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        if let Ok(sysroot) = std::env::var("SystemRoot") {
+            let candidate = PathBuf::from(sysroot).join("System32").join("wsl.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let default_win = PathBuf::from(r"C:\Windows\System32\wsl.exe");
+        if default_win.is_file() {
+            return Some(default_win);
+        }
+        return which_in_path("wsl.exe").or_else(|| Some(PathBuf::from("wsl.exe")));
+    }
+    if is_running_in_wsl() {
+        let p = PathBuf::from("/mnt/c/Windows/System32/wsl.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+        return which_in_path("wsl.exe");
+    }
+    None
+}
+
+fn non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 2)
+        .unwrap_or(false)
+}
+
+fn file_contains_str(path: &Path, needle: &str) -> bool {
+    std::fs::read_to_string(path)
+        .map(|s| s.contains(needle))
+        .unwrap_or(false)
+}
+
+/// Detect whether native host CLI login credentials exist under `home_dir` (boolean only; never
+/// reads or exposes secret contents).
+pub(crate) fn probe_local_cli_auth_in_home(home_dir: Option<&Path>) -> BTreeMap<String, bool> {
+    let mut auth = BTreeMap::new();
+    let claude_env = std::env::var("ANTHROPIC_API_KEY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let gemini_env = std::env::var("GEMINI_API_KEY")
+        .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let codex_env = std::env::var("OPENAI_API_KEY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+
+    let (claude_disk, agy_disk, codex_disk) = if let Some(home) = home_dir {
+        let claude_ok = non_empty_file(&home.join(".claude").join(".credentials.json"))
+            || non_empty_file(&home.join(".config").join("claude").join(".credentials.json"))
+            || file_contains_str(&home.join(".claude.json"), "\"oauthAccount\"");
+        let agy_ok = non_empty_file(
+            &home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token"),
+        ) || non_empty_file(&home.join(".gemini").join("oauth_creds.json"))
+            || file_contains_str(&home.join(".gemini").join("google_accounts.json"), "@")
+            || non_empty_file(&home.join(".config").join("agy").join("credentials.json"));
+        let codex_ok = non_empty_file(&home.join(".codex").join("auth.json"));
+        (claude_ok, agy_ok, codex_ok)
+    } else {
+        (false, false, false)
+    };
+
+    auth.insert("claude".into(), claude_env || claude_disk);
+    auth.insert("agy".into(), gemini_env || agy_disk);
+    auth.insert("codex".into(), codex_env || codex_disk);
+    auth
+}
+
+fn current_user_home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
 /// Probe Windows installed CLI paths (`claude`, `agy`, `codex`, `git`, `pwsh`, `powershell`)
-/// in a single fast PowerShell invocation.
-fn probe_windows_clis_from_wsl() -> BTreeMap<String, Option<String>> {
+/// and native Windows CLI login presence (`claude`, `agy`, `codex`) in a single PowerShell call.
+fn probe_windows_clis_and_auth_from_wsl() -> (BTreeMap<String, Option<String>>, BTreeMap<String, bool>) {
     let mut map = BTreeMap::new();
     for k in ["claude", "agy", "codex", "git", "pwsh", "powershell"] {
         map.insert(k.to_string(), None);
     }
+    let mut auth = BTreeMap::new();
+    for k in ["claude", "agy", "codex"] {
+        auth.insert(k.to_string(), false);
+    }
     let Some(ps) = find_windows_powershell_from_wsl() else {
-        return map;
+        return (map, auth);
     };
 
     let script = r#"
@@ -369,9 +466,23 @@ $names = @('claude','agy','codex','git','pwsh','powershell')
 foreach ($n in $names) {
   $cmd = Get-Command $n -ErrorAction SilentlyContinue
   if ($cmd -and $cmd.Source) {
-    Write-Output "$n=$($cmd.Source)"
+    Write-Output "cli:$n=$($cmd.Source)"
   }
 }
+$h = $env:USERPROFILE
+$claudeOk = ($env:ANTHROPIC_API_KEY -and $env:ANTHROPIC_API_KEY.Trim().Length -gt 0) `
+  -or (Test-Path "$h\.claude\.credentials.json") `
+  -or ((Test-Path "$h\.claude.json") -and (Select-String -Path "$h\.claude.json" -SimpleMatch '"oauthAccount"' -Quiet -ErrorAction SilentlyContinue))
+$agyOk = ($env:GEMINI_API_KEY -and $env:GEMINI_API_KEY.Trim().Length -gt 0) `
+  -or ($env:GOOGLE_API_KEY -and $env:GOOGLE_API_KEY.Trim().Length -gt 0) `
+  -or (Test-Path "$h\.gemini\antigravity-cli\antigravity-oauth-token") `
+  -or (Test-Path "$h\.gemini\oauth_creds.json") `
+  -or ((Test-Path "$h\.gemini\google_accounts.json") -and (Select-String -Path "$h\.gemini\google_accounts.json" -SimpleMatch '@' -Quiet -ErrorAction SilentlyContinue))
+$codexOk = ($env:OPENAI_API_KEY -and $env:OPENAI_API_KEY.Trim().Length -gt 0) `
+  -or (Test-Path "$h\.codex\auth.json")
+Write-Output ("auth:claude=" + ($(if ($claudeOk) { '1' } else { '0' })))
+Write-Output ("auth:agy=" + ($(if ($agyOk) { '1' } else { '0' })))
+Write-Output ("auth:codex=" + ($(if ($codexOk) { '1' } else { '0' })))
 "#;
 
     let out = std::process::Command::new(&ps)
@@ -390,37 +501,25 @@ foreach ($n in $names) {
         if out.status.success() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             for line in stdout.lines() {
-                if let Some((k, v)) = line.trim().split_once('=') {
-                    let v = v.trim();
-                    if !v.is_empty() && map.contains_key(k) {
-                        map.insert(k.to_string(), Some(v.to_string()));
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("cli:") {
+                    if let Some((k, v)) = rest.split_once('=') {
+                        let v = v.trim();
+                        if !v.is_empty() && map.contains_key(k) {
+                            map.insert(k.to_string(), Some(v.to_string()));
+                        }
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("auth:") {
+                    if let Some((k, v)) = rest.split_once('=') {
+                        if auth.contains_key(k) {
+                            auth.insert(k.to_string(), v.trim() == "1");
+                        }
                     }
                 }
             }
         }
     }
-    map
-}
-
-/// Check whether WSL is actually enabled and operational on a native Windows host.
-/// Running `wsl.exe -l -q` alone is not enough because `C:\Windows\System32\wsl.exe`
-/// exists as a stub on Windows even when the WSL feature is disabled.
-#[cfg(target_os = "windows")]
-fn is_wsl_enabled_on_windows() -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("wsl.exe")
-        .arg("--status")
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn is_wsl_enabled_on_windows() -> bool {
-    true
+    (map, auth)
 }
 
 fn is_usable_wsl_distro_name(name: &str) -> bool {
@@ -444,24 +543,10 @@ fn is_usable_wsl_distro_name(name: &str) -> bool {
 }
 
 /// Discover installed, usable WSL distros via `wsl.exe -l -q` (works from both Windows and WSL!).
-/// On native Windows, verifies WSL is actually enabled (`wsl.exe --status`) first.
+/// Directly parses `wsl.exe -l -q` and filters out stub/error lines instead of bailing on
+/// `wsl.exe --status`, which can return non-zero on valid Windows WSL installations.
 pub fn discover_wsl_distros() -> Vec<String> {
-    if cfg!(target_os = "windows") && !is_wsl_enabled_on_windows() {
-        return Vec::new();
-    }
-
-    let wsl_bin: Option<PathBuf> = if cfg!(target_os = "windows") {
-        Some(PathBuf::from("wsl.exe"))
-    } else if is_running_in_wsl() {
-        let p = PathBuf::from("/mnt/c/Windows/System32/wsl.exe");
-        if p.is_file() {
-            Some(p)
-        } else {
-            which_in_path("wsl.exe")
-        }
-    } else {
-        None
-    };
+    let wsl_bin = resolve_wsl_exe();
 
     let mut distros = Vec::new();
     if let Some(bin) = wsl_bin {
@@ -641,19 +726,56 @@ fn probe_local_clis(names: &[&str]) -> BTreeMap<String, Option<String>> {
     map
 }
 
-fn probe_wsl_clis_from_windows(distro: Option<&str>) -> BTreeMap<String, Option<String>> {
-    let mut map = BTreeMap::new();
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_wsl_cli_and_auth_probe(
+    output: &str,
+    clis: &mut BTreeMap<String, Option<String>>,
+    auth: &mut BTreeMap<String, bool>,
+) {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("cli:") {
+            if let Some((k, v)) = rest.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if clis.contains_key(key) && !val.is_empty() {
+                    clis.insert(key.to_string(), Some(val.to_string()));
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("auth:") {
+            if let Some((k, v)) = rest.split_once('=') {
+                let key = k.trim();
+                if auth.contains_key(key) {
+                    auth.insert(key.to_string(), v.trim() == "1");
+                }
+            }
+        }
+    }
+}
+
+fn probe_wsl_clis_and_auth_from_windows(
+    distro: Option<&str>,
+) -> (BTreeMap<String, Option<String>>, BTreeMap<String, bool>) {
+    let mut clis = BTreeMap::new();
     for k in ["claude", "agy", "codex", "git"] {
-        map.insert(k.to_string(), None);
+        clis.insert(k.to_string(), None);
+    }
+    let mut auth = BTreeMap::new();
+    for k in ["claude", "agy", "codex"] {
+        auth.insert(k.to_string(), false);
     }
     #[cfg(target_os = "windows")]
     {
-        let script = r#"export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"; for n in claude agy codex git; do p=$(command -v "$n" 2>/dev/null || true); if [ -n "$p" ]; then printf '%s=%s\n' "$n" "$p"; fi; done"#;
-        let mut cmd = std::process::Command::new("wsl.exe");
+        let script = format!(
+            r#"{bootstrap}; for n in claude agy codex git; do p=$(command -v "$n" 2>/dev/null || true); if [ -n "$p" ]; then printf 'cli:%s=%s\n' "$n" "$p"; fi; done; claude_ok=0; if [ -n "${{ANTHROPIC_API_KEY:-}}" ] || [ -s "$HOME/.claude/.credentials.json" ] || [ -s "$HOME/.config/claude/.credentials.json" ] || grep -q '"oauthAccount"' "$HOME/.claude.json" 2>/dev/null; then claude_ok=1; fi; agy_ok=0; if [ -n "${{GEMINI_API_KEY:-}}" ] || [ -n "${{GOOGLE_API_KEY:-}}" ] || [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] || [ -s "$HOME/.gemini/oauth_creds.json" ] || [ -s "$HOME/.config/agy/credentials.json" ] || grep -q '@' "$HOME/.gemini/google_accounts.json" 2>/dev/null; then agy_ok=1; fi; codex_ok=0; if [ -n "${{OPENAI_API_KEY:-}}" ] || [ -s "$HOME/.codex/auth.json" ]; then codex_ok=1; fi; printf 'auth:claude=%s\nauth:agy=%s\nauth:codex=%s\n' "$claude_ok" "$agy_ok" "$codex_ok""#,
+            bootstrap = WSL_PATH_BOOTSTRAP,
+        );
+        let wsl_bin = resolve_wsl_exe().unwrap_or_else(|| PathBuf::from("wsl.exe"));
+        let mut cmd = std::process::Command::new(wsl_bin);
         if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
             cmd.args(["-d", d]);
         }
-        cmd.args(["--", "sh", "-lc", script]).stdin(Stdio::null());
+        cmd.args(["--", "sh", "-lc", &script]).stdin(Stdio::null());
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
@@ -661,40 +783,75 @@ fn probe_wsl_clis_from_windows(distro: Option<&str>) -> BTreeMap<String, Option<
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    if let Some((k, v)) = line.split_once('=') {
-                        let key = k.trim();
-                        let val = v.trim();
-                        if map.contains_key(key) && !val.is_empty() {
-                            map.insert(key.to_string(), Some(val.to_string()));
-                        }
-                    }
-                }
+                parse_wsl_cli_and_auth_probe(&text, &mut clis, &mut auth);
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
     let _ = distro;
-    map
+    (clis, auth)
+}
+
+/// Returns `true` when the native host OS (or targeted WSL / Windows cross-boundary environment)
+/// already has local CLI login credentials for `runtime`, allowing MetroDeck to spawn sessions
+/// without requiring a duplicate isolated sign-in.
+pub fn has_host_cli_auth_for_target(
+    runtime: &AgentRuntime,
+    target: SessionExecutionTarget,
+) -> bool {
+    let key = match runtime {
+        AgentRuntime::Claude => "claude",
+        AgentRuntime::Agy => "agy",
+        AgentRuntime::Codex => "codex",
+        AgentRuntime::Custom(_) => return true,
+    };
+    let caps = detect_environment_capabilities();
+    if is_cross_to_windows(target) {
+        return caps.windows_cli_auth.get(key).copied().unwrap_or(false);
+    }
+    if is_cross_to_wsl(target) {
+        return caps.wsl_cli_auth.get(key).copied().unwrap_or(false);
+    }
+    if caps.daemon_os == "windows" {
+        return caps
+            .windows_cli_auth
+            .get(key)
+            .or_else(|| caps.local_cli_auth.get(key))
+            .copied()
+            .unwrap_or(false);
+    }
+    if caps.daemon_os == "wsl" {
+        return caps
+            .wsl_cli_auth
+            .get(key)
+            .or_else(|| caps.local_cli_auth.get(key))
+            .copied()
+            .unwrap_or(false);
+    }
+    caps.local_cli_auth.get(key).copied().unwrap_or(false)
 }
 
 fn probe_environment_capabilities_uncached() -> HostEnvironmentCapabilities {
     let daemon_os = detect_daemon_os().to_string();
     let current_distro = current_wsl_distro();
+    let local_home = current_user_home_dir();
+    let local_cli_auth = probe_local_cli_auth_in_home(local_home.as_deref());
 
-    let (windows_interop_available, windows_shell, windows_clis) = if daemon_os == "wsl" {
-        let shell = find_windows_powershell_from_wsl().map(|p| p.to_string_lossy().into_owned());
-        let clis = probe_windows_clis_from_wsl();
-        (shell.is_some(), shell, clis)
-    } else if daemon_os == "windows" {
-        let shell = which_in_path("pwsh.exe")
-            .or_else(|| which_in_path("powershell.exe"))
-            .map(|p| p.to_string_lossy().into_owned());
-        let clis = probe_local_clis(&["claude", "agy", "codex", "git", "pwsh", "powershell"]);
-        (true, shell, clis)
-    } else {
-        (false, None, BTreeMap::new())
-    };
+    let (windows_interop_available, windows_shell, windows_clis, windows_cli_auth) =
+        if daemon_os == "wsl" {
+            let shell =
+                find_windows_powershell_from_wsl().map(|p| p.to_string_lossy().into_owned());
+            let (clis, auth) = probe_windows_clis_and_auth_from_wsl();
+            (shell.is_some(), shell, clis, auth)
+        } else if daemon_os == "windows" {
+            let shell = which_in_path("pwsh.exe")
+                .or_else(|| which_in_path("powershell.exe"))
+                .map(|p| p.to_string_lossy().into_owned());
+            let clis = probe_local_clis(&["claude", "agy", "codex", "git", "pwsh", "powershell"]);
+            (true, shell, clis, local_cli_auth.clone())
+        } else {
+            (false, None, BTreeMap::new(), BTreeMap::new())
+        };
 
     let wsl_distros = if daemon_os == "wsl" || daemon_os == "windows" {
         discover_wsl_distros()
@@ -702,12 +859,15 @@ fn probe_environment_capabilities_uncached() -> HostEnvironmentCapabilities {
         Vec::new()
     };
     let wsl_available = daemon_os == "wsl" || !wsl_distros.is_empty();
-    let wsl_clis = if daemon_os == "wsl" {
-        probe_local_clis(&["claude", "agy", "codex", "git"])
+    let (wsl_clis, wsl_cli_auth) = if daemon_os == "wsl" {
+        (
+            probe_local_clis(&["claude", "agy", "codex", "git"]),
+            local_cli_auth.clone(),
+        )
     } else if daemon_os == "windows" && wsl_available {
-        probe_wsl_clis_from_windows(wsl_distros.first().map(String::as_str))
+        probe_wsl_clis_and_auth_from_windows(wsl_distros.first().map(String::as_str))
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), BTreeMap::new())
     };
 
     let mut supported_targets = vec![SessionExecutionTarget::Native];
@@ -725,6 +885,9 @@ fn probe_environment_capabilities_uncached() -> HostEnvironmentCapabilities {
         windows_shell,
         windows_clis,
         wsl_clis,
+        windows_cli_auth,
+        wsl_cli_auth,
+        local_cli_auth,
         wsl_available,
         wsl_distros,
         supported_targets,
@@ -799,5 +962,75 @@ mod tests {
         assert!(to_wsl.contains("ANTHROPIC_API_KEY/u"));
         assert!(to_wsl.contains("AE_AGENT_ID/u"));
         assert!(to_wsl.contains("AE_GIT_BROKER_TOKEN/u"));
+    }
+
+    #[test]
+    fn probes_native_host_cli_auth_files_and_wsl_probe_output() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-interop-auth-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let empty_auth = probe_local_cli_auth_in_home(Some(&tmp));
+        // Only check disk-absent behavior when env keys aren't set in the test runner
+        if std::env::var("ANTHROPIC_API_KEY").unwrap_or_default().trim().is_empty() {
+            assert_eq!(empty_auth.get("claude"), Some(&false));
+        }
+        if std::env::var("GEMINI_API_KEY").unwrap_or_default().trim().is_empty()
+            && std::env::var("GOOGLE_API_KEY").unwrap_or_default().trim().is_empty()
+        {
+            assert_eq!(empty_auth.get("agy"), Some(&false));
+        }
+
+        // Windows Keychain / Credential Manager style: `.claude.json` contains oauthAccount
+        std::fs::write(
+            tmp.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"dev@example.com"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.join(".gemini").join("antigravity-cli")).unwrap();
+        std::fs::write(
+            tmp.join(".gemini")
+                .join("antigravity-cli")
+                .join("antigravity-oauth-token"),
+            "opaque-token-placeholder",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.join(".codex")).unwrap();
+        std::fs::write(tmp.join(".codex").join("auth.json"), r#"{"token":"x"}"#).unwrap();
+
+        let detected = probe_local_cli_auth_in_home(Some(&tmp));
+        assert_eq!(detected.get("claude"), Some(&true));
+        assert_eq!(detected.get("agy"), Some(&true));
+        assert_eq!(detected.get("codex"), Some(&true));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let mut clis = BTreeMap::from([
+            ("claude".into(), None),
+            ("agy".into(), None),
+            ("codex".into(), None),
+            ("git".into(), None),
+        ]);
+        let mut auth = BTreeMap::from([
+            ("claude".into(), false),
+            ("agy".into(), false),
+            ("codex".into(), false),
+        ]);
+        parse_wsl_cli_and_auth_probe(
+            "cli:claude=/home/u/.local/bin/claude\ncli:agy=/home/u/.local/bin/agy\nauth:claude=1\nauth:agy=1\nauth:codex=0\n",
+            &mut clis,
+            &mut auth,
+        );
+        assert_eq!(
+            clis.get("claude").and_then(|v| v.as_deref()),
+            Some("/home/u/.local/bin/claude")
+        );
+        assert_eq!(
+            clis.get("agy").and_then(|v| v.as_deref()),
+            Some("/home/u/.local/bin/agy")
+        );
+        assert_eq!(auth.get("claude"), Some(&true));
+        assert_eq!(auth.get("agy"), Some(&true));
+        assert_eq!(auth.get("codex"), Some(&false));
     }
 }

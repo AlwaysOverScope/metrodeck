@@ -72,7 +72,13 @@ pub fn tmux_command() -> Command {
 /// when a Windows-hosted daemon targets a WSL execution session, and honoring `AE_TMUX_SOCKET`.
 pub fn tmux_command_for(target: SessionExecutionTarget, distro: Option<&str>) -> Command {
     let mut c = if crate::interop::is_cross_to_wsl(target) {
-        let mut cmd = Command::new("wsl.exe");
+        let wsl_bin = crate::interop::resolve_wsl_exe()
+            .unwrap_or_else(|| std::path::PathBuf::from("wsl.exe"));
+        let mut cmd = Command::new(wsl_bin);
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
         if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
             cmd.args(["-d", d]);
         }
@@ -93,7 +99,10 @@ fn tmux_pty_attach_command(
     distro: Option<&str>,
 ) -> CommandBuilder {
     let mut cmd = if crate::interop::is_cross_to_wsl(target) {
-        let mut c = CommandBuilder::new("wsl.exe");
+        let wsl_bin = crate::interop::resolve_wsl_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "wsl.exe".to_string());
+        let mut c = CommandBuilder::new(wsl_bin);
         if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
             c.arg("-d");
             c.arg(d);
@@ -2345,7 +2354,11 @@ pub(crate) fn build_acp_mcp_servers_param(
     state: &AppState,
     spec: &metrodeck_protocol::AgentSessionSpec,
 ) -> Value {
-    let daemon_exe = current_daemon_exe_path();
+    let daemon_exe = if crate::interop::is_cross_to_wsl(spec.execution_target) {
+        crate::interop::windows_to_wsl_path(&current_daemon_exe_path())
+    } else {
+        current_daemon_exe_path()
+    };
     let daemon_url = local_daemon_http_url(state);
     let mcp_token = crate::mcp::sign_mcp_session_token(
         state,
@@ -2454,7 +2467,11 @@ pub(crate) fn seed_session_mcp_config(
     spec: &metrodeck_protocol::AgentSessionSpec,
     env_map: &std::collections::BTreeMap<String, String>,
 ) -> Option<PathBuf> {
-    let daemon_exe = current_daemon_exe_path();
+    let daemon_exe = if crate::interop::is_cross_to_wsl(spec.execution_target) {
+        crate::interop::windows_to_wsl_path(&current_daemon_exe_path())
+    } else {
+        current_daemon_exe_path()
+    };
     let daemon_url = local_daemon_http_url(state);
 
     let mcp_token = crate::mcp::sign_mcp_session_token(
@@ -2974,10 +2991,13 @@ pub async fn ensure_tmux_session_detailed(
         .warm_runtime_secret(state, &spec.runtime, spec.integration_id.as_deref())
         .await;
 
-    // Resolve isolated provider env if configured (never silently inherit personal creds for AI CLIs)
-    let isolated_env = state
-        .integrations
-        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref());
+    // Resolve isolated provider env if configured, falling back cleanly to verified native
+    // Windows / WSL / host CLI logins when present.
+    let isolated_env = state.integrations.resolve_local_exec_env_for_target(
+        &spec.runtime,
+        spec.integration_id.as_deref(),
+        exec_target,
+    );
 
     // Single fast `list-panes` probe replaces 3 sequential subprocesses
     // (`has-session` + `#{pane_dead}` + `#{pane_pid}/#{pane_current_command}`).

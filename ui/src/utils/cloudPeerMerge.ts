@@ -295,18 +295,24 @@ export function isLocalSubEnvironmentHost(target: {
   return false;
 }
 
-function isRawIpOrUrlName(name: string | null | undefined): boolean {
+export function isRawIpOrUrlName(name: string | null | undefined): boolean {
   const trimmed = (name ?? '').trim();
   if (!trimmed) return true;
   if (/^https?:\/\//i.test(trimmed)) return true;
   const hostPart = trimmed.replace(/:\d+$/, '');
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostPart)) return true;
+  // Full IPv4, truncated IPv4 octet prefix (e.g. "192" from "192.168.50.95".split('.')[0]),
+  // or IP-prefix + transport suffix (e.g. "192-tailscale", "192 · tailscale", "100-lan").
+  if (/^\d{1,3}(?:\.\d{1,3}){0,3}$/.test(hostPart)) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){0,3}(?:[\s·_-]+(?:tailscale|netbird|lan|local|vpn|host|node|peer|http|https))$/i.test(hostPart)) {
+    return true;
+  }
   if (/^\[?[0-9a-f:]+\]?$/i.test(hostPart) && hostPart.includes(':')) return true;
   return false;
 }
 
 export function extractMachineComparableHosts(
-  infra: Pick<ManagedInfraSpec, 'endpoint' | 'endpoints' | 'metadata'>
+  infra: Pick<ManagedInfraSpec, 'endpoint' | 'endpoints' | 'metadata'>,
+  extraUrls?: ReadonlyArray<string | null | undefined>
 ): string[] {
   const daemonEndpointsFromMeta = (infra.metadata?.daemon_endpoints ?? '')
     .split(/[,;\n]/)
@@ -316,7 +322,11 @@ export function extractMachineComparableHosts(
     infra.endpoint,
     ...(infra.endpoints ?? []).map((e) => e.url),
     infra.metadata?.daemon_endpoint,
+    infra.metadata?.tailscale_dns,
+    infra.metadata?.tailscale_ip,
+    infra.metadata?.lan_ip,
     ...daemonEndpointsFromMeta,
+    ...(extraUrls ?? []),
   ].filter((u): u is string => Boolean(u && !isLoopbackUrl(u)));
   const hosts = new Set<string>();
   for (const u of rawUrls) {
@@ -324,6 +334,27 @@ export function extractMachineComparableHosts(
     if (h) hosts.add(h);
   }
   return Array.from(hosts);
+}
+
+function inferFriendlyMachineName(
+  winner: ManagedInfraSpec,
+  endpoints: ReadonlyArray<InfraEndpointCandidate>
+): string {
+  if (!isRawIpOrUrlName(winner.name)) return winner.name;
+  for (const candidate of [winner.metadata?.node_name, winner.metadata?.hostname]) {
+    const trimmed = (candidate ?? '').trim();
+    if (trimmed && !isRawIpOrUrlName(trimmed)) return trimmed;
+  }
+  const allUrls = [winner.endpoint, ...endpoints.map((e) => e.url)].filter(Boolean);
+  for (const raw of allUrls) {
+    const host = extractComparableHost(raw);
+    if (!host) continue;
+    if (host.endsWith('.ts.net')) {
+      const prefix = host.split('.')[0]?.trim();
+      if (prefix && !isRawIpOrUrlName(prefix)) return prefix;
+    }
+  }
+  return winner.name;
 }
 
 function scoreInfraDuplicateCandidate(inf: ManagedInfraSpec): number {
@@ -341,16 +372,19 @@ function scoreInfraDuplicateCandidate(inf: ManagedInfraSpec): number {
 /**
  * Collapses duplicate `ManagedInfraSpec` records that represent the exact same physical remote
  * machine (sharing a non-virtual, non-loopback LAN or Tailscale IP/hostname — e.g. an IP-named
- * `192.168.50.95` entry alongside a named `homelab` entry), preferring the human-named healthy
- * daemon record while preserving unique endpoints from all duplicates.
+ * `192` or `192.168.50.95` entry alongside a named `homelab` entry), preferring the human-named
+ * healthy daemon record while preserving unique endpoints from all duplicates and reporting
+ * absorbed duplicate IDs so project bindings cannot resurrect dropped entries.
  */
-export function dedupeManagedInfrasByHost(
-  infras: ReadonlyArray<ManagedInfraSpec>
-): ManagedInfraSpec[] {
+export function dedupeManagedInfrasWithAliases(
+  infras: ReadonlyArray<ManagedInfraSpec>,
+  liveEndpoints?: Record<string, { url?: string } | undefined>
+): { items: ManagedInfraSpec[]; droppedIds: Set<string> } {
   const groups: Array<{ hostSet: Set<string>; items: ManagedInfraSpec[] }> = [];
 
   for (const inf of infras) {
-    const hosts = extractMachineComparableHosts(inf);
+    const liveUrl = liveEndpoints?.[inf.id]?.url;
+    const hosts = extractMachineComparableHosts(inf, liveUrl ? [liveUrl] : undefined);
     if (hosts.length === 0) {
       groups.push({ hostSet: new Set(), items: [inf] });
       continue;
@@ -377,14 +411,20 @@ export function dedupeManagedInfrasByHost(
     }
   }
 
-  return groups.map((g) => {
-    if (g.items.length === 1) return g.items[0];
-    const sorted = [...g.items].sort((a, b) => {
-      const diff = scoreInfraDuplicateCandidate(b) - scoreInfraDuplicateCandidate(a);
-      if (diff !== 0) return diff;
-      return (b.updated_at || '').localeCompare(a.updated_at || '');
-    });
+  const droppedIds = new Set<string>();
+  const items = groups.map((g) => {
+    const sorted =
+      g.items.length === 1
+        ? g.items
+        : [...g.items].sort((a, b) => {
+            const diff = scoreInfraDuplicateCandidate(b) - scoreInfraDuplicateCandidate(a);
+            if (diff !== 0) return diff;
+            return (b.updated_at || '').localeCompare(a.updated_at || '');
+          });
     const winner = sorted[0];
+    for (let i = 1; i < sorted.length; i++) {
+      droppedIds.add(sorted[i].id);
+    }
     const allEndpoints: InfraEndpointCandidate[] = [];
     for (const item of sorted) {
       for (const ep of item.endpoints ?? []) allEndpoints.push(ep);
@@ -398,11 +438,26 @@ export function dedupeManagedInfrasByHost(
         });
       }
     }
+    const mergedEndpoints = dedupEndpoints(allEndpoints);
+    const resolvedName = inferFriendlyMachineName(winner, mergedEndpoints);
+    if (g.items.length === 1 && resolvedName === winner.name) {
+      return winner;
+    }
     return {
       ...winner,
-      endpoints: dedupEndpoints(allEndpoints),
+      name: resolvedName,
+      endpoints: g.items.length === 1 ? winner.endpoints : mergedEndpoints,
     };
   });
+
+  return { items, droppedIds };
+}
+
+export function dedupeManagedInfrasByHost(
+  infras: ReadonlyArray<ManagedInfraSpec>,
+  liveEndpoints?: Record<string, { url?: string } | undefined>
+): ManagedInfraSpec[] {
+  return dedupeManagedInfrasWithAliases(infras, liveEndpoints).items;
 }
 
 /**
