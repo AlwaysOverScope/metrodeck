@@ -445,6 +445,12 @@ textarea {
   border-color: var(--ae-violet-border);
 }
 
+.ae-pill--working-pale {
+  color: var(--ae-working-pale);
+  background: var(--ae-working-pale-bg);
+  border-color: var(--ae-working-pale-border);
+}
+
 .ae-pill--amber,
 .ae-pill--warning {
   color: var(--ae-amber-fg);
@@ -912,9 +918,35 @@ textarea {
   animation: ae-sdot-beacon 1.8s ease-out infinite;
 }
 
+/*
+ * Working in background (subagents or background tasks running): same emitting thinking
+ * language as `.sdot--working`, but paler and gentler (mirroring clawtree's `AwaitingAgents`).
+ */
+.sdot--working-pale {
+  position: relative;
+  background: var(--ae-working-pale);
+  box-shadow: 0 0 0 2.5px var(--ae-working-pale-soft);
+  animation: ae-sdot-breathe-pale 2s ease-in-out infinite;
+}
+
+.sdot--working-pale::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1px solid var(--ae-working-pale);
+  pointer-events: none;
+  animation: ae-sdot-beacon-pale 2.6s ease-out infinite;
+}
+
 @keyframes ae-sdot-breathe {
   0%, 100% { transform: scale(1); opacity: 1; }
   50% { transform: scale(0.78); opacity: 0.68; }
+}
+
+@keyframes ae-sdot-breathe-pale {
+  0%, 100% { transform: scale(0.95); opacity: 0.76; }
+  50% { transform: scale(0.75); opacity: 0.38; }
 }
 
 /* Caps at 2.1x rather than reusing `ae-beacon`'s 2.35x, which on an 8px dot reached far
@@ -923,6 +955,12 @@ textarea {
   0% { transform: scale(1); opacity: 0.55; }
   70% { transform: scale(2.1); opacity: 0; }
   100% { transform: scale(2.1); opacity: 0; }
+}
+
+@keyframes ae-sdot-beacon-pale {
+  0% { transform: scale(1); opacity: 0.32; }
+  70% { transform: scale(1.9); opacity: 0; }
+  100% { transform: scale(1.9); opacity: 0; }
 }
 
 /* ============================================================================

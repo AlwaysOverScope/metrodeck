@@ -2068,7 +2068,7 @@ function openDashboardGitRowContextMenu(
                 :class="{
                   'agent-row--amber': agent.status === 'needs_input',
                   'agent-row--blue': agent.status === 'working',
-                  'agent-row--violet': agent.status === 'waiting_on_subagents',
+                  'agent-row--working-pale': agent.status === 'waiting_on_subagents',
                 }"
                 @mouseenter="hoveredAgent = agent"
                 @mouseleave="clearHoveredAgent(agent.key)"
@@ -2120,7 +2120,7 @@ function openDashboardGitRowContextMenu(
                           : agent.status === 'working'
                             ? 'state-pill--blue'
                             : agent.status === 'waiting_on_subagents'
-                              ? 'state-pill--violet'
+                              ? 'state-pill--working-pale'
                               : ''
                       "
                     >
@@ -3323,6 +3323,10 @@ button.kpi-chip:hover {
   border-color: rgba(59, 130, 246, 0.35);
 }
 
+.agent-row--working-pale {
+  border-color: var(--ae-working-pale-border);
+}
+
 .agent-row--violet {
   border-color: var(--ae-violet-border, rgba(167, 139, 250, 0.38));
 }
@@ -3396,6 +3400,11 @@ button.kpi-chip:hover {
 .state-pill--blue {
   background: rgba(59, 130, 246, 0.16);
   color: var(--ae-accent-primary, #3b82f6);
+}
+
+.state-pill--working-pale {
+  background: var(--ae-working-pale-bg);
+  color: var(--ae-working-pale);
 }
 
 .state-pill--violet {
