@@ -34,7 +34,61 @@ use crate::state::AppState;
 pub const LOCAL_WORKSPACE_HOST_ID: &str = "local-workspace";
 pub const WINDOWS_HOST_ID: &str = "windows-host";
 pub const WSL_HOST_PREFIX: &str = "wsl:";
+const PEER_TERMINAL_PREFIX: &str = "peer__";
 const MAX_SCROLLBACK_BYTES: usize = 128 * 1024;
+
+fn encode_peer_terminal_id(infra_id: &str, remote_term_id: &str) -> String {
+    format!("{PEER_TERMINAL_PREFIX}{infra_id}__{remote_term_id}")
+}
+
+fn parse_peer_terminal_id(id: &str) -> Option<(String, String)> {
+    let rest = id.strip_prefix(PEER_TERMINAL_PREFIX)?;
+    let (infra_id, remote_id) = rest.rsplit_once("__")?;
+    let is_safe = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    if is_safe(infra_id) && is_safe(remote_id) {
+        Some((infra_id.to_string(), remote_id.to_string()))
+    } else {
+        None
+    }
+}
+
+fn rewrite_peer_terminal_meta(
+    mut term: VmTerminalSession,
+    peer_infra_id: &str,
+    peer_infra_name: &str,
+) -> VmTerminalSession {
+    let remote_id = term.id.clone();
+    term.id = encode_peer_terminal_id(peer_infra_id, &remote_id);
+    term.host_id = peer_infra_id.to_string();
+    term.host_name = peer_infra_name.to_string();
+    if let Some(ref cwd) = term.cwd {
+        term.target_summary = format!("{peer_infra_name} · {cwd}");
+    } else {
+        term.target_summary = format!("{peer_infra_name} (Peer Daemon)");
+    }
+    term
+}
+
+fn is_local_terminal_host_id(host_id: &str) -> bool {
+    let trimmed = host_id.trim();
+    trimmed.is_empty()
+        || trimmed == "local-default"
+        || trimmed == "local-pc"
+        || trimmed == LOCAL_WORKSPACE_HOST_ID
+        || trimmed == WINDOWS_HOST_ID
+        || trimmed.starts_with(WSL_HOST_PREFIX)
+        || trimmed.to_ascii_lowercase().starts_with("wsl-")
+}
+
+fn looks_like_windows_drive_path(path: &str) -> bool {
+    let b = path.trim().as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || path.trim().starts_with(r"\\")
+}
 
 struct LiveVmTerminal {
     meta: Mutex<VmTerminalSession>,
@@ -348,22 +402,13 @@ impl VmTerminalManager {
                 if !seen_hosts.insert(inf.id.clone()) {
                     continue;
                 }
-                let ssh_target = inf
+                let explicit_ssh_target = inf
                     .metadata
                     .get("ssh_target")
-                    .cloned()
-                    .or_else(|| {
-                        let stripped = inf
-                            .endpoint
-                            .trim_start_matches("https://")
-                            .trim_start_matches("http://");
-                        let host = stripped.split('/').next()?.split(':').next()?.trim();
-                        if host.is_empty() || host == "127.0.0.1" || host == "localhost" {
-                            None
-                        } else {
-                            Some(host.to_string())
-                        }
-                    });
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let has_daemon_endpoint = !inf.endpoint.trim().is_empty()
+                    || !inf.endpoints.is_empty();
                 let infra_agent_count = *agent_count_by_host.get(&inf.id).unwrap_or(&0);
                 let infra_sandboxes = sandboxes_by_host.remove(&inf.id).unwrap_or_default();
                 let is_linked_resource = bound_ids.contains(&inf.id)
@@ -378,18 +423,30 @@ impl VmTerminalManager {
                 } else {
                     ProjectVmRelation::RegisteredHost
                 };
-                let can_connect = ssh_target.is_some();
+                let can_connect = has_daemon_endpoint || explicit_ssh_target.is_some();
+                let connect_hint = if let Some(ref ssh) = explicit_ssh_target {
+                    format!("ssh {ssh}")
+                } else if has_daemon_endpoint {
+                    format!("MetroDeck Peer · {}", inf.name)
+                } else {
+                    inf.endpoint.clone()
+                };
                 targets.push(ProjectVmTarget {
                     host_id: inf.id.clone(),
                     name: format!("{} (Infra)", inf.name),
-                    provider: HostProviderKind::Ssh,
+                    provider: if explicit_ssh_target.is_some() {
+                        HostProviderKind::Ssh
+                    } else {
+                        HostProviderKind::Local
+                    },
                     relation,
-                    transport: VmTerminalTransport::Ssh,
-                    connect_hint: ssh_target
-                        .as_ref()
-                        .map(|t| format!("ssh {t}"))
-                        .unwrap_or_else(|| inf.endpoint.clone()),
-                    ssh_target,
+                    transport: if explicit_ssh_target.is_some() {
+                        VmTerminalTransport::Ssh
+                    } else {
+                        VmTerminalTransport::LocalShell
+                    },
+                    connect_hint,
+                    ssh_target: explicit_ssh_target,
                     lockai_endpoint: Some(inf.endpoint.clone()),
                     default_driver: inf.drivers.first().cloned(),
                     sandbox_ids: infra_sandboxes,
@@ -532,18 +589,17 @@ impl VmTerminalManager {
                 infra_name_fallback = Some(inf.name.clone());
                 infra_ssh_secret_id = inf.metadata.get("ssh_secret_id").cloned();
                 if explicit_ssh.is_none() {
-                    explicit_ssh = inf.metadata.get("ssh_target").cloned().or_else(|| {
-                        let stripped = inf
-                            .endpoint
-                            .trim_start_matches("https://")
-                            .trim_start_matches("http://");
-                        let host = stripped.split('/').next()?.split(':').next()?.trim();
-                        if host.is_empty() || host == "127.0.0.1" || host == "localhost" {
-                            None
-                        } else {
-                            Some(host.to_string())
-                        }
-                    });
+                    explicit_ssh = inf
+                        .metadata
+                        .get("ssh_target")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if explicit_ssh.is_none() && !crate::infra_registry::is_self_machine_infra(state, &inf) {
+                    return Err(format!(
+                        "Peer machine '{}' is currently offline or unreachable via MetroDeck federation (no fallback SSH target configured).",
+                        inf.name
+                    ));
                 }
                 matched_infra = Some(inf);
             }
@@ -1381,14 +1437,52 @@ pub async fn api_list_project_vms(
 pub struct ListTerminalsQuery {
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub local_only: bool,
 }
 
-/// `GET /api/v1/terminals` — list active persistent VM terminal sessions.
+/// `GET /api/v1/terminals` — list active persistent VM terminal sessions (local + live peers).
 pub async fn api_list_terminals(
     State(state): State<AppState>,
     Query(q): Query<ListTerminalsQuery>,
 ) -> Json<Value> {
-    let terminals = state.vm_terminals.list(q.project_id.as_deref());
+    let mut terminals = state.vm_terminals.list(q.project_id.as_deref());
+    if !q.local_only {
+        let peers = crate::peer_federation::discover_peer_daemons(&state).await;
+        if !peers.is_empty() {
+            let query_path = match q.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pid) => format!("/api/v1/terminals?local_only=true&project_id={pid}"),
+                None => "/api/v1/terminals?local_only=true".to_string(),
+            };
+            let futs = peers.into_iter().map(|peer| {
+                let st = state.clone();
+                let path = query_path.clone();
+                async move {
+                    let res = tokio::time::timeout(
+                        std::time::Duration::from_millis(1800),
+                        crate::peer_federation::proxy_peer_get(&st, &peer, &path),
+                    )
+                    .await;
+                    let Ok(Ok(body)) = res else {
+                        return Vec::new();
+                    };
+                    let remote_terms: Vec<VmTerminalSession> = body
+                        .get("terminals")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    remote_terms
+                        .into_iter()
+                        .map(|t| rewrite_peer_terminal_meta(t, &peer.infra_id, &peer.infra_name))
+                        .collect::<Vec<_>>()
+                }
+            });
+            for remote_list in futures_util::future::join_all(futs).await {
+                terminals.extend(remote_list);
+            }
+            terminals.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        }
+    }
     Json(json!({
         "ok": true,
         "terminals": terminals,
@@ -1396,10 +1490,102 @@ pub async fn api_list_terminals(
 }
 
 /// `POST /api/v1/terminals` — spawn a new persistent interactive VM/Host terminal session.
+/// When `host_id` targets a live federated peer `metrodeck-daemon` (e.g. `homelab`), creates
+/// the shell natively on that peer over OIDC/pairing peer federation instead of requiring SSH.
 pub async fn api_create_terminal(
     State(state): State<AppState>,
     Json(req): Json<CreateVmTerminalRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !req.save_ssh_target {
+        if let Some(raw_host) = req
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !is_local_terminal_host_id(s))
+        {
+            let target_id = raw_host.strip_prefix("infra:").unwrap_or(raw_host);
+            if let Some(peer) =
+                crate::peer_federation::find_peer_for_target_infra(&state, target_id).await
+            {
+                let binding_cwd = req
+                    .project_id
+                    .as_deref()
+                    .and_then(|pid| state.store.get_project(pid).ok())
+                    .and_then(|proj| {
+                        proj.infra_bindings
+                            .into_iter()
+                            .find(|b| b.infra_id == peer.infra_id)
+                            .and_then(|b| b.workspace_path)
+                    })
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let peer_cwd = binding_cwd.or_else(|| {
+                    req.cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !looks_like_windows_drive_path(s))
+                        .map(String::from)
+                });
+                let peer_payload = json!({
+                    "project_id": req.project_id,
+                    "host_id": "local-default",
+                    "sandbox_id": req.sandbox_id,
+                    "label": req.label,
+                    "cwd": peer_cwd,
+                    "cols": req.cols,
+                    "rows": req.rows,
+                });
+                match crate::peer_federation::proxy_peer_post(
+                    &state,
+                    &peer,
+                    "/api/v1/terminals",
+                    Some(&peer_payload),
+                )
+                .await
+                {
+                    Ok(body) => {
+                        if let Some(term_val) = body.get("terminal").cloned() {
+                            if let Ok(remote_term) =
+                                serde_json::from_value::<VmTerminalSession>(term_val)
+                            {
+                                let rewritten = rewrite_peer_terminal_meta(
+                                    remote_term,
+                                    &peer.infra_id,
+                                    &peer.infra_name,
+                                );
+                                return Ok(Json(json!({
+                                    "ok": true,
+                                    "terminal": rewritten,
+                                })));
+                            }
+                        }
+                        let msg = body
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("peer daemon returned an invalid terminal payload")
+                            .to_string();
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({ "ok": false, "error": msg })),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err((
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({
+                                "ok": false,
+                                "error": format!(
+                                    "failed to open terminal on peer '{}': {e}",
+                                    peer.infra_name
+                                )
+                            })),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     match state.vm_terminals.create(&state, req).await {
         Ok(terminal) => Ok(Json(json!({
             "ok": true,
@@ -1417,6 +1603,26 @@ pub async fn api_close_terminal(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Json<Value> {
+    if let Some((infra_id, remote_id)) = parse_peer_terminal_id(&id) {
+        let closed = if let Some(peer) =
+            crate::peer_federation::find_peer_for_target_infra(&state, &infra_id).await
+        {
+            crate::peer_federation::proxy_peer_delete(
+                &state,
+                &peer,
+                &format!("/api/v1/terminals/{remote_id}"),
+            )
+            .await
+            .is_ok()
+        } else {
+            false
+        };
+        return Json(json!({
+            "ok": true,
+            "id": id,
+            "closed": closed,
+        }));
+    }
     let closed = state.vm_terminals.close(&id);
     Json(json!({
         "ok": true,
@@ -1458,6 +1664,193 @@ pub async fn api_terminal_ws(
     ws.on_upgrade(move |socket| handle_terminal_ws(socket, state, id, q.cols, q.rows))
 }
 
+async fn connect_peer_terminal_ws(
+    state: &AppState,
+    peer: &crate::peer_federation::PeerDaemon,
+    remote_id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    String,
+> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+
+    let base = peer.base_url.trim().trim_end_matches('/');
+    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    };
+    let ws_url = format!("{ws_base}/api/v1/terminals/{remote_id}/ws?cols={cols}&rows={rows}");
+
+    let mut token = crate::peer_federation::resolve_peer_auth_token(state, peer, false).await;
+    for attempt in 0..2 {
+        let mut req = ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("invalid peer terminal WS URL: {e}"))?;
+        if let Some(ref tok) = token {
+            let val = HeaderValue::from_str(&format!("Bearer {tok}"))
+                .map_err(|e| format!("invalid peer auth header: {e}"))?;
+            req.headers_mut().insert(AUTHORIZATION, val);
+        }
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((stream, _)) => return Ok(stream),
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                if resp.status().as_u16() == 401 && attempt == 0 =>
+            {
+                let fresh =
+                    crate::peer_federation::resolve_peer_auth_token(state, peer, true).await;
+                if fresh.is_some() && fresh != token {
+                    token = fresh;
+                    continue;
+                }
+                return Err(format!(
+                    "peer '{}' rejected terminal WebSocket auth (401 Unauthorized)",
+                    peer.infra_name
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to connect to peer '{}' terminal stream: {e}",
+                    peer.infra_name
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to authenticate terminal stream on peer '{}'",
+        peer.infra_name
+    ))
+}
+
+async fn relay_peer_terminal_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    infra_id: String,
+    remote_id: String,
+    cols: u16,
+    rows: u16,
+) {
+    use tokio_tungstenite::tungstenite::Message as PeerMsg;
+
+    let Some(peer) = crate::peer_federation::find_peer_for_target_infra(&state, &infra_id).await
+    else {
+        let _ = socket
+            .send(Message::Text(
+                format!("\r\n\x1b[31m[peer '{infra_id}' is offline or unreachable]\x1b[0m\r\n")
+                    .into(),
+            ))
+            .await;
+        return;
+    };
+
+    let upstream = match connect_peer_terminal_ws(&state, &peer, &remote_id, cols, rows).await {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Text(
+                    format!("\r\n\x1b[31m[{e}]\x1b[0m\r\n").into(),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    let (mut client_tx, mut client_rx) = socket.split();
+    let (mut peer_tx, mut peer_rx) = upstream.split();
+
+    let peer_infra_id = peer.infra_id.clone();
+    let peer_infra_name = peer.infra_name.clone();
+    let upstream_to_client = tokio::spawn(async move {
+        while let Some(Ok(msg)) = peer_rx.next().await {
+            match msg {
+                PeerMsg::Binary(bin) => {
+                    if client_tx.send(Message::Binary(bin.to_vec().into())).await.is_err() {
+                        break;
+                    }
+                }
+                PeerMsg::Text(txt) => {
+                    let s = txt.as_str();
+                    let outgoing = if s.starts_with('{') {
+                        if let Ok(mut v) = serde_json::from_str::<Value>(s) {
+                            if v.get("type").and_then(|t| t.as_str()) == Some("attached") {
+                                if let Some(term_val) = v.get("terminal").cloned() {
+                                    if let Ok(term) =
+                                        serde_json::from_value::<VmTerminalSession>(term_val)
+                                    {
+                                        let rewritten = rewrite_peer_terminal_meta(
+                                            term,
+                                            &peer_infra_id,
+                                            &peer_infra_name,
+                                        );
+                                        if let Ok(rw) = serde_json::to_value(rewritten) {
+                                            v["terminal"] = rw;
+                                        }
+                                    }
+                                }
+                            }
+                            v.to_string()
+                        } else {
+                            s.to_string()
+                        }
+                    } else {
+                        s.to_string()
+                    };
+                    if client_tx.send(Message::Text(outgoing.into())).await.is_err() {
+                        break;
+                    }
+                }
+                PeerMsg::Ping(p) => {
+                    let _ = client_tx.send(Message::Ping(p.to_vec().into())).await;
+                }
+                PeerMsg::Pong(p) => {
+                    let _ = client_tx.send(Message::Pong(p.to_vec().into())).await;
+                }
+                PeerMsg::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = client_rx.next().await {
+        match msg {
+            Message::Text(txt) => {
+                if peer_tx.send(PeerMsg::Text(txt.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+            Message::Binary(bin) => {
+                if peer_tx
+                    .send(PeerMsg::Binary(bin.to_vec().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Message::Ping(p) => {
+                let _ = peer_tx.send(PeerMsg::Ping(p.to_vec().into())).await;
+            }
+            Message::Pong(p) => {
+                let _ = peer_tx.send(PeerMsg::Pong(p.to_vec().into())).await;
+            }
+            Message::Close(_) => {
+                let _ = peer_tx.send(PeerMsg::Close(None)).await;
+                break;
+            }
+        }
+    }
+
+    upstream_to_client.abort();
+}
+
 async fn handle_terminal_ws(
     mut socket: WebSocket,
     state: AppState,
@@ -1465,6 +1858,11 @@ async fn handle_terminal_ws(
     cols: u16,
     rows: u16,
 ) {
+    if let Some((infra_id, remote_id)) = parse_peer_terminal_id(&id) {
+        relay_peer_terminal_ws(socket, state, infra_id, remote_id, cols, rows).await;
+        return;
+    }
+
     let Some(live) = state.vm_terminals.get(&id) else {
         let _ = socket
             .send(Message::Text(
@@ -1542,4 +1940,264 @@ async fn handle_terminal_ws(
     }
 
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_terminal_id_round_trips_and_rejects_unsafe_values() {
+        let encoded = encode_peer_terminal_id("host-homelab-abc123", "term_019abc");
+        assert_eq!(encoded, "peer__host-homelab-abc123__term_019abc");
+        assert_eq!(
+            parse_peer_terminal_id(&encoded),
+            Some(("host-homelab-abc123".into(), "term_019abc".into()))
+        );
+        assert_eq!(parse_peer_terminal_id("term_local_123"), None);
+        assert_eq!(parse_peer_terminal_id("peer__../bad__term_1"), None);
+        assert_eq!(parse_peer_terminal_id("peer__host__"), None);
+    }
+
+    #[tokio::test]
+    async fn peer_federated_terminal_creates_lists_relays_ws_and_closes_without_ssh() {
+        use axum::routing::{delete, get, post};
+        use axum::Router;
+        use metrodeck_protocol::{
+            HealthState, InfraAuthMode, InfraConnectivityMode, InfraEndpointCandidate,
+            InfraEndpointKind, InfraSetupState, ManagedInfraMode, ManagedInfraSpec,
+            SessionAllocationMode,
+        };
+        use tokio_tungstenite::tungstenite::Message as PeerMsg;
+
+        let remote_terms = Arc::new(Mutex::new(Vec::<VmTerminalSession>::new()));
+        let rt_create = remote_terms.clone();
+        let rt_list = remote_terms.clone();
+        let rt_del = remote_terms.clone();
+
+        let peer_router = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "service": "metrodeck",
+                        "instance_id": "peer-mock-homelab-1",
+                        "version": "0.3.8",
+                        "auth_mode": "disabled"
+                    }))
+                }),
+            )
+            .route(
+                "/infra/v1/info",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "kind": "host_node",
+                        "version": "0.3.8",
+                        "auth_mode": "disabled"
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/terminals",
+                post(move |Json(req): Json<CreateVmTerminalRequest>| {
+                    let store = rt_create.clone();
+                    async move {
+                        assert_eq!(req.host_id.as_deref(), Some("local-default"));
+                        let sess = VmTerminalSession {
+                            id: "term_peer_echo1".into(),
+                            label: req.label.unwrap_or_else(|| "homelab".into()),
+                            project_id: req.project_id,
+                            host_id: "local-default".into(),
+                            host_name: "Local Shell".into(),
+                            provider: HostProviderKind::Local,
+                            transport: VmTerminalTransport::LocalShell,
+                            target_summary: "/home/sorrer".into(),
+                            sandbox_id: None,
+                            cwd: Some("/home/sorrer".into()),
+                            status: VmTerminalStatus::Running,
+                            exit_code: None,
+                            cols: req.cols.unwrap_or(120),
+                            rows: req.rows.unwrap_or(36),
+                            created_at: Utc::now(),
+                        };
+                        store.lock().unwrap().push(sess.clone());
+                        Json(json!({ "ok": true, "terminal": sess }))
+                    }
+                })
+                .get(move || {
+                    let store = rt_list.clone();
+                    async move {
+                        let list = store.lock().unwrap().clone();
+                        Json(json!({ "ok": true, "terminals": list }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/terminals/{id}",
+                delete(move |AxumPath(id): AxumPath<String>| {
+                    let store = rt_del.clone();
+                    async move {
+                        let mut g = store.lock().unwrap();
+                        let before = g.len();
+                        g.retain(|t| t.id != id);
+                        Json(json!({ "ok": true, "id": id, "closed": g.len() < before }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/terminals/{id}/ws",
+                get(|ws: WebSocketUpgrade, AxumPath(id): AxumPath<String>| async move {
+                    ws.on_upgrade(move |mut sock| async move {
+                        let attached = json!({
+                            "type": "attached",
+                            "terminal": {
+                                "id": id,
+                                "label": "homelab",
+                                "host_id": "local-default",
+                                "host_name": "Local Shell",
+                                "provider": "local",
+                                "transport": "local_shell",
+                                "target_summary": "/home/sorrer",
+                                "status": "running",
+                                "cols": 120,
+                                "rows": 36,
+                                "created_at": Utc::now(),
+                            }
+                        })
+                        .to_string();
+                        let _ = sock.send(Message::Text(attached.into())).await;
+                        if let Some(Ok(Message::Text(msg))) = sock.next().await {
+                            let echoed = format!("ECHO:{}", msg.as_str());
+                            let _ = sock.send(Message::Binary(echoed.into_bytes().into())).await;
+                        }
+                    })
+                }),
+            );
+
+        let peer_listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer_url = format!("http://[::1]:{}", peer_addr.port());
+        let peer_task = tokio::spawn(async move {
+            let _ = axum::serve(peer_listener, peer_router).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("mdt-peer-term-{}", Uuid::new_v4()));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+        state
+            .store
+            .upsert_managed_infra(ManagedInfraSpec {
+                id: "host-homelab-test".into(),
+                name: "homelab".into(),
+                mode: ManagedInfraMode::HostNode,
+                endpoint: peer_url.clone(),
+                endpoints: vec![InfraEndpointCandidate {
+                    kind: InfraEndpointKind::Lan,
+                    url: peer_url.clone(),
+                    priority: 10,
+                }],
+                connectivity: InfraConnectivityMode::LanOnly,
+                auth_mode: InfraAuthMode::Disabled,
+                oidc: None,
+                allocation_mode: SessionAllocationMode::SharedHost,
+                drivers: vec!["local".into()],
+                has_credentials: false,
+                health: HealthState::Healthy,
+                version: Some("0.3.8".into()),
+                last_seen_at: Some(now),
+                setup_state: Some(InfraSetupState::Ready),
+                setup_error: None,
+                setup_steps: vec![],
+                last_setup_at: Some(now),
+                strict_mode: false,
+                ssh_target: None,
+                ssh_port: None,
+                ssh_secret_id: None,
+                compute_policy: Default::default(),
+                tags: vec![],
+                metadata: Default::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 1. Create terminal on homelab -> routed to peer daemon, zero SSH!
+        let created = api_create_terminal(
+            State(state.clone()),
+            Json(CreateVmTerminalRequest {
+                project_id: None,
+                host_id: Some("host-homelab-test".into()),
+                sandbox_id: None,
+                label: Some("homelab shell".into()),
+                ssh_target: None,
+                cwd: Some(r"M:\Development\windows-only".into()),
+                cols: Some(100),
+                rows: Some(30),
+                save_ssh_target: false,
+            }),
+        )
+        .await
+        .expect("peer terminal creation should succeed")
+        .0;
+        let term_id = created["terminal"]["id"].as_str().unwrap().to_string();
+        assert_eq!(term_id, "peer__host-homelab-test__term_peer_echo1");
+        assert_eq!(created["terminal"]["host_id"], "host-homelab-test");
+        assert_eq!(created["terminal"]["host_name"], "homelab");
+
+        // 2. List terminals includes the federated peer terminal
+        let listed = api_list_terminals(
+            State(state.clone()),
+            Query(ListTerminalsQuery {
+                project_id: None,
+                local_only: false,
+            }),
+        )
+        .await
+        .0;
+        let arr = listed["terminals"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], term_id);
+
+        // 3. Local WS endpoint relays bidirectionally to the peer daemon WS!
+        let local_router = Router::new()
+            .route("/api/v1/terminals/{id}/ws", get(api_terminal_ws))
+            .with_state(state.clone());
+        let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_task = tokio::spawn(async move {
+            let _ = axum::serve(local_listener, local_router).await;
+        });
+
+        let ws_url = format!("ws://{local_addr}/api/v1/terminals/{term_id}/ws?cols=100&rows=30");
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let first = ws_stream.next().await.unwrap().unwrap();
+        let attached_json: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(attached_json["type"], "attached");
+        assert_eq!(attached_json["terminal"]["id"], term_id);
+        assert_eq!(attached_json["terminal"]["host_name"], "homelab");
+
+        ws_stream
+            .send(PeerMsg::Text("whoami\n".into()))
+            .await
+            .unwrap();
+        let second = ws_stream.next().await.unwrap().unwrap();
+        assert_eq!(second.into_data().as_ref(), b"ECHO:whoami\n");
+
+        // 4. Close terminal forwards DELETE to peer
+        let closed = api_close_terminal(State(state.clone()), AxumPath(term_id)).await.0;
+        assert_eq!(closed["closed"], true);
+        assert!(remote_terms.lock().unwrap().is_empty());
+
+        local_task.abort();
+        peer_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

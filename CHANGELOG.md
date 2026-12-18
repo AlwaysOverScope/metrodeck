@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.3.8] - 2026-12-18
+
+### Fixes
+
+- **terminals, federation**: Routed remote machine terminals (`POST/GET/DELETE /api/v1/terminals` and `/api/v1/terminals/{id}/ws`) directly through the authenticated peer `metrodeck-daemon` over bidirectional WebSocket PTY relay instead of falling back to local `ssh <ip>` (which failed with `SSH permission denied` when no SSH keys were configured on Windows).
+
 ## [v0.3.7] - 2026-12-17
 
 ### Fixes
