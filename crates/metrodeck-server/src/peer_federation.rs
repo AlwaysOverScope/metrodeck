@@ -1986,6 +1986,46 @@ pub(crate) fn merge_peer_usage_summaries(
     local
 }
 
+/// How long a remote peer's last-known usage summary is retained across transient timeouts,
+/// sleep/wake cycles, or brief peer-discovery blips so Limits & Spend never vanishes for minutes.
+const FEDERATED_USAGE_GRACE: Duration = Duration::from_secs(10 * 60);
+
+type UsagePeerCache = Mutex<HashMap<String, (Instant, String, metrodeck_protocol::UsageSummaryResponse)>>;
+
+fn federated_usage_cache() -> &'static UsagePeerCache {
+    static CACHE: OnceLock<UsagePeerCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn merge_peer_usage_with_last_known(
+    fresh: Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)>,
+    cache: &mut HashMap<String, (Instant, String, metrodeck_protocol::UsageSummaryResponse)>,
+    now: Instant,
+    grace: Duration,
+    known_infras: &HashSet<String>,
+) -> Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)> {
+    cache.retain(|id, (at, _, _)| {
+        known_infras.contains(id) && now.saturating_duration_since(*at) < grace
+    });
+
+    let mut by_peer: HashMap<String, (String, metrodeck_protocol::UsageSummaryResponse)> =
+        HashMap::new();
+    for (id, (_, peer_name, summary)) in cache.iter() {
+        by_peer.insert(id.clone(), (peer_name.clone(), summary.clone()));
+    }
+    for (id, peer_name, summary) in fresh {
+        cache.insert(id.clone(), (now, peer_name.clone(), summary.clone()));
+        by_peer.insert(id, (peer_name, summary));
+    }
+
+    let mut out: Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)> = by_peer
+        .into_iter()
+        .map(|(id, (peer_name, summary))| (id, peer_name, summary))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// Merge remote peer subscription quotas & API usage summaries into the local `UsageSummaryResponse`
 /// so a desktop or client-only mobile core automatically displays quotas from Homelab and all other
 /// compute nodes on the user's account, collapsing identical provider + account rows cleanly.
@@ -1994,43 +2034,75 @@ pub async fn federated_merge_usage_summary(
     local: metrodeck_protocol::UsageSummaryResponse,
     force_refresh: bool,
 ) -> metrodeck_protocol::UsageSummaryResponse {
+    let known_infras: HashSet<String> = state
+        .store
+        .list_managed_infras()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
     let peers = discover_peer_daemons(state).await;
-    if peers.is_empty() {
+    let timeout_ms = if force_refresh { 10_000 } else { 8_500 };
+    let fresh_peer_summaries: Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)> =
+        if peers.is_empty() {
+            Vec::new()
+        } else {
+            let futs = peers.into_iter().map(|peer| {
+                let st = state.clone();
+                async move {
+                    let res = if force_refresh {
+                        tokio::time::timeout(
+                            Duration::from_millis(timeout_ms),
+                            proxy_peer_post(
+                                &st,
+                                &peer,
+                                "/api/v1/usage/refresh?local_only=true",
+                                None,
+                            ),
+                        )
+                        .await
+                    } else {
+                        tokio::time::timeout(
+                            Duration::from_millis(timeout_ms),
+                            proxy_peer_get(&st, &peer, "/api/v1/usage/summary?local_only=true"),
+                        )
+                        .await
+                    };
+                    let Ok(Ok(body)) = res else {
+                        return None;
+                    };
+                    let parsed =
+                        serde_json::from_value::<metrodeck_protocol::UsageSummaryResponse>(body)
+                            .ok()?;
+                    Some((peer.infra_id, peer.infra_name, parsed))
+                }
+            });
+
+            futures_util::future::join_all(futs)
+                .await
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+
+    let effective_peer_summaries = {
+        let mut cache = federated_usage_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        merge_peer_usage_with_last_known(
+            fresh_peer_summaries,
+            &mut cache,
+            Instant::now(),
+            FEDERATED_USAGE_GRACE,
+            &known_infras,
+        )
+    };
+
+    if effective_peer_summaries.is_empty() {
         return local;
     }
-    let timeout_ms = if force_refresh { 6000 } else { 4500 };
-    let futs = peers.into_iter().map(|peer| {
-        let st = state.clone();
-        async move {
-            let res = if force_refresh {
-                tokio::time::timeout(
-                    Duration::from_millis(timeout_ms),
-                    proxy_peer_post(&st, &peer, "/api/v1/usage/refresh?local_only=true", None),
-                )
-                .await
-            } else {
-                tokio::time::timeout(
-                    Duration::from_millis(timeout_ms),
-                    proxy_peer_get(&st, &peer, "/api/v1/usage/summary?local_only=true"),
-                )
-                .await
-            };
-            let Ok(Ok(body)) = res else {
-                return None;
-            };
-            let parsed = serde_json::from_value::<metrodeck_protocol::UsageSummaryResponse>(body).ok()?;
-            Some((peer.infra_id, peer.infra_name, parsed))
-        }
-    });
 
-    let peer_summaries: Vec<(String, String, metrodeck_protocol::UsageSummaryResponse)> =
-        futures_util::future::join_all(futs)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
-
-    merge_peer_usage_summaries(local, peer_summaries)
+    merge_peer_usage_summaries(local, effective_peer_summaries)
 }
 
 #[cfg(test)]
@@ -2497,5 +2569,81 @@ mod tests {
         assert_eq!(merged.api_cost_bar.segments.len(), 1);
         assert_eq!(merged.api_cost_bar.segments[0].provider_key, "openai");
         assert_eq!(merged.api_cost_bar.segments[0].spend_usd, 4.5);
+    }
+
+    #[test]
+    fn merge_peer_usage_with_last_known_retains_timed_out_peer_within_grace_and_drops_expired_or_removed() {
+        use metrodeck_protocol::{ApiCostBarSummary, UsageSummaryResponse};
+
+        let now_utc = chrono::Utc::now();
+        let make_summary = |spend: f64| UsageSummaryResponse {
+            generated_at: now_utc,
+            subscriptions: vec![],
+            api_integrations: vec![],
+            api_cost_bar: ApiCostBarSummary {
+                period_label: "Dec 2026".into(),
+                period_start: now_utc,
+                total_spend_usd: spend,
+                budget_usd: 100.0,
+                remaining_budget_usd: 100.0 - spend,
+                budget_used_pct: spend,
+                segments: vec![],
+            },
+        };
+
+        let mut cache = HashMap::new();
+        let t0 = Instant::now();
+        let known: HashSet<String> = ["host-homelab".to_string()].into_iter().collect();
+
+        // 1. Peer answers -> cached
+        let round1 = merge_peer_usage_with_last_known(
+            vec![("host-homelab".into(), "homelab".into(), make_summary(4.25))],
+            &mut cache,
+            t0,
+            FEDERATED_USAGE_GRACE,
+            &known,
+        );
+        assert_eq!(round1.len(), 1);
+        assert_eq!(round1[0].2.api_cost_bar.total_spend_usd, 4.25);
+
+        // 2. Peer times out 60s later -> cached summary retained within grace
+        let round2 = merge_peer_usage_with_last_known(
+            vec![],
+            &mut cache,
+            t0 + Duration::from_secs(60),
+            FEDERATED_USAGE_GRACE,
+            &known,
+        );
+        assert_eq!(round2.len(), 1);
+        assert_eq!(round2[0].0, "host-homelab");
+        assert_eq!(round2[0].2.api_cost_bar.total_spend_usd, 4.25);
+
+        // 3. Peer removed from managed_infras -> evicted immediately
+        let empty_known: HashSet<String> = HashSet::new();
+        let round3 = merge_peer_usage_with_last_known(
+            vec![],
+            &mut cache,
+            t0 + Duration::from_secs(90),
+            FEDERATED_USAGE_GRACE,
+            &empty_known,
+        );
+        assert!(round3.is_empty());
+
+        // 4. Re-seed and expire beyond grace -> dropped
+        let _ = merge_peer_usage_with_last_known(
+            vec![("host-homelab".into(), "homelab".into(), make_summary(7.0))],
+            &mut cache,
+            t0,
+            FEDERATED_USAGE_GRACE,
+            &known,
+        );
+        let round4 = merge_peer_usage_with_last_known(
+            vec![],
+            &mut cache,
+            t0 + FEDERATED_USAGE_GRACE + Duration::from_secs(1),
+            FEDERATED_USAGE_GRACE,
+            &known,
+        );
+        assert!(round4.is_empty());
     }
 }
