@@ -94,7 +94,7 @@ const spec = computed<BadgeSpec>(() => {
     if (v === 'working')
       return { tone: 'ae-pill--indigo', dotColor: 'var(--ae-indigo-fg)', label: 'Working', live: true, icon: 'dot' };
     if (v === 'waiting_on_subagents')
-      return { tone: 'ae-pill--violet', dotColor: 'var(--ae-violet-fg)', label: 'Subagents', icon: 'dot' };
+      return { tone: 'ae-pill--working-pale', dotColor: 'var(--ae-working-pale)', label: 'Subagents', live: true, icon: 'dot' };
     return { tone: 'ae-pill--cyan', dotColor: 'var(--ae-cyan-fg)', label: 'Idle', icon: 'dot' };
   }
 
@@ -104,7 +104,7 @@ const spec = computed<BadgeSpec>(() => {
   if (v === 'working')
     return { tone: 'ae-pill--indigo', dotColor: 'var(--ae-indigo-fg)', label: 'Working', live: true, icon: 'dot' };
   if (v === 'waiting_on_subagents')
-    return { tone: 'ae-pill--violet', dotColor: 'var(--ae-violet-fg)', label: 'Waiting (BG)', live: true, icon: 'dot' };
+    return { tone: 'ae-pill--working-pale', dotColor: 'var(--ae-working-pale)', label: 'Waiting (BG)', live: true, icon: 'dot' };
   if (v === 'idle')
     return { tone: 'ae-pill--cyan', dotColor: 'var(--ae-cyan-fg)', label: 'Idle', icon: 'dot' };
   if (v === 'needs_input')

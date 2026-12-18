@@ -117,7 +117,7 @@ const totalNotifiedCount = computed(() => app.sessionNotificationAlerts.length);
 function dotClass(status: ClawtreeStatus): string {
   if (status === 'needs_input') return 'mproj-dot--amber';
   if (status === 'working') return 'mproj-dot--blue';
-  if (status === 'waiting_on_subagents') return 'mproj-dot--violet';
+  if (status === 'waiting_on_subagents') return 'mproj-dot--working-pale';
   return 'mproj-dot--idle';
 }
 
@@ -1020,6 +1020,11 @@ onBeforeUnmount(() => {
 
 .mproj-dot--blue {
   background: var(--ae-accent-primary);
+}
+
+.mproj-dot--working-pale {
+  background: var(--ae-working-pale);
+  opacity: 0.78;
 }
 
 .mproj-dot--violet {

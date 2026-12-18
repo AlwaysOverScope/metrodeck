@@ -269,7 +269,7 @@ function jumpToProjectNotification(projectId: string) {
 function dotClass(status: ClawtreeStatus): string {
   if (status === 'needs_input') return 'sdot--amber';
   if (status === 'working') return 'sdot--blue';
-  if (status === 'waiting_on_subagents') return 'sdot--violet';
+  if (status === 'waiting_on_subagents') return 'sdot--working-pale';
   return 'sdot--idle';
 }
 

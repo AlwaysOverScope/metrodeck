@@ -68,7 +68,7 @@ test('every status dot used in a template is defined globally', () => {
 test('the states a session can actually be in all have a dot', () => {
   // Pinned explicitly, so deleting the rule for the state you look at least often still fails.
   const defined = definedVariants();
-  for (const variant of ['blue', 'working', 'amber', 'violet', 'emerald', 'rose', 'idle']) {
+  for (const variant of ['blue', 'working', 'working-pale', 'amber', 'violet', 'emerald', 'rose', 'idle']) {
     assert.ok(defined.has(variant), `sdot--${variant} must have a rule`);
   }
 });
@@ -123,4 +123,13 @@ test('the working dot both fills and moves', () => {
   );
   assert.match(block, /background:/, 'the working dot needs a fill');
   assert.match(block, /animation:/, 'the working dot needs motion');
+});
+
+test('the paler working dot for subagents and background tasks both fills and moves', () => {
+  const block = globalCss.slice(
+    globalCss.indexOf('.sdot--working-pale {'),
+    globalCss.indexOf('.sdot--working-pale::after')
+  );
+  assert.match(block, /background:/, 'the paler working dot needs a fill');
+  assert.match(block, /animation:/, 'the paler working dot needs motion');
 });

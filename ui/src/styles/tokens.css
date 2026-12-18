@@ -90,6 +90,12 @@
   --ae-accent-agent-soft: rgba(139, 125, 255, 0.14);
   --ae-accent-voice: #B39DFF;
 
+  /* Paler / greyed-down working state for subagents & background tasks (clawtree AwaitingAgents) */
+  --ae-working-pale: color-mix(in srgb, var(--ae-accent-primary) 42%, var(--ae-text-muted));
+  --ae-working-pale-soft: color-mix(in srgb, var(--ae-accent-primary) 8%, transparent);
+  --ae-working-pale-bg: color-mix(in srgb, var(--ae-accent-primary) 7%, transparent);
+  --ae-working-pale-border: color-mix(in srgb, var(--ae-accent-primary) 26%, var(--ae-border-default));
+
   /* Refined Semantic Telemetry Palette (Dark) */
   --ae-emerald-fg: #34D399;
   --ae-emerald-bg: rgba(52, 211, 153, 0.12);
@@ -196,6 +202,12 @@
   --ae-accent-agent: #5B4BEB;
   --ae-accent-agent-soft: rgba(91, 75, 235, 0.095);
   --ae-accent-voice: #6D28D9;
+
+  /* Paler / greyed-down working state for subagents & background tasks (clawtree AwaitingAgents) */
+  --ae-working-pale: color-mix(in srgb, var(--ae-accent-primary) 38%, var(--ae-text-muted));
+  --ae-working-pale-soft: color-mix(in srgb, var(--ae-accent-primary) 6%, transparent);
+  --ae-working-pale-bg: color-mix(in srgb, var(--ae-accent-primary) 5.5%, transparent);
+  --ae-working-pale-border: color-mix(in srgb, var(--ae-accent-primary) 22%, var(--ae-border-default));
 
   /* Semantic Telemetry Palette (Light) */
   --ae-emerald-fg: #057A55;
