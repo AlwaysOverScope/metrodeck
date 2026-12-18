@@ -925,8 +925,8 @@ textarea {
 .sdot--working-pale {
   position: relative;
   background: var(--ae-working-pale);
-  box-shadow: 0 0 0 2.5px var(--ae-working-pale-soft);
-  animation: ae-sdot-breathe-pale 2s ease-in-out infinite;
+  box-shadow: 0 0 0 3px var(--ae-working-pale-soft);
+  animation: ae-sdot-breathe-pale 1.9s ease-in-out infinite;
 }
 
 .sdot--working-pale::after {
@@ -934,9 +934,9 @@ textarea {
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  border: 1px solid var(--ae-working-pale);
+  border: 1.25px solid var(--ae-working-pale);
   pointer-events: none;
-  animation: ae-sdot-beacon-pale 2.6s ease-out infinite;
+  animation: ae-sdot-beacon-pale 2.4s ease-out infinite;
 }
 
 @keyframes ae-sdot-breathe {
@@ -945,8 +945,8 @@ textarea {
 }
 
 @keyframes ae-sdot-breathe-pale {
-  0%, 100% { transform: scale(0.95); opacity: 0.76; }
-  50% { transform: scale(0.75); opacity: 0.38; }
+  0%, 100% { transform: scale(0.96); opacity: 0.86; }
+  50% { transform: scale(0.76); opacity: 0.52; }
 }
 
 /* Caps at 2.1x rather than reusing `ae-beacon`'s 2.35x, which on an 8px dot reached far
@@ -958,9 +958,9 @@ textarea {
 }
 
 @keyframes ae-sdot-beacon-pale {
-  0% { transform: scale(1); opacity: 0.32; }
-  70% { transform: scale(1.9); opacity: 0; }
-  100% { transform: scale(1.9); opacity: 0; }
+  0% { transform: scale(1); opacity: 0.45; }
+  70% { transform: scale(1.95); opacity: 0; }
+  100% { transform: scale(1.95); opacity: 0; }
 }
 
 /* ============================================================================

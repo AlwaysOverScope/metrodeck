@@ -91,10 +91,10 @@
   --ae-accent-voice: #B39DFF;
 
   /* Paler / greyed-down working state for subagents & background tasks (clawtree AwaitingAgents) */
-  --ae-working-pale: color-mix(in srgb, var(--ae-accent-primary) 42%, var(--ae-text-muted));
-  --ae-working-pale-soft: color-mix(in srgb, var(--ae-accent-primary) 8%, transparent);
-  --ae-working-pale-bg: color-mix(in srgb, var(--ae-accent-primary) 7%, transparent);
-  --ae-working-pale-border: color-mix(in srgb, var(--ae-accent-primary) 26%, var(--ae-border-default));
+  --ae-working-pale: color-mix(in srgb, var(--ae-accent-primary) 62%, var(--ae-text-muted));
+  --ae-working-pale-soft: color-mix(in srgb, var(--ae-accent-primary) 11%, transparent);
+  --ae-working-pale-bg: color-mix(in srgb, var(--ae-accent-primary) 9%, transparent);
+  --ae-working-pale-border: color-mix(in srgb, var(--ae-accent-primary) 34%, var(--ae-border-default));
 
   /* Refined Semantic Telemetry Palette (Dark) */
   --ae-emerald-fg: #34D399;
@@ -204,10 +204,10 @@
   --ae-accent-voice: #6D28D9;
 
   /* Paler / greyed-down working state for subagents & background tasks (clawtree AwaitingAgents) */
-  --ae-working-pale: color-mix(in srgb, var(--ae-accent-primary) 38%, var(--ae-text-muted));
-  --ae-working-pale-soft: color-mix(in srgb, var(--ae-accent-primary) 6%, transparent);
-  --ae-working-pale-bg: color-mix(in srgb, var(--ae-accent-primary) 5.5%, transparent);
-  --ae-working-pale-border: color-mix(in srgb, var(--ae-accent-primary) 22%, var(--ae-border-default));
+  --ae-working-pale: color-mix(in srgb, var(--ae-accent-primary) 58%, var(--ae-text-muted));
+  --ae-working-pale-soft: color-mix(in srgb, var(--ae-accent-primary) 8%, transparent);
+  --ae-working-pale-bg: color-mix(in srgb, var(--ae-accent-primary) 7%, transparent);
+  --ae-working-pale-border: color-mix(in srgb, var(--ae-accent-primary) 30%, var(--ae-border-default));
 
   /* Semantic Telemetry Palette (Light) */
   --ae-emerald-fg: #057A55;
@@ -715,6 +715,10 @@
   --ae-accent-agent: #D4D4D4;
   --ae-accent-agent-soft: rgba(255, 255, 255, 0.09);
   --ae-accent-voice: #C9C9C9;
+  --ae-working-pale: color-mix(in srgb, var(--ae-indigo-fg) 62%, var(--ae-text-muted));
+  --ae-working-pale-soft: color-mix(in srgb, var(--ae-indigo-fg) 12%, transparent);
+  --ae-working-pale-bg: color-mix(in srgb, var(--ae-indigo-fg) 9%, transparent);
+  --ae-working-pale-border: color-mix(in srgb, var(--ae-indigo-fg) 32%, var(--ae-border-default));
 
   /* Calmed Neutral-Friendly Semantic Telemetry */
   --ae-emerald-fg: #4ADE80;
@@ -819,6 +823,10 @@
   --ae-accent-agent: #262626;
   --ae-accent-agent-soft: rgba(0, 0, 0, 0.06);
   --ae-accent-voice: #404040;
+  --ae-working-pale: color-mix(in srgb, var(--ae-indigo-fg) 56%, var(--ae-text-muted));
+  --ae-working-pale-soft: color-mix(in srgb, var(--ae-indigo-fg) 9%, transparent);
+  --ae-working-pale-bg: color-mix(in srgb, var(--ae-indigo-fg) 7%, transparent);
+  --ae-working-pale-border: color-mix(in srgb, var(--ae-indigo-fg) 28%, var(--ae-border-default));
 
   --ae-slate-fg: #525252;
   --ae-slate-bg: #F1F1EF;

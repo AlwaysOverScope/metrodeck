@@ -5318,6 +5318,281 @@ pub fn parse_agy_subagents_from_pane(pane_text: &str) -> (Vec<AgentSubagentInfo>
     (subagents, count)
 }
 
+/// Cached AGY `transcript.jsonl` background-work scan keyed by `(path, len, mtime)`.
+#[derive(Clone)]
+struct CachedAgyTranscriptBg {
+    len: u64,
+    mtime: SystemTime,
+    shells: Vec<AgentBackgroundShell>,
+    subagents: Vec<AgentSubagentInfo>,
+}
+
+fn agy_transcript_bg_cache() -> &'static Mutex<HashMap<PathBuf, CachedAgyTranscriptBg>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedAgyTranscriptBg>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn strip_outer_quotes(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        s[1..s.len() - 1].trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn extract_json_string_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = text.find(&needle)?;
+    let rest = &text[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let after_quote = after.strip_prefix('"')?;
+    let end = after_quote.find('"')?;
+    let val = after_quote[..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn extract_sender_ids(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while let Some(pos) = rest.find("sender=") {
+        let after = &rest[pos + "sender=".len()..];
+        let token_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ']' | ',' | ';' | '"'))
+            .unwrap_or(after.len());
+        let id = after[..token_end].trim();
+        if !id.is_empty() {
+            out.push(id.to_string());
+        }
+        rest = &after[token_end..];
+    }
+    out
+}
+
+/// Inspect an AGY (`antigravity-cli`) `transcript.jsonl` to find active subagents launched via
+/// `invoke_subagent` and background tasks launched via `run_command`/`run_workflow`/`schedule`
+/// that have not yet reported back via `<SYSTEM_MESSAGE>` or been stopped by a server restart.
+pub fn inspect_agy_transcript_background_work(
+    path: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Vec<AgentBackgroundShell>, Vec<AgentSubagentInfo>) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let len = meta.len();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+    let (raw_shells, raw_subs) = if let Some(hit) = agy_transcript_bg_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(path).filter(|e| e.len == len && e.mtime == mtime).cloned())
+    {
+        (hit.shells, hit.subagents)
+    } else {
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return (Vec::new(), Vec::new());
+        };
+        const TAIL_BYTES: u64 = 256 * 1024;
+        let tail_text = if len > TAIL_BYTES {
+            let _ = f.seek(SeekFrom::Start(len - TAIL_BYTES));
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            let s = String::from_utf8_lossy(&buf);
+            match s.find('\n') {
+                Some(pos) => s[pos + 1..].to_string(),
+                None => s.into_owned(),
+            }
+        } else {
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        let mut pending_roles: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut active_subs: Vec<AgentSubagentInfo> = Vec::new();
+        let mut active_tasks: Vec<(AgentBackgroundShell, Option<String>)> = Vec::new();
+
+        for line in tail_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let entry_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            let created_at = v
+                .get("created_at")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+
+            if entry_type == "PLANNER_RESPONSE" {
+                if let Some(calls) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                    for tc in calls {
+                        let name = tc.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        if name == "invoke_subagent" {
+                            let role = tc
+                                .get("args")
+                                .and_then(|a| {
+                                    a.get("Role")
+                                        .or_else(|| a.get("role"))
+                                        .or_else(|| a.get("TypeName"))
+                                })
+                                .and_then(|x| x.as_str())
+                                .map(strip_outer_quotes)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "Subagent".to_string());
+                            pending_roles.push_back(role);
+                        } else if name == "manage_subagents" {
+                            let action = tc
+                                .get("args")
+                                .and_then(|a| a.get("Action"))
+                                .and_then(|x| x.as_str())
+                                .map(strip_outer_quotes)
+                                .unwrap_or_default();
+                            if action == "kill_all" {
+                                active_subs.clear();
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            if content.is_empty() {
+                continue;
+            }
+
+            if entry_type == "GENERIC" {
+                if content.contains("Created the following subagent:") {
+                    if let Some(sub_cid) = extract_json_string_field(content, "conversationId") {
+                        let role = pending_roles
+                            .pop_front()
+                            .unwrap_or_else(|| "Subagent".to_string());
+                        if !active_subs.iter().any(|s| s.id == sub_cid) {
+                            active_subs.push(AgentSubagentInfo {
+                                id: sub_cid,
+                                name: role,
+                                kind: "agy:subagent".to_string(),
+                                status: "running".to_string(),
+                                summary: Some("Running in background".to_string()),
+                                updated_at: created_at.clone(),
+                                last_stop_reason: None,
+                                outstanding: false,
+                            });
+                        }
+                    }
+                } else if let Some(idx) = content.find("Tool is running as a background task with task id:") {
+                    let after = content[idx + "Tool is running as a background task with task id:".len()..].trim_start();
+                    let tid = after
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(|c: char| matches!(c, '"' | '\'' | '.' | ','));
+                    if !tid.is_empty() && !active_tasks.iter().any(|(t, _)| t.id == tid) {
+                        active_tasks.push((
+                            AgentBackgroundShell {
+                                id: tid.to_string(),
+                                pid: 0,
+                                command: format!("Background task ({})", tid.rsplit('/').next().unwrap_or(tid)),
+                                status: "running".to_string(),
+                                tmux_window: Some("agy-task".to_string()),
+                                output_preview: None,
+                            },
+                            created_at.clone(),
+                        ));
+                    }
+                }
+            } else if entry_type == "SYSTEM_MESSAGE" {
+                if content.contains("All your subagents and background tasks have been stopped") {
+                    active_subs.clear();
+                    active_tasks.clear();
+                } else {
+                    for sender in extract_sender_ids(content) {
+                        active_subs.retain(|s| s.id != sender);
+                        active_tasks.retain(|(t, _)| t.id != sender);
+                    }
+                }
+            }
+        }
+
+        // Convert tasks (storing launch timestamp in output_preview=None; filter stale below via updated_at or file mtime)
+        let shells_only: Vec<AgentBackgroundShell> =
+            active_tasks.into_iter().map(|(s, _)| s).collect();
+
+        if let Ok(mut guard) = agy_transcript_bg_cache().lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(
+                path.to_path_buf(),
+                CachedAgyTranscriptBg {
+                    len,
+                    mtime,
+                    shells: shells_only.clone(),
+                    subagents: active_subs.clone(),
+                },
+            );
+        }
+        (shells_only, active_subs)
+    };
+
+    // Enforce liveness/staleness bounds on cached active entries using sibling subagent transcript
+    // mtime (when present) or launch timestamp, so an abandoned subagent/task never pins a session
+    // in `WaitingOnSubagents` forever.
+    let brain_dir = path
+        .parent() // logs
+        .and_then(|p| p.parent()) // .system_generated
+        .and_then(|p| p.parent()) // <cid>
+        .and_then(|p| p.parent()); // brain
+
+    let mut live_subs = Vec::new();
+    for mut sa in raw_subs {
+        let mut last_ts = sa
+            .updated_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        if let Some(bd) = brain_dir {
+            let sub_t = bd
+                .join(&sa.id)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if let Ok(sub_meta) = std::fs::metadata(&sub_t) {
+                if let Ok(sub_mtime) = sub_meta.modified() {
+                    let dt = chrono::DateTime::<chrono::Utc>::from(sub_mtime);
+                    if last_ts.map(|prev| dt > prev).unwrap_or(true) {
+                        last_ts = Some(dt);
+                        sa.updated_at = Some(dt.to_rfc3339());
+                    }
+                }
+            }
+        }
+        let fresh = last_ts
+            .map(|ts| (now - ts).num_seconds() <= SUBAGENT_SILENCE_LIMIT_SECS)
+            .unwrap_or(false);
+        if fresh {
+            live_subs.push(sa);
+        }
+    }
+
+    let parent_age_secs = (now - chrono::DateTime::<chrono::Utc>::from(mtime)).num_seconds();
+    let live_shells = if parent_age_secs <= SUBAGENT_SILENCE_LIMIT_SECS {
+        raw_shells
+    } else {
+        Vec::new()
+    };
+
+    (live_shells, live_subs)
+}
+
 pub async fn collect_agent_background_activity(
     state: &AppState,
     agent_id: &str,
@@ -5338,6 +5613,8 @@ pub async fn collect_agent_background_activity(
     let exec_distro = spec.execution_distro.as_deref();
 
     // 1. Inspect tmux windows/panes and walk `/proc/<pid>/task/*/children` for active background shells.
+    //    Skipped for native ACP sessions (they have no tmux pane; step 1b walks the ACP child pid).
+    if spec.transport != metrodeck_protocol::AgentTransport::Acp {
     let mut list_panes_cmd = tmux_command_for(exec_target, exec_distro);
     list_panes_cmd.args([
         "list-panes",
@@ -5436,6 +5713,7 @@ pub async fn collect_agent_background_activity(
             }
         }
     }
+    }
 
     // 1b. Walk the live ACP child's descendants.
     //
@@ -5485,7 +5763,8 @@ pub async fn collect_agent_background_activity(
 
     // 2. Scan Claude `<CLAUDE_CONFIG_DIR>/projects/<slug>/<cid>/subagents/*.jsonl` on the blocking
     //    pool (with per-file `(len, mtime)` caching inside `inspect_claude_subagent_jsonl`) so
-    //    large subagent histories never stall Tokio async workers.
+    //    large subagent histories never stall Tokio async workers. Includes host-native `~/.claude`
+    //    fallback when the session uses host CLI auth rather than an isolated MetroDeck profile.
     if spec.runtime == AgentRuntime::Claude {
         if let Some(cid) = spec
             .conversation_id
@@ -5495,12 +5774,52 @@ pub async fn collect_agent_background_activity(
             .map(String::from)
         {
             let mut claude_dirs: Vec<PathBuf> = Vec::new();
-            if let Ok((_, env_map)) = state
-                .integrations
-                .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
-            {
-                if let Some(dir) = env_map.get("CLAUDE_CONFIG_DIR") {
-                    claude_dirs.push(PathBuf::from(dir));
+            let resolved_env = state.integrations.resolve_local_exec_env_for_target(
+                &spec.runtime,
+                spec.integration_id.as_deref(),
+                exec_target,
+            );
+            let mut push_unique = |p: PathBuf| {
+                if !claude_dirs.contains(&p) {
+                    claude_dirs.push(p);
+                }
+            };
+            match resolved_env {
+                Ok((int_id, env_map)) => {
+                    if let Some(dir) = env_map.get("CLAUDE_CONFIG_DIR").filter(|s| !s.trim().is_empty()) {
+                        push_unique(PathBuf::from(dir.trim()));
+                    } else if int_id == "host-native" {
+                        if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+                            if !dir.trim().is_empty() {
+                                push_unique(PathBuf::from(dir.trim()));
+                            }
+                        }
+                        if let Some(home) = env_map
+                            .get("HOME")
+                            .cloned()
+                            .or_else(|| std::env::var("HOME").ok())
+                            .or_else(|| std::env::var("USERPROFILE").ok())
+                        {
+                            if !home.trim().is_empty() {
+                                push_unique(PathBuf::from(home.trim()).join(".claude"));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+                        if !dir.trim().is_empty() {
+                            push_unique(PathBuf::from(dir.trim()));
+                        }
+                    }
+                    if let Some(home) = std::env::var("HOME")
+                        .ok()
+                        .or_else(|| std::env::var("USERPROFILE").ok())
+                    {
+                        if !home.trim().is_empty() {
+                            push_unique(PathBuf::from(home.trim()).join(".claude"));
+                        }
+                    }
                 }
             }
             if !claude_dirs.is_empty() {
@@ -5542,9 +5861,78 @@ pub async fn collect_agent_background_activity(
         }
     }
 
+    // 2a. Scan AGY (`antigravity-cli`) `brain/<cid>/.system_generated/logs/transcript.jsonl` for
+    //     active subagents (`invoke_subagent`) and background tasks (`run_command`/`run_workflow`)
+    //     that have not yet reported back — essential for ACP sessions which have no tmux dock.
+    if spec.runtime == AgentRuntime::Agy {
+        if let Some(cid) = spec
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        {
+            let mut agy_homes: Vec<PathBuf> = Vec::new();
+            let mut push_home = |p: PathBuf| {
+                if !agy_homes.contains(&p) {
+                    agy_homes.push(p);
+                }
+            };
+            if let Ok((_, env_map)) = state.integrations.resolve_local_exec_env_for_target(
+                &spec.runtime,
+                spec.integration_id.as_deref(),
+                exec_target,
+            ) {
+                if let Some(h) = env_map.get("HOME").filter(|s| !s.trim().is_empty()) {
+                    push_home(PathBuf::from(h.trim()));
+                }
+            }
+            if let Some(host_home) = std::env::var("HOME")
+                .ok()
+                .or_else(|| std::env::var("USERPROFILE").ok())
+                .filter(|s| !s.trim().is_empty())
+            {
+                push_home(PathBuf::from(host_home.trim()));
+            }
+            if !agy_homes.is_empty() {
+                let now = chrono::Utc::now();
+                let (agy_shells, agy_subs) = tokio::task::spawn_blocking(move || {
+                    for home in agy_homes {
+                        let tpath = home
+                            .join(".gemini")
+                            .join("antigravity-cli")
+                            .join("brain")
+                            .join(&cid)
+                            .join(".system_generated")
+                            .join("logs")
+                            .join("transcript.jsonl");
+                        if tpath.is_file() {
+                            return inspect_agy_transcript_background_work(&tpath, now);
+                        }
+                    }
+                    (Vec::new(), Vec::new())
+                })
+                .await
+                .unwrap_or_default();
+                for sh in agy_shells {
+                    if !activity.shells.iter().any(|existing| existing.id == sh.id) {
+                        activity.shells.push(sh);
+                    }
+                }
+                for sa in agy_subs {
+                    if !activity.subagents.iter().any(|existing| existing.id == sa.id) {
+                        activity.subagents.push(sa);
+                    }
+                }
+            }
+        }
+    }
+
     // 2b. Inspect live TUI bottom dock (AGY / Claude) for active background shells, tasks, timers,
     //     and subagents that run inside the CLI daemon rather than as direct child PIDs of tmux.
-    if matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude) {
+    if spec.transport != metrodeck_protocol::AgentTransport::Acp
+        && matches!(spec.runtime, AgentRuntime::Agy | AgentRuntime::Claude)
+    {
         if let Ok(pane) = capture_pane_plain_for(&sess_name, exec_target, exec_distro).await {
             let (dock_shells, dock_subs, _) = parse_tui_background_dock(&pane);
             if activity.shells.is_empty() {
@@ -5561,6 +5949,24 @@ pub async fn collect_agent_background_activity(
             }
             for sub in dock_subs {
                 activity.subagents.push(sub);
+            }
+            // If Claude Code's pane signals in-flight background agents (e.g. `✳ Waiting for N
+            // background agents to finish`, `◯ general-purpose`, or `● Agent(...) ⎿ Running…`)
+            // without a matching JSONL/dock entry yet, surface a live subagent entry so `/background`
+            // agrees with `engine.rs` and never demotes `waiting_on_subagents` back to `idle`.
+            if !activity.subagents.iter().any(|s| s.status == "running")
+                && pane_has_running_subagents(&pane)
+            {
+                activity.subagents.push(AgentSubagentInfo {
+                    id: "tui-pane-subagent".to_string(),
+                    name: "Background subagent".to_string(),
+                    kind: "tui:subagent".to_string(),
+                    status: "running".to_string(),
+                    summary: Some("Running in background".to_string()),
+                    updated_at: Some(chrono::Utc::now().to_rfc3339()),
+                    last_stop_reason: None,
+                    outstanding: false,
+                });
             }
         }
     }
@@ -7290,5 +7696,97 @@ mod image_caption_tests {
                 "stand-in caption instructs the agent: {AGY_IMAGE_ONLY_CAPTION:?}"
             );
         }
+    }
+
+    #[test]
+    fn agy_transcript_background_work_tracks_subagents_and_tasks_through_completion() {
+        let tmp = std::env::temp_dir().join(format!("mdt-agy-bg-{}", uuid::Uuid::new_v4()));
+        let parent_cid = "11111111-1111-1111-1111-111111111111";
+        let sub_cid = "22222222-2222-2222-2222-222222222222";
+        let logs_dir = tmp
+            .join("brain")
+            .join(parent_cid)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let tpath = logs_dir.join("transcript.jsonl");
+
+        let now = chrono::Utc::now();
+        let ts = now.to_rfc3339();
+
+        // 1. Subagent + background task launched; turn ended -> both must show as running!
+        let lines = vec![
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": ts,
+                "tool_calls": [{
+                    "name": "invoke_subagent",
+                    "args": { "Role": "\"Data Pipeline Auditor\"", "TypeName": "\"research\"" }
+                }]
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!(
+                    "Created the following subagent:\n{{\n  \"conversationId\": \"{sub_cid}\"\n}}"
+                )
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Tool is running as a background task with task id: {parent_cid}/task-42\n")
+            })
+            .to_string(),
+        ];
+        std::fs::write(&tpath, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let (shells, subs) = super::inspect_agy_transcript_background_work(&tpath, now);
+        assert_eq!(subs.len(), 1, "active AGY subagent must be detected");
+        assert_eq!(subs[0].id, sub_cid);
+        assert_eq!(subs[0].name, "Data Pipeline Auditor");
+        assert_eq!(subs[0].status, "running");
+        assert_eq!(shells.len(), 1, "active AGY background task must be detected");
+        assert_eq!(shells[0].id, format!("{parent_cid}/task-42"));
+
+        // 2. Subagent finishes via SYSTEM_MESSAGE -> subagent clears while task remains active!
+        let mut lines2 = lines.clone();
+        lines2.push(
+            serde_json::json!({
+                "type": "SYSTEM_MESSAGE",
+                "created_at": ts,
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp={ts} sender={sub_cid} priority=MESSAGE_PRIORITY_HIGH content=Done\n</SYSTEM_MESSAGE>")
+            })
+            .to_string(),
+        );
+        std::fs::write(&tpath, format!("{}\n", lines2.join("\n"))).unwrap();
+        let (shells2, subs2) = super::inspect_agy_transcript_background_work(&tpath, now);
+        assert!(subs2.is_empty(), "completed AGY subagent must clear");
+        assert_eq!(shells2.len(), 1, "unfinished background task must remain active");
+
+        // 3. Server restart notice clears all remaining subagents & background tasks!
+        let mut lines3 = lines2.clone();
+        lines3.push(
+            serde_json::json!({
+                "type": "SYSTEM_MESSAGE",
+                "created_at": ts,
+                "content": "<SYSTEM_MESSAGE>\n[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>"
+            })
+            .to_string(),
+        );
+        std::fs::write(&tpath, format!("{}\n", lines3.join("\n"))).unwrap();
+        let (shells3, subs3) = super::inspect_agy_transcript_background_work(&tpath, now);
+        assert!(subs3.is_empty());
+        assert!(shells3.is_empty(), "server restart stop notice must clear background tasks");
+
+        // 4. Stale abandoned subagent past SUBAGENT_SILENCE_LIMIT_SECS expires automatically
+        std::fs::write(&tpath, format!("{}\n", lines.join("\n"))).unwrap();
+        let future = now + chrono::Duration::seconds(super::SUBAGENT_SILENCE_LIMIT_SECS + 60);
+        let (shells_stale, subs_stale) = super::inspect_agy_transcript_background_work(&tpath, future);
+        assert!(subs_stale.is_empty(), "stale AGY subagent must expire");
+        assert!(shells_stale.is_empty(), "stale AGY background task must expire");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
