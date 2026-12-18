@@ -397,10 +397,6 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
-    // If the user already signed into an OIDC account on this desktop machine (and never explicitly
-    // disabled Local Hosting), ensure secure OIDC-authenticated peer hosting + unique machine Infra
-    // record are ready on boot before attaching the hot peer listener.
-    metrodeck_server::infra_registry::ensure_auto_local_hosting_for_account(&state);
     // Pre-warm the parsed transcript cache for the most recently active sessions in the background
     // so the very first session open after a daemon restart is instant.
     metrodeck_server::transcript::spawn_startup_transcript_prewarmer(state.clone());
@@ -409,9 +405,24 @@ async fn main() -> anyhow::Result<()> {
     state
         .peer_listener
         .attach_router(app.clone(), tls_pair.is_some());
-    state.peer_listener.reconcile(&state);
 
+    // Bind the primary TCP listener BEFORE running host/mesh discovery (`tailscale`/`netbird`/`ipconfig`)
+    // so daemon startup accepts local requests in <50ms.
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    {
+        let boot_state = state.clone();
+        tokio::spawn(async move {
+            let st = boot_state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                // If the user already signed into an OIDC account on this desktop machine (and never
+                // explicitly disabled Local Hosting), ensure secure OIDC-authenticated peer hosting +
+                // unique machine Infra record are ready before reconciling the hot peer listener.
+                metrodeck_server::infra_registry::ensure_auto_local_hosting_for_account(&st);
+            })
+            .await;
+            boot_state.peer_listener.reconcile(&boot_state);
+        });
+    }
     if let Some((cert_path, key_path)) = tls_pair {
         let tls_cfg = metrodeck_vault::load_pqc_tls_server_config(&cert_path, &key_path)?;
         let tls_listener =

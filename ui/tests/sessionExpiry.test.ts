@@ -194,3 +194,23 @@ test('isSessionExpiredSyncError recognizes 401 and Google Drive session-expired 
   assert.equal(isSessionExpiredSyncError(new Error('HTTP 401: JWT has expired')), true);
   assert.equal(isSessionExpiredSyncError('Network timeout connecting to server'), false);
 });
+
+test('isPrimaryAccountSessionExpired only triggers on authoritative live daemon responses, never cloud bundles', () => {
+  // Secret-free Google Drive bundles strip vault tokens (has_vault_token: false)
+  const bundleProfile = {
+    linked_accounts: [{ provider: 'google', is_primary: true, has_vault_token: false }],
+  };
+  assert.equal(isPrimaryAccountSessionExpired(bundleProfile, null, 'cloud_bundle'), false);
+  assert.equal(isPrimaryAccountSessionExpired(bundleProfile, null, null), false);
+  assert.equal(isPrimaryAccountSessionExpired(bundleProfile, null, 'daemon'), true);
+
+  // Even with a stale Drive auth error in storageConfig, non-daemon source must not lock out UI
+  assert.equal(
+    isPrimaryAccountSessionExpired(
+      bundleProfile,
+      { backend: 'google_drive', last_sync_status: 'HTTP 401 Unauthorized' },
+      'cloud_bundle'
+    ),
+    false
+  );
+});

@@ -604,51 +604,240 @@ pub fn parse_netbird_status_output(raw: &str) -> NetbirdSummary {
     }
 }
 
-fn netbird_summary_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, NetbirdSummary)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, NetbirdSummary)>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-fn tailscale_summary_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, TailscaleSummary)>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, TailscaleSummary)>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
 const MESH_SUMMARY_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+const NETBIRD_NOT_INSTALLED_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 const TAILSCALE_ERROR_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+const SUBPROCESS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+struct CachedMeshSummary<T> {
+    at: std::time::Instant,
+    summary: T,
+    refreshing: bool,
+}
+
+fn netbird_summary_cache() -> &'static std::sync::Mutex<Option<CachedMeshSummary<NetbirdSummary>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedMeshSummary<NetbirdSummary>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn netbird_detect_gate() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn tailscale_summary_cache() -> &'static std::sync::Mutex<Option<CachedMeshSummary<TailscaleSummary>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<CachedMeshSummary<TailscaleSummary>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn tailscale_detect_gate() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+struct MeshRefreshGuard<T: 'static> {
+    cache: &'static std::sync::Mutex<Option<CachedMeshSummary<T>>>,
+    committed: bool,
+}
+
+impl<T: 'static> Drop for MeshRefreshGuard<T> {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(mut guard) = self.cache.lock() {
+                if let Some(ref mut entry) = *guard {
+                    entry.refreshing = false;
+                }
+            }
+        }
+    }
+}
+
+/// Run a short diagnostic CLI command with a hard wall-clock timeout while draining stdout/stderr
+/// on helper threads so large outputs (e.g. `tailscale status --json`) never deadlock pipes.
+fn run_command_with_timeout(
+    bin: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "command '{bin}' timed out after {}ms",
+                            timeout.as_millis()
+                        ),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn spawn_background_probe(name: &str, job: impl FnOnce() + Send + 'static) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(job);
+    } else {
+        let _ = std::thread::Builder::new().name(name.into()).spawn(job);
+    }
+}
+
+fn refresh_netbird_summary_sync() -> NetbirdSummary {
+    let _gate = netbird_detect_gate()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let fresh = detect_netbird_summary_uncached();
+    if let Ok(mut guard) = netbird_summary_cache().lock() {
+        *guard = Some(CachedMeshSummary {
+            at: std::time::Instant::now(),
+            summary: fresh.clone(),
+            refreshing: false,
+        });
+    }
+    fresh
+}
 
 pub fn detect_netbird_summary() -> NetbirdSummary {
     let now = std::time::Instant::now();
+    let mut spawn_bg = false;
+    let cached = if let Ok(mut guard) = netbird_summary_cache().lock() {
+        if let Some(ref mut entry) = *guard {
+            let ttl = if entry.summary.installed {
+                MESH_SUMMARY_TTL
+            } else {
+                NETBIRD_NOT_INSTALLED_TTL
+            };
+            if now.saturating_duration_since(entry.at) < ttl {
+                return entry.summary.clone();
+            }
+            if !entry.refreshing {
+                entry.refreshing = true;
+                spawn_bg = true;
+            }
+            Some(entry.summary.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(stale) = cached {
+        if spawn_bg {
+            spawn_background_probe("mdt-netbird-probe", || {
+                let mut guard = MeshRefreshGuard {
+                    cache: netbird_summary_cache(),
+                    committed: false,
+                };
+                let _ = refresh_netbird_summary_sync();
+                guard.committed = true;
+            });
+        }
+        return stale;
+    }
+
+    // Cold start: single-flight serialize with double-check so concurrent callers share one probe.
+    let _gate = netbird_detect_gate()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Ok(guard) = netbird_summary_cache().lock() {
-        if let Some((at, ref summary)) = *guard {
-            if now.saturating_duration_since(at) < MESH_SUMMARY_TTL {
-                return summary.clone();
+        if let Some(ref entry) = *guard {
+            let ttl = if entry.summary.installed {
+                MESH_SUMMARY_TTL
+            } else {
+                NETBIRD_NOT_INSTALLED_TTL
+            };
+            if entry.at.elapsed() < ttl {
+                return entry.summary.clone();
             }
         }
     }
     let fresh = detect_netbird_summary_uncached();
     if let Ok(mut guard) = netbird_summary_cache().lock() {
-        *guard = Some((std::time::Instant::now(), fresh.clone()));
+        *guard = Some(CachedMeshSummary {
+            at: std::time::Instant::now(),
+            summary: fresh.clone(),
+            refreshing: false,
+        });
     }
     fresh
 }
 
 fn detect_netbird_summary_uncached() -> NetbirdSummary {
-    let run_netbird = |args: &[&str]| {
-        std::process::Command::new("netbird")
-            .args(args)
-            .output()
-            .or_else(|_| {
-                std::process::Command::new("/mnt/c/Program Files/NetBird/netbird.exe")
-                    .args(args)
-                    .output()
-            })
+    let run_netbird = |args: &[&str]| -> std::io::Result<std::process::Output> {
+        match run_command_with_timeout("netbird", args, SUBPROCESS_PROBE_TIMEOUT) {
+            Ok(out) => Ok(out),
+            Err(first_err) => {
+                #[cfg(target_os = "windows")]
+                let fallback = r"C:\Program Files\NetBird\netbird.exe";
+                #[cfg(not(target_os = "windows"))]
+                let fallback = "/mnt/c/Program Files/NetBird/netbird.exe";
+                if Path::new(fallback).is_file() {
+                    run_command_with_timeout(fallback, args, SUBPROCESS_PROBE_TIMEOUT)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
     };
 
-    let Ok(out) = run_netbird(&["status", "--json"]).or_else(|_| run_netbird(&["status"])) else {
-        return NetbirdSummary::default();
+    let out = match run_netbird(&["status", "--json"]) {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return NetbirdSummary::default();
+        }
+        Err(_) => match run_netbird(&["status"]) {
+            Ok(o) => o,
+            Err(_) => return NetbirdSummary::default(),
+        },
     };
     if !out.status.success() {
         // Retry plain `netbird status` for older CLI versions that don't support `--json`.
@@ -665,23 +854,26 @@ fn detect_netbird_summary_uncached() -> NetbirdSummary {
     parse_netbird_status_output(&String::from_utf8_lossy(&out.stdout))
 }
 
-pub fn detect_tailscale_summary() -> TailscaleSummary {
+fn refresh_tailscale_summary_sync() -> TailscaleSummary {
+    let _gate = tailscale_detect_gate()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
     let prev_cached = tailscale_summary_cache()
         .lock()
         .ok()
-        .and_then(|guard| guard.clone());
-    if let Some((at, ref summary)) = prev_cached {
-        if now.saturating_duration_since(at) < MESH_SUMMARY_TTL {
-            return summary.clone();
-        }
-    }
+        .and_then(|guard| guard.as_ref().map(|e| (e.at, e.summary.clone())));
     let (fresh, was_transient_cli_error) = detect_tailscale_summary_uncached();
     // On Windows/WSL, a transient `tailscale.exe status --json` error or lock must not immediately
     // wipe a recently confirmed active Tailscale tunnel (which would break OIDC peer federation).
     let effective = if was_transient_cli_error {
         if let Some((at, prev)) = prev_cached {
             if prev.active && now.saturating_duration_since(at) < TAILSCALE_ERROR_GRACE {
+                if let Ok(mut guard) = tailscale_summary_cache().lock() {
+                    if let Some(ref mut entry) = *guard {
+                        entry.refreshing = false;
+                    }
+                }
                 return prev;
             }
         }
@@ -690,9 +882,69 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
         fresh
     };
     if let Ok(mut guard) = tailscale_summary_cache().lock() {
-        *guard = Some((std::time::Instant::now(), effective.clone()));
+        *guard = Some(CachedMeshSummary {
+            at: std::time::Instant::now(),
+            summary: effective.clone(),
+            refreshing: false,
+        });
     }
     effective
+}
+
+pub fn detect_tailscale_summary() -> TailscaleSummary {
+    let now = std::time::Instant::now();
+    let mut spawn_bg = false;
+    let cached = if let Ok(mut guard) = tailscale_summary_cache().lock() {
+        if let Some(ref mut entry) = *guard {
+            if now.saturating_duration_since(entry.at) < MESH_SUMMARY_TTL {
+                return entry.summary.clone();
+            }
+            if !entry.refreshing {
+                entry.refreshing = true;
+                spawn_bg = true;
+            }
+            Some(entry.summary.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(stale) = cached {
+        if spawn_bg {
+            spawn_background_probe("mdt-tailscale-probe", || {
+                let mut guard = MeshRefreshGuard {
+                    cache: tailscale_summary_cache(),
+                    committed: false,
+                };
+                let _ = refresh_tailscale_summary_sync();
+                guard.committed = true;
+            });
+        }
+        return stale;
+    }
+
+    // Cold start: single-flight serialize with double-check so concurrent callers share one probe.
+    let _gate = tailscale_detect_gate()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Ok(guard) = tailscale_summary_cache().lock() {
+        if let Some(ref entry) = *guard {
+            if entry.at.elapsed() < MESH_SUMMARY_TTL {
+                return entry.summary.clone();
+            }
+        }
+    }
+    let (fresh, _) = detect_tailscale_summary_uncached();
+    if let Ok(mut guard) = tailscale_summary_cache().lock() {
+        *guard = Some(CachedMeshSummary {
+            at: std::time::Instant::now(),
+            summary: fresh.clone(),
+            refreshing: false,
+        });
+    }
+    fresh
 }
 
 fn detect_tailscale_summary_uncached() -> (TailscaleSummary, bool) {
@@ -700,21 +952,29 @@ fn detect_tailscale_summary_uncached() -> (TailscaleSummary, bool) {
     // and on WSL2 the Windows host client. Never the Mac app binary
     // (/Applications/Tailscale.app/Contents/MacOS/Tailscale): run from a background process it
     // tries to launch a second GUI instead of acting as a CLI. On macOS, tunnel detection uses
-    // the network interfaces instead (peer_federation::tailscale_tunnel_interface_present).
-    let candidates = [
+    // the network interfaces instead (net_routes::list_interfaces).
+    #[cfg(target_os = "windows")]
+    let candidates: &[&str] = &["tailscale", r"C:\Program Files\Tailscale\tailscale.exe"];
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
         "tailscale",
         "/opt/homebrew/bin/tailscale",
         "/usr/local/bin/tailscale",
-        r"C:\Program Files\Tailscale\tailscale.exe",
+    ];
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let candidates: &[&str] = &[
+        "tailscale",
         "/mnt/c/Program Files/Tailscale/tailscale.exe",
     ];
+
     let out = candidates
         .iter()
         .find_map(|bin| {
-            std::process::Command::new(bin)
-                .args(["status", "--json"])
-                .output()
-                .ok()
+            // Skip explicit absolute paths that do not exist to avoid unnecessary spawn failures.
+            if (bin.starts_with('/') || bin.contains('\\')) && !Path::new(bin).is_file() {
+                return None;
+            }
+            run_command_with_timeout(bin, &["status", "--json"], SUBPROCESS_PROBE_TIMEOUT).ok()
         })
         .ok_or(());
     let Ok(out) = out else {
@@ -817,6 +1077,7 @@ pub(crate) fn is_virtual_bridge_interface(iface: &str) -> bool {
 /// Parse `ip -4 -o addr show scope global` output and return only IPv4 addresses bound to
 /// non-virtual interfaces (physical NICs, bonds, Tailscale/NetBird meshes), excluding Docker,
 /// libvirt, and link-local `169.254.x.x` addresses.
+#[allow(dead_code)]
 pub(crate) fn parse_non_virtual_lan_ipv4s(ip_addr_stdout: &str) -> Vec<String> {
     let mut ips = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -919,6 +1180,7 @@ pub(crate) fn is_tailscale_cgnat_ipv4(ip: &str) -> bool {
     })
 }
 
+#[allow(dead_code)]
 fn is_macos_ignored_interface(iface: &str) -> bool {
     let name = iface.trim().to_ascii_lowercase();
     if is_virtual_bridge_interface(&name) {
@@ -932,6 +1194,7 @@ fn is_macos_ignored_interface(iface: &str) -> bool {
 
 /// Parse macOS/BSD `ifconfig` output and return global non-loopback IPv4 addresses (LAN `en*`
 /// plus WireGuard/Tailscale/NetBird `utun*` CGNAT IPs), excluding virtual/bridge interfaces.
+#[allow(dead_code)]
 pub(crate) fn parse_ifconfig_non_virtual_ipv4s(stdout: &str) -> Vec<String> {
     let mut ips = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -968,6 +1231,7 @@ pub(crate) fn parse_ifconfig_non_virtual_ipv4s(stdout: &str) -> Vec<String> {
 
 /// Parse Windows `ipconfig` output and return global non-loopback IPv4 addresses (LAN + Tailscale),
 /// excluding virtual WSL/Docker/Hyper-V/VMware/VirtualBox switch adapters.
+#[allow(dead_code)]
 pub(crate) fn parse_ipconfig_non_virtual_ipv4s(stdout: &str) -> Vec<String> {
     let mut ips = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1033,9 +1297,56 @@ pub(crate) fn detect_udp_default_route_ipv4() -> Option<String> {
     Some(s)
 }
 
+const HOST_IPV4S_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+const LOCAL_ENDPOINTS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn host_ipv4s_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn host_ipv4s_gate() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+type LocalEndpointsCacheKey = (String, Option<String>, bool);
+type LocalEndpointsCacheMap =
+    std::collections::HashMap<LocalEndpointsCacheKey, (std::time::Instant, Vec<InfraEndpointCandidate>)>;
+
+fn local_endpoints_cache() -> &'static std::sync::Mutex<LocalEndpointsCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<LocalEndpointsCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Cross-platform host non-loopback IPv4 discovery (Linux `ip`/`hostname -I`, macOS/BSD `ifconfig`,
-/// Windows `ipconfig`, plus universal pure-Rust UDP default-route fallback).
+/// Windows `ipconfig`, plus universal pure-Rust UDP default-route fallback), cached for 45s.
 pub(crate) fn detect_host_non_virtual_ipv4s() -> Vec<String> {
+    if let Ok(guard) = host_ipv4s_cache().lock() {
+        if let Some((at, ref ips)) = *guard {
+            if at.elapsed() < HOST_IPV4S_TTL {
+                return ips.clone();
+            }
+        }
+    }
+    let _gate = host_ipv4s_gate().lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(guard) = host_ipv4s_cache().lock() {
+        if let Some((at, ref ips)) = *guard {
+            if at.elapsed() < HOST_IPV4S_TTL {
+                return ips.clone();
+            }
+        }
+    }
+    let ips = detect_host_non_virtual_ipv4s_uncached();
+    if let Ok(mut guard) = host_ipv4s_cache().lock() {
+        *guard = Some((std::time::Instant::now(), ips.clone()));
+    }
+    ips
+}
+
+fn detect_host_non_virtual_ipv4s_uncached() -> Vec<String> {
     let mut discovered_ips: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     fn push_unique(
@@ -1049,10 +1360,12 @@ pub(crate) fn detect_host_non_virtual_ipv4s() -> Vec<String> {
     }
 
     // 1. Linux: `ip -4 -o addr show scope global`
-    if let Ok(ip_cmd) = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "scope", "global"])
-        .output()
-    {
+    #[cfg(target_os = "linux")]
+    if let Ok(ip_cmd) = run_command_with_timeout(
+        "ip",
+        &["-4", "-o", "addr", "show", "scope", "global"],
+        SUBPROCESS_PROBE_TIMEOUT,
+    ) {
         if ip_cmd.status.success() {
             for ip in parse_non_virtual_lan_ipv4s(&String::from_utf8_lossy(&ip_cmd.stdout)) {
                 push_unique(&mut discovered_ips, &mut seen, ip);
@@ -1061,10 +1374,10 @@ pub(crate) fn detect_host_non_virtual_ipv4s() -> Vec<String> {
     }
 
     // 2. macOS / BSD: `/sbin/ifconfig` or `ifconfig` (discovers Wi-Fi/Ethernet + Tailscale `utun*`)
+    #[cfg(all(unix, not(target_os = "linux")))]
     if discovered_ips.is_empty() {
-        let ifcfg = std::process::Command::new("/sbin/ifconfig")
-            .output()
-            .or_else(|_| std::process::Command::new("ifconfig").output());
+        let ifcfg = run_command_with_timeout("/sbin/ifconfig", &[], SUBPROCESS_PROBE_TIMEOUT)
+            .or_else(|_| run_command_with_timeout("ifconfig", &[], SUBPROCESS_PROBE_TIMEOUT));
         if let Ok(out_cmd) = ifcfg {
             if out_cmd.status.success() {
                 for ip in parse_ifconfig_non_virtual_ipv4s(&String::from_utf8_lossy(&out_cmd.stdout)) {
@@ -1075,8 +1388,9 @@ pub(crate) fn detect_host_non_virtual_ipv4s() -> Vec<String> {
     }
 
     // 3. Windows: `ipconfig` (discovers LAN + Tailscale adapters)
+    #[cfg(target_os = "windows")]
     if discovered_ips.is_empty() {
-        if let Ok(out_cmd) = std::process::Command::new("ipconfig").output() {
+        if let Ok(out_cmd) = run_command_with_timeout("ipconfig", &[], SUBPROCESS_PROBE_TIMEOUT) {
             if out_cmd.status.success() {
                 for ip in parse_ipconfig_non_virtual_ipv4s(&String::from_utf8_lossy(&out_cmd.stdout)) {
                     push_unique(&mut discovered_ips, &mut seen, ip);
@@ -1086,8 +1400,11 @@ pub(crate) fn detect_host_non_virtual_ipv4s() -> Vec<String> {
     }
 
     // 4. Legacy Linux fallback: `hostname -I`
+    #[cfg(target_os = "linux")]
     if discovered_ips.is_empty() {
-        if let Ok(out_cmd) = std::process::Command::new("hostname").arg("-I").output() {
+        if let Ok(out_cmd) =
+            run_command_with_timeout("hostname", &["-I"], SUBPROCESS_PROBE_TIMEOUT)
+        {
             if out_cmd.status.success() {
                 let raw_ips: Vec<String> = String::from_utf8_lossy(&out_cmd.stdout)
                     .split_whitespace()
@@ -1119,6 +1436,22 @@ pub fn detect_local_endpoints_with_tls(
     public_url: Option<&str>,
     tls_enabled: bool,
 ) -> Vec<InfraEndpointCandidate> {
+    let cache_key: LocalEndpointsCacheKey = (
+        bind_addr.trim().to_string(),
+        public_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string()),
+        tls_enabled,
+    );
+    if let Ok(guard) = local_endpoints_cache().lock() {
+        if let Some((at, eps)) = guard.get(&cache_key) {
+            if at.elapsed() < LOCAL_ENDPOINTS_TTL {
+                return eps.clone();
+            }
+        }
+    }
+
     let port = bind_addr.rsplit(':').next().unwrap_or("8420");
     let scheme = if tls_enabled { "https" } else { "http" };
     let mut out = Vec::new();
@@ -1215,6 +1548,14 @@ pub fn detect_local_endpoints_with_tls(
     }
 
     out.sort_by_key(|e| e.priority);
+    if let Ok(mut guard) = local_endpoints_cache().lock() {
+        let now = std::time::Instant::now();
+        guard.retain(|_, (at, _)| now.saturating_duration_since(*at) < LOCAL_ENDPOINTS_TTL);
+        if guard.len() >= 16 && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(cache_key, (now, out.clone()));
+    }
     out
 }
 
@@ -2802,7 +3143,18 @@ pub async fn infra_v1_telemetry(
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let tenant = check_local_infra_auth(&state, &headers).await?;
-    let compute = collect_local_compute_telemetry();
+    let compute = tokio::task::spawn_blocking(collect_local_compute_telemetry)
+        .await
+        .unwrap_or_else(|_| ComputeTelemetry {
+            cpu_usage_pct: None,
+            memory_used_mb: None,
+            memory_total_mb: None,
+            disk_used_gb: None,
+            disk_total_gb: None,
+            temperature_c: None,
+            uptime_sec: None,
+            active_vms: None,
+        });
     let sessions = state.store.list_agent_sessions().unwrap_or_default();
     Ok(Json(json!({
         "ok": true,
@@ -3710,31 +4062,66 @@ pub async fn api_probe_infra(
     // Short-circuit offline probes: skip telemetry round-trip when info probe already failed!
     let mut telem_res = if let Ok((ref active_ep, _)) = info_res {
         probed_endpoint = Some(active_ep.clone());
-        let token = resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, active_ep, false).await;
-        match crate::net_security::build_lan_http_client(std::time::Duration::from_secs(4), false) {
-            Ok(client) => {
-                let mut res = fetch_remote_infra_telemetry_with_client(
-                    &client,
-                    active_ep,
-                    token.as_deref(),
-                )
-                .await;
-                if res.is_err() && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc {
-                    if let Ok(Some(fresh_tok)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        resolve_infra_auth_token_fresh_for_endpoint(&state, &spec, active_ep, true),
+        match resolve_verified_infra_client_and_mode(
+            &spec,
+            active_ep,
+            std::time::Duration::from_secs(4),
+        )
+        .await
+        {
+            Ok((pinned_client, transport_verified)) => {
+                let fallback_client = if pinned_client.is_none() {
+                    crate::net_security::build_lan_http_client(
+                        std::time::Duration::from_secs(4),
+                        false,
                     )
-                    .await
-                    {
-                        res = fetch_remote_infra_telemetry_with_client(
-                            &client,
-                            active_ep,
-                            Some(fresh_tok.as_str()),
+                } else {
+                    // Unused when `pinned_client` is `Some`.
+                    Err("unused".into())
+                };
+                let client_res = match pinned_client.as_ref() {
+                    Some(c) => Ok(c),
+                    None => fallback_client.as_ref().map_err(|e| e.clone()),
+                };
+                match client_res {
+                    Ok(effective_client) => {
+                        let token = resolve_infra_auth_token_with_verified_transport(
+                            &state,
+                            &spec,
+                            false,
+                            transport_verified,
                         )
                         .await;
+                        let mut res = fetch_remote_infra_telemetry_with_client(
+                            effective_client,
+                            active_ep,
+                            token.as_deref(),
+                        )
+                        .await;
+                        if res.is_err() && effective_infra_auth_mode(&spec) == InfraAuthMode::Oidc {
+                            if let Ok(Some(fresh_tok)) = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                resolve_infra_auth_token_with_verified_transport(
+                                    &state,
+                                    &spec,
+                                    true,
+                                    transport_verified,
+                                ),
+                            )
+                            .await
+                            {
+                                res = fetch_remote_infra_telemetry_with_client(
+                                    effective_client,
+                                    active_ep,
+                                    Some(fresh_tok.as_str()),
+                                )
+                                .await;
+                            }
+                        }
+                        res
                     }
+                    Err(e) => Err(e),
                 }
-                res
             }
             Err(e) => Err(e),
         }
@@ -4000,21 +4387,51 @@ pub fn resolve_infra_auth_token(state: &AppState, infra: &ManagedInfraSpec) -> O
     resolve_infra_auth_token_for_endpoint(state, infra, target)
 }
 
-pub(crate) async fn resolve_infra_auth_token_fresh_for_endpoint(
+/// Resolve OIDC transport ONCE for `target_url` and construct a DNS-pinned client when
+/// `PinnedMesh` is used. For `InfraAuthMode::Oidc`, FAILS CLOSED (`Err`) if transport
+/// verification or pinned client construction fails (zero TOCTOU / zero unpinned fallback).
+async fn resolve_verified_infra_client_and_mode(
+    spec: &ManagedInfraSpec,
+    target_url: &str,
+    timeout: std::time::Duration,
+) -> Result<(Option<reqwest::Client>, bool), String> {
+    if effective_infra_auth_mode(spec) != InfraAuthMode::Oidc {
+        return Ok((None, false));
+    }
+    let Some(tr) = crate::peer_federation::resolve_secure_oidc_peer_transport(target_url).await
+    else {
+        tracing::warn!(
+            infra_id = %spec.id,
+            endpoint = %target_url,
+            "Refusing to attach OIDC bearer token over insecure/unverified infra endpoint"
+        );
+        return Err(format!(
+            "refusing OIDC request to '{}' over insecure/unverified transport",
+            spec.name
+        ));
+    };
+    match &tr {
+        crate::peer_federation::ValidatedOidcTransport::HttpsOrLoopback => Ok((None, true)),
+        crate::peer_federation::ValidatedOidcTransport::PinnedMesh { .. } => {
+            let Some(built) = crate::peer_federation::build_pinned_oidc_client(&tr, timeout) else {
+                return Err(format!(
+                    "failed to build pinned mesh HTTP client for infra '{}'",
+                    spec.name
+                ));
+            };
+            Ok((Some(built), true))
+        }
+    }
+}
+
+async fn resolve_infra_auth_token_with_verified_transport(
     state: &AppState,
     infra: &ManagedInfraSpec,
-    target_endpoint: &str,
     force_refresh: bool,
+    transport_verified: bool,
 ) -> Option<String> {
     if effective_infra_auth_mode(infra) == InfraAuthMode::Oidc {
-        // Security (SRV-R6-H1): Enforce secure transport (HTTPS, loopback, or verified
-        // Tailscale tunnel) against the actual endpoint being contacted.
-        if !crate::peer_federation::is_secure_oidc_peer_transport(target_endpoint).await {
-            tracing::warn!(
-                infra_id = %infra.id,
-                endpoint = %target_endpoint,
-                "Refusing to attach OIDC bearer token over insecure HTTP infra endpoint"
-            );
+        if !transport_verified {
             return None;
         }
         // Fast path: when not forcing a refresh, return an already-valid vaulted OIDC id_token or
@@ -4052,6 +4469,34 @@ pub(crate) async fn resolve_infra_auth_token_fresh_for_endpoint(
         return load_infra_token(state, &infra.id);
     }
     load_infra_token(state, &infra.id)
+}
+
+pub(crate) async fn resolve_infra_auth_token_fresh_for_endpoint(
+    state: &AppState,
+    infra: &ManagedInfraSpec,
+    target_endpoint: &str,
+    force_refresh: bool,
+) -> Option<String> {
+    let transport_verified = if effective_infra_auth_mode(infra) == InfraAuthMode::Oidc {
+        let ok = crate::peer_federation::is_secure_oidc_peer_transport(target_endpoint).await;
+        if !ok {
+            tracing::warn!(
+                infra_id = %infra.id,
+                endpoint = %target_endpoint,
+                "Refusing to attach OIDC bearer token over insecure HTTP infra endpoint"
+            );
+        }
+        ok
+    } else {
+        false
+    };
+    resolve_infra_auth_token_with_verified_transport(
+        state,
+        infra,
+        force_refresh,
+        transport_verified,
+    )
+    .await
 }
 
 pub(crate) async fn resolve_infra_auth_token_fresh(
@@ -4446,7 +4891,8 @@ pub async fn verify_infra_online_fast(state: &AppState, infra: &ManagedInfraSpec
 }
 
 /// Fetch live `/infra/v1/telemetry` from a remote machine using its best active secure route
-/// (Tailscale/HTTPS for OIDC peers, LAN otherwise) with automatic OIDC refresh retry.
+/// (Tailscale/HTTPS for OIDC peers, LAN otherwise) with DNS-pinned OIDC transport and automatic
+/// OIDC refresh retry. Fails closed if OIDC transport verification or pinned client build fails.
 pub(crate) async fn fetch_remote_infra_telemetry_for_spec(
     state: &AppState,
     spec: &ManagedInfraSpec,
@@ -4456,17 +4902,38 @@ pub(crate) async fn fetch_remote_infra_telemetry_for_spec(
     if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
         return None;
     }
-    let token = resolve_infra_auth_token_fresh_for_endpoint(state, spec, &base, false).await;
-    let mut res = fetch_remote_infra_telemetry_with_client(client, &base, token.as_deref()).await;
+    let (pinned_client, transport_verified) =
+        resolve_verified_infra_client_and_mode(spec, &base, std::time::Duration::from_secs(4))
+            .await
+            .ok()?;
+    let effective_client = pinned_client.as_ref().unwrap_or(client);
+    let token = resolve_infra_auth_token_with_verified_transport(
+        state,
+        spec,
+        false,
+        transport_verified,
+    )
+    .await;
+    let mut res =
+        fetch_remote_infra_telemetry_with_client(effective_client, &base, token.as_deref()).await;
     if res.is_err() && effective_infra_auth_mode(spec) == InfraAuthMode::Oidc {
         if let Ok(Some(fresh_tok)) = tokio::time::timeout(
             std::time::Duration::from_secs(4),
-            resolve_infra_auth_token_fresh_for_endpoint(state, spec, &base, true),
+            resolve_infra_auth_token_with_verified_transport(
+                state,
+                spec,
+                true,
+                transport_verified,
+            ),
         )
         .await
         {
-            res = fetch_remote_infra_telemetry_with_client(client, &base, Some(fresh_tok.as_str()))
-                .await;
+            res = fetch_remote_infra_telemetry_with_client(
+                effective_client,
+                &base,
+                Some(fresh_tok.as_str()),
+            )
+            .await;
         }
     }
     let raw = res.ok()?;
@@ -6878,25 +7345,22 @@ async fn send_authed_infra_post(
     base: &str,
     path: &str,
     payload: Option<&Value>,
-) -> Result<reqwest::Response, reqwest::Error> {
+) -> Result<reqwest::Response, String> {
     let url = format!("{base}{path}");
+    crate::extensions::validate_outbound_http_url(&url, &[])
+        .map_err(|e| format!("blocked infra POST URL: {e}"))?;
     let effective_auth = effective_infra_auth_mode(spec);
-    let pinned_client = if effective_auth == InfraAuthMode::Oidc {
-        match crate::peer_federation::resolve_secure_oidc_peer_transport(&url).await {
-            Some(crate::peer_federation::ValidatedOidcTransport::HttpsOrLoopback) => None,
-            Some(tr @ crate::peer_federation::ValidatedOidcTransport::PinnedMesh { .. }) => {
-                crate::peer_federation::build_pinned_oidc_client(
-                    &tr,
-                    std::time::Duration::from_secs(60),
-                )
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
+    let (pinned_client, transport_verified) =
+        resolve_verified_infra_client_and_mode(spec, &url, std::time::Duration::from_secs(60))
+            .await?;
     let effective_client = pinned_client.as_ref().unwrap_or(client);
-    let token = resolve_infra_auth_token_fresh_for_endpoint(state, spec, base, false).await;
+    let token = resolve_infra_auth_token_with_verified_transport(
+        state,
+        spec,
+        false,
+        transport_verified,
+    )
+    .await;
     let mut http_req = effective_client.post(&url);
     if let Some(body) = payload {
         http_req = http_req.json(body);
@@ -6904,10 +7368,15 @@ async fn send_authed_infra_post(
     if let Some(ref t) = token {
         http_req = http_req.bearer_auth(t);
     }
-    let mut resp = http_req.send().await?;
+    let mut resp = http_req.send().await.map_err(|e| e.to_string())?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && effective_auth == InfraAuthMode::Oidc {
-        if let Some(fresh_tok) =
-            resolve_infra_auth_token_fresh_for_endpoint(state, spec, base, true).await
+        if let Some(fresh_tok) = resolve_infra_auth_token_with_verified_transport(
+            state,
+            spec,
+            true,
+            transport_verified,
+        )
+        .await
         {
             let mut retry_req = effective_client.post(&url).bearer_auth(&fresh_tok);
             if let Some(body) = payload {

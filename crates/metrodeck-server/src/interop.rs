@@ -446,6 +446,68 @@ fn current_user_home_dir() -> Option<PathBuf> {
     }
 }
 
+const INTEROP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const ENV_CAPABILITIES_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Run a synchronous interop probe subprocess (`wsl.exe`, `powershell.exe`, `pwsh.exe`) with a
+/// hard upper-bound timeout. Drains stdout/stderr on background threads so pipe buffers can never
+/// deadlock, and immediately kills + reaps the child if the timeout expires.
+fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "interop probe subprocess timed out",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Probe Windows installed CLI paths (`claude`, `agy`, `codex`, `git`, `pwsh`, `powershell`)
 /// and native Windows CLI login presence (`claude`, `agy`, `codex`) in a single PowerShell call.
 fn probe_windows_clis_and_auth_from_wsl() -> (BTreeMap<String, Option<String>>, BTreeMap<String, bool>) {
@@ -485,17 +547,16 @@ Write-Output ("auth:agy=" + ($(if ($agyOk) { '1' } else { '0' })))
 Write-Output ("auth:codex=" + ($(if ($codexOk) { '1' } else { '0' })))
 "#;
 
-    let out = std::process::Command::new(&ps)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-InputFormat",
-            "None",
-            "-Command",
-            script,
-        ])
-        .stdin(Stdio::null())
-        .output();
+    let mut ps_cmd = std::process::Command::new(&ps);
+    ps_cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-InputFormat",
+        "None",
+        "-Command",
+        script,
+    ]);
+    let out = run_command_with_timeout(&mut ps_cmd, INTEROP_PROBE_TIMEOUT);
 
     if let Ok(out) = out {
         if out.status.success() {
@@ -542,45 +603,56 @@ fn is_usable_wsl_distro_name(name: &str) -> bool {
     true
 }
 
+fn parse_wsl_list_output(stdout: &[u8]) -> Vec<String> {
+    // `wsl.exe -l -q` outputs UTF-16LE on Windows; decode cleanly.
+    let cleaned: String = if stdout.len() >= 2 && stdout.iter().skip(1).step_by(2).any(|&b| b == 0) {
+        let u16s: Vec<u16> = stdout
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(stdout).into_owned()
+    };
+    let mut distros = Vec::new();
+    for line in cleaned.lines() {
+        let name = line.trim().trim_start_matches('\u{feff}').trim();
+        if is_usable_wsl_distro_name(name) && !distros.iter().any(|d| d == name) {
+            distros.push(name.to_string());
+        }
+    }
+    distros
+}
+
+fn query_wsl_distros_with_args(args: &[&str]) -> Vec<String> {
+    let Some(bin) = resolve_wsl_exe() else {
+        return Vec::new();
+    };
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match run_command_with_timeout(&mut cmd, INTEROP_PROBE_TIMEOUT) {
+        Ok(out) if out.status.success() => parse_wsl_list_output(&out.stdout),
+        _ => Vec::new(),
+    }
+}
+
+/// Discover currently running WSL distros via `wsl.exe -l --running -q` with a 3s hard timeout.
+/// Used on Windows before passive CLI probes so we NEVER cold-boot a stopped WSL2 VM.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn discover_running_wsl_distros() -> Vec<String> {
+    query_wsl_distros_with_args(&["-l", "--running", "-q"])
+}
+
 /// Discover installed, usable WSL distros via `wsl.exe -l -q` (works from both Windows and WSL!).
 /// Directly parses `wsl.exe -l -q` and filters out stub/error lines instead of bailing on
 /// `wsl.exe --status`, which can return non-zero on valid Windows WSL installations.
 pub fn discover_wsl_distros() -> Vec<String> {
-    let wsl_bin = resolve_wsl_exe();
-
-    let mut distros = Vec::new();
-    if let Some(bin) = wsl_bin {
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.args(["-l", "-q"]).stdin(Stdio::null());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                // `wsl.exe -l -q` outputs UTF-16LE on Windows; decode cleanly.
-                let cleaned: String = if out.stdout.len() >= 2
-                    && out.stdout.iter().skip(1).step_by(2).any(|&b| b == 0)
-                {
-                    let u16s: Vec<u16> = out
-                        .stdout
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    String::from_utf16_lossy(&u16s)
-                } else {
-                    String::from_utf8_lossy(&out.stdout).into_owned()
-                };
-                for line in cleaned.lines() {
-                    let name = line.trim().trim_start_matches('\u{feff}').trim();
-                    if is_usable_wsl_distro_name(name) && !distros.iter().any(|d| d == name) {
-                        distros.push(name.to_string());
-                    }
-                }
-            }
-        }
-    }
+    let mut distros = query_wsl_distros_with_args(&["-l", "-q"]);
 
     if distros.is_empty() {
         if let Some(cur) = current_wsl_distro() {
@@ -623,18 +695,16 @@ pub fn resolve_windows_runtime_binary_from_wsl(runtime: &AgentRuntime) -> Option
     if safe_name.is_empty() {
         return None;
     }
-    let out = std::process::Command::new(&ps)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-InputFormat",
-            "None",
-            "-Command",
-            &format!("(Get-Command '{safe_name}' -ErrorAction SilentlyContinue).Source"),
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut ps_cmd = std::process::Command::new(&ps);
+    ps_cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-InputFormat",
+        "None",
+        "-Command",
+        &format!("(Get-Command '{safe_name}' -ErrorAction SilentlyContinue).Source"),
+    ]);
+    let out = run_command_with_timeout(&mut ps_cmd, INTEROP_PROBE_TIMEOUT).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -697,20 +767,35 @@ pub fn write_windows_mcp_config_from_wsl(
     None
 }
 
-/// Cached environment capability probe (30s TTL so UI refreshes stay snappy).
+/// Cached environment capability probe (300s TTL with single-flight protection so concurrent
+/// requests never stampede `wsl.exe` / `powershell.exe`).
 pub fn detect_environment_capabilities() -> HostEnvironmentCapabilities {
     static CACHE: OnceLock<Mutex<Option<(Instant, HostEnvironmentCapabilities)>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
+    static PROBE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
         if let Some((at, ref cached)) = *guard {
-            if at.elapsed() < Duration::from_secs(30) {
+            if at.elapsed() < ENV_CAPABILITIES_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    // Single-flight guard: only one thread runs the subprocess probes while peers reuse the result.
+    let _probe_guard = PROBE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, ref cached)) = *guard {
+            if at.elapsed() < ENV_CAPABILITIES_CACHE_TTL {
                 return cached.clone();
             }
         }
     }
 
     let fresh = probe_environment_capabilities_uncached();
-    if let Ok(mut guard) = lock.lock() {
+    if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), fresh.clone()));
     }
     fresh
@@ -766,21 +851,32 @@ fn probe_wsl_clis_and_auth_from_windows(
     }
     #[cfg(target_os = "windows")]
     {
+        // Never cold-boot a stopped WSL2 VM during a passive capability probe:
+        // verify the target distro (or any installed distro) is already running first.
+        let running = discover_running_wsl_distros();
+        let running_target = match distro.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(requested) => running
+                .iter()
+                .find(|r| r.eq_ignore_ascii_case(requested))
+                .cloned(),
+            None => running.into_iter().next(),
+        };
+        let Some(active_distro) = running_target else {
+            return (clis, auth);
+        };
+
         let script = format!(
             r#"{bootstrap}; for n in claude agy codex git; do p=$(command -v "$n" 2>/dev/null || true); if [ -n "$p" ]; then printf 'cli:%s=%s\n' "$n" "$p"; fi; done; claude_ok=0; if [ -n "${{ANTHROPIC_API_KEY:-}}" ] || [ -s "$HOME/.claude/.credentials.json" ] || [ -s "$HOME/.config/claude/.credentials.json" ] || grep -q '"oauthAccount"' "$HOME/.claude.json" 2>/dev/null; then claude_ok=1; fi; agy_ok=0; if [ -n "${{GEMINI_API_KEY:-}}" ] || [ -n "${{GOOGLE_API_KEY:-}}" ] || [ -s "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] || [ -s "$HOME/.gemini/oauth_creds.json" ] || [ -s "$HOME/.config/agy/credentials.json" ] || grep -q '@' "$HOME/.gemini/google_accounts.json" 2>/dev/null; then agy_ok=1; fi; codex_ok=0; if [ -n "${{OPENAI_API_KEY:-}}" ] || [ -s "$HOME/.codex/auth.json" ]; then codex_ok=1; fi; printf 'auth:claude=%s\nauth:agy=%s\nauth:codex=%s\n' "$claude_ok" "$agy_ok" "$codex_ok""#,
             bootstrap = WSL_PATH_BOOTSTRAP,
         );
         let wsl_bin = resolve_wsl_exe().unwrap_or_else(|| PathBuf::from("wsl.exe"));
         let mut cmd = std::process::Command::new(wsl_bin);
-        if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.args(["-d", d]);
-        }
-        cmd.args(["--exec", "sh", "-lc", &script]).stdin(Stdio::null());
+        cmd.args(["-d", active_distro.as_str(), "--exec", "sh", "-lc", &script]);
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        if let Ok(out) = cmd.output() {
+        if let Ok(out) = run_command_with_timeout(&mut cmd, INTEROP_PROBE_TIMEOUT) {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 parse_wsl_cli_and_auth_probe(&text, &mut clis, &mut auth);
@@ -865,7 +961,18 @@ fn probe_environment_capabilities_uncached() -> HostEnvironmentCapabilities {
             local_cli_auth.clone(),
         )
     } else if daemon_os == "windows" && wsl_available {
-        probe_wsl_clis_and_auth_from_windows(wsl_distros.first().map(String::as_str))
+        // Only passively probe a distro that is already running (never cold-boot a stopped WSL2 VM).
+        let running = discover_running_wsl_distros();
+        let active_distro = wsl_distros
+            .iter()
+            .find(|d| running.iter().any(|r| r.eq_ignore_ascii_case(d)))
+            .or_else(|| running.first())
+            .map(String::as_str);
+        if let Some(d) = active_distro {
+            probe_wsl_clis_and_auth_from_windows(Some(d))
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        }
     } else {
         (BTreeMap::new(), BTreeMap::new())
     };
@@ -1032,5 +1139,42 @@ mod tests {
         assert_eq!(auth.get("claude"), Some(&true));
         assert_eq!(auth.get("agy"), Some(&true));
         assert_eq!(auth.get("codex"), Some(&false));
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hung_probe_promptly() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            c
+        };
+        let started = Instant::now();
+        let err = run_command_with_timeout(&mut cmd, Duration::from_millis(120))
+            .expect_err("hung interop probe must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "interop probe timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn parses_wsl_list_utf16le_and_filters_stubs() {
+        let utf16: Vec<u8> = "\u{feff}Ubuntu-22.04\r\ndocker-desktop\r\nUbuntu-22.04\r\nDebian\r\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(
+            parse_wsl_list_output(&utf16),
+            vec!["Ubuntu-22.04".to_string(), "Debian".to_string()]
+        );
     }
 }

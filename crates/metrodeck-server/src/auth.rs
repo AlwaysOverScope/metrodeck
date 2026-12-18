@@ -49,7 +49,8 @@ pub const SUPPORTED_OIDC_ALGS: &[&str] = &[
 ];
 
 const CLOCK_SKEW_SECS: i64 = 30;
-const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
+const JWKS_CACHE_TTL: Duration = Duration::from_secs(3600);
+const JWKS_STALE_ON_ERROR_MAX: Duration = Duration::from_secs(24 * 3600);
 const JWKS_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub const DEVICE_ACCESS_PREFIX: &str = "mdk_ds_";
@@ -341,6 +342,7 @@ impl reqwest::dns::Resolve for NonLoopbackOidcResolver {
 fn build_non_loopback_oidc_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(timeout)
+        .connect_timeout(Duration::from_secs(2))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(std::sync::Arc::new(NonLoopbackOidcResolver))
         .build()
@@ -352,6 +354,7 @@ struct DaemonOidcVerifier {
     http_non_loopback: Option<reqwest::Client>,
     jwks_cache: RwLock<HashMap<String, CachedJwks>>,
     last_force_refresh: RwLock<HashMap<String, Instant>>,
+    fetch_gate: tokio::sync::Mutex<()>,
 }
 
 static OIDC_VERIFIER: OnceLock<DaemonOidcVerifier> = OnceLock::new();
@@ -361,11 +364,12 @@ fn oidc_verifier() -> &'static DaemonOidcVerifier {
         // Security (SRV-R5-H3 & SRV-R6-M2): Never fall back to a bare `reqwest::Client::new()`
         // without redirect blocking and SSRF DNS guards, and enforce a non-loopback resolver
         // whenever `!issuer_is_loopback` to block DNS-to-loopback steering.
-        http_loopback: crate::net_security::build_lan_http_client(Duration::from_secs(10), false)
+        http_loopback: crate::net_security::build_lan_http_client(Duration::from_secs(5), false)
             .ok(),
-        http_non_loopback: build_non_loopback_oidc_http_client(Duration::from_secs(10)).ok(),
+        http_non_loopback: build_non_loopback_oidc_http_client(Duration::from_secs(5)).ok(),
         jwks_cache: RwLock::new(HashMap::new()),
         last_force_refresh: RwLock::new(HashMap::new()),
+        fetch_gate: tokio::sync::Mutex::new(()),
     })
 }
 
@@ -424,34 +428,11 @@ fn validate_oidc_outbound_url(
 }
 
 impl DaemonOidcVerifier {
-    async fn fetch_jwks(&self, issuer_url: &str, force_refresh: bool) -> Result<Vec<JwkKey>, String> {
-        let key = issuer_url.trim_end_matches('/').to_string();
-        let issuer_is_loopback = is_loopback_url_host(&key);
-        validate_oidc_outbound_url("issuer_url", &key, issuer_is_loopback)?;
-        if !force_refresh {
-            let cache = self.jwks_cache.read().await;
-            if let Some(entry) = cache.get(&key) {
-                if entry.fetched_at.elapsed() < JWKS_CACHE_TTL {
-                    return Ok(entry.keys.clone());
-                }
-            }
-        } else {
-            // Debounce forced JWKS refreshes so invalid JWT floods cannot amplify outbound traffic.
-            let now = Instant::now();
-            let mut last = self.last_force_refresh.write().await;
-            if let Some(prev) = last.get(&key) {
-                if now.duration_since(*prev) < JWKS_FORCE_REFRESH_COOLDOWN {
-                    drop(last);
-                    let cache = self.jwks_cache.read().await;
-                    if let Some(entry) = cache.get(&key) {
-                        return Ok(entry.keys.clone());
-                    }
-                    return Err("JWKS force-refresh rate-limited".into());
-                }
-            }
-            last.insert(key.clone(), now);
-        }
-
+    async fn fetch_jwks_from_upstream(
+        &self,
+        key: &str,
+        issuer_is_loopback: bool,
+    ) -> Result<Vec<JwkKey>, String> {
         let http = if issuer_is_loopback {
             self.http_loopback.as_ref()
         } else {
@@ -490,16 +471,79 @@ impl DaemonOidcVerifier {
             .map_err(|e| format!("JWKS response body invalid: {e}"))?;
         let jwks: JwksDocument = serde_json::from_slice(&jwks_bytes)
             .map_err(|e| format!("invalid JWKS JSON: {e}"))?;
-
-        let mut cache = self.jwks_cache.write().await;
-        cache.insert(
-            key,
-            CachedJwks {
-                fetched_at: Instant::now(),
-                keys: jwks.keys.clone(),
-            },
-        );
         Ok(jwks.keys)
+    }
+
+    async fn fetch_jwks(&self, issuer_url: &str, force_refresh: bool) -> Result<Vec<JwkKey>, String> {
+        let key = issuer_url.trim_end_matches('/').to_string();
+        let issuer_is_loopback = is_loopback_url_host(&key);
+        validate_oidc_outbound_url("issuer_url", &key, issuer_is_loopback)?;
+        if !force_refresh {
+            let cache = self.jwks_cache.read().await;
+            if let Some(entry) = cache.get(&key) {
+                if entry.fetched_at.elapsed() < JWKS_CACHE_TTL {
+                    return Ok(entry.keys.clone());
+                }
+            }
+        }
+
+        // Single-flight gate so concurrent requests never stampede upstream OIDC discovery/JWKS.
+        let _gate = self.fetch_gate.lock().await;
+        if !force_refresh {
+            let cache = self.jwks_cache.read().await;
+            if let Some(entry) = cache.get(&key) {
+                if entry.fetched_at.elapsed() < JWKS_CACHE_TTL {
+                    return Ok(entry.keys.clone());
+                }
+            }
+        } else {
+            // Debounce forced JWKS refreshes so invalid JWT floods cannot amplify outbound traffic.
+            let now = Instant::now();
+            let mut last = self.last_force_refresh.write().await;
+            if let Some(prev) = last.get(&key) {
+                if now.duration_since(*prev) < JWKS_FORCE_REFRESH_COOLDOWN {
+                    drop(last);
+                    let cache = self.jwks_cache.read().await;
+                    if let Some(entry) = cache.get(&key) {
+                        return Ok(entry.keys.clone());
+                    }
+                    return Err("JWKS force-refresh rate-limited".into());
+                }
+            }
+            last.insert(key.clone(), now);
+        }
+
+        match self.fetch_jwks_from_upstream(&key, issuer_is_loopback).await {
+            Ok(keys) => {
+                let mut cache = self.jwks_cache.write().await;
+                cache.insert(
+                    key,
+                    CachedJwks {
+                        fetched_at: Instant::now(),
+                        keys: keys.clone(),
+                    },
+                );
+                Ok(keys)
+            }
+            Err(err) => {
+                // Stale-on-error grace: during transient internet/DNS outages on a homelab,
+                // serve previously verified JWKS (up to 24h old) instead of returning 401.
+                let cache = self.jwks_cache.read().await;
+                if let Some(entry) = cache.get(&key) {
+                    let age = entry.fetched_at.elapsed();
+                    if age < JWKS_STALE_ON_ERROR_MAX {
+                        tracing::warn!(
+                            issuer = %key,
+                            error = %err,
+                            age_secs = age.as_secs(),
+                            "OIDC JWKS upstream fetch failed; serving stale cached JWKS within 24h grace"
+                        );
+                        return Ok(entry.keys.clone());
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn verify_rs256_jwt(
@@ -3401,5 +3445,74 @@ mod tests {
         assert_eq!(local_resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn jwks_fetch_serves_stale_cached_keys_on_upstream_outage_within_24h_grace() {
+        // Bind and immediately drop a loopback listener so the port refuses connections fast.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let issuer = format!("http://127.0.0.1:{dead_port}");
+
+        let verifier = DaemonOidcVerifier {
+            http_loopback: crate::net_security::build_lan_http_client(Duration::from_secs(2), false)
+                .ok(),
+            http_non_loopback: build_non_loopback_oidc_http_client(Duration::from_secs(2)).ok(),
+            jwks_cache: RwLock::new(HashMap::new()),
+            last_force_refresh: RwLock::new(HashMap::new()),
+            fetch_gate: tokio::sync::Mutex::new(()),
+        };
+
+        let cached_key = JwkKey {
+            kid: Some("kid-cached-1".into()),
+            kty: "OKP".into(),
+            alg: Some("EdDSA".into()),
+            n: None,
+            e: None,
+            crv: Some("Ed25519".into()),
+            x: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
+            y: None,
+            pub_key: None,
+        };
+
+        // 1. Seed a stale cache entry (older than 1h JWKS_CACHE_TTL, younger than 24h grace).
+        if let Some(two_hours_ago) = Instant::now().checked_sub(Duration::from_secs(2 * 3600)) {
+            verifier.jwks_cache.write().await.insert(
+                issuer.clone(),
+                CachedJwks {
+                    fetched_at: two_hours_ago,
+                    keys: vec![cached_key.clone()],
+                },
+            );
+            let served = verifier
+                .fetch_jwks(&issuer, false)
+                .await
+                .expect("stale JWKS within 24h grace must be served when upstream is unreachable");
+            assert_eq!(served.len(), 1);
+            assert_eq!(served[0].kid.as_deref(), Some("kid-cached-1"));
+        }
+
+        // 2. When no cached entry exists (or cache expired past 24h), upstream failure must fail closed.
+        verifier.jwks_cache.write().await.remove(&issuer);
+        assert!(
+            verifier.fetch_jwks(&issuer, false).await.is_err(),
+            "missing JWKS cache must fail closed on upstream error"
+        );
+        if let Some(too_old) =
+            Instant::now().checked_sub(JWKS_STALE_ON_ERROR_MAX + Duration::from_secs(60))
+        {
+            verifier.jwks_cache.write().await.insert(
+                issuer.clone(),
+                CachedJwks {
+                    fetched_at: too_old,
+                    keys: vec![cached_key],
+                },
+            );
+            assert!(
+                verifier.fetch_jwks(&issuer, false).await.is_err(),
+                "JWKS older than 24h grace must fail closed on upstream error"
+            );
+        }
     }
 }

@@ -358,6 +358,9 @@ const showCoreSetup = computed(
 function finishCoreSetup() {
   coreSetupDone.value = true;
   if (typeof localStorage !== 'undefined') localStorage.setItem(CORE_SETUP_KEY, '1');
+  if (!needsMobileLogin.value) {
+    void app.init();
+  }
 }
 function useRemoteInsteadOfCore() {
   finishCoreSetup();
@@ -409,14 +412,31 @@ const showFirstRunModal = computed(
 );
 
 // Keep the first-run modal mounted through its post-sign-in "Connect Secrets" step
-// even after OAuth flips `onboarding_completed` to true.
+// even after OAuth flips `onboarding_completed` to true — UNLESS `onboarding_completed`
+// turns `true` before the user interacted with the modal (e.g. live daemon profile arriving
+// after an early/cached snapshot).
 const firstRunLatched = ref(false);
+const firstRunUserInteracted = ref(false);
 watch(
   showFirstRunModal,
   (isOpen) => {
     if (isOpen) firstRunLatched.value = true;
   },
   { immediate: true }
+);
+
+watch(
+  () => app.accountProfile?.onboarding_completed,
+  (completed) => {
+    if (
+      completed === true &&
+      firstRunLatched.value &&
+      !firstRunUserInteracted.value &&
+      app.oauthFlow.phase === 'idle'
+    ) {
+      firstRunLatched.value = false;
+    }
+  }
 );
 
 const manualLoginModalOpen = ref(false);
@@ -427,6 +447,7 @@ function handleOpenAccountFromTitlebar() {
 
 function dismissFirstRunModal() {
   firstRunLatched.value = false;
+  firstRunUserInteracted.value = false;
   manualLoginModalOpen.value = false;
   app.clearLoginModalRequest();
   firstRunDismissed.value = true;
@@ -608,7 +629,6 @@ onMounted(async () => {
   if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
     startDriveAutoSyncTimer();
   }
-  collab.start();
   // Warm every lazy view once the first paint has settled so tab switches never block on a chunk.
   setTimeout(() => prefetchAllRouteChunks(), 1200);
   const activePreset =
@@ -1190,13 +1210,25 @@ onMounted(async () => {
     }
   }
 
-  if (!needsMobileLogin.value) {
+  if (!needsMobileLogin.value && !showCoreSetup.value) {
     await app.init();
   }
 });
 
+let collabStarted = false;
+watch(
+  () => app.initialSyncDone,
+  (ready) => {
+    if (ready && !collabStarted) {
+      collabStarted = true;
+      collab.start();
+    }
+  },
+  { immediate: true }
+);
+
 watch(needsMobileLogin, (needs, prev) => {
-  if (prev && !needs) {
+  if (prev && !needs && !showCoreSetup.value) {
     void app.init();
   }
 });
@@ -1478,7 +1510,7 @@ const expiredIntegrationsCount = computed(
 const offlineInfrasCount = computed(
   () =>
     app.managedInfras.filter(
-      (m) => m.mode !== 'local_hosted' && m.health === 'offline'
+      (m) => m.mode !== 'local_hosted' && !app.isInfraReachableLocally(m) && m.health === 'offline'
     ).length
 );
 
@@ -2082,6 +2114,8 @@ function cancelOAuthFlow() {
         !sessionExpiredGate
       "
       :session-expired="sessionExpiredGate"
+      @pointerdown.capture="firstRunUserInteracted = true"
+      @keydown.capture="firstRunUserInteracted = true"
       @close="dismissFirstRunModal"
     />
 

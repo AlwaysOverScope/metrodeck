@@ -113,3 +113,18 @@ test('a session with no label still gets a sentence', () => {
     assert.equal(transcriptLoadLabel('loading', label), 'Loading messages…');
   }
 });
+
+test('empty-cache fetch failure surfaces honest error state instead of blank welcome or stuck skeleton', () => {
+  assert.equal(transcriptLoadState({ ...FRESH, hasError: true }), 'error');
+  assert.equal(
+    transcriptLoadState({ ...FRESH, hasError: true, syncState: 'reconnecting' }),
+    'error'
+  );
+  assert.equal(transcriptShowsSkeleton('error'), false);
+  assert.equal(transcriptLoadLabel('error', 'session-a'), 'Could not load messages');
+
+  // Active retry (inFlight) returns to loading; cached/rendered content still wins
+  assert.equal(transcriptLoadState({ ...FRESH, hasError: true, inFlight: true }), 'loading');
+  assert.equal(transcriptLoadState({ ...FRESH, hasError: true, hasContent: true }), 'ready');
+  assert.equal(transcriptLoadState({ ...FRESH, hasError: true, hasCache: true }), 'ready');
+});

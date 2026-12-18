@@ -24,7 +24,9 @@ export type TranscriptLoadState =
   /** Not connected, but actively working on it — worth a spinner, because it may yet arrive. */
   | 'connecting'
   /** Not connected and not retrying. A spinner here would be a lie. */
-  | 'offline';
+  | 'offline'
+  /** The last transcript fetch failed with no cached messages to show; offer an honest Retry. */
+  | 'error';
 
 export interface TranscriptLoadInput {
   /** Any turn, pending prompt, or cached message already on screen. */
@@ -39,6 +41,8 @@ export interface TranscriptLoadInput {
   clientOffline: boolean;
   /** The sync engine's own view of the connection. */
   syncState: string;
+  /** True when the last fetch failed and should show an honest error + Retry instead of empty/skeleton. */
+  hasError?: boolean;
 }
 
 /** Sync states where the engine is still actively trying to get back. */
@@ -56,6 +60,10 @@ export function transcriptLoadState(input: TranscriptLoadInput): TranscriptLoadS
   // A request already out means the connection is working well enough to have made it, whatever
   // the engine's state says — so it is a plain load, not a reconnect.
   if (input.inFlight) return 'loading';
+
+  // An explicit fetch error with nothing cached should surface honestly with a Retry button
+  // rather than falling through to a blank Welcome screen or an infinite "Reconnecting…" skeleton.
+  if (input.hasError && !input.hasCache) return 'error';
 
   if (RETRYING_STATES.has(input.syncState)) return 'connecting';
 
@@ -80,6 +88,7 @@ export function transcriptShowsSkeleton(state: TranscriptLoadState): boolean {
  */
 export function transcriptLoadLabel(state: TranscriptLoadState, sessionLabel: string): string {
   if (state === 'connecting') return 'Reconnecting to sync messages…';
+  if (state === 'error') return 'Could not load messages';
   const trimmed = sessionLabel.trim();
   return trimmed ? `Loading ${trimmed}…` : 'Loading messages…';
 }

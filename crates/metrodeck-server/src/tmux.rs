@@ -93,6 +93,45 @@ pub fn tmux_command_for(target: SessionExecutionTarget, distro: Option<&str>) ->
     c
 }
 
+pub(crate) const TMUX_READ_TIMEOUT: Duration = Duration::from_millis(2000);
+pub(crate) const TMUX_SETUP_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Run a `tmux` (or `wsl.exe --exec tmux`) subprocess with a hard upper-bound timeout.
+/// Sets `kill_on_drop(true)` so a wedged `tmux` or Windows `wsl.exe` child is terminated
+/// immediately on timeout instead of hanging HTTP request handlers.
+pub(crate) async fn run_tmux_output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tmux command timed out",
+        )),
+    }
+}
+
+/// Check whether a tmux session exists for a specific execution target with a hard timeout.
+pub async fn has_session_for(
+    session_name: &str,
+    target: SessionExecutionTarget,
+    distro: Option<&str>,
+) -> bool {
+    let exact = if session_name.starts_with('=') {
+        session_name.to_string()
+    } else {
+        format!("={session_name}")
+    };
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["has-session", "-t", &exact]);
+    run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 fn tmux_pty_attach_command(
     session_name: &str,
     target: SessionExecutionTarget,
@@ -140,9 +179,9 @@ fn format_attach_command(
 
 /// Check whether `tmux` is installed and executable on this host (or inside the target WSL distro).
 pub async fn tmux_available_for(target: SessionExecutionTarget, distro: Option<&str>) -> bool {
-    tmux_command_for(target, distro)
-        .arg("-V")
-        .output()
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.arg("-V");
+    run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -212,22 +251,27 @@ async fn configure_tmux_session_options(
         }
     }
     let opt_target = exact_tmux_pane_target(session_name);
-    let batched = tmux_command_for(exec_target, exec_distro)
-        .args([
-            "set-option", "-t", opt_target.as_str(), "status", "off", ";",
-            "set-option", "-t", opt_target.as_str(), "mouse", "on", ";",
-            "set-option", "-t", opt_target.as_str(), "history-limit", "10000", ";",
-            "set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color", ";",
-            "set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off", ";",
-            "set-window-option", "-t", opt_target.as_str(), "window-size", "latest", ";",
-            "set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on",
-        ])
-        .output()
-        .await;
-    if batched.map(|o| o.status.success()).unwrap_or(false) {
+    let mut batch_cmd = tmux_command_for(exec_target, exec_distro);
+    batch_cmd.args([
+        "set-option", "-t", opt_target.as_str(), "status", "off", ";",
+        "set-option", "-t", opt_target.as_str(), "mouse", "on", ";",
+        "set-option", "-t", opt_target.as_str(), "history-limit", "10000", ";",
+        "set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color", ";",
+        "set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off", ";",
+        "set-window-option", "-t", opt_target.as_str(), "window-size", "latest", ";",
+        "set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on",
+    ]);
+    let batched = run_tmux_output_with_timeout(&mut batch_cmd, TMUX_SETUP_TIMEOUT).await;
+    if batched.as_ref().map(|o| o.status.success()).unwrap_or(false) {
         if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
             guard.insert(session_name.to_string());
         }
+        return;
+    }
+    if batched
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    {
         return;
     }
     // Fallback for older/unusual tmux builds where one option fails the batch
@@ -240,10 +284,14 @@ async fn configure_tmux_session_options(
         ["set-window-option", "-t", opt_target.as_str(), "window-size", "latest"],
         ["set-window-option", "-t", opt_target.as_str(), "aggressive-resize", "on"],
     ] {
-        let _ = tmux_command_for(exec_target, exec_distro)
-            .args(opt)
-            .output()
-            .await;
+        let mut opt_cmd = tmux_command_for(exec_target, exec_distro);
+        opt_cmd.args(opt);
+        if run_tmux_output_with_timeout(&mut opt_cmd, TMUX_READ_TIMEOUT)
+            .await
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+        {
+            return;
+        }
     }
     if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
         guard.insert(session_name.to_string());
@@ -257,9 +305,9 @@ pub async fn capture_pane_plain_for(
     distro: Option<&str>,
 ) -> Result<String, String> {
     let pane_target = exact_tmux_pane_target(session_name);
-    let out = tmux_command_for(target, distro)
-        .args(["capture-pane", "-p", "-J", "-S", "-300", "-t", &pane_target])
-        .output()
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["capture-pane", "-p", "-J", "-S", "-300", "-t", &pane_target]);
+    let out = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| format!("tmux capture-pane failed: {e}"))?;
     if !out.status.success() {
@@ -289,9 +337,9 @@ pub async fn pane_current_command_for(
     distro: Option<&str>,
 ) -> Option<String> {
     let pane_target = exact_tmux_pane_target(session_name);
-    let out = tmux_command_for(target, distro)
-        .args(["display-message", "-p", "-t", &pane_target, "#{pane_current_command}"])
-        .output()
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["display-message", "-p", "-t", &pane_target, "#{pane_current_command}"]);
+    let out = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .ok()?;
     if !out.status.success() {
@@ -483,10 +531,9 @@ async fn exit_tmux_copy_mode_for(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) {
-    let _ = tmux_command_for(target, distro)
-        .args(["copy-mode", "-q", "-t", exact_target])
-        .output()
-        .await;
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["copy-mode", "-q", "-t", exact_target]);
+    let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT).await;
 }
 
 /// Parsed fields from `tmux list-panes -t =<session>: -F "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}"`.
@@ -519,15 +566,15 @@ async fn probe_pane_state(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Option<TmuxPaneProbe> {
-    let out = tmux_command_for(target, distro)
-        .args([
-            "list-panes",
-            "-t",
-            &exact_tmux_pane_target(sess_name),
-            "-F",
-            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}",
-        ])
-        .output()
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args([
+        "list-panes",
+        "-t",
+        &exact_tmux_pane_target(sess_name),
+        "-F",
+        "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}",
+    ]);
+    let out = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .ok()
         .filter(|o| o.status.success())?;
@@ -755,29 +802,47 @@ async fn deliver_text_to_tmux_opts_for(
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
             let buf_name = format!("ae_paste_{}", uuid::Uuid::new_v4().simple());
-            let mut load = tmux_command_for(target, distro)
+            let mut load_cmd = tmux_command_for(target, distro);
+            load_cmd
                 .args(["load-buffer", "-b", &buf_name, "-"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut load = load_cmd
                 .spawn()
                 .map_err(|e| format!("tmux load-buffer spawn failed: {e}"))?;
 
             if let Some(mut stdin) = load.stdin.take() {
                 use tokio::io::AsyncWriteExt;
-                let _ = stdin.write_all(sanitized.as_bytes()).await;
-                let _ = stdin.shutdown().await;
+                let _ = tokio::time::timeout(
+                    TMUX_SETUP_TIMEOUT,
+                    async {
+                        let _ = stdin.write_all(sanitized.as_bytes()).await;
+                        let _ = stdin.shutdown().await;
+                    },
+                )
+                .await;
             }
 
-            let load_out = load
-                .wait_with_output()
+            let load_out = tokio::time::timeout(TMUX_SETUP_TIMEOUT, load.wait_with_output())
                 .await
+                .map_err(|_| "tmux load-buffer timed out".to_string())?
                 .map_err(|e| format!("tmux load-buffer wait failed: {e}"))?;
 
             if load_out.status.success() {
-                let paste_out = tmux_command_for(target, distro)
-                    .args(["paste-buffer", "-p", "-r", "-d", "-b", &buf_name, "-t", exact_target])
-                    .output()
+                let mut paste_cmd = tmux_command_for(target, distro);
+                paste_cmd.args([
+                    "paste-buffer",
+                    "-p",
+                    "-r",
+                    "-d",
+                    "-b",
+                    &buf_name,
+                    "-t",
+                    exact_target,
+                ]);
+                let paste_out = run_tmux_output_with_timeout(&mut paste_cmd, TMUX_SETUP_TIMEOUT)
                     .await
                     .map_err(|e| format!("tmux paste-buffer failed: {e}"))?;
                 if paste_out.status.success() {
@@ -787,10 +852,9 @@ async fn deliver_text_to_tmux_opts_for(
                     "tmux paste-buffer error: {}",
                     String::from_utf8_lossy(&paste_out.stderr).trim()
                 );
-                let _ = tmux_command_for(target, distro)
-                    .args(["delete-buffer", "-b", &buf_name])
-                    .output()
-                    .await;
+                let mut del_cmd = tmux_command_for(target, distro);
+                del_cmd.args(["delete-buffer", "-b", &buf_name]);
+                let _ = run_tmux_output_with_timeout(&mut del_cmd, TMUX_READ_TIMEOUT).await;
             } else {
                 last_err = format!(
                     "tmux load-buffer error: {}",
@@ -807,9 +871,9 @@ async fn deliver_text_to_tmux_opts_for(
         }
     }
 
-    let mut send_text = tmux_command_for(target, distro)
-        .args(["send-keys", "-t", exact_target, "-l", "--", text])
-        .output()
+    let mut send_cmd = tmux_command_for(target, distro);
+    send_cmd.args(["send-keys", "-t", exact_target, "-l", "--", text]);
+    let mut send_text = run_tmux_output_with_timeout(&mut send_cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| format!("tmux send-keys failed: {e}"))?;
     if !send_text.status.success() {
@@ -817,9 +881,9 @@ async fn deliver_text_to_tmux_opts_for(
         // Defensive recovery if a concurrent tmux client scrolled into copy-mode right before send.
         if stderr.to_ascii_lowercase().contains("not in a mode") {
             exit_tmux_copy_mode_for(exact_target, target, distro).await;
-            send_text = tmux_command_for(target, distro)
-                .args(["send-keys", "-t", exact_target, "-l", "--", text])
-                .output()
+            let mut retry_cmd = tmux_command_for(target, distro);
+            retry_cmd.args(["send-keys", "-t", exact_target, "-l", "--", text]);
+            send_text = run_tmux_output_with_timeout(&mut retry_cmd, TMUX_READ_TIMEOUT)
                 .await
                 .map_err(|e| format!("tmux send-keys retry failed: {e}"))?;
         }
@@ -869,9 +933,9 @@ async fn send_enter_key_for(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Result<(), String> {
-    let send_enter = tmux_command_for(target, distro)
-        .args(["send-keys", "-t", exact_target, "Enter"])
-        .output()
+    let mut cmd = tmux_command_for(target, distro);
+    cmd.args(["send-keys", "-t", exact_target, "Enter"]);
+    let send_enter = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| format!("tmux Enter failed: {e}"))?;
     if !send_enter.status.success() {
@@ -916,10 +980,9 @@ async fn maybe_accept_claude_yolo_dialog(
     if !claim_yolo_accept_send(session_name) {
         return false;
     }
-    let _ = tmux_command_for(target, distro)
-        .args(["send-keys", "-t", exact_target, "Down"])
-        .output()
-        .await;
+    let mut down_cmd = tmux_command_for(target, distro);
+    down_cmd.args(["send-keys", "-t", exact_target, "Down"]);
+    let _ = run_tmux_output_with_timeout(&mut down_cmd, TMUX_READ_TIMEOUT).await;
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     let _ = send_enter_key_for(exact_target, target, distro).await;
     true
@@ -1123,10 +1186,9 @@ pub async fn send_prompt_to_tmux(
         }
         if !caption.is_empty() {
             if matches!(runtime, AgentRuntime::Claude) {
-                let _ = tmux_command_for(exec_target, exec_distro.as_deref())
-                    .args(["send-keys", "-t", &exact_target, "-l", " "])
-                    .output()
-                    .await;
+                let mut sp_cmd = tmux_command_for(exec_target, exec_distro.as_deref());
+                sp_cmd.args(["send-keys", "-t", &exact_target, "-l", " "]);
+                let _ = run_tmux_output_with_timeout(&mut sp_cmd, TMUX_READ_TIMEOUT).await;
             }
             let _ = deliver_text_to_tmux_for(
                 &exact_target,
@@ -1759,6 +1821,33 @@ mod tests {
             .contains("<!-- AE_QNA_POLICY_START -->"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn run_tmux_output_with_timeout_aborts_hung_child_cleanly() {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            c
+        };
+
+        let started = Instant::now();
+        let err = run_tmux_output_with_timeout(&mut cmd, Duration::from_millis(120))
+            .await
+            .expect_err("hung child must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must abort hung child promptly (took {:?})",
+            started.elapsed()
+        );
     }
 }
 
@@ -3005,16 +3094,15 @@ pub async fn ensure_tmux_session_detailed(
     // `display-message` returns exit code 0 with empty `\t\t\t` when the target session does
     // not exist as long as any other tmux session is running on the server! `list-panes` exits
     // non-zero on missing targets AND we verify `#{session_name} == sess_name` strictly.
-    let pane_probe = tmux_command_for(exec_target, exec_distro)
-        .args([
-            "list-panes",
-            "-t",
-            &exact_target,
-            "-F",
-            "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
-        ])
-        .output()
-        .await;
+    let mut pane_probe_cmd = tmux_command_for(exec_target, exec_distro);
+    pane_probe_cmd.args([
+        "list-panes",
+        "-t",
+        &exact_target,
+        "-F",
+        "#{session_name}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}",
+    ]);
+    let pane_probe = run_tmux_output_with_timeout(&mut pane_probe_cmd, TMUX_READ_TIMEOUT).await;
     let probed = pane_probe
         .ok()
         .filter(|o| o.status.success())
@@ -3025,25 +3113,23 @@ pub async fn ensure_tmux_session_detailed(
 
         if is_dead_pane {
             mark_tmux_session_unconfigured(&sess_name);
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["kill-session", "-t", &exact_target])
-                .output()
-                .await;
+            let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+            kill_cmd.args(["kill-session", "-t", &exact_target]);
+            let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
         } else if isolated_env.is_ok() {
             // If this session was previously launched as an unauthenticated fallback shell
             // and the provider integration is now signed in, recreate it with the real agent CLI.
-            let is_unauth_shell = tmux_command_for(exec_target, exec_distro)
-                .args(["show-environment", "-t", &exact_target, "AE_TMUX_UNAUTH"])
-                .output()
+            let mut unauth_cmd = tmux_command_for(exec_target, exec_distro);
+            unauth_cmd.args(["show-environment", "-t", &exact_target, "AE_TMUX_UNAUTH"]);
+            let is_unauth_shell = run_tmux_output_with_timeout(&mut unauth_cmd, TMUX_READ_TIMEOUT)
                 .await
                 .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("=1"))
                 .unwrap_or(false);
             if is_unauth_shell {
                 mark_tmux_session_unconfigured(&sess_name);
-                let _ = tmux_command_for(exec_target, exec_distro)
-                    .args(["kill-session", "-t", &exact_target])
-                    .output()
-                    .await;
+                let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+                kill_cmd.args(["kill-session", "-t", &exact_target]);
+                let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
             } else {
                 // Also detect internal CLI crash where the tmux pane stayed alive but dropped
                 // back to a bare shell (`bash`/`sh`/`zsh`) with no running agent descendant!
@@ -3061,10 +3147,9 @@ pub async fn ensure_tmux_session_detailed(
                         "detected agent CLI exited to bare shell inside live tmux pane; rebuilding to resume conversation"
                     );
                     mark_tmux_session_unconfigured(&sess_name);
-                    let _ = tmux_command_for(exec_target, exec_distro)
-                        .args(["kill-session", "-t", &exact_target])
-                        .output()
-                        .await;
+                    let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+                    kill_cmd.args(["kill-session", "-t", &exact_target]);
+                    let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
                 } else {
                     // Ensure existing sessions have mouse scrolling & embedded styling (cached after first apply)
                     configure_tmux_session_options(&sess_name, exec_target, exec_distro, false).await;
@@ -3599,20 +3684,14 @@ pub async fn ensure_tmux_session_detailed(
         }
     }
 
-    let out = create
-        .output()
+    let out = run_tmux_output_with_timeout(&mut create, TMUX_SETUP_TIMEOUT)
         .await
         .map_err(|e| format!("failed to launch tmux: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         // Idempotent fallback if an external caller created the exact same session concurrently.
         if stderr.to_ascii_lowercase().contains("duplicate session") {
-            let now_exists = tmux_command_for(exec_target, exec_distro)
-                .args(["has-session", "-t", &exact_target])
-                .output()
-                .await
-                .map(|o| o.status.success())
-                .unwrap_or(false);
+            let now_exists = has_session_for(&exact_target, exec_target, exec_distro).await;
             if now_exists {
                 return Ok(TmuxEnsureResult {
                     session_name: sess_name,
@@ -3725,12 +3804,7 @@ pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<
     let exec_target = spec.execution_target;
     let exec_distro = spec.execution_distro.as_deref();
 
-    let exists = tmux_command_for(exec_target, exec_distro)
-        .args(["has-session", "-t", &sess_name])
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let exists = has_session_for(&sess_name, exec_target, exec_distro).await;
     if !exists {
         return Ok(false);
     }
@@ -3742,9 +3816,9 @@ pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<
         AgentRuntime::Agy | AgentRuntime::Claude => "Escape",
         AgentRuntime::Codex | AgentRuntime::Custom(_) => "C-c",
     };
-    let out = tmux_command_for(exec_target, exec_distro)
-        .args(["send-keys", "-t", &exact_target, key])
-        .output()
+    let mut send_cmd = tmux_command_for(exec_target, exec_distro);
+    send_cmd.args(["send-keys", "-t", &exact_target, key]);
+    let out = run_tmux_output_with_timeout(&mut send_cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| format!("tmux interrupt failed: {e}"))?;
     Ok(out.status.success())
@@ -3760,29 +3834,23 @@ pub async fn restart_tmux_session_if_running(state: &AppState, agent_id: &str) -
     let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
     let exec_target = spec.execution_target;
     let exec_distro = spec.execution_distro.as_deref();
-    let exists = tmux_command_for(exec_target, exec_distro)
-        .args(["has-session", "-t", &sess_name])
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let exists = has_session_for(&sess_name, exec_target, exec_distro).await;
     if !exists {
         return false;
     }
 
-    let is_unauth_shell = tmux_command_for(exec_target, exec_distro)
-        .args(["show-environment", "-t", &sess_name, "AE_TMUX_UNAUTH"])
-        .output()
+    let mut unauth_cmd = tmux_command_for(exec_target, exec_distro);
+    unauth_cmd.args(["show-environment", "-t", &sess_name, "AE_TMUX_UNAUTH"]);
+    let is_unauth_shell = run_tmux_output_with_timeout(&mut unauth_cmd, TMUX_READ_TIMEOUT)
         .await
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("=1"))
         .unwrap_or(false);
 
     if is_unauth_shell {
         // Upgrade unauthenticated fallback shell into the newly authenticated CLI
-        let _ = tmux_command_for(exec_target, exec_distro)
-            .args(["kill-session", "-t", &sess_name])
-            .output()
-            .await;
+        let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+        kill_cmd.args(["kill-session", "-t", &sess_name]);
+        let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
         return ensure_tmux_session(state, agent_id).await.is_ok();
     }
 
@@ -3795,17 +3863,25 @@ pub async fn restart_tmux_session_if_running(state: &AppState, agent_id: &str) -
     {
         for &key in CONFLICTING_PROVIDER_ENV_KEYS {
             if !env_map.contains_key(key) {
-                let _ = tmux_command_for(exec_target, exec_distro)
-                    .args(["set-environment", "-t", &exact_sess, "-u", key])
-                    .output()
-                    .await;
+                let mut unset_cmd = tmux_command_for(exec_target, exec_distro);
+                unset_cmd.args(["set-environment", "-t", &exact_sess, "-u", key]);
+                if run_tmux_output_with_timeout(&mut unset_cmd, TMUX_READ_TIMEOUT)
+                    .await
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+                {
+                    return false;
+                }
             }
         }
         for (k, v) in env_map {
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["set-environment", "-t", &exact_sess, &k, &v])
-                .output()
-                .await;
+            let mut set_cmd = tmux_command_for(exec_target, exec_distro);
+            set_cmd.args(["set-environment", "-t", &exact_sess, &k, &v]);
+            if run_tmux_output_with_timeout(&mut set_cmd, TMUX_READ_TIMEOUT)
+                .await
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+            {
+                return false;
+            }
         }
     }
     true
@@ -4255,12 +4331,7 @@ pub async fn send_approval_response_to_tmux(
     let exec_distro = spec.execution_distro.as_deref();
     let exact_sess = format!("={sess_name}");
 
-    let exists = tmux_command_for(exec_target, exec_distro)
-        .args(["has-session", "-t", &exact_sess])
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let exists = has_session_for(&exact_sess, exec_target, exec_distro).await;
     if !exists {
         return Ok(false);
     }
@@ -4304,9 +4375,9 @@ pub async fn send_approval_response_to_tmux(
     match normalized.as_str() {
         "allow_once" | "yes" | "approve" => {
             let key = if is_yn_only { "y" } else { "1" };
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["send-keys", "-t", &exact_target, "-l", "--", key])
-                .output()
+            let mut cmd = tmux_command_for(exec_target, exec_distro);
+            cmd.args(["send-keys", "-t", &exact_target, "-l", "--", key]);
+            let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
                 .await
                 .map_err(|e| format!("tmux send-keys failed: {e}"))?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -4322,9 +4393,9 @@ pub async fn send_approval_response_to_tmux(
             } else {
                 "2"
             };
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["send-keys", "-t", &exact_target, "-l", "--", key])
-                .output()
+            let mut cmd = tmux_command_for(exec_target, exec_distro);
+            cmd.args(["send-keys", "-t", &exact_target, "-l", "--", key]);
+            let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
                 .await
                 .map_err(|e| format!("tmux send-keys failed: {e}"))?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -4332,26 +4403,26 @@ pub async fn send_approval_response_to_tmux(
         }
         "deny" | "no" | "cancel" | "reject" => {
             if is_yn_only {
-                let _ = tmux_command_for(exec_target, exec_distro)
-                    .args(["send-keys", "-t", &exact_target, "-l", "--", "n"])
-                    .output()
+                let mut cmd = tmux_command_for(exec_target, exec_distro);
+                cmd.args(["send-keys", "-t", &exact_target, "-l", "--", "n"]);
+                let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
                     .await
                     .map_err(|e| format!("tmux send-keys failed: {e}"))?;
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 let _ = send_enter_key_for(&exact_target, exec_target, exec_distro).await;
             } else {
-                let _ = tmux_command_for(exec_target, exec_distro)
-                    .args(["send-keys", "-t", &exact_target, "Escape"])
-                    .output()
+                let mut cmd = tmux_command_for(exec_target, exec_distro);
+                cmd.args(["send-keys", "-t", &exact_target, "Escape"]);
+                let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
                     .await
                     .map_err(|e| format!("tmux Escape failed: {e}"))?;
             }
         }
         "option_1" | "option_2" | "option_3" | "option_4" | "option_5" | "option_6" => {
             let digit = &normalized["option_".len()..];
-            let _ = tmux_command_for(exec_target, exec_distro)
-                .args(["send-keys", "-t", &exact_target, "-l", "--", digit])
-                .output()
+            let mut cmd = tmux_command_for(exec_target, exec_distro);
+            cmd.args(["send-keys", "-t", &exact_target, "-l", "--", digit]);
+            let _ = run_tmux_output_with_timeout(&mut cmd, TMUX_READ_TIMEOUT)
                 .await
                 .map_err(|e| format!("tmux send-keys failed: {e}"))?;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -5267,17 +5338,16 @@ pub async fn collect_agent_background_activity(
     let exec_distro = spec.execution_distro.as_deref();
 
     // 1. Inspect tmux windows/panes and walk `/proc/<pid>/task/*/children` for active background shells.
-    if let Ok(out) = tmux_command_for(exec_target, exec_distro)
-        .args([
-            "list-panes",
-            "-s",
-            "-t",
-            &exact_sess,
-            "-F",
-            "#{window_index}:#{window_name}\t#{pane_pid}\t#{pane_current_command}",
-        ])
-        .output()
-        .await
+    let mut list_panes_cmd = tmux_command_for(exec_target, exec_distro);
+    list_panes_cmd.args([
+        "list-panes",
+        "-s",
+        "-t",
+        &exact_sess,
+        "-F",
+        "#{window_index}:#{window_name}\t#{pane_pid}\t#{pane_current_command}",
+    ]);
+    if let Ok(out) = run_tmux_output_with_timeout(&mut list_panes_cmd, TMUX_READ_TIMEOUT).await
     {
         if out.status.success() {
             let mut seen_pids: HashSet<u32> = HashSet::new();
@@ -5295,9 +5365,9 @@ pub async fn collect_agent_background_activity(
 
                 let output_preview = if is_extra_window {
                     let target_win = format!("={sess_name}:{win_idx}");
-                    tmux_command_for(exec_target, exec_distro)
-                        .args(["capture-pane", "-p", "-S", "-10", "-t", &target_win])
-                        .output()
+                    let mut cap_cmd = tmux_command_for(exec_target, exec_distro);
+                    cap_cmd.args(["capture-pane", "-p", "-S", "-10", "-t", &target_win]);
+                    run_tmux_output_with_timeout(&mut cap_cmd, TMUX_READ_TIMEOUT)
                         .await
                         .ok()
                         .filter(|o| o.status.success())
@@ -5676,9 +5746,9 @@ pub async fn api_tmux_capture(
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))))?;
 
-    let out = tmux_command_for(exec_target, exec_distro)
-        .args(["capture-pane", "-p", "-S", "-200", "-t", &session_name])
-        .output()
+    let mut cap_cmd = tmux_command_for(exec_target, exec_distro);
+    cap_cmd.args(["capture-pane", "-p", "-S", "-200", "-t", &session_name]);
+    let out = run_tmux_output_with_timeout(&mut cap_cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| {
             (
@@ -5991,11 +6061,11 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                         let win_target = exact_tmux_pane_target(&session_name);
                                         let x_arg = cur_cols.to_string();
                                         let y_arg = cur_rows.to_string();
-                                        let _ = tmux_command_for(
+                                        let mut resize_cmd = tmux_command_for(
                                             ensured.execution_target,
                                             spec_distro.as_deref(),
-                                        )
-                                        .args([
+                                        );
+                                        resize_cmd.args([
                                             "resize-window",
                                             "-t",
                                             &win_target,
@@ -6003,8 +6073,11 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
                                             &x_arg,
                                             "-y",
                                             &y_arg,
-                                        ])
-                                        .output()
+                                        ]);
+                                        let _ = run_tmux_output_with_timeout(
+                                            &mut resize_cmd,
+                                            TMUX_READ_TIMEOUT,
+                                        )
                                         .await;
                                         let nudge_cols = if cur_cols > 30 {
                                             cur_cols - 1

@@ -290,6 +290,7 @@ export async function refreshDeviceSession(
         return null;
       }
       if (!resp.ok) {
+        markCloudRefreshTransientError();
         return null;
       }
       const data = (await resp.json().catch(() => null)) as {
@@ -318,6 +319,7 @@ export async function refreshDeviceSession(
       saveDeviceSession(base, next);
       return next;
     } catch {
+      markCloudRefreshTransientError();
       return null;
     }
   })().finally(() => {
@@ -544,7 +546,7 @@ export async function getFreshCloudSession(
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const controller = new AbortController();
-        const tid = setTimeout(() => controller.abort(), 15_000);
+        const tid = setTimeout(() => controller.abort(), 6_000);
         const resp = await fetch(`${brokerUrl.replace(/\/+$/, '')}/v1/oauth/google/refresh`, {
           method: 'POST',
           headers: {
@@ -570,7 +572,7 @@ export async function getFreshCloudSession(
           }
           lastCloudRefreshOutcome = 'transient_error';
           if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 1200));
+            await new Promise((r) => setTimeout(r, 600));
             continue;
           }
           return !isExpired && !forceRefresh && session.accessToken ? session : null;
@@ -609,7 +611,7 @@ export async function getFreshCloudSession(
       } catch {
         lastCloudRefreshOutcome = 'transient_error';
         if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 1200));
+          await new Promise((r) => setTimeout(r, 600));
           continue;
         }
       }

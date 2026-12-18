@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use metrodeck_protocol::{
     CreateVmTerminalRequest, HostProviderKind, HostSpec, Project, ProjectResourceKind,
@@ -1441,45 +1442,144 @@ pub struct ListTerminalsQuery {
     pub local_only: bool,
 }
 
+const PEER_TERMINALS_FRESH_TTL: Duration = Duration::from_secs(3);
+const PEER_TERMINALS_STALE_TTL: Duration = Duration::from_secs(30);
+const PEER_TERMINALS_FETCH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+type PeerTerminalsCacheKey = (PathBuf, String);
+
+fn peer_terminals_cache(
+) -> &'static Mutex<HashMap<PeerTerminalsCacheKey, (Instant, Vec<VmTerminalSession>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PeerTerminalsCacheKey, (Instant, Vec<VmTerminalSession>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn peer_terminals_in_flight() -> &'static Mutex<HashSet<PeerTerminalsCacheKey>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<PeerTerminalsCacheKey>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct PeerTerminalsInFlightGuard(PeerTerminalsCacheKey);
+
+impl Drop for PeerTerminalsInFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = peer_terminals_in_flight().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+fn invalidate_peer_terminals_cache_for_db(db_path: &Path) {
+    if let Ok(mut cache) = peer_terminals_cache().lock() {
+        cache.retain(|(p, _), _| p != db_path);
+    }
+}
+
+async fn fetch_peer_terminals_bounded(
+    state: &AppState,
+    project_id: Option<&str>,
+) -> Vec<VmTerminalSession> {
+    let query_path = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) => format!("/api/v1/terminals?local_only=true&project_id={pid}"),
+        None => "/api/v1/terminals?local_only=true".to_string(),
+    };
+    let fetch_fut = async {
+        let peers = crate::peer_federation::discover_peer_daemons(state).await;
+        if peers.is_empty() {
+            return Vec::new();
+        }
+        let futs = peers.into_iter().map(|peer| {
+            let st = state.clone();
+            let path = query_path.clone();
+            async move {
+                let Ok(body) = crate::peer_federation::proxy_peer_get(&st, &peer, &path).await
+                else {
+                    return Vec::new();
+                };
+                let remote_terms: Vec<VmTerminalSession> = body
+                    .get("terminals")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                remote_terms
+                    .into_iter()
+                    .map(|t| rewrite_peer_terminal_meta(t, &peer.infra_id, &peer.infra_name))
+                    .collect::<Vec<_>>()
+            }
+        });
+        let mut out = Vec::new();
+        for remote_list in futures_util::future::join_all(futs).await {
+            out.extend(remote_list);
+        }
+        out
+    };
+
+    tokio::time::timeout(PEER_TERMINALS_FETCH_TIMEOUT, fetch_fut)
+        .await
+        .unwrap_or_default()
+}
+
 /// `GET /api/v1/terminals` — list active persistent VM terminal sessions (local + live peers).
+/// Uses a 3s stale-while-revalidate cache and caps peer discovery + proxy fan-out under a single
+/// 1500ms outer timeout so opening WorkView never stalls on offline/slow peers.
 pub async fn api_list_terminals(
     State(state): State<AppState>,
     Query(q): Query<ListTerminalsQuery>,
 ) -> Json<Value> {
     let mut terminals = state.vm_terminals.list(q.project_id.as_deref());
     if !q.local_only {
-        let peers = crate::peer_federation::discover_peer_daemons(&state).await;
-        if !peers.is_empty() {
-            let query_path = match q.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(pid) => format!("/api/v1/terminals?local_only=true&project_id={pid}"),
-                None => "/api/v1/terminals?local_only=true".to_string(),
-            };
-            let futs = peers.into_iter().map(|peer| {
-                let st = state.clone();
-                let path = query_path.clone();
-                async move {
-                    let res = tokio::time::timeout(
-                        std::time::Duration::from_millis(1800),
-                        crate::peer_federation::proxy_peer_get(&st, &peer, &path),
-                    )
-                    .await;
-                    let Ok(Ok(body)) = res else {
-                        return Vec::new();
-                    };
-                    let remote_terms: Vec<VmTerminalSession> = body
-                        .get("terminals")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
-                    remote_terms
-                        .into_iter()
-                        .map(|t| rewrite_peer_terminal_meta(t, &peer.infra_id, &peer.infra_name))
-                        .collect::<Vec<_>>()
+        let cache_key: PeerTerminalsCacheKey = (
+            state.config.db_path.clone(),
+            q.project_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+        );
+        let cached = peer_terminals_cache()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&cache_key).map(|(at, list)| (at.elapsed(), list.clone())));
+
+        let remote_terminals = match cached {
+            Some((age, list)) if age < PEER_TERMINALS_FRESH_TTL => list,
+            Some((age, list)) if age < PEER_TERMINALS_STALE_TTL => {
+                let should_spawn = peer_terminals_in_flight()
+                    .lock()
+                    .map(|mut set| set.insert(cache_key.clone()))
+                    .unwrap_or(false);
+                if should_spawn {
+                    let st_bg = state.clone();
+                    let pid_bg = q.project_id.clone();
+                    let key_bg = cache_key.clone();
+                    tokio::spawn(async move {
+                        let _guard = PeerTerminalsInFlightGuard(key_bg.clone());
+                        let fresh = fetch_peer_terminals_bounded(&st_bg, pid_bg.as_deref()).await;
+                        if let Ok(mut map) = peer_terminals_cache().lock() {
+                            if map.len() > 64 {
+                                map.retain(|_, (at, _)| at.elapsed() < PEER_TERMINALS_STALE_TTL);
+                            }
+                            map.insert(key_bg, (Instant::now(), fresh));
+                        }
+                    });
                 }
-            });
-            for remote_list in futures_util::future::join_all(futs).await {
-                terminals.extend(remote_list);
+                list
             }
+            _ => {
+                let fresh = fetch_peer_terminals_bounded(&state, q.project_id.as_deref()).await;
+                if let Ok(mut map) = peer_terminals_cache().lock() {
+                    if map.len() > 64 {
+                        map.retain(|_, (at, _)| at.elapsed() < PEER_TERMINALS_STALE_TTL);
+                    }
+                    map.insert(cache_key, (Instant::now(), fresh.clone()));
+                }
+                fresh
+            }
+        };
+
+        if !remote_terminals.is_empty() {
+            terminals.extend(remote_terminals);
             terminals.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         }
     }
@@ -1553,6 +1653,7 @@ pub async fn api_create_terminal(
                                     &peer.infra_id,
                                     &peer.infra_name,
                                 );
+                                invalidate_peer_terminals_cache_for_db(&state.config.db_path);
                                 return Ok(Json(json!({
                                     "ok": true,
                                     "terminal": rewritten,
@@ -1617,6 +1718,7 @@ pub async fn api_close_terminal(
         } else {
             false
         };
+        invalidate_peer_terminals_cache_for_db(&state.config.db_path);
         return Json(json!({
             "ok": true,
             "id": id,

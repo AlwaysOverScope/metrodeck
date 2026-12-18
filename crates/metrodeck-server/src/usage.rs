@@ -258,10 +258,21 @@ async fn run_live_quota_probe_and_store(
     }
 }
 
+struct LiveQuotaInFlightGuard(String);
+
+impl Drop for LiveQuotaInFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = live_quota_in_flight().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
 /// Async entry point used by HTTP handlers: refreshes live provider quota APIs
 /// (Gemini Antigravity Cloud Code Assist & Claude OAuth usage) with a 3-minute TTL,
-/// 429 backoff, disk-backed fallback cache, and stale-while-revalidate background refresh
-/// (so cached polls and remote peer federation never block or time out on slow CLI/API probes).
+/// 429 backoff, disk-backed fallback cache, and non-blocking background refresh
+/// (so both cold and stale `GET /api/v1/usage/summary` requests return in <50ms without
+/// blocking on slow `agy` / Anthropic / Google probes; only explicit `force_refresh` awaits inline).
 pub async fn build_usage_summary_live(
     state: &AppState,
     force_refresh: bool,
@@ -286,30 +297,27 @@ pub async fn build_usage_summary_live(
             }
             let profile_root = state.integrations.profile_dir(&intg.id);
             // Warm from disk cache before checking freshness
-            let cached_probe = get_cached_live_probe(&intg.id, &profile_root);
+            let _ = get_cached_live_probe(&intg.id, &profile_root);
             if should_skip_live_probe(&intg.id, &intg.provider, force_refresh) {
                 continue;
             }
             let http_clone = http.clone();
             let intg_id = intg.id.clone();
             let provider = intg.provider.clone();
-            // Stale-while-revalidate: when we already have valid unexpired cached windows and
-            // this isn't an explicit manual refresh, refresh in the background so local and
-            // federated peer `GET /api/v1/usage/summary` requests return immediately without
-            // timing out while `agy usage --json` or provider APIs run.
-            if !force_refresh && cached_probe.is_some() {
+            // Non-blocking background refresh on normal `GET /api/v1/usage/summary` (both cold and
+            // stale): kick off the probe deduplicated via `live_quota_in_flight()` and immediately
+            // return the local/cached/DB summary so HTTP callers never stall 6-14s on cold probes.
+            // Only explicit `force_refresh == true` (`POST /api/v1/usage/refresh`) awaits inline.
+            if !force_refresh {
                 let should_spawn = live_quota_in_flight()
                     .lock()
                     .map(|mut set| set.insert(intg_id.clone()))
                     .unwrap_or(false);
                 if should_spawn {
                     tokio::spawn(async move {
-                        let id_guard = intg_id.clone();
+                        let _guard = LiveQuotaInFlightGuard(intg_id.clone());
                         run_live_quota_probe_and_store(http_clone, intg_id, provider, profile_root)
                             .await;
-                        if let Ok(mut set) = live_quota_in_flight().lock() {
-                            set.remove(&id_guard);
-                        }
                     });
                 }
                 continue;

@@ -113,7 +113,9 @@ const outboxTotal = computed(() => app.outbox.length);
       :title="
         app.syncAuthExpired && app.syncState !== 'live_sse'
           ? 'Sign in or switch to Local Mode'
-          : 'Connection, Sync & Offline Outbox (Ctrl/Cmd + .)'
+          : app.syncState === 'live_sse' && app.syncTransportMode === 'http_poll'
+            ? 'Online (HTTP sync polling) — Connection, Sync & Offline Outbox (Ctrl/Cmd + .)'
+            : 'Connection, Sync & Offline Outbox (Ctrl/Cmd + .)'
       "
       @click="handleStatusClick"
     >

@@ -1,5 +1,22 @@
 # Changelog
 
+## [v0.3.10] - 2026-12-18
+
+### Performance
+
+- **networking, federation**: Respected caller timeouts (2.5s for list fan-out, 8s for GET proxy) on Tailscale/NetBird `PinnedMesh` OIDC peers instead of hardcoding 20s, added `.connect_timeout(2s)` and `.no_proxy()`, made `load_fresh_google_drive_token` single-flight with a 5s timeout + 30s failure cooldown + background proactive refresh, switched `discover_peer_daemons` to non-blocking per-infra SWR with exponential offline backoff so offline machines never block online peers, added SWR caching to federated projects/integrations/usage/terminals, added 20s verified hostname DNS caching, and added single-flight + 24h stale-on-error JWKS grace in `auth.rs`.
+- **windows, desktop**: Eliminated unconditional `wsl.exe` spawns in `daemon_supervisor.rs`, made supervisor status/backend IPC commands `async spawn_blocking`, lowered loopback health connect timeout from 800ms to 150ms (IPv4-first) with a 6s wall-clock deadline, skipped redundant `--version` spawns on unchanged binaries via install stamps, moved daemon startup hosting/reconcile after `TcpListener::bind`, cached `detect_host_non_virtual_ipv4s` / `detect_local_endpoints` with 1.5s bounded CLI timeouts, and prevented passive Windows CLI probes in `interop.rs` from cold-booting stopped WSL2 VMs.
+- **transcript, tmux, usage**: Added hard timeouts (`kill_on_drop(true)`) to every `tmux` / `wsl.exe --exec tmux` call, eliminated duplicate `capture-pane` calls per active poll, throttled live tmux reconciliation, fixed large cold-tail transcript rejection, stopped cloning entire transcript vectors on 1.5s polls, added read-only profile env resolution (avoiding 13 dir syscalls per read) + Codex path cache, made cold `GET /api/v1/usage/summary` strictly non-blocking, and moved `export_portable_tree` I/O into `spawn_blocking`.
+- **ui, startup**: Enabled instant IndexedDB warm-boot unlock on Desktop Tauri (loading only the active session transcript synchronously on boot), persisted last-linked daemon OIDC token state across reloads, prioritized active session transcript + queue ahead of deferred Tier 2 / Limits & Spend / collab / preview prefetches, deduplicated `<KeepAlive>` initial activation, and switched `electAutoCollabHub` to early-exit racing.
+
+### Security
+
+- **federation, oidc**: Closed unpinned OIDC request paths in `run_single_peer_sse_relay`, `send_authed_infra_post`, `api_probe_infra`, and `fetch_remote_infra_telemetry_for_spec` (enforcing URL validation, `Policy::none()`, `no_proxy()`, and `PinnedResolver` fail-closed checks), and fixed Tailscale dual-stack IPv6 MagicDNS (`fd7a:115c:a1e0::/48`) to pin verified mesh IPv4 addresses cleanly.
+
+### Fixes
+
+- **ui, resiliency**: Armed `serverUrl`/`authToken` watchers only after IndexedDB/sync hydration, made `inFlightRefreshAll` URL-tagged and abortable, switched Tier 1 refresh to `Promise.allSettled` with federated peer grace and sticky session selection, fixed SSE → `live_http_poll` fallback (preserving `sseConsecutiveFailures` across `notifyDaemonReachable` and tightening silent blackhole detection to 28s), kept `authToken` rotation in-place without killing SSE or demoting outbox entries, matched outbox prompts by logical machine across LAN ↔ Tailscale failover, replaced false-empty transcript errors with honest Retry UI, restricted `primaryAccountSessionExpired` to live daemon profile responses, serialized LWW-safe Cloud Sync with tombstones, deduplicated `agentsNeedingInput` badges, and fixed native Android Tauri chat gating in `WorkView.vue`.
+
 ## [v0.3.9] - 2026-12-18
 
 ### Performance

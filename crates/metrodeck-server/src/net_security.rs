@@ -243,6 +243,8 @@ pub fn build_lan_http_client(
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
+        .connect_timeout(Duration::from_secs(2))
+        .no_proxy()
         .redirect(Policy::none())
         .dns_resolver(Arc::new(SsrfBlockingResolver::allow_lan()));
     if tls_skip_verify {
