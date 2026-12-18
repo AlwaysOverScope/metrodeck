@@ -1314,12 +1314,15 @@ impl IntegrationManager {
                         crate::infra_registry::shell_single_quote(&wsl_profile)?,
                         quoted_cmd.join(" "),
                     );
-                    let mut c = CommandBuilder::new("wsl.exe");
+                    let wsl_bin = crate::interop::resolve_wsl_exe()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "wsl.exe".to_string());
+                    let mut c = CommandBuilder::new(wsl_bin);
                     if let Some(d) = wsl_distro {
                         c.arg("-d");
                         c.arg(d);
                     }
-                    c.arg("--");
+                    c.arg("--exec");
                     c.arg("sh");
                     c.arg("-lc");
                     c.arg(full_script);

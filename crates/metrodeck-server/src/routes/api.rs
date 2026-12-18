@@ -4028,7 +4028,7 @@ pub async fn get_usage_summary(
     let summary = if q.is_local_only() {
         local
     } else {
-        crate::peer_federation::federated_merge_usage_summary(&state, local).await
+        crate::peer_federation::federated_merge_usage_summary(&state, local, false).await
     };
     Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
 }
@@ -4043,7 +4043,7 @@ pub async fn refresh_usage_summary(
     let summary = if q.is_local_only() {
         local
     } else {
-        crate::peer_federation::federated_merge_usage_summary(&state, local).await
+        crate::peer_federation::federated_merge_usage_summary(&state, local, true).await
     };
     Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
 }
