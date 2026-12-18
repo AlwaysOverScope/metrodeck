@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.3.8] - 2026-12-18
+
+### Fixes
+
+- **terminals, federation**: Routed remote machine terminals (`POST/GET/DELETE /api/v1/terminals` and `/api/v1/terminals/{id}/ws`) directly through the authenticated peer `metrodeck-daemon` over bidirectional WebSocket PTY relay instead of falling back to local `ssh <ip>` (which failed with `SSH permission denied` when no SSH keys were configured on Windows).
+- **usage, federation**: Fixed Limits & Spend disappearing intermittently for minutes by switching expired live quota refreshes to background stale-while-revalidate (preventing slow `agy usage --json` / cloud quota probes from timing out peer federation), re-probing immediately when cached reset windows pass instead of waiting for TTL expiry, adding a 10-minute last-known peer usage grace cache in `peer_federation`, and reconciling transient empty/degraded polls in the UI store.
+
 ## [v0.3.7] - 2026-12-17
 
 ### Fixes
