@@ -4,7 +4,8 @@
 
 ### Fixes
 
-- **windows, wsl**: Switched all Windows → WSL `wsl.exe` invocations (CLI & auth probing, ACP sessions, tmux sessions, headless runs, OAuth fallback login, and MCP/Git bridges) from `--` to `--exec` so `wsl.exe` no longer passes arguments through an intermediate shell that stripped `$HOME`/`$@` variables and caused WSL CLIs to report `"Not in WSL"`, and added `~/.gemini/antigravity-cli/bin`, `~/bin`, and `~/.local/share/pnpm` to the WSL PATH bootstrap.
+- **windows, wsl**: Switched all Windows → WSL `wsl.exe` invocations (CLI & auth probing, ACP sessions, tmux sessions, headless runs, OAuth fallback login, and MCP/Git bridges) from `--` to `--exec` so `wsl.exe` no longer passes arguments through an intermediate shell that stripped `$HOME`/`$@` variables and caused WSL CLIs to report `"Not in WSL"`, and added `~/.gemini/antigravity-cli/bin`, `~/bin`, and `~/.local/share/pnpm` to the WSL PATH bootstrap (#238).
+- **usage, federation**: Fixed remote host Limits & Spend visibility in both the project sidebar and full Limits & Spend view (matching peer-prefixed integration IDs, forwarding refreshes to peers, and merging remote API spend segments), and collapsed identical provider + account rows across machines using normalized account labels while keeping the freshest/richest quota windows (#238).
 
 ## [v0.3.6] - 2026-12-17
 
