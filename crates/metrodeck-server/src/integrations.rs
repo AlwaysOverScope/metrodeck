@@ -2210,6 +2210,40 @@ impl IntegrationManager {
         }))
     }
 
+    pub fn resolve_local_exec_env_for_target(
+        &self,
+        runtime: &AgentRuntime,
+        requested_integration_id: Option<&str>,
+        execution_target: metrodeck_protocol::SessionExecutionTarget,
+    ) -> Result<(String, BTreeMap<String, String>), String> {
+        match self.resolve_local_exec_env(runtime, requested_integration_id) {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                let explicit_id = requested_integration_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if explicit_id.is_none()
+                    && crate::interop::has_host_cli_auth_for_target(runtime, execution_target)
+                {
+                    let mut env = BTreeMap::new();
+                    if crate::privacy::provider_telemetry_disabled() {
+                        env.extend(crate::privacy::provider_telemetry_opt_out_env(runtime));
+                    }
+                    let provider_name = match runtime {
+                        AgentRuntime::Claude => "anthropic",
+                        AgentRuntime::Agy => "gemini",
+                        AgentRuntime::Codex => "openai",
+                        AgentRuntime::Custom(c) => c.as_str(),
+                    };
+                    env.insert("METRODECK_PROVIDER".into(), provider_name.to_string());
+                    Ok(("host-native".into(), env))
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     pub fn resolve_local_exec_env(
         &self,
         runtime: &AgentRuntime,

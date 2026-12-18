@@ -220,6 +220,15 @@ pub struct HostEnvironmentCapabilities {
     /// Detected WSL CLI binary paths (`claude`, `agy`, `codex`, `git`) inside the default WSL distro.
     #[serde(default)]
     pub wsl_clis: BTreeMap<String, Option<String>>,
+    /// Whether native Windows host CLI login credentials exist (`claude`, `agy`, `codex`).
+    #[serde(default)]
+    pub windows_cli_auth: BTreeMap<String, bool>,
+    /// Whether native WSL host CLI login credentials exist (`claude`, `agy`, `codex`).
+    #[serde(default)]
+    pub wsl_cli_auth: BTreeMap<String, bool>,
+    /// Whether native host CLI login credentials exist on the daemon's own OS (`claude`, `agy`, `codex`).
+    #[serde(default)]
+    pub local_cli_auth: BTreeMap<String, bool>,
     pub wsl_available: bool,
     #[serde(default)]
     pub wsl_distros: Vec<String>,

@@ -1172,6 +1172,7 @@ fn merge_remote_managed_infras_locked(
             }
         }
     }
+    let _ = crate::infra_registry::consolidate_duplicate_managed_infras(state);
     merged_infras
 }
 

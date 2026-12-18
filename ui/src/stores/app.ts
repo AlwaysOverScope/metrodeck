@@ -884,10 +884,22 @@ export const useAppStore = defineStore('app', () => {
     const clean = url.trim().replace(/\/+$/, '');
     if (!infraId || !clean) return;
     const prev = infraLiveEndpoints.value[infraId];
+    const inferredKind = inferEndpointKindFromUrl(clean);
+    // Trust URL-derived LAN / Tailscale / localhost classification over any stale kind string
+    // so e.g. a 192.168.x.x LAN route never displays as "tailscale".
     const resolvedKind: InfraEndpointKind =
-      kind === 'tailscale' || kind === 'netbird' || kind === 'lan' || kind === 'public' || kind === 'localhost'
-        ? kind
-        : inferEndpointKindFromUrl(clean);
+      inferredKind === 'tailscale' ||
+      inferredKind === 'netbird' ||
+      inferredKind === 'lan' ||
+      inferredKind === 'localhost'
+        ? inferredKind
+        : kind === 'tailscale' ||
+            kind === 'netbird' ||
+            kind === 'lan' ||
+            kind === 'public' ||
+            kind === 'localhost'
+          ? kind
+          : inferredKind;
     infraLiveEndpoints.value = {
       ...infraLiveEndpoints.value,
       [infraId]: {
@@ -7626,7 +7638,13 @@ export const useAppStore = defineStore('app', () => {
             }
           });
         });
-        const name = matchedPrev?.name || prevHost.split('.')[0] || 'remote-host';
+        const isPrevIpLiteral =
+          /^\d{1,3}(?:\.\d{1,3}){3}$/.test(prevHost) ||
+          (prevHost.includes(':') && /^[0-9a-f:[\]]+$/i.test(prevHost));
+        const name =
+          matchedPrev?.name ||
+          (isPrevIpLiteral ? prevHost : prevHost.split('.')[0]) ||
+          'remote-host';
         const authMode = matchedPrev?.auth_mode ?? (prevAuthToken ? 'oidc' : 'disabled');
         await connectInfra({
           name,

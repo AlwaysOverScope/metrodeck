@@ -1479,10 +1479,11 @@ const remoteManagedInfras = computed(() => {
     const filtered = hasUniqueHosts
       ? app.managedInfras.filter((i) => i.id !== 'local-pc')
       : app.managedInfras;
-    return dedupeManagedInfrasByHost(filtered);
+    return dedupeManagedInfrasByHost(filtered, app.infraLiveEndpoints);
   }
   return dedupeManagedInfrasByHost(
-    app.managedInfras.filter((i) => !isSelfDesktopMachineInfra(i, app.localInfra))
+    app.managedInfras.filter((i) => !isSelfDesktopMachineInfra(i, app.localInfra)),
+    app.infraLiveEndpoints
   );
 });
 
