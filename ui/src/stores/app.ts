@@ -1559,7 +1559,8 @@ export const useAppStore = defineStore('app', () => {
               (payloadObj.activity as AgentActivityInfo | null | undefined) ?? null
             );
           }
-          needsFullRefresh = true;
+          // Only trigger a full refresh if this agent wasn't already in local state
+          if (!ag) needsFullRefresh = true;
           continue;
         }
         if (
@@ -1611,8 +1612,8 @@ export const useAppStore = defineStore('app', () => {
               : typeof payload.agent?.name === 'string'
                 ? payload.agent.name
                 : null;
+          const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
           if (nextName) {
-            const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
             if (ag) ag.name = nextName;
             const ct = clawtreeSessions.value.find(
               (c) => c.entity_id === ev.entity_id || c.name === ag?.clawtree_session
@@ -1621,7 +1622,7 @@ export const useAppStore = defineStore('app', () => {
             const ent = entities.value.find((e) => e.id === ev.entity_id);
             if (ent) ent.name = nextName;
           }
-          needsFullRefresh = true;
+          if (!ag) needsFullRefresh = true;
           continue;
         }
         if (
@@ -1635,7 +1636,7 @@ export const useAppStore = defineStore('app', () => {
           if (ag && 'goal' in payload) {
             ag.active_goal = payload.goal ?? null;
           }
-          needsFullRefresh = true;
+          if (!ag) needsFullRefresh = true;
           continue;
         }
         if (
@@ -2339,6 +2340,17 @@ export const useAppStore = defineStore('app', () => {
         if (Array.isArray(offlineSnap.integrations)) {
           integrations.value = offlineSnap.integrations as ProviderIntegration[];
         }
+        if (offlineSnap.agentQueues && typeof offlineSnap.agentQueues === 'object') {
+          const hydratedQueues: Record<string, QueuedPromptItem[]> = {};
+          for (const [aid, items] of Object.entries(offlineSnap.agentQueues)) {
+            if (Array.isArray(items) && items.length > 0) {
+              hydratedQueues[aid] = items as QueuedPromptItem[];
+            }
+          }
+          if (Object.keys(hydratedQueues).length > 0) {
+            agentQueues.value = hydratedQueues;
+          }
+        }
       }
 
       // Restore valid device session access token if active for current serverUrl
@@ -2701,6 +2713,7 @@ export const useAppStore = defineStore('app', () => {
       hosts: hosts.value,
       localInfra: localInfra.value,
       integrations: integrations.value,
+      agentQueues: agentQueues.value,
     });
   }
 
@@ -2713,255 +2726,282 @@ export const useAppStore = defineStore('app', () => {
   }
 
   let refreshEpoch = 0;
+  let inFlightRefreshAll: Promise<boolean> | null = null;
+  let inFlightSecondaryRefresh: Promise<void> | null = null;
+
+  async function refreshSecondaryState(
+    myEpoch: number,
+    managedInfraList: ManagedInfraSpec[],
+    cachedCloudBundle: SetupSyncBundle | null
+  ): Promise<void> {
+    if (inFlightSecondaryRefresh) return inFlightSecondaryRefresh;
+    const run = (async () => {
+      try {
+        const [
+          taskList,
+          entList,
+          infraList,
+          toolList,
+          permList,
+          hostList,
+          notifList,
+          intRes,
+          mcpRes,
+          localInfraRes,
+          storageRes,
+          extRes,
+          acctRes,
+          secRes,
+        ] = await Promise.all([
+          api.listTasks().catch(() => null),
+          api.listEntities().catch(() => null),
+          api.listInfra().catch(() => null),
+          api.listTools().catch(() => null),
+          api.listPermissions().catch(() => null),
+          api.listHosts().catch(() => null),
+          api.listNotifications().catch(() => null),
+          api.listIntegrations().catch(() => null),
+          api.listMcpIntegrations().catch(() => null),
+          api.getLocalInfra().catch(() => null),
+          api.getStorageStatus().catch(() => null),
+          api.listExtensions().catch(() => null),
+          api.getAccountProfile().catch(() => null),
+          api.listProjectSecrets().catch(() => null),
+        ]);
+
+        if (myEpoch !== refreshEpoch) return;
+
+        const daemonCloudSynced = Boolean(
+          storageRes?.config?.backend &&
+            storageRes.config.backend !== 'local' &&
+            storageRes.config.last_sync_at
+        );
+        if (taskList) {
+          tasks.value = cachedCloudBundle
+            ? mergeDaemonAndCloudTasks(
+                taskList,
+                cachedCloudBundle.tasks ?? [],
+                cachedCloudBundle.tombstones,
+                daemonCloudSynced
+              )
+            : taskList;
+        }
+        if (entList) entities.value = entList;
+        if (infraList) infraNodes.value = infraList;
+        if (toolList) tools.value = toolList;
+        if (permList) permissions.value = permList;
+        if (hostList) hosts.value = hostList;
+        if (notifList) notifications.value = notifList;
+        if (intRes) {
+          integrations.value = intRes.integrations ?? [];
+          if (Array.isArray(intRes.peer_integrations)) {
+            const peerMap: Record<string, ProviderIntegration[]> = {
+              ...peerIntegrationsByInfra.value,
+            };
+            for (const bucket of intRes.peer_integrations) {
+              if (bucket?.infra_id) {
+                peerMap[bucket.infra_id] = bucket.integrations ?? [];
+              }
+            }
+            peerIntegrationsByInfra.value = peerMap;
+          }
+          const loginMap: Record<string, ProviderLoginSession> = {};
+          for (const l of intRes.active_logins ?? []) {
+            loginMap[l.integration_id] = l;
+          }
+          activeLogins.value = loginMap;
+        }
+        if (mcpRes) mcpIntegrations.value = mcpRes.mcps ?? [];
+        if (localInfraRes) localInfra.value = localInfraRes;
+        if (storageRes) storageStatus.value = storageRes;
+        if (extRes) {
+          extensions.value = extRes.installed;
+          extensionCatalog.value = extRes.catalog;
+          if (extRes.daemon_supported_apis && extRes.daemon_supported_apis.length > 0) {
+            daemonSupportedApis.value = extRes.daemon_supported_apis;
+          }
+        }
+        void refreshBrowserTabs();
+        if (acctRes) {
+          const cachedDevices = loadCachedDriveBundle()?.profile?.devices ?? [];
+          const mergedDevices = mergeSyncedDevicesList(acctRes.profile?.devices, cachedDevices);
+          accountProfileRes.value = {
+            ...acctRes,
+            profile: {
+              ...acctRes.profile,
+              devices: mergedDevices,
+            },
+          };
+          applySyncedPreferencesIfNewer(acctRes.profile);
+        }
+        if (secRes) {
+          projectSecrets.value = secRes.secrets;
+          externalSecretClis.value = secRes.external_clis;
+          e2eeVaultPresent.value = secRes.e2ee_vault_backup_present;
+        }
+
+        scheduleOfflineSnapshotSave();
+
+        if (cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
+          void ensureCloudAccountLinkedToDaemon()
+            .then(() => {
+              if (!daemonClientOnly.value && !isAndroidNativeApp()) {
+                return ensureLocalMachinePublishedToCloud();
+              }
+            })
+            .catch(() => null);
+        }
+        if (
+          isTauriRuntime() &&
+          isLocalhostUrl(settings.serverUrl) &&
+          !settings.simulatedOffline
+        ) {
+          const cloudBundleInfras =
+            lastPulledCloudBundle?.managed_infras ??
+            cachedCloudBundle?.managed_infras ??
+            loadCachedDriveBundle()?.managed_infras ??
+            [];
+          void syncRemoteInfrasToLocalCore(
+            managedInfraList,
+            cloudBundleInfras,
+            pendingMigratedRemoteUrl
+          ).catch(() => null);
+        }
+      } finally {
+        inFlightSecondaryRefresh = null;
+      }
+    })();
+    inFlightSecondaryRefresh = run;
+    return run;
+  }
 
   async function refreshAll(silent = false): Promise<boolean> {
     if (settings.simulatedOffline) return false;
     if (!isTauriRuntime() && isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
       return false;
     }
+    // Coalesce overlapping refreshes instead of spawning duplicate 20-request storms.
+    if (inFlightRefreshAll) {
+      return inFlightRefreshAll;
+    }
     const myEpoch = ++refreshEpoch;
     if (!silent) loading.value = true;
     lastRefreshError.value = null;
 
-    try {
-      const [
-        ov,
-        projList,
-        taskList,
-        agentList,
-        entList,
-        apprList,
-        infraList,
-        toolList,
-        permList,
-        hostList,
-        ctList,
-        notifList,
-        intRes,
-        mcpRes,
-        usageRes,
-        managedInfraRes,
-        localInfraRes,
-        storageRes,
-        extRes,
-        acctRes,
-      ] = await Promise.all([
-        api.overview(),
-        api.listProjects(),
-        api.listTasks(),
-        api.listAgents(),
-        api.listEntities(),
-        api.listApprovals(false),
-        api.listInfra(),
-        api.listTools(),
-        api.listPermissions(),
-        api.listHosts(),
-        api.listClawtreeSessions(),
-        api.listNotifications(),
-        api.listIntegrations().catch(() => ({
-          integrations: [] as ProviderIntegration[],
-          active_logins: [] as ProviderLoginSession[],
-          isolated_from_host_user: true,
-          peer_integrations: [] as Array<{
-            infra_id: string;
-            infra_name: string;
-            integrations: ProviderIntegration[];
-          }>,
-        })),
-        api.listMcpIntegrations().catch(() => ({ mcps: [] as McpServerIntegration[] })),
-        api.getUsageSummary().catch(() => null),
-        api.listManagedInfrasDetailed().catch(() => ({
-          infras: [] as ManagedInfraSpec[],
-          resolved_endpoints: {} as Record<
-            string,
-            { url: string; kind: InfraEndpointKind; online: boolean }
-          >,
-        })),
-        api.getLocalInfra().catch(() => null),
-        api.getStorageStatus().catch(() => null),
-        api.listExtensions().catch(() => null),
-        api.getAccountProfile().catch(() => null),
-      ]);
+    const run = (async (): Promise<boolean> => {
+      try {
+        // Tier 1 (critical shell): 6 fast requests that fit inside HTTP/1.1 connection slots so
+        // projects, sessions, approvals, and machines render immediately without waiting on slow
+        // secondary endpoints (`local-infra`, `usage/summary`, `account/profile`, `secrets`).
+        const [ov, projList, agentList, apprList, ctList, managedInfraRes] = await Promise.all([
+          api.overview(),
+          api.listProjects(),
+          api.listAgents(),
+          api.listApprovals(false),
+          api.listClawtreeSessions(),
+          api.listManagedInfrasDetailed().catch(() => ({
+            infras: [] as ManagedInfraSpec[],
+            resolved_endpoints: {} as Record<
+              string,
+              { url: string; kind: InfraEndpointKind; online: boolean }
+            >,
+          })),
+        ]);
 
-      // Discard stale refresh responses superseded by a newer refresh or direct mutation
-      if (myEpoch !== refreshEpoch) {
-        return true;
-      }
-
-      const nowMs = Date.now();
-      const mergedAgents = preserveLivePromptOnAgents(
-        agentList,
-        livePromptSightedAtByAgent,
-        nowMs
-      );
-      const mergedCt = preserveLivePromptOnClawtree(
-        ctList,
-        livePromptSightedAtByAgent,
-        nowMs
-      );
-      const mergedApprovals = reconcileApprovalsWithTerminalCache(
-        apprList,
-        terminalApprovalsCache,
-        nowMs
-      );
-
-      overview.value = ov;
-      const cachedCloudBundle = isClientCloudNotesActive.value ? loadCachedDriveBundle() : null;
-      const daemonCloudSynced = Boolean(
-        storageRes?.config?.backend &&
-          storageRes.config.backend !== 'local' &&
-          storageRes.config.last_sync_at
-      );
-      const effectiveProjects = cachedCloudBundle
-        ? mergeDaemonAndCloudProjects(
-            projList,
-            cachedCloudBundle.projects ?? [],
-            cachedCloudBundle.tombstones,
-            daemonCloudSynced
-          )
-        : projList;
-      projects.value = effectiveProjects;
-      // If the active project was an optimistic offline creation that has now synced to the daemon,
-      // seamlessly hand off activeProjectId to the canonical server project ID so it stays open.
-      if (
-        settings.activeProjectId &&
-        pendingOfflineProjectCreations.has(settings.activeProjectId)
-      ) {
-        const expectedName = pendingOfflineProjectCreations.get(settings.activeProjectId)!;
-        const syncedMatch = effectiveProjects.find((p) => p.name === expectedName);
-        if (syncedMatch) {
-          pendingOfflineProjectCreations.delete(settings.activeProjectId);
-          setActiveProject(syncedMatch.id);
+        // Discard stale refresh responses superseded by a newer refresh or direct mutation
+        if (myEpoch !== refreshEpoch) {
+          return true;
         }
-      }
-      tasks.value = cachedCloudBundle
-        ? mergeDaemonAndCloudTasks(
-            taskList,
-            cachedCloudBundle.tasks ?? [],
-            cachedCloudBundle.tombstones,
-            daemonCloudSynced
-          )
-        : taskList;
-      agents.value = mergedAgents;
-      entities.value = entList;
-      approvals.value = mergedApprovals;
-      infraNodes.value = infraList;
-      tools.value = toolList;
-      permissions.value = permList;
-      hosts.value = hostList;
-      clawtreeSessions.value = mergedCt;
-      notifications.value = notifList;
-      integrations.value = intRes.integrations ?? [];
-      if (Array.isArray(intRes.peer_integrations)) {
-        const peerMap: Record<string, ProviderIntegration[]> = { ...peerIntegrationsByInfra.value };
-        for (const bucket of intRes.peer_integrations) {
-          if (bucket?.infra_id) {
-            peerMap[bucket.infra_id] = bucket.integrations ?? [];
+
+        const nowMs = Date.now();
+        const mergedAgents = preserveLivePromptOnAgents(
+          agentList,
+          livePromptSightedAtByAgent,
+          nowMs
+        );
+        const mergedCt = preserveLivePromptOnClawtree(
+          ctList,
+          livePromptSightedAtByAgent,
+          nowMs
+        );
+        const mergedApprovals = reconcileApprovalsWithTerminalCache(
+          apprList,
+          terminalApprovalsCache,
+          nowMs
+        );
+
+        overview.value = ov;
+        const cachedCloudBundle = isClientCloudNotesActive.value ? loadCachedDriveBundle() : null;
+        const daemonCloudSynced = Boolean(
+          storageStatus.value?.config?.backend &&
+            storageStatus.value.config.backend !== 'local' &&
+            storageStatus.value.config.last_sync_at
+        );
+        const effectiveProjects = cachedCloudBundle
+          ? mergeDaemonAndCloudProjects(
+              projList,
+              cachedCloudBundle.projects ?? [],
+              cachedCloudBundle.tombstones,
+              daemonCloudSynced
+            )
+          : projList;
+        projects.value = effectiveProjects;
+        // If the active project was an optimistic offline creation that has now synced to the daemon,
+        // seamlessly hand off activeProjectId to the canonical server project ID so it stays open.
+        if (
+          settings.activeProjectId &&
+          pendingOfflineProjectCreations.has(settings.activeProjectId)
+        ) {
+          const expectedName = pendingOfflineProjectCreations.get(settings.activeProjectId)!;
+          const syncedMatch = effectiveProjects.find((p) => p.name === expectedName);
+          if (syncedMatch) {
+            pendingOfflineProjectCreations.delete(settings.activeProjectId);
+            setActiveProject(syncedMatch.id);
           }
         }
-        peerIntegrationsByInfra.value = peerMap;
-      }
-      mcpIntegrations.value = mcpRes.mcps ?? [];
-      const loginMap: Record<string, ProviderLoginSession> = {};
-      for (const l of intRes.active_logins ?? []) {
-        loginMap[l.integration_id] = l;
-      }
-      activeLogins.value = loginMap;
-      const managedInfraList = managedInfraRes.infras;
-      if (managedInfraRes.resolved_endpoints) {
-        for (const [infId, ep] of Object.entries(managedInfraRes.resolved_endpoints)) {
-          if (ep?.url) {
-            recordDaemonActiveEndpoint(infId, ep.url, ep.kind, ep.online);
-          }
-        }
-      }
-      managedInfras.value = managedInfraList.map((inf) =>
-        isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
-      );
-      if (usageRes) {
-        applyUsageSummary(usageRes);
-      }
-      if (localInfraRes) {
-        localInfra.value = localInfraRes;
-      }
-      if (storageRes) {
-        storageStatus.value = storageRes;
-      }
-      if (extRes) {
-        extensions.value = extRes.installed;
-        extensionCatalog.value = extRes.catalog;
-        if (extRes.daemon_supported_apis && extRes.daemon_supported_apis.length > 0) {
-          daemonSupportedApis.value = extRes.daemon_supported_apis;
-        }
-      }
-      void refreshBrowserTabs();
-      if (acctRes) {
-        const cachedDevices = loadCachedDriveBundle()?.profile?.devices ?? [];
-        const mergedDevices = mergeSyncedDevicesList(acctRes.profile?.devices, cachedDevices);
-        accountProfileRes.value = {
-          ...acctRes,
-          profile: {
-            ...acctRes.profile,
-            devices: mergedDevices,
-          },
-        };
-        applySyncedPreferencesIfNewer(acctRes.profile);
-      }
-      const secRes = await api.listProjectSecrets().catch(() => null);
-      if (secRes) {
-        projectSecrets.value = secRes.secrets;
-        externalSecretClis.value = secRes.external_clis;
-        e2eeVaultPresent.value = secRes.e2ee_vault_backup_present;
-      }
+        agents.value = mergedAgents;
+        approvals.value = mergedApprovals;
+        clawtreeSessions.value = mergedCt;
 
-      if (ov.latest_seq > lastSeenSeq.value) {
-        lastSeenSeq.value = ov.latest_seq;
-      }
-      // Persist durable offline workspace snapshot so underground cold-starts are instant and
-      // preserve exact VM/machine grouping (hosts, localInfra, connectedInfraId, serverUrl)
-      persistWorkspaceOfflineSnapshotNow();
-      // Quietly upgrade Google OIDC JWT to a 30-day rotating device session on remote daemons
-      if (!isLocalhostUrl(settings.serverUrl) && settings.authToken?.startsWith('eyJ')) {
-        void maybeEnrollDeviceSession(settings.serverUrl, settings.authToken).catch(() => null);
-      }
-      // Self-heal: if HTTP refresh succeeded, wake syncEngine out of any backoff/reconnecting state
-      syncEngine.notifyDaemonReachable();
-      // Auto-link an existing browser Google cloud session to the local daemon (enabling OIDC peer
-      // hosting + unique `host-<machine_id>`) and auto-publish our machine to Google Drive once if
-      // missing or stale so other Mac/PC devices immediately see us in Direct Machines & Collab!
-      // Client-only cores (Android embedded core) never publish themselves as compute hosts.
-      if (cloudSession.value && isLocalhostUrl(settings.serverUrl) && !settings.simulatedOffline) {
-        void ensureCloudAccountLinkedToDaemon()
-          .then(() => {
-            if (!daemonClientOnly.value && !isAndroidNativeApp()) {
-              return ensureLocalMachinePublishedToCloud();
+        const managedInfraList = managedInfraRes.infras;
+        if (managedInfraRes.resolved_endpoints) {
+          for (const [infId, ep] of Object.entries(managedInfraRes.resolved_endpoints)) {
+            if (ep?.url) {
+              recordDaemonActiveEndpoint(infId, ep.url, ep.kind, ep.online);
             }
-          })
-          .catch(() => null);
+          }
+        }
+        managedInfras.value = managedInfraList.map((inf) =>
+          isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
+        );
+
+        if (ov.latest_seq > lastSeenSeq.value) {
+          lastSeenSeq.value = ov.latest_seq;
+        }
+        // Persist durable offline workspace snapshot so underground cold-starts are instant and
+        // preserve exact VM/machine grouping (hosts, localInfra, connectedInfraId, serverUrl)
+        persistWorkspaceOfflineSnapshotNow();
+        // Quietly upgrade Google OIDC JWT to a 30-day rotating device session on remote daemons
+        if (!isLocalhostUrl(settings.serverUrl) && settings.authToken?.startsWith('eyJ')) {
+          void maybeEnrollDeviceSession(settings.serverUrl, settings.authToken).catch(() => null);
+        }
+        // Self-heal: if HTTP refresh succeeded, wake syncEngine out of any backoff/reconnecting state
+        syncEngine.notifyDaemonReachable();
+
+        // Tier 2 (non-blocking background hydration of tasks, integrations, local-infra, etc.)
+        void refreshSecondaryState(myEpoch, managedInfraList, cachedCloudBundle);
+        return true;
+      } catch (err) {
+        lastRefreshError.value = err instanceof Error ? err.message : String(err);
+        return false;
+      } finally {
+        loading.value = false;
+        inFlightRefreshAll = null;
       }
-      if (
-        isTauriRuntime() &&
-        isLocalhostUrl(settings.serverUrl) &&
-        !settings.simulatedOffline
-      ) {
-        const cloudBundleInfras =
-          lastPulledCloudBundle?.managed_infras ??
-          cachedCloudBundle?.managed_infras ??
-          loadCachedDriveBundle()?.managed_infras ??
-          [];
-        void syncRemoteInfrasToLocalCore(
-          managedInfraList,
-          cloudBundleInfras,
-          pendingMigratedRemoteUrl
-        ).catch(() => null);
-      }
-      return true;
-    } catch (err) {
-      lastRefreshError.value = err instanceof Error ? err.message : String(err);
-      return false;
-    } finally {
-      loading.value = false;
-    }
+    })();
+
+    inFlightRefreshAll = run;
+    return run;
   }
 
   async function syncNow(): Promise<boolean> {
@@ -3559,6 +3599,8 @@ export const useAppStore = defineStore('app', () => {
   let lastKnownCloudRevision: string | null = null;
   let lastPulledCloudBundle: SetupSyncBundle | null = null;
   let cloudAccountAutoLinkedKey: string | null = null;
+  let lastLinkedDaemonIdToken: string | null = null;
+  let lastLinkedDaemonIdTokenExpMs = 0;
   let cloudMachinePublishCooldownUntil = 0;
   let cloudPeerPollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -3574,6 +3616,11 @@ export const useAppStore = defineStore('app', () => {
         return;
       }
       void checkCloudProviderForUpdates(false).catch(() => false);
+      // Keep the local daemon's OIDC id_token fresh before 60-minute expiry so Homelab
+      // peer federation never starts returning 401 and dropping sessions mid-usage.
+      if (isLocalhostUrl(settings.serverUrl)) {
+        void ensureCloudAccountLinkedToDaemon(false).catch(() => false);
+      }
     }, 45_000);
   }
 
@@ -3584,7 +3631,18 @@ export const useAppStore = defineStore('app', () => {
     }
     const emailNorm = session.email.trim().toLowerCase();
     const linkKey = `${settings.serverUrl}|${emailNorm}`;
-    if (!force && cloudAccountAutoLinkedKey === linkKey) return true;
+    const currentIdExp = session.idToken ? getJwtExpMs(session.idToken) : null;
+    const tokenExpiringSoon =
+      !session.idToken ||
+      (currentIdExp !== null && currentIdExp <= Date.now() + 5 * 60_000) ||
+      (lastLinkedDaemonIdTokenExpMs > 0 && lastLinkedDaemonIdTokenExpMs <= Date.now() + 5 * 60_000);
+    const tokenChanged = Boolean(
+      session.idToken && lastLinkedDaemonIdToken && session.idToken !== lastLinkedDaemonIdToken
+    );
+
+    if (!force && cloudAccountAutoLinkedKey === linkKey && !tokenExpiringSoon && !tokenChanged) {
+      return true;
+    }
 
     const linked = accountProfileRes.value?.profile?.linked_accounts ?? [];
     const alreadyLinked = linked.some(
@@ -3594,15 +3652,15 @@ export const useAppStore = defineStore('app', () => {
         (a.email?.trim().toLowerCase() === emailNorm || a.is_primary)
     );
     const localOidcReady = Boolean(localInfra.value?.account_oidc_available);
-    if (!force && alreadyLinked && localOidcReady) {
+    if (!force && alreadyLinked && localOidcReady && !tokenExpiringSoon && !tokenChanged && lastLinkedDaemonIdToken) {
       cloudAccountAutoLinkedKey = linkKey;
       return true;
     }
 
     // Refresh expired/missing OIDC id_token before pushing to the local daemon Vault so peer
-    // collab brokering immediately has a valid JWT without waiting for a separate refresh cycle.
+    // federation & collab brokering immediately have a valid JWT without waiting for a 401 cycle.
     const idExp = session.idToken ? getJwtExpMs(session.idToken) : null;
-    if (session.refreshToken && (!session.idToken || (idExp !== null && idExp <= Date.now() + 60_000))) {
+    if (session.refreshToken && (!session.idToken || (idExp !== null && idExp <= Date.now() + 5 * 60_000))) {
       const refreshed = await getFreshCloudSession(false).catch(() => null);
       if (refreshed?.email) {
         cloudSession.value = refreshed;
@@ -3621,6 +3679,10 @@ export const useAppStore = defineStore('app', () => {
         id_token: session.idToken ?? null,
         make_primary: true,
       });
+      lastLinkedDaemonIdToken = session.idToken ?? null;
+      lastLinkedDaemonIdTokenExpMs = session.idToken
+        ? (getJwtExpMs(session.idToken) ?? Date.now() + 50 * 60_000)
+        : 0;
       await Promise.all([
         refreshLocalInfra(),
         api
@@ -3948,7 +4010,41 @@ export const useAppStore = defineStore('app', () => {
       ...agentQueues.value,
       [agentId]: filtered,
     };
+    scheduleOfflineSnapshotSave();
     return true;
+  }
+
+  const inFlightQueueLoads = new Map<string, Promise<QueuedPromptItem[] | null>>();
+
+  /**
+   * Lightweight queue fetch (`GET /api/v1/agents/{id}/queue`) that returns in ~15ms instead of
+   * waiting behind full remote `/transcript` parsing after a client reload or session switch.
+   */
+  async function loadAgentQueue(agentId: string): Promise<QueuedPromptItem[] | null> {
+    if (!agentId || settings.simulatedOffline) return null;
+    if (!isTauriRuntime() && isAndroidNativeApp() && isLocalhostUrl(settings.serverUrl)) {
+      return null;
+    }
+    const existing = inFlightQueueLoads.get(agentId);
+    if (existing) return existing;
+    const startSeq = getQueueMutationSeq(agentId);
+    const run = api
+      .listAgentQueue(agentId)
+      .then((res) => {
+        const items = Array.isArray(res.items) ? res.items : [];
+        if (getQueueMutationSeq(agentId) === startSeq) {
+          setAgentQueue(agentId, items);
+        }
+        return items;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (inFlightQueueLoads.get(agentId) === run) {
+          inFlightQueueLoads.delete(agentId);
+        }
+      });
+    inFlightQueueLoads.set(agentId, run);
+    return run;
   }
 
   function queuedCountForAgent(entityId?: string | null): number {
@@ -8164,6 +8260,7 @@ export const useAppStore = defineStore('app', () => {
     projectGitPush,
     switchProjectGitAccount,
     loadUsage,
+    loadAgentQueue,
     refreshUsage,
     recordUsage,
     updateUsageConfig,
