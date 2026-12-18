@@ -3084,7 +3084,10 @@ async fn list_project_vms_links_managed_infras_via_bindings_and_lock_ai_host_res
     assert_eq!(find_vm("infra_res_id").unwrap()["relation"], "linked_resource");
     assert_eq!(find_vm("infra_res_name").unwrap()["relation"], "linked_resource");
     assert_eq!(find_vm("infra_other").unwrap()["relation"], "registered_host");
-    assert_eq!(find_vm("infra_other").unwrap()["ssh_target"], "10.0.0.14");
+    assert!(
+        find_vm("infra_other").unwrap()["ssh_target"].is_null(),
+        "managed infra without explicit metadata.ssh_target should not fabricate a bare username-less SSH target from its daemon endpoint"
+    );
     assert_eq!(find_vm("infra_def").unwrap()["ssh_target"], "ops@10.0.0.10");
     assert!(
         find_vm("local-pc").is_none(),

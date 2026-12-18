@@ -22,6 +22,7 @@ import {
   mergeSyncedManagedInfrasList,
   needsCloudMachinePublish,
 } from '@/utils/cloudPeerMerge';
+import { reconcileUsageSummary } from '@/utils/usageLimits';
 import type {
   AccountProfileResponse,
   ActivateBranchRequest,
@@ -602,6 +603,38 @@ export const useAppStore = defineStore('app', () => {
   const mcpIntegrations = ref<McpServerIntegration[]>([]);
   const activeLogins = ref<Record<string, ProviderLoginSession>>({});
   const usageSummary = ref<UsageSummaryResponse | null>(null);
+  let usageSummaryReceivedAtMs = 0;
+
+  function applyUsageSummary(
+    next: UsageSummaryResponse,
+    opts?: { authoritative?: boolean }
+  ): UsageSummaryResponse {
+    const nowMs = Date.now();
+    const knownInfraIds = new Set(managedInfras.value.map((inf) => inf.id));
+    const connectedLocalIntegrationIds = new Set(
+      integrations.value
+        .filter((i) => i.status === 'connected' || i.status === 'expired')
+        .map((i) => i.id)
+    );
+    const reconciled = reconcileUsageSummary(usageSummary.value, next, {
+      nowMs,
+      prevReceivedAtMs: usageSummaryReceivedAtMs || undefined,
+      authoritative: opts?.authoritative,
+      knownInfraIds: knownInfraIds.size > 0 ? knownInfraIds : undefined,
+      connectedLocalIntegrationIds:
+        connectedLocalIntegrationIds.size > 0 ? connectedLocalIntegrationIds : undefined,
+    });
+    usageSummary.value = reconciled;
+    if (
+      opts?.authoritative ||
+      next.subscriptions.length > 0 ||
+      next.api_integrations.length > 0 ||
+      next.api_cost_bar.total_spend_usd > 0
+    ) {
+      usageSummaryReceivedAtMs = nowMs;
+    }
+    return reconciled;
+  }
   const managedInfras = ref<ManagedInfraSpec[]>([]);
   const localInfra = ref<LocalInfraStatusResponse | null>(null);
   const lastConnectedServerUrl = ref<string>('');
@@ -2834,9 +2867,6 @@ export const useAppStore = defineStore('app', () => {
         loginMap[l.integration_id] = l;
       }
       activeLogins.value = loginMap;
-      if (usageRes) {
-        usageSummary.value = usageRes;
-      }
       const managedInfraList = managedInfraRes.infras;
       if (managedInfraRes.resolved_endpoints) {
         for (const [infId, ep] of Object.entries(managedInfraRes.resolved_endpoints)) {
@@ -2848,6 +2878,9 @@ export const useAppStore = defineStore('app', () => {
       managedInfras.value = managedInfraList.map((inf) =>
         isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
       );
+      if (usageRes) {
+        applyUsageSummary(usageRes);
+      }
       if (localInfraRes) {
         localInfra.value = localInfraRes;
       }
@@ -4870,27 +4903,24 @@ export const useAppStore = defineStore('app', () => {
 
   async function loadUsage(): Promise<UsageSummaryResponse | null> {
     const summary = await api.getUsageSummary();
-    usageSummary.value = summary;
-    return summary;
+    return applyUsageSummary(summary);
   }
 
   async function refreshUsage(): Promise<UsageSummaryResponse | null> {
     const summary = await api.refreshUsageSummary();
-    usageSummary.value = summary;
-    return summary;
+    return applyUsageSummary(summary);
   }
 
   async function recordUsage(req: RecordUsageRequest): Promise<UsageSummaryResponse> {
     const res = await api.recordUsage(req);
-    usageSummary.value = res.summary;
-    return res.summary;
+    return applyUsageSummary(res.summary, { authoritative: true });
   }
 
   async function updateUsageConfig(req: UpdateUsageConfigRequest): Promise<UsageSummaryResponse> {
     const summary = await api.updateUsageConfig(req);
-    usageSummary.value = summary;
+    const applied = applyUsageSummary(summary, { authoritative: true });
     addToast('success', 'Limits & budget updated');
-    return summary;
+    return applied;
   }
 
   // --------------------------------------------------------------------------

@@ -80,6 +80,11 @@ fn live_quota_cache() -> &'static Mutex<HashMap<String, CachedLiveProbe>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn live_quota_in_flight() -> &'static Mutex<HashSet<String>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn disk_cache_path(profile_root: &Path) -> PathBuf {
     profile_root.join("live_quota_cache.json")
 }
@@ -182,7 +187,12 @@ fn should_skip_live_probe(
     } else {
         LIVE_QUOTA_TTL
     };
-    !force_refresh && entry.probe.is_some() && entry.fetched_at.elapsed() < ttl
+    let has_active_windows = entry
+        .probe
+        .as_ref()
+        .and_then(|p| prune_expired_windows(p.clone(), Utc::now()))
+        .is_some();
+    !force_refresh && has_active_windows && entry.fetched_at.elapsed() < ttl
 }
 
 fn store_live_probe_success(integration_id: &str, profile_root: &Path, probe: LiveQuotaProbe) {
@@ -221,9 +231,37 @@ fn record_live_probe_backoff(
     }
 }
 
+async fn run_live_quota_probe_and_store(
+    http: reqwest::Client,
+    intg_id: String,
+    provider: AiProviderKind,
+    profile_root: PathBuf,
+) {
+    let outcome = match provider {
+        AiProviderKind::Gemini => match probe_gemini_live_quota(&http, &profile_root).await {
+            Some(p) => LiveProbeOutcome::Ok(p),
+            None => LiveProbeOutcome::Unavailable,
+        },
+        AiProviderKind::Anthropic => probe_claude_live_quota(&http, &profile_root).await,
+        _ => LiveProbeOutcome::Unavailable,
+    };
+    match outcome {
+        LiveProbeOutcome::Ok(p) if p.authoritative && !p.windows.is_empty() => {
+            store_live_probe_success(&intg_id, &profile_root, p);
+        }
+        LiveProbeOutcome::RateLimited(backoff) => {
+            record_live_probe_backoff(&intg_id, &profile_root, backoff);
+        }
+        _ => {
+            record_live_probe_backoff(&intg_id, &profile_root, LIVE_QUOTA_BACKOFF);
+        }
+    }
+}
+
 /// Async entry point used by HTTP handlers: refreshes live provider quota APIs
 /// (Gemini Antigravity Cloud Code Assist & Claude OAuth usage) with a 3-minute TTL,
-/// 429 backoff, and disk-backed fallback cache, then builds the unified usage summary.
+/// 429 backoff, disk-backed fallback cache, and stale-while-revalidate background refresh
+/// (so cached polls and remote peer federation never block or time out on slow CLI/API probes).
 pub async fn build_usage_summary_live(
     state: &AppState,
     force_refresh: bool,
@@ -248,38 +286,40 @@ pub async fn build_usage_summary_live(
             }
             let profile_root = state.integrations.profile_dir(&intg.id);
             // Warm from disk cache before checking freshness
-            let _ = get_cached_live_probe(&intg.id, &profile_root);
+            let cached_probe = get_cached_live_probe(&intg.id, &profile_root);
             if should_skip_live_probe(&intg.id, &intg.provider, force_refresh) {
                 continue;
             }
             let http_clone = http.clone();
             let intg_id = intg.id.clone();
             let provider = intg.provider.clone();
-            futs.push(async move {
-                let outcome = match provider {
-                    AiProviderKind::Gemini => {
-                        match probe_gemini_live_quota(&http_clone, &profile_root).await {
-                            Some(p) => LiveProbeOutcome::Ok(p),
-                            None => LiveProbeOutcome::Unavailable,
+            // Stale-while-revalidate: when we already have valid unexpired cached windows and
+            // this isn't an explicit manual refresh, refresh in the background so local and
+            // federated peer `GET /api/v1/usage/summary` requests return immediately without
+            // timing out while `agy usage --json` or provider APIs run.
+            if !force_refresh && cached_probe.is_some() {
+                let should_spawn = live_quota_in_flight()
+                    .lock()
+                    .map(|mut set| set.insert(intg_id.clone()))
+                    .unwrap_or(false);
+                if should_spawn {
+                    tokio::spawn(async move {
+                        let id_guard = intg_id.clone();
+                        run_live_quota_probe_and_store(http_clone, intg_id, provider, profile_root)
+                            .await;
+                        if let Ok(mut set) = live_quota_in_flight().lock() {
+                            set.remove(&id_guard);
                         }
-                    }
-                    AiProviderKind::Anthropic => {
-                        probe_claude_live_quota(&http_clone, &profile_root).await
-                    }
-                    _ => LiveProbeOutcome::Unavailable,
-                };
-                match outcome {
-                    LiveProbeOutcome::Ok(p) if p.authoritative => {
-                        store_live_probe_success(&intg_id, &profile_root, p);
-                    }
-                    LiveProbeOutcome::RateLimited(backoff) => {
-                        record_live_probe_backoff(&intg_id, &profile_root, backoff);
-                    }
-                    _ => {
-                        record_live_probe_backoff(&intg_id, &profile_root, LIVE_QUOTA_BACKOFF);
-                    }
+                    });
                 }
-            });
+                continue;
+            }
+            futs.push(run_live_quota_probe_and_store(
+                http_clone,
+                intg_id,
+                provider,
+                profile_root,
+            ));
         }
         if !futs.is_empty() {
             futures_util::future::join_all(futs).await;
@@ -2665,5 +2705,70 @@ mod tests {
         assert_eq!(pruned.windows.len(), 2);
         assert_eq!(pruned.windows[0].label, "3p 7d");
         assert_eq!(pruned.windows[1].label, "7d");
+    }
+
+    #[test]
+    fn should_skip_live_probe_does_not_skip_when_cached_windows_are_expired() {
+        let now = Utc::now();
+        let expired_id = format!("test_expired_probe_{}", Uuid::now_v7().simple());
+        let active_id = format!("test_active_probe_{}", Uuid::now_v7().simple());
+        {
+            let mut m = live_quota_cache().lock().unwrap();
+            m.insert(
+                expired_id.clone(),
+                CachedLiveProbe {
+                    fetched_at: Instant::now(),
+                    backoff_until: None,
+                    probe: Some(LiveQuotaProbe {
+                        windows: vec![ProbedWindow {
+                            label: "5h".into(),
+                            window_minutes: 300,
+                            used_pct: 42.0,
+                            resets_at: Some(now - Duration::seconds(30)),
+                            source: "claude_oauth_usage".into(),
+                            is_primary_session: true,
+                            is_primary_weekly: false,
+                        }],
+                        plan_label: Some("Max 20x".into()),
+                        authoritative: true,
+                        fetched_at_utc: Some(now),
+                    }),
+                },
+            );
+            m.insert(
+                active_id.clone(),
+                CachedLiveProbe {
+                    fetched_at: Instant::now(),
+                    backoff_until: None,
+                    probe: Some(LiveQuotaProbe {
+                        windows: vec![ProbedWindow {
+                            label: "5h".into(),
+                            window_minutes: 300,
+                            used_pct: 42.0,
+                            resets_at: Some(now + Duration::hours(2)),
+                            source: "claude_oauth_usage".into(),
+                            is_primary_session: true,
+                            is_primary_weekly: false,
+                        }],
+                        plan_label: Some("Max 20x".into()),
+                        authoritative: true,
+                        fetched_at_utc: Some(now),
+                    }),
+                },
+            );
+        }
+
+        assert!(
+            !should_skip_live_probe(&expired_id, &AiProviderKind::Anthropic, false),
+            "expired cached windows must trigger an immediate re-probe instead of staying blank until TTL"
+        );
+        assert!(
+            should_skip_live_probe(&active_id, &AiProviderKind::Anthropic, false),
+            "fresh unexpired cached windows should still skip redundant live probes"
+        );
+
+        let mut m = live_quota_cache().lock().unwrap();
+        m.remove(&expired_id);
+        m.remove(&active_id);
     }
 }

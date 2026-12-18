@@ -214,3 +214,173 @@ export function filterProjectUsageSubscriptions<T extends UsageSubscriptionLike>
     })
     .map((e) => e.item);
 }
+
+export const USAGE_RECONCILE_GRACE_MS = 5 * 60_000;
+
+export interface UsageSummaryResponseLike<
+  TSub extends UsageSubscriptionLike = UsageSubscriptionLike,
+  TApi extends UsageSubscriptionLike = UsageSubscriptionLike,
+  TBar extends { total_spend_usd: number; segments: readonly ApiSpendSegmentLike[] } = {
+    total_spend_usd: number;
+    segments: readonly ApiSpendSegmentLike[];
+  },
+> {
+  generated_at: string;
+  subscriptions: TSub[];
+  api_integrations: TApi[];
+  api_cost_bar: TBar;
+}
+
+function isWindowActiveAt(win: UsageWindowLike | null | undefined, nowMs: number): boolean {
+  if (!win) return false;
+  if (!win.resets_at) return true;
+  const resetMs = Date.parse(win.resets_at);
+  return !Number.isFinite(resetMs) || resetMs > nowMs;
+}
+
+function subscriptionHasWindows(sub: UsageSubscriptionLike): boolean {
+  return (
+    (sub.windows?.length ?? 0) > 0 ||
+    Boolean(sub.session_window) ||
+    Boolean(sub.weekly_window)
+  );
+}
+
+function retainUnexpiredWindows<T extends UsageSubscriptionLike>(prev: T, nowMs: number): Partial<T> | null {
+  const activeWins = (prev.windows ?? []).filter((w) => isWindowActiveAt(w, nowMs));
+  const sessionWin = isWindowActiveAt(prev.session_window, nowMs) ? prev.session_window : null;
+  const weeklyWin = isWindowActiveAt(prev.weekly_window, nowMs) ? prev.weekly_window : null;
+  if (activeWins.length === 0 && !sessionWin && !weeklyWin) {
+    return null;
+  }
+  return {
+    windows: activeWins,
+    session_window: sessionWin,
+    weekly_window: weeklyWin,
+  } as unknown as Partial<T>;
+}
+
+function isEligibleForGraceRetention(
+  integrationId: string,
+  knownInfraIds?: ReadonlySet<string>,
+  connectedLocalIntegrationIds?: ReadonlySet<string>
+): boolean {
+  const sepIdx = integrationId.indexOf('::');
+  if (sepIdx > 0) {
+    const infraId = integrationId.slice(0, sepIdx);
+    return !knownInfraIds || knownInfraIds.size === 0 || knownInfraIds.has(infraId);
+  }
+  return (
+    !connectedLocalIntegrationIds ||
+    connectedLocalIntegrationIds.size === 0 ||
+    connectedLocalIntegrationIds.has(integrationId)
+  );
+}
+
+function subscriptionMatches(a: UsageSubscriptionLike, b: UsageSubscriptionLike): boolean {
+  if (a.integration_id === b.integration_id) return true;
+  const provA = normalizeUsageProviderKey(a.provider);
+  const provB = normalizeUsageProviderKey(b.provider);
+  if (provA !== provB) return false;
+  const accA = normalizeUsageAccountLabel(a.account_label);
+  const accB = normalizeUsageAccountLabel(b.account_label);
+  return Boolean(accA && accB && accA === accB);
+}
+
+/**
+ * Reconcile an incoming `UsageSummaryResponse` against the previously displayed summary so a
+ * transient peer timeout, sleep/wake blip, or temporary live-probe hiccup never blanks out
+ * Limits & Spend bars for minutes. Entries whose machine was deleted or whose local integration
+ * was explicitly disconnected are never retained, and retention expires after `graceMs`.
+ */
+export function reconcileUsageSummary<
+  TSub extends UsageSubscriptionLike,
+  TApi extends UsageSubscriptionLike,
+  TBar extends { total_spend_usd: number; segments: readonly ApiSpendSegmentLike[] },
+  TResp extends UsageSummaryResponseLike<TSub, TApi, TBar>,
+>(
+  prev: TResp | null,
+  next: TResp,
+  opts?: {
+    nowMs?: number;
+    prevReceivedAtMs?: number;
+    graceMs?: number;
+    authoritative?: boolean;
+    knownInfraIds?: ReadonlySet<string>;
+    connectedLocalIntegrationIds?: ReadonlySet<string>;
+  }
+): TResp {
+  if (!prev || opts?.authoritative) {
+    return next;
+  }
+  const nowMs = opts?.nowMs ?? Date.now();
+  const graceMs = opts?.graceMs ?? USAGE_RECONCILE_GRACE_MS;
+  const prevAt =
+    opts?.prevReceivedAtMs ?? (Date.parse(prev.generated_at) || 0);
+  if (prevAt > 0 && nowMs - prevAt > graceMs) {
+    return next;
+  }
+
+  const nextSubs: TSub[] = next.subscriptions.map((incoming) => {
+    if (subscriptionHasWindows(incoming)) {
+      return incoming;
+    }
+    const prevMatch = prev.subscriptions.find((p) => subscriptionMatches(p, incoming));
+    if (!prevMatch) {
+      return incoming;
+    }
+    const retained = retainUnexpiredWindows(prevMatch, nowMs);
+    if (!retained) {
+      return incoming;
+    }
+    return {
+      ...incoming,
+      ...retained,
+      plan_label: incoming.plan_label || prevMatch.plan_label || null,
+    };
+  });
+
+  for (const prevSub of prev.subscriptions) {
+    if (nextSubs.some((s) => subscriptionMatches(s, prevSub))) {
+      continue;
+    }
+    if (
+      !isEligibleForGraceRetention(
+        prevSub.integration_id,
+        opts?.knownInfraIds,
+        opts?.connectedLocalIntegrationIds
+      )
+    ) {
+      continue;
+    }
+    const retained = retainUnexpiredWindows(prevSub, nowMs);
+    if (retained) {
+      nextSubs.push({
+        ...prevSub,
+        ...retained,
+      });
+    } else if (!subscriptionHasWindows(prevSub)) {
+      nextSubs.push(prevSub);
+    }
+  }
+
+  const shouldRetainApi =
+    next.api_integrations.length === 0 &&
+    next.api_cost_bar.total_spend_usd <= 0 &&
+    prev.api_integrations.length > 0 &&
+    prev.api_cost_bar.total_spend_usd > 0 &&
+    prev.api_integrations.some((a) =>
+      isEligibleForGraceRetention(
+        a.integration_id,
+        opts?.knownInfraIds,
+        opts?.connectedLocalIntegrationIds
+      )
+    );
+
+  return {
+    ...next,
+    subscriptions: nextSubs,
+    api_integrations: shouldRetainApi ? prev.api_integrations : next.api_integrations,
+    api_cost_bar: shouldRetainApi ? prev.api_cost_bar : next.api_cost_bar,
+  };
+}
