@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.3.5] - 2026-12-18
+
+### Fixes
+
+- Windows OAuth browser URL preservation, WSL CLI probes/login, and per-machine New Session auth gating (#236)
+
 ## [v0.2.42] - 2026-12-16
 
 ### Features
