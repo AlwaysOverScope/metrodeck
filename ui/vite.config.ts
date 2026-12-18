@@ -66,6 +66,9 @@ export default defineConfig({
     __AE_APP_CHANGELOG__: JSON.stringify(readAppChangelog(appVersion)),
     __AE_GIT_SHA__: JSON.stringify(readGitSha()),
     __AE_BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+    // Mock preview build: `MDT_MOCK=1 npm run build`. A normal build defines this false, so the
+    // dynamic import below is dropped entirely and no fixture ships to production.
+    __AE_MOCK__: JSON.stringify(process.env.MDT_MOCK === '1'),
   },
   resolve: {
     alias: {
