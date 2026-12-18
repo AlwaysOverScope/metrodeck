@@ -607,6 +607,87 @@ pub(crate) fn pane_can_accept_agent_prompt(
     has_agent_descendant
 }
 
+/// Prefix on `send_prompt_to_tmux` errors when an interactive CLI (notably AGY) cannot accept a
+/// prompt yet because its executor is still finishing the previous input. Callers use this to
+/// wait for the executor to settle and retry (or re-queue at the front) instead of dropping the
+/// prompt or flipping the session into a false `NeedsInput` failure.
+pub(crate) const TMUX_EXECUTOR_BUSY_PREFIX: &str = "tmux_executor_busy:";
+
+pub(crate) fn is_tmux_executor_busy_error(err: &str) -> bool {
+    err.starts_with(TMUX_EXECUTOR_BUSY_PREFIX)
+}
+
+/// Normalize pane text for error-string scanning so narrow-pane line wraps and box-drawing borders
+/// (e.g. `│ Failed to send message: executor has not\n│ processed the previous input yet`) still
+/// match reliably.
+fn normalize_pane_for_error_scan(pane: &str) -> String {
+    let mut out = String::with_capacity(pane.len());
+    let mut prev_space = true;
+    for ch in pane.chars() {
+        if matches!(
+            ch,
+            '│' | '┃' | '─' | '━' | '═' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'
+        ) || ch.is_whitespace()
+        {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    out
+}
+
+/// Count occurrences of AGY's executor-busy rejection notice in a pane snapshot.
+pub(crate) fn count_executor_busy_rejections(pane: &str) -> usize {
+    let norm = normalize_pane_for_error_scan(pane);
+    if norm.is_empty() {
+        return 0;
+    }
+    // Canonicalize the full error first so a single AGY line containing both
+    // `failed to send message: executor` and `executor has not processed the previous input yet`
+    // is counted once rather than twice.
+    const MARKER: &str = "\u{1e}";
+    let collapsed = norm
+        .replace(
+            "failed to send message: executor has not processed the previous input yet",
+            MARKER,
+        )
+        .replace("executor has not processed the previous input yet", MARKER)
+        .replace("failed to send message: executor", MARKER)
+        .replace("previous input has not been processed", MARKER);
+    collapsed.matches(MARKER).count()
+}
+
+fn pane_tail_lines(pane: &str, max_lines: usize) -> String {
+    let non_empty: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = non_empty.len().saturating_sub(max_lines);
+    non_empty[start..].join("\n")
+}
+
+/// True when `after` contains a newly printed AGY executor-busy rejection compared to `before`.
+///
+/// Comparing both the full pane count AND the bottom 14-line tail catches both standard appends
+/// and scroll-off cases where an old rejection scrolled off the top while a new one printed at
+/// the bottom, while never false-triggering on an unchanged historical error in scrollback.
+pub(crate) fn pane_shows_new_executor_busy_rejection(before: &str, after: &str) -> bool {
+    if count_executor_busy_rejections(after) > count_executor_busy_rejections(before) {
+        return true;
+    }
+    let before_tail = pane_tail_lines(before, 14);
+    let after_tail = pane_tail_lines(after, 14);
+    count_executor_busy_rejections(&after_tail) > count_executor_busy_rejections(&before_tail)
+}
+
 /// What became of a prompt after it was pasted and Enter was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptDelivery {
@@ -614,6 +695,8 @@ pub(crate) enum PromptDelivery {
     Submitted,
     /// Pasted but still sitting unsubmitted. Press Enter again.
     DraftUnsent,
+    /// The CLI rejected the submission because its executor has not finished the previous input.
+    RejectedBusy,
     /// Nothing took it. Must never be reported as sent.
     NeverArrived,
 }
@@ -1134,7 +1217,10 @@ pub async fn send_prompt_to_tmux(
                     ready = true;
                     break;
                 }
-                if !created && crate::engine::pane_looks_busy(&pane) {
+                if !created
+                    && !matches!(runtime, AgentRuntime::Agy)
+                    && crate::engine::pane_looks_busy(&pane)
+                {
                     ready = true;
                     break;
                 }
@@ -1149,9 +1235,48 @@ pub async fn send_prompt_to_tmux(
         tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
     }
 
-    let before = capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
+    let mut before = capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
         .await
         .unwrap_or_default();
+
+    // Unlike Claude Code, AGY's TUI cannot accept a follow-up submission while its executor is
+    // still running the previous turn — pasting + Enter while busy triggers
+    // `Failed to send message: executor has not processed the previous input yet` and drops the
+    // input. Give a brief grace wait in case a prior turn/interrupt is just finishing; if AGY is
+    // still busy, signal `TMUX_EXECUTOR_BUSY_PREFIX` so the caller waits/retries cleanly.
+    if !created && matches!(runtime, AgentRuntime::Agy) && crate::engine::pane_looks_busy(&before) {
+        let mut still_busy = true;
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if let Ok(fresh) =
+                capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
+            {
+                before = fresh;
+                if !crate::engine::pane_looks_busy(&before) {
+                    still_busy = false;
+                    // Give AGY's executor a short beat to release its turn lock after busy chrome clears.
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    if let Ok(settled) =
+                        capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref())
+                            .await
+                    {
+                        before = settled;
+                    }
+                    break;
+                }
+            }
+        }
+        if still_busy {
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "deferring AGY prompt delivery because tmux pane is still busy with previous turn"
+            );
+            return Err(format!(
+                "{TMUX_EXECUTOR_BUSY_PREFIX} AGY tmux pane `{session_name}` is still processing the previous input"
+            ));
+        }
+    }
     let (image_paths, raw_caption) = split_attached_images(prompt);
     let caption = effective_image_caption(&runtime, &raw_caption);
 
@@ -1256,7 +1381,7 @@ pub async fn send_prompt_to_tmux(
     // `Custom` is a plain shell session, where a shell prompt is the intended destination.
     let agent_tui_expected = !matches!(runtime, AgentRuntime::Custom(_));
     let mut delivery = PromptDelivery::DraftUnsent;
-    for delay_ms in [250u64, 350, 450] {
+    for (attempt_idx, delay_ms) in [250u64, 350, 450].into_iter().enumerate() {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         let Ok(after) =
             capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
@@ -1266,12 +1391,46 @@ pub async fn send_prompt_to_tmux(
             delivery = PromptDelivery::Submitted;
             break;
         };
+        if pane_shows_new_executor_busy_rejection(&before, &after) {
+            delivery = PromptDelivery::RejectedBusy;
+            break;
+        }
         delivery = classify_prompt_delivery(&after, check_prompt, agent_tui_expected);
         if delivery != PromptDelivery::DraftUnsent {
+            // AGY's Ink TUI clears the input box immediately on Enter, then asynchronously
+            // renders `Failed to send message: executor has not processed the previous input yet`
+            // ~150-500ms later if its backend executor rejected the message. When we haven't seen
+            // busy chrome yet on the first 250ms tick, pause one quick beat and verify no error
+            // appeared before declaring the message submitted.
+            if attempt_idx == 0
+                && delivery == PromptDelivery::Submitted
+                && matches!(runtime, AgentRuntime::Agy)
+                && !pane_shows_active_turn(&after)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+                if let Ok(recheck) =
+                    capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
+                {
+                    if pane_shows_new_executor_busy_rejection(&before, &recheck) {
+                        delivery = PromptDelivery::RejectedBusy;
+                    }
+                }
+            }
             break;
         }
         exit_tmux_copy_mode_for(&exact_target, exec_target, exec_distro.as_deref()).await;
         let _ = send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await;
+    }
+
+    if delivery == PromptDelivery::RejectedBusy {
+        tracing::warn!(
+            agent_id = %agent_id,
+            tmux_session = %session_name,
+            "AGY rejected prompt because executor has not processed the previous input yet"
+        );
+        return Err(format!(
+            "{TMUX_EXECUTOR_BUSY_PREFIX} executor has not processed the previous input yet in tmux session `{session_name}`"
+        ));
     }
 
     if delivery == PromptDelivery::NeverArrived {
@@ -7343,6 +7502,90 @@ The daemon is running fine and I finished working on the sync loop.
             ),
             PromptDelivery::DraftUnsent
         );
+    }
+
+    #[test]
+    fn detects_new_agy_executor_busy_rejection_including_wrapped_lines_and_scroll_off() {
+        use super::{
+            count_executor_busy_rejections, is_tmux_executor_busy_error,
+            pane_shows_new_executor_busy_rejection, TMUX_EXECUTOR_BUSY_PREFIX,
+        };
+
+        let clean_before = "\
+Previous assistant reply
+────────────────────────────────────────────────────
+> 
+────────────────────────────────────────────────────
+? for shortcuts";
+        let single_line_after = "\
+Previous assistant reply
+Failed to send message: executor has not processed the previous input yet
+────────────────────────────────────────────────────
+> 
+────────────────────────────────────────────────────
+? for shortcuts";
+
+        assert_eq!(count_executor_busy_rejections(clean_before), 0);
+        assert_eq!(count_executor_busy_rejections(single_line_after), 1);
+        assert!(pane_shows_new_executor_busy_rejection(
+            clean_before,
+            single_line_after
+        ));
+        // Unchanged historical error in scrollback must NOT false-trigger.
+        assert!(!pane_shows_new_executor_busy_rejection(
+            single_line_after,
+            single_line_after
+        ));
+
+        // Narrow 80-column pane where AGY wraps the rejection across two bordered lines.
+        let wrapped_after = "\
+│ Previous assistant reply
+│ Failed to send message: executor has not
+│ processed the previous input yet
+────────────────────────────────────────
+> 
+────────────────────────────────────────";
+        assert_eq!(count_executor_busy_rejections(wrapped_after), 1);
+        assert!(pane_shows_new_executor_busy_rejection(
+            clean_before,
+            wrapped_after
+        ));
+
+        // A second rejection printed later in the same session still triggers.
+        let two_rejections = format!(
+            "{single_line_after}\nFailed to send message: executor has not processed the previous input yet"
+        );
+        assert_eq!(count_executor_busy_rejections(&two_rejections), 2);
+        assert!(pane_shows_new_executor_busy_rejection(
+            single_line_after,
+            &two_rejections
+        ));
+
+        // Scroll-off edge case: an older rejection sat above the bottom 14 lines in `before`,
+        // then scrolled off the top while a brand-new rejection appeared in the tail of `after`.
+        let mut old_before_lines = vec![
+            "Failed to send message: executor has not processed the previous input yet".to_string(),
+        ];
+        for i in 0..18 {
+            old_before_lines.push(format!("reply line {i}"));
+        }
+        let scrolled_before = old_before_lines.join("\n");
+        let mut new_after_lines: Vec<String> = old_before_lines[1..].to_vec();
+        new_after_lines.push(
+            "Failed to send message: executor has not processed the previous input yet".to_string(),
+        );
+        let scrolled_after = new_after_lines.join("\n");
+        assert_eq!(count_executor_busy_rejections(&scrolled_before), 1);
+        assert_eq!(count_executor_busy_rejections(&scrolled_after), 1);
+        assert!(pane_shows_new_executor_busy_rejection(
+            &scrolled_before,
+            &scrolled_after
+        ));
+
+        assert!(is_tmux_executor_busy_error(&format!(
+            "{TMUX_EXECUTOR_BUSY_PREFIX} executor busy"
+        )));
+        assert!(!is_tmux_executor_busy_error("tmux send-keys failed"));
     }
 
     #[test]

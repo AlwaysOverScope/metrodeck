@@ -1471,6 +1471,63 @@ fn push_queued_prompt_with_command_id(
     (item, snapshot)
 }
 
+/// Re-insert a prompt at the FRONT (position 0) of an agent's queue so a prompt deferred because
+/// AGY's executor was still finishing the previous input keeps strict FIFO ordering ahead of any
+/// later queued follow-ups. Persists updated queue positions to SQLite.
+pub(crate) fn push_front_queued_prompt(
+    state: &AppState,
+    agent_id: &str,
+    prompt: String,
+    source: String,
+) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
+    bind_prompt_queue_store(&state.store);
+    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let norm = normalize_prompt_for_dedup(&prompt);
+    let now = Utc::now();
+    {
+        let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.get(agent_id) {
+            if let Some(first) = list.first() {
+                if !norm.is_empty() && normalize_prompt_for_dedup(&first.prompt) == norm {
+                    return (first.clone(), list.clone());
+                }
+            }
+        }
+    }
+    let item = QueuedPromptItem {
+        id: format!("q_{}", uuid::Uuid::now_v7().simple()),
+        agent_id: agent_id.to_string(),
+        prompt,
+        source,
+        waiting_for_infra: None,
+        command_id: None,
+        created_at: now,
+    };
+    let snapshot = {
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.entry(agent_id.to_string()).or_default();
+        list.insert(0, item.clone());
+        list.clone()
+    };
+    persist_queue_positions_to_store(&state.store, agent_id, &snapshot);
+    (item, snapshot)
+}
+
+fn agent_prompt_dispatch_lock(agent_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 2048 {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    guard
+        .entry(agent_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Forward a prompt to a remote peer daemon idempotently via `POST /api/v1/sync` carrying the
 /// client's `command_id` so retries across reconnects/timeouts can never double-queue or
 /// double-send on the remote machine, and the remote machine records the exact prompt receipt.
@@ -2123,6 +2180,12 @@ pub async fn prompt_agent_with_command_id(
         }
     }
 
+    // Serialize local prompt dispatch checks + status/watcher transitions per agent so rapid
+    // back-to-back sends (or `/api/v1/sync` outbox batches) cannot race past `spec.status == Idle`
+    // and spawn two concurrent `run_unified_agent_turn` tasks against the same tmux session.
+    let _dispatch_lock = agent_prompt_dispatch_lock(agent_id);
+    let _dispatch_guard = _dispatch_lock.lock().await;
+
     let mut spec = state
         .store
         .get_agent_session(agent_id)
@@ -2271,9 +2334,17 @@ pub async fn prompt_agent_with_command_id(
     let mut is_busy = spec.status.is_busy();
     // In explicit `queue` mode (e.g. inter-agent `send_message(..., mode="queue")`), also wait
     // rather than typing over an open input/permission dialog (`NeedsInput`) or jumping ahead of
-    // already-queued prompts waiting for the supervisor to drain in FIFO order.
+    // any already-queued prompts. For ordinary non-immediate prompts, still never jump ahead of
+    // runnable queued prompts waiting in FIFO order.
     let hold_for_input_dialog = explicit_queue_mode && spec.status == EntityStatus::NeedsInput;
-    let has_pending_queue = explicit_queue_mode && !list_queued_prompts(agent_id).is_empty();
+    let queued_snapshot = list_queued_prompts(agent_id);
+    let has_pending_queue = if explicit_queue_mode {
+        !queued_snapshot.is_empty()
+    } else {
+        queued_snapshot
+            .iter()
+            .any(|q| q.waiting_for_infra.is_none())
+    };
     let mut should_queue = is_busy || hold_for_input_dialog || has_pending_queue;
     if !forwarded && state.config.enable_local_agent_exec && should_queue && !immediate {
         let trimmed = req.prompt.trim();
@@ -2298,8 +2369,12 @@ pub async fn prompt_agent_with_command_id(
         }
         // If no live turn watcher is running (e.g. after daemon restart or tmux status promotion),
         // verify whether the agent is actually idle so prompts never deadlock in the queue.
-        // Never override `NeedsInput` or jump ahead of already-queued items.
+        // Never override `NeedsInput`, jump ahead of already-queued items, or override a freshly
+        // started turn (`settled_secs < 5`) before its TUI/JSONL has had time to show activity.
         if is_busy && !hold_for_input_dialog && !has_pending_queue && !is_turn_watcher_active(agent_id) {
+            let settled_secs = Utc::now()
+                .signed_duration_since(spec.updated_at)
+                .num_seconds();
             if spec.transport == metrodeck_protocol::AgentTransport::Acp {
                 // ACP agents have no pane to scrape: `AcpManager` is the only source of truth,
                 // and it keeps an idle child alive between turns, so trust its live status.
@@ -2307,9 +2382,6 @@ pub async fn prompt_agent_with_command_id(
                 // Live state lags the store by the moment between a prompt flipping the session
                 // to `Working` and the spawned turn actually starting, so only trust an "idle"
                 // reading once that window has passed — otherwise two turns race onto one child.
-                let settled_secs = Utc::now()
-                    .signed_duration_since(spec.updated_at)
-                    .num_seconds();
                 let acp_busy = state
                     .acp
                     .live_snapshot(agent_id)
@@ -2320,18 +2392,23 @@ pub async fn prompt_agent_with_command_id(
                 if !acp_busy && settled_secs >= 5 {
                     is_busy = false;
                 }
-            } else {
-                let sess_name =
-                    crate::tmux::tmux_session_name(agent_id, spec.clawtree_session.as_deref());
-                if let Ok(pane) = crate::tmux::capture_pane_plain_for(
-                    &sess_name,
-                    spec.execution_target,
-                    spec.execution_distro.as_deref(),
-                )
-                .await
-                {
-                    if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
-                        is_busy = false;
+            } else if settled_secs >= 5 {
+                let jsonl_busy = crate::transcript::runtime_jsonl_turn_state_async(state, &spec)
+                    .await
+                    .is_some_and(|ct| ct.awaiting_tool_result && ct.mtime_age_ms < 25_000);
+                if !jsonl_busy {
+                    let sess_name =
+                        crate::tmux::tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+                    if let Ok(pane) = crate::tmux::capture_pane_plain_for(
+                        &sess_name,
+                        spec.execution_target,
+                        spec.execution_distro.as_deref(),
+                    )
+                    .await
+                    {
+                        if pane_looks_idle_prompt(&pane) && !pane_looks_busy(&pane) {
+                            is_busy = false;
+                        }
                     }
                 }
             }
@@ -2440,12 +2517,17 @@ pub async fn prompt_agent_with_command_id(
         .map_err(|e| e.to_string())?;
 
     if !forwarded && state.config.enable_local_agent_exec {
+        // Claim `ActiveWatcherGuard` synchronously BEFORE spawning so any prompt arriving 1ms
+        // later sees `is_turn_watcher_active(agent_id) == true` and queues cleanly instead of
+        // racing into the tmux pane while the spawned task is still starting up.
+        let turn_claim = ActiveWatcherGuard::enter(agent_id);
         let state_bg = state.clone();
         let agent_id_bg = agent_id.to_string();
+        let spec_for_interrupt = spec.clone();
         tokio::spawn(async move {
+            let _turn_claim = turn_claim;
             if interrupt_first {
-                // Give AGY / Claude TUI a brief moment to abort the active turn before typing.
-                tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+                wait_after_interrupt_before_paste(&spec_for_interrupt).await;
             }
             run_unified_agent_turn(state_bg, agent_id_bg, prompt_text).await;
         });
@@ -3878,7 +3960,8 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
                                     "dequeued_id": next_item.id,
                                 }),
                             );
-                            drop(_guard);
+                            // Keep `_guard` held across the handoff into `run_unified_agent_turn`
+                            // so there is zero gap where `is_turn_watcher_active` drops to 0.
                             run_unified_agent_turn(state, agent_id, next_item.prompt).await;
                         }
                         return;
@@ -4432,11 +4515,209 @@ pub(crate) fn jsonl_settle_quiet_ms(
     }
 }
 
+/// Runtime-aware JSONL settle window. AGY's background executor needs slightly longer after
+/// writing `PLANNER_RESPONSE (DONE)` before accepting the next `USER_INPUT` without rejecting
+/// with `executor has not processed the previous input yet`.
+pub(crate) fn jsonl_settle_quiet_ms_for_runtime(
+    runtime: &AgentRuntime,
+    ct: &crate::transcript::ClaudeJsonlTurnState,
+    idle_prompt_now: bool,
+) -> u64 {
+    if matches!(runtime, AgentRuntime::Agy) {
+        if idle_prompt_now
+            && !ct.awaiting_tool_result
+            && crate::transcript::is_terminal_claude_stop_reason(ct.last_stop_reason.as_deref())
+        {
+            900
+        } else {
+            1200
+        }
+    } else {
+        jsonl_settle_quiet_ms(ct, idle_prompt_now)
+    }
+}
+
+/// Inputs for deciding whether a live tmux turn has genuinely completed and settled.
+#[derive(Debug, Clone)]
+pub(crate) struct TmuxTurnCompletionCheck<'a> {
+    pub runtime: &'a AgentRuntime,
+    pub saw_change: bool,
+    pub saw_busy: bool,
+    pub saw_jsonl_growth: bool,
+    pub has_non_echo_delta: bool,
+    pub idle_prompt_now: bool,
+    pub stable_ticks: u32,
+    pub elapsed_ms: u64,
+    pub runtime_turn: Option<&'a crate::transcript::ClaudeJsonlTurnState>,
+}
+
+/// Pure decision function for tmux turn completion.
+///
+/// Prevents two real-world AGY failure modes:
+/// 1. **Stale terminal JSONL from Turn N-1**: `transcript.jsonl` still ends with the previous
+///    turn's `PLANNER_RESPONSE (DONE)` until AGY flushes the new `USER_INPUT`. Requiring
+///    `saw_jsonl_growth` before trusting `has_fresh_terminal_jsonl` stops Turn N from declaring
+///    victory at 700ms and pasting Turn N+1 straight into AGY's busy executor.
+/// 2. **Prompt-echo-only startup beat**: pasting a prompt mutates the pane immediately (`saw_change`),
+///    before AGY draws its spinner or writes JSONL. On AGY, wait up to 5s / 6 stable ticks before
+///    concluding an unstarted turn finished with no output.
+pub(crate) fn should_complete_tmux_turn(input: &TmuxTurnCompletionCheck<'_>) -> bool {
+    let is_agy = matches!(input.runtime, AgentRuntime::Agy);
+    let has_fresh_terminal_jsonl = input.saw_jsonl_growth
+        && input.runtime_turn.is_some_and(|ct| {
+            !ct.awaiting_tool_result
+                && crate::transcript::is_terminal_claude_stop_reason(
+                    ct.last_stop_reason.as_deref(),
+                )
+        });
+
+    if input.saw_change {
+        let agy_unstarted = is_agy
+            && !input.saw_busy
+            && !input.saw_jsonl_growth
+            && !input.has_non_echo_delta;
+        if agy_unstarted && (input.elapsed_ms < 5_000 || input.stable_ticks < 6) {
+            return false;
+        }
+
+        let required = if input.idle_prompt_now && has_fresh_terminal_jsonl {
+            if is_agy { 2 } else { 1 }
+        } else if input.idle_prompt_now {
+            if is_agy { 3 } else { 2 }
+        } else {
+            4
+        };
+        if input.stable_ticks < required {
+            return false;
+        }
+        if let Some(ct) = input.runtime_turn {
+            let quiet_ms =
+                jsonl_settle_quiet_ms_for_runtime(input.runtime, ct, input.idle_prompt_now);
+            if ct.mtime_age_ms < quiet_ms {
+                return false;
+            }
+        }
+        true
+    } else if input.elapsed_ms >= 20_000 {
+        if let Some(ct) = input.runtime_turn {
+            let quiet_ms =
+                jsonl_settle_quiet_ms_for_runtime(input.runtime, ct, input.idle_prompt_now);
+            if ct.mtime_age_ms < quiet_ms {
+                return false;
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// After sending `Escape` / `Ctrl+C` for an immediate steer, wait until the TUI's active turn
+/// chrome actually clears (bounded so we never stall) instead of pasting blindly after 280ms.
+async fn wait_after_interrupt_before_paste(spec: &AgentSessionSpec) {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        return;
+    }
+    let is_agy = matches!(spec.runtime, AgentRuntime::Agy);
+    let max_polls = if is_agy { 12 } else { 5 };
+    let sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    for _ in 0..max_polls {
+        let Ok(pane) = crate::tmux::capture_pane_plain_for(
+            &sess_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        else {
+            break;
+        };
+        if !pane_looks_busy(&pane) {
+            if is_agy {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            }
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+enum ExecutorRetryWaitOutcome {
+    Ready,
+    Superseded,
+    InteractivePrompt(metrodeck_protocol::InteractivePromptInfo),
+    TimedOut,
+}
+
+/// Wait for an AGY/tmux executor that rejected input with `executor has not processed the previous
+/// input yet` to genuinely finish its in-flight turn and settle before retrying delivery.
+async fn wait_for_executor_ready_for_retry(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+    session_name: &str,
+    gen_id: u64,
+    attempt: u32,
+) -> ExecutorRetryWaitOutcome {
+    let min_backoff_ms = (1200u64 + (attempt as u64).saturating_mul(600)).min(3000);
+    let start = std::time::Instant::now();
+    let max_wait = std::time::Duration::from_secs(90);
+    let mut prev_norm = String::new();
+    let mut quiet_ticks: u32 = 0;
+
+    while start.elapsed() < max_wait {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if current_watcher_gen(&spec.entity_id) != gen_id {
+            return ExecutorRetryWaitOutcome::Superseded;
+        }
+        let Ok(pane) = crate::tmux::capture_pane_plain_for(
+            session_name,
+            spec.execution_target,
+            spec.execution_distro.as_deref(),
+        )
+        .await
+        else {
+            return ExecutorRetryWaitOutcome::TimedOut;
+        };
+        if let Some(info) = crate::tmux::detect_interactive_prompt_in_pane(&pane) {
+            return ExecutorRetryWaitOutcome::InteractivePrompt(info);
+        }
+        let norm = normalize_pane_for_stability(&pane);
+        let pane_changed = norm != prev_norm;
+        if pane_changed {
+            prev_norm = norm;
+            quiet_ticks = 0;
+            continue;
+        }
+        if pane_looks_busy(&pane) {
+            quiet_ticks = 0;
+            continue;
+        }
+        if let Some(ct) = crate::transcript::runtime_jsonl_turn_state_async(state, spec).await {
+            if ct.awaiting_tool_result
+                || ct.last_stop_reason.as_deref() == Some("tool_use")
+                || ct.mtime_age_ms < 1200
+            {
+                quiet_ticks = 0;
+                continue;
+            }
+        }
+        quiet_ticks += 1;
+        if start.elapsed().as_millis() as u64 >= min_backoff_ms && quiet_ticks >= 3 {
+            return ExecutorRetryWaitOutcome::Ready;
+        }
+    }
+
+    ExecutorRetryWaitOutcome::TimedOut
+}
+
 /// Option A (Unified Tmux): When `tmux` is available on the host, every prompt from Chat/Voice/Mobile
 /// is delivered directly into the agent's single persistent `tmux` session so Chat and Tmux are
 /// always two views of the exact same live session. Automatically drains queued follow-up prompts
 /// in FIFO order when each turn completes normally and drives `/goal` autonomous continuation loops.
 async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
+    const MAX_EXECUTOR_BUSY_RETRIES: u32 = 4;
+
     let _active_watcher_guard = ActiveWatcherGuard::enter(&agent_id);
     let init_spec = state.store.get_agent_session(&agent_id).ok();
     if init_spec
@@ -4456,6 +4737,8 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
     }
 
     let mut prompt = initial_prompt;
+    let mut pending_effective_prompt: Option<String> = None;
+    let mut executor_busy_retries: u32 = 0;
 
     loop {
         let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
@@ -4469,14 +4752,25 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             *entry
         };
 
-        let effective_prompt = if let Some(notice) = take_pending_pipeline_mode_notice(&agent_id) {
-            format!("{notice}\n\n{prompt}")
-        } else {
-            prompt.clone()
+        let effective_prompt = match pending_effective_prompt.take() {
+            Some(ep) => ep,
+            None => {
+                if let Some(notice) = take_pending_pipeline_mode_notice(&agent_id) {
+                    format!("{notice}\n\n{prompt}")
+                } else {
+                    prompt.clone()
+                }
+            }
         };
+
+        // Snapshot JSONL stamp BEFORE pasting so we can distinguish fresh turn output from a
+        // previous turn's stale `PLANNER_RESPONSE (DONE)` / `end_turn` record.
+        let initial_jsonl_stamp =
+            crate::transcript::runtime_jsonl_file_stamp_async(&state, &spec).await;
 
         let send_res = match crate::tmux::send_prompt_to_tmux(&state, &agent_id, &effective_prompt).await {
             Ok(res) => Ok(res),
+            Err(first_err) if crate::tmux::is_tmux_executor_busy_error(&first_err) => Err(first_err),
             Err(first_err) => {
                 // Retry once after a brief beat in case tmux was mid-recreation.
                 // NEVER silently fall back to headless `run_local_agent_turn` when tmux is active,
@@ -4488,11 +4782,109 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     "tmux prompt delivery failed; retrying once"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-                crate::tmux::send_prompt_to_tmux(&state, &agent_id, &prompt).await
+                crate::tmux::send_prompt_to_tmux(&state, &agent_id, &effective_prompt).await
             }
         };
         let (session_name, before, _created) = match send_res {
             Ok(res) => res,
+            Err(err_msg) if crate::tmux::is_tmux_executor_busy_error(&err_msg) => {
+                let sess_name = crate::tmux::tmux_session_name(
+                    &agent_id,
+                    spec.clawtree_session.as_deref(),
+                );
+                if executor_busy_retries < MAX_EXECUTOR_BUSY_RETRIES {
+                    executor_busy_retries += 1;
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        attempt = executor_busy_retries,
+                        max_attempts = MAX_EXECUTOR_BUSY_RETRIES,
+                        error = %err_msg,
+                        "AGY executor busy during prompt delivery; waiting for prior turn to finish before retrying"
+                    );
+                    match wait_for_executor_ready_for_retry(
+                        &state,
+                        &spec,
+                        &sess_name,
+                        gen_id,
+                        executor_busy_retries,
+                    )
+                    .await
+                    {
+                        ExecutorRetryWaitOutcome::Ready => {
+                            pending_effective_prompt = Some(effective_prompt);
+                            continue;
+                        }
+                        ExecutorRetryWaitOutcome::Superseded => return,
+                        ExecutorRetryWaitOutcome::InteractivePrompt(prompt_info) => {
+                            let (_, items) = push_front_queued_prompt(
+                                &state,
+                                &agent_id,
+                                prompt,
+                                "retry_deferred".into(),
+                            );
+                            let _ = emit_queue_updated(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                &items,
+                            );
+                            let _ = state
+                                .store
+                                .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
+                            let _ = state
+                                .store
+                                .update_entity_status(&agent_id, EntityStatus::NeedsInput);
+                            let _ = state.store.append_event(
+                                "agent.interactive_prompt",
+                                Some(agent_id.clone()),
+                                spec.project_id.clone(),
+                                json!({
+                                    "agent_id": agent_id,
+                                    "prompt": prompt_info,
+                                    "kind": prompt_info.kind,
+                                    "prompt_text": prompt_info.prompt_text,
+                                    "options": prompt_info.options,
+                                    "tool_name": prompt_info.tool_name,
+                                }),
+                            );
+                            let _ = state.store.append_event(
+                                "agent.status_changed",
+                                Some(agent_id),
+                                spec.project_id,
+                                json!({ "status": EntityStatus::NeedsInput }),
+                            );
+                            return;
+                        }
+                        ExecutorRetryWaitOutcome::TimedOut => {}
+                    }
+                }
+                tracing::error!(
+                    agent_id = %agent_id,
+                    attempts = executor_busy_retries,
+                    error = %err_msg,
+                    "AGY executor remained busy after retries; preserving prompt at front of queue"
+                );
+                let (_, items) = push_front_queued_prompt(
+                    &state,
+                    &agent_id,
+                    prompt,
+                    "retry_deferred".into(),
+                );
+                let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &items);
+                let _ = state
+                    .store
+                    .update_agent_session_status(&agent_id, EntityStatus::Idle);
+                let _ = state
+                    .store
+                    .update_entity_status(&agent_id, EntityStatus::Idle);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(agent_id),
+                    spec.project_id,
+                    json!({ "status": EntityStatus::Idle, "reason": "executor_busy_requeued" }),
+                );
+                return;
+            }
             Err(err_msg) => {
                 tracing::error!(
                     agent_id = %agent_id,
@@ -4536,6 +4928,9 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         let mut last_snapshot = before.clone();
         let mut last_norm = normalize_pane_for_stability(&before);
         let mut saw_change = false;
+        let mut saw_busy = false;
+        let mut saw_jsonl_growth = false;
+        let mut rejected_by_busy_executor = false;
         let mut stable_ticks: u32 = 0;
         let mut detected_interactive_prompt: Option<metrodeck_protocol::InteractivePromptInfo> = None;
         let mut last_transcript_ping = std::time::Instant::now()
@@ -4545,8 +4940,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             .checked_sub(std::time::Duration::from_secs(5))
             .unwrap_or_else(std::time::Instant::now);
         let mut last_emitted_activity: Option<metrodeck_protocol::AgentActivityInfo> = None;
-        let mut last_jsonl_stamp =
-            crate::transcript::runtime_jsonl_file_stamp_async(&state, &spec).await;
+        let mut last_jsonl_stamp = initial_jsonl_stamp;
         let max_turn_wait = std::time::Duration::from_secs(1800);
 
         while started.elapsed() < max_turn_wait {
@@ -4572,6 +4966,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             if jsonl_grew {
                 last_jsonl_stamp = cur_jsonl_stamp;
                 saw_change = true;
+                saw_jsonl_growth = true;
             }
 
             let pane_changed = cur_norm != last_norm;
@@ -4581,6 +4976,21 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     last_norm = cur_norm;
                     saw_change = true;
                     stable_ticks = 0;
+                }
+                // Layer 2 safety net: if AGY asynchronously prints `Failed to send message:
+                // executor has not processed the previous input yet` 0.5-12s after `Enter`
+                // without starting this turn in JSONL, catch it and wait/retry instead of
+                // silently dropping the prompt!
+                if matches!(spec.runtime, AgentRuntime::Agy)
+                    && !saw_jsonl_growth
+                    && started.elapsed() < std::time::Duration::from_secs(12)
+                    && crate::tmux::pane_shows_new_executor_busy_rejection(&before, &last_snapshot)
+                {
+                    rejected_by_busy_executor = true;
+                    break;
+                }
+                if pane_looks_busy(&last_snapshot) {
+                    saw_busy = true;
                 }
                 let cur_activity =
                     resolve_live_activity_for_tmux(&state, &spec, Some(&last_snapshot), None).await;
@@ -4640,6 +5050,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                         continue;
                     }
                     saw_change = true;
+                    saw_busy = true;
                     stable_ticks = 0;
                     let cur_activity = resolve_live_activity_for_tmux(
                         &state,
@@ -4671,6 +5082,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
             // Never prematurely time out while busy chrome/spinners are visible.
             if pane_looks_busy(&last_snapshot) {
                 saw_change = true;
+                saw_busy = true;
                 stable_ticks = 0;
                 let cur_activity = resolve_live_activity_for_tmux(
                     &state,
@@ -4700,38 +5112,118 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
             if saw_change {
                 stable_ticks += 1;
-                let has_terminal_jsonl = runtime_turn.as_ref().is_some_and(|ct| {
-                    !ct.awaiting_tool_result
-                        && crate::transcript::is_terminal_claude_stop_reason(
-                            ct.last_stop_reason.as_deref(),
-                        )
-                });
-                let required = if idle_prompt_now && has_terminal_jsonl {
-                    1
-                } else if idle_prompt_now {
-                    2
-                } else {
-                    4
-                };
-                if stable_ticks >= required {
-                    if let Some(ref ct) = runtime_turn {
-                        if ct.mtime_age_ms < jsonl_settle_quiet_ms(ct, idle_prompt_now) {
-                            continue;
-                        }
-                    }
-                    break;
-                }
-            } else if started.elapsed().as_secs() >= 20 {
-                if let Some(ref ct) = runtime_turn {
-                    if ct.mtime_age_ms < jsonl_settle_quiet_ms(ct, idle_prompt_now) {
-                        continue;
-                    }
-                }
+            }
+            let has_non_echo_delta = saw_change
+                && !saw_busy
+                && !saw_jsonl_growth
+                && !crate::tmux::extract_pane_delta(&before, &last_snapshot, &prompt)
+                    .trim()
+                    .is_empty();
+            if should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+                runtime: &spec.runtime,
+                saw_change,
+                saw_busy,
+                saw_jsonl_growth,
+                has_non_echo_delta,
+                idle_prompt_now,
+                stable_ticks,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                runtime_turn: runtime_turn.as_ref(),
+            }) {
                 break;
             }
         }
 
         if current_watcher_gen(&agent_id) != gen_id {
+            return;
+        }
+
+        if rejected_by_busy_executor {
+            if executor_busy_retries < MAX_EXECUTOR_BUSY_RETRIES {
+                executor_busy_retries += 1;
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    attempt = executor_busy_retries,
+                    max_attempts = MAX_EXECUTOR_BUSY_RETRIES,
+                    "detected AGY executor-busy rejection in tmux pane after Enter; waiting for prior turn to finish before retrying"
+                );
+                match wait_for_executor_ready_for_retry(
+                    &state,
+                    &spec,
+                    &session_name,
+                    gen_id,
+                    executor_busy_retries,
+                )
+                .await
+                {
+                    ExecutorRetryWaitOutcome::Ready => {
+                        pending_effective_prompt = Some(effective_prompt);
+                        continue;
+                    }
+                    ExecutorRetryWaitOutcome::Superseded => return,
+                    ExecutorRetryWaitOutcome::InteractivePrompt(prompt_info) => {
+                        let (_, items) = push_front_queued_prompt(
+                            &state,
+                            &agent_id,
+                            prompt,
+                            "retry_deferred".into(),
+                        );
+                        let _ = emit_queue_updated(
+                            &state,
+                            &agent_id,
+                            spec.project_id.clone(),
+                            &items,
+                        );
+                        let _ = state
+                            .store
+                            .update_agent_session_status(&agent_id, EntityStatus::NeedsInput);
+                        let _ = state
+                            .store
+                            .update_entity_status(&agent_id, EntityStatus::NeedsInput);
+                        let _ = state.store.append_event(
+                            "agent.interactive_prompt",
+                            Some(agent_id.clone()),
+                            spec.project_id.clone(),
+                            json!({
+                                "agent_id": agent_id,
+                                "prompt": prompt_info,
+                                "kind": prompt_info.kind,
+                                "prompt_text": prompt_info.prompt_text,
+                                "options": prompt_info.options,
+                                "tool_name": prompt_info.tool_name,
+                            }),
+                        );
+                        let _ = state.store.append_event(
+                            "agent.status_changed",
+                            Some(agent_id),
+                            spec.project_id,
+                            json!({ "status": EntityStatus::NeedsInput }),
+                        );
+                        return;
+                    }
+                    ExecutorRetryWaitOutcome::TimedOut => {}
+                }
+            }
+            tracing::error!(
+                agent_id = %agent_id,
+                attempts = executor_busy_retries,
+                "AGY executor kept rejecting prompt after retries; preserving prompt at front of queue"
+            );
+            let (_, items) =
+                push_front_queued_prompt(&state, &agent_id, prompt, "retry_deferred".into());
+            let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &items);
+            let _ = state
+                .store
+                .update_agent_session_status(&agent_id, EntityStatus::Idle);
+            let _ = state
+                .store
+                .update_entity_status(&agent_id, EntityStatus::Idle);
+            let _ = state.store.append_event(
+                "agent.status_changed",
+                Some(agent_id),
+                spec.project_id,
+                json!({ "status": EntityStatus::Idle, "reason": "executor_busy_requeued" }),
+            );
             return;
         }
 
@@ -4866,7 +5358,30 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                         "dequeued_id": next_item.id,
                     }),
                 );
+                // Give AGY's executor a brief inter-turn cooldown after finishing the previous
+                // turn before pasting the next queued prompt so it never rejects with
+                // `executor has not processed the previous input yet`.
+                if matches!(spec.runtime, AgentRuntime::Agy) {
+                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    if current_watcher_gen(&agent_id) != gen_id {
+                        let (_, restored) = push_front_queued_prompt(
+                            &state,
+                            &agent_id,
+                            next_item.prompt,
+                            next_item.source,
+                        );
+                        let _ = emit_queue_updated(
+                            &state,
+                            &agent_id,
+                            spec.project_id.clone(),
+                            &restored,
+                        );
+                        return;
+                    }
+                }
                 prompt = next_item.prompt;
+                pending_effective_prompt = None;
+                executor_busy_retries = 0;
                 continue;
             }
         }
@@ -4966,6 +5481,8 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                                 }),
                             );
                             prompt = user_prompt;
+                            pending_effective_prompt = None;
+                            executor_busy_retries = 0;
                             continue;
                         }
 
@@ -4987,6 +5504,8 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                                 }),
                             );
                             prompt = next_prompt;
+                            pending_effective_prompt = None;
+                            executor_busy_retries = 0;
                             continue;
                         }
                     } else {
@@ -9344,6 +9863,243 @@ mod queue_drain_integration_tests {
 
         crate::peer_federation::forget_remote_session_route(&agent_id);
         srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn agy_turn_completion_ignores_stale_previous_turn_done_jsonl_and_echo_only() {
+        let stale_done = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: Some("end_turn".into()),
+            mtime_age_ms: 5_000,
+            active_activity: None,
+        };
+
+        // Regression: immediately after pasting Turn 2 into AGY, `saw_change` flips true from the
+        // prompt echo while `transcript.jsonl` STILL holds Turn 1's `PLANNER_RESPONSE (DONE)`.
+        // The watcher must NOT declare Turn 2 finished at 700ms and paste Turn 3 into AGY's busy executor!
+        assert!(
+            !should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+                runtime: &AgentRuntime::Agy,
+                saw_change: true,
+                saw_busy: false,
+                saw_jsonl_growth: false,
+                has_non_echo_delta: false,
+                idle_prompt_now: true,
+                stable_ticks: 2,
+                elapsed_ms: 700,
+                runtime_turn: Some(&stale_done),
+            }),
+            "stale DONE from Turn 1 must never terminate Turn 2 before AGY starts"
+        );
+
+        // Even once Turn 2's JSONL grows and finishes, AGY requires the 900ms quiet floor + 2 idle ticks.
+        let fresh_too_soon = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: Some("end_turn".into()),
+            mtime_age_ms: 350,
+            active_activity: None,
+        };
+        assert!(!should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+            runtime: &AgentRuntime::Agy,
+            saw_change: true,
+            saw_busy: true,
+            saw_jsonl_growth: true,
+            has_non_echo_delta: true,
+            idle_prompt_now: true,
+            stable_ticks: 2,
+            elapsed_ms: 4_000,
+            runtime_turn: Some(&fresh_too_soon),
+        }));
+
+        let fresh_settled = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: Some("end_turn".into()),
+            mtime_age_ms: 950,
+            active_activity: None,
+        };
+        assert!(should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+            runtime: &AgentRuntime::Agy,
+            saw_change: true,
+            saw_busy: true,
+            saw_jsonl_growth: true,
+            has_non_echo_delta: true,
+            idle_prompt_now: true,
+            stable_ticks: 2,
+            elapsed_ms: 4_500,
+            runtime_turn: Some(&fresh_settled),
+        }));
+
+        // Claude keeps its fast 250ms / 1-tick completion once THIS turn's JSONL grew.
+        let claude_done = crate::transcript::ClaudeJsonlTurnState {
+            awaiting_tool_result: false,
+            last_stop_reason: Some("end_turn".into()),
+            mtime_age_ms: 260,
+            active_activity: None,
+        };
+        assert!(should_complete_tmux_turn(&TmuxTurnCompletionCheck {
+            runtime: &AgentRuntime::Claude,
+            saw_change: true,
+            saw_busy: true,
+            saw_jsonl_growth: true,
+            has_non_echo_delta: true,
+            idle_prompt_now: true,
+            stable_ticks: 1,
+            elapsed_ms: 2_000,
+            runtime_turn: Some(&claude_done),
+        }));
+    }
+
+    #[tokio::test]
+    async fn push_front_preserves_fifo_order_and_normal_send_never_jumps_pending_queue() {
+        let (state, tmp) = test_state("agy-fifo-order");
+        let agent_id = format!("agt_fifo_{}", uuid::Uuid::now_v7().simple());
+        let now = Utc::now();
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "agy-fifo-test".into(),
+                runtime: AgentRuntime::Agy,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Simulate Message 3 already sitting in the queue when Message 2 is deferred back to front.
+        push_queued_prompt(&state, &agent_id, "message 3".into(), "workspace".into(), None);
+        let (_, after_front) = push_front_queued_prompt(
+            &state,
+            &agent_id,
+            "message 2".into(),
+            "retry_deferred".into(),
+        );
+        assert_eq!(after_front.len(), 2);
+        assert_eq!(after_front[0].prompt, "message 2");
+        assert_eq!(after_front[1].prompt, "message 3");
+
+        // A normal UI send (no `delivery_mode: "queue"` metadata) arriving while `status == Idle`
+        // and runnable items are pending MUST queue behind Message 3 rather than jumping ahead!
+        let (res, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "message 4".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.get("queued").and_then(|v| v.as_bool()), Some(true));
+        let final_q = list_queued_prompts(&agent_id);
+        assert_eq!(
+            final_q.iter().map(|i| i.prompt.as_str()).collect::<Vec<_>>(),
+            vec!["message 2", "message 3", "message 4"]
+        );
+
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rapid_back_to_back_prompts_serialize_and_queue_instead_of_racing_tmux() {
+        let (state, tmp) = test_state("agy-rapid-send-race");
+        let agent_id = format!("agt_race_{}", uuid::Uuid::now_v7().simple());
+        let now = Utc::now();
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "agy-race-test".into(),
+                runtime: AgentRuntime::Agy,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Dispatch two distinct prompts immediately back-to-back without pre-holding any watcher
+        // guard. Prompt 1 must claim the turn synchronously BEFORE spawning so Prompt 2 queues
+        // cleanly instead of racing into tmux!
+        let (first, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "first message".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let (second, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "second message".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(first.get("queued").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(second.get("queued").and_then(|v| v.as_bool()), Some(true));
+        let q = list_queued_prompts(&agent_id);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].prompt, "second message");
+
+        cancel_watcher(&agent_id);
+        clear_prompt_queue(&agent_id);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
