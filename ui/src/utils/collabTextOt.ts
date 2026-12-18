@@ -327,6 +327,28 @@ export function transformCursorRange(
 
 const LEGACY_ACK_TIMEOUT_MS = 350;
 
+export type PeerCursorIdlePhase = 'active' | 'fading' | 'hidden';
+
+export const DEFAULT_PEER_CURSOR_FADE_MS = 6_000;
+export const DEFAULT_PEER_CURSOR_HIDE_MS = 12_000;
+
+/**
+ * Computes the visibility phase of a remote collaborator's cursor based on how long they have
+ * been idle since their last cursor move, selection change, or keystroke.
+ */
+export function computePeerCursorIdlePhase(
+  lastActiveMs: number,
+  nowMs: number,
+  opts?: { fadeAfterMs?: number; hideAfterMs?: number }
+): PeerCursorIdlePhase {
+  const fadeAfterMs = opts?.fadeAfterMs ?? DEFAULT_PEER_CURSOR_FADE_MS;
+  const hideAfterMs = opts?.hideAfterMs ?? DEFAULT_PEER_CURSOR_HIDE_MS;
+  const idleMs = Math.max(0, nowMs - lastActiveMs);
+  if (idleMs >= hideAfterMs) return 'hidden';
+  if (idleMs >= fadeAfterMs) return 'fading';
+  return 'active';
+}
+
 /**
  * Client-side Google Docs (Jupiter) OT state machine for a single session prompt draft.
  * Ensures concurrent typing across Mac, Windows, and Android converges cleanly without
@@ -341,6 +363,8 @@ export class CollabDraftOtSession {
   pendingOps: CollabTextOp[] = [];
   private nextClientOpId = 1;
   private selfClientId: string;
+  private hasReceivedServerAck = false;
+  private unackedRetransmits = 0;
 
   constructor(selfClientId: string, initialText = '') {
     this.selfClientId = selfClientId;
@@ -359,6 +383,7 @@ export class CollabDraftOtSession {
     this.inFlight = null;
     this.inFlightSentAt = 0;
     this.pendingOps = [];
+    this.unackedRetransmits = 0;
   }
 
   /**
@@ -372,15 +397,14 @@ export class CollabDraftOtSession {
   }
 
   /**
-   * Hydrate from a `RoomSnapshot` draft when joining a room.
+   * Hydrate from an authoritative `RoomSnapshot` draft when joining a room.
+   * Accepts lower snapshot versions too when idle (e.g. after room eviction or hub restart)
+   * so a stale higher client version can never block future edits from peer devices.
    */
   hydrateFromSnapshot(draft: { text: string; version: number }): {
     nextLocalText: string;
     changed: boolean;
   } {
-    if (draft.version < this.serverVersion) {
-      return { nextLocalText: this.localText, changed: false };
-    }
     if (this.inFlight || this.pendingOps.length > 0) {
       return { nextLocalText: this.localText, changed: false };
     }
@@ -434,17 +458,41 @@ export class CollabDraftOtSession {
   }
 
   /**
-   * Flush buffered `pendingOps` if the server has not emitted a `DraftAck` within
-   * `LEGACY_ACK_TIMEOUT_MS` (e.g. talking to an older pre-OT daemon, or a dropped/errored frame).
-   * Prevents typing from ever stalling in `pendingOps`.
+   * Flush buffered `pendingOps` (or retransmit an unacknowledged `inFlight` edit on a modern OT
+   * daemon) if the server has not emitted a `DraftAck` within `LEGACY_ACK_TIMEOUT_MS`.
+   * Prevents typing from ever stalling in `pendingOps` or silently dropping a first keystroke.
    */
   flushUnackedTimeout(nowMs = Date.now()): CollabTextOp | null {
     if (!this.inFlight) return null;
     if (nowMs - this.inFlightSentAt < LEGACY_ACK_TIMEOUT_MS) return null;
+
+    if (this.hasReceivedServerAck && this.unackedRetransmits < 2) {
+      // Server supports `draft_ack`, so a missing ack means the frame was likely lost/raced
+      // during room join or reconnect. Recompute one clean op from `syncedText -> localText`
+      // without fabricating a local version bump ahead of the server.
+      this.unackedRetransmits += 1;
+      const retryOp = computeTextOp(
+        this.syncedText,
+        this.localText,
+        this.serverVersion,
+        this.nextClientOpId++
+      );
+      this.pendingOps = [];
+      if (retryOp) {
+        this.inFlight = retryOp;
+        this.inFlightSentAt = nowMs;
+      } else {
+        this.inFlight = null;
+        this.inFlightSentAt = 0;
+      }
+      return retryOp;
+    }
+
     this.syncedText = applyTextOp(this.syncedText, this.inFlight);
     this.serverVersion += 1;
     this.inFlight = null;
     this.inFlightSentAt = 0;
+    this.unackedRetransmits = 0;
 
     if (this.pendingOps.length === 0) {
       return null;
@@ -471,11 +519,15 @@ export class CollabDraftOtSession {
     ack: Pick<CollabDraftAck, 'version' | 'client_op_id' | 'text' | 'ops'>,
     nowMs = Date.now()
   ): { nextOpToSend: CollabTextOp | null; reconciledText: string | null } {
+    this.hasReceivedServerAck = true;
+    this.unackedRetransmits = 0;
     if (
       this.inFlight &&
       (ack.client_op_id == null || this.inFlight.client_op_id === ack.client_op_id)
     ) {
-      this.serverVersion = Math.max(this.serverVersion, ack.version);
+      // Adopt exact authoritative server version (never Math.max, so optimistic/stale client
+      // versions always self-heal downward to match the hub).
+      this.serverVersion = ack.version;
       this.syncedText = ack.text;
       this.inFlight = null;
       this.inFlightSentAt = 0;
@@ -505,7 +557,7 @@ export class CollabDraftOtSession {
       return { nextOpToSend: null, reconciledText: null };
     }
 
-    this.serverVersion = Math.max(this.serverVersion, ack.version);
+    this.serverVersion = ack.version;
     return { nextOpToSend: null, reconciledText: null };
   }
 
@@ -527,9 +579,8 @@ export class CollabDraftOtSession {
     remoteCursorEnd: number | null;
   } {
     if (
-      incoming.version < this.serverVersion ||
-      (incoming.version === this.serverVersion &&
-        (this.inFlight !== null || this.pendingOps.length > 0 || incoming.text === this.localText))
+      incoming.version === this.serverVersion &&
+      (this.inFlight !== null || this.pendingOps.length > 0 || incoming.text === this.localText)
     ) {
       return {
         nextLocalText: this.localText,
@@ -537,6 +588,44 @@ export class CollabDraftOtSession {
         changed: false,
         remoteCursorStart: incoming.cursor_start ?? null,
         remoteCursorEnd: incoming.cursor_end ?? null,
+      };
+    }
+
+    // WebSocket over TCP is strictly ordered, so a broadcast with `version < this.serverVersion`
+    // means the server room was recreated/evicted or our client optimistically bumped ahead of
+    // the hub. Resync cleanly to the hub's authoritative version instead of permanently dropping
+    // edits from the peer device!
+    if (incoming.version < this.serverVersion) {
+      const prevLocal = this.localText;
+      this.syncedText = incoming.text;
+      this.serverVersion = incoming.version;
+
+      let nextLocalText = incoming.text;
+      if (this.inFlight || this.pendingOps.length > 0) {
+        const localUnsentOps: CollabTextOp[] = [];
+        if (this.inFlight) localUnsentOps.push(this.inFlight);
+        if (this.pendingOps.length > 0) localUnsentOps.push(...this.pendingOps);
+        nextLocalText = applyTextOps(incoming.text, localUnsentOps);
+      }
+      const resyncOp = computeTextOp(prevLocal, nextLocalText, incoming.version);
+      const changed = nextLocalText !== prevLocal;
+      this.localText = nextLocalText;
+
+      const maxLen = this.localText.length;
+      const remoteCs =
+        typeof incoming.cursor_start === 'number'
+          ? Math.max(0, Math.min(maxLen, incoming.cursor_start))
+          : null;
+      const remoteCe =
+        typeof incoming.cursor_end === 'number'
+          ? Math.max(0, Math.min(maxLen, incoming.cursor_end))
+          : remoteCs;
+      return {
+        nextLocalText,
+        remoteOpsAppliedToLocal: resyncOp ? [resyncOp] : [],
+        changed,
+        remoteCursorStart: remoteCs,
+        remoteCursorEnd: remoteCe,
       };
     }
 
@@ -665,37 +754,37 @@ const COLLABORATOR_PALETTE: ReadonlyArray<CollaboratorColorToken> = [
     caret: '#38bdf8',
     tagBg: '#0284c7',
     tagText: '#f8fafc',
-    selectionBg: 'rgba(56, 189, 248, 0.22)',
+    selectionBg: 'rgba(56, 189, 248, 0.11)',
   },
   {
     caret: '#a78bfa',
     tagBg: '#7c3aed',
     tagText: '#f8fafc',
-    selectionBg: 'rgba(167, 139, 250, 0.22)',
+    selectionBg: 'rgba(167, 139, 250, 0.11)',
   },
   {
     caret: '#34d399',
     tagBg: '#059669',
     tagText: '#f8fafc',
-    selectionBg: 'rgba(52, 211, 153, 0.22)',
+    selectionBg: 'rgba(52, 211, 153, 0.11)',
   },
   {
     caret: '#fbbf24',
     tagBg: '#d97706',
     tagText: '#ffffff',
-    selectionBg: 'rgba(251, 191, 36, 0.22)',
+    selectionBg: 'rgba(251, 191, 36, 0.11)',
   },
   {
     caret: '#fb7185',
     tagBg: '#e11d48',
     tagText: '#fff1f2',
-    selectionBg: 'rgba(251, 113, 133, 0.22)',
+    selectionBg: 'rgba(251, 113, 133, 0.11)',
   },
   {
     caret: '#60a5fa',
     tagBg: '#2563eb',
     tagText: '#f8fafc',
-    selectionBg: 'rgba(96, 165, 250, 0.22)',
+    selectionBg: 'rgba(96, 165, 250, 0.11)',
   },
 ];
 

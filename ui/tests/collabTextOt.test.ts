@@ -5,6 +5,7 @@ import {
   applyTextOps,
   assignCollaboratorColor,
   CollabDraftOtSession,
+  computePeerCursorIdlePhase,
   computeTextOp,
   transformCursorPos,
   transformCursorRange,
@@ -282,11 +283,108 @@ test('CollabDraftOtSession reconciles equal-version remote broadcast when idle a
   assert.equal(res.remoteCursorStart, 19);
 });
 
-test('assignCollaboratorColor is deterministic and returns valid tokens', () => {
+test('assignCollaboratorColor is deterministic and returns valid translucent selection tokens', () => {
   const a1 = assignCollaboratorColor('mac-mbp-123');
   const a2 = assignCollaboratorColor('mac-mbp-123');
   assert.deepEqual(a1, a2);
   assert.ok(a1.caret.startsWith('#'));
   assert.ok(a1.tagBg.startsWith('#'));
   assert.ok(a1.selectionBg.startsWith('rgba('));
+  assert.ok(a1.selectionBg.includes('0.11'));
+});
+
+test('computePeerCursorIdlePhase transitions active -> fading -> hidden as peer idles', () => {
+  assert.equal(computePeerCursorIdlePhase(10_000, 10_000), 'active');
+  assert.equal(computePeerCursorIdlePhase(10_000, 15_999), 'active');
+  assert.equal(computePeerCursorIdlePhase(10_000, 16_000), 'fading');
+  assert.equal(computePeerCursorIdlePhase(10_000, 21_999), 'fading');
+  assert.equal(computePeerCursorIdlePhase(10_000, 22_000), 'hidden');
+  assert.equal(computePeerCursorIdlePhase(10_000, 90_000), 'hidden');
+  // Future/clock-skewed timestamp stays active
+  assert.equal(computePeerCursorIdlePhase(20_000, 19_000), 'active');
+});
+
+test('CollabDraftOtSession resyncs downward when hub room resets so Mac -> Windows never drops text', () => {
+  const macActor = makeActor('mac-mbp', 'MacBook Pro');
+  const win = new CollabDraftOtSession('win-pc', '');
+
+  // Windows previously reached serverVersion=12 before the room was evicted or hub restarted.
+  win.hydrateFromSnapshot({ text: 'old draft', version: 12 });
+  assert.equal(win.serverVersion, 12);
+
+  // Mac starts fresh on the recreated hub room (v1, v2) and broadcasts to Windows.
+  const b1 = win.handleRemoteBroadcast({
+    text: 'Hello',
+    version: 1,
+    ops: [{ base_version: 0, index: 0, delete_count: 0, insert: 'Hello' }],
+    cursor_start: 5,
+    cursor_end: 5,
+    updated_by: macActor,
+  });
+  assert.equal(b1.changed, true);
+  assert.equal(b1.nextLocalText, 'Hello');
+  assert.equal(win.serverVersion, 1);
+  assert.equal(b1.remoteCursorStart, 5);
+
+  const b2 = win.handleRemoteBroadcast({
+    text: 'Hello from Mac',
+    version: 2,
+    ops: [{ base_version: 1, index: 5, delete_count: 0, insert: ' from Mac' }],
+    cursor_start: 14,
+    cursor_end: 14,
+    updated_by: macActor,
+  });
+  assert.equal(b2.changed, true);
+  assert.equal(b2.nextLocalText, 'Hello from Mac');
+  assert.equal(win.serverVersion, 2);
+});
+
+test('CollabDraftOtSession handleAck and hydrateFromSnapshot adopt authoritative lower server version', () => {
+  const win = new CollabDraftOtSession('win-pc', '');
+  win.hydrateFromSnapshot({ text: 'stale', version: 10 });
+  assert.equal(win.serverVersion, 10);
+
+  // Authoritative RoomSnapshot at v2 heals version downward
+  const snap = win.hydrateFromSnapshot({ text: 'fresh', version: 2 });
+  assert.equal(snap.changed, true);
+  assert.equal(snap.nextLocalText, 'fresh');
+  assert.equal(win.serverVersion, 2);
+
+  // Even if client somehow drifted to v9, an authoritative DraftAck at v3 resets to v3
+  win.serverVersion = 9;
+  const edit = win.applyLocalEdit('fresh!', 1000);
+  assert.ok(edit.opToSend);
+  win.handleAck(
+    {
+      version: 3,
+      client_op_id: edit.opToSend.client_op_id,
+      text: 'fresh!',
+      ops: [{ base_version: 2, index: 5, delete_count: 0, insert: '!' }],
+    },
+    1020
+  );
+  assert.equal(win.serverVersion, 3);
+});
+
+test('CollabDraftOtSession retransmits lost op on modern ack-capable hub without faking version', () => {
+  const mac = new CollabDraftOtSession('mac-mbp', '');
+  const e1 = mac.applyLocalEdit('a', 1000);
+  assert.ok(e1.opToSend);
+  mac.handleAck(
+    {
+      version: 1,
+      client_op_id: e1.opToSend.client_op_id,
+      text: 'a',
+      ops: [e1.opToSend],
+    },
+    1020
+  );
+  // Second edit is sent but dropped before reaching hub (no ack arrives)
+  const e2 = mac.applyLocalEdit('ab', 1100);
+  assert.ok(e2.opToSend);
+  const retry = mac.flushUnackedTimeout(1600);
+  assert.ok(retry);
+  assert.equal(retry.base_version, 1);
+  assert.equal(retry.insert, 'b');
+  assert.equal(mac.serverVersion, 1);
 });

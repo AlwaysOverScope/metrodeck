@@ -6338,12 +6338,30 @@ const collabDraftPeers = computed(() =>
   activeCollabDraftRoom.value ? collab.getOtherPeersInRoom(activeCollabDraftRoom.value) : []
 );
 
+function isSameCollabUserActor(actor: import('@/types/protocol').CollabActor | null | undefined): boolean {
+  if (!actor) return false;
+  const self = collab.selfActor;
+  if (!self) return false;
+  if (actor.user_id === self.user_id) return true;
+  // In Personal scope, also match verified same-email actors in case one device authenticated via
+  // OIDC and another via a local profile fallback on the same personal hub.
+  if (
+    collab.scope?.kind === 'personal' &&
+    self.email?.trim() &&
+    actor.email?.trim() &&
+    self.email.trim().toLowerCase() === actor.email.trim().toLowerCase()
+  ) {
+    return true;
+  }
+  return false;
+}
+
 const collabComposerCursorPeers = computed(() => {
-  const selfUid = collab.selfActor?.user_id;
+  const self = collab.selfActor;
   return collabDraftPeers.value.filter(
     (p) =>
       typeof p.cursor_start === 'number' &&
-      (!selfUid || p.actor.user_id === selfUid)
+      (!self || isSameCollabUserActor(p.actor))
   );
 });
 
@@ -6410,10 +6428,16 @@ function sendCollabDraftOpNow(payload: {
   text: string;
   op: import('@/types/protocol').CollabTextOp;
 }) {
-  if (!settings.collabEnabled || !settings.collabDraftSync) return;
-  if (collab.connectionState !== 'connected') return;
-  if (!payload.roomId || payload.sessionKey.startsWith('pending:')) return;
   const ot = collabOtSessions.get(payload.sessionKey);
+  if (!settings.collabEnabled || !settings.collabDraftSync || collab.connectionState !== 'connected') {
+    // Never leave a stranded `inFlight` op blocking future keystrokes if a transient disconnect
+    // or settings toggle intercepted a throttled publish.
+    if (ot) {
+      ot.resetTransportState(ot.localText);
+    }
+    return;
+  }
+  if (!payload.roomId || payload.sessionKey.startsWith('pending:')) return;
   const liveOp =
     ot?.inFlight && ot.inFlight.client_op_id === payload.op.client_op_id
       ? ot.inFlight
@@ -6568,15 +6592,18 @@ function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraft
   const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
 
   const { nextOpToSend, reconciledText } = ot.handleAck(ack);
-  collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ot.serverVersion);
+  collabDraftVersions[sessionKey] = ot.serverVersion;
 
   if (reconciledText !== null) {
     persistMergedCollabDraft(sessionKey, reconciledText);
     if (isSelected && !isRecalling.value && promptText.value !== reconciledText) {
       hydratedDraftKey = sessionKey;
       suppressDraftWatch = true;
-      promptText.value = reconciledText;
-      suppressDraftWatch = false;
+      try {
+        promptText.value = reconciledText;
+      } finally {
+        suppressDraftWatch = false;
+      }
       void nextTick(() => {
         autoResizeComposer();
         const curEl = composerEl.value;
@@ -6621,9 +6648,7 @@ function applyIncomingCollabDraft(
     return;
   }
 
-  const selfUserId = collab.selfActor?.user_id;
-  const isSameUser = Boolean(selfUserId && incoming.updated_by.user_id === selfUserId);
-  if (!isSameUser) {
+  if (!isSameCollabUserActor(incoming.updated_by)) {
     // Org teammate draft: never modify local composer (shown as teammate preview chip).
     return;
   }
@@ -6642,7 +6667,7 @@ function applyIncomingCollabDraft(
       return;
     }
     const hydrated = ot.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
-    collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ot.serverVersion);
+    collabDraftVersions[sessionKey] = ot.serverVersion;
     if (!hydrated.changed) return;
     persistMergedCollabDraft(sessionKey, hydrated.nextLocalText);
     if (!hydrated.nextLocalText.trim()) {
@@ -6651,8 +6676,11 @@ function applyIncomingCollabDraft(
     if (isSelected && !isRecalling.value) {
       hydratedDraftKey = sessionKey;
       suppressDraftWatch = true;
-      promptText.value = hydrated.nextLocalText;
-      suppressDraftWatch = false;
+      try {
+        promptText.value = hydrated.nextLocalText;
+      } finally {
+        suppressDraftWatch = false;
+      }
       void nextTick(() => autoResizeComposer());
     }
     return;
@@ -6664,7 +6692,7 @@ function applyIncomingCollabDraft(
   const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
 
   const merged = ot.handleRemoteBroadcast(incoming);
-  collabDraftVersions[sessionKey] = Math.max(collabDraftVersions[sessionKey] ?? 0, ot.serverVersion);
+  collabDraftVersions[sessionKey] = ot.serverVersion;
 
   // Align the authoring peer's cursor in the roomPeers overlay with our local OT state
   if (merged.remoteCursorStart !== null) {
@@ -6687,8 +6715,11 @@ function applyIncomingCollabDraft(
     if (isSelected && !isRecalling.value) {
       hydratedDraftKey = sessionKey;
       suppressDraftWatch = true;
-      promptText.value = merged.nextLocalText;
-      suppressDraftWatch = false;
+      try {
+        promptText.value = merged.nextLocalText;
+      } finally {
+        suppressDraftWatch = false;
+      }
       void nextTick(() => {
         autoResizeComposer();
         const curEl = composerEl.value;
@@ -6792,19 +6823,23 @@ function attachCollabDraftRoom(sessionKey: string | null) {
       return;
     }
     const localVal = promptText.value;
-    const selfUid = collab.selfActor?.user_id;
     const hubHasOwnUserDraft = drafts.some(
-      (d) => d.text.trim().length > 0 && (!selfUid || d.updated_by.user_id === selfUid)
+      (d) => d.text.trim().length > 0 && (!collab.selfActor || isSameCollabUserActor(d.updated_by))
     );
-    if (localVal.trim() && !hubHasOwnUserDraft) {
+    if (!hubHasOwnUserDraft) {
+      // Authoritative snapshot says the hub has no active draft for this user (e.g. room was
+      // evicted or hub restarted). Reset stale local version tracking so v1 peer edits apply cleanly.
+      collabDraftVersions[sessionKey] = 0;
       const ot = getCollabOtSession(sessionKey, '');
-      ot.resetTransportState('');
-      const { opToSend } = ot.applyLocalEdit(localVal);
-      if (opToSend) {
-        dispatchCollabDraftOp(
-          { roomId, projectId: pid, sessionKey, text: localVal, op: opToSend },
-          true
-        );
+      ot.resetTransportState(localVal.trim() ? '' : localVal);
+      if (localVal.trim()) {
+        const { opToSend } = ot.applyLocalEdit(localVal);
+        if (opToSend) {
+          dispatchCollabDraftOp(
+            { roomId, projectId: pid, sessionKey, text: localVal, op: opToSend },
+            true
+          );
+        }
       }
     }
     if (composerEl.value && document.activeElement === composerEl.value) {
