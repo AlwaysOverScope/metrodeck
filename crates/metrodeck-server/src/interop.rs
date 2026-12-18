@@ -631,6 +631,53 @@ pub fn detect_environment_capabilities() -> HostEnvironmentCapabilities {
     fresh
 }
 
+fn probe_local_clis(names: &[&str]) -> BTreeMap<String, Option<String>> {
+    let mut map = BTreeMap::new();
+    for name in names {
+        let found = crate::integrations::resolve_binary_in_path(name, None)
+            .map(|p| p.to_string_lossy().into_owned());
+        map.insert((*name).to_string(), found);
+    }
+    map
+}
+
+fn probe_wsl_clis_from_windows(distro: Option<&str>) -> BTreeMap<String, Option<String>> {
+    let mut map = BTreeMap::new();
+    for k in ["claude", "agy", "codex", "git"] {
+        map.insert(k.to_string(), None);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"; for n in claude agy codex git; do p=$(command -v "$n" 2>/dev/null || true); if [ -n "$p" ]; then printf '%s=%s\n' "$n" "$p"; fi; done"#;
+        let mut cmd = std::process::Command::new("wsl.exe");
+        if let Some(d) = distro.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["-d", d]);
+        }
+        cmd.args(["--", "sh", "-lc", script]).stdin(Stdio::null());
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some((k, v)) = line.split_once('=') {
+                        let key = k.trim();
+                        let val = v.trim();
+                        if map.contains_key(key) && !val.is_empty() {
+                            map.insert(key.to_string(), Some(val.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = distro;
+    map
+}
+
 fn probe_environment_capabilities_uncached() -> HostEnvironmentCapabilities {
     let daemon_os = detect_daemon_os().to_string();
     let current_distro = current_wsl_distro();
@@ -643,7 +690,8 @@ fn probe_environment_capabilities_uncached() -> HostEnvironmentCapabilities {
         let shell = which_in_path("pwsh.exe")
             .or_else(|| which_in_path("powershell.exe"))
             .map(|p| p.to_string_lossy().into_owned());
-        (true, shell, BTreeMap::new())
+        let clis = probe_local_clis(&["claude", "agy", "codex", "git", "pwsh", "powershell"]);
+        (true, shell, clis)
     } else {
         (false, None, BTreeMap::new())
     };
@@ -654,6 +702,13 @@ fn probe_environment_capabilities_uncached() -> HostEnvironmentCapabilities {
         Vec::new()
     };
     let wsl_available = daemon_os == "wsl" || !wsl_distros.is_empty();
+    let wsl_clis = if daemon_os == "wsl" {
+        probe_local_clis(&["claude", "agy", "codex", "git"])
+    } else if daemon_os == "windows" && wsl_available {
+        probe_wsl_clis_from_windows(wsl_distros.first().map(String::as_str))
+    } else {
+        BTreeMap::new()
+    };
 
     let mut supported_targets = vec![SessionExecutionTarget::Native];
     if wsl_available {
@@ -669,6 +724,7 @@ fn probe_environment_capabilities_uncached() -> HostEnvironmentCapabilities {
         windows_interop_available,
         windows_shell,
         windows_clis,
+        wsl_clis,
         wsl_available,
         wsl_distros,
         supported_targets,

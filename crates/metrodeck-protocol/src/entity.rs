@@ -217,6 +217,9 @@ pub struct HostEnvironmentCapabilities {
     /// Detected Windows CLI binary paths (`claude`, `agy`, `codex`, `git`, `pwsh`, `powershell`).
     #[serde(default)]
     pub windows_clis: BTreeMap<String, Option<String>>,
+    /// Detected WSL CLI binary paths (`claude`, `agy`, `codex`, `git`) inside the default WSL distro.
+    #[serde(default)]
+    pub wsl_clis: BTreeMap<String, Option<String>>,
     pub wsl_available: bool,
     #[serde(default)]
     pub wsl_distros: Vec<String>,

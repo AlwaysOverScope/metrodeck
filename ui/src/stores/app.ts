@@ -598,6 +598,7 @@ export const useAppStore = defineStore('app', () => {
     );
   }
   const integrations = ref<ProviderIntegration[]>([]);
+  const peerIntegrationsByInfra = ref<Record<string, ProviderIntegration[]>>({});
   const mcpIntegrations = ref<McpServerIntegration[]>([]);
   const activeLogins = ref<Record<string, ProviderLoginSession>>({});
   const usageSummary = ref<UsageSummaryResponse | null>(null);
@@ -2716,6 +2717,11 @@ export const useAppStore = defineStore('app', () => {
           integrations: [] as ProviderIntegration[],
           active_logins: [] as ProviderLoginSession[],
           isolated_from_host_user: true,
+          peer_integrations: [] as Array<{
+            infra_id: string;
+            infra_name: string;
+            integrations: ProviderIntegration[];
+          }>,
         })),
         api.listMcpIntegrations().catch(() => ({ mcps: [] as McpServerIntegration[] })),
         api.getUsageSummary().catch(() => null),
@@ -2801,6 +2807,15 @@ export const useAppStore = defineStore('app', () => {
       clawtreeSessions.value = mergedCt;
       notifications.value = notifList;
       integrations.value = intRes.integrations ?? [];
+      if (Array.isArray(intRes.peer_integrations)) {
+        const peerMap: Record<string, ProviderIntegration[]> = { ...peerIntegrationsByInfra.value };
+        for (const bucket of intRes.peer_integrations) {
+          if (bucket?.infra_id) {
+            peerMap[bucket.infra_id] = bucket.integrations ?? [];
+          }
+        }
+        peerIntegrationsByInfra.value = peerMap;
+      }
       mcpIntegrations.value = mcpRes.mcps ?? [];
       const loginMap: Record<string, ProviderLoginSession> = {};
       for (const l of intRes.active_logins ?? []) {
@@ -4440,6 +4455,15 @@ export const useAppStore = defineStore('app', () => {
   async function refreshIntegrations() {
     const res = await api.listIntegrations();
     integrations.value = res.integrations ?? [];
+    if (Array.isArray(res.peer_integrations)) {
+      const peerMap: Record<string, ProviderIntegration[]> = { ...peerIntegrationsByInfra.value };
+      for (const bucket of res.peer_integrations) {
+        if (bucket?.infra_id) {
+          peerMap[bucket.infra_id] = bucket.integrations ?? [];
+        }
+      }
+      peerIntegrationsByInfra.value = peerMap;
+    }
     const loginMap: Record<string, ProviderLoginSession> = {};
     for (const l of res.active_logins ?? []) {
       loginMap[l.integration_id] = l;
@@ -8048,6 +8072,7 @@ export const useAppStore = defineStore('app', () => {
     registerBuiltinSttTool,
     triggerDemoInvoiceDraft,
     refreshIntegrations,
+    peerIntegrationsByInfra,
     upsertIntegration,
     deleteIntegration,
     refreshMcpIntegrations,

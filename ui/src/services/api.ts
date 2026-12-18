@@ -722,11 +722,21 @@ export class AeApiClient {
     integrations: ProviderIntegration[];
     active_logins: ProviderLoginSession[];
     isolated_from_host_user: boolean;
+    peer_integrations?: Array<{
+      infra_id: string;
+      infra_name: string;
+      integrations: ProviderIntegration[];
+    }>;
   }> {
     return this.request<{
       integrations: ProviderIntegration[];
       active_logins: ProviderLoginSession[];
       isolated_from_host_user: boolean;
+      peer_integrations?: Array<{
+        infra_id: string;
+        infra_name: string;
+        integrations: ProviderIntegration[];
+      }>;
     }>('/api/v1/integrations');
   }
 

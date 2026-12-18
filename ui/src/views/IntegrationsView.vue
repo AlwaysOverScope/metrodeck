@@ -495,6 +495,19 @@ function handleVisibilityReturn() {
 
 function applyIntegrationsRouteAction() {
   const action = typeof route.query.action === 'string' ? route.query.action : '';
+  const loginProvider = typeof route.query.login === 'string' ? route.query.login.trim().toLowerCase() : '';
+  if (loginProvider) {
+    const group = groups.value.find(
+      (g) =>
+        g.key.toLowerCase() === loginProvider ||
+        String(g.provider).toLowerCase() === loginProvider
+    );
+    if (group) {
+      void router.replace({ path: route.path, query: {} });
+      void addAndLoginAccount(group);
+      return;
+    }
+  }
   if (action === 'bitwarden') {
     openBitwardenModal('secrets');
     void router.replace({ path: route.path, query: {} });
@@ -508,7 +521,7 @@ function applyIntegrationsRouteAction() {
 }
 
 watch(
-  () => route.query.action,
+  () => [route.query.action, route.query.login, app.integrations.length] as const,
   () => {
     applyIntegrationsRouteAction();
   }
