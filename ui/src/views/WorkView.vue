@@ -702,7 +702,7 @@ async function submitRenameSession() {
     app.addToast('danger', 'Rename unavailable', 'External sessions cannot be renamed from MetroDeck.');
     return;
   }
-  if (settings.simulatedOffline || (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl))) {
+  if (settings.simulatedOffline || app.hasNoDaemonBackend) {
     app.addToast('danger', 'Rename failed', 'Reconnect to your daemon to save a session rename.');
     return;
   }
@@ -1432,7 +1432,7 @@ async function onWindowPaste(e: ClipboardEvent) {
       });
       paths.push(res.path);
     }
-    if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
+    if (app.hasNoDaemonBackend) return;
     for (const p of paths) {
       await workAuthorizedFetch(
         `/api/v1/agents/${encodeURIComponent(entityId)}/tmux/send`,
@@ -1459,9 +1459,9 @@ function stripAttachedImageLines(s: string): string {
     .join('\n');
 }
 
-/** Base the feed resolves image attachments against; empty on Android against a local daemon. */
+/** Base the feed resolves image attachments against; empty when running without a daemon backend. */
 const attachmentBaseUrl = computed(() =>
-  isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)
+  app.hasNoDaemonBackend
     ? ''
     : settings.serverUrl.replace(/\/+$/, '')
 );
@@ -2231,6 +2231,7 @@ interface CachedTranscript {
 
 const transcriptCache = reactive<Record<string, CachedTranscript>>({});
 const loadingOlderByAgent = reactive<Record<string, boolean>>({});
+const transcriptErrorByAgent = reactive<Record<string, string | null>>({});
 const transcriptLoadingIds = ref<Set<string>>(new Set());
 const transcriptFetchedIds = ref<Set<string>>(new Set());
 const localPendingPrompts = reactive<Record<string, LocalPendingPrompt[]>>(
@@ -2436,7 +2437,7 @@ function localPendingOutboxEntry(item: LocalPendingPrompt) {
 
 function localPendingWasAccepted(item: LocalPendingPrompt): boolean {
   if (!item.commandId || item.failedError) return false;
-  return !app.outbox.some((e) => e.command.command_id === item.commandId);
+  return app.isCommandAcked(item.commandId);
 }
 
 /**
@@ -2833,8 +2834,9 @@ function sessionSkeletonWidth(key: string): string {
 function isSessionPreviewLoading(s: UnifiedSession): boolean {
   if (!s.entityId) return false;
   if (transcriptFetchedIds.value.has(s.entityId)) return false;
+  if (transcriptErrorByAgent[s.entityId]) return false;
   if (isClientOffline()) return false;
-  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return false;
+  if (app.hasNoDaemonBackend) return false;
   return true;
 }
 
@@ -3026,25 +3028,22 @@ async function prefetchSessionPreviews() {
       (s) =>
         s.entityId &&
         s.entityId !== activeSession.value?.entityId &&
-        !transcriptCache[s.entityId]
+        !transcriptCache[s.entityId] &&
+        !app.prefetchedTranscripts[s.entityId]
     )
     .slice(0, 8);
   if (targets.length === 0) return;
-  // Cap concurrency to 2 so background preview prefetches never starve the active session's
-  // transcript/queue fetches for the browser's 5 HTTP/1.1 connection slots.
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < targets.length) {
-      const next = targets[cursor++];
-      if (next?.entityId) {
-        await fetchLiveTranscript(next.entityId, false, true);
-      }
+  // Concurrency 1: sequential low-priority background prefetch so the active session's
+  // transcript and queue ALWAYS win the HTTP/1.1 connection slots.
+  for (const next of targets) {
+    if (!isWorkViewActive.value || isClientOffline()) return;
+    if (next?.entityId && !transcriptCache[next.entityId]) {
+      await fetchLiveTranscript(next.entityId, false, true);
     }
-  };
-  await Promise.all([worker(), worker()]);
+  }
 }
 
-function schedulePrefetchSessionPreviews(delayMs = 450) {
+function schedulePrefetchSessionPreviews(delayMs = 2000) {
   if (prefetchPreviewsTimer) clearTimeout(prefetchPreviewsTimer);
   prefetchPreviewsTimer = setTimeout(() => {
     prefetchPreviewsTimer = null;
@@ -3057,7 +3056,7 @@ watch(
   () => sessions.value.map((s) => s.entityId).filter(Boolean).join(','),
   () => {
     if (!isWorkViewActive.value) return;
-    schedulePrefetchSessionPreviews(450);
+    schedulePrefetchSessionPreviews(2000);
   },
   { immediate: true }
 );
@@ -3077,7 +3076,7 @@ async function fetchLiveTranscript(
     if (!prefetchOnly) markTranscriptFetched(agentId);
     return;
   }
-  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) {
+  if (app.hasNoDaemonBackend) {
     if (!prefetchOnly) markTranscriptFetched(agentId);
     return;
   }
@@ -3086,6 +3085,7 @@ async function fetchLiveTranscript(
     if (inFlightPrefetches.has(agentId)) return;
     inFlightPrefetches.add(agentId);
   } else {
+    delete transcriptErrorByAgent[agentId];
     // Coalesce bursty refresh triggers for the SAME agent instead of aborting the in-flight GET:
     // aborting on every back-to-back SSE event (`agent.transcript_updated` + `agent.status_changed`)
     // starved Chat whenever a fetch took >50ms. Only abort when switching to a different session.
@@ -3269,6 +3269,7 @@ async function fetchLiveTranscript(
     } else {
       transcriptStablePolls.set(agentId, (transcriptStablePolls.get(agentId) ?? 0) + 1);
     }
+    delete transcriptErrorByAgent[agentId];
     markTranscriptFetched(agentId);
     pruneLocalPendingForAgent(agentId, nextMsgs);
     // When the daemon returned an instant tail-only cold slice while hydrating the full transcript
@@ -3346,10 +3347,12 @@ async function fetchLiveTranscript(
         scrollChatToBottom(effectiveForce);
       }
     }
-  } catch {
-    // Aborted or offline/unreachable: keep warm cache / fall back to local durable eventLog
-    if (!signal?.aborted) {
-      markTranscriptFetched(agentId);
+  } catch (err) {
+    // NEVER call markTranscriptFetched(agentId) inside catch: an empty-cache failure must
+    // surface an honest error + Retry button instead of a blank Welcome screen or stuck skeleton!
+    if (!signal?.aborted && !prefetchOnly) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      transcriptErrorByAgent[agentId] = msg.trim() || 'Could not load session messages.';
     }
   } finally {
     if (prefetchOnly) {
@@ -3495,7 +3498,7 @@ function holdTurnAnchorThroughGrowth(container: HTMLElement, anchor: ScrollAncho
 
 async function loadOlderTranscriptMessages(agentId = activeSession.value?.entityId) {
   if (!agentId || isClientOffline()) return;
-  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
+  if (app.hasNoDaemonBackend) return;
   const cached = transcriptCache[agentId];
   if (!cached || !cached.hasMore || cached.startIndex <= 0 || loadingOlderByAgent[agentId]) {
     return;
@@ -3659,7 +3662,7 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           isDisconnected: isDisconnectedForTray,
           isSyncing: isSyncingForTray,
           nowMs: nowTrayMs,
-          isStranded: isOutboxEntryStranded(e, settings.serverUrl),
+          isStranded: isOutboxEntryStranded(e, settings.serverUrl, app.managedInfras),
         })
       ) {
         visibleTrayOfflinePrompts.push({ prompt: pText });
@@ -4406,73 +4409,33 @@ function jumpToBottomSmooth() {
   });
 }
 
-// Ensure the active session's tmux immediately and stagger background sessions lazily so
-// opening a project never blasts N simultaneous `/tmux/ensure` calls across the 5 HTTP/1.1 slots.
+// Ensure tmux on demand (only when opening the Tmux tab or sending a prompt, NEVER on
+// passive chat mount), with a strict 6s AbortController timeout.
 const ensuredTmuxAt = new Map<string, number>();
-let deferredTmuxEnsureTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function ensureSingleTmuxSession(agentId: string) {
   if (settings.simulatedOffline) return;
-  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
+  if (app.hasNoDaemonBackend) return;
   const spec = app.agents.find((a) => a.entity_id === agentId);
   if (spec?.transport === 'acp') return;
   const now = Date.now();
   const prev = ensuredTmuxAt.get(agentId) ?? 0;
   if (now - prev < 60_000) return;
   ensuredTmuxAt.set(agentId, now);
-  const base = settings.serverUrl.replace(/\/+$/, '');
-  const headers: Record<string, string> = {};
-  if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
-  await fetch(`${base}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`, {
-    method: 'POST',
-    headers,
-  }).catch(() => {
-    ensuredTmuxAt.delete(agentId);
-  });
-}
-
-async function ensureProjectTmuxSessions(agentIds: string[]) {
-  if (settings.simulatedOffline || agentIds.length === 0) return;
-  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
-  const activeId = activeSession.value?.entityId;
-  if (activeId && agentIds.includes(activeId)) {
-    void ensureSingleTmuxSession(activeId);
-  }
-  const rest = agentIds.filter((id) => id !== activeId);
-  if (rest.length === 0) return;
-  if (deferredTmuxEnsureTimer) clearTimeout(deferredTmuxEnsureTimer);
-  deferredTmuxEnsureTimer = setTimeout(() => {
-    deferredTmuxEnsureTimer = null;
-    if (!isWorkViewActive.value) return;
-    void (async () => {
-      for (const id of rest) {
-        if (!isWorkViewActive.value) return;
-        await ensureSingleTmuxSession(id);
-      }
-    })();
-  }, 1500);
-}
-
-watch(
-  () => [
-    activeProject.value?.id ?? '',
-    sessions.value
-      .map((s) => s.entityId)
-      .filter((id): id is string => Boolean(id))
-      .join(','),
-  ] as const,
-  ([projId, idsStr], prev) => {
-    if (!isWorkViewActive.value || !projId || !idsStr) return;
-    const prevProjId = prev?.[0];
-    const ids = idsStr.split(',').filter(Boolean);
-    if (projId !== prevProjId) {
-      // Clear cooldown for this project's sessions on project switch so reconnect runs immediately
-      for (const id of ids) ensuredTmuxAt.delete(id);
+  try {
+    const resp = await workAuthorizedFetch(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`,
+      { method: 'POST' },
+      false,
+      6_000
+    );
+    if (!resp.ok) {
+      ensuredTmuxAt.delete(agentId);
     }
-    void ensureProjectTmuxSessions(ids);
-  },
-  { immediate: true }
-);
+  } catch {
+    ensuredTmuxAt.delete(agentId);
+  }
+}
 
 // Keep per-session transcript cache warm without ever wiping messages to empty on switch!
 watch(
@@ -4488,6 +4451,9 @@ watch(
         finalizingResetTimer = null;
       }
       qaFreeAnswer.value = '';
+    }
+    if (isWorkViewActive.value && mode === 'tmux' && typeof entityId === 'string') {
+      void ensureSingleTmuxSession(entityId);
     }
     if (isWorkViewActive.value && mode === 'chat' && typeof entityId === 'string') {
       hydratePrefetchedTranscript(entityId);
@@ -4520,7 +4486,7 @@ const pendingPrompts = computed(() => {
   const recentDeliveredTexts = recentUserPromptNorms(displayMessages.value);
   return app.outbox
     .filter((e) => {
-      if (isOutboxEntryStranded(e, settings.serverUrl)) return false;
+      if (isOutboxEntryStranded(e, settings.serverUrl, app.managedInfras)) return false;
       if (!isDisconnected && e.status !== 'ambiguous_retry') return false;
       if (e.command.action.type === 'prompt_agent' && s.entityId) {
         if (e.command.action.agent_id !== s.entityId) return false;
@@ -4560,6 +4526,7 @@ const sessionTranscriptState = computed<TranscriptLoadState>(() => {
     hasCache: Boolean(transcriptCache[s.entityId]),
     clientOffline: isClientOffline(),
     syncState: app.syncState,
+    hasError: Boolean(transcriptErrorByAgent[s.entityId]),
   });
 });
 
@@ -4574,11 +4541,25 @@ const sessionTranscriptLoadLabel = computed(() =>
 /** Offline with nothing stored for this session, so there is nothing coming and nothing to show. */
 const isSessionTranscriptOffline = computed(() => sessionTranscriptState.value === 'offline');
 
+/** Last transcript fetch failed with nothing cached; surface honest error + Retry button. */
+const isSessionTranscriptError = computed(() => sessionTranscriptState.value === 'error');
+const activeTranscriptError = computed(() => {
+  const id = activeSession.value?.entityId;
+  return id ? transcriptErrorByAgent[id] ?? null : null;
+});
+
+function retryActiveTranscript() {
+  const id = activeSession.value?.entityId;
+  if (!id) return;
+  delete transcriptErrorByAgent[id];
+  void fetchLiveTranscript(id, false);
+}
+
 const isWorkspaceHydrating = computed(
   () =>
     !isClientOffline() &&
     sessions.value.length === 0 &&
-    (app.loading || app.attachingInfra || app.cloudSyncing || !app.initialSyncDone)
+    (app.loading || !app.initialSyncDone)
 );
 
 watch(
@@ -5615,7 +5596,8 @@ function apiBaseAndHeaders(json = false): { base: string; headers: Record<string
 async function workAuthorizedFetch(
   path: string,
   init: RequestInit = {},
-  json = false
+  json = false,
+  timeoutMs = 6_000
 ): Promise<Response> {
   const { base, headers: baseHeaders } = apiBaseAndHeaders(json);
   const url = `${base}${path}`;
@@ -5623,14 +5605,31 @@ async function workAuthorizedFetch(
     ...baseHeaders,
     ...((init.headers as Record<string, string> | undefined) ?? {}),
   };
-  let resp = await transportAwareFetch(url, { ...init, headers });
+  const runOnce = async (reqHeaders: Record<string, string>): Promise<Response> => {
+    const controller = new AbortController();
+    const outerSignal = init.signal;
+    const onOuterAbort = () => controller.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) controller.abort();
+      else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    const tid = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await transportAwareFetch(
+        url,
+        { ...init, headers: reqHeaders, signal: controller.signal },
+        timeoutMs
+      );
+    } finally {
+      clearTimeout(tid);
+      if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+    }
+  };
+  let resp = await runOnce(headers);
   if (resp.status === 401 && isSafeBearerEndpoint(url)) {
     const fresh = await app.refreshOidcAuthToken().catch(() => null);
     if (fresh) {
-      resp = await transportAwareFetch(url, {
-        ...init,
-        headers: { ...headers, Authorization: `Bearer ${fresh}` },
-      });
+      resp = await runOnce({ ...headers, Authorization: `Bearer ${fresh}` });
     }
   }
   return resp;
@@ -5642,7 +5641,7 @@ async function controlActiveGoal(action: 'pause' | 'resume' | 'stop') {
   goalActionBusy.value = action;
   try {
     let resp: Response | null = null;
-    if (!isClientOffline() && !(isAndroidMobile.value && isLocalhostUrl(settings.serverUrl))) {
+    if (!isClientOffline() && !app.hasNoDaemonBackend) {
       resp = await workAuthorizedFetch(
         `/api/v1/agents/${encodeURIComponent(entityId)}/goal`,
         {
@@ -5834,6 +5833,7 @@ function onSignOutClearCaches() {
   for (const k of Object.keys(liveInteractivePrompts)) delete liveInteractivePrompts[k];
   for (const k of Object.keys(bgActivityByAgent)) delete bgActivityByAgent[k];
   for (const k of Object.keys(loadingOlderByAgent)) delete loadingOlderByAgent[k];
+  for (const k of Object.keys(transcriptErrorByAgent)) delete transcriptErrorByAgent[k];
   for (const k of Object.keys(locallySettledIdleFp)) delete locallySettledIdleFp[k];
   for (const k of Object.keys(draftCache)) delete draftCache[k];
   transcriptFetchedIds.value = new Set();
@@ -5865,18 +5865,35 @@ onMounted(() => {
   scheduleTranscriptPoll();
 });
 
+let hasCompletedInitialActivation = false;
+
 onActivated(() => {
   isWorkViewActive.value = true;
   if (selectedKey.value && hydratedDraftKey !== selectedKey.value) {
     void loadDraftIntoComposer(selectedKey.value);
+  }
+  // On initial mount under <KeepAlive>, onActivated runs right after onMounted where immediate
+  // watchers ALREADY dispatched refreshWorkspaceTerminals, loadAgentQueue, fetchLiveTranscript,
+  // and schedulePrefetchSessionPreviews. Skip duplicate boot fetches on the first activation!
+  if (!hasCompletedInitialActivation) {
+    hasCompletedInitialActivation = true;
+    scheduleTranscriptPoll();
+    if (
+      selectedKey.value &&
+      workMode.value === 'chat' &&
+      !activeVmTerminal.value &&
+      !activeBrowserTab.value
+    ) {
+      requestSessionScrollRestore(selectedKey.value);
+    }
+    return;
   }
   void refreshWorkspaceTerminals();
   const activeIds = sessions.value
     .map((s) => s.entityId)
     .filter((id): id is string => Boolean(id));
   if (activeIds.length > 0) {
-    void ensureProjectTmuxSessions(activeIds);
-    schedulePrefetchSessionPreviews(450);
+    schedulePrefetchSessionPreviews(2000);
   }
   const entityId = activeSession.value?.entityId;
   if (entityId) {
@@ -5885,6 +5902,8 @@ onActivated(() => {
     void app.loadAgentQueue(entityId);
     if (workMode.value === 'chat') {
       void fetchLiveTranscript(entityId, false);
+    } else if (workMode.value === 'tmux') {
+      void ensureSingleTmuxSession(entityId);
     }
     void fetchBackgroundActivity(entityId);
   }
@@ -7387,7 +7406,7 @@ const activeBgActivity = computed<AgentBackgroundActivity>(() => {
 
 async function fetchBackgroundActivity(agentId?: string, manual = false) {
   const aid = agentId ?? activeSession.value?.entityId;
-  if (!aid || isClientOffline() || (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl))) {
+  if (!aid || isClientOffline() || app.hasNoDaemonBackend) {
     return;
   }
   if (manual) {
@@ -8034,7 +8053,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
 
   const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
   for (const entry of app.outbox) {
-    const stranded = isOutboxEntryStranded(entry, settings.serverUrl);
+    const stranded = isOutboxEntryStranded(entry, settings.serverUrl, app.managedInfras);
     if (
       !shouldShowOutboxEntryInQueueTray({
         status: entry.status,
@@ -8489,6 +8508,7 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
     }
 
     try {
+      void ensureSingleTmuxSession(entityId);
       const promptRes = await app.promptAgent(entityId, {
         prompt: text,
         source: 'workspace',
@@ -8497,9 +8517,11 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
       // The outbox resolves before the round trip, so the server's actual answer has to be waited
       // for. Read off the ack rather than the entry: `OutboxEntry` has no `result`, and the cast
       // that used to pretend otherwise meant this branch never ran.
-      const outcome = interpretPromptAck<QueuedPromptItem>(
-        await app.waitForCommandAck(promptRes.command.command_id)
-      );
+      const ack = await app.waitForCommandAck(promptRes.command.command_id);
+      if (ack?.ok) {
+        app.recordAckedCommandId(promptRes.command.command_id);
+      }
+      const outcome = interpretPromptAck<QueuedPromptItem>(ack);
       if (outcome.queued) {
         if (localId && localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
@@ -8507,7 +8529,7 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
           );
         }
         if (outcome.items) {
-          app.setAgentQueue(entityId, outcome.items);
+          app.setAgentQueue(entityId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
         }
       }
     } catch (err) {
@@ -8655,6 +8677,7 @@ async function sendPrompt(immediate = false) {
     if (isClientDisconnected) {
       await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
     } else if (willQueue) {
+      void ensureSingleTmuxSession(targetId);
       // Optimistically add directly into the docked Queue Tray above the composer (0ms feedback)
       const currentQueue = app.agentQueues[targetId] ?? [];
       const normText = normalizePromptText(text);
@@ -8699,6 +8722,7 @@ async function sendPrompt(immediate = false) {
       });
       scrollChatToBottom(true);
 
+      void ensureSingleTmuxSession(targetId);
       const promptRes = await app.promptAgent(targetId, {
         prompt: text,
         source: 'workspace',
@@ -8706,9 +8730,7 @@ async function sendPrompt(immediate = false) {
       });
       // If the daemon queued this prompt (e.g., turn started right before send arrived),
       // drop the optimistic chat bubble immediately so it only lives in Queued (N).
-      // Remember which command carried this prompt. Once the daemon acks it, `SyncEngine` drops
-      // the entry from the outbox, and that absence is what tells us the prompt was accepted —
-      // so a slow transcript echo can no longer be mistaken for a message that never arrived.
+      // Remember which command carried this prompt so explicit ack tracking confirms acceptance.
       const carried = localPendingPrompts[targetId]?.find((lp) => lp.id === localId);
       if (carried) {
         carried.commandId = promptRes?.command?.command_id;
@@ -8717,6 +8739,9 @@ async function sendPrompt(immediate = false) {
       // immediately once the command is durably queued and dispatched (the optimistic bubble
       // continues showing its "sending" badge until the ack settles).
       void app.waitForCommandAck(promptRes.command.command_id).then((ack) => {
+        if (ack?.ok) {
+          app.recordAckedCommandId(promptRes.command.command_id);
+        }
         const outcome = interpretPromptAck<QueuedPromptItem>(ack);
         if (outcome.rejected) {
           const item = localPendingPrompts[targetId]?.find((lp) => lp.id === localId);
@@ -8732,7 +8757,7 @@ async function sendPrompt(immediate = false) {
             );
           }
           if (outcome.items) {
-            app.setAgentQueue(targetId, outcome.items);
+            app.setAgentQueue(targetId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
           }
         }
         if (isGoalCmd) {
@@ -8787,6 +8812,7 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
   });
   scrollChatToBottom(true);
 
+  void ensureSingleTmuxSession(entityId);
   const promptRes = await app.promptAgent(entityId, {
     prompt: item.text,
     source: 'workspace',
@@ -8796,6 +8822,9 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
     carried.commandId = promptRes?.command?.command_id;
   }
   void app.waitForCommandAck(promptRes.command.command_id).then((ack) => {
+    if (ack?.ok) {
+      app.recordAckedCommandId(promptRes.command.command_id);
+    }
     const outcome = interpretPromptAck<QueuedPromptItem>(ack);
     if (outcome.rejected) {
       const lp = localPendingPrompts[entityId]?.find((x) => x.id === localId);
@@ -8806,7 +8835,9 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
       localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
         (lp) => lp.id !== localId
       );
-      if (outcome.items) app.setAgentQueue(entityId, outcome.items);
+      if (outcome.items) {
+        app.setAgentQueue(entityId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+      }
     }
     void fetchLiveTranscript(entityId, false);
   });
@@ -11340,7 +11371,7 @@ async function spawnWithRuntime(
   };
 
   const canSpawnDirectly =
-    !settings.simulatedOffline && !(isAndroidMobile.value && isLocalhostUrl(settings.serverUrl));
+    !settings.simulatedOffline && !app.hasNoDaemonBackend;
 
   if (!canSpawnDirectly) {
     try {
@@ -13259,6 +13290,22 @@ async function quickApproveSessionReview(approvalId: string) {
                     />
                   </svg>
                   <span>Delete</span>
+                </button>
+              </div>
+              <div
+                v-else-if="isSessionTranscriptError"
+                class="welcome-error-note"
+                role="alert"
+              >
+                <div class="welcome-error-note__text">
+                  Could not load session messages: {{ activeTranscriptError }}
+                </div>
+                <button
+                  type="button"
+                  class="ae-btn ae-btn--sm welcome-error-note__retry"
+                  @click="retryActiveTranscript"
+                >
+                  Retry
                 </button>
               </div>
               <div
@@ -18183,6 +18230,32 @@ async function quickApproveSessionReview(approvalId: string) {
   line-height: 1.45;
   color: var(--ae-text-muted);
   text-align: center;
+}
+
+.welcome-error-note {
+  margin-top: 12px;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--ae-radius-md);
+  border: 1px solid var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.welcome-error-note__text {
+  color: var(--ae-text-primary);
+  word-break: break-word;
+}
+
+.welcome-error-note__retry {
+  min-width: 84px;
 }
 
 .stream-loading {

@@ -25,7 +25,7 @@ import {
   loadDeviceSession,
   refreshDeviceSession,
 } from '@/services/driveSync';
-import { isLocalhostUrl, probeIsDaemonEndpoint } from '@/services/endpointRace';
+import { isLocalhostUrl, raceInfraEndpoints } from '@/services/endpointRace';
 import { loadSavedInfras } from '@/services/pairing';
 import { isTauriRuntime } from '@/services/tauriBridge';
 import {
@@ -457,7 +457,21 @@ export const useCollabStore = defineStore('collab', () => {
         serverUrl: settings.serverUrl,
         daemonRelayUrl: daemonConfig.value?.relay_url ?? null,
         candidates,
-        probeDaemonUrl: (url) => probeIsDaemonEndpoint(url, undefined, 3000),
+        raceCandidateUrls: async (urls) => {
+          const epCands = urls.map((url, idx) => ({
+            kind: (url.includes('.ts.net') || /^https?:\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(url)
+              ? 'tailscale'
+              : url.includes('.netbird.')
+                ? 'netbird'
+                : url.startsWith('https://')
+                  ? 'public'
+                  : 'lan') as 'tailscale' | 'netbird' | 'public' | 'lan',
+            url,
+            priority: idx + 1,
+          }));
+          const race = await raceInfraEndpoints(epCands, undefined, 1500, { fastFailover: true });
+          return race.reachable && race.isDaemon ? race.url : null;
+        },
         rankRoutes: async (urls) => {
           try {
             return (await api.rankNetworkRoutes(urls)).routes ?? null;

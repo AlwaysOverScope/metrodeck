@@ -98,6 +98,12 @@ pub fn in_cgnat(ip: Ipv4Addr) -> bool {
     in_net(ip, Ipv4Addr::new(100, 64, 0, 0), 10)
 }
 
+/// Tailscale's CGNAT IPv6 ULA range (`fd7a:115c:a1e0::/48`).
+pub fn in_tailscale_ula_v6(ip: std::net::Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+}
+
 /// Host names that *look* like a mesh address (MagicDNS / NetBird names, CGNAT literals). A hint
 /// for discovery and display only; never a reason to trust a route.
 pub fn looks_like_mesh_host(host: &str) -> bool {
@@ -304,49 +310,176 @@ fn detect_tunnels() -> Vec<MeshTunnel> {
     let interfaces = list_interfaces();
     let mut tunnels: Vec<MeshTunnel> =
         interfaces.iter().filter_map(|i| classify_interface(i, installed)).collect();
-    // Linux: a Tailscale netdev explicitly down means Tailscale is off, whatever the CLI says.
-    let ts_iface_down = interfaces
-        .iter()
-        .any(|i| i.name.to_ascii_lowercase().starts_with("tailscale") && !i.up);
-    for t in cli_reported_tunnels() {
-        if ts_iface_down && t.product == MeshProduct::Tailscale {
-            continue;
-        }
-        if !tunnels.iter().any(|x| x.address == t.address) {
-            tunnels.push(t);
+    // On Unix (Linux/macOS), `getifaddrs` already enumerates every active tunnel interface
+    // directly from the kernel in microseconds; only fall back to CLI probing if `getifaddrs`
+    // returned nothing (or on non-Unix platforms like Windows).
+    #[cfg(unix)]
+    let need_cli = interfaces.is_empty();
+    #[cfg(not(unix))]
+    let need_cli = true;
+    if need_cli {
+        // Linux: a Tailscale netdev explicitly down means Tailscale is off, whatever the CLI says.
+        let ts_iface_down = interfaces
+            .iter()
+            .any(|i| i.name.to_ascii_lowercase().starts_with("tailscale") && !i.up);
+        for t in cli_reported_tunnels() {
+            if ts_iface_down && t.product == MeshProduct::Tailscale {
+                continue;
+            }
+            if !tunnels.iter().any(|x| x.address == t.address) {
+                tunnels.push(t);
+            }
         }
     }
     tunnels
 }
 
 const SNAPSHOT_TTL: Duration = Duration::from_secs(45);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(20);
+const DNS_CACHE_MAX_ENTRIES: usize = 64;
 
-fn snapshot_cache() -> &'static Mutex<Option<(Instant, Arc<Vec<MeshTunnel>>)>> {
-    static C: OnceLock<Mutex<Option<(Instant, Arc<Vec<MeshTunnel>>)>>> = OnceLock::new();
+struct MeshSnapshot {
+    at: Instant,
+    tunnels: Arc<Vec<MeshTunnel>>,
+    refreshing: bool,
+}
+
+fn snapshot_cache() -> &'static Mutex<Option<MeshSnapshot>> {
+    static C: OnceLock<Mutex<Option<MeshSnapshot>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(None))
 }
 
-/// Mesh tunnels connected on this machine (cached for 15 seconds).
+fn mesh_detect_gate() -> &'static Mutex<()> {
+    static GATE: OnceLock<Mutex<()>> = OnceLock::new();
+    GATE.get_or_init(|| Mutex::new(()))
+}
+
+struct SnapshotRefreshGuard {
+    committed: bool,
+}
+
+impl Drop for SnapshotRefreshGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(mut guard) = snapshot_cache().lock() {
+                if let Some(ref mut snap) = *guard {
+                    snap.refreshing = false;
+                }
+            }
+        }
+    }
+}
+
+fn refresh_mesh_snapshot_sync() -> Arc<Vec<MeshTunnel>> {
+    let _gate = mesh_detect_gate().lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = Arc::new(detect_tunnels());
+    if let Ok(mut guard) = snapshot_cache().lock() {
+        *guard = Some(MeshSnapshot {
+            at: Instant::now(),
+            tunnels: fresh.clone(),
+            refreshing: false,
+        });
+    }
+    fresh
+}
+
+type DnsCacheMap = std::collections::HashMap<(String, u16), (Instant, Vec<SocketAddr>)>;
+
+fn hostname_dns_cache() -> &'static Mutex<DnsCacheMap> {
+    static CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn cached_hostname_dns(host: &str, port: u16, now: Instant) -> Option<Vec<SocketAddr>> {
+    let guard = hostname_dns_cache().lock().ok()?;
+    let (at, addrs) = guard.get(&(host.to_string(), port))?;
+    if now.saturating_duration_since(*at) < DNS_CACHE_TTL {
+        Some(addrs.clone())
+    } else {
+        None
+    }
+}
+
+fn cache_hostname_dns(host: String, port: u16, addrs: Vec<SocketAddr>, now: Instant) {
+    if addrs.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = hostname_dns_cache().lock() {
+        guard.retain(|_, (at, _)| now.saturating_duration_since(*at) < DNS_CACHE_TTL);
+        if guard.len() >= DNS_CACHE_MAX_ENTRIES && !guard.contains_key(&(host.clone(), port)) {
+            guard.clear();
+        }
+        guard.insert((host, port), (now, addrs));
+    }
+}
+
+/// Mesh tunnels connected on this machine (cached for 45 seconds, single-flight on cold start,
+/// and non-blocking background refresh on stale hit).
 pub fn connected_meshes() -> Arc<Vec<MeshTunnel>> {
     let cache = snapshot_cache();
+    let mut spawn_bg = false;
+    let cached_tunnels = if let Ok(mut guard) = cache.lock() {
+        if let Some(ref mut snap) = *guard {
+            if snap.at.elapsed() < SNAPSHOT_TTL {
+                return snap.tunnels.clone();
+            }
+            if !snap.refreshing {
+                snap.refreshing = true;
+                spawn_bg = true;
+            }
+            Some(snap.tunnels.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(stale) = cached_tunnels {
+        if spawn_bg {
+            let job = || {
+                let mut guard = SnapshotRefreshGuard { committed: false };
+                let _ = refresh_mesh_snapshot_sync();
+                guard.committed = true;
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(job);
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("mdt-mesh-refresh".into())
+                    .spawn(job);
+            }
+        }
+        return stale;
+    }
+
+    // Cold start: single-flight serialize with double-check so concurrent callers share one probe.
+    let _gate = mesh_detect_gate().lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(guard) = cache.lock() {
-        if let Some((at, ref tunnels)) = *guard {
-            if at.elapsed() < SNAPSHOT_TTL {
-                return tunnels.clone();
+        if let Some(ref snap) = *guard {
+            if snap.at.elapsed() < SNAPSHOT_TTL {
+                return snap.tunnels.clone();
             }
         }
     }
     let fresh = Arc::new(detect_tunnels());
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+        *guard = Some(MeshSnapshot {
+            at: Instant::now(),
+            tunnels: fresh.clone(),
+            refreshing: false,
+        });
     }
     fresh
 }
 
-/// Drops the cached snapshot, e.g. after waking from sleep or a network change.
+/// Drops the cached snapshot and verified DNS cache, e.g. after waking from sleep or a network change.
 pub fn invalidate() {
     if let Ok(mut guard) = snapshot_cache().lock() {
         *guard = None;
+    }
+    if let Ok(mut guard) = hostname_dns_cache().lock() {
+        guard.clear();
     }
 }
 
@@ -516,8 +649,48 @@ fn assess_sync_with(url: &str, tunnels: &[MeshTunnel], egress: &dyn Fn(Ipv4Addr)
     }
 }
 
+/// Verify a set of DNS-resolved `SocketAddr`s against the active mesh tunnels and routing table.
+///
+/// Accepts IPv4-only mesh answers as well as Tailscale dual-stack MagicDNS answers where EVERY
+/// IPv4 address is verified through an active mesh tunnel AND EVERY IPv6 address lies inside
+/// Tailscale's CGNAT ULA range (`fd7a:115c:a1e0::/48`), returning ONLY the verified IPv4
+/// `SocketAddr`s to pin in `PinnedResolver`. Fails closed on any non-mesh IPv4, any non-Tailscale
+/// IPv6, or when no verified IPv4 address is present.
+fn verify_resolved_mesh_addrs(
+    addrs: &[SocketAddr],
+    tunnels: &[MeshTunnel],
+    egress: &dyn Fn(Ipv4Addr) -> Option<Ipv4Addr>,
+) -> Option<(MeshProduct, Vec<SocketAddr>)> {
+    if addrs.is_empty() {
+        return None;
+    }
+    let mut product = None;
+    let mut pinned_v4: Vec<SocketAddr> = Vec::new();
+    for a in addrs {
+        match a.ip() {
+            IpAddr::V4(v4) => match mesh_route_for_ip(tunnels, v4, egress) {
+                Some(m) => {
+                    product = product.or(Some(m));
+                    pinned_v4.push(*a);
+                }
+                None => return None,
+            },
+            IpAddr::V6(v6) => {
+                if !in_tailscale_ula_v6(v6) {
+                    return None;
+                }
+            }
+        }
+    }
+    match product {
+        Some(m) if !pinned_v4.is_empty() => Some((m, pinned_v4)),
+        _ => None,
+    }
+}
+
 /// Full assessment, resolving host names. A name is credential-safe only when **every** address
-/// it resolves to is carried by a connected mesh; those addresses are pinned for the connection.
+/// it resolves to is carried by a connected mesh (or Tailscale dual-stack ULA IPv6 alongside
+/// verified IPv4 mesh addresses); only the verified IPv4 addresses are pinned for the connection.
 pub async fn assess(url: &str) -> RouteAssessment {
     let tunnels = connected_meshes();
     let base = assess_sync_with(url, &tunnels, &egress_source);
@@ -528,23 +701,25 @@ pub async fn assess(url: &str) -> RouteAssessment {
     if p.host.parse::<IpAddr>().is_ok() {
         return base;
     }
+    let now = Instant::now();
+    if let Some(cached_addrs) = cached_hostname_dns(&p.host, p.port, now) {
+        if let Some((m, pinned_v4)) = verify_resolved_mesh_addrs(&cached_addrs, &tunnels, &egress_source) {
+            return assessment(url, RouteKind::Mesh, Some(m), true, Some((p.host, pinned_v4)));
+        }
+        return base;
+    }
     let Ok(Ok(addrs)) =
         tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((p.host.as_str(), p.port))).await
     else {
         return base;
     };
     let addrs: Vec<SocketAddr> = addrs.collect();
-    let mut product = None;
-    for a in &addrs {
-        let IpAddr::V4(v4) = a.ip() else { return base };
-        match mesh_route_for_ip(&tunnels, v4, egress_source) {
-            Some(m) => product = product.or(Some(m)),
-            None => return base,
+    match verify_resolved_mesh_addrs(&addrs, &tunnels, &egress_source) {
+        Some((m, pinned_v4)) => {
+            cache_hostname_dns(p.host.clone(), p.port, pinned_v4.clone(), Instant::now());
+            assessment(url, RouteKind::Mesh, Some(m), true, Some((p.host, pinned_v4)))
         }
-    }
-    match product {
-        Some(m) if !addrs.is_empty() => assessment(url, RouteKind::Mesh, Some(m), true, Some((p.host, addrs))),
-        _ => base,
+        None => base,
     }
 }
 
@@ -688,6 +863,8 @@ pub fn pinned_client(transport: &CredentialTransport, timeout: Duration) -> Opti
             }
             let built = reqwest::Client::builder()
                 .timeout(timeout)
+                .connect_timeout(Duration::from_secs(2))
+                .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .dns_resolver(Arc::new(PinnedResolver {
                     expected_host: host.clone(),
@@ -707,14 +884,48 @@ pub fn pinned_client(transport: &CredentialTransport, timeout: Duration) -> Opti
     }
 }
 
+/// Streaming (no total request timeout) HTTP client bound to a verified mesh route, for long-lived
+/// SSE relays (`connect_timeout` only, `Policy::none()`, `no_proxy()`, pinned DNS).
+pub(crate) fn pinned_streaming_client(
+    transport: &CredentialTransport,
+    connect_timeout: Duration,
+) -> Option<reqwest::Client> {
+    match transport {
+        CredentialTransport::HttpsOrLoopback => None,
+        CredentialTransport::PinnedMesh { host, addrs, .. } => reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(PinnedResolver {
+                expected_host: host.clone(),
+                pinned: addrs.clone(),
+            }))
+            .build()
+            .ok(),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // HTTP API (for the app, so it never keeps its own copy of these rules)
 // ---------------------------------------------------------------------------------------------
 
 /// `GET /api/v1/network/status`: mesh VPNs connected on this machine.
 pub async fn api_network_status() -> axum::Json<serde_json::Value> {
+    let prev = snapshot_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.tunnels.clone()))
+        .unwrap_or_else(|| Arc::new(Vec::new()));
     invalidate();
-    let meshes = connected_meshes();
+    let meshes = match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(connected_meshes),
+    )
+    .await
+    {
+        Ok(Ok(m)) => m,
+        _ => prev,
+    };
     axum::Json(serde_json::json!({ "ok": true, "meshes": &*meshes }))
 }
 
@@ -918,5 +1129,53 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "use crate::net_routes instead: {offenders:#?}");
+    }
+
+    #[test]
+    fn tailscale_dual_stack_magicdns_accepts_ula_v6_and_pins_only_v4() {
+        let t = tunnels();
+        let v4: SocketAddr = "100.86.10.5:8420".parse().unwrap();
+        let ts_v6: SocketAddr = "[fd7a:115c:a1e0::1a2b:3c4d]:8420".parse().unwrap();
+
+        // Dual-stack Tailscale MagicDNS (IPv4 + Tailscale ULA IPv6) succeeds and pins ONLY IPv4.
+        let (product, pinned) = verify_resolved_mesh_addrs(&[v4, ts_v6], &t, &routes)
+            .expect("dual-stack Tailscale MagicDNS must be accepted");
+        assert_eq!(product, MeshProduct::Tailscale);
+        assert_eq!(pinned, vec![v4], "must pin only verified IPv4 addresses");
+
+        // Any non-Tailscale IPv6 (public, LAN ULA, link-local) must fail closed!
+        let public_v6: SocketAddr = "[2001:db8::1]:8420".parse().unwrap();
+        assert!(verify_resolved_mesh_addrs(&[v4, public_v6], &t, &routes).is_none());
+        let other_ula: SocketAddr = "[fd00::1]:8420".parse().unwrap();
+        assert!(verify_resolved_mesh_addrs(&[v4, other_ula], &t, &routes).is_none());
+
+        // Any non-mesh IPv4 mixed in must fail closed!
+        let lan_v4: SocketAddr = "192.168.1.50:8420".parse().unwrap();
+        assert!(verify_resolved_mesh_addrs(&[v4, lan_v4, ts_v6], &t, &routes).is_none());
+
+        // IPv6-only with zero verified IPv4 addresses must fail closed!
+        assert!(verify_resolved_mesh_addrs(&[ts_v6], &t, &routes).is_none());
+    }
+
+    #[test]
+    fn hostname_dns_cache_hits_expires_and_invalidates() {
+        let host = format!("node-{}.tail.ts.net", uuid::Uuid::now_v7().simple());
+        let v4: SocketAddr = "100.86.10.9:8420".parse().unwrap();
+        let t0 = Instant::now();
+
+        assert!(cached_hostname_dns(&host, 8420, t0).is_none());
+        cache_hostname_dns(host.clone(), 8420, vec![v4], t0);
+
+        // Hit within 20s TTL
+        assert_eq!(
+            cached_hostname_dns(&host, 8420, t0 + Duration::from_secs(5)),
+            Some(vec![v4])
+        );
+        // Miss after 20s TTL
+        assert!(cached_hostname_dns(&host, 8420, t0 + DNS_CACHE_TTL + Duration::from_secs(1)).is_none());
+
+        // Invalidate drops cached DNS entries immediately
+        invalidate();
+        assert!(cached_hostname_dns(&host, 8420, t0 + Duration::from_secs(1)).is_none());
     }
 }

@@ -188,7 +188,12 @@ mod desktop {
     use std::process::{Command, Stdio};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    pub type HealthProbeResult = (bool, Option<String>, String);
+
+    const DEFAULT_HEALTH_WAIT: Duration = Duration::from_secs(6);
+    const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
     /// Serializes startup auto-ensure, UI `ensure_local_daemon`, and `restart_local_daemon`
     /// so concurrent callers never double-spawn `metrodeck-daemon` on the same port.
@@ -405,6 +410,19 @@ mod desktop {
         cfg
     }
 
+    /// Reads saved `supervisor.json` or returns defaults without probing WSL2.
+    /// Useful for callers (such as `tray_snapshot` or app exit) that only need
+    /// `bind_addr` / `host_mode` and must never spawn `wsl.exe`.
+    pub fn load_config_fast() -> DaemonSupervisorConfig {
+        let path = config_file_path();
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(cfg) = serde_json::from_str::<DaemonSupervisorConfig>(&raw) {
+                return sanitize_loaded_config(cfg);
+            }
+        }
+        DaemonSupervisorConfig::default()
+    }
+
     pub fn load_config() -> DaemonSupervisorConfig {
         let path = config_file_path();
         if let Ok(raw) = fs::read_to_string(&path) {
@@ -417,11 +435,17 @@ mod desktop {
         // On Windows, prefer the bundled/installed native `metrodeck-daemon.exe` (which stays
         // in lockstep with MetroDeck.exe updates); only fall back to `"wsl2"` by default when
         // no native binary is present and WSL2 distros exist.
+        // Short-circuit before calling `list_wsl_distros()` whenever a native binary is present
+        // so normal Windows installs never spawn `wsl.exe`.
         #[cfg(target_os = "windows")]
         {
             let has_native = bundled_binary_path().is_some()
                 || installed_binary_path().is_some_and(|p| p.exists());
-            let has_wsl = !list_wsl_distros().is_empty();
+            let has_wsl = if has_native {
+                false
+            } else {
+                !list_wsl_distros().is_empty()
+            };
             cfg.backend = resolve_default_windows_backend(has_native, has_wsl).to_string();
         }
         cfg
@@ -457,12 +481,21 @@ mod desktop {
         }
     }
 
-    /// Probe a slice of resolved `SocketAddr`s in order (so `localhost:8420` tries both `[::1]`
-    /// and `127.0.0.1` instead of failing if the OS resolves IPv6 first while the daemon binds IPv4).
+    /// Sort resolved `SocketAddr`s so IPv4 addresses (e.g. `127.0.0.1`) are tried ahead of
+    /// IPv6 addresses (e.g. `[::1]`) while preserving relative order within each family.
+    /// Prevents Windows from burning a closed-port timeout on `[::1]` before trying `127.0.0.1`.
+    pub fn order_addrs_prefer_ipv4(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+        let mut ordered = addrs.to_vec();
+        ordered.sort_by_key(|a| !a.is_ipv4());
+        ordered
+    }
+
+    /// Probe a slice of resolved `SocketAddr`s in IPv4-first order (so `localhost:8420` tries
+    /// `127.0.0.1` before `[::1]` and still falls back across both families).
     pub fn probe_health_addrs(
         addrs: &[SocketAddr],
         host_header: &str,
-    ) -> (bool, Option<String>, String) {
+    ) -> HealthProbeResult {
         if host_header.is_empty()
             || host_header
                 .chars()
@@ -479,13 +512,21 @@ mod desktop {
         }
 
         const MAX_HEALTH_RESPONSE_BYTES: u64 = 64 * 1024;
+        let ordered = order_addrs_prefer_ipv4(addrs);
         let mut last_err = format!("Daemon not listening on {host_header}");
-        for sock in addrs {
-            let Ok(mut stream) = TcpStream::connect_timeout(sock, Duration::from_millis(800)) else {
+        for sock in &ordered {
+            // Loopback SYN-ACK completes in <1ms; keep connect/IO timeouts tight so a
+            // closed port never stalls startup polling (especially on Windows).
+            let (connect_timeout, io_timeout) = if sock.ip().is_loopback() {
+                (Duration::from_millis(150), Duration::from_millis(400))
+            } else {
+                (Duration::from_millis(800), Duration::from_millis(1200))
+            };
+            let Ok(mut stream) = TcpStream::connect_timeout(sock, connect_timeout) else {
                 continue;
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+            let _ = stream.set_read_timeout(Some(io_timeout));
+            let _ = stream.set_write_timeout(Some(io_timeout));
 
             let req = format!(
                 "GET /health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
@@ -588,6 +629,15 @@ mod desktop {
     }
 
     #[cfg(target_os = "windows")]
+    const WSL_DISTROS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+    #[cfg(target_os = "windows")]
+    fn wsl_distros_cache() -> &'static Mutex<Option<(Instant, Vec<String>)>> {
+        static CACHE: OnceLock<Mutex<Option<(Instant, Vec<String>)>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(None))
+    }
+
+    #[cfg(target_os = "windows")]
     fn is_wsl_enabled() -> bool {
         let mut cmd = Command::new(system32_exe("wsl.exe"));
         cmd.arg("--status");
@@ -595,36 +645,52 @@ mod desktop {
         cmd.output().map(|o| o.status.success()).unwrap_or(false)
     }
 
+    #[cfg(target_os = "windows")]
+    fn query_wsl_distros_uncached() -> Vec<String> {
+        if !is_wsl_enabled() {
+            return Vec::new();
+        }
+        let mut cmd = Command::new(system32_exe("wsl.exe"));
+        cmd.args(["-l", "-q"]);
+        apply_no_window(&mut cmd);
+        let Ok(out) = cmd.output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let decoded = decode_wsl_output(&out.stdout);
+        decoded
+            .lines()
+            .map(|l| l.trim().trim_start_matches('\u{feff}').to_string())
+            .filter(|l| {
+                let lower = l.to_ascii_lowercase();
+                !l.is_empty()
+                    && !lower.starts_with("docker-desktop")
+                    && !lower.contains("windows subsystem")
+                    && !lower.contains("no installed distributions")
+                    && !lower.contains("wsl --install")
+                    && !lower.contains("error code")
+                    && !l.contains(':')
+            })
+            .collect()
+    }
+
     pub fn list_wsl_distros() -> Vec<String> {
         #[cfg(target_os = "windows")]
         {
-            if !is_wsl_enabled() {
-                return Vec::new();
+            {
+                let guard = wsl_distros_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_at, distros)) = guard.as_ref() {
+                    if cached_at.elapsed() < WSL_DISTROS_CACHE_TTL {
+                        return distros.clone();
+                    }
+                }
             }
-            let mut cmd = Command::new(system32_exe("wsl.exe"));
-            cmd.args(["-l", "-q"]);
-            apply_no_window(&mut cmd);
-            let Ok(out) = cmd.output() else {
-                return Vec::new();
-            };
-            if !out.status.success() {
-                return Vec::new();
-            }
-            let decoded = decode_wsl_output(&out.stdout);
-            decoded
-                .lines()
-                .map(|l| l.trim().trim_start_matches('\u{feff}').to_string())
-                .filter(|l| {
-                    let lower = l.to_ascii_lowercase();
-                    !l.is_empty()
-                        && !lower.starts_with("docker-desktop")
-                        && !lower.contains("windows subsystem")
-                        && !lower.contains("no installed distributions")
-                        && !lower.contains("wsl --install")
-                        && !lower.contains("error code")
-                        && !l.contains(':')
-                })
-                .collect()
+            let distros = query_wsl_distros_uncached();
+            *wsl_distros_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), distros.clone()));
+            distros
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -796,11 +862,103 @@ mod desktop {
         install_from(&bundled, &target)
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub(super) struct FileFingerprint {
+        len: u64,
+        mtime_secs: u64,
+        mtime_nanos: u32,
+        #[serde(default)]
+        ino: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub(super) struct InstallStamp {
+        pub(super) bundled: FileFingerprint,
+        pub(super) target: FileFingerprint,
+        pub(super) installed_version: Option<String>,
+    }
+
+    pub(super) fn file_fingerprint(path: &std::path::Path) -> Option<FileFingerprint> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            Some(meta.ino())
+        };
+        #[cfg(not(unix))]
+        let ino = None;
+        Some(FileFingerprint {
+            len: meta.len(),
+            mtime_secs: modified.as_secs(),
+            mtime_nanos: modified.subsec_nanos(),
+            ino,
+        })
+    }
+
+    pub(super) fn install_stamp_path(target: &std::path::Path) -> PathBuf {
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(DAEMON_EXE);
+        target.with_file_name(format!(".{name}.install-stamp.json"))
+    }
+
+    pub(super) fn read_install_stamp(target: &std::path::Path) -> Option<InstallStamp> {
+        let raw = fs::read_to_string(install_stamp_path(target)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub(super) fn write_install_stamp(
+        target: &std::path::Path,
+        bundled_fp: FileFingerprint,
+        target_fp: FileFingerprint,
+        installed_version: Option<String>,
+    ) {
+        let stamp = InstallStamp {
+            bundled: bundled_fp,
+            target: target_fp,
+            installed_version,
+        };
+        if let Ok(body) = serde_json::to_string(&stamp) {
+            let _ = fs::write(install_stamp_path(target), body);
+        }
+    }
+
     /// Installs `bundled` at `target` when missing or older. Never downgrades. Pure apart from
     /// the filesystem, so it is unit-tested with fake daemons.
     pub fn install_from(bundled: &std::path::Path, target: &std::path::Path) -> Result<DaemonInstallResult, String> {
         let bundled = bundled.to_path_buf();
         let target = target.to_path_buf();
+
+        // Fast path: if both bundled and installed binaries match the last verified
+        // (size, mtime[, inode]) stamp, skip spawning `<binary> --version` twice (which
+        // triggers 1-3s Windows Defender scans on every boot).
+        let bundled_fp = file_fingerprint(&bundled);
+        let existing_target_fp = file_fingerprint(&target);
+        if let (Some(bfp), Some(tfp)) = (&bundled_fp, &existing_target_fp) {
+            if let Some(stamp) = read_install_stamp(&target) {
+                if stamp.bundled == *bfp
+                    && stamp.target == *tfp
+                    && stamp.installed_version.is_some()
+                {
+                    return Ok(DaemonInstallResult {
+                        action: "up_to_date".into(),
+                        binary_path: Some(target.to_string_lossy().into()),
+                        version: stamp.installed_version.clone(),
+                        detail: format!(
+                            "MetroDeck Core {} already installed",
+                            stamp.installed_version.as_deref().unwrap_or("")
+                        ),
+                    });
+                }
+            }
+        }
+
         let bundled_ver = native_version(&bundled);
         let installed_ver = if target.exists() { native_version(&target) } else { None };
         let needs_copy = match (&installed_ver, &bundled_ver) {
@@ -809,6 +967,9 @@ mod desktop {
             (Some(_), None) => false,
         };
         if !needs_copy {
+            if let (Some(bfp), Some(tfp)) = (bundled_fp, existing_target_fp) {
+                write_install_stamp(&target, bfp, tfp, installed_ver.clone());
+            }
             return Ok(DaemonInstallResult {
                 action: "up_to_date".into(),
                 binary_path: Some(target.to_string_lossy().into()),
@@ -823,7 +984,7 @@ mod desktop {
         let dir = target.parent().ok_or("invalid install path")?;
         fs::create_dir_all(dir).map_err(|e| format!("create {} failed: {e}", dir.display()))?;
         let staged = dir.join(format!("{DAEMON_EXE}.installing"));
-        fs::copy(bundled, &staged)
+        fs::copy(&bundled, &staged)
             .map_err(|e| format!("copy bundled daemon to {} failed: {e}", staged.display()))?;
         #[cfg(unix)]
         {
@@ -865,6 +1026,10 @@ mod desktop {
                 });
             }
             return Err(format!("install daemon to {} failed: {e}", target.display()));
+        }
+
+        if let (Some(bfp), Some(tfp)) = (bundled_fp, file_fingerprint(&target)) {
+            write_install_stamp(&target, bfp, tfp, bundled_ver.clone());
         }
 
         let upgraded = installed_ver.is_some();
@@ -974,7 +1139,7 @@ mod desktop {
 
     /// Stops the daemon this app started, unless Host mode is on. Called when the app quits.
     pub fn shutdown_owned_daemon() {
-        let cfg = load_config();
+        let cfg = load_config_fast();
         if cfg.host_mode {
             return;
         }
@@ -1429,23 +1594,26 @@ mod desktop {
             return Err("Host mode isn't available on this OS yet".into());
         }
         let mut cfg = load_config();
-        let action = if enabled {
+        let (action, health) = if enabled {
             install_or_upgrade(&cfg)?;
             let msg = install_host_service(&cfg)?;
             cfg.host_mode = true;
             save_config(&cfg)?;
-            let _ = wait_for_health(&cfg.bind_addr, 32);
-            msg
+            let health = wait_for_health(&cfg.bind_addr, DEFAULT_HEALTH_WAIT);
+            (msg, health)
         } else {
             remove_host_service();
             cfg.host_mode = false;
             save_config(&cfg)?;
             thread::sleep(Duration::from_millis(400));
             // The app is still open, so keep Core running as an app-owned process.
-            let action_desc = spawn_and_wait_with_fallback(&cfg, 32)?;
-            format!("Host mode off: Core now stops when MetroDeck quits ({action_desc})")
+            let (action_desc, health) = spawn_and_wait_with_fallback(&cfg, DEFAULT_HEALTH_WAIT)?;
+            (
+                format!("Host mode off: Core now stops when MetroDeck quits ({action_desc})"),
+                Some(health),
+            )
         };
-        Ok(build_status(cfg, Some(action), false))
+        Ok(build_status(cfg, Some(action), false, health))
     }
 
     /// Stops the daemon (tray "Stop Core"). In Host mode this unloads the service for the
@@ -1476,7 +1644,7 @@ mod desktop {
             stop_app_managed(&cfg);
         }
         thread::sleep(Duration::from_millis(500));
-        Ok(build_status(cfg, Some("Stopped MetroDeck Core".into()), false))
+        Ok(build_status(cfg, Some("Stopped MetroDeck Core".into()), false, None))
     }
 
     /// Opt-in end-to-end check of Host mode on macOS (real launchd, throwaway HOME/port):
@@ -1504,13 +1672,19 @@ mod desktop {
             install_host_service(&cfg).expect("install LaunchAgent");
             let plist = launch_agent_path().unwrap();
             assert!(plist.exists(), "plist written");
-            assert!(wait_for_health(&cfg.bind_addr, 60), "launchd-started daemon became healthy");
+            assert!(
+                wait_for_health(&cfg.bind_addr, Duration::from_secs(15)).is_some(),
+                "launchd-started daemon became healthy"
+            );
 
             // A crash (non-zero exit) must be restarted by launchd (KeepAlive SuccessfulExit=false).
             let pattern = format!("^{}( |$)", regex_escape(&bin.to_string_lossy()));
             let _ = Command::new("pkill").args(["-9", "-f", &pattern]).output();
             thread::sleep(Duration::from_millis(1500));
-            assert!(wait_for_health(&cfg.bind_addr, 60), "launchd restarted the daemon after a crash");
+            assert!(
+                wait_for_health(&cfg.bind_addr, Duration::from_secs(15)).is_some(),
+                "launchd restarted the daemon after a crash"
+            );
 
             remove_host_service();
             thread::sleep(Duration::from_millis(1500));
@@ -1946,9 +2120,16 @@ mod desktop {
         cfg: DaemonSupervisorConfig,
         last_action: Option<String>,
         check_version: bool,
+        pre_probed_health: Option<HealthProbeResult>,
     ) -> DaemonSupervisorStatus {
-        let (running, running_version, detail) = probe_health(&cfg.bind_addr);
-        let available_wsl_distros = list_wsl_distros();
+        let (running, running_version, detail) =
+            pre_probed_health.unwrap_or_else(|| probe_health(&cfg.bind_addr));
+        // Never spawn `wsl.exe` when running on the native backend.
+        let available_wsl_distros = if cfg.backend == "native" {
+            Vec::new()
+        } else {
+            list_wsl_distros()
+        };
         let detected_binary_path = detect_binary(&cfg);
         let available_version = if check_version {
             detected_binary_path
@@ -1985,7 +2166,7 @@ mod desktop {
 
     pub fn get_status() -> DaemonSupervisorStatus {
         let cfg = load_config();
-        build_status(cfg, None, false)
+        build_status(cfg, None, false, None)
     }
 
     fn validate_supervisor_bind_addr(raw: &str) -> Result<String, String> {
@@ -2240,30 +2421,70 @@ mod desktop {
             };
         }
         save_config(&cfg)?;
-        Ok(build_status(cfg, Some("Saved supervisor configuration".to_string()), false))
+        Ok(build_status(cfg, Some("Saved supervisor configuration".to_string()), false, None))
     }
 
-    fn wait_for_health(bind_addr: &str, max_attempts: usize) -> bool {
-        for _ in 0..max_attempts {
-            thread::sleep(Duration::from_millis(250));
-            let (up, _, _) = probe_health(bind_addr);
-            if up {
-                return true;
+    /// Polls `/health` until it reports healthy or the wall-clock deadline (`max_wait`) expires.
+    pub fn wait_for_health_with_probe<F>(
+        max_wait: Duration,
+        mut probe: F,
+    ) -> Option<HealthProbeResult>
+    where
+        F: FnMut() -> HealthProbeResult,
+    {
+        let deadline = Instant::now() + max_wait;
+        let initial_delay = HEALTH_POLL_INTERVAL.min(max_wait / 2);
+        if !initial_delay.is_zero() {
+            thread::sleep(initial_delay);
+        }
+        loop {
+            let res = probe();
+            if res.0 {
+                return Some(res);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            thread::sleep(remaining.min(HEALTH_POLL_INTERVAL));
+            if Instant::now() >= deadline {
+                return None;
             }
         }
-        false
     }
 
-    /// Wait for a newly spawned daemon to answer `/health`, failing fast (<250ms) if a
-    /// native child process exits early and surfacing the exit code + daemon log tail.
+    fn wait_for_health(bind_addr: &str, max_wait: Duration) -> Option<HealthProbeResult> {
+        wait_for_health_with_probe(max_wait, || probe_health(bind_addr))
+    }
+
+    /// Wait for a newly spawned daemon to answer `/health` within `max_wait` (wall-clock),
+    /// failing fast (<150ms) if a native child process exits early and surfacing the exit code
+    /// + daemon log tail.
     pub fn wait_for_health_or_exit(
         cfg: &DaemonSupervisorConfig,
-        mut spawned: SpawnedDaemon,
-        max_attempts: usize,
-    ) -> Result<String, String> {
+        spawned: SpawnedDaemon,
+        max_wait: Duration,
+    ) -> Result<(String, HealthProbeResult), String> {
         let bind_addr = effective_bind(cfg);
-        for _ in 0..max_attempts {
-            thread::sleep(Duration::from_millis(250));
+        wait_for_health_or_exit_with_probe(cfg, spawned, max_wait, move || probe_health(&bind_addr))
+    }
+
+    pub fn wait_for_health_or_exit_with_probe<F>(
+        cfg: &DaemonSupervisorConfig,
+        mut spawned: SpawnedDaemon,
+        max_wait: Duration,
+        mut probe: F,
+    ) -> Result<(String, HealthProbeResult), String>
+    where
+        F: FnMut() -> HealthProbeResult,
+    {
+        let bind_addr = effective_bind(cfg);
+        let deadline = Instant::now() + max_wait;
+        let initial_delay = HEALTH_POLL_INTERVAL.min(max_wait / 2);
+        if !initial_delay.is_zero() {
+            thread::sleep(initial_delay);
+        }
+        loop {
             if let SpawnedDaemon::Native {
                 ref mut child,
                 ref log_file,
@@ -2286,8 +2507,8 @@ mod desktop {
                     });
                 }
             }
-            let (up, _, _) = probe_health(&bind_addr);
-            if up {
+            let health = probe();
+            if health.0 {
                 let action = spawned.action().to_string();
                 if let SpawnedDaemon::Native { mut child, .. } = spawned {
                     // Reap the child in the background if it later exits so it never becomes a zombie.
@@ -2295,7 +2516,15 @@ mod desktop {
                         let _ = child.wait();
                     });
                 }
-                return Ok(action);
+                return Ok((action, health));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(HEALTH_POLL_INTERVAL));
+            if Instant::now() >= deadline {
+                break;
             }
         }
 
@@ -2334,12 +2563,12 @@ mod desktop {
     /// bundled native `metrodeck-daemon.exe` so local Core still comes online cleanly.
     fn spawn_and_wait_with_fallback(
         cfg: &DaemonSupervisorConfig,
-        max_attempts: usize,
-    ) -> Result<String, String> {
+        max_wait: Duration,
+    ) -> Result<(String, HealthProbeResult), String> {
         let spawned = spawn_daemon(cfg)?;
         let was_wsl = matches!(spawned, SpawnedDaemon::Wsl { .. });
-        match wait_for_health_or_exit(cfg, spawned, max_attempts) {
-            Ok(action) => Ok(action),
+        match wait_for_health_or_exit(cfg, spawned, max_wait) {
+            Ok(result) => Ok(result),
             Err(wsl_err) if was_wsl && cfg!(target_os = "windows") => {
                 let mut native_cfg = cfg.clone();
                 native_cfg.backend = "native".to_string();
@@ -2349,11 +2578,14 @@ mod desktop {
                     let bind = effective_bind(&native_cfg);
                     if let Ok(native_spawned) = spawn_native_daemon(&native_cfg, &bind, &native_bin)
                     {
-                        if let Ok(native_action) =
-                            wait_for_health_or_exit(&native_cfg, native_spawned, max_attempts)
+                        if let Ok((native_action, health)) =
+                            wait_for_health_or_exit(&native_cfg, native_spawned, max_wait)
                         {
-                            return Ok(format!(
-                                "{native_action} (auto-fallback from WSL2: {wsl_err})"
+                            return Ok((
+                                format!(
+                                    "{native_action} (auto-fallback from WSL2: {wsl_err})"
+                                ),
+                                health,
                             ));
                         }
                     }
@@ -2365,6 +2597,27 @@ mod desktop {
     }
 
     pub fn ensure_local_daemon() -> Result<DaemonSupervisorStatus, String> {
+        // Fast lock-free path: if attached to a remote daemon or local Core is already
+        // healthy, return immediately without blocking on `spawn_lock()`.
+        let cfg = load_config();
+        if !supervises_own_daemon(cfg.remote_server_url.as_deref()) {
+            let note = format!(
+                "Attached to {} — not supervising a local daemon",
+                cfg.remote_server_url.clone().unwrap_or_default()
+            );
+            return Ok(build_status(cfg, Some(note), false, None));
+        }
+        let initial_health = probe_health(&cfg.bind_addr);
+        if initial_health.0 {
+            return Ok(build_status(
+                cfg,
+                Some("Local daemon already running".to_string()),
+                false,
+                Some(initial_health),
+            ));
+        }
+
+        // Slow path: serialize spawn so startup and UI callers never double-spawn.
         let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
         if !supervises_own_daemon(cfg.remote_server_url.as_deref()) {
@@ -2372,67 +2625,86 @@ mod desktop {
                 "Attached to {} — not supervising a local daemon",
                 cfg.remote_server_url.clone().unwrap_or_default()
             );
-            return Ok(build_status(cfg, Some(note), false));
+            return Ok(build_status(cfg, Some(note), false, None));
         }
-        let (running, _, _) = probe_health(&cfg.bind_addr);
-        if running {
+        let health = probe_health(&cfg.bind_addr);
+        if health.0 {
             return Ok(build_status(
                 cfg,
                 Some("Local daemon already running".to_string()),
                 false,
+                Some(health),
             ));
         }
         if cfg.host_mode && kick_host_service() {
-            let _ = wait_for_health(&cfg.bind_addr, 32);
-            return Ok(build_status(cfg, Some("Started Host mode service".into()), false));
+            let health = wait_for_health(&cfg.bind_addr, DEFAULT_HEALTH_WAIT);
+            return Ok(build_status(
+                cfg,
+                Some("Started Host mode service".into()),
+                false,
+                health,
+            ));
         }
-        // Poll up to 8 seconds for /health to come online (failing fast on early exit,
-        // and falling back from WSL2 to bundled native exe on Windows if needed).
-        let action = spawn_and_wait_with_fallback(&cfg, 32)?;
-        Ok(build_status(cfg, Some(action), false))
+        // Poll up to 6 seconds (wall-clock) for /health to come online (failing fast on early
+        // exit, and falling back from WSL2 to bundled native exe on Windows if needed).
+        let (action, health) = spawn_and_wait_with_fallback(&cfg, DEFAULT_HEALTH_WAIT)?;
+        Ok(build_status(cfg, Some(action), false, Some(health)))
     }
 
     pub fn ensure_local_daemon_on_startup() {
+        // Fast lock-free path: if auto_start is off, attached to a remote, or Core is
+        // already listening on bind_addr, exit immediately without taking `spawn_lock()`.
+        let cfg = load_config();
+        if !cfg.auto_start || !supervises_own_daemon(cfg.remote_server_url.as_deref()) {
+            return;
+        }
+        if probe_health(&cfg.bind_addr).0 {
+            return;
+        }
+
         let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
         if !cfg.auto_start || !supervises_own_daemon(cfg.remote_server_url.as_deref()) {
             return;
         }
-        // Fast path: if the daemon is already listening on bind_addr, do not spawn
-        // any WSL / shell probe subprocesses on desktop app launch.
-        let (running, _, _) = probe_health(&cfg.bind_addr);
-        if running {
+        if probe_health(&cfg.bind_addr).0 {
             return;
         }
         if cfg.host_mode && kick_host_service() {
-            let _ = wait_for_health(&cfg.bind_addr, 24);
+            let _ = wait_for_health(&cfg.bind_addr, DEFAULT_HEALTH_WAIT);
             return;
         }
         // Hold the lock until the newly spawned daemon responds, exits early, or times out (up to 6s)
         // so concurrent frontend `ensure_local_daemon` calls simply observe it healthy!
-        let _ = spawn_and_wait_with_fallback(&cfg, 24);
+        let _ = spawn_and_wait_with_fallback(&cfg, DEFAULT_HEALTH_WAIT);
     }
 
     pub fn restart_local_daemon() -> Result<DaemonSupervisorStatus, String> {
         let _guard = spawn_lock().lock().unwrap_or_else(|e| e.into_inner());
         let cfg = load_config();
         if cfg.host_mode && kick_host_service() {
-            let _ = wait_for_health(&cfg.bind_addr, 32);
-            return Ok(build_status(cfg, Some("Restarted Host mode service".into()), true));
+            let health = wait_for_health(&cfg.bind_addr, DEFAULT_HEALTH_WAIT);
+            return Ok(build_status(
+                cfg,
+                Some("Restarted Host mode service".into()),
+                true,
+                health,
+            ));
         }
         stop_daemon(&cfg);
         thread::sleep(Duration::from_millis(450));
-        let action = spawn_and_wait_with_fallback(&cfg, 32)?;
+        let (action, health) = spawn_and_wait_with_fallback(&cfg, DEFAULT_HEALTH_WAIT)?;
         Ok(build_status(
             cfg,
             Some(format!("Restarted: {action}")),
             true,
+            Some(health),
         ))
     }
 
     pub fn check_daemon_update(apply: bool) -> Result<DaemonSupervisorStatus, String> {
         let cfg = load_config();
-        let status = build_status(cfg.clone(), Some("Checked daemon version".to_string()), true);
+        let status = build_status(cfg.clone(), Some("Checked daemon version".to_string()), true, None);
         if apply && status.update_available {
             return restart_local_daemon();
         }
@@ -2527,7 +2799,7 @@ pub struct TraySnapshot {
 
 #[cfg(not(mobile))]
 pub fn tray_snapshot() -> TraySnapshot {
-    let cfg = desktop::load_config();
+    let cfg = desktop::load_config_fast();
     let (running, version, detail) = desktop::probe_health(&cfg.bind_addr);
     TraySnapshot {
         running,
@@ -2634,22 +2906,28 @@ pub fn open_daemon_logs() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn get_daemon_supervisor_status() -> DaemonSupervisorStatus {
+pub async fn get_daemon_supervisor_status() -> Result<DaemonSupervisorStatus, String> {
     #[cfg(not(mobile))]
     {
-        desktop::get_status()
+        tauri::async_runtime::spawn_blocking(desktop::get_status)
+            .await
+            .map_err(|e| format!("status task failed: {e}"))
     }
     #[cfg(mobile)]
     {
-        mobile_stub::get_status()
+        Ok(mobile_stub::get_status())
     }
 }
 
 #[tauri::command]
-pub fn set_daemon_backend(args: SetDaemonBackendArgs) -> Result<DaemonSupervisorStatus, String> {
+pub async fn set_daemon_backend(
+    args: SetDaemonBackendArgs,
+) -> Result<DaemonSupervisorStatus, String> {
     #[cfg(not(mobile))]
     {
-        desktop::update_config(args)
+        tauri::async_runtime::spawn_blocking(move || desktop::update_config(args))
+            .await
+            .map_err(|e| format!("backend config task failed: {e}"))?
     }
     #[cfg(mobile)]
     {
@@ -2947,7 +3225,7 @@ mod tests {
         };
 
         let start = Instant::now();
-        let err = wait_for_health_or_exit(&cfg, spawned, 40)
+        let err = wait_for_health_or_exit(&cfg, spawned, std::time::Duration::from_secs(6))
             .expect_err("expected immediate crash error");
         let elapsed = start.elapsed();
 
@@ -3166,5 +3444,253 @@ mod tests {
         assert!(escaped_unit.contains("WorkingDirectory=\"/work/%%u/$$DIR\""));
         assert!(escaped_unit.contains("StandardOutput=append:\"/logs/%%t/$$LOG.log\""));
         assert!(escaped_unit.contains("StandardError=append:\"/logs/%%t/$$LOG.log\""));
+    }
+
+    #[test]
+    fn wait_for_health_enforces_wall_clock_deadline_with_slow_probes() {
+        use super::desktop::wait_for_health_with_probe;
+        use std::time::{Duration, Instant};
+
+        let mut calls = 0usize;
+        let start = Instant::now();
+        let res = wait_for_health_with_probe(Duration::from_millis(500), || {
+            calls += 1;
+            thread::sleep(Duration::from_millis(200));
+            (false, None, "slow timeout".into())
+        });
+        let elapsed = start.elapsed();
+
+        assert!(res.is_none(), "expected deadline timeout");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "expected wall-clock deadline enforcement (<1.2s), took {elapsed:?}"
+        );
+        assert!(
+            (1..=3).contains(&calls),
+            "expected bounded probe count (1..=3), got {calls}"
+        );
+
+        // Succeeds promptly when probe turns healthy on second attempt.
+        let mut ok_calls = 0usize;
+        let ok = wait_for_health_with_probe(Duration::from_secs(2), || {
+            ok_calls += 1;
+            if ok_calls >= 2 {
+                (true, Some("0.9.0".into()), "Healthy".into())
+            } else {
+                (false, None, "starting".into())
+            }
+        });
+        let (up, ver, _) = ok.expect("expected healthy probe result");
+        assert!(up);
+        assert_eq!(ver.as_deref(), Some("0.9.0"));
+        assert_eq!(ok_calls, 2);
+    }
+
+    #[test]
+    fn wait_for_health_or_exit_enforces_wall_clock_deadline_with_slow_probes() {
+        use super::desktop::{wait_for_health_or_exit_with_probe, SpawnedDaemon};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let child = if cfg!(target_os = "windows") {
+            Command::new("cmd.exe")
+                .args(["/C", "ping -n 3 127.0.0.1 >NUL"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn short sleeper cmd")
+        } else {
+            Command::new("sh")
+                .args(["-c", "sleep 2"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn short sleeper sh")
+        };
+
+        let cfg = DaemonSupervisorConfig {
+            bind_addr: "127.0.0.1:8420".into(),
+            ..DaemonSupervisorConfig::default()
+        };
+        let spawned = SpawnedDaemon::Native {
+            child,
+            action: "test-native".into(),
+            log_file: None,
+        };
+
+        let mut calls = 0usize;
+        let start = Instant::now();
+        let err = wait_for_health_or_exit_with_probe(
+            &cfg,
+            spawned,
+            Duration::from_millis(500),
+            || {
+                calls += 1;
+                thread::sleep(Duration::from_millis(200));
+                (false, None, "slow timeout".into())
+            },
+        )
+        .expect_err("expected wall-clock deadline timeout error");
+        let elapsed = start.elapsed();
+
+        assert!(err.contains("did not become healthy"), "unexpected err: {err}");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "expected wall-clock deadline enforcement (<1.2s), took {elapsed:?}"
+        );
+        assert!(
+            (1..=3).contains(&calls),
+            "expected bounded probe count (1..=3), got {calls}"
+        );
+    }
+
+    #[test]
+    fn probe_health_orders_ipv4_ahead_of_ipv6() {
+        use super::desktop::order_addrs_prefer_ipv4;
+        use std::net::SocketAddr;
+
+        let v6: SocketAddr = "[::1]:8420".parse().unwrap();
+        let v4_a: SocketAddr = "127.0.0.1:8420".parse().unwrap();
+        let v4_b: SocketAddr = "127.0.0.1:8421".parse().unwrap();
+        let ordered = order_addrs_prefer_ipv4(&[v6, v4_a, v4_b]);
+        assert_eq!(ordered, vec![v4_a, v4_b, v6]);
+    }
+
+    #[test]
+    fn build_status_uses_pre_probed_health_without_reprobing() {
+        use super::desktop::build_status;
+
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cfg = DaemonSupervisorConfig {
+            backend: "native".into(),
+            bind_addr: format!("127.0.0.1:{dead_port}"),
+            ..DaemonSupervisorConfig::default()
+        };
+        let status = build_status(
+            cfg,
+            Some("Pre-probed".into()),
+            false,
+            Some((true, Some("9.9.9".into()), "Healthy (pre-probed)".into())),
+        );
+        assert!(status.running);
+        assert_eq!(status.running_version.as_deref(), Some("9.9.9"));
+        assert_eq!(status.detail, "Healthy (pre-probed)");
+        assert!(status.available_wsl_distros.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_from_skips_version_spawn_when_binaries_unchanged() {
+        use super::desktop::install_from;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mdt-sup-fast-skip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let counter_file = dir.join("spawn-count.txt");
+        let bundled = dir.join("App").join("metrodeck-daemon");
+        let target = dir.join("bin").join("metrodeck-daemon");
+
+        let write_counting_daemon = |path: &std::path::Path, version: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let tmp = path.with_file_name(format!(".tmp-{}", version));
+            let script = format!(
+                "#!/bin/sh\necho x >> \"{}\"\necho \"metrodeck-daemon {} (test)\"\n",
+                counter_file.display(),
+                version
+            );
+            std::fs::write(&tmp, script).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp, path).unwrap();
+        };
+        let spawn_count = || -> usize {
+            std::fs::read_to_string(&counter_file)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        write_counting_daemon(&bundled, "0.5.0");
+
+        // First call installs and runs bundled `--version` once.
+        let r1 = install_from(&bundled, &target).unwrap();
+        assert_eq!(r1.action, "installed");
+        assert_eq!(r1.version.as_deref(), Some("0.5.0"));
+        let count_after_install = spawn_count();
+        assert_eq!(count_after_install, 1, "expected 1 --version spawn on fresh install");
+
+        // Second call with unchanged binaries must hit the stamp and spawn ZERO processes.
+        let r2 = install_from(&bundled, &target).unwrap();
+        assert_eq!(r2.action, "up_to_date");
+        assert_eq!(r2.version.as_deref(), Some("0.5.0"));
+        assert_eq!(
+            spawn_count(),
+            count_after_install,
+            "unchanged binaries must not spawn --version"
+        );
+
+        // Updating bundled invalidates the stamp and performs the upgrade.
+        write_counting_daemon(&bundled, "0.6.0");
+        let r3 = install_from(&bundled, &target).unwrap();
+        assert_eq!(r3.action, "upgraded");
+        assert_eq!(r3.version.as_deref(), Some("0.6.0"));
+        let count_after_upgrade = spawn_count();
+        assert!(
+            count_after_upgrade > count_after_install,
+            "changed bundled binary must run --version"
+        );
+
+        // Subsequent call after upgrade again skips --version spawns.
+        let r4 = install_from(&bundled, &target).unwrap();
+        assert_eq!(r4.action, "up_to_date");
+        assert_eq!(r4.version.as_deref(), Some("0.6.0"));
+        assert_eq!(
+            spawn_count(),
+            count_after_upgrade,
+            "unchanged upgraded binaries must not spawn --version"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_stamp_roundtrip_and_fingerprint_change_detection() {
+        use super::desktop::{file_fingerprint, read_install_stamp, write_install_stamp};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mdt-sup-stamp-rt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bundled = dir.join("bundled.bin");
+        let target = dir.join("target.bin");
+        std::fs::write(&bundled, b"bin-v1").unwrap();
+        std::fs::write(&target, b"bin-v1").unwrap();
+
+        let bfp = file_fingerprint(&bundled).unwrap();
+        let tfp = file_fingerprint(&target).unwrap();
+        write_install_stamp(&target, bfp.clone(), tfp.clone(), Some("1.0.0".into()));
+
+        let stamp = read_install_stamp(&target).expect("stamp should roundtrip");
+        assert_eq!(stamp.installed_version.as_deref(), Some("1.0.0"));
+        assert_eq!(stamp.bundled, bfp);
+        assert_eq!(stamp.target, tfp);
+
+        // Changing file size changes the fingerprint on every OS.
+        std::fs::write(&bundled, b"bin-v2-longer").unwrap();
+        let bfp2 = file_fingerprint(&bundled).unwrap();
+        assert_ne!(bfp, bfp2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

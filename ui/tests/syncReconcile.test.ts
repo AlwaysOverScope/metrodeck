@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  filterDeliverableOutboxEntries,
   filterDismissedQueueItems,
   filterFreshSyncEvents,
+  hasActiveServerAmbiguousOutbox,
+  isOutboxEntryStranded,
   isTerminalApprovalStatus,
   mergeApprovalUpsert,
+  mergeLwwEntitiesWithTombstones,
   preserveLivePromptOnAgents,
   preserveLivePromptOnClawtree,
   reconcileApprovalsWithTerminalCache,
+  reconcileFederatedPeerAgents,
   shouldAcceptQueueServerSeq,
   shouldApplyTranscriptQueueSnapshot,
   shouldShowOutboxEntryInQueueTray,
@@ -205,5 +210,128 @@ test('shouldShowOutboxEntryInQueueTray avoids strobe flicker during mobile synci
       nowMs: now,
     }),
     true
+  );
+});
+
+test('single-home outbox flushes across LAN <-> Tailscale failover for the same logical machine', () => {
+  const knownInfras = [
+    {
+      id: 'homelab',
+      mode: 'control_plane',
+      endpoint: 'http://192.168.77.95:8420',
+      endpoints: [
+        { kind: 'lan', url: 'http://192.168.77.95:8420', priority: 10 },
+        { kind: 'tailscale', url: 'http://100.86.10.5:8420', priority: 20 },
+      ],
+      metadata: {
+        daemon_endpoints: 'http://192.168.77.95:8420,http://100.86.10.5:8420',
+      },
+    },
+    {
+      id: 'macbook-peer',
+      mode: 'host_node',
+      endpoint: 'http://100.86.10.99:8420',
+    },
+  ];
+
+  const lanPrompt = {
+    command: { command_id: 'cmd-lan' },
+    status: 'queued' as const,
+    serverOrigin: 'http://192.168.77.95:8420',
+  };
+  const otherMachinePrompt = {
+    command: { command_id: 'cmd-mac' },
+    status: 'ambiguous_retry' as const,
+    serverOrigin: 'http://100.86.10.99:8420',
+  };
+
+  // After LAN -> Tailscale failover on the SAME homelab, lanPrompt is deliverable (not stranded)!
+  assert.equal(isOutboxEntryStranded(lanPrompt, 'http://100.86.10.5:8420', knownInfras), false);
+  // Prompt from a genuinely different machine stays stranded
+  assert.equal(isOutboxEntryStranded(otherMachinePrompt, 'http://100.86.10.5:8420', knownInfras), true);
+
+  const deliverable = filterDeliverableOutboxEntries(
+    [lanPrompt, otherMachinePrompt],
+    'http://100.86.10.5:8420',
+    knownInfras
+  );
+  assert.deepEqual(
+    deliverable.map((e) => e.command.command_id),
+    ['cmd-lan']
+  );
+  assert.equal(
+    hasActiveServerAmbiguousOutbox([lanPrompt, otherMachinePrompt], 'http://100.86.10.5:8420', knownInfras),
+    false
+  );
+});
+
+test('reconcileFederatedPeerAgents retains offline/wake peer sessions without resurrecting shutdowns', () => {
+  const existing = [
+    { entity_id: 'local-1', infra_id: null, project_id: 'p1' },
+    { entity_id: 'peer-homelab-1', infra_id: 'homelab', project_id: 'p1' },
+    { entity_id: 'peer-homelab-shut', infra_id: 'homelab', project_id: 'p1' },
+    { entity_id: 'peer-homelab-delproj', infra_id: 'homelab', project_id: 'p-deleted' },
+    { entity_id: 'peer-healthy-old', infra_id: 'macbook', project_id: 'p1' },
+  ];
+  const incoming = [{ entity_id: 'local-1', infra_id: null, project_id: 'p1' }];
+  const managedInfras = [
+    { id: 'homelab', health: 'offline' },
+    { id: 'macbook', health: 'healthy' },
+  ];
+
+  const reconciled = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras,
+    explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
+    explicitlyDeletedProjectIds: new Set(['p-deleted']),
+    inWakeGraceWindow: false,
+  });
+
+  // Retains offline peer's non-shutdown session, drops shutdown/deleted-project & healthy-peer omissions
+  assert.deepEqual(
+    reconciled.map((a) => a.entity_id),
+    ['local-1', 'peer-homelab-1']
+  );
+
+  // Within 15s foreground wake grace window, even a peer marked healthy retains omitted sessions
+  // until it returns its fresh list
+  const wakeReconciled = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras,
+    explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
+    explicitlyDeletedProjectIds: new Set(['p-deleted']),
+    inWakeGraceWindow: true,
+  });
+  assert.deepEqual(
+    wakeReconciled.map((a) => a.entity_id),
+    ['local-1', 'peer-homelab-1', 'peer-healthy-old']
+  );
+});
+
+test('mergeLwwEntitiesWithTombstones merges multi-device projects/tasks and honors deletions', () => {
+  const local = [
+    { id: 'p-local', name: 'Local Boot', updated_at: '2026-05-01T10:00:00Z' },
+    { id: 'p-shared', name: 'Older Local', updated_at: '2026-05-01T09:00:00Z' },
+    { id: 'p-deleted', name: 'Stale Deleted', updated_at: '2026-05-01T08:00:00Z' },
+  ];
+  const remote = [
+    { id: 'p-other-device', name: 'From MacBook', updated_at: '2026-05-01T10:05:00Z' },
+    { id: 'p-shared', name: 'Newer Remote', updated_at: '2026-05-01T11:00:00Z' },
+    { id: 'p-deleted', name: 'Old Copy', updated_at: '2026-05-01T08:30:00Z' },
+  ];
+  const tombstones = {
+    'p-deleted': '2026-05-01T09:00:00Z',
+  };
+
+  const merged = mergeLwwEntitiesWithTombstones(local, remote, tombstones);
+  assert.deepEqual(
+    merged.map((p) => [p.id, p.name]),
+    [
+      ['p-local', 'Local Boot'],
+      ['p-shared', 'Newer Remote'],
+      ['p-other-device', 'From MacBook'],
+    ]
   );
 });

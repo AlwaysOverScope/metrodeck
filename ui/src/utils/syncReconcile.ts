@@ -1,7 +1,10 @@
+import { infraMatchesServerUrl, type FailoverInfraLike } from './endpointFailover.ts';
+
 export const TERMINAL_APPROVAL_CACHE_TTL_MS = 30_000;
 export const LIVE_PROMPT_STATUS_GRACE_MS = 6_000;
 export const DISMISSED_QUEUE_ITEM_TTL_MS = 12_000;
 export const OUTBOX_INFLIGHT_STABILITY_MS = 1_200;
+export const FEDERATED_PEER_WAKE_GRACE_MS = 15_000;
 
 export interface ApprovalStatusLike {
   id: string;
@@ -242,20 +245,36 @@ function normalizeOutboxOrigin(url?: string | null): string {
 
 /**
  * Returns true when an outbox entry is bound to a specific server origin that differs
- * from the currently active server URL. Stranded entries are intentionally NOT auto-re-homed
- * onto the active server (replaying an agent command on the wrong daemon is unsafe); instead
- * they are surfaced to the user with an explicit discard action.
+ * from the currently active server URL AND does not belong to the same logical machine
+ * (e.g. LAN <-> Tailscale failover for a shared ManagedInfra).
+ *
+ * Commands for the SAME logical machine flush seamlessly across LAN <-> Tailscale failovers;
+ * commands for a genuinely different machine remain stranded and are surfaced for explicit discard.
  */
 export function isOutboxEntryStranded(
   entry: Pick<OutboxEntryLike, 'serverOrigin'>,
-  activeServerUrl?: string | null
+  activeServerUrl?: string | null,
+  knownInfras?: readonly FailoverInfraLike[]
 ): boolean {
   const entryOrigin = normalizeOutboxOrigin(entry.serverOrigin);
   const activeOrigin = normalizeOutboxOrigin(activeServerUrl);
   if (!entryOrigin || !activeOrigin) {
     return false;
   }
-  return entryOrigin !== activeOrigin;
+  if (entryOrigin === activeOrigin) {
+    return false;
+  }
+  if (knownInfras && knownInfras.length > 0) {
+    const sameMachine = knownInfras.some(
+      (inf) =>
+        infraMatchesServerUrl(inf, entryOrigin) &&
+        infraMatchesServerUrl(inf, activeOrigin)
+    );
+    if (sameMachine) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function formatOutboxOriginHost(origin?: string | null): string {
@@ -266,30 +285,33 @@ export function formatOutboxOriginHost(origin?: string | null): string {
 
 /**
  * Selects the outbox entries eligible to flush to `activeServerUrl`.
- * Never includes entries recorded against a different server origin.
+ * Allows LAN <-> Tailscale failover for the same logical machine when `knownInfras` is provided,
+ * while never including entries recorded against a different daemon.
  */
 export function filterDeliverableOutboxEntries<T extends OutboxEntryLike>(
   outbox: readonly T[],
-  activeServerUrl?: string | null
+  activeServerUrl?: string | null,
+  knownInfras?: readonly FailoverInfraLike[]
 ): T[] {
   return outbox.filter(
     (e) =>
       (e.status === 'queued' || e.status === 'ambiguous_retry') &&
-      !isOutboxEntryStranded(e, activeServerUrl)
+      !isOutboxEntryStranded(e, activeServerUrl, knownInfras)
   );
 }
 
 /**
- * Returns true when any `ambiguous_retry` entry belongs to the active server.
+ * Returns true when any `ambiguous_retry` entry belongs to the active server (or same logical machine).
  * Stranded entries from a different server must not lock the active connection into
  * the `ambiguous_retry` / "Verifying" state.
  */
 export function hasActiveServerAmbiguousOutbox<T extends OutboxEntryLike>(
   outbox: readonly T[],
-  activeServerUrl?: string | null
+  activeServerUrl?: string | null,
+  knownInfras?: readonly FailoverInfraLike[]
 ): boolean {
   return outbox.some(
-    (e) => e.status === 'ambiguous_retry' && !isOutboxEntryStranded(e, activeServerUrl)
+    (e) => e.status === 'ambiguous_retry' && !isOutboxEntryStranded(e, activeServerUrl, knownInfras)
   );
 }
 
@@ -329,4 +351,102 @@ export function reconcileUnacknowledgedInFlight<T extends OutboxEntryLike>(
     }
   }
   return unacked;
+}
+
+export interface PeerAgentLike {
+  entity_id: string;
+  infra_id?: string | null;
+  project_id?: string | null;
+}
+
+export interface PeerInfraHealthLike {
+  id: string;
+  health?: string | null;
+}
+
+/**
+ * Retains cached federated peer sessions when `GET /api/v1/agents` omits ALL sessions for a
+ * remote `infra_id` whose health is `offline`/`unknown` (or during the 15s foreground-wake grace
+ * window), as long as no explicit `agent.shutdown` or `project.deleted` event removed them.
+ * Keeps `selectedKey` sticky and prevents overwriting IndexedDB during brief Tailscale/Wi-Fi wakes.
+ */
+export function reconcileFederatedPeerAgents<T extends PeerAgentLike>(opts: {
+  incoming: readonly T[];
+  existing: readonly T[];
+  managedInfras: readonly PeerInfraHealthLike[];
+  selfMachineInfraId?: string | null;
+  explicitlyRemovedAgentIds?: ReadonlySet<string>;
+  explicitlyDeletedProjectIds?: ReadonlySet<string>;
+  inWakeGraceWindow?: boolean;
+}): T[] {
+  const incomingIds = new Set(opts.incoming.map((a) => a.entity_id));
+  const incomingInfraIds = new Set(
+    opts.incoming
+      .map((a) => a.infra_id?.trim())
+      .filter((id): id is string => Boolean(id))
+  );
+  const healthByInfra = new Map<string, string>();
+  for (const inf of opts.managedInfras) {
+    if (inf.id) healthByInfra.set(inf.id, inf.health ?? 'unknown');
+  }
+  const selfId = opts.selfMachineInfraId?.trim() || null;
+
+  const retained: T[] = [];
+  for (const prev of opts.existing) {
+    if (incomingIds.has(prev.entity_id)) continue;
+    const peerId = prev.infra_id?.trim() || null;
+    if (!peerId || peerId === 'local-pc' || (selfId && peerId === selfId)) continue;
+    if (opts.explicitlyRemovedAgentIds?.has(prev.entity_id)) continue;
+    if (prev.project_id && opts.explicitlyDeletedProjectIds?.has(prev.project_id)) continue;
+    if (incomingInfraIds.has(peerId)) continue;
+    const health = healthByInfra.get(peerId) ?? 'unknown';
+    const peerUnavailable = health === 'offline' || health === 'unknown';
+    if (peerUnavailable || opts.inWakeGraceWindow) {
+      retained.push(prev);
+    }
+  }
+  return retained.length > 0 ? [...opts.incoming, ...retained] : [...opts.incoming];
+}
+
+function parseIsoMsSafe(iso?: string | null): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Pure LWW + tombstone merge for synced projects/tasks across devices and Google Drive bundles.
+ * Never resurrects a tombstoned item unless its `updated_at` is strictly newer than the tombstone,
+ * and never overwrites another device's items on a fresh desktop boot.
+ */
+export function mergeLwwEntitiesWithTombstones<
+  T extends { id: string; updated_at?: string | null },
+>(
+  localItems: readonly T[],
+  remoteItems: readonly T[] | null | undefined,
+  tombstones?: Record<string, string> | null
+): T[] {
+  const byId = new Map<string, T>();
+  const isTombstoned = (item: T): boolean => {
+    const tombMs = parseIsoMsSafe(tombstones?.[item.id]);
+    if (tombMs === null) return false;
+    const updMs = parseIsoMsSafe(item.updated_at);
+    return updMs === null || tombMs >= updMs;
+  };
+  const upsert = (item: T) => {
+    if (!item?.id || isTombstoned(item)) return;
+    const cur = byId.get(item.id);
+    if (!cur) {
+      byId.set(item.id, item);
+      return;
+    }
+    const curMs = parseIsoMsSafe(cur.updated_at);
+    const nextMs = parseIsoMsSafe(item.updated_at);
+    if (nextMs !== null && (curMs === null || nextMs > curMs)) {
+      byId.set(item.id, item);
+    }
+  };
+  for (const item of localItems) upsert(item);
+  for (const item of remoteItems ?? []) upsert(item);
+  return Array.from(byId.values());
 }
