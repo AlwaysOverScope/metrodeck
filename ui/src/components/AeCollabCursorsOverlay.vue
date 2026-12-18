@@ -2,7 +2,12 @@
 import { onMounted, onUnmounted, ref, watch } from 'vue';
 import type { CollabPresenceEntry } from '@/types/protocol';
 import { formatCollaboratorLabel } from '@/utils/collabReconcile';
-import { assignCollaboratorColor, type CollaboratorColorToken } from '@/utils/collabTextOt';
+import {
+  assignCollaboratorColor,
+  computePeerCursorIdlePhase,
+  type CollaboratorColorToken,
+  type PeerCursorIdlePhase,
+} from '@/utils/collabTextOt';
 
 interface SelectionRect {
   left: number;
@@ -15,6 +20,7 @@ interface RenderedRemoteCursor {
   clientId: string;
   label: string;
   activity: string;
+  idlePhase: PeerCursorIdlePhase;
   color: CollaboratorColorToken;
   left: number;
   top: number;
@@ -37,8 +43,54 @@ const mirrorEl = ref<HTMLDivElement | null>(null);
 const renderedCursors = ref<RenderedRemoteCursor[]>([]);
 
 let rafId: number | null = null;
+let idleTimer: ReturnType<typeof setInterval> | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let boundScrollEl: HTMLTextAreaElement | null = null;
+const peerLastActiveMs = new Map<string, number>();
+const peerActivitySig = new Map<string, string>();
+let prevMeasuredText = '';
+
+function recordPeerActivity(peers: ReadonlyArray<CollabPresenceEntry>, text: string, nowMs: number) {
+  const seen = new Set<string>();
+  const textChanged = text !== prevMeasuredText;
+  prevMeasuredText = text;
+  for (const peer of peers) {
+    const cid = peer.actor.client_id;
+    seen.add(cid);
+    const sig = `${peer.cursor_start ?? 'n'}|${peer.cursor_end ?? 'n'}|${peer.activity}|${peer.last_seen_at ?? ''}`;
+    const prevSig = peerActivitySig.get(cid);
+    if (prevSig === undefined) {
+      // Seed initial activity from peer's server timestamp if fresh, otherwise now
+      const parsedLastSeen = peer.last_seen_at ? Date.parse(peer.last_seen_at) : NaN;
+      const seededAt =
+        Number.isFinite(parsedLastSeen) && parsedLastSeen <= nowMs ? parsedLastSeen : nowMs;
+      peerLastActiveMs.set(cid, seededAt);
+      peerActivitySig.set(cid, sig);
+    } else if (prevSig !== sig || (textChanged && peer.activity === 'typing')) {
+      peerLastActiveMs.set(cid, nowMs);
+      peerActivitySig.set(cid, sig);
+    }
+  }
+  for (const cid of Array.from(peerLastActiveMs.keys())) {
+    if (!seen.has(cid)) {
+      peerLastActiveMs.delete(cid);
+      peerActivitySig.delete(cid);
+    }
+  }
+}
+
+function syncIdleTimer(hasVisiblePeer: boolean) {
+  if (hasVisiblePeer) {
+    if (!idleTimer && typeof window !== 'undefined') {
+      idleTimer = setInterval(() => {
+        scheduleRecompute();
+      }, 1000);
+    }
+  } else if (idleTimer) {
+    clearInterval(idleTimer);
+    idleTimer = null;
+  }
+}
 
 const MIRROR_STYLE_PROPS: ReadonlyArray<string> = [
   'boxSizing',
@@ -81,7 +133,8 @@ function measurePeerCursor(
   ta: HTMLTextAreaElement,
   mirror: HTMLDivElement,
   text: string,
-  peer: CollabPresenceEntry
+  peer: CollabPresenceEntry,
+  idlePhase: PeerCursorIdlePhase
 ): RenderedRemoteCursor | null {
   if (typeof peer.cursor_start !== 'number' || !Number.isFinite(peer.cursor_start)) {
     return null;
@@ -149,6 +202,7 @@ function measurePeerCursor(
     clientId: peer.actor.client_id,
     label: formatCollaboratorLabel(peer.actor, props.selfUserId),
     activity: peer.activity,
+    idlePhase,
     color: assignCollaboratorColor(peer.actor.client_id),
     left,
     top,
@@ -166,23 +220,33 @@ function recomputeNow() {
   const mirror = mirrorEl.value;
   if (!ta || !mirror || typeof window === 'undefined') {
     renderedCursors.value = [];
+    syncIdleTimer(false);
     return;
   }
   const activePeers = props.peers.filter(
     (p) => typeof p.cursor_start === 'number' && Number.isFinite(p.cursor_start)
   );
+  const nowMs = Date.now();
+  recordPeerActivity(activePeers, props.text, nowMs);
   if (activePeers.length === 0) {
     renderedCursors.value = [];
+    syncIdleTimer(false);
     return;
   }
 
   syncMirrorStyles(ta, mirror);
   const next: RenderedRemoteCursor[] = [];
   for (const peer of activePeers) {
-    const measured = measurePeerCursor(ta, mirror, props.text, peer);
+    const lastActive = peerLastActiveMs.get(peer.actor.client_id) ?? nowMs;
+    const idlePhase = computePeerCursorIdlePhase(lastActive, nowMs);
+    if (idlePhase === 'hidden') {
+      continue;
+    }
+    const measured = measurePeerCursor(ta, mirror, props.text, peer, idlePhase);
     if (measured) next.push(measured);
   }
   renderedCursors.value = next;
+  syncIdleTimer(next.length > 0);
 }
 
 function scheduleRecompute() {
@@ -235,6 +299,7 @@ onUnmounted(() => {
     window.cancelAnimationFrame(rafId);
     rafId = null;
   }
+  syncIdleTimer(false);
   bindTextareaListeners(null);
   resizeObserver?.disconnect();
   resizeObserver = null;
@@ -270,7 +335,10 @@ onUnmounted(() => {
         v-show="c.visible"
         :key="`caret-${c.clientId}`"
         class="ae-collab-overlay__caret"
-        :class="{ 'ae-collab-overlay__caret--typing': c.activity === 'typing' }"
+        :class="{
+          'ae-collab-overlay__caret--typing': c.activity === 'typing' && c.idlePhase === 'active',
+          'ae-collab-overlay__caret--fading': c.idlePhase === 'fading',
+        }"
         :style="{
           transform: `translate3d(${c.left}px, ${c.top}px, 0)`,
           height: `${c.height}px`,
@@ -292,10 +360,14 @@ onUnmounted(() => {
       >
         <span
           class="ae-collab-overlay__tag"
-          :class="{ 'ae-collab-overlay__tag--right': c.alignRight }"
+          :class="{
+            'ae-collab-overlay__tag--right': c.alignRight,
+            'ae-collab-overlay__tag--typing': c.activity === 'typing' && c.idlePhase === 'active',
+            'ae-collab-overlay__tag--fading': c.idlePhase === 'fading',
+          }"
           :style="{
-            backgroundColor: c.color.tagBg,
-            color: c.color.tagText,
+            '--collab-caret': c.color.caret,
+            '--collab-tag-bg': c.color.tagBg,
           }"
         >
           {{ c.label }}
@@ -353,14 +425,22 @@ onUnmounted(() => {
   position: absolute;
   top: 0;
   left: 0;
-  width: 2px;
+  width: 1.5px;
   border-radius: 1px;
-  transition: transform 65ms cubic-bezier(0.22, 1, 0.36, 1), height 80ms ease;
-  will-change: transform;
+  opacity: 0.45;
+  transition:
+    transform 65ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 80ms ease,
+    opacity 320ms ease;
+  will-change: transform, opacity;
 }
 
 .ae-collab-overlay__caret--typing {
-  box-shadow: 0 0 8px currentColor;
+  opacity: 0.68;
+}
+
+.ae-collab-overlay__caret--fading {
+  opacity: 0.18;
 }
 
 .ae-collab-overlay__labels {
@@ -385,19 +465,33 @@ onUnmounted(() => {
   bottom: 2px;
   display: inline-flex;
   align-items: center;
-  max-width: 148px;
-  padding: 1px 6px;
+  max-width: 140px;
+  padding: 0 5px;
   border-radius: 4px 4px 4px 1px;
+  border: 1px solid color-mix(in srgb, var(--collab-caret, #38bdf8) 32%, transparent);
+  background-color: color-mix(in srgb, var(--collab-tag-bg, #0284c7) 18%, transparent);
+  color: color-mix(in srgb, var(--collab-caret, #38bdf8) 78%, var(--ae-text-primary, #e2e8f0));
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 600;
   line-height: 1.35;
   letter-spacing: 0.01em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+  opacity: 0.52;
+  transition: opacity 320ms ease;
   user-select: none;
+}
+
+.ae-collab-overlay__tag--typing {
+  opacity: 0.72;
+}
+
+.ae-collab-overlay__tag--fading {
+  opacity: 0;
 }
 
 .ae-collab-overlay__tag--right {

@@ -2028,12 +2028,19 @@ impl CollabHub {
 
         let (committed_ops, next_text) = if let Some(incoming_op) = op {
             let history = room.draft_op_history.get(&actor.user_id);
-            let can_ot_against_history = if incoming_op.base_version >= current_ver || current_text.is_empty() {
+            let can_ot_against_history = if incoming_op.base_version == current_ver
+                || (current_text.is_empty() && incoming_op.base_version <= current_ver)
+            {
                 true
-            } else if let Some(hist) = history {
-                hist.front()
-                    .is_some_and(|first| first.version <= incoming_op.base_version.saturating_add(1))
+            } else if incoming_op.base_version < current_ver {
+                history.is_some_and(|hist| {
+                    hist.front()
+                        .is_some_and(|first| first.version <= incoming_op.base_version.saturating_add(1))
+                })
             } else {
+                // `incoming_op.base_version > current_ver` means the client drifted into a stale
+                // epoch (e.g. room eviction/restart); reconcile cleanly via full-text diff instead
+                // of blindly applying stale offsets onto an unrelated document state.
                 false
             };
 
@@ -2763,7 +2770,13 @@ fn resolve_actor_from_profile(
                 }
         });
         let user_id = matched_account
-            .map(|a| format!("{}:{}", a.provider.as_str(), a.subject))
+            .map(|a| {
+                if a.subject.trim().is_empty() {
+                    profile.profile_id.clone()
+                } else {
+                    format!("{}:{}", a.provider.as_str(), a.subject)
+                }
+            })
             .or_else(|| {
                 if profile.linked_accounts.is_empty() {
                     if let (Some(pe), Some(ie)) =
@@ -2809,7 +2822,13 @@ fn resolve_actor_from_profile(
         .find(|a| a.is_primary)
         .or_else(|| profile.linked_accounts.first());
     let user_id = primary
-        .map(|a| format!("{}:{}", a.provider.as_str(), a.subject))
+        .map(|a| {
+            if a.subject.trim().is_empty() {
+                profile.profile_id.clone()
+            } else {
+                format!("{}:{}", a.provider.as_str(), a.subject)
+            }
+        })
         .unwrap_or_else(|| profile.profile_id.clone());
     let email = primary
         .and_then(|a| a.email.clone())
@@ -6108,5 +6127,96 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.0, "not_joined");
+    }
+
+    #[test]
+    fn draft_update_with_out_of_epoch_base_version_reconciles_cleanly_via_diff() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_epoch".into(),
+        };
+        let (tx_mac, mut rx_mac) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_win, mut rx_win) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+
+        let (conn_mac, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "mac-mbp", "MacBook Pro", CollabRole::Owner),
+                tx_mac,
+            )
+            .unwrap();
+        let (conn_win, _) = hub
+            .register_connection(
+                scope,
+                make_actor("user_alex", "win-pc", "Windows PC", CollabRole::Owner),
+                tx_win,
+            )
+            .unwrap();
+
+        let room = "draft:proj_1:sess_epoch";
+        hub.join_room(&conn_mac, room, 32, true).unwrap();
+        hub.join_room(&conn_win, room, 32, true).unwrap();
+        while rx_mac.try_recv().is_ok() {}
+        while rx_win.try_recv().is_ok() {}
+
+        // Mac writes v1 ("Hello") on the recreated room
+        hub.handle_draft_update_with_op(
+            &conn_mac,
+            room.into(),
+            "proj_1".into(),
+            "sess_epoch".into(),
+            "Hello".into(),
+            Some(5),
+            Some(5),
+            1,
+            Some(CollabTextOp {
+                base_version: 0,
+                index: 0,
+                delete_count: 0,
+                insert: "Hello".into(),
+                client_op_id: Some(1),
+            }),
+            true,
+        )
+        .unwrap();
+        while rx_mac.try_recv().is_ok() {}
+        while rx_win.try_recv().is_ok() {}
+
+        // Windows sends an op with stale future base_version=20 (> current_ver=1) and full text "Hello world".
+        // Server must reconcile via diff against `text` rather than applying stale offsets blindly!
+        hub.handle_draft_update_with_op(
+            &conn_win,
+            room.into(),
+            "proj_1".into(),
+            "sess_epoch".into(),
+            "Hello world".into(),
+            Some(11),
+            Some(11),
+            21,
+            Some(CollabTextOp {
+                base_version: 20,
+                index: 0,
+                delete_count: 0,
+                insert: "X".into(),
+                client_op_id: Some(2),
+            }),
+            true,
+        )
+        .unwrap();
+
+        match rx_mac.try_recv().expect("Mac must receive reconciled DraftBroadcast") {
+            CollabServerFrame::DraftBroadcast { draft } => {
+                assert_eq!(draft.version, 2);
+                assert_eq!(draft.text, "Hello world");
+            }
+            other => panic!("expected DraftBroadcast, got {other:?}"),
+        }
+        match rx_win.try_recv().expect("Windows must receive authoritative DraftAck v2") {
+            CollabServerFrame::DraftAck { version, text, .. } => {
+                assert_eq!(version, 2);
+                assert_eq!(text, "Hello world");
+            }
+            other => panic!("expected DraftAck, got {other:?}"),
+        }
     }
 }
