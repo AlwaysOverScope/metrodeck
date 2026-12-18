@@ -319,7 +319,7 @@ fn detect_tunnels() -> Vec<MeshTunnel> {
     tunnels
 }
 
-const SNAPSHOT_TTL: Duration = Duration::from_secs(15);
+const SNAPSHOT_TTL: Duration = Duration::from_secs(45);
 
 fn snapshot_cache() -> &'static Mutex<Option<(Instant, Arc<Vec<MeshTunnel>>)>> {
     static C: OnceLock<Mutex<Option<(Instant, Arc<Vec<MeshTunnel>>)>>> = OnceLock::new();
@@ -663,15 +663,47 @@ impl Resolve for PinnedResolver {
 
 /// An HTTP client bound to a verified mesh route (no redirects; DNS pinned). `None` for
 /// HTTPS/loopback, where the default client is fine.
+type PinnedClientKey = (String, Vec<SocketAddr>, u64);
+type PinnedClientCache = Mutex<std::collections::HashMap<PinnedClientKey, (Instant, reqwest::Client)>>;
+
+fn pinned_client_cache() -> &'static PinnedClientCache {
+    static CACHE: OnceLock<PinnedClientCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+const PINNED_CLIENT_TTL: Duration = Duration::from_secs(10 * 60);
+
 pub fn pinned_client(transport: &CredentialTransport, timeout: Duration) -> Option<reqwest::Client> {
     match transport {
         CredentialTransport::HttpsOrLoopback => None,
-        CredentialTransport::PinnedMesh { host, addrs, .. } => reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(PinnedResolver { expected_host: host.clone(), pinned: addrs.clone() }))
-            .build()
-            .ok(),
+        CredentialTransport::PinnedMesh { host, addrs, .. } => {
+            let key: PinnedClientKey = (host.clone(), addrs.clone(), timeout.as_millis() as u64);
+            let now = Instant::now();
+            if let Ok(guard) = pinned_client_cache().lock() {
+                if let Some((at, client)) = guard.get(&key) {
+                    if now.saturating_duration_since(*at) < PINNED_CLIENT_TTL {
+                        return Some(client.clone());
+                    }
+                }
+            }
+            let built = reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(PinnedResolver {
+                    expected_host: host.clone(),
+                    pinned: addrs.clone(),
+                }))
+                .build()
+                .ok()?;
+            if let Ok(mut guard) = pinned_client_cache().lock() {
+                guard.retain(|_, (at, _)| now.saturating_duration_since(*at) < PINNED_CLIENT_TTL);
+                if guard.len() >= 16 {
+                    guard.clear();
+                }
+                guard.insert(key, (now, built.clone()));
+            }
+            Some(built)
+        }
     }
 }
 

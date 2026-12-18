@@ -604,7 +604,38 @@ pub fn parse_netbird_status_output(raw: &str) -> NetbirdSummary {
     }
 }
 
+fn netbird_summary_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, NetbirdSummary)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, NetbirdSummary)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn tailscale_summary_cache() -> &'static std::sync::Mutex<Option<(std::time::Instant, TailscaleSummary)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, TailscaleSummary)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+const MESH_SUMMARY_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+const TAILSCALE_ERROR_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub fn detect_netbird_summary() -> NetbirdSummary {
+    let now = std::time::Instant::now();
+    if let Ok(guard) = netbird_summary_cache().lock() {
+        if let Some((at, ref summary)) = *guard {
+            if now.saturating_duration_since(at) < MESH_SUMMARY_TTL {
+                return summary.clone();
+            }
+        }
+    }
+    let fresh = detect_netbird_summary_uncached();
+    if let Ok(mut guard) = netbird_summary_cache().lock() {
+        *guard = Some((std::time::Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+fn detect_netbird_summary_uncached() -> NetbirdSummary {
     let run_netbird = |args: &[&str]| {
         std::process::Command::new("netbird")
             .args(args)
@@ -635,6 +666,36 @@ pub fn detect_netbird_summary() -> NetbirdSummary {
 }
 
 pub fn detect_tailscale_summary() -> TailscaleSummary {
+    let now = std::time::Instant::now();
+    let prev_cached = tailscale_summary_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some((at, ref summary)) = prev_cached {
+        if now.saturating_duration_since(at) < MESH_SUMMARY_TTL {
+            return summary.clone();
+        }
+    }
+    let (fresh, was_transient_cli_error) = detect_tailscale_summary_uncached();
+    // On Windows/WSL, a transient `tailscale.exe status --json` error or lock must not immediately
+    // wipe a recently confirmed active Tailscale tunnel (which would break OIDC peer federation).
+    let effective = if was_transient_cli_error {
+        if let Some((at, prev)) = prev_cached {
+            if prev.active && now.saturating_duration_since(at) < TAILSCALE_ERROR_GRACE {
+                return prev;
+            }
+        }
+        fresh
+    } else {
+        fresh
+    };
+    if let Ok(mut guard) = tailscale_summary_cache().lock() {
+        *guard = Some((std::time::Instant::now(), effective.clone()));
+    }
+    effective
+}
+
+fn detect_tailscale_summary_uncached() -> (TailscaleSummary, bool) {
     // `tailscale` on PATH first; then Homebrew (apps launched from Finder get a minimal PATH),
     // and on WSL2 the Windows host client. Never the Mac app binary
     // (/Applications/Tailscale.app/Contents/MacOS/Tailscale): run from a background process it
@@ -663,26 +724,35 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
             .into_iter()
             .find(|ip| is_tailscale_cgnat_ipv4(ip))
         {
-            return TailscaleSummary {
-                installed: true,
-                active: true,
-                dns_name: None,
-                ip: Some(ts_ip),
-            };
+            return (
+                TailscaleSummary {
+                    installed: true,
+                    active: true,
+                    dns_name: None,
+                    ip: Some(ts_ip),
+                },
+                false,
+            );
         }
-        return TailscaleSummary::default();
+        return (TailscaleSummary::default(), true);
     };
     if !out.status.success() {
-        return TailscaleSummary {
-            installed: true,
-            ..Default::default()
-        };
+        return (
+            TailscaleSummary {
+                installed: true,
+                ..Default::default()
+            },
+            true,
+        );
     }
     let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return TailscaleSummary {
-            installed: true,
-            ..Default::default()
-        };
+        return (
+            TailscaleSummary {
+                installed: true,
+                ..Default::default()
+            },
+            true,
+        );
     };
     let backend_state = val
         .get("BackendState")
@@ -702,12 +772,15 @@ pub fn detect_tailscale_summary() -> TailscaleSummary {
                 .find(|s| !s.contains(':'))
                 .map(String::from)
         });
-    TailscaleSummary {
-        installed: true,
-        active: backend_state == "Running" || ip.is_some(),
-        dns_name,
-        ip,
-    }
+    (
+        TailscaleSummary {
+            installed: true,
+            active: backend_state == "Running" || ip.is_some(),
+            dns_name,
+            ip,
+        },
+        false,
+    )
 }
 
 /// Returns `true` for container, hypervisor, or local-only virtual bridge network interfaces
@@ -2399,17 +2472,32 @@ pub async fn api_get_local_infra(
     State(state): State<AppState>,
 ) -> Json<Value> {
     let mut cfg = get_local_infra_config(&state);
-    let endpoints = detect_local_endpoints_with_tls(
-        &cfg.bind_addr,
-        cfg.public_url.as_deref(),
-        state_tls_enabled(&state),
-    );
+    let bind_addr = cfg.bind_addr.clone();
+    let public_url = cfg.public_url.clone();
+    let tls_enabled = state_tls_enabled(&state);
+    let (endpoints, ts, nb, telemetry) = tokio::task::spawn_blocking(move || {
+        let endpoints = detect_local_endpoints_with_tls(
+            &bind_addr,
+            public_url.as_deref(),
+            tls_enabled,
+        );
+        let ts = detect_tailscale_summary();
+        let nb = detect_netbird_summary();
+        let telemetry = collect_local_compute_telemetry();
+        (endpoints, ts, nb, telemetry)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            Vec::new(),
+            TailscaleSummary::default(),
+            NetbirdSummary::default(),
+            ComputeTelemetry::default(),
+        )
+    });
     let urls: Vec<String> = endpoints.iter().map(|e| e.url.clone()).collect();
     cfg.endpoints = endpoints.clone();
-    let ts = detect_tailscale_summary();
-    let nb = detect_netbird_summary();
     let port = cfg.bind_addr.rsplit(':').next().unwrap_or("8420");
-    let telemetry = collect_local_compute_telemetry();
     let machine_infra_id = get_or_create_local_machine_infra_id(&state);
     let peer_listener_urls = state.peer_listener.active_urls();
     Json(json!({

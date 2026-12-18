@@ -143,7 +143,9 @@ pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) ->
             // leaving it to match on prompt text inside a sliding window, which is how a sent
             // message ended up rendered twice, or reported as never acknowledged.
             let prompt_for_receipt = request.prompt.clone();
-            let res = prompt_agent(state, &agent_id, request).await;
+            let res =
+                prompt_agent_with_command_id(state, &agent_id, request, Some(command_id.clone()))
+                    .await;
             if let Ok((_, event_seq)) = &res {
                 // The seq is the `agent.prompted` event this prompt produced, which is what lets
                 // the transcript overlay tell "already echoed" from "still pending" by identity.
@@ -1159,6 +1161,8 @@ pub struct QueuedPromptItem {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for_infra: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
     pub created_at: chrono::DateTime<Utc>,
 }
 
@@ -1393,6 +1397,7 @@ fn remove_matching_recent_queued_prompt(
     Some(remaining)
 }
 
+#[cfg(test)]
 fn push_queued_prompt(
     state: &AppState,
     agent_id: &str,
@@ -1400,14 +1405,37 @@ fn push_queued_prompt(
     source: String,
     waiting_for_infra: Option<String>,
 ) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
+    push_queued_prompt_with_command_id(state, agent_id, prompt, source, waiting_for_infra, None)
+}
+
+fn push_queued_prompt_with_command_id(
+    state: &AppState,
+    agent_id: &str,
+    prompt: String,
+    source: String,
+    waiting_for_infra: Option<String>,
+    command_id: Option<String>,
+) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
     bind_prompt_queue_store(&state.store);
     hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
     let norm = normalize_prompt_for_dedup(&prompt);
+    let clean_cmd_id = command_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let now = Utc::now();
     {
         let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        if !norm.is_empty() {
-            if let Some(list) = guard.get(agent_id) {
+        if let Some(list) = guard.get(agent_id) {
+            // Strict idempotent dedup by `command_id` regardless of elapsed time.
+            if let Some(ref cid) = clean_cmd_id {
+                if let Some(existing) = list
+                    .iter()
+                    .find(|it| it.command_id.as_deref() == Some(cid.as_str()))
+                {
+                    return (existing.clone(), list.clone());
+                }
+            }
+            if !norm.is_empty() {
                 if let Some(existing) = list.iter().rev().find(|it| {
                     it.waiting_for_infra == waiting_for_infra
                         && is_accidental_duplicate_prompt(&it.prompt, it.created_at, &prompt, now)
@@ -1423,6 +1451,7 @@ fn push_queued_prompt(
         prompt,
         source,
         waiting_for_infra,
+        command_id: clean_cmd_id,
         created_at: now,
     };
     let (position, snapshot) = {
@@ -1442,33 +1471,154 @@ fn push_queued_prompt(
     (item, snapshot)
 }
 
-/// Automatically drains queued prompts held for an Infra as soon as it transitions back to Healthy.
-pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -> usize {
-    bind_prompt_queue_store(&state.store);
-    let touched_agents: Vec<(String, Vec<QueuedPromptItem>)> = {
-        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        let mut ready = Vec::new();
-        for (aid, items) in guard.iter_mut() {
-            let mut touched = false;
-            for it in items.iter_mut() {
-                if it.waiting_for_infra.as_deref() == Some(infra_id) {
-                    it.waiting_for_infra = None;
-                    touched = true;
+/// Forward a prompt to a remote peer daemon idempotently via `POST /api/v1/sync` carrying the
+/// client's `command_id` so retries across reconnects/timeouts can never double-queue or
+/// double-send on the remote machine, and the remote machine records the exact prompt receipt.
+async fn forward_prompt_to_peer_idempotent(
+    state: &AppState,
+    peer: &crate::peer_federation::PeerDaemon,
+    agent_id: &str,
+    req: &PromptAgentRequest,
+    command_id: &str,
+) -> Result<Value, String> {
+    let sync_req = metrodeck_protocol::SyncRequest {
+        client_id: format!("peer-fwd-{}", state.instance_id),
+        after_seq: i64::MAX,
+        limit: 0,
+        commands: vec![ClientCommand {
+            command_id: command_id.to_string(),
+            client_id: format!("peer-fwd-{}", state.instance_id),
+            action: CommandAction::PromptAgent {
+                agent_id: agent_id.to_string(),
+                request: req.clone(),
+            },
+            queued_at: Utc::now(),
+        }],
+    };
+    let sync_payload = serde_json::to_value(&sync_req).unwrap_or(Value::Null);
+    match crate::peer_federation::proxy_peer_post(state, peer, "/api/v1/sync", Some(&sync_payload))
+        .await
+    {
+        Ok(res) => {
+            if let Some(ack_val) = res
+                .get("acks")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+            {
+                if let Ok(ack) = serde_json::from_value::<CommandAck>(ack_val.clone()) {
+                    if ack.ok {
+                        return Ok(ack.result.unwrap_or_else(|| json!({ "ok": true })));
+                    }
+                    return Err(ack
+                        .error
+                        .unwrap_or_else(|| "peer rejected prompt command".to_string()));
                 }
             }
-            if touched {
-                ready.push((aid.clone(), items.clone()));
-            }
+            Ok(res)
         }
-        ready
+        Err(sync_err) => {
+            // Backwards-compatible fallback only when talking to a legacy peer without `/api/v1/sync`.
+            if sync_err.contains("404") || sync_err.contains("405") {
+                let payload = serde_json::to_value(req).unwrap_or(Value::Null);
+                let res = crate::peer_federation::proxy_peer_post(
+                    state,
+                    peer,
+                    &format!("/api/v1/agents/{agent_id}/prompt"),
+                    Some(&payload),
+                )
+                .await?;
+                return Ok(res.get("result").cloned().unwrap_or(res));
+            }
+            Err(sync_err)
+        }
+    }
+}
+
+/// Automatically drains queued prompts held for an Infra as soon as it transitions back to Healthy.
+/// For remote peer agents, forwards ALL waiting items in FIFO order with their stored `command_id`
+/// and only deletes each local SQLite copy AFTER the remote machine confirms receipt.
+pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -> usize {
+    bind_prompt_queue_store(&state.store);
+    let candidates: Vec<(String, Vec<QueuedPromptItem>)> = {
+        let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter_map(|(aid, items)| {
+                let waiting: Vec<QueuedPromptItem> = items
+                    .iter()
+                    .filter(|it| it.waiting_for_infra.as_deref() == Some(infra_id))
+                    .cloned()
+                    .collect();
+                if waiting.is_empty() {
+                    None
+                } else {
+                    Some((aid.clone(), waiting))
+                }
+            })
+            .collect()
     };
 
-    for (aid, items) in &touched_agents {
-        persist_queue_positions_to_store(&state.store, aid, items);
-    }
-
     let mut drained = 0usize;
-    for (aid, _) in touched_agents {
+    for (aid, waiting_items) in candidates {
+        let is_local_agent = state.store.get_agent_session(&aid).is_ok();
+        if !is_local_agent {
+            let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(state, &aid).await
+            else {
+                continue;
+            };
+            // Deliver every queued item for this remote peer in strict FIFO order,
+            // confirming receipt via idempotent `command_id` BEFORE removing the local copy.
+            for item in waiting_items {
+                let cmd_id = item
+                    .command_id
+                    .clone()
+                    .unwrap_or_else(|| format!("drain_{}", item.id));
+                let req = PromptAgentRequest {
+                    prompt: item.prompt.clone(),
+                    source: Some(format!("{}:infra_reconnected", item.source)),
+                    metadata: Default::default(),
+                };
+                match forward_prompt_to_peer_idempotent(state, &peer, &aid, &req, &cmd_id).await {
+                    Ok(_) => {
+                        if let Some((_, remaining)) = take_queued_prompt_by_id(state, &aid, &item.id)
+                        {
+                            let _ = emit_queue_updated(state, &aid, None, &remaining);
+                        }
+                        drained += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            agent_id = %aid,
+                            infra_id = %infra_id,
+                            queue_id = %item.id,
+                            error = %e,
+                            "remote peer failed to confirm queued prompt during reconnect drain; keeping local copy in FIFO order"
+                        );
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Local agent waiting on an external infra: clear `waiting_for_infra`, persist, and
+        // trigger the first runnable prompt (remaining items drain via turn completion).
+        let updated_snapshot = {
+            let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(items) = guard.get_mut(&aid) {
+                for it in items.iter_mut() {
+                    if it.waiting_for_infra.as_deref() == Some(infra_id) {
+                        it.waiting_for_infra = None;
+                    }
+                }
+                Some(items.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(items) = updated_snapshot {
+            persist_queue_positions_to_store(&state.store, &aid, &items);
+        }
         if let Some((next, remaining)) = pop_next_queued_prompt(state, &aid) {
             let pid = state
                 .store
@@ -1476,7 +1626,7 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
                 .ok()
                 .and_then(|s| s.project_id);
             let _ = emit_queue_updated(state, &aid, pid, &remaining);
-            let _ = prompt_agent(
+            let _ = prompt_agent_with_command_id(
                 state,
                 &aid,
                 PromptAgentRequest {
@@ -1484,6 +1634,7 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
                     source: Some(format!("{}:infra_reconnected", next.source)),
                     metadata: Default::default(),
                 },
+                next.command_id,
             )
             .await;
             drained += 1;
@@ -1916,34 +2067,44 @@ fn summarize_goal_turn(delta: &str) -> Option<String> {
 pub async fn prompt_agent(
     state: &AppState,
     agent_id: &str,
+    req: PromptAgentRequest,
+) -> Result<(Value, i64), String> {
+    prompt_agent_with_command_id(state, agent_id, req, None).await
+}
+
+pub async fn prompt_agent_with_command_id(
+    state: &AppState,
+    agent_id: &str,
     mut req: PromptAgentRequest,
+    command_id: Option<String>,
 ) -> Result<(Value, i64), String> {
     if state.store.get_agent_session(agent_id).is_err() {
         if let Some(peer) =
             crate::peer_federation::resolve_remote_agent_peer(state, agent_id).await
         {
-            let payload = serde_json::to_value(&req).unwrap_or(Value::Null);
-            match crate::peer_federation::proxy_peer_post(
-                state,
-                &peer,
-                &format!("/api/v1/agents/{agent_id}/prompt"),
-                Some(&payload),
-            )
-            .await
+            let effective_cmd_id = command_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("fwd_{}", uuid::Uuid::now_v7().simple()));
+            match forward_prompt_to_peer_idempotent(state, &peer, agent_id, &req, &effective_cmd_id)
+                .await
             {
                 Ok(res) => {
                     let seq = state.store.latest_seq().unwrap_or(0);
-                    return Ok((res.get("result").cloned().unwrap_or(res), seq));
+                    return Ok((res, seq));
                 }
                 Err(peer_err) => {
-                    // Peer daemon temporarily unreachable: queue locally waiting for reconnect!
+                    // Peer daemon temporarily unreachable: persist locally with the exact
+                    // `command_id` so reconnect drain delivers it idempotently once and only
+                    // removes the local copy after the remote machine confirms receipt.
                     let source = req.source.clone().unwrap_or_else(|| "api".into());
-                    let (queued_item, items) = push_queued_prompt(
+                    let (queued_item, items) = push_queued_prompt_with_command_id(
                         state,
                         agent_id,
                         req.prompt.clone(),
                         source,
                         Some(peer.infra_id.clone()),
+                        Some(effective_cmd_id),
                     );
                     let seq = emit_queue_updated(state, agent_id, None, &items);
                     return Ok((
@@ -2069,12 +2230,13 @@ pub async fn prompt_agent(
                     && infra.health == metrodeck_protocol::HealthState::Offline
                 {
                     let trimmed = req.prompt.trim();
-                    let (item, items) = push_queued_prompt(
+                    let (item, items) = push_queued_prompt_with_command_id(
                         state,
                         agent_id,
                         trimmed.to_string(),
                         source,
                         Some(infra.id.clone()),
+                        command_id.clone(),
                     );
                     let seq = emit_queue_updated(state, agent_id, spec.project_id.clone(), &items);
                     return Ok((
@@ -2185,7 +2347,14 @@ pub async fn prompt_agent(
         } else {
             "agent_busy"
         };
-        let (item, items) = push_queued_prompt(state, agent_id, trimmed.to_string(), source, None);
+        let (item, items) = push_queued_prompt_with_command_id(
+            state,
+            agent_id,
+            trimmed.to_string(),
+            source,
+            None,
+            command_id.clone(),
+        );
         let seq = emit_queue_updated(state, agent_id, spec.project_id.clone(), &items);
         // Ensure a watcher exists to auto-drain this queue once the live tmux turn finishes.
         if !is_turn_watcher_active(agent_id) {
@@ -8950,5 +9119,137 @@ mod queue_drain_integration_tests {
             active_activity: None,
         };
         assert_eq!(jsonl_settle_quiet_ms(&mid_turn, true), 600);
+    }
+
+    #[tokio::test]
+    async fn remote_queue_drain_delivers_all_items_idempotently_and_keeps_on_failure() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let (state, tmp) = test_state("remote-drain-idemp");
+        let agent_id = format!("agt-remote-{}", uuid::Uuid::now_v7().simple());
+        let infra_id = "host-homelab-test";
+
+        // Dedup strictly by command_id
+        let (q1, list1) = push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "first msg".into(),
+            "user".into(),
+            Some(infra_id.into()),
+            Some("cmd-1".into()),
+        );
+        let (q1_dup, list1_dup) = push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "first msg".into(),
+            "user".into(),
+            Some(infra_id.into()),
+            Some("cmd-1".into()),
+        );
+        assert_eq!(q1.id, q1_dup.id);
+        assert_eq!(list1.len(), 1);
+        assert_eq!(list1_dup.len(), 1);
+
+        let (_q2, list2) = push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "second msg".into(),
+            "user".into(),
+            Some(infra_id.into()),
+            Some("cmd-2".into()),
+        );
+        assert_eq!(list2.len(), 2);
+
+        // Mock peer on [::1]:0 that initially fails, then succeeds and records received command_ids
+        let received: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let allow_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let received_srv = received.clone();
+        let allow_srv = allow_ok.clone();
+        let mock_app = Router::new().route(
+            "/api/v1/sync",
+            post(move |Json(req): Json<metrodeck_protocol::SyncRequest>| {
+                let received_srv = received_srv.clone();
+                let allow_srv = allow_srv.clone();
+                async move {
+                    if !allow_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "peer restarting" })),
+                        );
+                    }
+                    let mut acks = Vec::new();
+                    for cmd in req.commands {
+                        if let CommandAction::PromptAgent { request, .. } = cmd.action {
+                            received_srv
+                                .lock()
+                                .unwrap()
+                                .push((cmd.command_id.clone(), request.prompt));
+                        }
+                        acks.push(CommandAck {
+                            command_id: cmd.command_id,
+                            ok: true,
+                            deduplicated: false,
+                            result: Some(json!({ "queued": true })),
+                            error: None,
+                            event_seq: Some(1),
+                            processed_at: Utc::now(),
+                        });
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "server_time": Utc::now(),
+                            "acks": acks,
+                            "events": [],
+                            "latest_seq": 1,
+                            "has_more": false,
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        crate::peer_federation::record_remote_session_route(
+            &agent_id,
+            &crate::peer_federation::PeerDaemon {
+                infra_id: infra_id.into(),
+                infra_name: "Homelab".into(),
+                base_url: format!("http://[::1]:{}", addr.port()),
+                hosts: vec!["::1".into()],
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            },
+        );
+
+        // 1. Peer returns 503 -> BOTH items must remain intact in FIFO order!
+        let drained_fail = drain_prompts_waiting_for_infra(&state, infra_id).await;
+        assert_eq!(drained_fail, 0);
+        let still_queued = list_queued_prompts(&agent_id);
+        assert_eq!(still_queued.len(), 2);
+        assert_eq!(still_queued[0].prompt, "first msg");
+        assert_eq!(still_queued[1].prompt, "second msg");
+
+        // 2. Peer recovers -> BOTH items drain in strict FIFO order with exact command_ids!
+        allow_ok.store(true, std::sync::atomic::Ordering::SeqCst);
+        let drained_ok = drain_prompts_waiting_for_infra(&state, infra_id).await;
+        assert_eq!(drained_ok, 2);
+        assert!(list_queued_prompts(&agent_id).is_empty());
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                ("cmd-1".to_string(), "first msg".to_string()),
+                ("cmd-2".to_string(), "second msg".to_string()),
+            ]
+        );
+
+        crate::peer_federation::forget_remote_session_route(&agent_id);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

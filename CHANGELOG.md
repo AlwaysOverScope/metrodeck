@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.3.9] - 2026-12-18
+
+### Performance
+
+- **ui, startup**: Split `refreshAll()` into a fast 6-request Tier 1 batch (`overview`, `projects`, `agents`, `clawtree`, `approvals`, `managedInfras`) plus a non-blocking deferred Tier 2 batch, coalesced overlapping `refreshAll()` storms, removed redundant alt-tab and already-patched SSE full refreshes, and moved `getUsageSummary()` out of `refreshAll()`.
+- **work**: Deferred sidebar preview prefetching behind the active session with concurrency capped at 2, and staggered background `/tmux/ensure` calls after the active session so the browser's HTTP/1.1 connection slots stay free for active chat/queue traffic.
+- **federation, networking**: Pooled keep-alive HTTP clients in `peer_federation.rs` and `net_routes.rs::pinned_client()`, switched `probe_peer_daemon()` from blocking `join_all` to early-exit racing, added single-flight coalescing to `discover_peer_daemons()`, and cached `tailscale`/`netbird` CLI detection in `infra_registry.rs` inside `spawn_blocking`.
+
+### Fixes
+
+- **queue, idempotency**: Persisted `agentQueues` in the client's durable offline snapshot for 0ms display on reload and fetched lightweight `GET /api/v1/agents/{id}/queue` immediately on session open/reload instead of waiting behind full remote `/transcript` parsing; carried `command_id` end-to-end onto `QueuedPromptItem` and forwarded remote peer prompts idempotently via `POST /api/v1/sync`; updated `drain_prompts_waiting_for_infra` to drain all waiting remote items in FIFO order and remove each local SQLite copy only after the remote machine confirms receipt.
+- **federation, sessions**: Prevented Homelab sessions from disappearing after a few minutes of usage by proactively refreshing expiring OIDC `id_token`s before 401s (both in `peer_federation` and automatically from the desktop UI to the local daemon), retaining active Windows Tailscale summaries across transient CLI errors, allowing `REMOTE_SESSION_ROUTES` to rebind after legacy infra consolidation, and extending `FEDERATED_AGENTS_GRACE` to 10 minutes.
+
 ## [v0.3.8] - 2026-12-18
 
 ### Fixes

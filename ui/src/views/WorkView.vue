@@ -3018,22 +3018,46 @@ function rowView(key: string): SessionRowView {
   return sessionRowViews.value.get(key) ?? FALLBACK_ROW_VIEW;
 }
 
+let prefetchPreviewsTimer: ReturnType<typeof setTimeout> | null = null;
+
 async function prefetchSessionPreviews() {
   const targets = sessions.value
-    .filter((s) => s.entityId && s.entityId !== activeSession.value?.entityId)
-    .slice(0, 12);
-  await Promise.all(
-    targets.map((s) =>
-      s.entityId ? fetchLiveTranscript(s.entityId, false, true) : Promise.resolve()
+    .filter(
+      (s) =>
+        s.entityId &&
+        s.entityId !== activeSession.value?.entityId &&
+        !transcriptCache[s.entityId]
     )
-  );
+    .slice(0, 8);
+  if (targets.length === 0) return;
+  // Cap concurrency to 2 so background preview prefetches never starve the active session's
+  // transcript/queue fetches for the browser's 5 HTTP/1.1 connection slots.
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < targets.length) {
+      const next = targets[cursor++];
+      if (next?.entityId) {
+        await fetchLiveTranscript(next.entityId, false, true);
+      }
+    }
+  };
+  await Promise.all([worker(), worker()]);
+}
+
+function schedulePrefetchSessionPreviews(delayMs = 450) {
+  if (prefetchPreviewsTimer) clearTimeout(prefetchPreviewsTimer);
+  prefetchPreviewsTimer = setTimeout(() => {
+    prefetchPreviewsTimer = null;
+    if (!isWorkViewActive.value) return;
+    void prefetchSessionPreviews();
+  }, delayMs);
 }
 
 watch(
   () => sessions.value.map((s) => s.entityId).filter(Boolean).join(','),
   () => {
     if (!isWorkViewActive.value) return;
-    void prefetchSessionPreviews();
+    schedulePrefetchSessionPreviews(450);
   },
   { immediate: true }
 );
@@ -4382,32 +4406,51 @@ function jumpToBottomSmooth() {
   });
 }
 
-// Automatically ensure & reconnect tmux sessions for all agents in the currently open project
-// in the background so dormant/dead sessions recover immediately without waiting to open Tmux tab.
+// Ensure the active session's tmux immediately and stagger background sessions lazily so
+// opening a project never blasts N simultaneous `/tmux/ensure` calls across the 5 HTTP/1.1 slots.
 const ensuredTmuxAt = new Map<string, number>();
+let deferredTmuxEnsureTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function ensureSingleTmuxSession(agentId: string) {
+  if (settings.simulatedOffline) return;
+  if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
+  const spec = app.agents.find((a) => a.entity_id === agentId);
+  if (spec?.transport === 'acp') return;
+  const now = Date.now();
+  const prev = ensuredTmuxAt.get(agentId) ?? 0;
+  if (now - prev < 60_000) return;
+  ensuredTmuxAt.set(agentId, now);
+  const base = settings.serverUrl.replace(/\/+$/, '');
+  const headers: Record<string, string> = {};
+  if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
+  await fetch(`${base}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`, {
+    method: 'POST',
+    headers,
+  }).catch(() => {
+    ensuredTmuxAt.delete(agentId);
+  });
+}
 
 async function ensureProjectTmuxSessions(agentIds: string[]) {
   if (settings.simulatedOffline || agentIds.length === 0) return;
   if (isAndroidMobile.value && isLocalhostUrl(settings.serverUrl)) return;
-  const now = Date.now();
-  const base = settings.serverUrl.replace(/\/+$/, '');
-  const headers: Record<string, string> = {};
-  if (settings.authToken) headers.Authorization = `Bearer ${settings.authToken}`;
-
-  for (const agentId of agentIds) {
-    const spec = app.agents.find((a) => a.entity_id === agentId);
-    if (spec?.transport === 'acp') continue;
-    const prev = ensuredTmuxAt.get(agentId) ?? 0;
-    if (now - prev < 15000) continue;
-    ensuredTmuxAt.set(agentId, now);
-    void fetch(`${base}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`, {
-      method: 'POST',
-      headers,
-    }).catch(() => {
-      // allow retry on next trigger if daemon was momentarily unreachable
-      ensuredTmuxAt.delete(agentId);
-    });
+  const activeId = activeSession.value?.entityId;
+  if (activeId && agentIds.includes(activeId)) {
+    void ensureSingleTmuxSession(activeId);
   }
+  const rest = agentIds.filter((id) => id !== activeId);
+  if (rest.length === 0) return;
+  if (deferredTmuxEnsureTimer) clearTimeout(deferredTmuxEnsureTimer);
+  deferredTmuxEnsureTimer = setTimeout(() => {
+    deferredTmuxEnsureTimer = null;
+    if (!isWorkViewActive.value) return;
+    void (async () => {
+      for (const id of rest) {
+        if (!isWorkViewActive.value) return;
+        await ensureSingleTmuxSession(id);
+      }
+    })();
+  }, 1500);
 }
 
 watch(
@@ -4451,6 +4494,9 @@ watch(
       if (switchedTarget && selectedKey.value) {
         requestSessionScrollRestore(selectedKey.value);
       }
+      // Fetch lightweight queue immediately in parallel (~15ms) so queued prompts appear
+      // right away after reload/switch without waiting for full remote transcript parsing.
+      void app.loadAgentQueue(entityId);
       void fetchLiveTranscript(entityId, false);
     }
   },
@@ -5752,9 +5798,11 @@ function handleWorkResumeSync() {
   if (!isWorkViewActive.value) return;
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   if (isClientOffline()) return;
-  void app.refreshAll(true);
+  // App.vue & syncEngine already trigger the coalesced workspace refresh on resume;
+  // only refresh the active session's live queue, transcript, and background activity here.
   const entityId = activeSession.value?.entityId;
   if (entityId) {
+    void app.loadAgentQueue(entityId);
     void fetchLiveTranscript(entityId, false);
     void fetchBackgroundActivity(entityId);
   }
@@ -5828,12 +5876,13 @@ onActivated(() => {
     .filter((id): id is string => Boolean(id));
   if (activeIds.length > 0) {
     void ensureProjectTmuxSessions(activeIds);
-    void prefetchSessionPreviews();
+    schedulePrefetchSessionPreviews(450);
   }
   const entityId = activeSession.value?.entityId;
   if (entityId) {
     // Silently catch up any messages/activity that arrived while viewing Settings/other tabs,
     // without clearing the kept-alive transcript cache or flashing a loading state.
+    void app.loadAgentQueue(entityId);
     if (workMode.value === 'chat') {
       void fetchLiveTranscript(entityId, false);
     }
