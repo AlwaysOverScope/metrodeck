@@ -184,7 +184,7 @@ fn tmux_session_age(session_name: &str) -> Option<std::time::Duration> {
         .and_then(|guard| guard.get(session_name).map(|ts| ts.elapsed()))
 }
 
-fn mark_tmux_session_unconfigured(session_name: &str) {
+pub(crate) fn mark_tmux_session_unconfigured(session_name: &str) {
     if let Ok(mut guard) = configured_tmux_sessions_cache().lock() {
         guard.remove(session_name);
     }
@@ -3069,8 +3069,11 @@ pub async fn ensure_tmux_session_detailed(
                     // Ensure existing sessions have mouse scrolling & embedded styling (cached after first apply)
                     configure_tmux_session_options(&sess_name, exec_target, exec_distro, false).await;
 
-                    // Clear stale pre-auth NeedsInput/Error once authenticated tmux is attached
-                    if matches!(spec.status, EntityStatus::NeedsInput | EntityStatus::Error) {
+                    // Clear stale pre-auth NeedsInput/Error/Degraded once authenticated tmux is attached
+                    if matches!(
+                        spec.status,
+                        EntityStatus::NeedsInput | EntityStatus::Error | EntityStatus::Degraded
+                    ) {
                         let _ = state
                             .store
                             .update_agent_session_status(agent_id, EntityStatus::Idle);

@@ -729,6 +729,65 @@ pub fn update_cached_federated_agent(updated: &AgentSessionSpec) {
     }
 }
 
+/// Immediately patch the cached status of a federated agent across all in-memory caches after a
+/// proxied mutation (e.g. crash recovery) succeeds so `GET /api/v1/agents` does not serve stale
+/// `degraded`/`error` state during the SWR window.
+pub fn update_cached_federated_agent_status(
+    agent_id: &str,
+    status: metrodeck_protocol::EntityStatus,
+) {
+    let ct_status = match status {
+        metrodeck_protocol::EntityStatus::Working
+        | metrodeck_protocol::EntityStatus::Provisioning => {
+            metrodeck_protocol::ClawtreeStatus::Working
+        }
+        metrodeck_protocol::EntityStatus::WaitingOnSubagents => {
+            metrodeck_protocol::ClawtreeStatus::WaitingOnSubagents
+        }
+        metrodeck_protocol::EntityStatus::NeedsInput
+        | metrodeck_protocol::EntityStatus::Error => {
+            metrodeck_protocol::ClawtreeStatus::NeedsInput
+        }
+        _ => metrodeck_protocol::ClawtreeStatus::Idle,
+    };
+    {
+        let mut swr = federated_agents_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in swr.values_mut() {
+            for item in &mut slot.items {
+                if item.entity_id == agent_id {
+                    item.status = status;
+                }
+            }
+        }
+    }
+    {
+        let mut cache = federated_agents_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (_, list) in cache.values_mut() {
+            for item in list.iter_mut() {
+                if item.entity_id == agent_id {
+                    item.status = status;
+                }
+            }
+        }
+    }
+    {
+        let mut ct_swr = federated_clawtree_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in ct_swr.values_mut() {
+            for ct in &mut slot.items {
+                if ct.entity_id.as_deref() == Some(agent_id) {
+                    ct.status = ct_status;
+                }
+            }
+        }
+    }
+}
+
 /// Immediately evict a deleted remote agent from all in-memory federated caches so
 /// `GET /api/v1/agents` and `GET /api/v1/clawtree/sessions` reflect shutdown without waiting for SWR.
 pub fn evict_cached_federated_agent(agent_id: &str) {
