@@ -1100,7 +1100,8 @@ export class DurableSyncEngine {
     this.clearTimers();
     this.httpPollFallbackActive = true;
     if (this.sseRetryAfterMs <= Date.now()) {
-      this.sseRetryAfterMs = Date.now() + 60_000;
+      const retryDelayMs = this.sseConsecutiveFailures <= 2 ? 7_500 : 60_000;
+      this.sseRetryAfterMs = Date.now() + retryDelayMs;
     }
     this.setState('live_sse');
     this.httpPollTimer = setTimeout(() => {
@@ -1253,7 +1254,8 @@ export class DurableSyncEngine {
             this.sseConsecutiveFailures >= 2 &&
             Date.now() - this.lastHttpSyncOkAt < 30_000
           ) {
-            this.sseRetryAfterMs = Date.now() + 60_000;
+            const retryDelayMs = this.sseConsecutiveFailures <= 2 ? 7_500 : 60_000;
+            this.sseRetryAfterMs = Date.now() + retryDelayMs;
             this.scheduleHttpPollFallback();
           } else {
             this.scheduleReconnect(this.hasAmbiguousOutbox());
@@ -1397,9 +1399,11 @@ export class DurableSyncEngine {
               this.sseConsecutiveFailures >= 2 &&
               Date.now() - this.lastHttpSyncOkAt < 30_000
             ) {
-              // HTTP `/api/v1/sync` just succeeded — stay usable via 8s HTTP sync poll
-              // (gently retrying SSE every 60s) instead of looping 25s SSE hangs!
-              this.sseRetryAfterMs = Date.now() + 60_000;
+              // HTTP `/api/v1/sync` just succeeded — stay usable via 8s HTTP sync poll.
+              // Retry SSE on the next 8s tick after 2 brief drops so choppy links recover fast,
+              // then back off to 60s once 3+ consecutive SSE attempts fail (e.g. SSE-blocking proxy).
+              const retryDelayMs = this.sseConsecutiveFailures <= 2 ? 7_500 : 60_000;
+              this.sseRetryAfterMs = Date.now() + retryDelayMs;
               this.scheduleHttpPollFallback();
             } else {
               this.scheduleReconnect(this.hasAmbiguousOutbox());
