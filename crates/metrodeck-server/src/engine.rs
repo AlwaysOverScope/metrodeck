@@ -4831,7 +4831,11 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
     // user's personal ~/.claude, ~/.gemini, ~/.codex, or ambient API keys.
     let (resolved_int_id, isolated_env) = match state
         .integrations
-        .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        .resolve_local_exec_env_for_target(
+            &spec.runtime,
+            spec.integration_id.as_deref(),
+            spec.execution_target,
+        )
     {
         Ok(res) => res,
         Err(msg) => {
@@ -4862,7 +4866,8 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
         }
     };
 
-    if spec.integration_id.as_deref() != Some(resolved_int_id.as_str()) {
+    let using_host_native_auth = resolved_int_id == "host-native";
+    if !using_host_native_auth && spec.integration_id.as_deref() != Some(resolved_int_id.as_str()) {
         spec.integration_id = Some(resolved_int_id);
     }
 
@@ -4968,7 +4973,13 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
         }
         c
     } else if cross_to_wsl {
-        let mut c = Command::new("wsl.exe");
+        let wsl_bin = crate::interop::resolve_wsl_exe()
+            .unwrap_or_else(|| std::path::PathBuf::from("wsl.exe"));
+        let mut c = Command::new(wsl_bin);
+        #[cfg(target_os = "windows")]
+        {
+            c.creation_flags(0x0800_0000);
+        }
         if let Some(d) = spec
             .execution_distro
             .as_deref()
@@ -4980,7 +4991,10 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
         if let Some(dir) = &cwd {
             c.args(["--cd", &crate::interop::windows_to_wsl_path(dir)]);
         }
-        c.arg("--").arg(&bin_name).args(&cli_args);
+        let exec_script = format!("{}; exec \"$@\"", crate::interop::WSL_PATH_BOOTSTRAP);
+        c.args(["--", "sh", "-lc", &exec_script, "_"])
+            .arg(&bin_name)
+            .args(&cli_args);
         let wslenv = crate::interop::build_wslenv_for_wsl_child(&effective_env);
         c.envs(&effective_env);
         if !wslenv.is_empty() {
@@ -4990,8 +5004,12 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
     } else {
         let mut c = Command::new(&bin_name);
         c.args(&cli_args);
-        // Scrub process env completely and apply ONLY the isolated integration + Git profile env.
-        c.env_clear().envs(&effective_env);
+        if using_host_native_auth {
+            c.envs(&effective_env);
+        } else {
+            // Scrub process env completely and apply ONLY the isolated integration + Git profile env.
+            c.env_clear().envs(&effective_env);
+        }
         if let Some(dir) = &cwd {
             c.current_dir(dir);
         }

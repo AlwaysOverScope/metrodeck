@@ -138,7 +138,10 @@ export function buildMigratedRemoteInfraPayload(remoteUrl: string): {
     const parsed = new URL(normalized);
     const host = parsed.hostname.replace(/\.ts\.net$/i, '');
     if (host) {
-      hostLabel = host.split('.')[0] || host;
+      const isIpLiteral =
+        /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) ||
+        (host.includes(':') && /^[0-9a-f:[\]]+$/i.test(host));
+      hostLabel = isIpLiteral ? host : host.split('.')[0] || host;
     }
   } catch {
     return null;

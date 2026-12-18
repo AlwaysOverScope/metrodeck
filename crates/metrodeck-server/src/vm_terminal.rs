@@ -674,11 +674,15 @@ impl VmTerminalManager {
                 )
             } else if let Some(distro_raw) = requested_host_id.strip_prefix(WSL_HOST_PREFIX) {
                 let distro = distro_raw.trim();
-                let wsl_bin = if cfg!(target_os = "windows") {
-                    "wsl.exe"
-                } else {
-                    "/mnt/c/Windows/System32/wsl.exe"
-                };
+                let wsl_bin = crate::interop::resolve_wsl_exe()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| {
+                        if cfg!(target_os = "windows") {
+                            "wsl.exe".to_string()
+                        } else {
+                            "/mnt/c/Windows/System32/wsl.exe".to_string()
+                        }
+                    });
                 let cwd = explicit_cwd.or(project_cwd);
                 let wsl_cwd = cwd
                     .as_ref()

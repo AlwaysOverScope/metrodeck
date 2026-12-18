@@ -12,8 +12,9 @@ import {
 } from '@/utils/collabReconcile';
 import {
   dedupeLegacyHostsAgainstInfras,
-  dedupeManagedInfrasByHost,
+  dedupeManagedInfrasWithAliases,
   isLocalSubEnvironmentHost,
+  isRawIpOrUrlName,
   isSelfDesktopMachineInfra,
 } from '@/utils/cloudPeerMerge';
 import {
@@ -10162,16 +10163,21 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
     });
   }
 
-  const remoteCandidateInfras = dedupeManagedInfrasByHost(
-    app.managedInfras.filter((inf) => {
-      if (inf.mode === 'local_hosted' || inf.id === 'local-pc') return false;
-      if (!isConnectedToRemoteServer && isSelfDesktopMachineInfra(inf, app.localInfra)) {
-        seenInfraIds.add(inf.id);
-        return false;
-      }
-      return true;
-    })
-  );
+  const { items: remoteCandidateInfras, droppedIds: dedupedInfraIds } =
+    dedupeManagedInfrasWithAliases(
+      app.managedInfras.filter((inf) => {
+        if (inf.mode === 'local_hosted' || inf.id === 'local-pc') return false;
+        if (!isConnectedToRemoteServer && isSelfDesktopMachineInfra(inf, app.localInfra)) {
+          seenInfraIds.add(inf.id);
+          return false;
+        }
+        return true;
+      }),
+      app.infraLiveEndpoints
+    );
+  for (const droppedId of dedupedInfraIds) {
+    seenInfraIds.add(droppedId);
+  }
 
   for (const inf of remoteCandidateInfras) {
     seenInfraIds.add(inf.id);
@@ -10200,12 +10206,17 @@ const spawnTargetOptions = computed<SpawnTargetOption[]>(() => {
         ORCHESTRATOR_PROVIDERS_OR_DRIVERS.has(d.trim().toLowerCase())
       )
     );
+    const preferredLabel =
+      (b?.label && !isRawIpOrUrlName(b.label) ? b.label : null) ||
+      inf.name ||
+      b?.label ||
+      inf.id;
     out.push({
       key: `infra:${inf.id}`,
       kind: 'infra',
       targetRole: isVmOrchestrator ? 'vm_orchestrator' : 'direct_machine',
       id: inf.id,
-      label: b?.label || inf.name || inf.id,
+      label: preferredLabel,
       detail: hostHint ? `${hostHint} · ${healthLabel}` : healthLabel,
       isOffline: !locallyOnline && inf.health === 'offline',
       isDefault: proj?.default_infra_id === inf.id,

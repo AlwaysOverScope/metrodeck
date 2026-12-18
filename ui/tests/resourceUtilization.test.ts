@@ -10,7 +10,10 @@ import {
 import {
   dedupeLegacyHostsAgainstInfras,
   dedupeManagedInfrasByHost,
+  dedupeManagedInfrasWithAliases,
+  isRawIpOrUrlName,
 } from '../src/utils/cloudPeerMerge.ts';
+import { buildMigratedRemoteInfraPayload } from '../src/utils/localCorePolicy.ts';
 import type { HostSpec, InfraSnapshot, ManagedInfraSpec, TelemetryHistoryPoint } from '../src/types/protocol.ts';
 
 function makeInfra(id: string, name: string): ManagedInfraSpec {
@@ -189,5 +192,60 @@ describe('resourceUtilization helpers', () => {
       compute: { cpu_usage_pct: 12 },
     });
     assert.deepEqual(dedupeStandaloneInfraNodes([ipNamedSnap], deduped), []);
+  });
+
+  it('collapses truncated "192" / "192-tailscale" migrated duplicates into homelab and stops IPv4 truncation', () => {
+    assert.equal(isRawIpOrUrlName('192'), true);
+    assert.equal(isRawIpOrUrlName('192-tailscale'), true);
+    assert.equal(isRawIpOrUrlName('192 · tailscale'), true);
+    assert.equal(isRawIpOrUrlName('192.168.50.95'), true);
+    assert.equal(isRawIpOrUrlName('homelab'), false);
+
+    // Migrated IPv4 URL must keep full IP, never truncate to "192".
+    assert.equal(
+      buildMigratedRemoteInfraPayload('http://192.168.50.95:8420')?.name,
+      '192.168.50.95'
+    );
+
+    const truncated192: ManagedInfraSpec = {
+      ...makeInfra('infra-192-dup', '192'),
+      endpoint: 'http://192.168.50.95:8420',
+      endpoints: [
+        { kind: 'lan', url: 'http://192.168.50.95:8420', priority: 10 },
+        { kind: 'tailscale', url: 'http://100.70.189.55:8420', priority: 5 },
+      ],
+      auth_mode: 'oidc',
+      health: 'healthy',
+      updated_at: '2026-12-18T00:00:00Z',
+    };
+    const homelab: ManagedInfraSpec = {
+      ...makeInfra('infra-homelab', 'homelab'),
+      endpoint: 'http://100.70.189.55:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.70.189.55:8420', priority: 10 }],
+      auth_mode: 'oidc',
+      health: 'healthy',
+      updated_at: '2026-12-17T00:00:00Z',
+    };
+
+    const { items, droppedIds } = dedupeManagedInfrasWithAliases([truncated192, homelab]);
+    assert.deepEqual(
+      items.map((m) => m.name),
+      ['homelab']
+    );
+    assert.equal(droppedIds.has('infra-192-dup'), true);
+
+    // Even a standalone "192" record upgrades its display name from its Tailscale DNS endpoint
+    const solo192: ManagedInfraSpec = {
+      ...makeInfra('infra-solo-192', '192'),
+      endpoint: 'http://192.168.50.95:8420',
+      endpoints: [
+        { kind: 'tailscale', url: 'http://sorrerserver.tailaec756.ts.net:8420', priority: 10 },
+        { kind: 'lan', url: 'http://192.168.50.95:8420', priority: 20 },
+      ],
+    };
+    assert.deepEqual(
+      dedupeManagedInfrasByHost([solo192]).map((m) => m.name),
+      ['sorrerserver']
+    );
   });
 });
