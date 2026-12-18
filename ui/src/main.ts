@@ -8,6 +8,12 @@ import './styles/tokens.css';
 import './styles/global.css';
 import './styles/mobile.css';
 
+// Statically false in a normal build, so the import is tree-shaken out along with every fixture.
+if (__AE_MOCK__) {
+  const { installMockBackend } = await import('./mock/install');
+  installMockBackend();
+}
+
 const app = createApp(App);
 app.use(createPinia());
 app.use(router);
