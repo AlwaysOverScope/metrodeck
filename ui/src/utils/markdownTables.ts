@@ -288,14 +288,20 @@ export function renderMarkdownTableHtml(
 
   const headRowAttr = interactive ? ` data-table-line="${table.startLine}"` : '';
   const thCells = table.headers
-    .map((h, idx) => `<th${alignAttr(idx)}>${renderTableCellHtml(h)}</th>`)
+    .map((h, idx) => {
+      const cellMeta = interactive ? ` data-table-row="-1" data-table-col="${idx}"` : '';
+      return `<th${alignAttr(idx)}${cellMeta}>${renderTableCellHtml(h)}</th>`;
+    })
     .join('');
 
   const bodyRows = table.rows
     .map((row, rIdx) => {
       const lineAttr = interactive ? ` data-table-line="${table.startLine + 2 + rIdx}"` : '';
       const tds = row
-        .map((cell, cIdx) => `<td${alignAttr(cIdx)}>${renderTableCellHtml(cell)}</td>`)
+        .map((cell, cIdx) => {
+          const cellMeta = interactive ? ` data-table-row="${rIdx}" data-table-col="${cIdx}"` : '';
+          return `<td${alignAttr(cIdx)}${cellMeta}>${renderTableCellHtml(cell)}</td>`;
+        })
         .join('');
       return `<tr${lineAttr}>${tds}</tr>`;
     })
@@ -316,3 +322,264 @@ export const DEFAULT_MARKDOWN_TABLE_TEMPLATE = [
   '| --- | --- | --- |',
   '| Value 1 | Value 2 | Value 3 |',
 ].join('\n');
+
+export interface EditableMarkdownTable {
+  headers: string[];
+  alignments: TableAlignment[];
+  rows: string[][];
+}
+
+/**
+ * Sanitize a cell string for safe GFM pipe-table serialization:
+ * - Converts hard newlines to `<br>` so the row never splits across lines
+ * - Escapes unescaped literal `|` outside inline code spans (`\|`)
+ */
+export function escapeMarkdownTableCell(raw: string): string {
+  const singleLine = (raw ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n/g, '<br>');
+  let out = '';
+  let inCode = false;
+  for (let i = 0; i < singleLine.length; i += 1) {
+    const ch = singleLine[i];
+    if (ch === '`') {
+      inCode = !inCode;
+      out += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      // Preserve already-escaped pipe (`\|`)
+      if (i > 0 && singleLine[i - 1] === '\\') {
+        out += ch;
+      } else {
+        out += '\\|';
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out.trim();
+}
+
+function separatorTokenForAlignment(align: TableAlignment): string {
+  if (align === 'left') return ':---';
+  if (align === 'center') return ':---:';
+  if (align === 'right') return '---:';
+  return '---';
+}
+
+/**
+ * Parse raw GFM pipe-table text into a normalized `EditableMarkdownTable`.
+ * Falls back cleanly to a 3x2 starter table if the source is empty or not a valid GFM table.
+ */
+export function parseEditableTable(raw: string): EditableMarkdownTable {
+  const found = findMarkdownTables(raw || '');
+  if (found.length > 0) {
+    const first = found[0];
+    const colCount = Math.max(1, first.headers.length);
+    return {
+      headers: normalizeRowToColumnCount([...first.headers], colCount),
+      alignments: Array.from({ length: colCount }, (_, idx) => first.alignments[idx] ?? null),
+      rows: first.rows.map((r) => normalizeRowToColumnCount([...r], colCount)),
+    };
+  }
+  return {
+    headers: ['Column 1', 'Column 2', 'Column 3'],
+    alignments: [null, null, null],
+    rows: [
+      ['Value 1', 'Value 2', 'Value 3'],
+      ['', '', ''],
+    ],
+  };
+}
+
+/**
+ * Serialize an `EditableMarkdownTable` back into canonical, clean GFM pipe-table Markdown.
+ */
+export function serializeMarkdownTable(table: EditableMarkdownTable): string {
+  const colCount = Math.max(1, table.headers.length);
+  const headers = normalizeRowToColumnCount(table.headers, colCount).map(escapeMarkdownTableCell);
+  const aligns = Array.from({ length: colCount }, (_, i) =>
+    separatorTokenForAlignment(table.alignments[i] ?? null)
+  );
+  const lines = [
+    `| ${headers.join(' | ')} |`,
+    `| ${aligns.join(' | ')} |`,
+  ];
+  for (const row of table.rows) {
+    const cells = normalizeRowToColumnCount(row, colCount).map(escapeMarkdownTableCell);
+    lines.push(`| ${cells.join(' | ')} |`);
+  }
+  return lines.join('\n');
+}
+
+/** Update a single cell (`rowIndex === -1` updates header cell; `rowIndex >= 0` updates body row). */
+export function updateTableCell(
+  table: EditableMarkdownTable,
+  rowIndex: number,
+  colIndex: number,
+  value: string
+): EditableMarkdownTable {
+  if (colIndex < 0 || colIndex >= table.headers.length) return table;
+  if (rowIndex === -1) {
+    const headers = [...table.headers];
+    headers[colIndex] = value;
+    return { ...table, headers };
+  }
+  if (rowIndex < 0 || rowIndex >= table.rows.length) return table;
+  const rows = table.rows.map((r, idx) => {
+    if (idx !== rowIndex) return r;
+    const next = [...r];
+    next[colIndex] = value;
+    return next;
+  });
+  return { ...table, rows };
+}
+
+export function insertTableRow(
+  table: EditableMarkdownTable,
+  atIndex: number = table.rows.length
+): EditableMarkdownTable {
+  const clamped = Math.max(0, Math.min(table.rows.length, atIndex));
+  const blankRow = new Array<string>(table.headers.length).fill('');
+  const rows = [...table.rows.slice(0, clamped), blankRow, ...table.rows.slice(clamped)];
+  return { ...table, rows };
+}
+
+export function deleteTableRow(
+  table: EditableMarkdownTable,
+  rowIndex: number
+): EditableMarkdownTable {
+  if (rowIndex < 0 || rowIndex >= table.rows.length) return table;
+  return {
+    ...table,
+    rows: table.rows.filter((_, idx) => idx !== rowIndex),
+  };
+}
+
+export function duplicateTableRow(
+  table: EditableMarkdownTable,
+  rowIndex: number
+): EditableMarkdownTable {
+  if (rowIndex < 0 || rowIndex >= table.rows.length) return table;
+  const clone = [...table.rows[rowIndex]];
+  const rows = [
+    ...table.rows.slice(0, rowIndex + 1),
+    clone,
+    ...table.rows.slice(rowIndex + 1),
+  ];
+  return { ...table, rows };
+}
+
+export function moveTableRow(
+  table: EditableMarkdownTable,
+  fromIndex: number,
+  toIndex: number
+): EditableMarkdownTable {
+  if (
+    fromIndex < 0 ||
+    fromIndex >= table.rows.length ||
+    toIndex < 0 ||
+    toIndex >= table.rows.length ||
+    fromIndex === toIndex
+  ) {
+    return table;
+  }
+  const rows = [...table.rows];
+  const [moved] = rows.splice(fromIndex, 1);
+  rows.splice(toIndex, 0, moved);
+  return { ...table, rows };
+}
+
+export function insertTableColumn(
+  table: EditableMarkdownTable,
+  atIndex: number = table.headers.length,
+  headerLabel?: string
+): EditableMarkdownTable {
+  const clamped = Math.max(0, Math.min(table.headers.length, atIndex));
+  const label = headerLabel ?? `Column ${table.headers.length + 1}`;
+  const headers = [
+    ...table.headers.slice(0, clamped),
+    label,
+    ...table.headers.slice(clamped),
+  ];
+  const alignments = [
+    ...table.alignments.slice(0, clamped),
+    null,
+    ...table.alignments.slice(clamped),
+  ];
+  const rows = table.rows.map((r) => [
+    ...r.slice(0, clamped),
+    '',
+    ...r.slice(clamped),
+  ]);
+  return { headers, alignments, rows };
+}
+
+export function deleteTableColumn(
+  table: EditableMarkdownTable,
+  colIndex: number
+): EditableMarkdownTable {
+  if (table.headers.length <= 1 || colIndex < 0 || colIndex >= table.headers.length) {
+    return table;
+  }
+  return {
+    headers: table.headers.filter((_, i) => i !== colIndex),
+    alignments: table.alignments.filter((_, i) => i !== colIndex),
+    rows: table.rows.map((r) => r.filter((_, i) => i !== colIndex)),
+  };
+}
+
+export function moveTableColumn(
+  table: EditableMarkdownTable,
+  fromIndex: number,
+  toIndex: number
+): EditableMarkdownTable {
+  const n = table.headers.length;
+  if (fromIndex < 0 || fromIndex >= n || toIndex < 0 || toIndex >= n || fromIndex === toIndex) {
+    return table;
+  }
+  const reorder = <T>(arr: T[]): T[] => {
+    const next = [...arr];
+    const [item] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, item);
+    return next;
+  };
+  return {
+    headers: reorder(table.headers),
+    alignments: reorder(table.alignments),
+    rows: table.rows.map(reorder),
+  };
+}
+
+export function setColumnAlignment(
+  table: EditableMarkdownTable,
+  colIndex: number,
+  alignment: TableAlignment
+): EditableMarkdownTable {
+  if (colIndex < 0 || colIndex >= table.headers.length) return table;
+  const alignments = [...table.alignments];
+  alignments[colIndex] = alignment;
+  return { ...table, alignments };
+}
+
+export function sortTableByColumn(
+  table: EditableMarkdownTable,
+  colIndex: number,
+  direction: 'asc' | 'desc' = 'asc'
+): EditableMarkdownTable {
+  if (colIndex < 0 || colIndex >= table.headers.length || table.rows.length <= 1) {
+    return table;
+  }
+  const stripMd = (s: string) => s.replace(/[*_`~[\]]/g, '').trim();
+  const mul = direction === 'desc' ? -1 : 1;
+  const rows = [...table.rows].sort((a, b) => {
+    const av = stripMd(a[colIndex] || '');
+    const bv = stripMd(b[colIndex] || '');
+    const an = Number(av.replace(/[,$%]/g, ''));
+    const bn = Number(bv.replace(/[,$%]/g, ''));
+    if (av !== '' && bv !== '' && Number.isFinite(an) && Number.isFinite(bn)) {
+      return (an - bn) * mul;
+    }
+    return av.localeCompare(bv, undefined, { numeric: true, sensitivity: 'base' }) * mul;
+  });
+  return { ...table, rows };
+}
