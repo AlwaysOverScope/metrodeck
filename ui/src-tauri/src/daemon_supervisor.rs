@@ -1579,6 +1579,12 @@ mod desktop {
         }
         #[cfg(target_os = "windows")]
         {
+            let mut end_cmd = Command::new(system32_exe("schtasks.exe"));
+            end_cmd.args(["/End", "/TN", WINDOWS_TASK]);
+            apply_no_window(&mut end_cmd);
+            let _ = end_cmd.output();
+            stop_app_managed(&load_config_fast());
+            thread::sleep(Duration::from_millis(300));
             let mut cmd = Command::new(system32_exe("schtasks.exe"));
             cmd.args(["/Run", "/TN", WINDOWS_TASK]);
             apply_no_window(&mut cmd);
@@ -2116,6 +2122,16 @@ mod desktop {
         }
     }
 
+    pub fn is_daemon_update_available(
+        running_version: Option<&str>,
+        available_version: Option<&str>,
+    ) -> bool {
+        match (running_version, available_version) {
+            (Some(rv), Some(av)) => version_newer(av, rv),
+            _ => false,
+        }
+    }
+
     pub fn build_status(
         cfg: DaemonSupervisorConfig,
         last_action: Option<String>,
@@ -2138,10 +2154,8 @@ mod desktop {
         } else {
             None
         };
-        let update_available = match (&running_version, &available_version) {
-            (Some(rv), Some(av)) => rv != av,
-            _ => false,
-        };
+        let update_available =
+            is_daemon_update_available(running_version.as_deref(), available_version.as_deref());
 
         DaemonSupervisorStatus {
             supported: true,
@@ -2780,8 +2794,29 @@ pub fn spawn_startup_auto_ensure() {
 #[cfg(mobile)]
 pub fn spawn_startup_auto_ensure() {}
 
-/// Stops the app-started daemon when the app quits (no-op in Host mode or on mobile).
+static SKIP_DAEMON_SHUTDOWN_ON_EXIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Controls whether `shutdown_on_app_exit()` skips stopping the app-owned Core daemon.
+/// Set before an in-place app relaunch or self-update handoff so the exiting old process
+/// cannot race and terminate the incoming app's freshly started daemon.
+pub fn set_skip_daemon_shutdown_on_exit(skip: bool) {
+    SKIP_DAEMON_SHUTDOWN_ON_EXIT.store(skip, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Synchronously stops the app-owned daemon prior to spawning a relaunched/updated app
+/// instance (no-op in Host mode or on mobile).
+pub fn shutdown_owned_daemon_before_relaunch() {
+    #[cfg(not(mobile))]
+    desktop::shutdown_owned_daemon();
+}
+
+/// Stops the app-started daemon when the app quits (no-op in Host mode, during an
+/// in-progress relaunch handoff, or on mobile).
 pub fn shutdown_on_app_exit() {
+    if SKIP_DAEMON_SHUTDOWN_ON_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     #[cfg(not(mobile))]
     desktop::shutdown_owned_daemon();
 }
@@ -3050,12 +3085,19 @@ mod tests {
 
     #[test]
     fn compares_versions_numerically() {
-        use super::desktop::version_newer;
+        use super::desktop::{is_daemon_update_available, version_newer};
         assert!(version_newer("0.2.10", "0.2.9"));
         assert!(version_newer("1.0.0", "0.9.99"));
         assert!(!version_newer("0.2.2", "0.2.2"));
         assert!(!version_newer("0.2.1", "0.2.2"));
         assert!(!version_newer("0.2.2-beta.1", "0.2.2"));
+
+        // P2-4: older or equal on-disk binary must never flag update_available=true
+        assert!(is_daemon_update_available(Some("0.3.11"), Some("0.3.12")));
+        assert!(!is_daemon_update_available(Some("0.3.12"), Some("0.3.12")));
+        assert!(!is_daemon_update_available(Some("0.3.12"), Some("0.3.10")));
+        assert!(!is_daemon_update_available(None, Some("0.3.12")));
+        assert!(!is_daemon_update_available(Some("0.3.12"), None));
     }
 
     #[test]

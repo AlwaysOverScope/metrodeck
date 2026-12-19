@@ -5698,7 +5698,7 @@ let lastBgPollAt = 0;
 function desiredPollIntervalMs(): number {
   const st = activeSession.value?.status;
   const hasActiveGoal = activeSessionGoal.value?.status === 'active';
-  const liveSse = app.syncState === 'live_sse';
+  const liveSse = app.syncState === 'live_sse' && app.syncTransportMode === 'sse';
   const mobile = isAndroidMobile.value;
   if (
     st === 'working' ||
@@ -5764,6 +5764,7 @@ watch(
     settings.simulatedOffline,
     isFinalizingResponse.value,
     app.syncState,
+    app.syncTransportMode,
   ],
   () => {
     scheduleTranscriptPoll();

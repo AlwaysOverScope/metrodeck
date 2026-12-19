@@ -14,24 +14,35 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use futures_util::stream::{self, Stream, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
+
+const LOOPBACK_TOKEN_HEADER: &str = "x-metrodeck-loopback-token";
+const MAX_PEER_SSE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const PEER_CACHE_ONLINE_TTL: Duration = Duration::from_secs(10);
+const PEER_CACHE_OFFLINE_TTL: Duration = Duration::from_secs(20);
+const MAX_CANDIDATE_URLS_PER_PEER: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbeddedCoreStatus {
@@ -40,6 +51,7 @@ pub struct EmbeddedCoreStatus {
     pub client_only: bool,
     pub can_host_local_sessions: bool,
     pub url: Option<String>,
+    pub loopback_token: Option<String>,
     pub detail: String,
 }
 
@@ -89,8 +101,189 @@ struct ResolvedPeer {
 }
 
 #[derive(Clone)]
+struct PeerProbeCacheEntry {
+    urls: Vec<String>,
+    infra_name: String,
+    auth_token: Option<String>,
+    peer: Option<ResolvedPeer>,
+    expires_at: Instant,
+}
+
+#[derive(Clone)]
+struct HardenedPeerHttp {
+    http_private: reqwest::Client,
+    https: reqwest::Client,
+}
+
+impl HardenedPeerHttp {
+    fn build(request_timeout: Option<Duration>) -> Result<Self, String> {
+        let make = |require_private: bool| -> Result<reqwest::Client, String> {
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(2))
+                .dns_resolver(Arc::new(
+                    crate::private_http::PrivateHttpSafeDnsResolver::new(require_private),
+                ));
+            if let Some(timeout) = request_timeout {
+                builder = builder.timeout(timeout);
+            }
+            builder
+                .build()
+                .map_err(|e| format!("failed to build hardened peer HTTP client: {e}"))
+        };
+        Ok(Self {
+            http_private: make(true)?,
+            https: make(false)?,
+        })
+    }
+
+    fn client_for_url(&self, url: &reqwest::Url) -> &reqwest::Client {
+        if url.scheme() == "http" {
+            &self.http_private
+        } else {
+            &self.https
+        }
+    }
+}
+
+fn generate_loopback_token() -> String {
+    let mut bytes = [0u8; 32];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        bytes[..16].copy_from_slice(u1.as_bytes());
+        bytes[16..].copy_from_slice(u2.as_bytes());
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_valid_nonzero_port(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false)
+}
+
+/// Allows ONLY native WebView origins and local HTTP loopback dev origins.
+pub(crate) fn is_allowed_embedded_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "tauri://localhost"
+            | "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "capacitor://localhost"
+    ) {
+        return true;
+    }
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    if rest.contains('/') {
+        return false;
+    }
+    if rest == "localhost" || rest == "127.0.0.1" {
+        return true;
+    }
+    if let Some(port_str) = rest
+        .strip_prefix("localhost:")
+        .or_else(|| rest.strip_prefix("127.0.0.1:"))
+    {
+        return is_valid_nonzero_port(port_str);
+    }
+    false
+}
+
+/// Enforces that incoming `Host` / `:authority` targets loopback only, blocking DNS rebinding.
+pub(crate) fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "127.0.0.1" || lower == "localhost" || lower == "[::1]" {
+        return true;
+    }
+    if let Some(port_str) = lower
+        .strip_prefix("127.0.0.1:")
+        .or_else(|| lower.strip_prefix("localhost:"))
+        .or_else(|| lower.strip_prefix("[::1]:"))
+    {
+        return is_valid_nonzero_port(port_str);
+    }
+    false
+}
+
+fn extract_loopback_query_token(query: Option<&str>) -> Option<&str> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "loopback_token" && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct PeerSseLineBuffer {
+    buf: Vec<u8>,
+}
+
+impl PeerSseLineBuffer {
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<String>, ()> {
+        if self.buf.len().saturating_add(chunk.len()) > MAX_PEER_SSE_BUFFER_BYTES {
+            self.buf.clear();
+            return Err(());
+        }
+        self.buf.extend_from_slice(chunk);
+        let mut lines = Vec::new();
+        while let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut raw = &self.buf[..nl];
+            if raw.last() == Some(&b'\r') {
+                raw = &raw[..raw.len() - 1];
+            }
+            lines.push(String::from_utf8_lossy(raw).into_owned());
+            self.buf.drain(..=nl);
+        }
+        Ok(lines)
+    }
+}
+
+#[derive(Clone)]
 pub struct EmbeddedCoreState {
     instance_id: String,
+    loopback_token: String,
     state_path: PathBuf,
     inner: Arc<Mutex<PersistedCoreState>>,
     event_tx: broadcast::Sender<CoreEvent>,
@@ -98,7 +291,8 @@ pub struct EmbeddedCoreState {
     agent_routes: Arc<Mutex<HashMap<String, ResolvedPeer>>>,
     approval_routes: Arc<Mutex<HashMap<String, ResolvedPeer>>>,
     agents_swr: Arc<Mutex<HashMap<String, (Instant, Vec<Value>)>>>,
-    http: reqwest::Client,
+    peer_probe_cache: Arc<Mutex<HashMap<String, PeerProbeCacheEntry>>>,
+    http: HardenedPeerHttp,
 }
 
 static GLOBAL_CORE: OnceLock<Mutex<Option<(String, EmbeddedCoreState)>>> = OnceLock::new();
@@ -122,14 +316,11 @@ impl EmbeddedCoreState {
             });
         }
         let (event_tx, _) = broadcast::channel(1024);
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(12))
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = HardenedPeerHttp::build(Some(Duration::from_secs(12)))
+            .expect("failed to construct hardened embedded core HTTP clients");
         Self {
             instance_id: Uuid::now_v7().to_string(),
+            loopback_token: generate_loopback_token(),
             state_path,
             inner: Arc::new(Mutex::new(persisted)),
             event_tx,
@@ -137,8 +328,13 @@ impl EmbeddedCoreState {
             agent_routes: Arc::new(Mutex::new(HashMap::new())),
             approval_routes: Arc::new(Mutex::new(HashMap::new())),
             agents_swr: Arc::new(Mutex::new(HashMap::new())),
+            peer_probe_cache: Arc::new(Mutex::new(HashMap::new())),
             http,
         }
+    }
+
+    pub fn loopback_token(&self) -> &str {
+        &self.loopback_token
     }
 
     fn save_locked(&self, guard: &PersistedCoreState) {
@@ -168,7 +364,9 @@ impl EmbeddedCoreState {
             if let Some(raw) = h.get("authorization").and_then(|v| v.to_str().ok()) {
                 if let Some(tok) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) {
                     let trimmed = tok.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty()
+                        && !constant_time_eq(trimmed.as_bytes(), self.loopback_token.as_bytes())
+                    {
                         self.set_auth_token(Some(trimmed.to_string()));
                         return Some(trimmed.to_string());
                     }
@@ -245,12 +443,73 @@ impl EmbeddedCoreState {
         out
     }
 
+    fn invalidate_peer_cache(&self, infra_id: &str) {
+        if let Ok(mut cache) = self.peer_probe_cache.lock() {
+            cache.remove(infra_id);
+        }
+    }
+
+    async fn probe_first_healthy_peer_url(
+        &self,
+        infra_id: String,
+        infra_name: String,
+        urls: Vec<String>,
+        peer_token: Option<String>,
+    ) -> Option<ResolvedPeer> {
+        let mut probes = FuturesUnordered::new();
+        for base in urls.into_iter().take(MAX_CANDIDATE_URLS_PER_PEER) {
+            let probe_url = format!("{base}/healthz");
+            let Ok(parsed) = crate::private_http::validate_private_http_url(&probe_url) else {
+                continue;
+            };
+            let client = self.http.client_for_url(&parsed).clone();
+            let self_id = self.instance_id.clone();
+            probes.push(async move {
+                let Ok(Ok(resp)) = tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    client.get(parsed).send(),
+                )
+                .await
+                else {
+                    return None;
+                };
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let Ok(body) = resp.json::<Value>().await else {
+                    return None;
+                };
+                if body.get("instance_id").and_then(Value::as_str) == Some(self_id.as_str()) {
+                    return None;
+                }
+                if body.get("ok").and_then(Value::as_bool) == Some(true) {
+                    return Some(base);
+                }
+                None
+            });
+        }
+        while let Some(res) = probes.next().await {
+            if let Some(base_url) = res {
+                // Early-exit on the first healthy URL; remaining in-flight probes are dropped.
+                return Some(ResolvedPeer {
+                    infra_id,
+                    infra_name,
+                    base_url,
+                    auth_token: peer_token,
+                });
+            }
+        }
+        None
+    }
+
     async fn discover_peers(&self) -> Vec<ResolvedPeer> {
         let infras = self
             .inner
             .lock()
             .map(|g| g.managed_infras.clone())
             .unwrap_or_default();
+        let now = Instant::now();
+        let mut resolved = Vec::new();
         let mut futs = Vec::new();
         for inf in infras {
             let id = inf
@@ -275,45 +534,59 @@ impl EmbeddedCoreState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
-            let http = self.http.clone();
-            let self_id = self.instance_id.clone();
-            futs.push(async move {
-                for base in urls {
-                    let probe_url = format!("{base}/healthz");
-                    let Ok(Ok(resp)) = tokio::time::timeout(
-                        Duration::from_millis(1200),
-                        http.get(&probe_url).send(),
-                    )
-                    .await
-                    else {
-                        continue;
-                    };
-                    if !resp.status().is_success() {
-                        continue;
+
+            let cached = self.peer_probe_cache.lock().ok().and_then(|cache| {
+                cache.get(&id).and_then(|entry| {
+                    if now < entry.expires_at
+                        && entry.urls == urls
+                        && entry.infra_name == name
+                        && entry.auth_token == peer_token
+                    {
+                        Some(entry.peer.clone())
+                    } else {
+                        None
                     }
-                    let Ok(body) = resp.json::<Value>().await else {
-                        continue;
-                    };
-                    if body.get("instance_id").and_then(Value::as_str) == Some(self_id.as_str()) {
-                        continue;
-                    }
-                    if body.get("ok").and_then(Value::as_bool) == Some(true) {
-                        return Some(ResolvedPeer {
-                            infra_id: id,
-                            infra_name: name,
-                            base_url: base,
-                            auth_token: peer_token,
-                        });
-                    }
+                })
+            });
+            if let Some(hit) = cached {
+                if let Some(peer) = hit {
+                    resolved.push(peer);
                 }
-                None
+                continue;
+            }
+
+            let st = self.clone();
+            futs.push(async move {
+                let found = st
+                    .probe_first_healthy_peer_url(
+                        id.clone(),
+                        name.clone(),
+                        urls.clone(),
+                        peer_token.clone(),
+                    )
+                    .await;
+                let ttl = if found.is_some() {
+                    PEER_CACHE_ONLINE_TTL
+                } else {
+                    PEER_CACHE_OFFLINE_TTL
+                };
+                if let Ok(mut cache) = st.peer_probe_cache.lock() {
+                    cache.insert(
+                        id,
+                        PeerProbeCacheEntry {
+                            urls,
+                            infra_name: name,
+                            auth_token: peer_token,
+                            peer: found.clone(),
+                            expires_at: Instant::now() + ttl,
+                        },
+                    );
+                }
+                found
             });
         }
-        futures_util::future::join_all(futs)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+        resolved.extend(futures_util::future::join_all(futs).await.into_iter().flatten());
+        resolved
     }
 
     async fn find_peer_by_infra(&self, infra_id: &str) -> Option<ResolvedPeer> {
@@ -332,17 +605,36 @@ impl EmbeddedCoreState {
         token: Option<&str>,
     ) -> Result<Value, String> {
         let url = format!("{}{}", peer.base_url, path);
-        let mut req = self.http.request(method, &url);
-        if let Some(tok) = token.or(peer.auth_token.as_deref()) {
-            req = req.bearer_auth(tok);
+        let parsed = crate::private_http::validate_private_http_url(&url)
+            .map_err(|e| format!("blocked peer '{}' URL: {e}", peer.infra_name))?;
+        let attach_bearer = crate::private_http::is_safe_for_bearer_auth(&parsed);
+        let mut req = self.http.client_for_url(&parsed).request(method, parsed);
+        if attach_bearer {
+            if let Some(tok) = token.or(peer.auth_token.as_deref()) {
+                req = req.bearer_auth(tok);
+            }
         }
         if let Some(b) = body {
             req = req.json(b);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("peer '{}' unreachable: {e}", peer.infra_name))?;
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if let Ok(mut cache) = self.peer_probe_cache.lock() {
+                    if let Some(entry) = cache.get(&peer.infra_id) {
+                        if entry
+                            .peer
+                            .as_ref()
+                            .map(|p| p.base_url == peer.base_url)
+                            .unwrap_or(false)
+                        {
+                            cache.remove(&peer.infra_id);
+                        }
+                    }
+                }
+                return Err(format!("peer '{}' unreachable: {e}", peer.infra_name));
+            }
+        };
         let status = resp.status();
         let val = resp.json::<Value>().await.unwrap_or(Value::Null);
         if !status.is_success() {
@@ -462,24 +754,38 @@ fn spawn_embedded_peer_relay(state: EmbeddedCoreState) {
                         }
                     };
 
+                    let url = format!(
+                        "{}/api/v1/events/stream?after_seq={start_seq}&local_only=true",
+                        peer.base_url
+                    );
+                    let Ok(parsed_url) = crate::private_http::validate_private_http_url(&url) else {
+                        return;
+                    };
                     let stream_client = match reqwest::Client::builder()
-                        .connect_timeout(Duration::from_secs(4))
+                        .redirect(reqwest::redirect::Policy::none())
                         .no_proxy()
+                        .connect_timeout(Duration::from_secs(2))
+                        .dns_resolver(Arc::new(
+                            crate::private_http::PrivateHttpSafeDnsResolver::new(
+                                parsed_url.scheme() == "http",
+                            ),
+                        ))
                         .build()
                     {
                         Ok(c) => c,
                         Err(_) => return,
                     };
-                    let url = format!(
-                        "{}/api/v1/events/stream?after_seq={start_seq}&local_only=true",
-                        peer.base_url
-                    );
-                    let mut req = stream_client.get(&url).header("accept", "text/event-stream");
-                    if let Some(tok) = st
-                        .current_auth_token(None)
-                        .or_else(|| peer.auth_token.clone())
-                    {
-                        req = req.bearer_auth(tok);
+                    let attach_bearer = crate::private_http::is_safe_for_bearer_auth(&parsed_url);
+                    let mut req = stream_client
+                        .get(parsed_url)
+                        .header("accept", "text/event-stream");
+                    if attach_bearer {
+                        if let Some(tok) = st
+                            .current_auth_token(None)
+                            .or_else(|| peer.auth_token.clone())
+                        {
+                            req = req.bearer_auth(tok);
+                        }
                     }
                     let Ok(mut resp) = req.send().await else {
                         return;
@@ -487,14 +793,14 @@ fn spawn_embedded_peer_relay(state: EmbeddedCoreState) {
                     if !resp.status().is_success() {
                         return;
                     }
-                    let mut buf = String::new();
+                    let mut line_buf = PeerSseLineBuffer::default();
                     loop {
                         match tokio::time::timeout(Duration::from_secs(35), resp.chunk()).await {
                             Ok(Ok(Some(chunk))) => {
-                                buf.push_str(&String::from_utf8_lossy(&chunk));
-                                while let Some(nl) = buf.find('\n') {
-                                    let line = buf[..nl].trim_end_matches('\r').to_string();
-                                    buf.drain(..=nl);
+                                let Ok(lines) = line_buf.push_chunk(&chunk) else {
+                                    break;
+                                };
+                                for line in lines {
                                     let Some(raw) = line.strip_prefix("data:") else {
                                         continue;
                                     };
@@ -783,6 +1089,7 @@ async fn handle_upsert_managed_infra(
         }
         st.save_locked(&g);
     }
+    st.invalidate_peer_cache(&id);
     let ev = st.append_event("infra.managed_upserted", Some(id), None, body.clone());
     Ok(Json(json!({ "infra": body, "seq": ev.seq })))
 }
@@ -797,6 +1104,7 @@ async fn handle_delete_managed_infra(
             .retain(|i| i.get("id").and_then(Value::as_str) != Some(id.as_str()));
         st.save_locked(&g);
     }
+    st.invalidate_peer_cache(&id);
     let ev = st.append_event("infra.managed_deleted", Some(id.clone()), None, json!({ "id": id }));
     Ok(Json(json!({ "ok": true, "deleted": id, "seq": ev.seq })))
 }
@@ -1312,9 +1620,14 @@ async fn handle_get_agent_attachment(
         ));
     };
     let url = format!("{}/api/v1/attachments/{agent_id}/{filename}", peer.base_url);
-    let mut req = st.http.get(&url);
-    if let Some(t) = tok.as_deref().or(peer.auth_token.as_deref()) {
-        req = req.bearer_auth(t);
+    let parsed = crate::private_http::validate_private_http_url(&url)
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, format!("blocked attachment URL: {e}")))?;
+    let attach_bearer = crate::private_http::is_safe_for_bearer_auth(&parsed);
+    let mut req = st.http.client_for_url(&parsed).get(parsed);
+    if attach_bearer {
+        if let Some(t) = tok.as_deref().or(peer.auth_token.as_deref()) {
+            req = req.bearer_auth(t);
+        }
     }
     let resp = req
         .send()
@@ -1760,6 +2073,33 @@ struct SseQuery {
     after_seq: Option<i64>,
 }
 
+fn build_live_event_stream(
+    rx: broadcast::Receiver<CoreEvent>,
+    last_replayed: i64,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    BroadcastStream::new(rx)
+        .take_while(|msg| {
+            // Terminate cleanly on broadcast lag so the SSE client reconnects from
+            // `lastSeenSeq` and replays missed events from persisted state without gaps.
+            std::future::ready(!matches!(msg, Err(BroadcastStreamRecvError::Lagged(_))))
+        })
+        .filter_map(move |msg| {
+            let out = match msg {
+                Ok(ev) if ev.seq > last_replayed => {
+                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                    Some(Ok::<Event, Infallible>(
+                        Event::default()
+                            .id(ev.seq.to_string())
+                            .event(ev.event_type)
+                            .data(data),
+                    ))
+                }
+                _ => None,
+            };
+            std::future::ready(out)
+        })
+}
+
 async fn handle_event_stream(
     State(st): State<EmbeddedCoreState>,
     headers: HeaderMap,
@@ -1797,21 +2137,7 @@ async fn handle_event_stream(
                 .data(data),
         )
     }));
-    let live = BroadcastStream::new(rx).filter_map(move |msg| {
-        let out = match msg {
-            Ok(ev) if ev.seq > last_replayed => {
-                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                Some(Ok::<Event, Infallible>(
-                    Event::default()
-                        .id(ev.seq.to_string())
-                        .event(ev.event_type)
-                        .data(data),
-                ))
-            }
-            _ => None,
-        };
-        std::future::ready(out)
-    });
+    let live = build_live_event_stream(rx, last_replayed);
 
     Sse::new(ready.chain(replay).chain(live)).keep_alive(
         KeepAlive::new()
@@ -1824,11 +2150,127 @@ async fn empty_list(key: &'static str) -> Json<Value> {
     Json(json!({ key: [] }))
 }
 
+async fn embedded_host_and_origin_middleware(req: Request<Body>, next: Next) -> Response {
+    let host_value = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    match host_value {
+        Some(h) if is_loopback_host_header(h) => {}
+        _ => {
+            return api_err(
+                StatusCode::FORBIDDEN,
+                "Forbidden: embedded core accepts loopback Host headers only",
+            )
+            .into_response();
+        }
+    }
+
+    if let Some(origin_hdr) = req.headers().get(header::ORIGIN) {
+        let allowed = origin_hdr
+            .to_str()
+            .map(is_allowed_embedded_origin)
+            .unwrap_or(false);
+        if !allowed {
+            return api_err(
+                StatusCode::FORBIDDEN,
+                "Forbidden: origin not permitted for embedded core",
+            )
+            .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+async fn embedded_loopback_auth_middleware(
+    State(st): State<EmbeddedCoreState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    if path == "/health" || path == "/healthz" {
+        return next.run(req).await;
+    }
+
+    let expected = st.loopback_token.as_bytes();
+    let mut authorized = false;
+
+    if let Some(tok) = req
+        .headers()
+        .get(LOOPBACK_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if constant_time_eq(tok.as_bytes(), expected) {
+            authorized = true;
+        }
+    }
+    if !authorized {
+        if let Some(tok) = extract_loopback_query_token(req.uri().query()) {
+            if constant_time_eq(tok.as_bytes(), expected) {
+                authorized = true;
+            }
+        }
+    }
+    if !authorized {
+        if let Some(raw) = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(tok) = raw
+                .strip_prefix("Bearer ")
+                .or_else(|| raw.strip_prefix("bearer "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if constant_time_eq(tok.as_bytes(), expected) {
+                    authorized = true;
+                }
+            }
+        }
+    }
+
+    if !authorized {
+        return api_err(
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized: valid MetroDeck loopback token required",
+        )
+        .into_response();
+    }
+
+    next.run(req).await
+}
+
 pub fn build_embedded_router(state: EmbeddedCoreState) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _req| {
+            origin
+                .to_str()
+                .map(is_allowed_embedded_origin)
+                .unwrap_or(false)
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static(LOOPBACK_TOKEN_HEADER),
+            HeaderName::from_static("last-event-id"),
+        ]);
     Router::new()
         .route("/healthz", get(handle_health))
         .route("/health", get(handle_health))
@@ -1885,8 +2327,13 @@ pub fn build_embedded_router(state: EmbeddedCoreState) -> Router {
         .route("/api/v1/mcps", get(|| empty_list("mcps")))
         .route("/api/v1/extensions", get(|| async { Json(json!({ "installed": [], "catalog": [] })) }))
         .route("/api/v1/secrets/projects", get(|| async { Json(json!({ "secrets": [], "external_clis": [] })) }))
-        .with_state(state)
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(
+            state,
+            embedded_loopback_auth_middleware,
+        ))
         .layer(cors)
+        .layer(middleware::from_fn(embedded_host_and_origin_middleware))
 }
 
 /// Start the embedded client-only core on loopback (`127.0.0.1:8420`, falling back to an
@@ -1934,14 +2381,19 @@ pub fn spawn_startup_embedded_core(data_dir: PathBuf) {
 
 #[tauri::command]
 pub fn get_embedded_core_status() -> EmbeddedCoreStatus {
-    let active_url = global_core_slot()
+    let active = global_core_slot()
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|(u, _)| u.clone()));
+        .and_then(|g| g.as_ref().map(|(u, st)| (u.clone(), st.loopback_token().to_string())));
     #[cfg(mobile)]
     let supported = true;
     #[cfg(not(mobile))]
     let supported = false;
+
+    let (active_url, loopback_token) = match active {
+        Some((u, tok)) => (Some(u), Some(tok)),
+        None => (None, None),
+    };
 
     EmbeddedCoreStatus {
         supported,
@@ -1949,6 +2401,7 @@ pub fn get_embedded_core_status() -> EmbeddedCoreStatus {
         client_only: true,
         can_host_local_sessions: false,
         url: active_url.clone(),
+        loopback_token,
         detail: if let Some(u) = active_url {
             format!("Embedded client-only Core running on {u}")
         } else if supported {
@@ -1961,10 +2414,10 @@ pub fn get_embedded_core_status() -> EmbeddedCoreStatus {
 
 #[tauri::command]
 pub async fn ensure_embedded_core(app: tauri::AppHandle) -> Result<EmbeddedCoreStatus, String> {
-    if let Some(url) = global_core_slot()
+    if let Some((url, tok)) = global_core_slot()
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|(u, _)| u.clone()))
+        .and_then(|g| g.as_ref().map(|(u, st)| (u.clone(), st.loopback_token().to_string())))
     {
         return Ok(EmbeddedCoreStatus {
             supported: true,
@@ -1972,6 +2425,7 @@ pub async fn ensure_embedded_core(app: tauri::AppHandle) -> Result<EmbeddedCoreS
             client_only: true,
             can_host_local_sessions: false,
             url: Some(url.clone()),
+            loopback_token: Some(tok),
             detail: format!("Embedded client-only Core running on {url}"),
         });
     }
@@ -1981,6 +2435,7 @@ pub async fn ensure_embedded_core(app: tauri::AppHandle) -> Result<EmbeddedCoreS
         .app_data_dir()
         .unwrap_or_else(|_| std::env::temp_dir().join("metrodeck-mobile-core"));
     let (url, st) = start_embedded_core_in_dir(data_dir, 8420).await?;
+    let tok = st.loopback_token().to_string();
     if let Ok(mut guard) = global_core_slot().lock() {
         *guard = Some((url.clone(), st));
     }
@@ -1990,6 +2445,7 @@ pub async fn ensure_embedded_core(app: tauri::AppHandle) -> Result<EmbeddedCoreS
         client_only: true,
         can_host_local_sessions: false,
         url: Some(url.clone()),
+        loopback_token: Some(tok),
         detail: format!("Embedded client-only Core running on {url}"),
     })
 }
@@ -2081,10 +2537,13 @@ mod tests {
             let _ = axum::serve(peer_listener, peer_app).await;
         });
 
-        let (core_url, _state) = start_embedded_core_in_dir(dir.clone(), 0).await.unwrap();
+        let (core_url, state) = start_embedded_core_in_dir(dir.clone(), 0).await.unwrap();
+        let loopback_tok = state.loopback_token().to_string();
+        assert_eq!(loopback_tok.len(), 64);
+        assert!(loopback_tok.bytes().all(|b| b.is_ascii_hexdigit()));
         let client = reqwest::Client::new();
 
-        // 1. /healthz reports client_only=true, can_host_local_sessions=false
+        // 1. /healthz reports client_only=true, can_host_local_sessions=false without needing a token
         let hz: Value = client
             .get(format!("{core_url}/healthz"))
             .send()
@@ -2099,6 +2558,7 @@ mod tests {
         // 2. Local spawn (no remote infra_id) is cleanly rejected with 400
         let bad_spawn = client
             .post(format!("{core_url}/api/v1/agents/spawn"))
+            .header(LOOPBACK_TOKEN_HEADER, &loopback_tok)
             .json(&json!({ "name": "local-attempt", "runtime": "claude" }))
             .send()
             .await
@@ -2108,6 +2568,7 @@ mod tests {
         // 3. Register Homelab peer -> remote spawn + agent listing + prompt forwarding all work!
         let reg = client
             .post(format!("{core_url}/api/v1/infra/managed"))
+            .header(LOOPBACK_TOKEN_HEADER, &loopback_tok)
             .json(&json!({
                 "id": "homelab",
                 "name": "Homelab",
@@ -2120,6 +2581,7 @@ mod tests {
 
         let good_spawn: Value = client
             .post(format!("{core_url}/api/v1/agents/spawn"))
+            .header(LOOPBACK_TOKEN_HEADER, &loopback_tok)
             .json(&json!({ "name": "remote-coder", "runtime": "claude", "infra_id": "homelab" }))
             .send()
             .await
@@ -2131,6 +2593,7 @@ mod tests {
 
         let agents: Value = client
             .get(format!("{core_url}/api/v1/agents"))
+            .header(LOOPBACK_TOKEN_HEADER, &loopback_tok)
             .send()
             .await
             .unwrap()
@@ -2141,6 +2604,7 @@ mod tests {
 
         let prompt_res: Value = client
             .post(format!("{core_url}/api/v1/agents/agt-homelab-1/prompt"))
+            .header(LOOPBACK_TOKEN_HEADER, &loopback_tok)
             .json(&json!({ "prompt": "hello from embedded mobile core" }))
             .send()
             .await
@@ -2155,6 +2619,314 @@ mod tests {
         );
 
         peer_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn embedded_core_enforces_host_origin_and_loopback_token_auth() {
+        let dir = std::env::temp_dir().join(format!("mdt-emb-sec-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (core_url, state) = start_embedded_core_in_dir(dir.clone(), 0).await.unwrap();
+        let tok = state.loopback_token().to_string();
+        let client = reqwest::Client::new();
+
+        // Missing token on /api/v1/* -> 401
+        let no_tok = client
+            .get(format!("{core_url}/api/v1/overview"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Wrong token -> 401
+        let bad_tok = client
+            .get(format!("{core_url}/api/v1/overview"))
+            .header(LOOPBACK_TOKEN_HEADER, "deadbeef")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_tok.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Valid X-MetroDeck-Loopback-Token header -> 200
+        let ok_hdr = client
+            .get(format!("{core_url}/api/v1/overview"))
+            .header(LOOPBACK_TOKEN_HEADER, &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_hdr.status(), reqwest::StatusCode::OK);
+
+        // Valid ?loopback_token= query parameter -> 200
+        let ok_query = client
+            .get(format!("{core_url}/api/v1/overview?loopback_token={tok}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_query.status(), reqwest::StatusCode::OK);
+
+        // Valid Authorization: Bearer <loopback_token> -> 200 AND must NOT overwrite upstream peer auth token
+        let ok_bearer = client
+            .get(format!("{core_url}/api/v1/overview"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_bearer.status(), reqwest::StatusCode::OK);
+        assert!(
+            state.current_auth_token(None).is_none(),
+            "loopback token must never be stored as upstream peer bearer token"
+        );
+
+        // Allowed WebView Origin gets CORS ACAO header (and OPTIONS preflight succeeds without token)
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, format!("{core_url}/api/v1/overview"))
+            .header("origin", "https://tauri.localhost")
+            .header("access-control-request-method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert!(preflight.status().is_success());
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://tauri.localhost")
+        );
+
+        // Evil Origin -> 403 Forbidden (both GET and OPTIONS)
+        let evil_origin = client
+            .get(format!("{core_url}/api/v1/overview"))
+            .header("origin", "https://evil.example.com")
+            .header(LOOPBACK_TOKEN_HEADER, &tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let evil_preflight = client
+            .request(reqwest::Method::OPTIONS, format!("{core_url}/api/v1/overview"))
+            .header("origin", "https://evil.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_preflight.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // DNS rebinding Host header -> 403 Forbidden
+        let rebind = client
+            .get(format!("{core_url}/healthz"))
+            .header("host", "rebind.evil.example:8420")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origin_and_host_validators_match_strict_loopback_and_webview_policy() {
+        for ok in [
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "capacitor://localhost",
+            "http://localhost:1420",
+            "http://127.0.0.1:8420",
+            "http://localhost",
+            "http://127.0.0.1",
+        ] {
+            assert!(is_allowed_embedded_origin(ok), "expected allowed origin: {ok}");
+        }
+        for bad in [
+            "",
+            "null",
+            "https://evil.com",
+            "http://evil.com",
+            "http://localhost.evil.com:1420",
+            "http://127.0.0.1.evil.com:8420",
+            "tauri://localhost:9999",
+            "https://tauri.localhost:8443",
+            "http://localhost:0",
+            "http://localhost:1420/path",
+            "http://user@localhost:1420",
+        ] {
+            assert!(!is_allowed_embedded_origin(bad), "expected rejected origin: {bad}");
+        }
+
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.1:8420",
+            "localhost",
+            "LOCALHOST:8420",
+            "[::1]",
+            "[::1]:8420",
+        ] {
+            assert!(is_loopback_host_header(ok), "expected allowed host: {ok}");
+        }
+        for bad in [
+            "",
+            "evil.com",
+            "192.168.1.50:8420",
+            "localhost.evil.com:8420",
+            "127.0.0.1:0",
+            "127.0.0.1:8420/foo",
+            "user@127.0.0.1:8420",
+        ] {
+            assert!(!is_loopback_host_header(bad), "expected rejected host: {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_live_stream_terminates_cleanly_on_broadcast_lag() {
+        let (tx, rx) = broadcast::channel::<CoreEvent>(2);
+        // Overflow the 2-slot broadcast buffer before polling so receiver sees Lagged(_).
+        for seq in 1..=6 {
+            let _ = tx.send(CoreEvent {
+                seq,
+                event_id: format!("ev-{seq}"),
+                event_type: "agent.status".to_string(),
+                entity_id: None,
+                project_id: None,
+                payload: json!({ "seq": seq }),
+                created_at: Utc::now().to_rfc3339(),
+            });
+        }
+        let live = build_live_event_stream(rx, 0);
+        let items: Vec<_> = live.collect().await;
+        assert!(
+            items.is_empty(),
+            "lagged broadcast stream must terminate immediately without skipping missed events"
+        );
+    }
+
+    #[test]
+    fn peer_sse_line_buffer_preserves_split_utf8_and_caps_at_2mib() {
+        let mut buf = PeerSseLineBuffer::default();
+        // Multi-byte UTF-8 sequence ("你好 — 🚀") split mid-character across TCP chunks
+        let line = "data:{\"msg\":\"你好 — 🚀\"}\r\n";
+        let raw = line.as_bytes();
+        let split_at = raw.len() - 6; // splits inside the 4-byte UTF-8 sequence
+        let first = buf.push_chunk(&raw[..split_at]).expect("first chunk");
+        assert!(first.is_empty());
+        let second = buf.push_chunk(&raw[split_at..]).expect("second chunk");
+        assert_eq!(second, vec!["data:{\"msg\":\"你好 — 🚀\"}".to_string()]);
+
+        // Exceeding 2 MiB without a newline must fail closed and clear buffer
+        let big = vec![b'a'; 1024 * 1024];
+        assert!(buf.push_chunk(&big).is_ok());
+        assert!(buf.push_chunk(&big).is_ok());
+        assert!(buf.push_chunk(b"x").is_err(), "overflow past 2 MiB must close stream");
+        assert!(buf.buf.is_empty(), "buffer cleared on overflow");
+    }
+
+    #[tokio::test]
+    async fn discover_peers_probes_candidates_in_parallel_and_caches_results() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("mdt-emb-probe-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = EmbeddedCoreState::open(&dir);
+
+        // Slow/hanging mock endpoint (sleeps 3s, exceeding the 1200ms probe timeout)
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+        let slow_app = Router::new().route(
+            "/healthz",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Json(json!({ "ok": true, "instance_id": "slow" }))
+            }),
+        );
+        let slow_srv = tokio::spawn(async move {
+            let _ = axum::serve(slow_listener, slow_app).await;
+        });
+
+        // Fast healthy mock endpoint
+        let fast_hits = Arc::new(AtomicUsize::new(0));
+        let fast_hits_c = Arc::clone(&fast_hits);
+        let fast_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_url = format!("http://{}", fast_listener.local_addr().unwrap());
+        let fast_app = Router::new().route(
+            "/healthz",
+            get(move || {
+                let hits = Arc::clone(&fast_hits_c);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "ok": true, "instance_id": "fast-peer" }))
+                }
+            }),
+        );
+        let fast_srv = tokio::spawn(async move {
+            let _ = axum::serve(fast_listener, fast_app).await;
+        });
+
+        {
+            let mut g = state.inner.lock().unwrap();
+            g.managed_infras.push(json!({
+                "id": "homelab",
+                "name": "Homelab",
+                "endpoint": slow_url,
+                "metadata": {
+                    "daemon_endpoints": format!("{slow_url},{fast_url}")
+                }
+            }));
+        }
+
+        // Parallel probing must early-exit via fast_url well before slow_url's 1200ms timeout!
+        let start = Instant::now();
+        let peers = state.discover_peers().await;
+        let elapsed = start.elapsed();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].base_url, fast_url);
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "parallel probing should early-exit quickly behind slow candidate, took {elapsed:?}"
+        );
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
+
+        // Second call within TTL must hit cache without re-probing /healthz
+        let peers2 = state.discover_peers().await;
+        assert_eq!(peers2.len(), 1);
+        assert_eq!(peers2[0].base_url, fast_url);
+        assert_eq!(
+            fast_hits.load(Ordering::SeqCst),
+            1,
+            "second discover_peers call within TTL must use cached peer"
+        );
+
+        slow_srv.abort();
+        fast_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_peer_json_blocks_disallowed_public_http_and_metadata_urls() {
+        let dir = std::env::temp_dir().join(format!("mdt-emb-ssrf-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = EmbeddedCoreState::open(&dir);
+
+        for bad_base in [
+            "http://example.com:8420",
+            "http://169.254.169.254",
+            "https://metadata.google.internal",
+        ] {
+            let peer = ResolvedPeer {
+                infra_id: "bad".into(),
+                infra_name: "Bad".into(),
+                base_url: bad_base.into(),
+                auth_token: Some("secret-token".into()),
+            };
+            let err = state
+                .proxy_peer_json(&peer, reqwest::Method::GET, "/api/v1/agents", None, None)
+                .await
+                .expect_err("expected disallowed peer URL to be rejected");
+            assert!(
+                err.contains("blocked peer"),
+                "expected blocked peer error for {bad_base}, got: {err}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

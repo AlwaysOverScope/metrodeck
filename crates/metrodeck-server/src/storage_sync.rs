@@ -819,6 +819,89 @@ fn load_peer_sync_token(state: &AppState) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HomelabPeerAuth {
+    DedicatedToken(String),
+    Oidc(Option<String>),
+}
+
+impl HomelabPeerAuth {
+    fn is_oidc(&self) -> bool {
+        matches!(self, Self::Oidc(_))
+    }
+
+    fn into_token(self) -> Option<String> {
+        match self {
+            Self::DedicatedToken(tok) => Some(tok),
+            Self::Oidc(tok) => tok,
+        }
+    }
+}
+
+fn build_homelab_peer_http_client_for_transport(
+    transport: &crate::net_routes::CredentialTransport,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, String> {
+    match transport {
+        crate::net_routes::CredentialTransport::PinnedMesh { addrs, .. } => {
+            if addrs.is_empty() {
+                return Err(
+                    "refusing homelab peer OIDC sync: pinned mesh transport has no verified addresses"
+                        .to_string(),
+                );
+            }
+            crate::net_routes::pinned_client(transport, timeout).ok_or_else(|| {
+                "refusing homelab peer OIDC sync: failed to construct pinned mesh HTTP client"
+                    .to_string()
+            })
+        }
+        crate::net_routes::CredentialTransport::HttpsOrLoopback => {
+            crate::net_security::build_lan_http_client(timeout, false)
+                .map_err(|e| format!("http client: {e}"))
+        }
+    }
+}
+
+async fn resolve_homelab_peer_client_and_auth(
+    peer_url: &str,
+    dedicated_token: Option<String>,
+    oidc_token: Option<String>,
+) -> Result<(reqwest::Client, HomelabPeerAuth), String> {
+    let timeout = std::time::Duration::from_secs(15);
+    if let Some(tok) = dedicated_token {
+        let client = crate::net_security::build_lan_http_client(timeout, false)
+            .map_err(|e| format!("http client: {e}"))?;
+        return Ok((client, HomelabPeerAuth::DedicatedToken(tok)));
+    }
+    let Some(tr) = crate::net_routes::credential_transport(peer_url).await else {
+        return Err(format!(
+            "refusing homelab peer sync to '{peer_url}' without a dedicated peer-sync.token over insecure/unverified transport (use HTTPS, loopback, a connected mesh VPN, or configure peer-sync.token)"
+        ));
+    };
+    let client = build_homelab_peer_http_client_for_transport(&tr, timeout)?;
+    Ok((client, HomelabPeerAuth::Oidc(oidc_token)))
+}
+
+async fn refresh_homelab_peer_oidc_token_once(
+    state: &AppState,
+    token: &mut Option<String>,
+    refreshed_already: &mut bool,
+) -> bool {
+    if *refreshed_already {
+        return false;
+    }
+    *refreshed_already = true;
+    let prev = token.clone();
+    let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+    if let Some(fresh) = crate::account_sync::load_oidc_id_token(state) {
+        if Some(fresh.as_str()) != prev.as_deref() {
+            *token = Some(fresh);
+            return true;
+        }
+    }
+    false
+}
+
 async fn run_homelab_peer_sync(
     state: &AppState,
     cfg: &StorageBackendConfig,
@@ -833,19 +916,48 @@ async fn run_homelab_peer_sync(
 
     crate::extensions::validate_outbound_http_url(&peer_url, &[])
         .map_err(|e| format!("invalid peer_endpoint: {e}"))?;
-    let token = load_peer_sync_token(state)
-        .or_else(|| crate::account_sync::load_oidc_id_token(state));
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(15), false)
-            .map_err(|e| format!("http client: {e}"))?;
+    let (client, auth) = resolve_homelab_peer_client_and_auth(
+        &peer_url,
+        load_peer_sync_token(state),
+        crate::account_sync::load_oidc_id_token(state),
+    )
+    .await?;
+    let using_oidc = auth.is_oidc();
+    let mut token = auth.into_token();
+    let mut oidc_refreshed_on_401 = false;
+
+    if using_oidc
+        && token
+            .as_deref()
+            .is_some_and(|t| crate::peer_federation::jwt_expires_within_secs(t, 60))
+    {
+        let _ = crate::account_sync::load_fresh_google_drive_token(state, true).await;
+        if let Some(fresh) = crate::account_sync::load_oidc_id_token(state) {
+            token = Some(fresh);
+        }
+    }
 
     // 1. Pull remote portable bundle first and merge conflict-free into local SQLite
     let mut pulled_items = 0usize;
-    let mut get_req = client.get(format!("{peer_url}/api/v1/setup/sync/bundle"));
+    let bundle_url = format!("{peer_url}/api/v1/setup/sync/bundle");
+    let mut get_req = client.get(&bundle_url);
     if let Some(ref t) = token {
         get_req = get_req.bearer_auth(t);
     }
-    if let Ok(resp) = get_req.send().await {
+    if let Ok(mut resp) = get_req.send().await {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && using_oidc
+            && refresh_homelab_peer_oidc_token_once(state, &mut token, &mut oidc_refreshed_on_401)
+                .await
+        {
+            let mut retry_req = client.get(&bundle_url);
+            if let Some(ref t) = token {
+                retry_req = retry_req.bearer_auth(t);
+            }
+            if let Ok(r2) = retry_req.send().await {
+                resp = r2;
+            }
+        }
         if resp.status().is_success() {
             if let Ok(bytes) = crate::net_security::read_bounded_response_bytes(
                 resp,
@@ -873,16 +985,29 @@ async fn run_homelab_peer_sync(
     let files = export_portable_tree_async(state, dir).await?;
     let profile = crate::account_sync::get_or_init_profile(state);
     let bundle = crate::account_sync::build_sync_bundle_async(state, profile).await;
-    let mut post_req = client
-        .post(format!("{peer_url}/api/v1/setup/sync/push"))
-        .json(&json!({ "bundle": bundle }));
+    let push_url = format!("{peer_url}/api/v1/setup/sync/push");
+    let push_payload = json!({ "bundle": bundle });
+    let mut post_req = client.post(&push_url).json(&push_payload);
     if let Some(ref t) = token {
         post_req = post_req.bearer_auth(t);
     }
-    let push_resp = post_req
+    let mut push_resp = post_req
         .send()
         .await
         .map_err(|e| format!("Homelab peer '{peer_url}' unreachable: {e}"))?;
+    if push_resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && using_oidc
+        && refresh_homelab_peer_oidc_token_once(state, &mut token, &mut oidc_refreshed_on_401).await
+    {
+        let mut retry_post = client.post(&push_url).json(&push_payload);
+        if let Some(ref t) = token {
+            retry_post = retry_post.bearer_auth(t);
+        }
+        push_resp = retry_post
+            .send()
+            .await
+            .map_err(|e| format!("Homelab peer '{peer_url}' unreachable: {e}"))?;
+    }
     if !push_resp.status().is_success() {
         let code = push_resp.status();
         let body_bytes = crate::net_security::read_bounded_response_bytes(push_resp, 64 * 1024)
@@ -3899,5 +4024,80 @@ mod tests {
         assert_eq!(saved_pc.collab_endpoints, vec!["http://100.64.0.22:8420"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn homelab_peer_sync_blocks_oidc_over_plaintext_lan_and_allows_dedicated_token() {
+        // OIDC (or no dedicated peer-sync.token) over plaintext LAN MUST fail closed.
+        let lan_oidc = resolve_homelab_peer_client_and_auth(
+            "http://192.168.1.50:8420",
+            None,
+            Some("eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.sig".into()),
+        )
+        .await;
+        assert!(
+            lan_oidc.is_err(),
+            "OIDC token must never be sent over plaintext LAN HTTP"
+        );
+
+        let public_http_no_dedicated =
+            resolve_homelab_peer_client_and_auth("http://peer.example.com:8420", None, None).await;
+        assert!(
+            public_http_no_dedicated.is_err(),
+            "plaintext public HTTP without dedicated peer-sync.token must fail closed"
+        );
+
+        // Dedicated peer-sync.token is permitted on LAN HTTP without leaking OIDC credentials.
+        let (_, lan_dedicated_auth) = resolve_homelab_peer_client_and_auth(
+            "http://192.168.1.50:8420",
+            Some("sync-secret-123".into()),
+            Some("oidc-should-not-be-used".into()),
+        )
+        .await
+        .expect("dedicated peer-sync.token should be allowed over LAN");
+        assert_eq!(
+            lan_dedicated_auth,
+            HomelabPeerAuth::DedicatedToken("sync-secret-123".into())
+        );
+
+        // HTTPS and loopback are verified credential transports for OIDC.
+        let (_, https_auth) = resolve_homelab_peer_client_and_auth(
+            "https://homelab.example.com:8420",
+            None,
+            Some("oidc-jwt-token".into()),
+        )
+        .await
+        .expect("HTTPS must be accepted for OIDC homelab peer sync");
+        assert_eq!(
+            https_auth,
+            HomelabPeerAuth::Oidc(Some("oidc-jwt-token".into()))
+        );
+
+        let (_, loopback_auth) = resolve_homelab_peer_client_and_auth(
+            "http://127.0.0.1:8420",
+            None,
+            Some("oidc-jwt-loopback".into()),
+        )
+        .await
+        .expect("loopback must be accepted for OIDC homelab peer sync");
+        assert_eq!(
+            loopback_auth,
+            HomelabPeerAuth::Oidc(Some("oidc-jwt-loopback".into()))
+        );
+
+        // PinnedMesh with empty addrs must fail closed rather than falling back to an unpinned client.
+        let empty_mesh = crate::net_routes::CredentialTransport::PinnedMesh {
+            product: crate::net_routes::MeshProduct::Tailscale,
+            host: "box.tailnet.ts.net".into(),
+            addrs: vec![],
+        };
+        assert!(
+            build_homelab_peer_http_client_for_transport(
+                &empty_mesh,
+                std::time::Duration::from_secs(15)
+            )
+            .is_err(),
+            "PinnedMesh without verified addresses must fail closed"
+        );
     }
 }

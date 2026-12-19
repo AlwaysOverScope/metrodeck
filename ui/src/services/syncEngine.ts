@@ -36,6 +36,7 @@ export interface SyncStateMeta {
 export interface SyncEngineCallbacks {
   getServerUrl: () => string;
   getAuthToken: () => string;
+  getLoopbackToken?: () => string | null;
   onRefreshAuthToken?: () => Promise<string | null>;
   getClientId: () => string;
   isSimulatedOffline: () => boolean;
@@ -143,8 +144,10 @@ export class DurableSyncEngine {
 
   private sseAbort: AbortController | null = null;
   private syncAbort: AbortController | null = null;
+  private fastDispatchAborts = new Set<AbortController>();
   private sseUrl: string | null = null;
   private sseToken: string | null = null;
+  private sseLoopbackToken: string | null = null;
   private sseConnectTimer: ReturnType<typeof setTimeout> | null = null;
   private sseIdleTimer: ReturnType<typeof setInterval> | null = null;
   private httpPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -157,6 +160,7 @@ export class DurableSyncEngine {
   private syncing = false;
   private syncStartedAt = 0;
   private syncEpoch = 0;
+  private syncRunId = 0;
   private syncPendingAfterCurrent = false;
   private needsReconnectOnVisible = false;
   private started = false;
@@ -168,8 +172,16 @@ export class DurableSyncEngine {
     this.api = new AeApiClient(() => ({
       baseUrl: this.cb.getServerUrl(),
       authToken: this.cb.getAuthToken(),
+      loopbackToken: this.cb.getLoopbackToken?.() ?? null,
       onUnauthorized: this.cb.onRefreshAuthToken,
     }));
+  }
+
+  private abortFastDispatches(): void {
+    for (const ctrl of this.fastDispatchAborts) {
+      ctrl.abort();
+    }
+    this.fastDispatchAborts.clear();
   }
 
   getState(): SyncConnectionState {
@@ -337,6 +349,7 @@ export class DurableSyncEngine {
   stop(discardPending = false): void {
     this.started = false;
     this.syncEpoch += 1;
+    this.abortFastDispatches();
     this.syncAbort?.abort();
     this.syncAbort = null;
     this.syncing = false;
@@ -423,6 +436,11 @@ export class DurableSyncEngine {
 
   private handleWindowFocus = () => {
     if (!this.started) return;
+    // Never abort an active, healthy `/api/v1/sync` pass on window focus (prevents flashing
+    // "Verifying message delivery…" and demoting in-flight commands when alt-tabbing back).
+    if (this.syncing && this.syncStartedAt > 0 && Date.now() - this.syncStartedAt < 30_000) {
+      return;
+    }
     if (
       this.needsReconnectOnVisible ||
       this.state !== 'live_sse' ||
@@ -472,24 +490,30 @@ export class DurableSyncEngine {
     this.needsReconnectOnVisible = false;
     this.stopSse();
 
-    // Abort any stalled in-flight /api/v1/sync call so reconnect can NEVER be blocked.
-    // Demote any in_flight entries back to ambiguous_retry BEFORE starting the new sync
-    // pass — the aborted sync's catch block exits early on epoch mismatch, so without this
-    // those entries would remain stranded in `in_flight` and be skipped by every flush!
+    // Abort any stalled in-flight `/api/v1/sync` OR `dispatchCommandFast` call so reconnect/failover
+    // can NEVER be blocked or leave a command stranded in `in_flight` across an endpoint switch.
+    // Demote ALL `in_flight` entries back to `ambiguous_retry` unconditionally BEFORE starting the
+    // new sync pass — even when `this.syncing` was false (e.g. a fast-dispatched command sent during
+    // `live_sse`), its aborted handler exits early on epoch mismatch, so without this those entries
+    // would stay stranded in `in_flight` and be skipped by every subsequent flush!
+    const reconnectEpoch = ++this.syncEpoch;
+    this.abortFastDispatches();
     if (this.syncing) {
-      this.syncEpoch += 1;
       this.syncAbort?.abort();
       this.syncAbort = null;
       this.syncing = false;
       this.syncStartedAt = 0;
       this.syncPendingAfterCurrent = false;
-      const demoted = demoteInFlightToAmbiguous(this.outbox);
-      if (demoted.length > 0) {
-        for (const item of demoted) {
-          await durableStorage.upsertOutboxEntry(item).catch(() => {});
-        }
-        this.emitSnapshot();
+    }
+    const demoted = demoteInFlightToAmbiguous(this.outbox);
+    if (demoted.length > 0) {
+      for (const item of demoted) {
+        await durableStorage.upsertOutboxEntry(item).catch(() => {});
       }
+      if (this.syncEpoch !== reconnectEpoch || !this.started) {
+        return false;
+      }
+      this.emitSnapshot();
     }
 
     if (this.isOfflineNow()) {
@@ -540,7 +564,18 @@ export class DurableSyncEngine {
       this.setState('offline');
       return;
     }
+    // Never abort an active, healthy `/api/v1/sync` pass on non-forced focus/resume wakeups.
+    if (
+      !forceReconnect &&
+      this.syncing &&
+      this.syncStartedAt > 0 &&
+      Date.now() - this.syncStartedAt < 30_000
+    ) {
+      return;
+    }
     const staleMs = Date.now() - this.lastSseActivityAt;
+    const syncStalled =
+      this.syncing && this.syncStartedAt > 0 && Date.now() - this.syncStartedAt >= 30_000;
     const hasPendingOutbox = this.outbox.some(
       (e) => e.status === 'queued' || e.status === 'ambiguous_retry'
     );
@@ -553,6 +588,7 @@ export class DurableSyncEngine {
     const hasActiveTransport = Boolean(this.sseAbort || (this.httpPollFallbackActive && this.httpPollTimer));
     if (
       forceReconnect ||
+      syncStalled ||
       waitingToReconnect ||
       hasPendingOutbox ||
       !hasActiveTransport ||
@@ -632,7 +668,7 @@ export class DurableSyncEngine {
    * execution even if a reconnect or catch-up sync overlaps.
    */
   private async dispatchCommandFast(entry: OutboxEntry): Promise<boolean> {
-    if (this.isOfflineNow()) return false;
+    if (!this.started || this.isOfflineNow()) return false;
     this.alignCursorToActiveServer();
     const activeOrigin = this.activeServerKey;
     if (
@@ -642,20 +678,29 @@ export class DurableSyncEngine {
       return false;
     }
 
+    const epoch = this.syncEpoch;
+    const controller = new AbortController();
+    this.fastDispatchAborts.add(controller);
+
     const commandId = entry.command.command_id;
     entry.status = 'in_flight';
     entry.attempts += 1;
     entry.lastAttemptAt = new Date().toISOString();
-    await durableStorage.upsertOutboxEntry(entry).catch(() => {});
-    this.emitSnapshot();
-
     try {
-      const resp: SyncResponse = await this.api.sync({
-        client_id: this.cb.getClientId(),
-        after_seq: this.lastSeenSeq,
-        limit: 1,
-        commands: [entry.command],
-      });
+      await durableStorage.upsertOutboxEntry(entry).catch(() => {});
+      if (this.syncEpoch !== epoch || controller.signal.aborted) return false;
+      this.emitSnapshot();
+
+      const resp: SyncResponse = await this.api.sync(
+        {
+          client_id: this.cb.getClientId(),
+          after_seq: this.lastSeenSeq,
+          limit: 1,
+          commands: [entry.command],
+        },
+        controller.signal
+      );
+      if (this.syncEpoch !== epoch || controller.signal.aborted) return false;
 
       this.serverTime = resp.server_time;
       this.lastHttpSyncOkAt = Date.now();
@@ -687,12 +732,14 @@ export class DurableSyncEngine {
         await durableStorage.saveRecentAcks(this.recentAcks).catch(() => {});
         this.cb.onAcks(resp.acks);
       }
+      if (this.syncEpoch !== epoch || controller.signal.aborted) return false;
 
       const stillUnacked = reconcileUnacknowledgedInFlight(this.outbox, new Set([commandId]));
       if (stillUnacked.length > 0) {
         for (const item of stillUnacked) {
           await durableStorage.upsertOutboxEntry(item).catch(() => {});
         }
+        if (this.syncEpoch !== epoch || controller.signal.aborted) return false;
         this.emitSnapshot();
         if (!this.syncing) {
           void this.syncNow();
@@ -703,6 +750,9 @@ export class DurableSyncEngine {
       this.emitSnapshot();
       return true;
     } catch (err) {
+      if (this.syncEpoch !== epoch || controller.signal.aborted) {
+        return false;
+      }
       const isAuth = isUnauthorizedError(err);
       if (isAuth) {
         this.authExpired = true;
@@ -718,6 +768,7 @@ export class DurableSyncEngine {
             ? err.message
             : String(err);
         await durableStorage.upsertOutboxEntry(this.outbox[idx]).catch(() => {});
+        if (this.syncEpoch !== epoch || controller.signal.aborted) return false;
         this.emitSnapshot();
       }
       if (isAuth) {
@@ -746,6 +797,8 @@ export class DurableSyncEngine {
         }
       }
       return false;
+    } finally {
+      this.fastDispatchAborts.delete(controller);
     }
   }
 
@@ -845,7 +898,8 @@ export class DurableSyncEngine {
 
     this.syncing = true;
     this.syncStartedAt = Date.now();
-    const myEpoch = ++this.syncEpoch;
+    const myEpoch = this.syncEpoch;
+    const myRunId = ++this.syncRunId;
     const syncController = new AbortController();
     this.syncAbort = syncController;
     this.syncPendingAfterCurrent = false;
@@ -898,7 +952,7 @@ export class DurableSyncEngine {
           },
           syncController.signal
         );
-        if (myEpoch !== this.syncEpoch) return false;
+        if (myEpoch !== this.syncEpoch || myRunId !== this.syncRunId) return false;
         batchCommands = [];
 
         this.serverTime = resp.server_time;
@@ -985,7 +1039,7 @@ export class DurableSyncEngine {
         hasMore = resp.has_more && this.lastSeenSeq < resp.latest_seq;
       }
 
-      if (myEpoch !== this.syncEpoch) return false;
+      if (myEpoch !== this.syncEpoch || myRunId !== this.syncRunId) return false;
 
       // Deliver full catch-up event batch BEFORE acks in one synchronous tick so Vue never
       // paints an intermediate historical queued prompt from an earlier catch-up page or
@@ -1027,7 +1081,7 @@ export class DurableSyncEngine {
       }
       return true;
     } catch (err) {
-      if (myEpoch !== this.syncEpoch) {
+      if (myEpoch !== this.syncEpoch || myRunId !== this.syncRunId) {
         return false;
       }
       if (collectedEvents.length > 0) {
@@ -1068,7 +1122,7 @@ export class DurableSyncEngine {
       }
       return false;
     } finally {
-      if (myEpoch === this.syncEpoch) {
+      if (myEpoch === this.syncEpoch && myRunId === this.syncRunId) {
         this.syncing = false;
         this.syncStartedAt = 0;
         this.syncAbort = null;
@@ -1202,6 +1256,7 @@ export class DurableSyncEngine {
     }
     this.sseUrl = null;
     this.sseToken = null;
+    this.sseLoopbackToken = null;
   }
 
   private ensureSseStream(retried401 = false) {
@@ -1217,11 +1272,16 @@ export class DurableSyncEngine {
     }
     const baseUrl = this.cb.getServerUrl().replace(/\/+$/, '');
     const token = this.cb.getAuthToken().trim();
+    const loopbackToken = (this.cb.getLoopbackToken?.() ?? '').trim();
 
-    // If endpoint or auth token changed (e.g., LAN -> Tailscale failover or JWT refresh),
+    // If endpoint, auth token, or loopback token changed (e.g., LAN -> Tailscale failover or JWT refresh),
     // tear down the old SSE socket so we never stay pinned to a stale endpoint.
     if (this.sseAbort) {
-      if (this.sseUrl === baseUrl && this.sseToken === token) {
+      if (
+        this.sseUrl === baseUrl &&
+        this.sseToken === token &&
+        this.sseLoopbackToken === loopbackToken
+      ) {
         this.setState('live_sse');
         return;
       }
@@ -1232,6 +1292,7 @@ export class DurableSyncEngine {
     this.sseAbort = controller;
     this.sseUrl = baseUrl;
     this.sseToken = token;
+    this.sseLoopbackToken = loopbackToken;
     this.lastSseActivityAt = Date.now();
     const url = `${baseUrl}/api/v1/events/stream?after_seq=${this.lastSeenSeq}`;
     const headers: Record<string, string> = {
@@ -1239,6 +1300,9 @@ export class DurableSyncEngine {
       'Last-Event-ID': String(this.lastSeenSeq),
     };
     if (token && isSafeBearerEndpoint(baseUrl)) headers.Authorization = `Bearer ${token}`;
+    if (loopbackToken && isLocalhostUrl(baseUrl)) {
+      headers['X-MetroDeck-Loopback-Token'] = loopbackToken;
+    }
 
     // Handshake guard: 6s on loopback (fast local failure) vs 25s on remote/WAN
     const handshakeTimeoutMs = isLocalhostUrl(baseUrl) ? 6_000 : 25_000;
@@ -1288,23 +1352,27 @@ export class DurableSyncEngine {
           clearTimeout(this.sseConnectTimer);
           this.sseConnectTimer = null;
         }
-        if (resp.status === 401 && !retried401) {
-          const fresh = this.cb.onRefreshAuthToken
-            ? await this.cb.onRefreshAuthToken().catch(() => null)
-            : null;
-          if (fresh && fresh.trim() && this.sseAbort === controller) {
-            this.stopSse();
-            this.ensureSseStream(true);
-            return;
+        if (resp.status === 401) {
+          if (!retried401) {
+            const fresh = this.cb.onRefreshAuthToken
+              ? await this.cb.onRefreshAuthToken().catch(() => null)
+              : null;
+            if (fresh && fresh.trim() && this.sseAbort === controller) {
+              this.stopSse();
+              this.ensureSseStream(true);
+              return;
+            }
           }
-          this.authExpired = true;
-          this.consecutiveFailures += 1;
-          this.lastError = 'Authentication required (HTTP 401)';
-          this.cb.onReconnectFailed?.({
-            consecutiveFailures: this.consecutiveFailures,
-            isAuthError: true,
-            error: this.lastError,
-          });
+          if (this.sseAbort === controller) {
+            this.authExpired = true;
+            this.consecutiveFailures += 1;
+            this.lastError = 'Authentication required (HTTP 401)';
+            this.cb.onReconnectFailed?.({
+              consecutiveFailures: this.consecutiveFailures,
+              isAuthError: true,
+              error: this.lastError,
+            });
+          }
         }
         if (!resp.ok || !resp.body) {
           throw new ApiHttpError(resp.status, `SSE HTTP ${resp.status}`);
