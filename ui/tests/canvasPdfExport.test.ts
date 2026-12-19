@@ -437,3 +437,49 @@ test('diagram PDF and SVG exports render first-class Markdown table nodes cleanl
   assert.ok(svg.includes('Gateway') && svg.includes('Queue'), 'SVG should include table body cells');
   assert.ok(svg.includes('<line '), 'SVG should draw crisp internal table grid lines');
 });
+
+test('diagram PDF and SVG exports render first-class API Flow sequence nodes cleanly', () => {
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      {
+        id: 'af-1',
+        type: 'api_flow',
+        x: 60,
+        y: 60,
+        w: 760,
+        h: 440,
+        text: JSON.stringify({
+          version: 1,
+          title: 'Payment Flow',
+          services: [
+            { id: 'web', name: 'Web Client', kind: 'client', color: 'sky' },
+            { id: 'gw', name: 'API Gateway', kind: 'gateway', color: 'violet' },
+            { id: 'pay', name: 'Payments', kind: 'service', color: 'emerald' },
+          ],
+          steps: [
+            { id: 's1', from: 'web', to: 'gw', method: 'POST', label: '/v1/charge', kind: 'request', latency: '15 ms' },
+            { id: 's2', from: 'gw', to: 'pay', method: 'gRPC', label: 'CaptureFunds', kind: 'request' },
+            { id: 's3', from: 'pay', to: 'gw', method: '200 OK', label: 'Captured', kind: 'response' },
+          ],
+        }),
+        color: 'sky',
+      },
+    ],
+    connectors: [],
+    strokes: [],
+  };
+
+  const pdfBytes = buildBoardPdfBytes(board, { title: 'API Sequence Board', theme: 'light' });
+  const pdfText = new TextDecoder('latin1').decode(pdfBytes);
+  assert.ok(pdfText.startsWith('%PDF-1.4'));
+  assert.ok(pdfText.includes('Payment Flow'), 'PDF should render API flow title');
+  assert.ok(pdfText.includes('API Gateway'), 'PDF should render vertical service names');
+  assert.ok(pdfText.includes('/v1/charge'), 'PDF should render horizontal step action labels');
+
+  const { svg } = buildBoardSvgMarkup(board, { title: 'API Sequence Board', theme: 'light' });
+  assert.ok(svg.includes('Payment Flow · 3 svc · 3 steps'), 'SVG should render API flow card header');
+  assert.ok(svg.includes('CaptureFunds'), 'SVG should embed API flow step labels');
+  assert.ok(svg.includes('15 ms'), 'SVG should include step latency pill');
+  assert.equal(svg.includes('<foreignObject'), false);
+});

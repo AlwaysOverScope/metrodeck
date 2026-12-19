@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeCanvasMermaidBody from '@/components/AeCanvasMermaidBody.vue';
 import AeCanvasTableBody from '@/components/AeCanvasTableBody.vue';
+import AeCanvasApiFlowBody from '@/components/AeCanvasApiFlowBody.vue';
 import { useSettingsStore } from '@/stores/settings';
 import { canvasGridStyle } from '@/utils/canvasGrid';
 import {
@@ -13,6 +14,10 @@ import {
   DEFAULT_MARKDOWN_TABLE_TEMPLATE,
   parseEditableTable,
 } from '@/utils/markdownTables';
+import {
+  DEFAULT_API_FLOW_JSON,
+  parseApiFlowDiagram,
+} from '@/utils/apiFlowDiagram';
 import {
   createHistoryStack,
   recordHistoryEdit,
@@ -87,11 +92,12 @@ export type ToolMode =
   | 'pen'
   | 'section'
   | 'mermaid'
-  | 'table';
+  | 'table'
+  | 'api_flow';
 
 export interface BoardNode {
   id: string;
-  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table';
+  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table' | 'api_flow';
   x: number;
   y: number;
   w: number;
@@ -356,7 +362,8 @@ function parseBoardJson(raw: string): BoardState {
               n.type === 'text' ||
               n.type === 'section' ||
               n.type === 'mermaid' ||
-              n.type === 'table'
+              n.type === 'table' ||
+              n.type === 'api_flow'
                 ? n.type
                 : 'sticky',
             x: typeof n.x === 'number' ? n.x : 0,
@@ -1544,9 +1551,15 @@ function onDockDragUp(e: PointerEvent) {
     if (dropShape) {
       activeShapeVariant.value = dropShape;
     }
-    createNodeAt(dropType, dropCenterX, dropCenterY, dropType !== 'mermaid', dropShape);
+    createNodeAt(
+      dropType,
+      dropCenterX,
+      dropCenterY,
+      dropType !== 'mermaid' && dropType !== 'api_flow',
+      dropShape
+    );
     activeTool.value = 'select';
-    if (dropType === 'mermaid') {
+    if (dropType === 'mermaid' || dropType === 'api_flow') {
       stageRef.value?.focus({ preventScroll: true });
     }
   }
@@ -1720,7 +1733,8 @@ const showColorSubbar = computed(
     activeTool.value === 'pen' ||
     activeTool.value === 'section' ||
     activeTool.value === 'mermaid' ||
-    activeTool.value === 'table'
+    activeTool.value === 'table' ||
+    activeTool.value === 'api_flow'
 );
 
 const selectedConnectorDirection = computed<ConnectorDirection | null>(() => {
@@ -1945,14 +1959,22 @@ function onNodeDoubleClick(node: BoardNode, e: MouseEvent) {
   e.stopPropagation();
   if (activeTool.value !== 'select') return;
   selectSingleNode(node.id);
-  focusNodeEditor(node.id, node.type !== 'mermaid' && node.type !== 'table');
+  focusNodeEditor(
+    node.id,
+    node.type !== 'mermaid' && node.type !== 'table' && node.type !== 'api_flow'
+  );
 }
 
 function editSelectedItem() {
   if (selectedNodeIds.value.size === 1) {
     const id = Array.from(selectedNodeIds.value)[0];
     const n = nodeById(id);
-    if (n) focusNodeEditor(id, n.type !== 'mermaid' && n.type !== 'table');
+    if (n) {
+      focusNodeEditor(
+        id,
+        n.type !== 'mermaid' && n.type !== 'table' && n.type !== 'api_flow'
+      );
+    }
     return;
   }
   if (selectedConnectorIds.value.size === 1) {
@@ -1983,6 +2005,7 @@ function createNodeAt(
     section: { w: 420, h: 280, text: 'Section', color: activeColor.value },
     mermaid: { w: 380, h: 240, text: DEFAULT_MERMAID_TEMPLATE, color: activeColor.value },
     table: { w: 460, h: 220, text: DEFAULT_MARKDOWN_TABLE_TEMPLATE, color: activeColor.value },
+    api_flow: { w: 760, h: 460, text: DEFAULT_API_FLOW_JSON, color: 'sky' },
   };
   const cfg = defaults[type];
   const node: BoardNode = {
@@ -2154,6 +2177,13 @@ function onStagePointerDown(e: PointerEvent) {
     return;
   }
 
+  if (activeTool.value === 'api_flow') {
+    e.preventDefault();
+    createNodeAt('api_flow', world.x, world.y, false);
+    activeTool.value = 'select';
+    return;
+  }
+
   if (activeTool.value === 'shape' || activeTool.value === 'section') {
     e.preventDefault();
     const node = createNodeAt(activeTool.value, world.x, world.y, false, undefined, true);
@@ -2291,6 +2321,7 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     activeTool.value === 'text' ||
     activeTool.value === 'mermaid' ||
     activeTool.value === 'table' ||
+    activeTool.value === 'api_flow' ||
     activeTool.value === 'shape' ||
     activeTool.value === 'section'
   ) {
@@ -2388,6 +2419,7 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     wasAlreadySoleSelected &&
     node.type !== 'mermaid' &&
     node.type !== 'table' &&
+    node.type !== 'api_flow' &&
     node.type !== 'section'
       ? node.id
       : null;
@@ -2611,25 +2643,29 @@ function onStagePointerMove(e: PointerEvent) {
     const dy = world.y - interaction.startWorldY;
     const orig = interaction.resizeOrig;
     const minW =
-      n.type === 'table'
-        ? 260
-        : n.type === 'mermaid'
-          ? 220
-          : n.type === 'section'
-            ? 180
-            : n.type === 'text'
-              ? 80
-              : 90;
+      n.type === 'api_flow'
+        ? 380
+        : n.type === 'table'
+          ? 260
+          : n.type === 'mermaid'
+            ? 220
+            : n.type === 'section'
+              ? 180
+              : n.type === 'text'
+                ? 80
+                : 90;
     const minH =
-      n.type === 'table'
-        ? 140
-        : n.type === 'mermaid'
+      n.type === 'api_flow'
+        ? 220
+        : n.type === 'table'
           ? 140
-          : n.type === 'section'
-            ? 120
-            : n.type === 'text'
-              ? 32
-              : 56;
+          : n.type === 'mermaid'
+            ? 140
+            : n.type === 'section'
+              ? 120
+              : n.type === 'text'
+                ? 32
+                : 56;
     let nextX = orig.x;
     let nextY = orig.y;
     let nextW = orig.w;
@@ -2847,7 +2883,7 @@ function onWheel(e: WheelEvent) {
   if (!isZoom) {
     const target = e.target as HTMLElement | null;
     const scrollable = target?.closest(
-      '.sticky-textarea, .mermaid-node-textarea, .canvas-table-editor-scroll, .canvas-table-raw, .sticky-text, .board-context-menu'
+      '.sticky-textarea, .mermaid-node-textarea, .canvas-table-editor-scroll, .canvas-table-raw, .apiflow-builder, .apiflow-json-ta, .sticky-text, .board-context-menu'
     ) as HTMLElement | null;
     if (scrollable && scrollable.scrollHeight > scrollable.clientHeight + 2) {
       const canScrollDown =
@@ -3313,7 +3349,7 @@ function onCtxAddNode(type: BoardNode['type'], shapeOverride?: ShapeVariant) {
   if (shapeOverride) {
     activeShapeVariant.value = shapeOverride;
   }
-  createNodeAt(type, wx, wy, type !== 'mermaid', shapeOverride);
+  createNodeAt(type, wx, wy, type !== 'mermaid' && type !== 'api_flow', shapeOverride);
   activeTool.value = 'select';
 }
 
@@ -3588,6 +3624,12 @@ function tableMetaLabel(raw: string): string {
   return `${parsed.headers.length}×${parsed.rows.length + 1}`;
 }
 
+function apiFlowMetaLabel(raw: string): string {
+  const d = parseApiFlowDiagram(raw || DEFAULT_API_FLOW_JSON);
+  const title = d.title?.trim() || 'API Flow';
+  return `${title} · ${d.services.length} svc · ${d.steps.length} steps`;
+}
+
 function onTableNodeCodeUpdate(node: BoardNode, nextCode: string) {
   node.text = nextCode;
   scheduleTextEmit();
@@ -3601,6 +3643,9 @@ function labelForNode(n: BoardNode): string {
   }
   if (n.type === 'table') {
     return `Table (${tableMetaLabel(n.text)})`;
+  }
+  if (n.type === 'api_flow') {
+    return `API Flow (${apiFlowMetaLabel(n.text)})`;
   }
   const clean = n.text.replace(/\s+/g, ' ').trim();
   if (clean) return clean;
@@ -3620,6 +3665,13 @@ function formatNodeLine(n: BoardNode): string {
   }
   if (n.type === 'table') {
     return `- [Table · ${tableMetaLabel(n.text)}]\n  ${indented}`;
+  }
+  if (n.type === 'api_flow') {
+    const d = parseApiFlowDiagram(n.text);
+    const lines = d.steps.map(
+      (s, i) => `  ${i + 1}. ${s.from} -> ${s.to}: ${s.method ? `[${s.method}] ` : ''}${s.label}`
+    );
+    return `- [API Flow · ${d.title || 'API Flow'}]\n${lines.join('\n')}`;
   }
   if (n.type === 'text') return `- ${indented}`;
   return `- [Section] ${indented}`;
@@ -3905,6 +3957,7 @@ function onKeyDown(e: KeyboardEvent) {
   else if (k === 'f') activeTool.value = 'section';
   else if (k === 'm') activeTool.value = 'mermaid';
   else if (k === 'b') activeTool.value = 'table';
+  else if (k === 'a') activeTool.value = 'api_flow';
   else if (k === '0') fitToView();
   else if (k === 'g') settings.toggleCanvasGrid();
   else if (k === ']' && selectedNodeIds.value.size > 0) bringSelectedToFront();
@@ -4016,7 +4069,14 @@ const stageCursorClass = computed(() => {
     return 'cursor-crosshair';
   }
   if (activeTool.value === 'text') return 'cursor-text';
-  if (activeTool.value === 'sticky' || activeTool.value === 'mermaid' || activeTool.value === 'table') return 'cursor-copy';
+  if (
+    activeTool.value === 'sticky' ||
+    activeTool.value === 'mermaid' ||
+    activeTool.value === 'table' ||
+    activeTool.value === 'api_flow'
+  ) {
+    return 'cursor-copy';
+  }
   return 'cursor-default';
 });
 
@@ -4584,6 +4644,48 @@ const uid = Math.random().toString(36).slice(2, 7);
           </div>
         </div>
 
+        <!-- API Flow Sequence Card Node -->
+        <div
+          v-else-if="node.type === 'api_flow'"
+          class="apiflow-node-card"
+          data-testid="canvas-apiflow-node"
+          :style="{ '--mmd-accent': COLOR_MAP[node.color].dot }"
+        >
+          <div class="mermaid-node-header">
+            <span class="mermaid-node-title">
+              <span class="mermaid-node-dot" :style="{ background: COLOR_MAP[node.color].dot }" />
+              <span class="mono">{{ apiFlowMetaLabel(node.text) }}</span>
+            </span>
+            <button
+              type="button"
+              class="mermaid-node-toggle"
+              data-testid="canvas-apiflow-edit-toggle"
+              :title="editingNodeId === node.id ? 'Finish editing API flow' : 'Edit API flow diagram'"
+              @pointerdown.stop
+              @mousedown.prevent.stop
+              @dblclick.stop
+              @click.stop="
+                if (editingNodeId === node.id) {
+                  finishInlineNodeEdit();
+                } else {
+                  selectSingleNode(node.id);
+                  focusNodeEditor(node.id, false);
+                }
+              "
+            >
+              {{ editingNodeId === node.id ? 'Done' : 'Edit' }}
+            </button>
+          </div>
+          <div class="table-node-body">
+            <AeCanvasApiFlowBody
+              :code="node.text"
+              :editing="editingNodeId === node.id"
+              @update:code="(val) => onTableNodeCodeUpdate(node, val)"
+              @exit-edit="finishInlineNodeEdit"
+            />
+          </div>
+        </div>
+
         <!-- Connector Anchor Hotspots on Regular Node -->
         <template v-if="showHotspotsForNode(node.id)">
           <span
@@ -4800,7 +4902,9 @@ const uid = Math.random().toString(36).slice(2, 7);
                     ? 'Section'
                     : dockDrag.type === 'table'
                       ? 'Markdown Table'
-                      : 'Mermaid Diagram'
+                      : dockDrag.type === 'api_flow'
+                        ? 'API Flow Diagram'
+                        : 'Mermaid Diagram'
           }}
         </span>
       </div>
@@ -5546,6 +5650,25 @@ const uid = Math.random().toString(36).slice(2, 7);
         </svg>
         <span class="dock-kbd mono">B</span>
       </button>
+
+      <button
+        type="button"
+        class="dock-tool dock-tool--draggable"
+        data-testid="dock-tool-api-flow"
+        :class="{ 'dock-tool--active': activeTool === 'api_flow' }"
+        title="API Flow Diagram (A)"
+        @pointerdown="onDockToolPointerDown('api_flow', $event)"
+        @click="onDockToolClick('api_flow')"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <rect x="2.2" y="2.4" width="4" height="3.2" rx="1" stroke="currentColor" stroke-width="1.3" />
+          <rect x="11.8" y="2.4" width="4" height="3.2" rx="1" stroke="currentColor" stroke-width="1.3" />
+          <path d="M4.2 5.6v9.8M13.8 5.6v9.8" stroke="currentColor" stroke-width="1.25" stroke-dasharray="2 2" />
+          <path d="M4.8 9h7.8M10.8 7.3L12.8 9l-2 1.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M13.2 13.2H5.4M7.2 11.5L5.2 13.2l2 1.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span class="dock-kbd mono">A</span>
+      </button>
     </div>
 
     <!-- FigJam-Style Context-Sensitive Right-Click Menu -->
@@ -6022,6 +6145,24 @@ const uid = Math.random().toString(36).slice(2, 7);
             </svg>
             <span class="ctx-label">Add table here</span>
             <span class="ctx-kbd mono">B</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            data-testid="board-ctx-add-api-flow"
+            @click="onCtxAddNode('api_flow')"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.8" y="2" width="3.8" height="3" rx="0.9" stroke="currentColor" stroke-width="1.25" />
+              <rect x="10.4" y="2" width="3.8" height="3" rx="0.9" stroke="currentColor" stroke-width="1.25" />
+              <path d="M3.7 5v9M12.3 5v9" stroke="currentColor" stroke-width="1.2" stroke-dasharray="1.8 1.8" />
+              <path d="M4.2 8.2h7M9.6 6.7l1.8 1.5-1.8 1.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M11.8 12H4.8M6.4 10.5L4.6 12l1.8 1.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="ctx-label">Add API flow here</span>
+            <span class="ctx-kbd mono">A</span>
           </button>
 
           <div class="ctx-sep" role="separator" />
@@ -6556,7 +6697,8 @@ const uid = Math.random().toString(36).slice(2, 7);
 
 /* Mermaid Diagram Card Node */
 .mermaid-node-card,
-.table-node-card {
+.table-node-card,
+.apiflow-node-card {
   width: 100%;
   height: 100%;
   display: flex;
@@ -6570,7 +6712,8 @@ const uid = Math.random().toString(36).slice(2, 7);
 }
 
 .board-node--selected .mermaid-node-card,
-.board-node--selected .table-node-card {
+.board-node--selected .table-node-card,
+.board-node--selected .apiflow-node-card {
   border-color: var(--ae-accent-primary);
 }
 

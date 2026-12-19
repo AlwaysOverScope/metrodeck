@@ -3703,6 +3703,119 @@ def test_39_presentation_annotation_overlay(page: Page, h: FlowHarness) -> None:
     h.assert_no_runtime_errors("presentation_annotation_overlay")
 
 
+def test_40_canvas_api_flow_diagram_and_mcp(page: Page, h: FlowHarness) -> None:
+    """API Flow Sequence Diagrams can be defined via MCP (canvas_define_api_flow), visually built/edited
+    on the Spatial Canvas, and exported cleanly to PDF."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    # Resolve the currently active SpecFlow project ID via the daemon API
+    projects = http_json(f"{h.daemon_url}/api/v1/projects")
+    proj_list = projects.get("projects") if isinstance(projects, dict) else projects
+    assert isinstance(proj_list, list) and len(proj_list) > 0
+    active_proj_id = page.locator(".sf-sidebar select").first.input_value() or proj_list[0]["id"]
+
+    # 1. Verify MCP tools/list exposes canvas_define_api_flow
+    mcp_url = f"{h.daemon_url}/mcp?project_id={active_proj_id}&agent_name=e2e-architect"
+    tools_resp = http_json(
+        mcp_url,
+        method="POST",
+        body={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+    )
+    tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
+    assert "canvas_define_api_flow" in tool_names, "canvas_define_api_flow missing from MCP tools/list"
+
+    # 2. Define a 4-service API Flow diagram via MCP canvas_define_api_flow
+    call_resp = http_json(
+        mcp_url,
+        method="POST",
+        body={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "canvas_define_api_flow",
+                "arguments": {
+                    "path": "McpPaymentFlow",
+                    "title": "Payment Call Stack",
+                    "services": [
+                        {"id": "web", "name": "Web Client", "subtitle": "SPA", "kind": "client", "color": "sky"},
+                        {"id": "gw", "name": "API Gateway", "subtitle": ":443", "kind": "gateway", "color": "violet"},
+                        {"id": "pay", "name": "Payments", "subtitle": "gRPC", "kind": "service", "color": "emerald"},
+                        {"id": "db", "name": "Ledger DB", "subtitle": "Primary", "kind": "database", "color": "amber"},
+                    ],
+                    "steps": [
+                        {"from": "web", "to": "gw", "method": "POST", "label": "/v1/charge", "latency": "14 ms", "group": "Authorize"},
+                        {"from": "gw", "to": "pay", "method": "gRPC", "label": "CaptureFunds", "latency": "6 ms"},
+                        {"from": "pay", "to": "db", "method": "SQL", "label": "INSERT ledger", "latency": "8 ms", "group": "Commit"},
+                        {"from": "gw", "to": "web", "method": "201 Created", "label": "Receipt", "kind": "response", "latency": "12 ms"},
+                    ],
+                },
+            },
+        },
+    )
+    assert call_resp["result"].get("isError") is not True, f"MCP call failed: {call_resp}"
+    mcp_payload = json.loads(call_resp["result"]["content"][0]["text"])
+    assert mcp_payload["path"].endswith("McpPaymentFlow.board.json")
+    assert mcp_payload["service_count"] == 4
+    assert mcp_payload["step_count"] == 4
+
+    # 3. Reload SpecFlow, open the MCP-created board, and verify modern vector SVG renders cleanly
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    board_row = page.locator(".sf-tree-row--file", has_text="McpPaymentFlow").first
+    expect(board_row).to_be_visible(timeout=8_000)
+    board_row.click()
+
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+    flow_node = stage.get_by_test_id("canvas-apiflow-node").first
+    expect(flow_node).to_be_visible(timeout=5_000)
+    preview_svg = flow_node.get_by_test_id("apiflow-preview").locator("svg").first
+    expect(preview_svg).to_be_visible(timeout=5_000)
+    svg_text = preview_svg.text_content() or ""
+    assert "Web Client" in svg_text and "API Gateway" in svg_text and "Ledger DB" in svg_text
+    assert "/v1/charge" in svg_text and "CaptureFunds" in svg_text and "INSERT ledger" in svg_text
+
+    # 4. Open visual builder, add a service + step + dashed return, inspect JSON, and click Done
+    flow_node.get_by_test_id("canvas-apiflow-edit-toggle").click()
+    editor = flow_node.get_by_test_id("apiflow-editor").first
+    expect(editor).to_be_visible(timeout=5_000)
+    flow_node.get_by_test_id("apiflow-add-service").click()
+    flow_node.get_by_test_id("apiflow-add-step").click()
+    flow_node.get_by_test_id("apiflow-add-return").click()
+    expect(editor.get_by_test_id("apiflow-service-4")).to_be_visible(timeout=5_000)
+    expect(editor.get_by_test_id("apiflow-step-5")).to_be_visible(timeout=5_000)
+
+    flow_node.get_by_test_id("apiflow-json-toggle").click()
+    json_ta = flow_node.get_by_test_id("apiflow-json-textarea").first
+    expect(json_ta).to_be_visible(timeout=5_000)
+    assert '"CaptureFunds"' in json_ta.input_value()
+
+    flow_node.get_by_test_id("apiflow-done").click()
+    expect(flow_node.get_by_test_id("apiflow-preview")).to_be_visible(timeout=5_000)
+    assert "5 svc · 6 steps" in flow_node.inner_text()
+
+    # 5. Export board PDF and verify valid %PDF-1.4 containing the API flow diagram
+    top_export_btn = page.get_by_test_id("sf-export-board-btn")
+    expect(top_export_btn).to_be_visible(timeout=5_000)
+    top_export_btn.click()
+    with page.expect_download(timeout=10_000) as dl_info:
+        page.get_by_test_id("board-export-pdf-btn").click()
+    dl = dl_info.value
+    pdf_path = dl.path()
+    assert pdf_path is not None
+    pdf_bytes = Path(pdf_path).read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-1.4")
+    assert b"API Gateway" in pdf_bytes
+    assert b"/v1/charge" in pdf_bytes
+
+    # 6. Verify dock tool button exists for user creation
+    expect(stage.get_by_test_id("dock-tool-api-flow")).to_be_visible(timeout=5_000)
+
+    h.assert_no_runtime_errors("canvas_api_flow_diagram_and_mcp")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -3743,6 +3856,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness", test_37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness),
     ("38_canvas_markdown_table_node", test_38_canvas_markdown_table_node),
     ("39_presentation_annotation_overlay", test_39_presentation_annotation_overlay),
+    ("40_canvas_api_flow_diagram_and_mcp", test_40_canvas_api_flow_diagram_and_mcp),
 ]
 
 

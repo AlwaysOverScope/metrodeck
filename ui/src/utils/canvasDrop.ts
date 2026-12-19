@@ -5,10 +5,16 @@
 
 import { getShapeMeta, type CanvasShapeVariant } from './canvasShapes.ts';
 import { findMarkdownTables } from './markdownTables.ts';
+import {
+  computeRecommendedApiFlowSize,
+  isApiFlowJsonText,
+  parseApiFlowDiagram,
+  serializeApiFlowDiagram,
+} from './apiFlowDiagram.ts';
 
 export const METRODECK_ENTRY_MIME = 'application/x-metrodeck-entry';
 
-export type DropNodeType = 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table';
+export type DropNodeType = 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table' | 'api_flow';
 export type DropNodeColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type DropShapeVariant = CanvasShapeVariant;
 
@@ -50,6 +56,8 @@ export function getDefaultNodeDimensions(
       return { w: 380, h: 240 };
     case 'table':
       return { w: 460, h: 220 };
+    case 'api_flow':
+      return { w: 760, h: 460 };
   }
 }
 
@@ -197,6 +205,19 @@ export function classifyDroppedPayload(payload: {
       type: 'mermaid',
       text: mermaid,
       color: 'sky',
+    };
+  }
+
+  // Dropped API Flow JSON -> first-class API Flow Sequence node
+  if (isApiFlowJsonText(rawText)) {
+    const parsed = parseApiFlowDiagram(rawText);
+    const dims = computeRecommendedApiFlowSize(parsed);
+    return {
+      type: 'api_flow',
+      text: serializeApiFlowDiagram(parsed),
+      color: 'sky',
+      w: dims.w,
+      h: dims.h,
     };
   }
 
