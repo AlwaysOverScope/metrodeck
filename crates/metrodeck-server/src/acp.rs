@@ -509,6 +509,12 @@ impl AcpManager {
 
     /// Ensure an active structured stdio child process exists for `agent_id` across AGY,
     /// Claude, Codex, or custom ACP CLIs, persisting `conversation_id` on `spec`.
+    /// Ensure an active structured-protocol session exists for `agent_id`, spawning and
+    /// initializing the CLI child process if needed.
+    ///
+    /// If initializing with an existing `conversation_id` fails (e.g. `session/load` crashes or
+    /// hangs the child on a corrupted trajectory), marks that session ID stale and retries once
+    /// in a fresh child process with `session/new` so crash recovery never loops on a dead child.
     pub async fn ensure_session(
         &self,
         state: &AppState,
@@ -525,8 +531,55 @@ impl AcpManager {
             .get_agent_session(agent_id)
             .map_err(|e| format!("agent session not found: {e}"))?;
 
+        let raw_initial_cid = spec
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let initial_cid = match raw_initial_cid {
+            Some(cid) if self.stale_session_ids.read().await.contains(&cid) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    conversation_id = %cid,
+                    "skipping stale ACP session id previously rejected by backend; starting fresh session"
+                );
+                None
+            }
+            other => other,
+        };
+
+        match self
+            .spawn_and_init_session(state, &spec, agent_id, initial_cid.clone())
+            .await
+        {
+            Ok(handle) => Ok(handle),
+            Err(first_err) => {
+                let Some(stale_cid) = initial_cid else {
+                    return Err(first_err);
+                };
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    conversation_id = %stale_cid,
+                    error = %first_err,
+                    "ACP session init failed while loading existing conversation_id; marking stale and retrying in a fresh child"
+                );
+                self.stale_session_ids.write().await.insert(stale_cid);
+                self.spawn_and_init_session(state, &spec, agent_id, None)
+                    .await
+            }
+        }
+    }
+
+    async fn spawn_and_init_session(
+        &self,
+        state: &AppState,
+        spec: &AgentSessionSpec,
+        agent_id: &str,
+        initial_cid: Option<String>,
+    ) -> Result<Arc<AcpSessionHandle>, String> {
         let override_bin = self.bin_override.read().await.clone();
-        let spawn_cfg = build_acp_spawn_config(state, &spec, override_bin.as_deref()).await?;
+        let spawn_cfg = build_acp_spawn_config(state, spec, override_bin.as_deref()).await?;
 
         let mut cmd = Command::new(&spawn_cfg.bin);
         cmd.args(&spawn_cfg.args)
@@ -596,23 +649,6 @@ impl AcpManager {
             .ok_or_else(|| "ACP child missing stdout pipe".to_string())?;
         let stderr = child.stderr.take();
 
-        let raw_initial_cid = spec
-            .conversation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let initial_cid = match raw_initial_cid {
-            Some(cid) if self.stale_session_ids.read().await.contains(&cid) => {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    conversation_id = %cid,
-                    "skipping stale ACP session id previously rejected by backend; starting fresh session"
-                );
-                None
-            }
-            other => other,
-        };
         if spec.runtime == AgentRuntime::Agy {
             if let Some(ref cid) = initial_cid {
                 let home_opt = spawn_cfg.env_map.get("HOME").cloned();
@@ -687,7 +723,7 @@ impl AcpManager {
         match spawn_cfg.protocol {
             AcpProtocolKind::StandardAcp => {
                 if let Err(e) =
-                    init_standard_acp_session(state, &spec, &handle, &effective_cwd, initial_cid)
+                    init_standard_acp_session(state, spec, &handle, &effective_cwd, initial_cid)
                         .await
                 {
                     let detail = {
@@ -706,7 +742,7 @@ impl AcpManager {
             }
             AcpProtocolKind::CodexAppServer => {
                 if let Err(e) =
-                    init_codex_app_server_session(state, &spec, &handle, &effective_cwd, initial_cid)
+                    init_codex_app_server_session(state, spec, &handle, &effective_cwd, initial_cid)
                         .await
                 {
                     let detail = {
@@ -5900,6 +5936,73 @@ for raw in sys.stdin:
                 .conversation_id
                 .as_deref(),
             Some("fresh-traj-999")
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ensure_session_recovers_with_fresh_child_when_session_load_crashes_child() {
+        let tmp = std::env::temp_dir().join(format!("mdt-acp-load-crash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, store);
+
+        // Mock ACP child that immediately crashes/exits when asked to `session/load` a poisoned
+        // trajectory ID, but succeeds cleanly when a fresh child calls `session/new`.
+        let mock = write_exec_script(
+            &tmp,
+            "mock_acp_load_crash.py",
+            r#"#!/usr/bin/env python3
+import sys, json
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}), flush=True)
+    elif m == "session/load":
+        sys.stderr.write("fatal: poisoned trajectory db\n")
+        sys.stderr.flush()
+        sys.exit(1)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "recovered-fresh-777"}}), flush=True)
+"#,
+        );
+        state
+            .acp
+            .set_bin_override(Some(mock.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt-load-crash";
+        let mut spec = make_acp_spec(agent_id, AgentRuntime::Agy);
+        spec.conversation_id = Some("poisoned-cid-001".into());
+        spec.status = EntityStatus::Error;
+        state.store.upsert_agent_session(spec).unwrap();
+
+        let handle = state
+            .acp
+            .ensure_session(&state, agent_id)
+            .await
+            .expect("ensure_session must spawn a fresh child with session/new when session/load crashes the child");
+        assert_eq!(handle.session_id.read().await.as_str(), "recovered-fresh-777");
+        assert_eq!(
+            state
+                .store
+                .get_agent_session(agent_id)
+                .unwrap()
+                .conversation_id
+                .as_deref(),
+            Some("recovered-fresh-777")
         );
 
         state.acp.close_session(agent_id).await;

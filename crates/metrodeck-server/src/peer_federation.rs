@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 
 use metrodeck_protocol::{
-    AgentSessionSpec, ApprovalItem, ClawtreeSession, InfraAuthMode,
+    AgentSessionSpec, ApprovalItem, ClawtreeSession, HealthState, InfraAuthMode,
     ManagedInfraSpec, SpawnAgentRequest,
 };
 use serde_json::{json, Value};
@@ -113,11 +113,117 @@ pub fn invalidate_peer_cache() {
     cache.clear();
 }
 
+/// Clear cached peer discovery entries for a single `infra_id` so the next probe runs immediately.
+pub(crate) fn invalidate_peer_cache_for_infra(infra_id: &str) {
+    let prefix = format!("{infra_id}|");
+    let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|k, _| !k.starts_with(&prefix));
+}
+
+/// Snapshot of live peer health (`Some(true)` online, `Some(false)` offline, `None` not yet probed)
+/// and the latest daemon version reported by the peer's `/health` endpoint.
+pub(crate) fn live_peer_cache_snapshot(infra_id: &str) -> (Option<bool>, Option<String>) {
+    let prefix = format!("{infra_id}|");
+    let live_online = {
+        let cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .find(|(k, _)| k.starts_with(&prefix))
+            .and_then(|(_, entry)| {
+                if entry.peer.is_some() {
+                    Some(true)
+                } else if entry.consecutive_failures > 0 {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+    };
+    let live_version = get_peer_reported_version(infra_id);
+    (live_online, live_version)
+}
+
 fn offline_peer_backoff(consecutive_failures: u32) -> Duration {
     match consecutive_failures {
-        0 | 1 => Duration::from_secs(25),
-        2 => Duration::from_secs(60),
-        _ => Duration::from_secs(120),
+        0 | 1 => Duration::from_secs(4),
+        2 => Duration::from_secs(10),
+        3 => Duration::from_secs(30),
+        _ => Duration::from_secs(60),
+    }
+}
+
+fn sync_peer_probe_result_to_store(
+    state: &AppState,
+    infra_id: &str,
+    prev_online: Option<bool>,
+    now_online: bool,
+    reported_version: Option<&str>,
+) {
+    let Ok(mut spec) = state.store.get_managed_infra(infra_id) else {
+        return;
+    };
+    let clean_ver = reported_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let now = chrono::Utc::now();
+
+    if now_online {
+        let version_changed = clean_ver.is_some() && spec.version.as_deref() != clean_ver;
+        let was_not_healthy = spec.health != HealthState::Healthy;
+        let mut cleared_updating = false;
+        if spec.metadata.get("update_state").map(String::as_str) == Some("updating") {
+            let started_old_enough = spec
+                .metadata
+                .get("update_started_at")
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_seconds() >= 15)
+                .unwrap_or(true);
+            if version_changed || started_old_enough {
+                spec.metadata.remove("update_state");
+                spec.metadata.remove("update_started_at");
+                cleared_updating = true;
+            }
+        }
+        let reconnected = prev_online != Some(true);
+        if version_changed || was_not_healthy || cleared_updating || reconnected {
+            if let Some(v) = clean_ver {
+                spec.version = Some(v.to_string());
+            }
+            spec.health = HealthState::Healthy;
+            spec.last_seen_at = Some(now);
+            spec.updated_at = now;
+            let _ = state.store.update_managed_infra_if_exists(spec.clone());
+        }
+        if reconnected || version_changed || was_not_healthy {
+            let _ = state.store.append_event(
+                "infra.health_changed",
+                Some(spec.id.clone()),
+                None,
+                json!({
+                    "infra_id": spec.id,
+                    "name": spec.name,
+                    "health": "healthy",
+                    "version": spec.version,
+                    "peer_reconnected": reconnected,
+                }),
+            );
+        }
+    } else if prev_online == Some(true) || spec.health == HealthState::Healthy {
+        spec.health = HealthState::Offline;
+        spec.updated_at = now;
+        let _ = state.store.update_managed_infra_if_exists(spec.clone());
+        let _ = state.store.append_event(
+            "infra.health_changed",
+            Some(spec.id.clone()),
+            None,
+            json!({
+                "infra_id": spec.id,
+                "name": spec.name,
+                "health": "offline",
+                "version": spec.version,
+                "peer_reconnected": false,
+            }),
+        );
     }
 }
 
@@ -130,6 +236,13 @@ fn shared_peer_lan_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_secs(15), false))
+        .clone()
+}
+
+fn shared_peer_long_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_secs(60), false))
         .clone()
 }
 
@@ -732,10 +845,20 @@ impl PeerProbeGuard {
         }
     }
 
-    fn commit(mut self, peer: Option<PeerDaemon>) {
+    fn commit(mut self, peer: Option<PeerDaemon>) -> (Option<bool>, bool) {
         let checked_at = Instant::now();
+        let now_online = peer.is_some();
         let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let consecutive_failures = if peer.is_some() {
+        let prev_online = cache.get(&self.key).and_then(|prev| {
+            if prev.peer.is_some() {
+                Some(true)
+            } else if prev.consecutive_failures > 0 {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        let consecutive_failures = if now_online {
             0
         } else {
             cache
@@ -753,6 +876,7 @@ impl PeerProbeGuard {
             },
         );
         self.committed = true;
+        (prev_online, now_online)
     }
 }
 
@@ -848,6 +972,8 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
                 }
                 let ttl = if entry.peer.is_some() {
                     PEER_PROBE_POSITIVE_TTL
+                } else if inf.metadata.get("update_state").map(String::as_str) == Some("updating") {
+                    offline_peer_backoff(entry.consecutive_failures).min(Duration::from_secs(3))
                 } else {
                     offline_peer_backoff(entry.consecutive_failures)
                 };
@@ -870,10 +996,20 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
             tokio::spawn(async move {
                 let guard = PeerProbeGuard::new(key);
                 let peer = probe_peer_daemon(&my_id, &inf).await;
-                let found_online = peer.is_some();
-                guard.commit(peer);
+                let (prev_online, found_online) = guard.commit(peer);
+                let reported = if found_online {
+                    get_peer_reported_version(&inf.id)
+                } else {
+                    None
+                };
+                sync_peer_probe_result_to_store(
+                    &bg_state,
+                    &inf.id,
+                    prev_online,
+                    found_online,
+                    reported.as_deref(),
+                );
                 if found_online {
-                    let reported = get_peer_reported_version(&inf.id);
                     crate::infra_registry::maybe_schedule_peer_fleet_auto_update(
                         &bg_state,
                         &inf,
@@ -929,10 +1065,20 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
                 let guard = PeerProbeGuard::new(key);
                 let peer = probe_peer_daemon(&my_id, &inf).await;
                 let res = peer.clone();
-                let found_online = peer.is_some();
-                guard.commit(peer);
+                let (prev_online, found_online) = guard.commit(peer);
+                let reported = if found_online {
+                    get_peer_reported_version(&inf.id)
+                } else {
+                    None
+                };
+                sync_peer_probe_result_to_store(
+                    &bg_state,
+                    &inf.id,
+                    prev_online,
+                    found_online,
+                    reported.as_deref(),
+                );
                 if found_online {
-                    let reported = get_peer_reported_version(&inf.id);
                     crate::infra_registry::maybe_schedule_peer_fleet_auto_update(
                         &bg_state,
                         &inf,
@@ -1869,8 +2015,22 @@ pub async fn proxy_peer_post(
     path: &str,
     payload: Option<&Value>,
 ) -> Result<Value, String> {
+    proxy_peer_post_with_timeout(state, peer, path, payload, Duration::from_secs(15)).await
+}
+
+pub async fn proxy_peer_post_with_timeout(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path: &str,
+    payload: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value, String> {
     validate_peer_proxy_path(path)?;
-    let client = shared_peer_lan_client()?;
+    let client = if timeout > Duration::from_secs(15) {
+        shared_peer_long_client()?
+    } else {
+        shared_peer_lan_client()?
+    };
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request_with_timeout(
         state,
@@ -1879,7 +2039,7 @@ pub async fn proxy_peer_post(
         reqwest::Method::POST,
         &url,
         payload,
-        Duration::from_secs(15),
+        timeout,
     )
     .await
     .map_err(|e| format!("peer '{}' POST failed: {e}", peer.infra_name))?;
@@ -3667,11 +3827,12 @@ mod tests {
 
     #[test]
     fn offline_peer_backoff_steps_and_swr_guard_resets_in_flight_on_drop() {
-        assert_eq!(offline_peer_backoff(0), Duration::from_secs(25));
-        assert_eq!(offline_peer_backoff(1), Duration::from_secs(25));
-        assert_eq!(offline_peer_backoff(2), Duration::from_secs(60));
-        assert_eq!(offline_peer_backoff(3), Duration::from_secs(120));
-        assert_eq!(offline_peer_backoff(10), Duration::from_secs(120));
+        assert_eq!(offline_peer_backoff(0), Duration::from_secs(4));
+        assert_eq!(offline_peer_backoff(1), Duration::from_secs(4));
+        assert_eq!(offline_peer_backoff(2), Duration::from_secs(10));
+        assert_eq!(offline_peer_backoff(3), Duration::from_secs(30));
+        assert_eq!(offline_peer_backoff(4), Duration::from_secs(60));
+        assert_eq!(offline_peer_backoff(10), Duration::from_secs(60));
 
         // SwrInFlightGuard must clear `in_flight` even if dropped without calling commit()
         let key = format!("swr-drop-{}", uuid::Uuid::now_v7().simple());
@@ -4018,6 +4179,105 @@ mod tests {
 
         srv1.abort();
         srv2.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_peer_probe_result_persists_live_version_emits_health_events_and_overlays_api_list() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-ver-sync-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            db_path: tmp.join("ae.db"),
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        let now = chrono::Utc::now();
+        let infra_id = format!("homelab-ver-{}", uuid::Uuid::now_v7().simple());
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("update_state".into(), "updating".into());
+        metadata.insert("update_started_at".into(), now.to_rfc3339());
+        let spec = ManagedInfraSpec {
+            id: infra_id.clone(),
+            name: "homelab".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
+            endpoint: "http://100.70.189.55:8420".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["tmux".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.3.11".into()),
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata,
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(spec.clone()).unwrap();
+
+        // 1. Peer briefly goes offline during restart -> persists Offline + emits infra.health_changed
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(true), false, None);
+        let after_down = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(after_down.health, HealthState::Offline);
+
+        // 2. Peer comes back online on v0.3.14 -> persists new version, clears update_state, emits reconnect SSE
+        record_peer_reported_version(&infra_id, "0.3.14");
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(false), true, Some("0.3.14"));
+        let after_up = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(after_up.health, HealthState::Healthy);
+        assert_eq!(after_up.version.as_deref(), Some("0.3.14"));
+        assert!(!after_up.metadata.contains_key("update_state"));
+
+        let (events, _, _) = state.store.list_events_after(0, 50).unwrap();
+        let health_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "infra.health_changed")
+            .collect();
+        assert_eq!(health_events.len(), 2);
+        assert_eq!(health_events[0].payload["health"].as_str(), Some("offline"));
+        assert_eq!(health_events[1].payload["health"].as_str(), Some("healthy"));
+        assert_eq!(health_events[1].payload["version"].as_str(), Some("0.3.14"));
+        assert_eq!(health_events[1].payload["peer_reconnected"].as_bool(), Some(true));
+
+        // 3. Even if SQLite still had an older version/health, api_list_infras overlays live PEER_CACHE + version
+        let mut stale = after_up.clone();
+        stale.version = Some("0.3.11".into());
+        stale.health = HealthState::Healthy;
+        state.store.update_managed_infra_if_exists(stale).unwrap();
+        let cache_key = infra_probe_cache_key(&spec);
+        PeerProbeGuard::new(cache_key).commit(None);
+        let axum::Json(list_json) = crate::infra_registry::api_list_infras(axum::extract::State(state))
+            .await
+            .unwrap();
+        let listed = list_json["infras"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"].as_str() == Some(infra_id.as_str()))
+            .unwrap();
+        assert_eq!(listed["version"].as_str(), Some("0.3.14"));
+        assert_eq!(listed["health"].as_str(), Some("offline"));
+
+        invalidate_peer_cache_for_infra(&infra_id);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
