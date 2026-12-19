@@ -2100,9 +2100,9 @@ def test_24_markdown_table_rendering(page: Page, h: FlowHarness) -> None:
     expect(md_editor).to_be_visible(timeout=5_000)
 
     # Add a row & edit a cell inside the visual editor
-    md_editor.locator(".cm-obs-te-add-row").first.click()
+    md_editor.locator(".cm-obs-te-add-row-strip").first.click()
     page.wait_for_timeout(120)
-    new_row_cell = md_editor.locator('textarea[data-te-row="7"][data-te-col="0"]').first
+    new_row_cell = md_editor.get_by_test_id("md-table-cell-7-0").first
     expect(new_row_cell).to_be_visible(timeout=5_000)
     new_row_cell.fill("Audit trail events")
     page.wait_for_timeout(120)
