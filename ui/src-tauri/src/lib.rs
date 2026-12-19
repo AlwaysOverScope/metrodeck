@@ -213,6 +213,20 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            match event {
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    desktop_export::cancel_active_export_dialog();
+                }
+                tauri::WindowEvent::Focused(true) => {
+                    desktop_export::focus_active_export_dialog_window(window);
+                }
+                _ => {}
+            }
+            #[cfg(not(desktop))]
+            let _ = (window, event);
+        })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             check_local_daemon,
@@ -235,6 +249,7 @@ pub fn run() {
             desktop_oauth::open_editor_uri,
             desktop_notify::send_desktop_notification,
             desktop_export::save_exported_file,
+            desktop_export::focus_active_export_dialog,
             desktop_export::reveal_exported_file,
             desktop_oauth::desktop_oauth_loopback_start,
             desktop_oauth::cli_oauth_loopback_relay_listen,
@@ -261,6 +276,8 @@ pub fn run() {
             // Quitting MetroDeck (window close, Cmd+Q, tray Quit) stops the Core daemon the
             // app started, unless the user turned on Host mode.
             if let tauri::RunEvent::Exit = event {
+                #[cfg(not(mobile))]
+                desktop_export::cancel_active_export_dialog();
                 #[cfg(desktop)]
                 window_state::flush_on_exit(_app);
                 daemon_supervisor::shutdown_on_app_exit();
