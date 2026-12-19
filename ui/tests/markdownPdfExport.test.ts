@@ -179,4 +179,17 @@ test('buildMarkdownPdfBytes handles empty notes and sanitizePdfFilename strips .
   assert.equal(sanitizePdfFilename('Architecture.md'), 'Architecture.pdf');
   assert.equal(sanitizePdfFilename('Architecture.context.md'), 'Architecture.context.pdf');
   assert.equal(sanitizePdfFilename('Design/Spec: v1.md'), 'Design-Spec- v1.pdf');
+
+  // Verify high-contrast white-theme PDF palette (deep ink body + crisp slate table header/borders, no pale #94A3B8 footers)
+  const contrastPdf = new TextDecoder('latin1').decode(
+    buildMarkdownPdfBytes('# Contrast\n\nBody text with `code`.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |', {
+      title: 'Contrast Note',
+      exportedAt: '2026-12-19',
+    })
+  );
+  // Footer uses #475569 (0.28 0.33 0.41 rg), not washed-out #94A3B8 (0.58 0.64 0.72 rg)
+  assert.ok(contrastPdf.includes('0.28 0.33 0.41 rg'), 'Footer/header text should use crisp #475569 slate');
+  assert.ok(!contrastPdf.includes('0.58 0.64 0.72 rg'), 'Footer/header text should not use pale #94A3B8');
+  // Table header uses #D8E2EF (0.85 0.89 0.94 rg), not barely-visible #F1F5F9
+  assert.ok(contrastPdf.includes('0.85 0.89 0.94 rg'), 'Table header should use crisp #D8E2EF shading');
 });
