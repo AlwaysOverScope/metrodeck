@@ -1002,10 +1002,79 @@ pub fn mcp_tool_definitions() -> Value {
         arr.extend(git_signing_mcp_tool_definitions());
         arr.extend(compute_mcp_tool_definitions());
         arr.extend(specflow_mcp_tool_definitions());
+        arr.extend(canvas_mcp_tool_definitions());
         arr.extend(project_mcp_tool_definitions());
         arr.extend(mcp_integration_tool_definitions());
     }
     tools
+}
+
+fn canvas_mcp_tool_definitions() -> Vec<Value> {
+    vec![json!({
+        "name": "canvas_define_api_flow",
+        "description": "Create or update a modern API Flow sequence diagram (vertical API service lifelines with top-to-bottom horizontal call-stack actions, HTTP/gRPC/SQL/event method badges, activation bars, latency pills, and phase groups) inside a Spatial Canvas board (.board.json) in .metrodeck/notes/. Automatically creates the .board.json if it does not exist, or upserts the api_flow node on an existing board while preserving all other nodes, connectors, and strokes. Use `notes_read` to inspect existing boards.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative path under .metrodeck/notes/ for the canvas board (e.g. 'Architecture/CheckoutFlow.board.json' or 'CheckoutFlow'; '.board.json' is appended automatically if omitted)."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Display title for the API flow diagram (e.g. 'Checkout Payment Flow')."
+                },
+                "services": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Ordered left-to-right vertical service lifelines.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Short unique service ID referenced by steps (e.g. 'client', 'gateway', 'auth', 'db')." },
+                            "name": { "type": "string", "description": "Display name shown at the top of the vertical lane." },
+                            "subtitle": { "type": "string", "description": "Optional short tag (e.g. 'SPA', ':443', 'gRPC', 'Primary')." },
+                            "kind": { "type": "string", "enum": ["client", "gateway", "service", "database", "queue", "external"] },
+                            "color": { "type": "string", "enum": ["sky", "violet", "emerald", "amber", "rose", "slate"] }
+                        },
+                        "required": ["id", "name"]
+                    }
+                },
+                "steps": {
+                    "type": "array",
+                    "description": "Ordered top-to-bottom call-stack actions between vertical service lifelines.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Optional step ID (auto-generated as s1, s2, ... if omitted)." },
+                            "from": { "type": "string", "description": "Caller service id (must match an entry in services)." },
+                            "to": { "type": "string", "description": "Target service id (must match an entry in services; equal to `from` renders a self-call loop)." },
+                            "label": { "type": "string", "description": "Action or endpoint label (e.g. '/v1/orders', 'VerifyJWT', 'INSERT order')." },
+                            "method": { "type": "string", "description": "Optional HTTP/RPC/status badge (e.g. 'POST', 'GET', 'gRPC', 'SQL', 'EVENT', '201 Created', '401')." },
+                            "kind": { "type": "string", "enum": ["request", "response", "async", "error"], "description": "Arrow style (default 'request'; 'response' renders a dashed return arrow)." },
+                            "latency": { "type": "string", "description": "Optional timing pill (e.g. '12 ms', '~45 ms')." },
+                            "note": { "type": "string", "description": "Optional short detail sub-label below the arrow." },
+                            "group": { "type": "string", "description": "Optional phase/group divider header (e.g. 'Authentication', 'Persistence')." }
+                        },
+                        "required": ["from", "to", "label"]
+                    }
+                },
+                "node_id": {
+                    "type": "string",
+                    "description": "Optional existing api_flow node ID to update in-place. If omitted, updates an existing api_flow node with matching title or appends a new node."
+                },
+                "x": { "type": "number", "description": "Optional canvas X coordinate (auto-placed if omitted)." },
+                "y": { "type": "number", "description": "Optional canvas Y coordinate (auto-placed if omitted)." },
+                "w": { "type": "number", "description": "Optional card width in px (auto-sized to fit services if omitted)." },
+                "h": { "type": "number", "description": "Optional card height in px (auto-sized to fit steps if omitted)." },
+                "color": { "type": "string", "enum": ["amber", "sky", "emerald", "rose", "violet", "slate"], "description": "Card accent dot color (default 'sky')." },
+                "summary": { "type": "string", "description": "Optional version history commit summary." },
+                "base_version": { "type": "integer", "description": "Optional optimistic-concurrency version_count from notes_read." },
+                "project_id": { "type": "string" }
+            },
+            "required": ["path", "services", "steps"]
+        }
+    })]
 }
 
 fn notify_user_mcp_tool_definition() -> Value {
@@ -1933,6 +2002,95 @@ async fn execute_mcp_tool_direct(
             };
             match res {
                 Ok(v) => mcp_tool_ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "canvas_define_api_flow" => {
+            let raw_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_path.is_empty() {
+                return mcp_tool_err("`path` is required (e.g. 'CheckoutFlow.board.json')");
+            }
+            let board_path = normalize_board_path(raw_path);
+            let existing_content = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .read_note(state, project_id.as_deref(), &board_path)
+                    .await
+                    .ok()
+                    .map(|n| n.content)
+            } else {
+                read_note(state, project_id.as_deref(), &board_path)
+                    .ok()
+                    .map(|n| n.content)
+            };
+            let fallback_title = board_path
+                .rsplit('/')
+                .next()
+                .unwrap_or("API Flow")
+                .trim_end_matches(".board.json")
+                .trim_end_matches(".BOARD.JSON");
+            let upserted = match build_api_flow_board_update(
+                existing_content.as_deref(),
+                args,
+                fallback_title,
+            ) {
+                Ok(u) => u,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    Some(format!(
+                        "{} API flow '{}' ({} services, {} steps)",
+                        if upserted.updated_existing {
+                            "Updated"
+                        } else {
+                            "Defined"
+                        },
+                        upserted.title,
+                        upserted.service_count,
+                        upserted.step_count
+                    ))
+                });
+            let wreq = WriteNoteRequest {
+                project_id,
+                path: board_path.clone(),
+                content: upserted.board_json,
+                author_kind: Some("session".into()),
+                author_label: Some(sender_label),
+                session_id: ctx.agent_id.clone(),
+                runtime: None,
+                summary,
+                base_version: args
+                    .get("base_version")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+            };
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .write_note_checked(state, &wreq)
+                    .await
+                    .map_err(crate::notes::NoteWriteError::into_string)
+            } else {
+                write_note_with_meta(state, &wreq)
+            };
+            match res {
+                Ok(note) => mcp_tool_ok(json!({
+                    "path": note.rel_path,
+                    "node_id": upserted.node_id,
+                    "title": upserted.title,
+                    "service_count": upserted.service_count,
+                    "step_count": upserted.step_count,
+                    "updated_existing": upserted.updated_existing,
+                    "version_count": note.version_count,
+                })),
                 Err(e) => mcp_tool_err(e),
             }
         }
@@ -4353,6 +4511,377 @@ fn normalize_question_options(options: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug)]
+struct ApiFlowBoardUpsert {
+    board_json: String,
+    node_id: String,
+    title: String,
+    service_count: usize,
+    step_count: usize,
+    updated_existing: bool,
+}
+
+fn normalize_board_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".board.json") {
+        trimmed.to_string()
+    } else if lower.ends_with(".md") {
+        format!("{}.board.json", &trimmed[..trimmed.len() - 3])
+    } else if lower.ends_with(".json") {
+        format!("{}.board.json", &trimmed[..trimmed.len() - 5])
+    } else {
+        format!("{trimmed}.board.json")
+    }
+}
+
+fn slugify_api_flow_id(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn build_api_flow_board_update(
+    existing_board_json: Option<&str>,
+    args: &Value,
+    fallback_title: &str,
+) -> Result<ApiFlowBoardUpsert, String> {
+    const VALID_KINDS: [&str; 6] = [
+        "client", "gateway", "service", "database", "queue", "external",
+    ];
+    const VALID_COLORS: [&str; 6] = ["sky", "violet", "emerald", "amber", "rose", "slate"];
+    const VALID_CALL_KINDS: [&str; 4] = ["request", "response", "async", "error"];
+
+    let raw_services = args
+        .get("services")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "`services` array is required with at least one API service".to_string())?;
+    if raw_services.is_empty() {
+        return Err("`services` must contain at least one API service".to_string());
+    }
+
+    let mut used_ids = std::collections::HashSet::<String>::new();
+    let mut services_json = Vec::with_capacity(raw_services.len());
+    let mut service_ids = Vec::with_capacity(raw_services.len());
+
+    for (idx, item) in raw_services.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("services[{idx}] must be an object"))?;
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("services[{idx}].name is required"))?;
+        let raw_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| slugify_api_flow_id(name, &format!("svc_{}", idx + 1)));
+        if !used_ids.insert(raw_id.clone()) {
+            return Err(format!("Duplicate service id '{raw_id}' in `services`"));
+        }
+        let kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| VALID_KINDS.contains(&s.as_str()))
+            .unwrap_or_else(|| "service".to_string());
+        let color = obj
+            .get("color")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| VALID_COLORS.contains(&s.as_str()))
+            .unwrap_or_else(|| VALID_COLORS[idx % VALID_COLORS.len()].to_string());
+
+        let mut svc_map = serde_json::Map::new();
+        svc_map.insert("id".into(), Value::String(raw_id.clone()));
+        svc_map.insert("name".into(), Value::String(name.to_string()));
+        if let Some(sub) = obj
+            .get("subtitle")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            svc_map.insert("subtitle".into(), Value::String(sub.to_string()));
+        }
+        svc_map.insert("kind".into(), Value::String(kind));
+        svc_map.insert("color".into(), Value::String(color));
+        service_ids.push(raw_id);
+        services_json.push(Value::Object(svc_map));
+    }
+
+    let raw_steps = args
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "`steps` array is required".to_string())?;
+
+    let mut steps_json = Vec::with_capacity(raw_steps.len());
+    let mut group_changes = 0usize;
+    let mut last_group: Option<String> = None;
+
+    for (idx, item) in raw_steps.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("steps[{idx}] must be an object"))?;
+        let from = obj
+            .get("from")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("steps[{idx}].from is required"))?;
+        let to = obj
+            .get("to")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("steps[{idx}].to is required"))?;
+        if !used_ids.contains(from) {
+            return Err(format!(
+                "steps[{idx}].from references unknown service '{from}' (valid services: {})",
+                service_ids.join(", ")
+            ));
+        }
+        if !used_ids.contains(to) {
+            return Err(format!(
+                "steps[{idx}].to references unknown service '{to}' (valid services: {})",
+                service_ids.join(", ")
+            ));
+        }
+        let label = obj
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("steps[{idx}].label is required"))?;
+        let step_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("s{}", idx + 1));
+        let kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| VALID_CALL_KINDS.contains(&s.as_str()))
+            .unwrap_or_else(|| "request".to_string());
+
+        let mut st_map = serde_json::Map::new();
+        st_map.insert("id".into(), Value::String(step_id));
+        st_map.insert("from".into(), Value::String(from.to_string()));
+        st_map.insert("to".into(), Value::String(to.to_string()));
+        st_map.insert("label".into(), Value::String(label.to_string()));
+        st_map.insert("kind".into(), Value::String(kind));
+        if let Some(m) = obj
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            st_map.insert("method".into(), Value::String(m.to_string()));
+        }
+        if let Some(lat) = obj
+            .get("latency")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            st_map.insert("latency".into(), Value::String(lat.to_string()));
+        }
+        if let Some(note) = obj
+            .get("note")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            st_map.insert("note".into(), Value::String(note.to_string()));
+        }
+        if let Some(grp) = obj
+            .get("group")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if last_group.as_deref() != Some(grp) {
+                group_changes += 1;
+                last_group = Some(grp.to_string());
+            }
+            st_map.insert("group".into(), Value::String(grp.to_string()));
+        }
+        steps_json.push(Value::Object(st_map));
+    }
+
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let clean = fallback_title.trim();
+            if clean.is_empty() {
+                "API Flow".to_string()
+            } else {
+                clean.to_string()
+            }
+        });
+
+    let diagram_payload = json!({
+        "version": 1,
+        "title": title,
+        "services": services_json,
+        "steps": steps_json,
+    });
+    let diagram_text = serde_json::to_string_pretty(&diagram_payload)
+        .map_err(|e| format!("Failed to serialize API flow diagram: {e}"))?;
+
+    let mut board = existing_board_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| {
+            json!({
+                "version": 1,
+                "viewport": { "x": 0, "y": 0, "zoom": 1 },
+                "nodes": [],
+                "connectors": [],
+                "strokes": []
+            })
+        });
+
+    let board_obj = board.as_object_mut().unwrap();
+    board_obj.entry("version").or_insert_with(|| json!(1));
+    board_obj
+        .entry("viewport")
+        .or_insert_with(|| json!({ "x": 0, "y": 0, "zoom": 1 }));
+    board_obj.entry("connectors").or_insert_with(|| json!([]));
+    board_obj.entry("strokes").or_insert_with(|| json!([]));
+    let nodes = board_obj
+        .entry("nodes")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| "Existing board has non-array `nodes` field".to_string())?;
+
+    let auto_w = ((service_ids.len() as f64) * 192.0 + 100.0).clamp(540.0, 1180.0);
+    let auto_h = (150.0 + (steps_json.len() as f64) * 56.0 + (group_changes as f64) * 30.0)
+        .clamp(300.0, 840.0);
+    let req_w = args.get("w").and_then(|v| v.as_f64()).unwrap_or(auto_w).max(380.0);
+    let req_h = args.get("h").and_then(|v| v.as_f64()).unwrap_or(auto_h).max(220.0);
+    let req_color = args
+        .get("color")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| ["amber", "sky", "emerald", "rose", "violet", "slate"].contains(&s.as_str()))
+        .unwrap_or_else(|| "sky".to_string());
+    let explicit_node_id = args
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Locate an existing api_flow node by explicit node_id or matching title
+    let match_idx = if let Some(target_id) = explicit_node_id {
+        nodes
+            .iter()
+            .position(|n| n.get("id").and_then(|v| v.as_str()) == Some(target_id))
+    } else {
+        nodes.iter().position(|n| {
+            n.get("type").and_then(|v| v.as_str()) == Some("api_flow")
+                && n.get("text")
+                    .and_then(|v| v.as_str())
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|d| d.get("title").and_then(|t| t.as_str()).map(String::from))
+                    .map(|t| t.eq_ignore_ascii_case(&title))
+                    .unwrap_or(false)
+        })
+    };
+
+    let (node_id, updated_existing) = if let Some(idx) = match_idx {
+        let existing_node = nodes[idx].as_object_mut().unwrap();
+        let existing_id = existing_node
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("api_flow_1")
+            .to_string();
+        existing_node.insert("type".into(), Value::String("api_flow".into()));
+        existing_node.insert("text".into(), Value::String(diagram_text));
+        if let Some(x) = args.get("x").and_then(|v| v.as_f64()) {
+            existing_node.insert("x".into(), json!(x.round() as i64));
+        }
+        if let Some(y) = args.get("y").and_then(|v| v.as_f64()) {
+            existing_node.insert("y".into(), json!(y.round() as i64));
+        }
+        existing_node.insert("w".into(), json!(req_w.round() as i64));
+        existing_node.insert("h".into(), json!(req_h.round() as i64));
+        if args.get("color").is_some() {
+            existing_node.insert("color".into(), Value::String(req_color));
+        }
+        (existing_id, true)
+    } else {
+        let default_x = if nodes.is_empty() {
+            80.0
+        } else {
+            nodes
+                .iter()
+                .filter_map(|n| {
+                    let x = n.get("x").and_then(|v| v.as_f64())?;
+                    let w = n.get("w").and_then(|v| v.as_f64()).unwrap_or(200.0);
+                    Some(x + w + 48.0)
+                })
+                .fold(80.0_f64, f64::max)
+        };
+        let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(default_x);
+        let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(80.0);
+        let new_id = explicit_node_id
+            .map(String::from)
+            .unwrap_or_else(|| format!("api_flow_{}", slugify_api_flow_id(&title, "1")));
+        nodes.push(json!({
+            "id": new_id,
+            "type": "api_flow",
+            "x": x.round() as i64,
+            "y": y.round() as i64,
+            "w": req_w.round() as i64,
+            "h": req_h.round() as i64,
+            "text": diagram_text,
+            "color": req_color,
+        }));
+        (new_id, false)
+    };
+
+    let board_json = serde_json::to_string_pretty(&board)
+        .map_err(|e| format!("Failed to serialize canvas board JSON: {e}"))?;
+
+    Ok(ApiFlowBoardUpsert {
+        board_json,
+        node_id,
+        title,
+        service_count: service_ids.len(),
+        step_count: steps_json.len(),
+        updated_existing,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4374,6 +4903,7 @@ mod tests {
         assert!(names.contains(&"notes_read"));
         assert!(names.contains(&"notes_write"));
         assert!(names.contains(&"notes_check"));
+        assert!(names.contains(&"canvas_define_api_flow"));
         assert!(names.contains(&"specflow_context_read"));
         assert!(names.contains(&"specflow_context_write"));
         assert!(names.contains(&"specflow_task_read"));
@@ -5838,5 +6368,91 @@ mod tests {
         assert_eq!(single_saved.preview["multi_select"], false);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn canvas_define_api_flow_builds_validates_and_upserts_board_nodes() {
+        assert_eq!(normalize_board_path("CheckoutFlow"), "CheckoutFlow.board.json");
+        assert_eq!(
+            normalize_board_path("Arch/CheckoutFlow.board.json"),
+            "Arch/CheckoutFlow.board.json"
+        );
+        assert_eq!(normalize_board_path("Arch/Flow.md"), "Arch/Flow.board.json");
+
+        // 1. Fresh board creation
+        let args = json!({
+            "path": "CheckoutFlow",
+            "title": "Checkout Flow",
+            "services": [
+                { "id": "web", "name": "Web App", "kind": "client", "color": "sky" },
+                { "id": "api", "name": "Gateway", "subtitle": ":443", "kind": "gateway", "color": "violet" },
+                { "id": "db", "name": "Postgres", "kind": "database", "color": "amber" }
+            ],
+            "steps": [
+                { "from": "web", "to": "api", "method": "POST", "label": "/v1/orders", "latency": "14 ms", "group": "Ingest" },
+                { "from": "api", "to": "db", "method": "SQL", "label": "INSERT order", "latency": "8 ms" },
+                { "from": "api", "to": "web", "method": "201 Created", "label": "OrderReceipt", "kind": "response" }
+            ]
+        });
+        let created = build_api_flow_board_update(None, &args, "CheckoutFlow").unwrap();
+        assert!(!created.updated_existing);
+        assert_eq!(created.service_count, 3);
+        assert_eq!(created.step_count, 3);
+        assert_eq!(created.node_id, "api_flow_checkout_flow");
+
+        let parsed: Value = serde_json::from_str(&created.board_json).unwrap();
+        let nodes = parsed["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["type"], "api_flow");
+        let embedded: Value = serde_json::from_str(nodes[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(embedded["services"].as_array().unwrap().len(), 3);
+        assert_eq!(embedded["steps"][2]["kind"], "response");
+
+        // 2. Upsert updates matching title in-place without clobbering unrelated board nodes
+        let mut with_extra = parsed.clone();
+        with_extra["nodes"].as_array_mut().unwrap().push(json!({
+            "id": "sticky_1",
+            "type": "sticky",
+            "x": 20,
+            "y": 20,
+            "w": 180,
+            "h": 140,
+            "text": "Keep me",
+            "color": "amber"
+        }));
+        let updated_args = json!({
+            "path": "CheckoutFlow.board.json",
+            "title": "Checkout Flow",
+            "services": [
+                { "id": "web", "name": "Web App", "kind": "client" },
+                { "id": "api", "name": "Gateway", "kind": "gateway" }
+            ],
+            "steps": [
+                { "from": "web", "to": "api", "method": "GET", "label": "/v1/health" }
+            ]
+        });
+        let updated = build_api_flow_board_update(
+            Some(&serde_json::to_string(&with_extra).unwrap()),
+            &updated_args,
+            "CheckoutFlow",
+        )
+        .unwrap();
+        assert!(updated.updated_existing);
+        assert_eq!(updated.service_count, 2);
+        assert_eq!(updated.step_count, 1);
+        let parsed2: Value = serde_json::from_str(&updated.board_json).unwrap();
+        let nodes2 = parsed2["nodes"].as_array().unwrap();
+        assert_eq!(nodes2.len(), 2, "must preserve existing sticky node while upserting api_flow");
+        assert!(nodes2.iter().any(|n| n["id"] == "sticky_1"));
+
+        // 3. Rejects unknown service references with clear actionable error
+        let bad_args = json!({
+            "path": "Bad.board.json",
+            "services": [{ "id": "web", "name": "Web" }],
+            "steps": [{ "from": "web", "to": "ghost_svc", "label": "/boom" }]
+        });
+        let err = build_api_flow_board_update(None, &bad_args, "Bad").unwrap_err();
+        assert!(err.contains("ghost_svc"));
+        assert!(err.contains("web"));
     }
 }

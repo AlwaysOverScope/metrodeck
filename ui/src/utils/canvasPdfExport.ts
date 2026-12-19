@@ -20,6 +20,14 @@ import {
   parseEditableTable,
 } from './markdownTables.ts';
 import {
+  DEFAULT_API_FLOW_JSON,
+  buildApiFlowSvg,
+  computeApiFlowLayout,
+  getApiFlowPalette,
+  parseApiFlowDiagram,
+  resolveMethodBadgeColor,
+} from './apiFlowDiagram.ts';
+import {
   DEFAULT_EXPORT_THEME_PRESET,
   resolveDiagramExportPalette,
   type DiagramExportPalette,
@@ -33,7 +41,7 @@ export type ExportConnectorDirection = 'forward' | 'backward' | 'both' | 'none';
 
 export interface ExportBoardNode {
   id: string;
-  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table';
+  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table' | 'api_flow';
   x: number;
   y: number;
   w: number;
@@ -1053,6 +1061,172 @@ export function buildBoardPdfBytes(
           drawPdfText(ops, cellLine, textX, textY, 'F1', cellFs, palette.textPrimary);
         }
       }
+      continue;
+    }
+
+    if (node.type === 'api_flow') {
+      ops.push('q');
+      ops.push(rgbFill(palette.mermaidBg));
+      ops.push(rgbStroke(palette.mermaidBorder));
+      ops.push(`${fmt(1.3 * scale)} w`);
+      ops.push(...roundedRectPdfOps(node.x, node.y, node.w, node.h, 10, tx, ty));
+      ops.push('B');
+      ops.push('Q');
+
+      const diagram = parseApiFlowDiagram(node.text || DEFAULT_API_FLOW_JSON);
+      const layout = computeApiFlowLayout(diagram);
+      const afPalette = getApiFlowPalette(theme);
+      const hexToRgb = (hex: string): ExportRgb => {
+        const clean = hex.replace('#', '');
+        const r = parseInt(clean.slice(0, 2), 16) / 255;
+        const g = parseInt(clean.slice(2, 4), 16) / 255;
+        const b = parseInt(clean.slice(4, 6), 16) / 255;
+        return {
+          r: Number.isFinite(r) ? r : 0.2,
+          g: Number.isFinite(g) ? g : 0.2,
+          b: Number.isFinite(b) ? b : 0.2,
+        };
+      };
+
+      const headerTitle = `${diagram.title || 'API Flow'} * ${diagram.services.length} svc * ${diagram.steps.length} steps`;
+      drawPdfText(ops, headerTitle, tx(node.x + 10), ty(node.y + 16), 'F2', Math.max(8, 10 * scale), palette.textMuted);
+
+      const innerPad = 8;
+      const innerTop = 24;
+      const boxW = Math.max(40, (node.w - innerPad * 2) * scale);
+      const boxH = Math.max(40, (node.h - innerTop - innerPad) * scale);
+      const fitScale = Math.min(boxW / Math.max(1, layout.width), boxH / Math.max(1, layout.height));
+      const drawW = layout.width * fitScale;
+      const drawH = layout.height * fitScale;
+      const originX = tx(node.x + innerPad) + (boxW - drawW) / 2;
+      const originTopY = ty(node.y + innerTop) - (boxH - drawH) / 2;
+      const fx = (lx: number) => originX + lx * fitScale;
+      const fy = (ly: number) => originTopY - ly * fitScale;
+
+      // Vertical dashed lifelines
+      for (const lane of layout.lanes) {
+        ops.push('q');
+        ops.push(rgbStroke(hexToRgb(afPalette.lifeline)));
+        ops.push(`${fmt(Math.max(0.6, 1.2 * fitScale))} w`);
+        ops.push(`[${fmt(3 * fitScale)} ${fmt(3.5 * fitScale)}] 0 d`);
+        ops.push(`${fmt(fx(lane.cx))} ${fmt(fy(lane.lifelineTopY))} m ${fmt(fx(lane.cx))} ${fmt(fy(lane.lifelineBottomY))} l S`);
+        ops.push('Q');
+      }
+
+      // Activation bars
+      for (const act of layout.activations) {
+        const accent = afPalette.accents[act.color];
+        ops.push('q');
+        ops.push(rgbFill(hexToRgb(accent.soft)));
+        ops.push(rgbStroke(hexToRgb(accent.main)));
+        ops.push(`${fmt(Math.max(0.5, 1 * fitScale))} w`);
+        ops.push(
+          `${fmt(fx(act.x))} ${fmt(fy(act.y + act.h))} ${fmt(act.w * fitScale)} ${fmt(act.h * fitScale)} re B`
+        );
+        ops.push('Q');
+      }
+
+      // Service header cards
+      for (const lane of layout.lanes) {
+        const accent = afPalette.accents[lane.service.color ?? 'sky'];
+        ops.push('q');
+        ops.push(rgbFill(hexToRgb(afPalette.surface)));
+        ops.push(rgbStroke(hexToRgb(accent.border)));
+        ops.push(`${fmt(Math.max(0.7, 1.1 * fitScale))} w`);
+        ops.push(
+          `${fmt(fx(lane.cardX))} ${fmt(fy(lane.cardY + lane.cardH))} ${fmt(lane.cardW * fitScale)} ${fmt(lane.cardH * fitScale)} re B`
+        );
+        ops.push(rgbFill(hexToRgb(accent.main)));
+        ops.push(
+          `${fmt(fx(lane.cardX + 8))} ${fmt(fy(lane.cardY + 4))} ${fmt((lane.cardW - 16) * fitScale)} ${fmt(3 * fitScale)} re f`
+        );
+        ops.push('Q');
+
+        const nameFs = Math.max(6.5, 10.5 * fitScale);
+        drawPdfText(
+          ops,
+          lane.service.name,
+          fx(lane.cardX + 10),
+          fy(lane.cardY + 25),
+          'F2',
+          nameFs,
+          hexToRgb(afPalette.textPrimary)
+        );
+        if (lane.service.subtitle) {
+          drawPdfText(
+            ops,
+            lane.service.subtitle,
+            fx(lane.cardX + 10),
+            fy(lane.cardY + 40),
+            'F3',
+            Math.max(5.8, 8.5 * fitScale),
+            hexToRgb(afPalette.textMuted)
+          );
+        }
+      }
+
+      // Horizontal call-stack arrows
+      for (const row of layout.steps) {
+        const kind = row.step.kind ?? 'request';
+        const strokeHex =
+          kind === 'error'
+            ? afPalette.arrowError
+            : kind === 'async'
+              ? afPalette.arrowAsync
+              : kind === 'response'
+                ? afPalette.arrowResponse
+                : afPalette.arrowRequest;
+        const strokeRgb = hexToRgb(strokeHex);
+        const dashed = kind === 'response' || kind === 'async';
+
+        drawPdfText(
+          ops,
+          String(row.stepNumber),
+          fx(layout.padX + 6),
+          fy(row.y + 3),
+          'F3',
+          Math.max(6, 8.5 * fitScale),
+          hexToRgb(afPalette.stepNumText)
+        );
+
+        const x1 = row.isSelf ? row.fromX + 5 : row.fromX + (row.toX > row.fromX ? 6 : -6);
+        const x2 = row.isSelf ? row.fromX + row.selfLoopW : row.toX - (row.toX > row.fromX ? 6 : -6);
+        ops.push('q');
+        ops.push(rgbStroke(strokeRgb));
+        ops.push(rgbFill(strokeRgb));
+        ops.push(`${fmt(Math.max(0.7, 1.3 * fitScale))} w`);
+        if (dashed) ops.push(`[${fmt(3.5 * fitScale)} ${fmt(2.5 * fitScale)}] 0 d`);
+        if (row.isSelf) {
+          ops.push(
+            `${fmt(fx(x1))} ${fmt(fy(row.y))} m ${fmt(fx(x2))} ${fmt(fy(row.y))} l ${fmt(fx(x2))} ${fmt(fy(row.y + row.selfLoopH))} l ${fmt(fx(x1))} ${fmt(fy(row.y + row.selfLoopH))} l S`
+          );
+        } else {
+          ops.push(`${fmt(fx(x1))} ${fmt(fy(row.y))} m ${fmt(fx(x2))} ${fmt(fy(row.y))} l S`);
+          const dir = row.toX > row.fromX ? 1 : -1;
+          const ah = 6 * fitScale;
+          ops.push('[] 0 d');
+          ops.push(
+            `${fmt(fx(x2))} ${fmt(fy(row.y))} m ${fmt(fx(x2) - dir * ah)} ${fmt(fy(row.y) + ah * 0.55)} l ${fmt(fx(x2) - dir * ah)} ${fmt(fy(row.y) - ah * 0.55)} l f`
+          );
+        }
+        ops.push('Q');
+
+        const badge = resolveMethodBadgeColor(row.step.method, kind, afPalette);
+        const labelText = [row.step.method, row.step.label, row.step.latency]
+          .filter(Boolean)
+          .join(' ');
+        const midX = row.isSelf ? x1 + 8 : Math.min(x1, x2) + 12;
+        const lblFs = Math.max(6.2, 9.2 * fitScale);
+        drawPdfText(
+          ops,
+          labelText,
+          fx(midX),
+          fy(row.y - 7),
+          row.step.method ? 'F2' : 'F1',
+          lblFs,
+          row.step.kind === 'error' ? hexToRgb(badge.text) : hexToRgb(afPalette.textPrimary)
+        );
+      }
     }
   }
 
@@ -1828,6 +2002,31 @@ export function buildBoardSvgMarkup(
           );
         }
       }
+      continue;
+    }
+
+    if (node.type === 'api_flow') {
+      els.push(
+        `<rect x="${fmt(nx)}" y="${fmt(ny)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt(10 * scale)}" fill="${rgbCss(palette.mermaidBg)}" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(1.3 * scale)}" />`
+      );
+      const diagram = parseApiFlowDiagram(node.text || DEFAULT_API_FLOW_JSON);
+      const headerLabel = `${diagram.title || 'API Flow'} · ${diagram.services.length} svc · ${diagram.steps.length} steps`;
+      const headerFs = Math.max(8, 10 * scale);
+      els.push(
+        `<text x="${fmt(tx(node.x + 10))}" y="${fmt(ty(node.y + 16))}" font-family="${fontSans}" font-size="${fmt(headerFs)}" font-weight="700" fill="${rgbCss(palette.textMuted)}">${escapeXml(headerLabel)}</text>`
+      );
+
+      const renderedFlow = buildApiFlowSvg(diagram, { theme, transparentBg: true });
+      const innerSvg = renderedFlow.svg
+        .replace(/^<svg[^>]*>/, '')
+        .replace(/<\/svg>\s*$/, '');
+      const innerPad = 8;
+      const innerTop = 24;
+      const boxW = Math.max(20, (node.w - innerPad * 2) * scale);
+      const boxH = Math.max(20, (node.h - innerTop - innerPad) * scale);
+      els.push(
+        `<svg x="${fmt(tx(node.x + innerPad))}" y="${fmt(ty(node.y + innerTop))}" width="${fmt(boxW)}" height="${fmt(boxH)}" viewBox="0 0 ${fmt(renderedFlow.width)} ${fmt(renderedFlow.height)}" preserveAspectRatio="xMidYMid meet">${innerSvg}</svg>`
+      );
     }
   }
 

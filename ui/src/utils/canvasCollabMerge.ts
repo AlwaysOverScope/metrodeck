@@ -20,7 +20,7 @@ export interface CanvasViewportLike {
 
 export interface CanvasNodeLike {
   id: string;
-  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table';
+  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table' | 'api_flow';
   x: number;
   y: number;
   w: number;
