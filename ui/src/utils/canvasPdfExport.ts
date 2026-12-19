@@ -10,7 +10,11 @@
 import { computeConnectorGeometry, type AnchorSide } from './canvasConnectors.ts';
 import { sortSectionsForRender } from './canvasSections.ts';
 import { buildComplexShapePaths, normalizeShapeVariant, type CanvasShapeVariant } from './canvasShapes.ts';
-import { detectMermaidDiagramKind } from './mermaidRenderer.ts';
+import {
+  detectMermaidDiagramKind,
+  extractMermaidSvgDimensions,
+  renderMermaidToSvg,
+} from './mermaidRenderer.ts';
 import { saveExportedBytes, type SaveExportResult } from '../services/fileExport.ts';
 
 export type ExportBoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
@@ -135,54 +139,54 @@ function buildPalette(theme: 'light' | 'dark'): {
 } {
   const isDark = theme === 'dark';
   const pageBg = isDark ? hexToRgb('#0F121B') : hexToRgb('#FFFFFF');
-  const textPrimary = isDark ? hexToRgb('#F3F4FA') : hexToRgb('#0F172A');
-  const textMuted = isDark ? hexToRgb('#94A3B8') : hexToRgb('#64748B');
+  const textPrimary = isDark ? hexToRgb('#F3F4FA') : hexToRgb('#090D16');
+  const textMuted = isDark ? hexToRgb('#94A3B8') : hexToRgb('#334155');
 
   const raw: Record<
     ExportBoardColor,
     { stickyBg: string; stickyBorder: string; stickyText: string; accent: string; darkText: string }
   > = {
     amber: {
-      stickyBg: '#FEF08A',
-      stickyBorder: '#D97706',
+      stickyBg: '#FDE047',
+      stickyBorder: '#B45309',
       stickyText: '#422006',
-      accent: '#D97706',
-      darkText: '#78350F',
+      accent: '#B45309',
+      darkText: '#451A03',
     },
     sky: {
-      stickyBg: '#BAE6FD',
-      stickyBorder: '#0284C7',
+      stickyBg: '#7DD3FC',
+      stickyBorder: '#0369A1',
       stickyText: '#082F49',
-      accent: '#0284C7',
-      darkText: '#0C4A6E',
+      accent: '#0369A1',
+      darkText: '#082F49',
     },
     emerald: {
-      stickyBg: '#A7F3D0',
-      stickyBorder: '#059669',
+      stickyBg: '#6EE7B7',
+      stickyBorder: '#047857',
       stickyText: '#022C22',
-      accent: '#059669',
-      darkText: '#064E3B',
+      accent: '#047857',
+      darkText: '#022C22',
     },
     rose: {
-      stickyBg: '#FECDD3',
-      stickyBorder: '#E11D48',
+      stickyBg: '#FDA4AF',
+      stickyBorder: '#BE123C',
       stickyText: '#4C0519',
-      accent: '#E11D48',
-      darkText: '#881337',
+      accent: '#BE123C',
+      darkText: '#4C0519',
     },
     violet: {
-      stickyBg: '#DDD6FE',
-      stickyBorder: '#7C3AED',
+      stickyBg: '#C4B5FD',
+      stickyBorder: '#6D28D9',
       stickyText: '#2E1065',
-      accent: '#7C3AED',
-      darkText: '#4C1D95',
+      accent: '#6D28D9',
+      darkText: '#2E1065',
     },
     slate: {
-      stickyBg: '#E2E8F0',
-      stickyBorder: '#475569',
+      stickyBg: '#CBD5E1',
+      stickyBorder: '#334155',
       stickyText: '#0F172A',
-      accent: '#475569',
-      darkText: '#1E293B',
+      accent: '#334155',
+      darkText: '#0F172A',
     },
   };
 
@@ -194,11 +198,11 @@ function buildPalette(theme: 'light' | 'dark'): {
       stickyBg: hexToRgb(spec.stickyBg),
       stickyBorder: hexToRgb(spec.stickyBorder),
       stickyText: hexToRgb(spec.stickyText),
-      shapeBg: blendRgb(accentRgb, pageBg, isDark ? 0.22 : 0.12),
+      shapeBg: blendRgb(accentRgb, pageBg, isDark ? 0.22 : 0.28),
       shapeBorder: accentRgb,
       shapeText: isDark ? textPrimary : hexToRgb(spec.darkText),
-      sectionBg: blendRgb(accentRgb, pageBg, isDark ? 0.1 : 0.06),
-      sectionBorder: blendRgb(accentRgb, pageBg, isDark ? 0.55 : 0.55),
+      sectionBg: blendRgb(accentRgb, pageBg, isDark ? 0.1 : 0.14),
+      sectionBorder: blendRgb(accentRgb, pageBg, isDark ? 0.55 : 0.85),
       sectionText: isDark ? textPrimary : hexToRgb(spec.darkText),
       stroke: accentRgb,
     };
@@ -206,15 +210,15 @@ function buildPalette(theme: 'light' | 'dark'): {
 
   return {
     pageBg,
-    headerBg: isDark ? hexToRgb('#151926') : hexToRgb('#F8FAFC'),
-    headerBorder: isDark ? hexToRgb('#272E42') : hexToRgb('#E2E8F0'),
+    headerBg: isDark ? hexToRgb('#151926') : hexToRgb('#E8EEF5'),
+    headerBorder: isDark ? hexToRgb('#272E42') : hexToRgb('#94A3B8'),
     textPrimary,
     textMuted,
-    shadow: isDark ? hexToRgb('#07090E') : hexToRgb('#E2E8F0'),
+    shadow: isDark ? hexToRgb('#07090E') : hexToRgb('#CBD5E1'),
     pillBg: isDark ? hexToRgb('#1B2030') : hexToRgb('#FFFFFF'),
-    pillBorder: isDark ? hexToRgb('#334155') : hexToRgb('#CBD5E1'),
-    mermaidBg: isDark ? hexToRgb('#141824') : hexToRgb('#F8FAFC'),
-    mermaidBorder: isDark ? hexToRgb('#334155') : hexToRgb('#CBD5E1'),
+    pillBorder: isDark ? hexToRgb('#334155') : hexToRgb('#64748B'),
+    mermaidBg: isDark ? hexToRgb('#141824') : hexToRgb('#F1F5F9'),
+    mermaidBorder: isDark ? hexToRgb('#334155') : hexToRgb('#64748B'),
     colors,
   };
 }
@@ -1320,7 +1324,49 @@ export interface BoardPngExportResult extends SaveExportResult {
 }
 
 /**
- * High-level browser/desktop helper: export a live `ExportBoardState` (with optional DOM Mermaid snapshots)
+ * Render each Mermaid node in the board explicitly in the target export theme (`light` / `dark`)
+ * so dark-mode DOM SVGs (white text) are never pasted washed-out onto a white export background,
+ * falling back to mounted DOM SVG capture if re-rendering fails.
+ */
+async function renderBoardMermaidSnapshots(
+  board: ExportBoardState,
+  boardStageEl: HTMLElement | null | undefined,
+  theme: 'light' | 'dark' = 'light'
+): Promise<Record<string, EmbeddedJpegImage>> {
+  const snapshots: Record<string, EmbeddedJpegImage> = {};
+  const bgColor = theme === 'dark' ? '#141824' : '#FFFFFF';
+  const mermaidNodes = (board.nodes ?? []).filter((n) => n.type === 'mermaid' && n.text?.trim());
+
+  if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
+    for (const node of mermaidNodes) {
+      try {
+        const res = await renderMermaidToSvg(node.text, theme);
+        if (res.ok && res.svg) {
+          const dims = extractMermaidSvgDimensions(res.svg) ?? {
+            width: Math.max(240, node.w || 420),
+            height: Math.max(160, node.h || 260),
+          };
+          const snap = await rasterizeSvgMarkupToJpeg(res.svg, dims.width, dims.height, bgColor);
+          if (snap) snapshots[node.id] = snap;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+  }
+
+  // Fallback to mounted DOM SVGs only for nodes not already rendered in the target theme
+  if (boardStageEl && mermaidNodes.some((n) => !snapshots[n.id])) {
+    const domSnaps = await captureBoardMermaidSnapshots(boardStageEl, theme);
+    for (const [id, img] of Object.entries(domSnaps)) {
+      if (!snapshots[id]) snapshots[id] = img;
+    }
+  }
+  return snapshots;
+}
+
+/**
+ * High-level browser/desktop helper: export a live `ExportBoardState` (with theme-matched Mermaid snapshots)
  * via Save As (Desktop Tauri / File System Access API) or standard `.pdf` file download.
  */
 export async function exportBoardToPdf(
@@ -1332,9 +1378,7 @@ export async function exportBoardToPdf(
   } = {}
 ): Promise<BoardPdfExportResult> {
   const theme = opts.theme ?? 'light';
-  const mermaidImages = opts.boardStageEl
-    ? await captureBoardMermaidSnapshots(opts.boardStageEl, theme)
-    : undefined;
+  const mermaidImages = await renderBoardMermaidSnapshots(board, opts.boardStageEl, theme);
   const bytes = buildBoardPdfBytes(board, {
     title: opts.title,
     theme,
@@ -1730,10 +1774,11 @@ export function buildBoardSvgMarkup(
 }
 
 async function captureBoardMermaidDataUrls(
+  board: ExportBoardState,
   boardStageEl: HTMLElement | null | undefined,
   theme: 'light' | 'dark' = 'light'
 ): Promise<Record<string, string>> {
-  const snaps = await captureBoardMermaidSnapshots(boardStageEl, theme);
+  const snaps = await renderBoardMermaidSnapshots(board, boardStageEl, theme);
   const out: Record<string, string> = {};
   for (const [id, img] of Object.entries(snaps)) {
     let bin = '';
@@ -1759,9 +1804,7 @@ export async function exportBoardToPng(
   } = {}
 ): Promise<BoardPngExportResult> {
   const theme = opts.theme ?? 'light';
-  const mermaidDataUrls = opts.boardStageEl
-    ? await captureBoardMermaidDataUrls(opts.boardStageEl, theme)
-    : undefined;
+  const mermaidDataUrls = await captureBoardMermaidDataUrls(board, opts.boardStageEl, theme);
   const { svg, width, height } = buildBoardSvgMarkup(board, {
     title: opts.title,
     theme,

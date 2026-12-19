@@ -5146,63 +5146,6 @@ const uid = Math.random().toString(36).slice(2, 7);
         </svg>
         <span>Grid</span>
       </button>
-      <span class="zoom-sep" />
-      <button
-        type="button"
-        class="zoom-grid-btn"
-        data-testid="board-export-pdf-btn"
-        :disabled="exportingPdf"
-        title="Export diagram as PDF"
-        aria-label="Export diagram as PDF"
-        @click="void handleExportPdf()"
-      >
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-          <path
-            d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
-            stroke="currentColor"
-            stroke-width="1.35"
-            stroke-linejoin="round"
-          />
-          <path
-            d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
-            stroke="currentColor"
-            stroke-width="1.3"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-        <span>{{ exportingPdf ? 'Exporting…' : 'PDF' }}</span>
-      </button>
-      <button
-        type="button"
-        class="zoom-grid-btn"
-        data-testid="board-export-png-btn"
-        :disabled="exportingPng"
-        title="Export diagram as PNG (2x)"
-        aria-label="Export diagram as PNG"
-        @click="void handleExportPng()"
-      >
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
-          <rect
-            x="2.2"
-            y="2.6"
-            width="11.6"
-            height="10.8"
-            rx="1.6"
-            stroke="currentColor"
-            stroke-width="1.35"
-          />
-          <circle cx="5.7" cy="6" r="1.15" stroke="currentColor" stroke-width="1.2" />
-          <path
-            d="M3.2 11.8 6.4 8.7l2.2 2.1 2-2.2 2.2 3.2"
-            stroke="currentColor"
-            stroke-width="1.25"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-        <span>{{ exportingPng ? 'Exporting…' : 'PNG' }}</span>
-      </button>
     </div>
 
     <!-- Bottom Contextual Sub-Bar (Swatches, Shape Variants, Marker Width) -->
