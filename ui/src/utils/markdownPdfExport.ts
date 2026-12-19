@@ -18,7 +18,11 @@ import {
   sanitizePdfText,
   type EmbeddedJpegImage,
 } from './canvasPdfExport.ts';
-import { detectMermaidDiagramKind } from './mermaidRenderer.ts';
+import {
+  detectMermaidDiagramKind,
+  extractMermaidSvgDimensions,
+  renderMermaidToSvg,
+} from './mermaidRenderer.ts';
 import { saveExportedBytes, type SaveExportResult } from '../services/fileExport.ts';
 
 export type MarkdownPdfExportResult = SaveExportResult;
@@ -75,23 +79,23 @@ function hexToRgb(hex: string): Rgb {
 
 const PALETTE = {
   pageBg: hexToRgb('#FFFFFF'),
-  textPrimary: hexToRgb('#0F172A'),
-  textBody: hexToRgb('#1E293B'),
-  textMuted: hexToRgb('#64748B'),
-  textSubtle: hexToRgb('#94A3B8'),
-  accent: hexToRgb('#4F46E5'),
-  link: hexToRgb('#2563EB'),
-  border: hexToRgb('#CBD5E1'),
-  borderLight: hexToRgb('#E2E8F0'),
-  codeBg: hexToRgb('#F8FAFC'),
-  codePillBg: hexToRgb('#F1F5F9'),
-  codeText: hexToRgb('#0F172A'),
-  quoteBg: hexToRgb('#F8FAFC'),
-  quoteBar: hexToRgb('#6366F1'),
-  tableHeaderBg: hexToRgb('#F1F5F9'),
-  tableZebraBg: hexToRgb('#F8FAFC'),
-  checkFill: hexToRgb('#10B981'),
-  checkStroke: hexToRgb('#94A3B8'),
+  textPrimary: hexToRgb('#090D16'),
+  textBody: hexToRgb('#111827'),
+  textMuted: hexToRgb('#334155'),
+  textSubtle: hexToRgb('#475569'),
+  accent: hexToRgb('#3730A3'),
+  link: hexToRgb('#1D4ED8'),
+  border: hexToRgb('#64748B'),
+  borderLight: hexToRgb('#94A3B8'),
+  codeBg: hexToRgb('#EBF0F6'),
+  codePillBg: hexToRgb('#DCE4EE'),
+  codeText: hexToRgb('#090D16'),
+  quoteBg: hexToRgb('#E8EEFF'),
+  quoteBar: hexToRgb('#4338CA'),
+  tableHeaderBg: hexToRgb('#D8E2EF'),
+  tableZebraBg: hexToRgb('#EFF4F9'),
+  checkFill: hexToRgb('#047857'),
+  checkStroke: hexToRgb('#475569'),
   white: hexToRgb('#FFFFFF'),
 };
 
@@ -1246,21 +1250,47 @@ export function buildMarkdownPdfBytes(
 }
 
 /**
- * Capture live rendered Mermaid SVGs inside a mounted Markdown editor/preview container.
+ * Render each Mermaid fence in the Markdown note explicitly in high-contrast light theme so
+ * dark-mode DOM SVGs (white text) are never pasted washed-out onto a white PDF page, falling
+ * back to mounted DOM SVGs only when re-rendering fails.
  */
 async function captureMarkdownMermaidSnapshots(
+  markdown: string,
   containerEl: HTMLElement | null | undefined
 ): Promise<Record<number, EmbeddedJpegImage>> {
   const snapshots: Record<number, EmbeddedJpegImage> = {};
-  if (!containerEl) return snapshots;
-  const svgs = containerEl.querySelectorAll<SVGSVGElement>(
-    '.cm-mermaid-svg svg, .mermaid-svg-host svg, .mmd-node-svg svg, svg.mermaid-svg'
+  const mermaidBlocks = parseMarkdownBlocks(markdown).filter(
+    (b): b is Extract<MdBlock, { type: 'mermaid' }> => b.type === 'mermaid'
   );
-  let idx = 0;
-  for (const svg of Array.from(svgs)) {
-    const snap = await rasterizeSvgElementToJpeg(svg, '#FFFFFF');
-    if (snap) snapshots[idx] = snap;
-    idx += 1;
+
+  if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
+    for (const block of mermaidBlocks) {
+      if (!block.source.trim()) continue;
+      try {
+        const res = await renderMermaidToSvg(block.source, 'light');
+        if (res.ok && res.svg) {
+          const dims = extractMermaidSvgDimensions(res.svg) ?? { width: 520, height: 300 };
+          const snap = await rasterizeSvgMarkupToJpeg(res.svg, dims.width, dims.height, '#FFFFFF');
+          if (snap) snapshots[block.index] = snap;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+  }
+
+  if (containerEl && mermaidBlocks.some((b) => !snapshots[b.index])) {
+    const svgs = containerEl.querySelectorAll<SVGSVGElement>(
+      '.cm-mermaid-svg svg, .mermaid-svg-host svg, .mmd-node-svg svg, svg.mermaid-svg'
+    );
+    let idx = 0;
+    for (const svg of Array.from(svgs)) {
+      if (!snapshots[idx]) {
+        const snap = await rasterizeSvgElementToJpeg(svg, '#FFFFFF');
+        if (snap) snapshots[idx] = snap;
+      }
+      idx += 1;
+    }
   }
   return snapshots;
 }
@@ -1299,7 +1329,7 @@ export async function exportMarkdownToPdf(
   } = {}
 ): Promise<MarkdownPdfExportResult> {
   const [mermaidImages, canvasImages] = await Promise.all([
-    captureMarkdownMermaidSnapshots(opts.editorContainerEl),
+    captureMarkdownMermaidSnapshots(markdown, opts.editorContainerEl),
     rasterizeInlineCanvasBlocks(markdown),
   ]);
   const bytes = buildMarkdownPdfBytes(markdown, {

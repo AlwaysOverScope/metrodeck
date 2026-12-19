@@ -378,3 +378,23 @@ test('sanitizePngFilename handles extensions, path chars, and blank titles', () 
   assert.equal(sanitizePngFilename('Flow.png'), 'Flow.png');
   assert.equal(sanitizePngFilename('ArchitectureDiagram'), 'ArchitectureDiagram.png');
 });
+
+test('white-theme diagram SVG and PDF exports use high-contrast non-pale colors', () => {
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      { id: 'sec-1', type: 'section', x: 0, y: 0, w: 400, h: 240, text: 'Control Plane', color: 'sky' },
+      { id: 'sh-1', type: 'shape', x: 40, y: 60, w: 180, h: 80, text: 'API Gateway', color: 'sky', shape: 'rect' },
+      { id: 'st-1', type: 'sticky', x: 240, y: 60, w: 140, h: 100, text: 'Latency note', color: 'amber' },
+    ],
+    connectors: [{ id: 'c1', fromId: 'sh-1', toId: 'st-1', color: 'sky', direction: 'forward' }],
+    strokes: [],
+  };
+
+  const { svg } = buildBoardSvgMarkup(board, { title: 'Contrast Board', theme: 'light' });
+  // Deep sky border (#0369A1 -> rgb(3, 105, 161)) and saturated sticky (#FDE047 -> rgb(253, 224, 71))
+  assert.ok(svg.includes('rgb(3, 105, 161)'), 'Light export should use deep high-contrast sky border/arrow');
+  assert.ok(svg.includes('rgb(253, 224, 71)'), 'Light export should use vivid amber sticky fill');
+  assert.ok(svg.includes('rgb(51, 65, 85)'), 'Light export should use deep slate muted text (#334155)');
+  assert.ok(!svg.includes('rgb(248, 250, 252)'), 'Light export header/mermaid chrome should not use pale #F8FAFC');
+});

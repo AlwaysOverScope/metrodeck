@@ -3115,8 +3115,13 @@ def test_34_diagram_note_export_to_pdf(page: Page, h: FlowHarness) -> None:
     ctx.get_by_role("button", name="Add database here").click()
     expect(stage.locator(".board-node--shape")).to_have_count(1, timeout=5_000)
 
-    # 3. Export via top-right canvas PDF button -> downloads valid ArchitectureDiagram.pdf
-    export_btn = stage.get_by_test_id("board-export-pdf-btn")
+    # 3. Export via unified top-right Export button -> PDF dropdown item (and verify zoom pill is clean)
+    expect(stage.get_by_test_id("board-export-pdf-btn")).to_have_count(0)
+    expect(stage.get_by_test_id("board-export-png-btn")).to_have_count(0)
+    top_export_btn = page.get_by_test_id("sf-export-board-btn")
+    expect(top_export_btn).to_be_visible(timeout=5_000)
+    top_export_btn.click()
+    export_btn = page.get_by_test_id("board-export-pdf-btn")
     expect(export_btn).to_be_visible(timeout=5_000)
     with page.expect_download(timeout=10_000) as dl_info:
         export_btn.click()
@@ -3145,8 +3150,9 @@ def test_34_diagram_note_export_to_pdf(page: Page, h: FlowHarness) -> None:
     assert ctx_path is not None
     assert Path(ctx_path).read_bytes().startswith(b"%PDF-1.4\n")
 
-    # 5. Export via top-right canvas PNG button -> downloads valid 2x HiDPI ArchitectureDiagram.png
-    export_png_btn = stage.get_by_test_id("board-export-png-btn")
+    # 5. Export via unified top-right Export button -> PNG dropdown item -> downloads valid 2x HiDPI ArchitectureDiagram.png
+    top_export_btn.click()
+    export_png_btn = page.get_by_test_id("board-export-png-btn")
     expect(export_png_btn).to_be_visible(timeout=5_000)
     with page.expect_download(timeout=10_000) as png_dl_info:
         export_png_btn.click()
