@@ -1999,9 +1999,20 @@ pub async fn daemon_auth_middleware(
         || req_path.ends_with("/ws")
         || req_path.contains("/ws/");
 
+    let req_client_version = req
+        .headers()
+        .get(crate::updater::CLIENT_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
     let effective_auth_mode = if state.config.auth_mode != InfraAuthMode::Disabled {
         state.config.auth_mode
     } else if !is_non_loopback_peer {
+        if let Some(ref cv) = req_client_version {
+            crate::updater::observe_authenticated_client_version(&state, cv);
+        }
         return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
     } else {
         // Non-loopback peer connection (e.g. via hot Desktop Local Hosting peer listener):
@@ -2096,6 +2107,9 @@ pub async fn daemon_auth_middleware(
                 .or_else(|| crate::infra_registry::load_infra_token(&state, "local-pc"));
             match expected {
                 Some(ref exp) if constant_time_eq(token.as_bytes(), exp.as_bytes()) => {
+                    if let Some(ref cv) = req_client_version {
+                        crate::updater::observe_authenticated_client_version(&state, cv);
+                    }
                     req.extensions_mut()
                         .insert(VerifiedOperatorAuth { method: "pairing_token" });
                     apply_branch_ui_csp(is_branch_ui, next.run(req).await)
@@ -2117,6 +2131,9 @@ pub async fn daemon_auth_middleware(
                 .filter(|s| !s.is_empty())
             {
                 if constant_time_eq(token.as_bytes(), exp.as_bytes()) {
+                    if let Some(ref cv) = req_client_version {
+                        crate::updater::observe_authenticated_client_version(&state, cv);
+                    }
                     req.extensions_mut()
                         .insert(VerifiedOperatorAuth { method: "pairing_token" });
                     return apply_branch_ui_csp(is_branch_ui, next.run(req).await);
@@ -2128,6 +2145,9 @@ pub async fn daemon_auth_middleware(
             if token.starts_with(DEVICE_ACCESS_PREFIX) {
                 match verify_device_access_token(&state, &token) {
                     Ok(identity) => {
+                        if let Some(ref cv) = req_client_version {
+                            crate::updater::observe_authenticated_client_version(&state, cv);
+                        }
                         req.extensions_mut().insert(identity);
                         req.extensions_mut()
                             .insert(VerifiedOperatorAuth { method: "device_session" });
@@ -2161,6 +2181,9 @@ pub async fn daemon_auth_middleware(
             .await
             {
                 Ok(identity) => {
+                    if let Some(ref cv) = req_client_version {
+                        crate::updater::observe_authenticated_client_version(&state, cv);
+                    }
                     record_verified_oidc_jwt(issuer, &token);
                     req.extensions_mut().insert(identity);
                     req.extensions_mut()

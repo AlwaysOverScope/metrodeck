@@ -2,6 +2,13 @@
 
 ## [v0.3.13] - 2026-12-19
 
+### Features
+
+- **updater, federation**: Added automatic highest-client-version fleet sync so standalone daemons like `homelab` stay automatically updated to match your newest MetroDeck client:
+  - Honored `target_version` caps on `POST /infra/v1/update` and `POST /api/v1/system/update/apply` so daemons update strictly upward to the highest observed client version (never downgrading and never jumping ahead of your clients, still enforcing fail-closed GitHub release SHA-256 + hybrid PQ signature verification).
+  - Attached `X-MetroDeck-Client-Version` on authenticated UI and federated peer requests; standalone daemons track the highest authenticated client version and self-update automatically (deferring briefly while streaming ACP turns finish, skipping local dev builds, respecting `auto_sync_to_client_version` opt-out, and enforcing a 15-minute cooldown).
+  - Wired automatic background peer fleet sync into `peer_federation::discover_peer_daemons` and `api_probe_infra` so Desktop/local daemons automatically upgrade older remote peers like `homelab` over their verified Tailscale/HTTPS route without manual clicks.
+
 ### Security
 
 - **embedded-core, mobile**: Replaced wildcard CORS on Android/mobile embedded Core with strict WebView/localhost `Origin` + loopback `Host` validation and a per-launch random `X-MetroDeck-Loopback-Token` carried over Tauri IPC; hardened outbound peer HTTP clients with `Policy::none()`, `.no_proxy()`, `PrivateHttpSafeDnsResolver`, `validate_private_http_url`, and HTTPS/mesh Bearer transport enforcement.
@@ -9,6 +16,7 @@
 
 ### Fixes
 
+- **updater, windows**: Added a bounded `AddrInUse` retry loop on `TcpListener::bind` and resolved post-swap `.old` executable paths on Windows `schedule_self_restart` so self-restarting daemons hand off their port cleanly instead of crashing on bind contention.
 - **networking, auth, sse**: Added 60s negative retry backoff to JWKS 24h stale-on-error grace (eliminating serial 2–5s `fetch_gate` stall storms during outages), moved `api_refresh_device_session` SQLite allowlist checks outside the cache mutex, added exponential backoff + `/healthz`-guarded cursors + 2 MiB UTF-8-safe byte line buffering to peer SSE relays, and terminated server/embedded SSE streams cleanly on `BroadcastStreamRecvError::Lagged` so clients replay missed events gap-free from SQLite WAL.
 - **ui, sync, failover**: Stopped window focus from aborting active `syncNow()` passes, wired epoch/AbortController cancellation and unconditional `in_flight` demotion into `dispatchCommandFast`, removed duplicate `forceReconnectNow()` calls on URL failover, switched `enrollDeviceSession`/`revokeDeviceSession` to `transportAwareFetch()` with cross-origin sibling lookup across LAN↔Tailscale failover, fixed `WorkView.vue` poll cadence during HTTP-poll fallback, and propagated persistent SSE 401 failures cleanly.
 - **desktop, supervisor**: Stopped Windows Host-mode tasks before restarting in `kick_host_service()`, added `SKIP_DAEMON_SHUTDOWN_ON_EXIT` to prevent exiting desktop updaters from killing incoming relaunched daemons, sorted `check_local_daemon` loopback probes IPv4-first with 150ms timeouts, fixed `build_status` downgrade false-positives (`version_newer`), and parallelized + cached mobile `embedded_core::discover_peers`.

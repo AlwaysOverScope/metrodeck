@@ -3116,6 +3116,7 @@ pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
     } else {
         "local_hosted"
     };
+    let update_cfg = crate::updater::load_update_config(&state);
     Json(json!({
         "ok": true,
         "id": if state.config.headless { state.instance_id.as_str() } else { "local-pc" },
@@ -3135,6 +3136,8 @@ pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "update_state": crate::updater::current_update_job_state(),
         "protocol_version": "infra/v1",
+        "auto_update_enabled": update_cfg.auto_sync_to_client_version || update_cfg.auto_apply,
+        "allow_client_ping_update": update_cfg.auto_sync_to_client_version,
     }))
 }
 
@@ -3204,8 +3207,14 @@ pub async fn infra_v1_update(
     body: Option<Json<TriggerInfraUpdateRequest>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let result =
-        crate::updater::trigger_self_update_for_infra(&state, req.auto_restart, req.dry_run).await?;
+    let result = crate::updater::trigger_self_update_for_infra_target(
+        &state,
+        req.auto_restart,
+        req.dry_run,
+        req.target_version.as_deref(),
+        req.auto_triggered,
+    )
+    .await?;
     Ok(Json(result))
 }
 
@@ -4311,17 +4320,23 @@ pub async fn api_probe_infra(
         0
     };
 
+    let fleet_target = crate::updater::effective_fleet_target_version();
     let update_recommended = saved
         .version
         .as_deref()
         .and_then(|iv| {
             let infra_sv = crate::updater::SemVer::parse(iv)?;
-            let daemon_sv = crate::updater::SemVer::parse(crate::updater::DAEMON_VERSION)?;
-            Some(daemon_sv > infra_sv)
+            let target_sv = fleet_target
+                .clone()
+                .or_else(|| crate::updater::SemVer::parse(crate::updater::DAEMON_VERSION))?;
+            Some(target_sv > infra_sv)
         })
         .unwrap_or(false);
 
     let reachable = saved.health != HealthState::Offline;
+    if reachable && update_recommended {
+        maybe_schedule_peer_fleet_auto_update(&state, &saved, saved.version.as_deref());
+    }
     Ok(Json(json!({
         "ok": reachable,
         "infra": saved,
@@ -4330,6 +4345,7 @@ pub async fn api_probe_infra(
         "telemetry": telemetry,
         "drained_prompts": drained_prompts,
         "daemon_version": crate::updater::DAEMON_VERSION,
+        "fleet_target_version": fleet_target.map(|v| v.to_string()),
         "update_recommended": update_recommended,
         "seq": seq,
     })))
@@ -7435,6 +7451,9 @@ pub struct TriggerInfraUpdateRequest {
     /// When true (or when no GitHub Release asset is published yet), push a locally built `ae-infra` binary over SSH.
     #[serde(default)]
     pub prefer_ssh_push: bool,
+    /// Set by automated fleet version sync so the remote daemon enforces its `auto_sync_to_client_version` policy.
+    #[serde(default)]
+    pub auto_triggered: bool,
 }
 
 fn default_true_flag_local() -> bool {
@@ -7823,6 +7842,346 @@ fn set_infra_update_metadata(state: &AppState, id: &str, update_state: Option<&s
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PeerAutoSyncCheck {
+    pub is_local_hosted: bool,
+    pub is_local_dev_binary: bool,
+    pub env_disabled: bool,
+    pub peer_auto_update_enabled: Option<bool>,
+    pub peer_allow_client_ping_update: Option<bool>,
+    pub peer_version: Option<String>,
+    pub fleet_target_version: Option<String>,
+}
+
+/// Pure decision function for whether a local daemon should automatically push a target-pinned
+/// self-update to a remote peer daemon (e.g. `homelab`) to match the highest client version.
+pub(crate) fn should_auto_sync_peer_to_version(input: &PeerAutoSyncCheck) -> Option<String> {
+    if input.is_local_hosted || input.is_local_dev_binary || input.env_disabled {
+        return None;
+    }
+    if input.peer_auto_update_enabled == Some(false)
+        || input.peer_allow_client_ping_update == Some(false)
+    {
+        return None;
+    }
+    let peer_sv = input
+        .peer_version
+        .as_deref()
+        .and_then(crate::updater::SemVer::parse)?;
+    let target_sv = input
+        .fleet_target_version
+        .as_deref()
+        .and_then(crate::updater::SemVer::parse)?;
+    if target_sv > peer_sv {
+        Some(target_sv.to_string())
+    } else {
+        None
+    }
+}
+
+const PEER_FLEET_AUTO_SYNC_COOLDOWN_SECS: u64 = 15 * 60;
+
+static PEER_FLEET_AUTO_SYNC_COOLDOWN: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
+fn peer_fleet_auto_sync_cooldowns(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), std::time::Instant>> {
+    PEER_FLEET_AUTO_SYNC_COOLDOWN
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn parse_meta_bool(meta: &std::collections::BTreeMap<String, String>, key: &str) -> Option<bool> {
+    meta.get(key).and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    })
+}
+
+/// Non-blocking background fleet auto-sync: when a remote peer daemon (like `homelab`) is
+/// discovered or probed online running an older version than `max(local_daemon, highest_client)`,
+/// trigger a cooldown-guarded target-pinned `/infra/v1/update` over its verified secure route.
+pub(crate) fn maybe_schedule_peer_fleet_auto_update(
+    state: &AppState,
+    spec: &ManagedInfraSpec,
+    reported_peer_version: Option<&str>,
+) {
+    let env_disabled = std::env::var("MDT_DISABLE_CLIENT_VERSION_AUTO_SYNC")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let fleet_target = crate::updater::effective_fleet_target_version().map(|v| v.to_string());
+    let peer_version = reported_peer_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| spec.version.clone());
+
+    let Some(target_ver) = should_auto_sync_peer_to_version(&PeerAutoSyncCheck {
+        is_local_hosted: spec.mode == ManagedInfraMode::LocalHosted || spec.id == "local-pc",
+        is_local_dev_binary: crate::updater::is_local_dev_binary(),
+        env_disabled,
+        peer_auto_update_enabled: parse_meta_bool(&spec.metadata, "auto_update_enabled"),
+        peer_allow_client_ping_update: parse_meta_bool(&spec.metadata, "allow_client_ping_update"),
+        peer_version: peer_version.clone(),
+        fleet_target_version: fleet_target,
+    }) else {
+        return;
+    };
+
+    let cooldown_key = (spec.id.clone(), target_ver.clone());
+    let should_fire = {
+        let mut guard = peer_fleet_auto_sync_cooldowns()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let in_cooldown = guard.get(&cooldown_key).is_some_and(|last| {
+            now.duration_since(*last)
+                < std::time::Duration::from_secs(PEER_FLEET_AUTO_SYNC_COOLDOWN_SECS)
+        });
+        if in_cooldown {
+            false
+        } else {
+            if guard.len() > 256 {
+                guard.retain(|_, last| {
+                    now.duration_since(*last)
+                        < std::time::Duration::from_secs(PEER_FLEET_AUTO_SYNC_COOLDOWN_SECS)
+                });
+            }
+            guard.insert(cooldown_key, now);
+            true
+        }
+    };
+    if !should_fire {
+        return;
+    }
+
+    let bg_state = state.clone();
+    let bg_spec = spec.clone();
+    let peer_ver_log = peer_version.unwrap_or_else(|| "unknown".into());
+    tokio::spawn(async move {
+        tracing::info!(
+            infra_id = %bg_spec.id,
+            infra_name = %bg_spec.name,
+            peer_version = %peer_ver_log,
+            target_version = %target_ver,
+            "Auto-syncing remote daemon to highest client version"
+        );
+        let req = TriggerInfraUpdateRequest {
+            target_version: Some(target_ver.clone()),
+            release_url: None,
+            sha256: None,
+            auto_restart: true,
+            dry_run: false,
+            prefer_ssh_push: false,
+            auto_triggered: true,
+        };
+        if let Ok(outcome) = trigger_infra_http_update_internal(&bg_state, &bg_spec, &req).await {
+            let status = outcome
+                .pointer("/result/status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            tracing::info!(
+                infra_id = %bg_spec.id,
+                infra_name = %bg_spec.name,
+                target_version = %target_ver,
+                status = %status,
+                "Fleet peer auto-update request succeeded"
+            );
+            if matches!(status, "updating" | "updating_restarting" | "restarting") {
+                let _ = bg_state.store.append_event(
+                    "infra.auto_update_triggered",
+                    Some(bg_spec.id.clone()),
+                    None,
+                    json!({
+                        "infra_id": bg_spec.id,
+                        "name": bg_spec.name,
+                        "from_version": peer_ver_log,
+                        "target_version": target_ver,
+                        "status": status,
+                    }),
+                );
+            }
+        }
+    });
+}
+
+/// Shared authenticated HTTP self-update helper used by both `POST /api/v1/infras/{id}/update`
+/// and automated fleet client-version sync. Returns `Ok(response_json)` on a definitive HTTP
+/// update outcome or `Err(Option<partial_result>)` when callers may try SSH fallback.
+async fn trigger_infra_http_update_internal(
+    state: &AppState,
+    spec: &ManagedInfraSpec,
+    req: &TriggerInfraUpdateRequest,
+) -> Result<Value, Option<Value>> {
+    let mut http_result: Option<Value> = None;
+    let effective_auth = effective_infra_auth_mode(spec);
+    let mut raw_candidates: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let norm = raw.trim().trim_end_matches('/').to_string();
+        if !norm.is_empty() && !raw_candidates.iter().any(|c| c == &norm) {
+            raw_candidates.push(norm);
+        }
+    };
+
+    // 1. Prefer the live peer daemon URL already verified by `peer_federation` (which
+    //    automatically selects the secure Tailscale/HTTPS route for OIDC peers).
+    if let Some(peer) = crate::peer_federation::find_peer_for_target_infra(state, &spec.id).await {
+        push_unique(&peer.base_url);
+    }
+    // 2. Include active resolved infra base URL, all configured endpoints, and daemon metadata.
+    let resolved_base = resolve_active_infra_base_url(state, spec).await;
+    push_unique(&resolved_base);
+    for ep in collect_infra_probe_candidates(spec) {
+        push_unique(&ep);
+    }
+    if let Some(meta_ep) = spec.metadata.get("daemon_endpoint") {
+        push_unique(meta_ep);
+    }
+    if let Some(meta_eps) = spec.metadata.get("daemon_endpoints") {
+        for ep in meta_eps.split(',') {
+            push_unique(ep);
+        }
+    }
+
+    // For OIDC peers, prefer verified secure transports (HTTPS / Tailscale / loopback) and
+    // skip plaintext LAN HTTP whenever at least one secure endpoint exists so we never
+    // fire an unauthenticated POST to plaintext LAN and overwrite a real auth result.
+    let mut candidate_bases: Vec<String> = Vec::new();
+    let mut skipped_insecure_oidc_bases: Vec<String> = Vec::new();
+    if effective_auth == InfraAuthMode::Oidc {
+        let mut secure_bases = Vec::new();
+        let mut insecure_bases = Vec::new();
+        for base in raw_candidates {
+            if crate::peer_federation::is_secure_oidc_peer_transport(&base).await {
+                secure_bases.push(base);
+            } else {
+                insecure_bases.push(base);
+            }
+        }
+        if !secure_bases.is_empty() {
+            candidate_bases = secure_bases;
+        } else {
+            skipped_insecure_oidc_bases = insecure_bases;
+        }
+    } else {
+        candidate_bases = raw_candidates;
+    }
+
+    if candidate_bases.is_empty() && !skipped_insecure_oidc_bases.is_empty() {
+        return Err(Some(json!({
+            "status": "unauthorized",
+            "updated": false,
+            "message": format!(
+                "Refused to send OIDC bearer token over plaintext HTTP ({}). Add an HTTPS or Tailscale endpoint for this machine.",
+                skipped_insecure_oidc_bases.join(", ")
+            ),
+        })));
+    }
+
+    let payload = json!({
+        "target_version": req.target_version,
+        "release_url": req.release_url,
+        "sha256": req.sha256,
+        "requested_by_client_version": crate::updater::effective_fleet_target_version()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| crate::updater::DAEMON_VERSION.to_string()),
+        "auto_restart": req.auto_restart,
+        "dry_run": req.dry_run,
+        "auto_triggered": req.auto_triggered,
+    });
+    if !candidate_bases.is_empty() {
+        if let Ok(client) =
+            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(60), false)
+        {
+            for base in &candidate_bases {
+                if let Ok(resp) = send_authed_infra_post(
+                    state,
+                    spec,
+                    &client,
+                    base,
+                    "/infra/v1/update",
+                    Some(&payload),
+                )
+                .await
+                {
+                    let status_code = resp.status();
+                    if status_code.is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            let status_str =
+                                val.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                            let updated =
+                                val.get("updated").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if updated
+                                || matches!(
+                                    status_str,
+                                    "up_to_date"
+                                        | "update_available"
+                                        | "updating"
+                                        | "updating_restarting"
+                                        | "restarting"
+                                        | "restart_required"
+                                        | "policy_disabled"
+                                )
+                                || req.dry_run
+                            {
+                                return Ok(json!({
+                                    "ok": true,
+                                    "method": "http_self_update",
+                                    "result": val,
+                                }));
+                            }
+                            http_result = Some(val);
+                        }
+                    } else if matches!(
+                        status_code,
+                        reqwest::StatusCode::NOT_FOUND
+                            | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                            | reqwest::StatusCode::NOT_IMPLEMENTED
+                    ) {
+                        // Older peer `metrodeck-daemon` instances (e.g. v0.2.x / v0.3.0) do not
+                        // mount `/infra/v1/update` yet, but they already serve `/api/v1/system/update/*`.
+                        if let Some(peer_outcome) =
+                            trigger_peer_daemon_system_update(state, spec, &client, base, req).await
+                        {
+                            return Ok(peer_outcome);
+                        }
+                    } else if status_code == reqwest::StatusCode::UNAUTHORIZED
+                        || status_code == reqwest::StatusCode::FORBIDDEN
+                    {
+                        let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+                        let raw_err = body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "Remote machine rejected update request (HTTP {status_code})."
+                                )
+                            });
+                        let hint = if effective_auth == InfraAuthMode::Disabled {
+                            " (This machine's saved auth mode is 'disabled'; reconnect with OIDC or Pairing Token.)"
+                        } else if effective_auth == InfraAuthMode::Oidc
+                            && raw_err.contains("missing Authorization")
+                        {
+                            " (No Google/OIDC ID token was available in this device's local vault — sign in under Settings → Account.)"
+                        } else {
+                            ""
+                        };
+                        http_result = Some(json!({
+                            "status": "unauthorized",
+                            "updated": false,
+                            "message": format!("{raw_err}{hint}"),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    Err(http_result)
+}
+
 /// `POST /api/v1/infras/{id}/update` — Ping a remote Infra or peer `metrodeck-daemon` to self-update
 /// via `/infra/v1/update`, falling back automatically to `/api/v1/system/update/*` for older peer
 /// daemons (`v0.2.x` / `v0.3.0`) and SSH atomic binary push when configured.
@@ -7886,172 +8245,14 @@ async fn execute_trigger_infra_update(
     spec: ManagedInfraSpec,
     req: TriggerInfraUpdateRequest,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-
-    let mut http_result: Option<Value> = None;
-    if !req.prefer_ssh_push {
-        let effective_auth = effective_infra_auth_mode(&spec);
-        let mut raw_candidates: Vec<String> = Vec::new();
-        let mut push_unique = |raw: &str| {
-            let norm = raw.trim().trim_end_matches('/').to_string();
-            if !norm.is_empty() && !raw_candidates.iter().any(|c| c == &norm) {
-                raw_candidates.push(norm);
-            }
-        };
-
-        // 1. Prefer the live peer daemon URL already verified by `peer_federation` (which
-        //    automatically selects the secure Tailscale/HTTPS route for OIDC peers).
-        if let Some(peer) = crate::peer_federation::find_peer_for_target_infra(&state, &spec.id).await
-        {
-            push_unique(&peer.base_url);
+    let http_result: Option<Value> = if !req.prefer_ssh_push {
+        match trigger_infra_http_update_internal(&state, &spec, &req).await {
+            Ok(outcome) => return Ok(Json(outcome)),
+            Err(partial) => partial,
         }
-        // 2. Include active resolved infra base URL, all configured endpoints, and daemon metadata.
-        let resolved_base = resolve_active_infra_base_url(&state, &spec).await;
-        push_unique(&resolved_base);
-        for ep in collect_infra_probe_candidates(&spec) {
-            push_unique(&ep);
-        }
-        if let Some(meta_ep) = spec.metadata.get("daemon_endpoint") {
-            push_unique(meta_ep);
-        }
-        if let Some(meta_eps) = spec.metadata.get("daemon_endpoints") {
-            for ep in meta_eps.split(',') {
-                push_unique(ep);
-            }
-        }
-
-        // For OIDC peers, prefer verified secure transports (HTTPS / Tailscale / loopback) and
-        // skip plaintext LAN HTTP whenever at least one secure endpoint exists so we never
-        // fire an unauthenticated POST to plaintext LAN and overwrite a real auth result.
-        let mut candidate_bases: Vec<String> = Vec::new();
-        let mut skipped_insecure_oidc_bases: Vec<String> = Vec::new();
-        if effective_auth == InfraAuthMode::Oidc {
-            let mut secure_bases = Vec::new();
-            let mut insecure_bases = Vec::new();
-            for base in raw_candidates {
-                if crate::peer_federation::is_secure_oidc_peer_transport(&base).await {
-                    secure_bases.push(base);
-                } else {
-                    insecure_bases.push(base);
-                }
-            }
-            if !secure_bases.is_empty() {
-                candidate_bases = secure_bases;
-            } else {
-                skipped_insecure_oidc_bases = insecure_bases;
-            }
-        } else {
-            candidate_bases = raw_candidates;
-        }
-
-        if candidate_bases.is_empty() && !skipped_insecure_oidc_bases.is_empty() {
-            http_result = Some(json!({
-                "status": "unauthorized",
-                "updated": false,
-                "message": format!(
-                    "Refused to send OIDC bearer token over plaintext HTTP ({}). Add an HTTPS or Tailscale endpoint for this machine.",
-                    skipped_insecure_oidc_bases.join(", ")
-                ),
-            }));
-        }
-
-        let payload = json!({
-            "target_version": req.target_version,
-            "release_url": req.release_url,
-            "sha256": req.sha256,
-            "requested_by_client_version": crate::updater::DAEMON_VERSION,
-            "auto_restart": req.auto_restart,
-            "dry_run": req.dry_run,
-        });
-        if !candidate_bases.is_empty() {
-            if let Ok(client) =
-                crate::net_security::build_lan_http_client(std::time::Duration::from_secs(60), false)
-            {
-                for base in &candidate_bases {
-                    if let Ok(resp) = send_authed_infra_post(
-                        &state,
-                        &spec,
-                        &client,
-                        base,
-                        "/infra/v1/update",
-                        Some(&payload),
-                    )
-                    .await
-                    {
-                        let status_code = resp.status();
-                        if status_code.is_success() {
-                            if let Ok(val) = resp.json::<Value>().await {
-                                let status_str =
-                                    val.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                                let updated =
-                                    val.get("updated").and_then(|v| v.as_bool()).unwrap_or(false);
-                                if updated
-                                    || matches!(
-                                        status_str,
-                                        "up_to_date"
-                                            | "update_available"
-                                            | "updating"
-                                            | "updating_restarting"
-                                            | "restarting"
-                                            | "restart_required"
-                                            | "policy_disabled"
-                                    )
-                                    || req.dry_run
-                                {
-                                    return Ok(Json(json!({
-                                        "ok": true,
-                                        "method": "http_self_update",
-                                        "result": val,
-                                    })));
-                                }
-                                http_result = Some(val);
-                            }
-                        } else if matches!(
-                            status_code,
-                            reqwest::StatusCode::NOT_FOUND
-                                | reqwest::StatusCode::METHOD_NOT_ALLOWED
-                                | reqwest::StatusCode::NOT_IMPLEMENTED
-                        ) {
-                            // Older peer `metrodeck-daemon` instances (e.g. v0.2.x / v0.3.0) do not
-                            // mount `/infra/v1/update` yet, but they already serve `/api/v1/system/update/*`.
-                            if let Some(peer_outcome) =
-                                trigger_peer_daemon_system_update(&state, &spec, &client, base, &req)
-                                    .await
-                            {
-                                return Ok(Json(peer_outcome));
-                            }
-                        } else if status_code == reqwest::StatusCode::UNAUTHORIZED
-                            || status_code == reqwest::StatusCode::FORBIDDEN
-                        {
-                            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
-                            let raw_err = body
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                                .unwrap_or_else(|| {
-                                    format!(
-                                        "Remote machine rejected update request (HTTP {status_code})."
-                                    )
-                                });
-                            let hint = if effective_auth == InfraAuthMode::Disabled {
-                                " (This machine's saved auth mode is 'disabled'; reconnect with OIDC or Pairing Token.)"
-                            } else if effective_auth == InfraAuthMode::Oidc
-                                && raw_err.contains("missing Authorization")
-                            {
-                                " (No Google/OIDC ID token was available in this device's local vault — sign in under Settings → Account.)"
-                            } else {
-                                ""
-                            };
-                            http_result = Some(json!({
-                                "status": "unauthorized",
-                                "updated": false,
-                                "message": format!("{raw_err}{hint}"),
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    } else {
+        None
+    };
 
     // Fallback: SSH atomic binary push when a local compiled `metrodeck-daemon` (preferred, Model A)
     // or legacy `ae-infra` binary + ssh_target are available.
@@ -11907,5 +12108,56 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn should_auto_sync_peer_to_version_syncs_upward_and_respects_opt_out() {
+        let base = PeerAutoSyncCheck {
+            is_local_hosted: false,
+            is_local_dev_binary: false,
+            env_disabled: false,
+            peer_auto_update_enabled: None,
+            peer_allow_client_ping_update: None,
+            peer_version: Some("0.3.10".into()),
+            fleet_target_version: Some("0.3.11".into()),
+        };
+        assert_eq!(
+            should_auto_sync_peer_to_version(&base).as_deref(),
+            Some("0.3.11")
+        );
+
+        // Equal or older target never triggers downgrade.
+        assert!(should_auto_sync_peer_to_version(&PeerAutoSyncCheck {
+            peer_version: Some("0.3.11".into()),
+            ..base.clone()
+        })
+        .is_none());
+        assert!(should_auto_sync_peer_to_version(&PeerAutoSyncCheck {
+            peer_version: Some("0.3.12".into()),
+            ..base.clone()
+        })
+        .is_none());
+
+        // Local hosted, dev builds, env opt-out, and per-host opt-out are respected.
+        assert!(should_auto_sync_peer_to_version(&PeerAutoSyncCheck {
+            is_local_hosted: true,
+            ..base.clone()
+        })
+        .is_none());
+        assert!(should_auto_sync_peer_to_version(&PeerAutoSyncCheck {
+            is_local_dev_binary: true,
+            ..base.clone()
+        })
+        .is_none());
+        assert!(should_auto_sync_peer_to_version(&PeerAutoSyncCheck {
+            peer_auto_update_enabled: Some(false),
+            ..base.clone()
+        })
+        .is_none());
+        assert!(should_auto_sync_peer_to_version(&PeerAutoSyncCheck {
+            peer_allow_client_ping_update: Some(false),
+            ..base
+        })
+        .is_none());
     }
 }
