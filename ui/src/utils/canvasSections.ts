@@ -5,7 +5,7 @@
 
 export interface SectionableNode {
   id: string;
-  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid';
+  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table';
   x: number;
   y: number;
   w: number;

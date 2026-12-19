@@ -398,3 +398,42 @@ test('white-theme diagram SVG and PDF exports use high-contrast non-pale colors'
   assert.ok(svg.includes('rgb(51, 65, 85)'), 'Light export should use deep slate muted text (#334155)');
   assert.ok(!svg.includes('rgb(248, 250, 252)'), 'Light export header/mermaid chrome should not use pale #F8FAFC');
 });
+
+test('diagram PDF and SVG exports render first-class Markdown table nodes cleanly', () => {
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      {
+        id: 'tbl-1',
+        type: 'table',
+        x: 60,
+        y: 80,
+        w: 460,
+        h: 220,
+        text: [
+          '| Component | Owner | SLA |',
+          '| --- | --- | ---: |',
+          '| Gateway | Platform | 99.99% |',
+          '| Queue | Infra | 99.95% |',
+        ].join('\n'),
+        color: 'sky',
+      },
+    ],
+    connectors: [],
+    strokes: [],
+  };
+
+  const pdfBytes = buildBoardPdfBytes(board, { title: 'Table Diagram', theme: 'light' });
+  const pdfText = new TextDecoder('latin1').decode(pdfBytes);
+  assert.ok(pdfText.startsWith('%PDF-1.4'));
+  assert.ok(pdfText.includes('Table * 3x3'), 'PDF should include Table header dimension badge');
+  assert.ok(pdfText.includes('Component'), 'PDF should render table header text');
+  assert.ok(pdfText.includes('Gateway'), 'PDF should render table body cell text');
+  assert.ok(pdfText.includes('99.99%'), 'PDF should render table metric cell text');
+
+  const { svg } = buildBoardSvgMarkup(board, { title: 'Table Diagram', theme: 'light' });
+  assert.ok(svg.includes('Table · 3×3'), 'SVG should include Table header badge');
+  assert.ok(svg.includes('Component'), 'SVG should include table headers');
+  assert.ok(svg.includes('Gateway') && svg.includes('Queue'), 'SVG should include table body cells');
+  assert.ok(svg.includes('<line '), 'SVG should draw crisp internal table grid lines');
+});

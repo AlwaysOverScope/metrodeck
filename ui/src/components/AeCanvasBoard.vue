@@ -2,12 +2,17 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import AeCanvasMermaidBody from '@/components/AeCanvasMermaidBody.vue';
+import AeCanvasTableBody from '@/components/AeCanvasTableBody.vue';
 import { useSettingsStore } from '@/stores/settings';
 import { canvasGridStyle } from '@/utils/canvasGrid';
 import {
   DEFAULT_MERMAID_TEMPLATE,
   detectMermaidDiagramKind,
 } from '@/utils/mermaidRenderer';
+import {
+  DEFAULT_MARKDOWN_TABLE_TEMPLATE,
+  parseEditableTable,
+} from '@/utils/markdownTables';
 import {
   createHistoryStack,
   recordHistoryEdit,
@@ -81,11 +86,12 @@ export type ToolMode =
   | 'connector'
   | 'pen'
   | 'section'
-  | 'mermaid';
+  | 'mermaid'
+  | 'table';
 
 export interface BoardNode {
   id: string;
-  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid';
+  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table';
   x: number;
   y: number;
   w: number;
@@ -349,7 +355,8 @@ function parseBoardJson(raw: string): BoardState {
               n.type === 'shape' ||
               n.type === 'text' ||
               n.type === 'section' ||
-              n.type === 'mermaid'
+              n.type === 'mermaid' ||
+              n.type === 'table'
                 ? n.type
                 : 'sticky',
             x: typeof n.x === 'number' ? n.x : 0,
@@ -1712,7 +1719,8 @@ const showColorSubbar = computed(
     activeTool.value === 'connector' ||
     activeTool.value === 'pen' ||
     activeTool.value === 'section' ||
-    activeTool.value === 'mermaid'
+    activeTool.value === 'mermaid' ||
+    activeTool.value === 'table'
 );
 
 const selectedConnectorDirection = computed<ConnectorDirection | null>(() => {
@@ -1937,14 +1945,14 @@ function onNodeDoubleClick(node: BoardNode, e: MouseEvent) {
   e.stopPropagation();
   if (activeTool.value !== 'select') return;
   selectSingleNode(node.id);
-  focusNodeEditor(node.id, node.type !== 'mermaid');
+  focusNodeEditor(node.id, node.type !== 'mermaid' && node.type !== 'table');
 }
 
 function editSelectedItem() {
   if (selectedNodeIds.value.size === 1) {
     const id = Array.from(selectedNodeIds.value)[0];
     const n = nodeById(id);
-    if (n) focusNodeEditor(id, n.type !== 'mermaid');
+    if (n) focusNodeEditor(id, n.type !== 'mermaid' && n.type !== 'table');
     return;
   }
   if (selectedConnectorIds.value.size === 1) {
@@ -1974,6 +1982,7 @@ function createNodeAt(
     text: { w: 240, h: 48, text: 'Heading', color: 'slate' },
     section: { w: 420, h: 280, text: 'Section', color: activeColor.value },
     mermaid: { w: 380, h: 240, text: DEFAULT_MERMAID_TEMPLATE, color: activeColor.value },
+    table: { w: 460, h: 220, text: DEFAULT_MARKDOWN_TABLE_TEMPLATE, color: activeColor.value },
   };
   const cfg = defaults[type];
   const node: BoardNode = {
@@ -2138,6 +2147,13 @@ function onStagePointerDown(e: PointerEvent) {
     return;
   }
 
+  if (activeTool.value === 'table') {
+    e.preventDefault();
+    createNodeAt('table', world.x, world.y, true);
+    activeTool.value = 'select';
+    return;
+  }
+
   if (activeTool.value === 'shape' || activeTool.value === 'section') {
     e.preventDefault();
     const node = createNodeAt(activeTool.value, world.x, world.y, false, undefined, true);
@@ -2274,6 +2290,7 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     activeTool.value === 'sticky' ||
     activeTool.value === 'text' ||
     activeTool.value === 'mermaid' ||
+    activeTool.value === 'table' ||
     activeTool.value === 'shape' ||
     activeTool.value === 'section'
   ) {
@@ -2370,6 +2387,7 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     !e.shiftKey &&
     wasAlreadySoleSelected &&
     node.type !== 'mermaid' &&
+    node.type !== 'table' &&
     node.type !== 'section'
       ? node.id
       : null;
@@ -2592,8 +2610,26 @@ function onStagePointerMove(e: PointerEvent) {
     const dx = world.x - interaction.startWorldX;
     const dy = world.y - interaction.startWorldY;
     const orig = interaction.resizeOrig;
-    const minW = n.type === 'mermaid' ? 220 : n.type === 'section' ? 180 : n.type === 'text' ? 80 : 90;
-    const minH = n.type === 'mermaid' ? 140 : n.type === 'section' ? 120 : n.type === 'text' ? 32 : 56;
+    const minW =
+      n.type === 'table'
+        ? 260
+        : n.type === 'mermaid'
+          ? 220
+          : n.type === 'section'
+            ? 180
+            : n.type === 'text'
+              ? 80
+              : 90;
+    const minH =
+      n.type === 'table'
+        ? 140
+        : n.type === 'mermaid'
+          ? 140
+          : n.type === 'section'
+            ? 120
+            : n.type === 'text'
+              ? 32
+              : 56;
     let nextX = orig.x;
     let nextY = orig.y;
     let nextW = orig.w;
@@ -2811,7 +2847,7 @@ function onWheel(e: WheelEvent) {
   if (!isZoom) {
     const target = e.target as HTMLElement | null;
     const scrollable = target?.closest(
-      '.sticky-textarea, .mermaid-node-textarea, .sticky-text, .board-context-menu'
+      '.sticky-textarea, .mermaid-node-textarea, .canvas-table-editor-scroll, .canvas-table-raw, .sticky-text, .board-context-menu'
     ) as HTMLElement | null;
     if (scrollable && scrollable.scrollHeight > scrollable.clientHeight + 2) {
       const canScrollDown =
@@ -3547,11 +3583,24 @@ function strokePathD(points: Array<[number, number]>): string {
   return d;
 }
 
+function tableMetaLabel(raw: string): string {
+  const parsed = parseEditableTable(raw || DEFAULT_MARKDOWN_TABLE_TEMPLATE);
+  return `${parsed.headers.length}×${parsed.rows.length + 1}`;
+}
+
+function onTableNodeCodeUpdate(node: BoardNode, nextCode: string) {
+  node.text = nextCode;
+  scheduleTextEmit();
+}
+
 // ---- Selection-to-Session SDD Spec Formatter ----
 function labelForNode(n: BoardNode): string {
   if (n.type === 'mermaid') {
     const kind = detectMermaidDiagramKind(n.text);
     return `Mermaid (${kind})`;
+  }
+  if (n.type === 'table') {
+    return `Table (${tableMetaLabel(n.text)})`;
   }
   const clean = n.text.replace(/\s+/g, ' ').trim();
   if (clean) return clean;
@@ -3568,6 +3617,9 @@ function formatNodeLine(n: BoardNode): string {
   if (n.type === 'shape') return `- [Shape · ${n.shape ?? 'rect'}] ${indented}`;
   if (n.type === 'mermaid') {
     return `- [Mermaid · ${detectMermaidDiagramKind(n.text)}]\n  \`\`\`mermaid\n  ${indented}\n  \`\`\``;
+  }
+  if (n.type === 'table') {
+    return `- [Table · ${tableMetaLabel(n.text)}]\n  ${indented}`;
   }
   if (n.type === 'text') return `- ${indented}`;
   return `- [Section] ${indented}`;
@@ -3852,6 +3904,7 @@ function onKeyDown(e: KeyboardEvent) {
   } else if (k === 'p') activeTool.value = 'pen';
   else if (k === 'f') activeTool.value = 'section';
   else if (k === 'm') activeTool.value = 'mermaid';
+  else if (k === 'b') activeTool.value = 'table';
   else if (k === '0') fitToView();
   else if (k === 'g') settings.toggleCanvasGrid();
   else if (k === ']' && selectedNodeIds.value.size > 0) bringSelectedToFront();
@@ -3963,7 +4016,7 @@ const stageCursorClass = computed(() => {
     return 'cursor-crosshair';
   }
   if (activeTool.value === 'text') return 'cursor-text';
-  if (activeTool.value === 'sticky' || activeTool.value === 'mermaid') return 'cursor-copy';
+  if (activeTool.value === 'sticky' || activeTool.value === 'mermaid' || activeTool.value === 'table') return 'cursor-copy';
   return 'cursor-default';
 });
 
@@ -4489,6 +4542,48 @@ const uid = Math.random().toString(36).slice(2, 7);
           </div>
         </div>
 
+        <!-- Markdown Table Card Node -->
+        <div
+          v-else-if="node.type === 'table'"
+          class="table-node-card"
+          data-testid="canvas-table-node"
+          :style="{ '--mmd-accent': COLOR_MAP[node.color].dot }"
+        >
+          <div class="mermaid-node-header">
+            <span class="mermaid-node-title">
+              <span class="mermaid-node-dot" :style="{ background: COLOR_MAP[node.color].dot }" />
+              <span class="mono">Table · {{ tableMetaLabel(node.text) }}</span>
+            </span>
+            <button
+              type="button"
+              class="mermaid-node-toggle"
+              data-testid="canvas-table-edit-toggle"
+              :title="editingNodeId === node.id ? 'Finish editing table' : 'Edit Markdown table'"
+              @pointerdown.stop
+              @mousedown.prevent.stop
+              @dblclick.stop
+              @click.stop="
+                if (editingNodeId === node.id) {
+                  finishInlineNodeEdit();
+                } else {
+                  selectSingleNode(node.id);
+                  focusNodeEditor(node.id, false);
+                }
+              "
+            >
+              {{ editingNodeId === node.id ? 'Done' : 'Edit' }}
+            </button>
+          </div>
+          <div class="table-node-body">
+            <AeCanvasTableBody
+              :code="node.text"
+              :editing="editingNodeId === node.id"
+              @update:code="(val) => onTableNodeCodeUpdate(node, val)"
+              @exit-edit="finishInlineNodeEdit"
+            />
+          </div>
+        </div>
+
         <!-- Connector Anchor Hotspots on Regular Node -->
         <template v-if="showHotspotsForNode(node.id)">
           <span
@@ -4703,7 +4798,9 @@ const uid = Math.random().toString(36).slice(2, 7);
                   ? 'Text'
                   : dockDrag.type === 'section'
                     ? 'Section'
-                    : 'Mermaid Diagram'
+                    : dockDrag.type === 'table'
+                      ? 'Markdown Table'
+                      : 'Mermaid Diagram'
           }}
         </span>
       </div>
@@ -5433,6 +5530,22 @@ const uid = Math.random().toString(36).slice(2, 7);
         </svg>
         <span class="dock-kbd mono">M</span>
       </button>
+
+      <button
+        type="button"
+        class="dock-tool dock-tool--draggable"
+        data-testid="dock-tool-table"
+        :class="{ 'dock-tool--active': activeTool === 'table' }"
+        title="Markdown Table (B)"
+        @pointerdown="onDockToolPointerDown('table', $event)"
+        @click="onDockToolClick('table')"
+      >
+        <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+          <rect x="2.4" y="3.2" width="13.2" height="11.6" rx="1.8" stroke="currentColor" stroke-width="1.35" />
+          <path d="M2.4 7.1h13.2M2.4 10.9h13.2M7.2 7.1v7.7M11.6 7.1v7.7" stroke="currentColor" stroke-width="1.3" />
+        </svg>
+        <span class="dock-kbd mono">B</span>
+      </button>
     </div>
 
     <!-- FigJam-Style Context-Sensitive Right-Click Menu -->
@@ -5894,6 +6007,21 @@ const uid = Math.random().toString(36).slice(2, 7);
             </svg>
             <span class="ctx-label">Add Mermaid diagram here</span>
             <span class="ctx-kbd mono">M</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            data-testid="board-ctx-add-table"
+            @click="onCtxAddNode('table')"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="2.8" width="12" height="10.4" rx="1.6" stroke="currentColor" stroke-width="1.3" />
+              <path d="M2 6.3h12M2 9.7h12M6.4 6.3v6.9M10.4 6.3v6.9" stroke="currentColor" stroke-width="1.25" />
+            </svg>
+            <span class="ctx-label">Add table here</span>
+            <span class="ctx-kbd mono">B</span>
           </button>
 
           <div class="ctx-sep" role="separator" />
@@ -6427,7 +6555,8 @@ const uid = Math.random().toString(36).slice(2, 7);
 }
 
 /* Mermaid Diagram Card Node */
-.mermaid-node-card {
+.mermaid-node-card,
+.table-node-card {
   width: 100%;
   height: 100%;
   display: flex;
@@ -6440,8 +6569,17 @@ const uid = Math.random().toString(36).slice(2, 7);
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
-.board-node--selected .mermaid-node-card {
+.board-node--selected .mermaid-node-card,
+.board-node--selected .table-node-card {
   border-color: var(--ae-accent-primary);
+}
+
+.table-node-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
 .mermaid-node-header {
