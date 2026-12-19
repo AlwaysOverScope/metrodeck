@@ -2122,7 +2122,8 @@ async function recoverDegradedSession() {
         method: 'POST',
         body: JSON.stringify({ force: true }),
       },
-      true
+      true,
+      60_000
     );
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -5593,6 +5594,10 @@ function apiBaseAndHeaders(json = false): { base: string; headers: Record<string
   if (json) headers['Content-Type'] = 'application/json';
   if (settings.authToken && isSafeBearerEndpoint(base)) {
     headers.Authorization = `Bearer ${settings.authToken}`;
+  }
+  const loopbackToken = app.loopbackTokenForUrl(base);
+  if (loopbackToken) {
+    headers['X-MetroDeck-Loopback-Token'] = loopbackToken;
   }
   return { base, headers };
 }

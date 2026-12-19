@@ -589,6 +589,8 @@ async function resolveWsTargetForAgent(
     const base = settings.serverUrl.replace(/\/+$/, '');
     const headers: Record<string, string> = {};
     if (activeToken && isSafeBearerEndpoint(base)) headers.Authorization = `Bearer ${activeToken}`;
+    const loopbackToken = app.loopbackTokenForUrl(base);
+    if (loopbackToken) headers['X-MetroDeck-Loopback-Token'] = loopbackToken;
     const resp = await fetch(`${base}/api/v1/agents/${encodeURIComponent(agentId)}/tmux/ensure`, {
       method: 'POST',
       headers,
@@ -1430,6 +1432,8 @@ async function rebuildFromTranscript() {
     const tok = target.authToken || settings.authToken;
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (tok) headers.Authorization = `Bearer ${tok}`;
+    const loopbackToken = app.loopbackTokenForUrl(base);
+    if (loopbackToken) headers['X-MetroDeck-Loopback-Token'] = loopbackToken;
     await fetch(
       `${base}/api/v1/agents/${encodeURIComponent(props.agentId)}/tmux/recover`,
       {

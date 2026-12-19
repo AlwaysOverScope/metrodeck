@@ -308,6 +308,43 @@ test('reconcileFederatedPeerAgents retains offline/wake peer sessions without re
     wakeReconciled.map((a) => a.entity_id),
     ['local-1', 'peer-homelab-1', 'peer-healthy-old']
   );
+
+  // While a remote peer is restarting for an auto-update (`metadata.update_state === 'updating'`),
+  // retain its sessions even if its stored health still says 'healthy'
+  const updatingReconciled = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras: [
+      { id: 'homelab', health: 'healthy', metadata: { update_state: 'updating' } },
+      { id: 'macbook', health: 'healthy' },
+    ],
+    explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
+    explicitlyDeletedProjectIds: new Set(['p-deleted']),
+    inWakeGraceWindow: false,
+    inBootGraceWindow: false,
+  });
+  assert.deepEqual(
+    updatingReconciled.map((a) => a.entity_id),
+    ['local-1', 'peer-homelab-1']
+  );
+
+  // Within the initial boot grace window, retain cached peer sessions while cold peer discovery runs
+  const bootReconciled = reconcileFederatedPeerAgents({
+    incoming,
+    existing,
+    managedInfras: [
+      { id: 'homelab', health: 'healthy' },
+      { id: 'macbook', health: 'healthy' },
+    ],
+    explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
+    explicitlyDeletedProjectIds: new Set(['p-deleted']),
+    inWakeGraceWindow: false,
+    inBootGraceWindow: true,
+  });
+  assert.deepEqual(
+    bootReconciled.map((a) => a.entity_id),
+    ['local-1', 'peer-homelab-1', 'peer-healthy-old']
+  );
 });
 
 test('mergeLwwEntitiesWithTombstones merges multi-device projects/tasks and honors deletions', () => {

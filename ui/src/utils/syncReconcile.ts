@@ -5,6 +5,7 @@ export const LIVE_PROMPT_STATUS_GRACE_MS = 6_000;
 export const DISMISSED_QUEUE_ITEM_TTL_MS = 12_000;
 export const OUTBOX_INFLIGHT_STABILITY_MS = 1_200;
 export const FEDERATED_PEER_WAKE_GRACE_MS = 15_000;
+export const FEDERATED_PEER_BOOT_GRACE_MS = 30_000;
 
 export interface ApprovalStatusLike {
   id: string;
@@ -362,13 +363,15 @@ export interface PeerAgentLike {
 export interface PeerInfraHealthLike {
   id: string;
   health?: string | null;
+  metadata?: Record<string, string> | null;
 }
 
 /**
  * Retains cached federated peer sessions when `GET /api/v1/agents` omits ALL sessions for a
- * remote `infra_id` whose health is `offline`/`unknown` (or during the 15s foreground-wake grace
- * window), as long as no explicit `agent.shutdown` or `project.deleted` event removed them.
- * Keeps `selectedKey` sticky and prevents overwriting IndexedDB during brief Tailscale/Wi-Fi wakes.
+ * remote `infra_id` whose health is `offline`/`unknown`, whose `metadata.update_state` is
+ * `'updating'`, or during the wake/boot grace windows — as long as no explicit `agent.shutdown`
+ * or `project.deleted` event removed them.
+ * Keeps `selectedKey` sticky and prevents overwriting IndexedDB during brief restarts or wakes.
  */
 export function reconcileFederatedPeerAgents<T extends PeerAgentLike>(opts: {
   incoming: readonly T[];
@@ -378,6 +381,7 @@ export function reconcileFederatedPeerAgents<T extends PeerAgentLike>(opts: {
   explicitlyRemovedAgentIds?: ReadonlySet<string>;
   explicitlyDeletedProjectIds?: ReadonlySet<string>;
   inWakeGraceWindow?: boolean;
+  inBootGraceWindow?: boolean;
 }): T[] {
   const incomingIds = new Set(opts.incoming.map((a) => a.entity_id));
   const incomingInfraIds = new Set(
@@ -386,8 +390,13 @@ export function reconcileFederatedPeerAgents<T extends PeerAgentLike>(opts: {
       .filter((id): id is string => Boolean(id))
   );
   const healthByInfra = new Map<string, string>();
+  const updatingInfraIds = new Set<string>();
   for (const inf of opts.managedInfras) {
-    if (inf.id) healthByInfra.set(inf.id, inf.health ?? 'unknown');
+    if (!inf.id) continue;
+    healthByInfra.set(inf.id, inf.health ?? 'unknown');
+    if (inf.metadata?.update_state === 'updating') {
+      updatingInfraIds.add(inf.id);
+    }
   }
   const selfId = opts.selfMachineInfraId?.trim() || null;
 
@@ -401,7 +410,8 @@ export function reconcileFederatedPeerAgents<T extends PeerAgentLike>(opts: {
     if (incomingInfraIds.has(peerId)) continue;
     const health = healthByInfra.get(peerId) ?? 'unknown';
     const peerUnavailable = health === 'offline' || health === 'unknown';
-    if (peerUnavailable || opts.inWakeGraceWindow) {
+    const peerUpdating = updatingInfraIds.has(peerId);
+    if (peerUnavailable || peerUpdating || opts.inWakeGraceWindow || opts.inBootGraceWindow) {
       retained.push(prev);
     }
   }

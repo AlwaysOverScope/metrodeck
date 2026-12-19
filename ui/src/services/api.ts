@@ -217,16 +217,19 @@ export class AeApiClient {
       timeoutMs
     );
     if (resp.status === 401) {
+      const prevLoopback = this.getConfig().loopbackToken?.trim() || null;
       const refresher = this.getConfig().onUnauthorized;
       if (refresher) {
         const freshToken = await refresher().catch(() => null);
-        if (freshToken && freshToken.trim()) {
+        const nextLoopback = this.getConfig().loopbackToken?.trim() || null;
+        const loopbackRefreshed = Boolean(nextLoopback && nextLoopback !== prevLoopback);
+        if ((freshToken && freshToken.trim()) || loopbackRefreshed) {
           resp = await this.fetchWithTimeout(
             url,
             {
               ...init,
               headers: {
-                ...this.headers(freshToken),
+                ...this.headers(freshToken || undefined),
                 ...(init?.headers ?? {}),
               },
             },
