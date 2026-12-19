@@ -3773,7 +3773,7 @@ def test_40_canvas_api_flow_diagram_and_mcp(page: Page, h: FlowHarness) -> None:
     expect(flow_node).to_be_visible(timeout=5_000)
     preview_svg = flow_node.get_by_test_id("apiflow-preview").locator("svg").first
     expect(preview_svg).to_be_visible(timeout=5_000)
-    svg_text = preview_svg.inner_text()
+    svg_text = preview_svg.text_content() or ""
     assert "Web Client" in svg_text and "API Gateway" in svg_text and "Ledger DB" in svg_text
     assert "/v1/charge" in svg_text and "CaptureFunds" in svg_text and "INSERT ledger" in svg_text
 
