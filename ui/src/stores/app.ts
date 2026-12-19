@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import {
+  FEDERATED_PEER_BOOT_GRACE_MS,
   FEDERATED_PEER_WAKE_GRACE_MS,
   filterDismissedQueueItems,
   mergeApprovalUpsert,
@@ -480,6 +481,12 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function refreshOidcAuthToken(): Promise<string | null> {
+    if (isAndroidNativeApp() && isTauriRuntime() && isLocalhostUrl(settings.serverUrl)) {
+      const st = await withTimeout(ensureEmbeddedCore().catch(() => null), 4_000, null);
+      if (st?.running && st.url) {
+        recordEmbeddedCoreStatus(st);
+      }
+    }
     const hasDeviceSess = Boolean(loadDeviceSessionWithSiblings(settings.serverUrl));
     if (!hasDeviceSess && !cloudSession.value?.refreshToken) return null;
     if (!inflightOidcRefresh) {
@@ -1533,6 +1540,7 @@ export const useAppStore = defineStore('app', () => {
   const deliveredNotificationIds = new Set<string>();
   const explicitlyRemovedAgentIds = new Set<string>();
   const explicitlyDeletedProjectIds = new Set<string>();
+  const appBootStartedAt = Date.now();
   let lastForegroundResumeAt = 0;
   let lastFullRefreshCompletedAt = 0;
   let watchersArmed = false;
@@ -1986,10 +1994,43 @@ export const useAppStore = defineStore('app', () => {
           'infra_id' in ev.payload &&
           'health' in ev.payload
         ) {
-          const p = ev.payload as { infra_id: string; name?: string; health: ManagedInfraSpec['health'] };
+          const p = ev.payload as {
+            infra_id: string;
+            name?: string;
+            health: ManagedInfraSpec['health'];
+            version?: string | null;
+            peer_reconnected?: boolean;
+          };
           const inf = managedInfras.value.find((m) => m.id === p.infra_id);
+          const wasNotHealthy = Boolean(inf && inf.health !== 'healthy');
+          const nextVer = typeof p.version === 'string' && p.version.trim() ? p.version.trim() : null;
+          const versionChanged = Boolean(inf && nextVer && inf.version !== nextVer);
           if (inf && !isInfraReachableLocally(inf)) {
             inf.health = p.health;
+            if (nextVer) {
+              inf.version = nextVer;
+            }
+            if (p.health === 'healthy' && inf.metadata?.update_state === 'updating') {
+              const nextMeta = { ...inf.metadata };
+              delete nextMeta.update_state;
+              delete nextMeta.update_started_at;
+              inf.metadata = nextMeta;
+            }
+          }
+          if (p.health === 'healthy' && (wasNotHealthy || p.peer_reconnected || versionChanged)) {
+            scheduleRefresh();
+          }
+        }
+        if (
+          ev.event_type === 'infra.auto_update_triggered' &&
+          ev.payload &&
+          typeof ev.payload === 'object' &&
+          'infra_id' in ev.payload
+        ) {
+          const p = ev.payload as { infra_id: string };
+          const inf = managedInfras.value.find((m) => m.id === p.infra_id);
+          if (inf && !isInfraReachableLocally(inf)) {
+            inf.metadata = { ...(inf.metadata ?? {}), update_state: 'updating' };
           }
         }
         if (
@@ -3327,9 +3368,16 @@ export const useAppStore = defineStore('app', () => {
               }
             }
           }
-          managedInfras.value = managedInfraList.map((inf) =>
-            isInfraReachableLocally(inf) ? { ...inf, health: 'healthy' } : inf
-          );
+          const resolvedMap = managedInfraRes.resolved_endpoints ?? {};
+          managedInfras.value = managedInfraList.map((inf) => {
+            if (isInfraReachableLocally(inf)) {
+              return { ...inf, health: 'healthy' };
+            }
+            if (resolvedMap[inf.id]?.online === false) {
+              return { ...inf, health: 'offline' };
+            }
+            return inf;
+          });
         }
 
         if (ovSettled.status === 'fulfilled') {
@@ -3372,6 +3420,7 @@ export const useAppStore = defineStore('app', () => {
         if (agentSettled.status === 'fulfilled') {
           const inWakeGraceWindow =
             lastForegroundResumeAt > 0 && nowMs - lastForegroundResumeAt < FEDERATED_PEER_WAKE_GRACE_MS;
+          const inBootGraceWindow = nowMs - appBootStartedAt < FEDERATED_PEER_BOOT_GRACE_MS;
           const withPeerGrace = reconcileFederatedPeerAgents({
             incoming: agentSettled.value,
             existing: agents.value,
@@ -3380,6 +3429,7 @@ export const useAppStore = defineStore('app', () => {
             explicitlyRemovedAgentIds,
             explicitlyDeletedProjectIds,
             inWakeGraceWindow,
+            inBootGraceWindow,
           });
           agents.value = preserveLivePromptOnAgents(
             withPeerGrace,

@@ -1,5 +1,14 @@
 # Changelog
 
+## [v0.3.14] - 2026-12-19
+
+### Fixes
+
+- **android, embedded-core, cors**: Fixed a critical `v0.3.13` CORS regression in `embedded_core::build_embedded_router` where the hardcoded 5-header allowlist rejected `X-MetroDeck-Client-Version` on every mobile API request (causing sessions, Homelab, and session creation to fail on Android); switched to `AllowHeaders::mirror_request()` (matching the strict origin-locked desktop server) and added loopback-token self-heal retry in `AeApiClient`.
+- **android, embedded-core, auth**: Fixed `embedded_core::probe_first_healthy_peer_url` early-exiting on plaintext RFC1918 LAN endpoints ahead of bearer-safe Tailscale/HTTPS routes when a peer requires OIDC auth (which caused `proxy_peer_json` to strip `Authorization` and fail with `401`), prioritized `daemon_endpoints` (`:8420`) over legacy `:8430` endpoints, and forwarded `X-MetroDeck-Client-Version` from mobile embedded core.
+- **federation, versions, ui**: Fixed remote machine versions staying permanently stale (e.g. showing `v0.3.11` while `/health` reported `v0.3.13`) by persisting live `/health` versions into `managed_infras`, overlaying live `PEER_CACHE` health and versions in `GET /api/v1/infras` (both desktop and Android embedded core), and updating `managedInfras` live on `infra.health_changed` SSE events.
+- **federation, updates, ui**: Prevented remote Homelab sessions from disappearing during automatic peer update restarts by marking `update_state = "updating"` on `maybe_schedule_peer_fleet_auto_update`, tightening first-failure peer probe backoff from 25s to 4s (3s while updating), scheduling an automatic post-restart re-probe that emits `infra.health_changed` (`peer_reconnected: true`), and retaining cached federated sessions during `updating` and initial 30s boot grace windows.
+
 ## [v0.3.13] - 2026-12-19
 
 ### Features

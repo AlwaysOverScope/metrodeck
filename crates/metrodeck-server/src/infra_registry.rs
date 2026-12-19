@@ -3223,13 +3223,27 @@ pub async fn infra_v1_update(
 // -----------------------------------------------------------------------------
 
 pub async fn api_list_infras(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let infras = state
+    let mut infras = state
         .store
         .list_managed_infras()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))))?;
     let local_cfg = get_local_infra_config(&state);
     let mut resolved_endpoints = serde_json::Map::new();
-    for inf in &infras {
+    for inf in &mut infras {
+        if !is_self_machine_infra(&state, inf) {
+            let (live_online, live_version) =
+                crate::peer_federation::live_peer_cache_snapshot(&inf.id);
+            if let Some(ver) = live_version {
+                inf.version = Some(ver);
+            }
+            if let Some(online) = live_online {
+                inf.health = if online {
+                    HealthState::Healthy
+                } else {
+                    HealthState::Offline
+                };
+            }
+        }
         if let Some(url) = get_resolved_infra_endpoint(&inf.id) {
             let kind = classify_endpoint_transport(&url);
             resolved_endpoints.insert(
@@ -7989,6 +8003,7 @@ pub(crate) fn maybe_schedule_peer_fleet_auto_update(
                 "Fleet peer auto-update request succeeded"
             );
             if matches!(status, "updating" | "updating_restarting" | "restarting") {
+                set_infra_update_metadata(&bg_state, &bg_spec.id, Some("updating"));
                 let _ = bg_state.store.append_event(
                     "infra.auto_update_triggered",
                     Some(bg_spec.id.clone()),
@@ -8001,6 +8016,20 @@ pub(crate) fn maybe_schedule_peer_fleet_auto_update(
                         "status": status,
                     }),
                 );
+                // Re-probe the peer shortly after its restart so its new version and sessions
+                // immediately propagate to SQLite and emit `infra.health_changed` over SSE.
+                let reprobe_state = bg_state.clone();
+                let reprobe_id = bg_spec.id.clone();
+                tokio::spawn(async move {
+                    for delay_secs in [8u64, 10u64] {
+                        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                        crate::peer_federation::invalidate_peer_cache_for_infra(&reprobe_id);
+                        let peers = crate::peer_federation::discover_peer_daemons(&reprobe_state).await;
+                        if peers.iter().any(|p| p.infra_id == reprobe_id) {
+                            break;
+                        }
+                    }
+                });
             }
         }
     });
