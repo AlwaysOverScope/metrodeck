@@ -878,12 +878,19 @@ class InteractiveMarkdownTableWidget extends WidgetType {
   ) {
     const stateObj =
       ((wrap as unknown as Record<string, unknown>).__aeTableState as
-        | { activeRow: number; activeCol: number; sortDir: 'asc' | 'desc'; lastRaw: string }
+        | {
+            activeRow: number;
+            activeCol: number;
+            sortDir: 'asc' | 'desc';
+            lastRaw: string;
+            isRerendering?: boolean;
+          }
         | undefined) ?? {
         activeRow: this.initialCell?.row ?? 0,
         activeCol: this.initialCell?.col ?? 0,
         sortDir: 'asc' as const,
         lastRaw: '',
+        isRerendering: false,
       };
     (wrap as unknown as Record<string, unknown>).__aeTableState = stateObj;
 
@@ -902,9 +909,10 @@ class InteractiveMarkdownTableWidget extends WidgetType {
     // If user is actively typing inside one of our textareas and raw matches what we just wrote,
     // keep the DOM untouched so caret position & selection stay 100% undisturbed.
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const hadFocusInsideWrap = Boolean(activeEl && wrap.contains(activeEl));
     if (
       activeEl instanceof HTMLTextAreaElement &&
-      wrap.contains(activeEl) &&
+      hadFocusInsideWrap &&
       !focusTarget &&
       stateObj.lastRaw === this.raw
     ) {
@@ -912,7 +920,9 @@ class InteractiveMarkdownTableWidget extends WidgetType {
     }
     stateObj.lastRaw = this.raw;
 
-    wrap.innerHTML = '';
+    stateObj.isRerendering = true;
+    try {
+      wrap.innerHTML = '';
 
     const focusCellInDom = (r: number, c: number) => {
       const clampedR = Math.max(-1, Math.min(rowCount - 1, r));
@@ -940,7 +950,6 @@ class InteractiveMarkdownTableWidget extends WidgetType {
       const next = fn(getLatestTable());
       stateObj.lastRaw = ''; // force structural DOM refresh
       this.commitTable(view, next, nextFocus);
-      requestAnimationFrame(() => focusCellInDom(nextFocus.row, nextFocus.col));
     };
 
     // ---- Top Toolbar ----
@@ -1360,8 +1369,17 @@ class InteractiveMarkdownTableWidget extends WidgetType {
     };
     wrap.appendChild(footBtn);
 
-    if (focusTarget) {
-      requestAnimationFrame(() => focusCellInDom(focusTarget.row, focusTarget.col));
+    if (focusTarget || hadFocusInsideWrap) {
+      const targetRow = focusTarget ? focusTarget.row : stateObj.activeRow;
+      const targetCol = focusTarget ? focusTarget.col : stateObj.activeCol;
+      if (wrap.isConnected) {
+        focusCellInDom(targetRow, targetCol);
+      } else {
+        requestAnimationFrame(() => focusCellInDom(targetRow, targetCol));
+      }
+    }
+    } finally {
+      stateObj.isRerendering = false;
     }
   }
 
@@ -1373,10 +1391,18 @@ class InteractiveMarkdownTableWidget extends WidgetType {
 
     // Close visual table editor when focus leaves to outside both the widget and CM6 editor
     wrap.addEventListener('focusout', (ev) => {
+      const st = (wrap as unknown as Record<string, unknown>).__aeTableState as
+        | { isRerendering?: boolean }
+        | undefined;
+      if (st?.isRerendering) return;
       const next = ev.relatedTarget as HTMLElement | null;
       if (next && wrap.contains(next)) return;
       if (next && view.dom.contains(next)) return;
       requestAnimationFrame(() => {
+        const curSt = (wrap as unknown as Record<string, unknown>).__aeTableState as
+          | { isRerendering?: boolean }
+          | undefined;
+        if (curSt?.isRerendering) return;
         const active = document.activeElement as HTMLElement | null;
         if (active && (wrap.contains(active) || view.dom.contains(active))) return;
         view.dispatch({
