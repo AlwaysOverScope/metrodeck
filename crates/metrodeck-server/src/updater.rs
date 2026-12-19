@@ -2943,6 +2943,24 @@ pub async fn api_system_version(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+/// Return the active update job phase (`checking`, `downloading`, `pulling`, `building`,
+/// `installing`, `restarting`) when this daemon is currently executing an update, or `None`
+/// when idle/completed/failed. Exposed in `/infra/v1/info` so peer machine lists show `Updating`.
+pub(crate) fn current_update_job_state() -> Option<String> {
+    let state = runtime_state()
+        .lock()
+        .ok()
+        .map(|g| g.job.state.trim().to_ascii_lowercase())?;
+    if matches!(
+        state.as_str(),
+        "checking" | "downloading" | "pulling" | "building" | "installing" | "restarting" | "updating"
+    ) {
+        Some(state)
+    } else {
+        None
+    }
+}
+
 /// `GET /api/v1/system/update/status`
 pub async fn api_update_status(State(state): State<AppState>) -> Json<Value> {
     let cfg = load_update_config(&state);
