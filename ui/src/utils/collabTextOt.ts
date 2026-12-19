@@ -394,12 +394,11 @@ export class CollabDraftOtSession {
 
   /**
    * Align local text when switching sessions or loading from local cache while disconnected.
+   * Never assumes the server already holds `text` when `serverVersion === 0` (`syncedText` only
+   * advances from authoritative `hydrateFromSnapshot`, `handleAck`, or `handleRemoteBroadcast`).
    */
   syncLocalOnly(text: string): void {
     this.localText = text;
-    if (!this.inFlight && this.pendingOps.length === 0 && this.serverVersion === 0) {
-      this.syncedText = text;
-    }
   }
 
   /**
@@ -435,21 +434,10 @@ export class CollabDraftOtSession {
     }
     this.localText = nextLocalText;
 
-    // Graceful fallback ONLY when talking to an older pre-OT daemon that never emits `draft_ack`.
-    // Once the server has emitted any `draft_ack` (modern OT hub over ordered TCP WebSocket),
-    // never fabricate a local version bump or retransmit with a new client_op_id — doing so while
-    // the original op is still on the wire causes the server to OT-merge both copies and double text.
-    if (
-      !this.hasReceivedServerAck &&
-      this.inFlight &&
-      nowMs - this.inFlightSentAt > LEGACY_ACK_TIMEOUT_MS
-    ) {
-      this.syncedText = applyTextOp(this.syncedText, this.inFlight);
-      this.serverVersion += 1;
-      this.inFlight = null;
-      this.inFlightSentAt = 0;
-    }
-
+    // Never fabricate a local version bump inside `applyLocalEdit`: if a connection's very first
+    // `draft_ack` takes >350ms, sending a second op at a fabricated version while op 1 is still
+    // in flight causes the server to OT-merge both copies and jumble words. Legacy pre-OT daemons
+    // are handled exclusively by the explicit `flushUnackedTimeout` fallback timer.
     if (!this.inFlight) {
       // Compute clean op from syncedText -> localText so any buffered pending ops coalesce
       const opToSend = computeTextOp(

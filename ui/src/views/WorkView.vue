@@ -6233,7 +6233,7 @@ async function loadDraftIntoComposer(nextKey: string | null) {
   suppressDraftWatch = true;
   promptText.value = syncDraft ?? '';
   suppressDraftWatch = false;
-  getCollabOtSession(nextKey, promptText.value).syncLocalOnly(promptText.value);
+  getCollabOtSession(nextKey, '').syncLocalOnly(promptText.value);
   setDraftPreview(nextKey, syncDraft ?? '');
   void nextTick(() => autoResizeComposer());
 
@@ -6251,7 +6251,7 @@ async function loadDraftIntoComposer(nextKey: string | null) {
       suppressDraftWatch = true;
       promptText.value = loaded;
       suppressDraftWatch = false;
-      getCollabOtSession(nextKey, loaded).syncLocalOnly(loaded);
+      getCollabOtSession(nextKey, '').syncLocalOnly(loaded);
       void nextTick(() => autoResizeComposer());
     } else if (!Object.prototype.hasOwnProperty.call(draftCache, nextKey)) {
       draftCache[nextKey] = promptText.value;
@@ -6612,6 +6612,64 @@ function persistMergedCollabDraft(sessionKey: string, text: string) {
   void durableStorage.saveDraft(`work:${sessionKey}`, text);
 }
 
+function applyComposerTextPreservingCaret(opts: {
+  sessionKey: string;
+  nextText: string;
+  prevSelStart: number | null;
+  prevSelEnd: number | null;
+  ops: ReadonlyArray<import('@/types/protocol').CollabTextOp>;
+  biasAfterInsertAtPos: boolean;
+}) {
+  const { sessionKey, nextText, prevSelStart, prevSelEnd, ops, biasAfterInsertAtPos } = opts;
+  const el = composerEl.value;
+  const wasFocused = Boolean(el && document.activeElement === el);
+  const nextSel =
+    prevSelStart !== null && prevSelEnd !== null
+      ? transformCursorRange(
+          prevSelStart,
+          prevSelEnd,
+          ops,
+          nextText.length,
+          biasAfterInsertAtPos
+        )
+      : null;
+
+  hydratedDraftKey = sessionKey;
+  suppressDraftWatch = true;
+  try {
+    promptText.value = nextText;
+    // Apply DOM value + selection SYNCHRONOUSLY in the same JS turn so fast keystrokes cannot
+    // sneak between `promptText.value = ...` and `nextTick` and get their caret yanked backward.
+    if (el && selectedKey.value === sessionKey) {
+      if (el.value !== nextText) {
+        el.value = nextText;
+      }
+      if (wasFocused && nextSel) {
+        el.setSelectionRange(nextSel.start, nextSel.end);
+      }
+    }
+  } finally {
+    suppressDraftWatch = false;
+  }
+
+  void nextTick(() => {
+    autoResizeComposer();
+    const curEl = composerEl.value;
+    // Only re-apply selection if the user hasn't already typed newer text since this update.
+    if (
+      curEl &&
+      selectedKey.value === sessionKey &&
+      curEl.value === nextText &&
+      wasFocused &&
+      nextSel &&
+      document.activeElement === curEl &&
+      (curEl.selectionStart !== nextSel.start || curEl.selectionEnd !== nextSel.end)
+    ) {
+      curEl.setSelectionRange(nextSel.start, nextSel.end);
+    }
+  });
+}
+
 function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraftAck) {
   const sessionKey = ack.session_key;
   if (!sessionKey) return;
@@ -6638,32 +6696,13 @@ function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraft
   if (reconciledText !== null) {
     persistMergedCollabDraft(sessionKey, reconciledText);
     if (isSelected && !isRecalling.value && promptText.value !== reconciledText) {
-      hydratedDraftKey = sessionKey;
-      suppressDraftWatch = true;
-      try {
-        promptText.value = reconciledText;
-      } finally {
-        suppressDraftWatch = false;
-      }
-      void nextTick(() => {
-        autoResizeComposer();
-        const curEl = composerEl.value;
-        if (
-          curEl &&
-          selectedKey.value === sessionKey &&
-          prevSelStart !== null &&
-          prevSelEnd !== null &&
-          document.activeElement === curEl
-        ) {
-          const nextSel = transformCursorRange(
-            prevSelStart,
-            prevSelEnd,
-            reconciledOps,
-            reconciledText.length,
-            true
-          );
-          curEl.setSelectionRange(nextSel.start, nextSel.end);
-        }
+      applyComposerTextPreservingCaret({
+        sessionKey,
+        nextText: reconciledText,
+        prevSelStart,
+        prevSelEnd,
+        ops: reconciledOps,
+        biasAfterInsertAtPos: true,
       });
     }
   }
@@ -6766,32 +6805,13 @@ function applyIncomingCollabDraft(
   if (merged.changed) {
     persistMergedCollabDraft(sessionKey, merged.nextLocalText);
     if (isSelected && !isRecalling.value) {
-      hydratedDraftKey = sessionKey;
-      suppressDraftWatch = true;
-      try {
-        promptText.value = merged.nextLocalText;
-      } finally {
-        suppressDraftWatch = false;
-      }
-      void nextTick(() => {
-        autoResizeComposer();
-        const curEl = composerEl.value;
-        if (
-          curEl &&
-          selectedKey.value === sessionKey &&
-          prevSelStart !== null &&
-          prevSelEnd !== null &&
-          document.activeElement === curEl
-        ) {
-          const nextSel = transformCursorRange(
-            prevSelStart,
-            prevSelEnd,
-            merged.remoteOpsAppliedToLocal,
-            merged.nextLocalText.length,
-            false
-          );
-          curEl.setSelectionRange(nextSel.start, nextSel.end);
-        }
+      applyComposerTextPreservingCaret({
+        sessionKey,
+        nextText: merged.nextLocalText,
+        prevSelStart,
+        prevSelEnd,
+        ops: merged.remoteOpsAppliedToLocal,
+        biasAfterInsertAtPos: false,
       });
       collabMirrorSourceLabel.value = formatCollaboratorLabel(
         incoming.updated_by,

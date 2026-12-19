@@ -445,3 +445,33 @@ test('CollabDraftOtSession does not retransmit or double words when RTT exceeds 
   assert.equal(desktop.localText, sentence);
   assert.equal(serverText, sentence);
 });
+
+test('CollabDraftOtSession does not fire premature 350ms fallback before very first ack or lose cached local draft', () => {
+  // 1. Pre-first-ack slow RTT (>350ms): applyLocalEdit must NOT fabricate serverVersion+=1 or send a 2nd op!
+  const fresh = new CollabDraftOtSession('win-pc', '');
+  const op1 = fresh.applyLocalEdit('H', 1000).opToSend;
+  assert.ok(op1);
+  // 500ms later, still waiting on the very first ack — typing more must buffer in pendingOps!
+  const op2 = fresh.applyLocalEdit('He', 1500).opToSend;
+  assert.equal(op2, null);
+  const op3 = fresh.applyLocalEdit('Hel', 1550).opToSend;
+  assert.equal(op3, null);
+  assert.equal(fresh.serverVersion, 0);
+
+  // When the first ack finally lands, pendingOps flush cleanly with zero text clobbering
+  const ackRes = fresh.handleAck(
+    { version: 1, client_op_id: op1.client_op_id, text: 'H', ops: [op1] },
+    1600
+  );
+  assert.equal(ackRes.reconciledText, null);
+  assert.ok(ackRes.nextOpToSend);
+  assert.equal(applyTextOp('H', ackRes.nextOpToSend), 'Hel');
+
+  // 2. LocalStorage cached draft loaded via syncLocalOnly on an empty hub room (v0):
+  // typing before RoomSnapshot arrives must publish the full text (syncedText stays '').
+  const cached = new CollabDraftOtSession('win-pc', '');
+  cached.syncLocalOnly('cached draft');
+  const firstEdit = cached.applyLocalEdit('cached draft!', 2000).opToSend;
+  assert.ok(firstEdit);
+  assert.equal(applyTextOp('', firstEdit), 'cached draft!');
+});
