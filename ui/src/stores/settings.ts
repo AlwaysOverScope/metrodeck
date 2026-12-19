@@ -19,12 +19,27 @@ import {
   resolveNotificationChime,
   type NotificationChimeId,
 } from '@/utils/notificationChime';
+import {
+  DEFAULT_EXPORT_THEME_MODE,
+  DEFAULT_EXPORT_THEME_PRESET,
+  EXPORT_THEME_PRESET_OPTIONS,
+  normalizeExportThemeMode,
+  normalizeExportThemePreset,
+  resolveExportThemeMode,
+  type ExportThemeMode,
+  type ExportThemePresetId,
+  type ResolvedExportThemeMode,
+} from '@/utils/exportThemes';
 
 export {
+  EXPORT_THEME_PRESET_OPTIONS,
   FILE_OPEN_EDITOR_OPTIONS,
   NOTIFICATION_CHIME_OPTIONS,
+  type ExportThemeMode,
+  type ExportThemePresetId,
   type FileOpenEditorId,
   type NotificationChimeId,
+  type ResolvedExportThemeMode,
 };
 
 export type ThemeMode = 'dark' | 'light';
@@ -346,6 +361,9 @@ interface PersistedSettings {
   notificationChimeEnabled?: boolean;
   notificationChimeSound?: NotificationChimeId;
   notificationChimeVolume?: number;
+  /** PDF & PNG export appearance (Light / Dark / Match App + color preset) */
+  exportThemeMode?: ExportThemeMode;
+  exportThemePreset?: ExportThemePresetId;
 }
 
 const STORAGE_KEY = 'metrodeck_settings_v1';
@@ -418,6 +436,8 @@ function loadInitialSettings(): PersistedSettings {
     collabNoteLiveSync: true,
     notificationsEnabled: true,
     notifyWhenFocused: true,
+    exportThemeMode: DEFAULT_EXPORT_THEME_MODE,
+    exportThemePreset: DEFAULT_EXPORT_THEME_PRESET,
     notificationChimeEnabled: true,
     notificationChimeSound: DEFAULT_NOTIFICATION_CHIME,
     notificationChimeVolume: DEFAULT_NOTIFICATION_VOLUME,
@@ -541,6 +561,8 @@ function loadInitialSettings(): PersistedSettings {
       notificationChimeEnabled: parsed.notificationChimeEnabled !== false,
       notificationChimeSound: resolveNotificationChime(parsed.notificationChimeSound),
       notificationChimeVolume: clampNotificationVolume(parsed.notificationChimeVolume),
+      exportThemeMode: normalizeExportThemeMode(parsed.exportThemeMode),
+      exportThemePreset: normalizeExportThemePreset(parsed.exportThemePreset),
     };
   } catch {
     return defaults;
@@ -603,6 +625,15 @@ export const useSettingsStore = defineStore('settings', () => {
   );
   const notificationChimeVolume = ref<number>(
     clampNotificationVolume(initial.notificationChimeVolume)
+  );
+  const exportThemeMode = ref<ExportThemeMode>(
+    normalizeExportThemeMode(initial.exportThemeMode)
+  );
+  const exportThemePreset = ref<ExportThemePresetId>(
+    normalizeExportThemePreset(initial.exportThemePreset)
+  );
+  const resolvedExportThemeMode = computed<ResolvedExportThemeMode>(() =>
+    resolveExportThemeMode(exportThemeMode.value, theme.value)
   );
 
   async function applyUiZoom(scale: number = uiZoom.value) {
@@ -768,6 +799,8 @@ export const useSettingsStore = defineStore('settings', () => {
         notificationChimeEnabled: notificationChimeEnabled.value,
         notificationChimeSound: notificationChimeSound.value,
         notificationChimeVolume: notificationChimeVolume.value,
+        exportThemeMode: exportThemeMode.value,
+        exportThemePreset: exportThemePreset.value,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
@@ -856,6 +889,8 @@ export const useSettingsStore = defineStore('settings', () => {
       notificationChimeEnabled,
       notificationChimeSound,
       notificationChimeVolume,
+      exportThemeMode,
+      exportThemePreset,
     ],
     () => {
       persist();
@@ -869,6 +904,14 @@ export const useSettingsStore = defineStore('settings', () => {
 
   function setNotificationChimeVolume(vol: number) {
     notificationChimeVolume.value = clampNotificationVolume(vol);
+  }
+
+  function setExportThemeMode(mode: ExportThemeMode) {
+    exportThemeMode.value = normalizeExportThemeMode(mode);
+  }
+
+  function setExportThemePreset(preset: ExportThemePresetId) {
+    exportThemePreset.value = normalizeExportThemePreset(preset);
   }
 
   function setThemePreference(pref: ThemePreference) {
@@ -1149,6 +1192,11 @@ export const useSettingsStore = defineStore('settings', () => {
     notificationChimeVolume,
     setNotificationChimeSound,
     setNotificationChimeVolume,
+    exportThemeMode,
+    exportThemePreset,
+    resolvedExportThemeMode,
+    setExportThemeMode,
+    setExportThemePreset,
     setUseAcpMode,
     toggleUseAcpMode,
     setDeveloperMode,

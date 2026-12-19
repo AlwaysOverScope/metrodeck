@@ -609,6 +609,22 @@ def test_10_appearance_theme_switch_and_reset(page: Page, h: FlowHarness) -> Non
     theme_attr = page.evaluate("() => document.documentElement.dataset.theme || ''")
     assert theme_attr == "light", f"Expected data-theme='light', got '{theme_attr}'"
 
+    # Verify PDF & PNG Export Colors picker + live diagram & markdown previews update & persist
+    export_section = page.get_by_test_id("export-appearance-section")
+    expect(export_section).to_be_visible(timeout=5_000)
+    expect(page.get_by_test_id("export-preview-diagram").locator("svg").first).to_be_visible(timeout=5_000)
+    expect(page.get_by_test_id("export-preview-markdown")).to_be_visible(timeout=5_000)
+
+    page.get_by_test_id("export-mode-dark").click()
+    page.get_by_test_id("export-preset-blueprint").click()
+    page.wait_for_timeout(200)
+    md_preview_bg = page.get_by_test_id("export-preview-markdown").evaluate(
+        "el => getComputedStyle(el).backgroundColor"
+    )
+    assert md_preview_bg == "rgb(11, 22, 40)", (
+        f"Expected Technical Blueprint dark preview bg rgb(11, 22, 40), got {md_preview_bg}"
+    )
+
     # Persists across reload
     page.reload(wait_until="domcontentloaded")
     page.wait_for_timeout(500)
@@ -616,13 +632,17 @@ def test_10_appearance_theme_switch_and_reset(page: Page, h: FlowHarness) -> Non
     assert (
         theme_after_reload == "light"
     ), f"Expected light theme persisted after reload, got '{theme_after_reload}'"
+    expect(page.get_by_test_id("export-mode-dark")).to_have_attribute("aria-checked", "true")
+    expect(page.get_by_test_id("export-preset-blueprint")).to_have_attribute("aria-checked", "true")
 
-    # Reset back to default OLED Ink
+    # Reset back to default OLED Ink (also resets export appearance to Light / Crisp Studio)
     reset_btn = page.get_by_role("button", name="Reset to Default (OLED Ink)").first
     expect(reset_btn).to_be_visible()
     reset_btn.click()
     page.wait_for_timeout(300)
     expect(page.locator("body")).to_contain_text("oled-ink", timeout=5_000)
+    expect(page.get_by_test_id("export-mode-light")).to_have_attribute("aria-checked", "true")
+    expect(page.get_by_test_id("export-preset-porcelain")).to_have_attribute("aria-checked", "true")
     h.assert_no_runtime_errors("appearance_theme")
 
 

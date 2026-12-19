@@ -3328,11 +3328,18 @@ async function handleExportActiveNotePdf() {
         await projectsCanvasBoardRef.value.exportToPdf();
         return;
       }
-      const res = await exportBoardJsonToPdf(activeContent.value, title);
+      const res = await exportBoardJsonToPdf(
+        activeContent.value,
+        title,
+        settings.resolvedExportThemeMode,
+        settings.exportThemePreset
+      );
       app.notifyExportLanded('PDF', res, 'Diagram');
     } else {
       const res = await exportMarkdownToPdf(activeContent.value, {
         title,
+        theme: settings.resolvedExportThemeMode,
+        preset: settings.exportThemePreset,
         editorContainerEl: canvasWrapRef.value,
       });
       app.notifyExportLanded('PDF', res, 'Note');
@@ -3362,7 +3369,12 @@ async function handleExportActiveBoardPng() {
         .split('/')
         .pop()
         ?.replace(/\.board\.json$/i, '') || 'Diagram';
-    const res = await exportBoardJsonToPng(activeContent.value, title);
+    const res = await exportBoardJsonToPng(
+      activeContent.value,
+      title,
+      settings.resolvedExportThemeMode,
+      settings.exportThemePreset
+    );
     app.notifyExportLanded('PNG', res, 'Diagram');
   } catch (err) {
     app.addToast(
@@ -3383,11 +3395,18 @@ async function handleExportNoteTreeEntryPdf(entry: NoteTreeEntry) {
       : (await app.notesReadFile(entry.rel_path, activeProjectId.value)).content;
     const title = entry.name.replace(/\.(md|board\.json)$/i, '') || 'Note';
     if (isBoardPath(entry.rel_path)) {
-      const res = await exportBoardJsonToPdf(raw, title);
+      const res = await exportBoardJsonToPdf(
+        raw,
+        title,
+        settings.resolvedExportThemeMode,
+        settings.exportThemePreset
+      );
       app.notifyExportLanded('PDF', res, 'Diagram');
     } else {
       const res = await exportMarkdownToPdf(raw, {
         title,
+        theme: settings.resolvedExportThemeMode,
+        preset: settings.exportThemePreset,
         editorContainerEl: isActive ? canvasWrapRef.value : null,
       });
       app.notifyExportLanded('PDF', res, 'Note');
@@ -3409,7 +3428,12 @@ async function handleExportNoteTreeEntryPng(entry: NoteTreeEntry) {
       ? activeContent.value
       : (await app.notesReadFile(entry.rel_path, activeProjectId.value)).content;
     const title = entry.name.replace(/\.board\.json$/i, '') || 'Diagram';
-    const res = await exportBoardJsonToPng(raw, title);
+    const res = await exportBoardJsonToPng(
+      raw,
+      title,
+      settings.resolvedExportThemeMode,
+      settings.exportThemePreset
+    );
     app.notifyExportLanded('PNG', res, 'Diagram');
   } catch (err) {
     app.addToast(
