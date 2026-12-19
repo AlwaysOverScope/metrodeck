@@ -17,6 +17,7 @@ import AeBootScreen from '@/components/AeBootScreen.vue';
 import AeDesktopCoreSetup from '@/components/AeDesktopCoreSetup.vue';
 import AeContextMenu from '@/components/AeContextMenu.vue';
 import AeCommandPalette from '@/components/AeCommandPalette.vue';
+import AePresentationOverlay from '@/components/AePresentationOverlay.vue';
 import AeWhatsNewModal from '@/components/AeWhatsNewModal.vue';
 import AeProjectDeleteModal from '@/components/AeProjectDeleteModal.vue';
 import {
@@ -131,6 +132,14 @@ function handleGlobalZoomKeydown(ev: KeyboardEvent) {
     ev.preventDefault();
     ev.stopPropagation();
     app.commandPaletteOpen = !app.commandPaletteOpen;
+    return;
+  }
+
+  // Presentation / Annotation Overlay (Laser, Draw, Highlight, Arrow, Erase): Cmd/Ctrl + Shift + L
+  if (ev.shiftKey && (ev.key === 'l' || ev.key === 'L' || ev.code === 'KeyL')) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    app.presentationOverlayOpen = !app.presentationOverlayOpen;
     return;
   }
 
@@ -2089,6 +2098,12 @@ function cancelOAuthFlow() {
 
     <!-- Command Palette (Cmd/Ctrl + K) -->
     <AeCommandPalette :open="app.commandPaletteOpen" @close="app.commandPaletteOpen = false" />
+
+    <!-- App-Wide Presentation & Annotation Overlay (Cmd/Ctrl + Shift + L) -->
+    <AePresentationOverlay
+      v-if="app.presentationOverlayOpen"
+      @close="app.presentationOverlayOpen = false"
+    />
 
     <!-- Post-Update "What's New" Screen (mounted at the root: the restart drops you back
          wherever you were working, not on the Updates page) -->

@@ -162,6 +162,19 @@ const allCommands = computed<PaletteCommand[]>(() => {
       run: () => router.push('/updates'),
     },
     {
+      id: 'act-presentation-overlay',
+      group: 'Presentation',
+      label: app.presentationOverlayOpen
+        ? 'Exit Presentation Mode'
+        : 'Toggle Presentation Mode (Laser, Draw & Highlight)',
+      subtitle: 'App-wide laser beam, drawing pen, highlighter, pointer arrow & eraser overlay',
+      shortcut: '⇧⌘L',
+      tone: 'rose',
+      run: () => {
+        app.presentationOverlayOpen = !app.presentationOverlayOpen;
+      },
+    },
+    {
       id: 'nav-settings',
       group: 'Navigate',
       label: 'Settings',
