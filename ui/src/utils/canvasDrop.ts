@@ -4,10 +4,11 @@
  */
 
 import { getShapeMeta, type CanvasShapeVariant } from './canvasShapes.ts';
+import { findMarkdownTables } from './markdownTables.ts';
 
 export const METRODECK_ENTRY_MIME = 'application/x-metrodeck-entry';
 
-export type DropNodeType = 'sticky' | 'shape' | 'text' | 'section' | 'mermaid';
+export type DropNodeType = 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table';
 export type DropNodeColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
 export type DropShapeVariant = CanvasShapeVariant;
 
@@ -47,6 +48,8 @@ export function getDefaultNodeDimensions(
       return { w: 420, h: 280 };
     case 'mermaid':
       return { w: 380, h: 240 };
+    case 'table':
+      return { w: 460, h: 220 };
   }
 }
 
@@ -194,6 +197,18 @@ export function classifyDroppedPayload(payload: {
       type: 'mermaid',
       text: mermaid,
       color: 'sky',
+    };
+  }
+
+  // Dropped Markdown GFM table -> first-class Table node
+  const droppedTables = findMarkdownTables(rawText);
+  if (droppedTables.length === 1 && droppedTables[0].raw.trim() === rawText) {
+    return {
+      type: 'table',
+      text: droppedTables[0].raw,
+      color: 'slate',
+      w: 460,
+      h: Math.max(200, Math.min(440, 110 + droppedTables[0].rows.length * 34)),
     };
   }
 

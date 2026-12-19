@@ -2094,14 +2094,43 @@ def test_24_markdown_table_rendering(page: Page, h: FlowHarness) -> None:
         "Expected inline code `global-registry` to render inside table cell"
     )
 
-    # Clicking a rendered row enters raw Markdown edit mode with 'Render Table' banner
-    table_el.locator("tbody tr").first.click()
+    # Clicking a rendered cell opens the interactive visual table editor (NOT raw Markdown pipes!)
+    table_el.locator("tbody tr").first.locator("td").first.click()
+    md_editor = page.get_by_test_id("md-table-editor").first
+    expect(md_editor).to_be_visible(timeout=5_000)
+
+    # Add a row & edit a cell inside the visual editor
+    md_editor.locator(".cm-obs-te-add-row-strip").first.click()
+    page.wait_for_timeout(120)
+    new_row_cell = md_editor.get_by_test_id("md-table-cell-7-0").first
+    expect(new_row_cell).to_be_visible(timeout=5_000)
+    new_row_cell.fill("Audit trail events")
+    page.wait_for_timeout(120)
+
+    # Clicking 'Raw MD' hides the visual editor ONLY for this selection period
+    page.get_by_test_id("md-table-hide-editor-btn").first.click()
+    expect(md_editor).to_have_count(0, timeout=5_000)
+    show_editor_btn = page.get_by_test_id("md-table-show-editor-btn").first
+    expect(show_editor_btn).to_be_visible(timeout=5_000)
     render_btn = page.get_by_role("button", name="Render Table").first
     expect(render_btn).to_be_visible(timeout=5_000)
+
+    # Deselecting the table (via Render Table) resets the hide state so clicking a cell again reopens the visual editor!
     render_btn.click()
+    rendered_again = page.locator(".cm-obs-table-card table.md-table").first
+    expect(rendered_again).to_be_visible(timeout=5_000)
+    assert rendered_again.locator("tbody tr").count() == 8, (
+        f"Expected 8 rows after adding row in visual table editor, got {rendered_again.locator('tbody tr').count()}"
+    )
+    assert rendered_again.locator("tbody td", has_text="Audit trail events").count() >= 1
+
+    # Selecting the table again must reopen the visual editor automatically (not stay stuck in raw mode)
+    rendered_again.locator("tbody tr").first.locator("td").first.click()
+    expect(page.get_by_test_id("md-table-editor").first).to_be_visible(timeout=5_000)
+    page.get_by_test_id("md-table-done-btn").first.click()
     expect(page.locator(".cm-obs-table-card table.md-table").first).to_be_visible(timeout=5_000)
 
-    # Also verify the saved .md file renders the table cleanly on open in ProjectsView (/projects)
+    # Also verify the saved .md file renders the updated table cleanly on open in ProjectsView (/projects)
     page.wait_for_timeout(750)  # allow SpecFlow 550ms autosave to flush
     h.goto_hash(page, "/projects")
     expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
@@ -2111,7 +2140,7 @@ def test_24_markdown_table_rendering(page: Page, h: FlowHarness) -> None:
     proj_table = page.locator(".cm-obs-table-card table.md-table").first
     expect(proj_table).to_be_visible(timeout=8_000)
     assert proj_table.locator("thead th").count() == 4
-    assert proj_table.locator("tbody tr").count() == 7
+    assert proj_table.locator("tbody tr").count() == 8
 
     h.assert_no_runtime_errors("markdown_table_rendering")
 
@@ -3516,6 +3545,88 @@ def test_37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness(
                 pass
 
 
+def test_38_canvas_markdown_table_node(page: Page, h: FlowHarness) -> None:
+    """Spatial Canvas supports creating, visually editing, toggling Raw MD, and exporting Markdown table nodes."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    # 1. Create a fresh diagram board
+    page.locator("button[title='New Spatial Canvas Board']").first.click()
+    modal_input = page.locator(".sf-modal input.sf-input").first
+    expect(modal_input).to_be_visible(timeout=5_000)
+    modal_input.fill("TableDiagram")
+    page.locator(".sf-modal button[type='submit']").first.click()
+
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+
+    # 2. Add a Markdown Table node via blank-canvas right-click context menu
+    stage_box = stage.bounding_box()
+    assert stage_box is not None
+    page.mouse.click(stage_box["x"] + 360, stage_box["y"] + 260, button="right")
+    ctx = stage.locator(".board-context-menu[role='menu']").first
+    expect(ctx).to_be_visible(timeout=5_000)
+    ctx.get_by_test_id("board-ctx-add-table").click()
+
+    table_node = stage.get_by_test_id("canvas-table-node").first
+    expect(table_node).to_be_visible(timeout=5_000)
+
+    # Visual editor opens automatically on creation
+    editor = table_node.get_by_test_id("canvas-table-editor").first
+    expect(editor).to_be_visible(timeout=5_000)
+
+    # 3. Edit header & cell and append a new row
+    h0 = editor.locator('textarea[data-cell-row="-1"][data-cell-col="0"]').first
+    h0.fill("Service")
+    c00 = editor.locator('textarea[data-cell-row="0"][data-cell-col="0"]').first
+    c00.fill("Auth API")
+    table_node.get_by_test_id("canvas-table-add-row").click()
+    c10 = editor.locator('textarea[data-cell-row="1"][data-cell-col="0"]').first
+    expect(c10).to_be_visible(timeout=5_000)
+    c10.fill("Billing Worker")
+
+    # 4. Verify Raw MD mode holds canonical GFM Markdown pipes, then switch back & click Done
+    table_node.get_by_test_id("canvas-table-raw-toggle").click()
+    raw_ta = table_node.get_by_test_id("canvas-table-raw-textarea").first
+    expect(raw_ta).to_be_visible(timeout=5_000)
+    raw_val = raw_ta.input_value()
+    assert "| Service |" in raw_val, f"Expected header in GFM markdown, got: {raw_val!r}"
+    assert "| Auth API |" in raw_val, f"Expected first row in GFM markdown, got: {raw_val!r}"
+    assert "| Billing Worker |" in raw_val, f"Expected appended row in GFM markdown, got: {raw_val!r}"
+
+    table_node.get_by_test_id("canvas-table-done").click()
+    preview = table_node.get_by_test_id("canvas-table-preview").first
+    expect(preview).to_be_visible(timeout=5_000)
+    assert preview.locator("table.md-table thead th", has_text="Service").count() == 1
+    assert preview.locator("table.md-table tbody td", has_text="Auth API").count() == 1
+    assert preview.locator("table.md-table tbody td", has_text="Billing Worker").count() == 1
+
+    # 5. Re-entering edit mode must open Visual Editor (Raw MD toggle resets on exit)
+    table_node.get_by_test_id("canvas-table-edit-toggle").click()
+    expect(table_node.get_by_test_id("canvas-table-editor").first).to_be_visible(timeout=5_000)
+    table_node.get_by_test_id("canvas-table-done").click()
+    expect(preview).to_be_visible(timeout=5_000)
+
+    # 6. Export board PDF and verify valid %PDF-1.4 containing the table text
+    top_export_btn = page.get_by_test_id("sf-export-board-btn")
+    expect(top_export_btn).to_be_visible(timeout=5_000)
+    top_export_btn.click()
+    with page.expect_download(timeout=10_000) as dl_info:
+        page.get_by_test_id("board-export-pdf-btn").click()
+    dl = dl_info.value
+    pdf_path = dl.path()
+    assert pdf_path is not None
+    pdf_bytes = Path(pdf_path).read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-1.4")
+    assert b"Auth API" in pdf_bytes
+    assert b"Billing Worker" in pdf_bytes
+
+    # 7. Verify dock tool button exists for creating tables
+    expect(stage.get_by_test_id("dock-tool-table")).to_be_visible(timeout=5_000)
+
+    h.assert_no_runtime_errors("canvas_markdown_table_node")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -3554,6 +3665,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("35_specflow_doc_owner_and_work_agent_switch", test_35_specflow_doc_owner_and_work_agent_switch),
     ("36_network_stall_sse_drop_and_usage_reconnect_regression", test_36_network_stall_sse_drop_and_usage_reconnect_regression),
     ("37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness", test_37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness),
+    ("38_canvas_markdown_table_node", test_38_canvas_markdown_table_node),
 ]
 
 

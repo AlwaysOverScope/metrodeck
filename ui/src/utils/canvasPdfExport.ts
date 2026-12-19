@@ -16,6 +16,10 @@ import {
   renderMermaidToSvg,
 } from './mermaidRenderer.ts';
 import {
+  DEFAULT_MARKDOWN_TABLE_TEMPLATE,
+  parseEditableTable,
+} from './markdownTables.ts';
+import {
   DEFAULT_EXPORT_THEME_PRESET,
   resolveDiagramExportPalette,
   type DiagramExportPalette,
@@ -29,7 +33,7 @@ export type ExportConnectorDirection = 'forward' | 'backward' | 'both' | 'none';
 
 export interface ExportBoardNode {
   id: string;
-  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid';
+  type: 'sticky' | 'shape' | 'text' | 'section' | 'mermaid' | 'table';
   x: number;
   y: number;
   w: number;
@@ -952,6 +956,103 @@ export function buildBoardPdfBytes(
           cursorY -= lineH;
         }
       }
+      continue;
+    }
+
+    if (node.type === 'table') {
+      ops.push('q');
+      ops.push(rgbFill(palette.mermaidBg));
+      ops.push(rgbStroke(palette.mermaidBorder));
+      ops.push(`${fmt(1.3 * scale)} w`);
+      ops.push(...roundedRectPdfOps(node.x, node.y, node.w, node.h, 10, tx, ty));
+      ops.push('B');
+      ops.push('Q');
+
+      const parsed = parseEditableTable(node.text || DEFAULT_MARKDOWN_TABLE_TEMPLATE);
+      const colCount = Math.max(1, parsed.headers.length);
+      const headerLabel = `Table * ${colCount}x${parsed.rows.length + 1}`;
+      const headerFs = Math.max(8, 10 * scale);
+      drawPdfText(ops, headerLabel, tx(node.x + 10), ty(node.y + 16), 'F2', headerFs, palette.textMuted);
+
+      const padX = 10;
+      const topOffset = 24;
+      const padBottom = 10;
+      const innerW = Math.max(40, node.w - padX * 2);
+      const innerH = Math.max(36, node.h - topOffset - padBottom);
+      const colW = innerW / colCount;
+      const totalRows = parsed.rows.length + 1;
+      const rowH = Math.max(16, Math.min(28, innerH / Math.max(1, totalRows)));
+      const maxVisibleRows = Math.max(1, Math.floor(innerH / rowH));
+      const bodyRowsVisible = Math.max(0, Math.min(parsed.rows.length, maxVisibleRows - 1));
+      const drawnH = (1 + bodyRowsVisible) * rowH;
+
+      // Header row fill (subtle tint)
+      const headBg: ExportRgb =
+        theme === 'dark' ? { r: 0.16, g: 0.2, b: 0.28 } : { r: 0.91, g: 0.94, b: 0.98 };
+      const zebraBg: ExportRgb =
+        theme === 'dark' ? { r: 0.12, g: 0.15, b: 0.21 } : { r: 0.965, g: 0.975, b: 0.99 };
+
+      ops.push('q');
+      ops.push(rgbFill(headBg));
+      ops.push(
+        `${fmt(tx(node.x + padX))} ${fmt(ty(node.y + topOffset + rowH))} ${fmt(innerW * scale)} ${fmt(rowH * scale)} re f`
+      );
+      ops.push('Q');
+
+      // Zebra body rows
+      for (let r = 0; r < bodyRowsVisible; r += 1) {
+        if (r % 2 === 1) {
+          const ry = node.y + topOffset + (r + 1) * rowH;
+          ops.push('q');
+          ops.push(rgbFill(zebraBg));
+          ops.push(
+            `${fmt(tx(node.x + padX))} ${fmt(ty(ry + rowH))} ${fmt(innerW * scale)} ${fmt(rowH * scale)} re f`
+          );
+          ops.push('Q');
+        }
+      }
+
+      // Outer border + internal grid lines
+      ops.push('q');
+      ops.push(rgbStroke(palette.mermaidBorder));
+      ops.push(`${fmt(0.75 * scale)} w`);
+      ops.push(
+        `${fmt(tx(node.x + padX))} ${fmt(ty(node.y + topOffset + drawnH))} ${fmt(innerW * scale)} ${fmt(drawnH * scale)} re S`
+      );
+      for (let c = 1; c < colCount; c += 1) {
+        const vx = tx(node.x + padX + c * colW);
+        ops.push(
+          `${fmt(vx)} ${fmt(ty(node.y + topOffset))} m ${fmt(vx)} ${fmt(ty(node.y + topOffset + drawnH))} l S`
+        );
+      }
+      for (let r = 1; r <= bodyRowsVisible; r += 1) {
+        const hy = ty(node.y + topOffset + r * rowH);
+        ops.push(
+          `${fmt(tx(node.x + padX))} ${fmt(hy)} m ${fmt(tx(node.x + padX + innerW))} ${fmt(hy)} l S`
+        );
+      }
+      ops.push('Q');
+
+      // Cell text
+      const cellFs = Math.max(7.2, Math.min(9.5, 9 * scale));
+      const cellAvailW = Math.max(16, (colW - 8) * scale);
+      for (let c = 0; c < colCount; c += 1) {
+        const cleanHeader = (parsed.headers[c] ?? '').replace(/<br\s*\/?>/gi, ' ').trim();
+        const headerLine = wrapTextLines(cleanHeader, cellAvailW, cellFs, 1)[0] ?? '';
+        const textX = tx(node.x + padX + c * colW + 4);
+        const textY = ty(node.y + topOffset + rowH * 0.68);
+        drawPdfText(ops, headerLine, textX, textY, 'F2', cellFs, palette.textPrimary);
+      }
+      for (let r = 0; r < bodyRowsVisible; r += 1) {
+        const row = parsed.rows[r] ?? [];
+        const textY = ty(node.y + topOffset + (r + 1) * rowH + rowH * 0.68);
+        for (let c = 0; c < colCount; c += 1) {
+          const cleanCell = (row[c] ?? '').replace(/<br\s*\/?>/gi, ' ').trim();
+          const cellLine = wrapTextLines(cleanCell, cellAvailW, cellFs, 1)[0] ?? '';
+          const textX = tx(node.x + padX + c * colW + 4);
+          drawPdfText(ops, cellLine, textX, textY, 'F1', cellFs, palette.textPrimary);
+        }
+      }
     }
   }
 
@@ -1644,6 +1745,87 @@ export function buildBoardSvgMarkup(
             `<text x="${fmt(tx(node.x + 10))}" y="${fmt(cursorY)}" font-family="${fontMono}" font-size="${fmt(codeFs)}" fill="${rgbCss(palette.textPrimary)}">${escapeXml(line)}</text>`
           );
           cursorY += lineH;
+        }
+      }
+      continue;
+    }
+
+    if (node.type === 'table') {
+      els.push(
+        `<rect x="${fmt(nx)}" y="${fmt(ny)}" width="${fmt(nw)}" height="${fmt(nh)}" rx="${fmt(10 * scale)}" fill="${rgbCss(palette.mermaidBg)}" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(1.3 * scale)}" />`
+      );
+      const parsed = parseEditableTable(node.text || DEFAULT_MARKDOWN_TABLE_TEMPLATE);
+      const colCount = Math.max(1, parsed.headers.length);
+      const headerFs = Math.max(8, 10 * scale);
+      els.push(
+        `<text x="${fmt(tx(node.x + 10))}" y="${fmt(ty(node.y + 16))}" font-family="${fontSans}" font-size="${fmt(headerFs)}" font-weight="700" fill="${rgbCss(palette.textMuted)}">${escapeXml(`Table · ${colCount}×${parsed.rows.length + 1}`)}</text>`
+      );
+
+      const padX = 10;
+      const topOffset = 24;
+      const padBottom = 10;
+      const innerW = Math.max(40, node.w - padX * 2);
+      const innerH = Math.max(36, node.h - topOffset - padBottom);
+      const colW = innerW / colCount;
+      const totalRows = parsed.rows.length + 1;
+      const rowH = Math.max(16, Math.min(28, innerH / Math.max(1, totalRows)));
+      const maxVisibleRows = Math.max(1, Math.floor(innerH / rowH));
+      const bodyRowsVisible = Math.max(0, Math.min(parsed.rows.length, maxVisibleRows - 1));
+      const drawnH = (1 + bodyRowsVisible) * rowH;
+
+      const headBg: ExportRgb =
+        theme === 'dark' ? { r: 0.16, g: 0.2, b: 0.28 } : { r: 0.91, g: 0.94, b: 0.98 };
+      const zebraBg: ExportRgb =
+        theme === 'dark' ? { r: 0.12, g: 0.15, b: 0.21 } : { r: 0.965, g: 0.975, b: 0.99 };
+
+      els.push(
+        `<rect x="${fmt(tx(node.x + padX))}" y="${fmt(ty(node.y + topOffset))}" width="${fmt(innerW * scale)}" height="${fmt(rowH * scale)}" fill="${rgbCss(headBg)}" />`
+      );
+      for (let r = 0; r < bodyRowsVisible; r += 1) {
+        if (r % 2 === 1) {
+          els.push(
+            `<rect x="${fmt(tx(node.x + padX))}" y="${fmt(ty(node.y + topOffset + (r + 1) * rowH))}" width="${fmt(innerW * scale)}" height="${fmt(rowH * scale)}" fill="${rgbCss(zebraBg)}" />`
+          );
+        }
+      }
+
+      els.push(
+        `<rect x="${fmt(tx(node.x + padX))}" y="${fmt(ty(node.y + topOffset))}" width="${fmt(innerW * scale)}" height="${fmt(drawnH * scale)}" fill="none" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(0.8 * scale)}" />`
+      );
+      for (let c = 1; c < colCount; c += 1) {
+        const vx = tx(node.x + padX + c * colW);
+        els.push(
+          `<line x1="${fmt(vx)}" y1="${fmt(ty(node.y + topOffset))}" x2="${fmt(vx)}" y2="${fmt(ty(node.y + topOffset + drawnH))}" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(0.75 * scale)}" />`
+        );
+      }
+      for (let r = 1; r <= bodyRowsVisible; r += 1) {
+        const hy = ty(node.y + topOffset + r * rowH);
+        els.push(
+          `<line x1="${fmt(tx(node.x + padX))}" y1="${fmt(hy)}" x2="${fmt(tx(node.x + padX + innerW))}" y2="${fmt(hy)}" stroke="${rgbCss(palette.mermaidBorder)}" stroke-width="${fmt(0.75 * scale)}" />`
+        );
+      }
+
+      const cellFs = Math.max(7.2, Math.min(9.5, 9 * scale));
+      const cellAvailW = Math.max(16, (colW - 8) * scale);
+      for (let c = 0; c < colCount; c += 1) {
+        const cleanHeader = (parsed.headers[c] ?? '').replace(/<br\s*\/?>/gi, ' ').trim();
+        const headerLine = wrapTextLines(cleanHeader, cellAvailW, cellFs, 1)[0] ?? '';
+        const textX = tx(node.x + padX + c * colW + 4);
+        const textY = ty(node.y + topOffset + rowH * 0.68);
+        els.push(
+          `<text x="${fmt(textX)}" y="${fmt(textY)}" font-family="${fontSans}" font-size="${fmt(cellFs)}" font-weight="700" fill="${rgbCss(palette.textPrimary)}">${escapeXml(headerLine)}</text>`
+        );
+      }
+      for (let r = 0; r < bodyRowsVisible; r += 1) {
+        const row = parsed.rows[r] ?? [];
+        const textY = ty(node.y + topOffset + (r + 1) * rowH + rowH * 0.68);
+        for (let c = 0; c < colCount; c += 1) {
+          const cleanCell = (row[c] ?? '').replace(/<br\s*\/?>/gi, ' ').trim();
+          const cellLine = wrapTextLines(cleanCell, cellAvailW, cellFs, 1)[0] ?? '';
+          const textX = tx(node.x + padX + c * colW + 4);
+          els.push(
+            `<text x="${fmt(textX)}" y="${fmt(textY)}" font-family="${fontSans}" font-size="${fmt(cellFs)}" fill="${rgbCss(palette.textPrimary)}">${escapeXml(cellLine)}</text>`
+          );
         }
       }
     }

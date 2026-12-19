@@ -30,9 +30,23 @@ import {
 } from './mermaidRenderer.ts';
 import {
   DEFAULT_MARKDOWN_TABLE_TEMPLATE,
+  deleteTableColumn,
+  deleteTableRow,
+  duplicateTableRow,
   findMarkdownTables,
+  insertTableColumn,
+  insertTableRow,
+  moveTableColumn,
+  moveTableRow,
+  parseEditableTable,
   renderMarkdownTableHtml,
+  serializeMarkdownTable,
+  setColumnAlignment,
+  sortTableByColumn,
+  updateTableCell,
+  type EditableMarkdownTable,
   type ParsedMarkdownTable,
+  type TableAlignment,
 } from './markdownTables.ts';
 import { safeHttpUrl } from './urlSafety.ts';
 import { trackWidgetHeight, untrackWidgetHeight } from './cmWidgetMeasure.ts';
@@ -188,6 +202,13 @@ export const setExpandedCanvasOrdinalEffect = StateEffect.define<number | null>(
 export const toggleMermaidCodeEffect = StateEffect.define<number>();
 export const setEditorFocusedEffect = StateEffect.define<boolean>();
 export const toggleTableRawEffect = StateEffect.define<number>();
+export const openTableVisualEffect = StateEffect.define<{
+  ordinal: number;
+  row: number;
+  col: number;
+}>();
+export const hideTableVisualForSelectionEffect = StateEffect.define<number>();
+export const closeTableVisualEffect = StateEffect.define<null>();
 
 export interface LineClassEntry {
   /** 1-based CodeMirror line number */
@@ -696,17 +717,19 @@ class InlineMarkdownTableWidget extends WidgetType {
     const editBtn = document.createElement('button');
     editBtn.type = 'button';
     editBtn.className = 'cm-obs-table-edit-btn';
-    editBtn.title = 'Edit Markdown table';
-    editBtn.textContent = 'Edit';
+    editBtn.title = 'Edit table visually';
+    editBtn.textContent = 'Edit Table';
     editBtn.onmousedown = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       const targetLineNum = Math.min(view.state.doc.lines, Math.max(1, this.startLine));
       const line = view.state.doc.line(targetLineNum);
-      view.focus();
       view.dispatch({
         selection: EditorSelection.cursor(line.from),
-        effects: setEditorFocusedEffect.of(true),
+        effects: [
+          setEditorFocusedEffect.of(true),
+          openTableVisualEffect.of({ ordinal: this.ordinal, row: 0, col: 0 }),
+        ],
       });
     };
     wrap.appendChild(editBtn);
@@ -737,6 +760,9 @@ class InlineMarkdownTableWidget extends WidgetType {
 
       ev.preventDefault();
       ev.stopPropagation();
+      const cellEl = target?.closest('th[data-table-col], td[data-table-col]') as HTMLElement | null;
+      const clickedRow = cellEl ? Number(cellEl.dataset.tableRow ?? '0') : 0;
+      const clickedCol = cellEl ? Number(cellEl.dataset.tableCol ?? '0') : 0;
       const rowEl = target?.closest('tr[data-table-line]') as HTMLElement | null;
       const requestedLine = Number(rowEl?.dataset.tableLine || this.startLine);
       const targetLineNum = Math.min(
@@ -744,10 +770,16 @@ class InlineMarkdownTableWidget extends WidgetType {
         Math.max(1, Number.isFinite(requestedLine) ? requestedLine : this.startLine)
       );
       const line = view.state.doc.line(targetLineNum);
-      view.focus();
       view.dispatch({
         selection: EditorSelection.cursor(line.from),
-        effects: setEditorFocusedEffect.of(true),
+        effects: [
+          setEditorFocusedEffect.of(true),
+          openTableVisualEffect.of({
+            ordinal: this.ordinal,
+            row: Number.isFinite(clickedRow) ? clickedRow : 0,
+            col: Number.isFinite(clickedCol) ? clickedCol : 0,
+          }),
+        ],
       });
     };
     wrap.appendChild(body);
@@ -778,6 +810,626 @@ class InlineMarkdownTableWidget extends WidgetType {
   }
 }
 
+function autoSizeTableTextarea(el: HTMLTextAreaElement) {
+  el.style.height = 'auto';
+  el.style.height = `${Math.max(24, el.scrollHeight)}px`;
+}
+
+/**
+ * Interactive visual GFM table editor widget rendered in place when a Markdown table is selected.
+ * Supports fast spreadsheet-style cell navigation (Tab auto-appends rows, Enter moves down,
+ * Alt+Arrows reorder rows/columns), 1-click add/delete/duplicate/align/sort controls, and
+ * a "Raw MD" button that hides this editor for the current selection period until deselected.
+ */
+class InteractiveMarkdownTableWidget extends WidgetType {
+  readonly ordinal: number;
+  readonly startLine: number;
+  readonly raw: string;
+  readonly initialCell: { row: number; col: number } | null;
+
+  constructor(
+    ordinal: number,
+    startLine: number,
+    raw: string,
+    initialCell: { row: number; col: number } | null
+  ) {
+    super();
+    this.ordinal = ordinal;
+    this.startLine = startLine;
+    this.raw = raw;
+    this.initialCell = initialCell;
+  }
+
+  eq(other: InteractiveMarkdownTableWidget): boolean {
+    return (
+      other instanceof InteractiveMarkdownTableWidget &&
+      other.ordinal === this.ordinal &&
+      other.raw === this.raw
+    );
+  }
+
+  private commitTable(
+    view: EditorView,
+    nextTable: EditableMarkdownTable,
+    focusCell?: { row: number; col: number }
+  ) {
+    const live = findMarkdownTables(view.state.doc.toString())[this.ordinal];
+    if (!live) return;
+    const nextRaw = serializeMarkdownTable(nextTable);
+    if (nextRaw === live.raw) return;
+    const anchorPos = Math.min(live.from, view.state.doc.length);
+    view.dispatch({
+      changes: { from: live.from, to: live.to, insert: nextRaw },
+      selection: EditorSelection.cursor(anchorPos),
+      effects: focusCell
+        ? openTableVisualEffect.of({
+            ordinal: this.ordinal,
+            row: focusCell.row,
+            col: focusCell.col,
+          })
+        : undefined,
+    });
+  }
+
+  private renderEditor(
+    wrap: HTMLElement,
+    view: EditorView,
+    focusTarget?: { row: number; col: number } | null
+  ) {
+    const stateObj =
+      ((wrap as unknown as Record<string, unknown>).__aeTableState as
+        | {
+            activeRow: number;
+            activeCol: number;
+            sortDir: 'asc' | 'desc';
+            lastRaw: string;
+            isRerendering?: boolean;
+          }
+        | undefined) ?? {
+        activeRow: this.initialCell?.row ?? 0,
+        activeCol: this.initialCell?.col ?? 0,
+        sortDir: 'asc' as const,
+        lastRaw: '',
+        isRerendering: false,
+      };
+    (wrap as unknown as Record<string, unknown>).__aeTableState = stateObj;
+
+    const table = parseEditableTable(this.raw);
+    const colCount = table.headers.length;
+    const rowCount = table.rows.length;
+
+    if (focusTarget) {
+      stateObj.activeRow = Math.max(-1, Math.min(rowCount - 1, focusTarget.row));
+      stateObj.activeCol = Math.max(0, Math.min(colCount - 1, focusTarget.col));
+    } else {
+      stateObj.activeRow = Math.max(-1, Math.min(rowCount - 1, stateObj.activeRow));
+      stateObj.activeCol = Math.max(0, Math.min(colCount - 1, stateObj.activeCol));
+    }
+
+    // If user is actively typing inside one of our textareas and raw matches what we just wrote,
+    // keep the DOM untouched so caret position & selection stay 100% undisturbed.
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const hadFocusInsideWrap = Boolean(activeEl && wrap.contains(activeEl));
+    if (
+      activeEl instanceof HTMLTextAreaElement &&
+      hadFocusInsideWrap &&
+      !focusTarget &&
+      stateObj.lastRaw === this.raw
+    ) {
+      return;
+    }
+    stateObj.lastRaw = this.raw;
+
+    stateObj.isRerendering = true;
+    try {
+      wrap.innerHTML = '';
+
+    const focusCellInDom = (r: number, c: number) => {
+      const clampedR = Math.max(-1, Math.min(rowCount - 1, r));
+      const clampedC = Math.max(0, Math.min(colCount - 1, c));
+      stateObj.activeRow = clampedR;
+      stateObj.activeCol = clampedC;
+      const cellInput = wrap.querySelector<HTMLTextAreaElement>(
+        `textarea[data-r="${clampedR}"][data-c="${clampedC}"]`
+      );
+      if (cellInput) {
+        cellInput.focus();
+        cellInput.setSelectionRange(cellInput.value.length, cellInput.value.length);
+      }
+    };
+
+    const getLatestTable = (): EditableMarkdownTable => {
+      const live = findMarkdownTables(view.state.doc.toString())[this.ordinal];
+      return parseEditableTable(live ? live.raw : this.raw);
+    };
+
+    const applyStructuralOp = (
+      fn: (t: EditableMarkdownTable) => EditableMarkdownTable,
+      nextFocus: { row: number; col: number }
+    ) => {
+      const next = fn(getLatestTable());
+      stateObj.lastRaw = ''; // force structural DOM refresh
+      this.commitTable(view, next, nextFocus);
+    };
+
+    // ---- Top Toolbar ----
+    const bar = document.createElement('div');
+    bar.className = 'cm-obs-te-bar';
+
+    const badge = document.createElement('span');
+    badge.className = 'cm-obs-te-badge';
+    badge.textContent = `Table · ${colCount}×${rowCount}`;
+    bar.appendChild(badge);
+
+    const makeBtn = (
+      label: string,
+      title: string,
+      testId: string,
+      onClick: () => void,
+      extraClass = ''
+    ) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `cm-obs-te-btn${extraClass ? ` ${extraClass}` : ''}`;
+      b.title = title;
+      b.textContent = label;
+      b.setAttribute('data-testid', testId);
+      b.onmousedown = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onClick();
+      };
+      return b;
+    };
+
+    const addSep = () => {
+      const s = document.createElement('span');
+      s.className = 'cm-obs-te-sep';
+      bar.appendChild(s);
+    };
+
+    // Fast add row / col
+    bar.appendChild(
+      makeBtn('+ Row', 'Insert row below active row', 'md-table-add-row', () => {
+        const insertAt = stateObj.activeRow < 0 ? 0 : stateObj.activeRow + 1;
+        applyStructuralOp((t) => insertTableRow(t, insertAt), {
+          row: insertAt,
+          col: stateObj.activeCol,
+        });
+      })
+    );
+    bar.appendChild(
+      makeBtn('+ Col', 'Insert column to the right', 'md-table-add-col', () => {
+        const insertAt = stateObj.activeCol + 1;
+        applyStructuralOp((t) => insertTableColumn(t, insertAt), {
+          row: stateObj.activeRow,
+          col: insertAt,
+        });
+      })
+    );
+
+    addSep();
+
+    // Alignment controls for active column
+    const currentAlign: TableAlignment = table.alignments[stateObj.activeCol] ?? null;
+    for (const [al, lbl] of [
+      ['left', 'L'],
+      ['center', 'C'],
+      ['right', 'R'],
+    ] as Array<[TableAlignment, string]>) {
+      bar.appendChild(
+        makeBtn(
+          lbl,
+          `Align column ${al}`,
+          `md-table-align-${al}`,
+          () => {
+            applyStructuralOp(
+              (t) => setColumnAlignment(t, stateObj.activeCol, currentAlign === al ? null : al),
+              { row: stateObj.activeRow, col: stateObj.activeCol }
+            );
+          },
+          currentAlign === al ? 'is-active' : ''
+        )
+      );
+    }
+
+    bar.appendChild(
+      makeBtn('Sort', 'Sort rows by active column', 'md-table-sort-col', () => {
+        const dir = stateObj.sortDir;
+        stateObj.sortDir = dir === 'asc' ? 'desc' : 'asc';
+        applyStructuralOp((t) => sortTableByColumn(t, stateObj.activeCol, dir), {
+          row: stateObj.activeRow,
+          col: stateObj.activeCol,
+        });
+      })
+    );
+
+    addSep();
+
+    // Row & column reorder / clone / delete
+    bar.appendChild(
+      makeBtn('↑', 'Move active row up (Alt+Up)', 'md-table-row-up', () => {
+        if (stateObj.activeRow <= 0) return;
+        const target = stateObj.activeRow - 1;
+        applyStructuralOp((t) => moveTableRow(t, stateObj.activeRow, target), {
+          row: target,
+          col: stateObj.activeCol,
+        });
+      })
+    );
+    bar.appendChild(
+      makeBtn('↓', 'Move active row down (Alt+Down)', 'md-table-row-down', () => {
+        if (stateObj.activeRow < 0 || stateObj.activeRow >= rowCount - 1) return;
+        const target = stateObj.activeRow + 1;
+        applyStructuralOp((t) => moveTableRow(t, stateObj.activeRow, target), {
+          row: target,
+          col: stateObj.activeCol,
+        });
+      })
+    );
+    bar.appendChild(
+      makeBtn('Dup Row', 'Duplicate active row', 'md-table-dup-row', () => {
+        if (stateObj.activeRow < 0) return;
+        applyStructuralOp((t) => duplicateTableRow(t, stateObj.activeRow), {
+          row: stateObj.activeRow + 1,
+          col: stateObj.activeCol,
+        });
+      })
+    );
+    bar.appendChild(
+      makeBtn(
+        '- Row',
+        'Delete active row',
+        'md-table-del-row',
+        () => {
+          if (stateObj.activeRow < 0 || rowCount <= 0) return;
+          const nextRow = Math.max(-1, Math.min(rowCount - 2, stateObj.activeRow));
+          applyStructuralOp((t) => deleteTableRow(t, stateObj.activeRow), {
+            row: nextRow,
+            col: stateObj.activeCol,
+          });
+        },
+        'cm-obs-te-btn--danger'
+      )
+    );
+    bar.appendChild(
+      makeBtn(
+        '- Col',
+        'Delete active column',
+        'md-table-del-col',
+        () => {
+          if (colCount <= 1) return;
+          const nextCol = Math.max(0, Math.min(colCount - 2, stateObj.activeCol));
+          applyStructuralOp((t) => deleteTableColumn(t, stateObj.activeCol), {
+            row: stateObj.activeRow,
+            col: nextCol,
+          });
+        },
+        'cm-obs-te-btn--danger'
+      )
+    );
+
+    const spacer = document.createElement('span');
+    spacer.className = 'cm-obs-te-spacer';
+    bar.appendChild(spacer);
+
+    // Hide visual editor for THIS selection period -> show raw Markdown
+    bar.appendChild(
+      makeBtn(
+        'Raw MD',
+        'Hide visual editor for this selection and edit raw Markdown',
+        'md-table-hide-editor-btn',
+        () => {
+          const live = findMarkdownTables(view.state.doc.toString())[this.ordinal];
+          const cursorPos = live ? live.from : view.state.selection.main.head;
+          view.focus();
+          view.dispatch({
+            selection: EditorSelection.cursor(cursorPos),
+            effects: [
+              setEditorFocusedEffect.of(true),
+              hideTableVisualForSelectionEffect.of(this.ordinal),
+            ],
+          });
+        }
+      )
+    );
+
+    // Done -> collapse back to formatted HTML table
+    bar.appendChild(
+      makeBtn(
+        'Done',
+        'Finish editing table',
+        'md-table-done-btn',
+        () => {
+          const live = findMarkdownTables(view.state.doc.toString())[this.ordinal];
+          if (!live) {
+            view.dispatch({ effects: closeTableVisualEffect.of(null) });
+            return;
+          }
+          if (live.to >= view.state.doc.length) {
+            view.dispatch({
+              changes: { from: view.state.doc.length, to: view.state.doc.length, insert: '\n' },
+              selection: EditorSelection.cursor(view.state.doc.length + 1),
+              effects: closeTableVisualEffect.of(null),
+            });
+          } else {
+            view.dispatch({
+              selection: EditorSelection.cursor(Math.min(view.state.doc.length, live.to + 1)),
+              effects: closeTableVisualEffect.of(null),
+            });
+          }
+          view.focus();
+        },
+        'cm-obs-te-btn--primary'
+      )
+    );
+
+    wrap.appendChild(bar);
+
+    // ---- Interactive Spreadsheet Grid ----
+    const scrollWrap = document.createElement('div');
+    scrollWrap.className = 'cm-obs-te-scroll';
+
+    const tbl = document.createElement('table');
+    tbl.className = 'cm-obs-te-grid';
+
+    const buildCellInput = (rIdx: number, cIdx: number, val: string, isHeader: boolean) => {
+      const ta = document.createElement('textarea');
+      ta.rows = 1;
+      ta.className = isHeader ? 'cm-obs-te-input cm-obs-te-input--head' : 'cm-obs-te-input';
+      ta.value = val;
+      ta.placeholder = isHeader ? `Column ${cIdx + 1}` : '…';
+      ta.setAttribute('data-r', String(rIdx));
+      ta.setAttribute('data-c', String(cIdx));
+      ta.setAttribute('data-testid', isHeader ? `md-table-head-${cIdx}` : `md-table-cell-${rIdx}-${cIdx}`);
+      const align = table.alignments[cIdx];
+      if (align) ta.style.textAlign = align;
+
+      ta.onfocus = () => {
+        stateObj.activeRow = rIdx;
+        stateObj.activeCol = cIdx;
+        wrap.querySelectorAll('.is-cell-active').forEach((el) => el.classList.remove('is-cell-active'));
+        ta.parentElement?.classList.add('is-cell-active');
+      };
+
+      ta.oninput = () => {
+        autoSizeTableTextarea(ta);
+        const updated = updateTableCell(getLatestTable(), rIdx, cIdx, ta.value);
+        const serialized = serializeMarkdownTable(updated);
+        stateObj.lastRaw = serialized;
+        const live = findMarkdownTables(view.state.doc.toString())[this.ordinal];
+        if (!live || live.raw === serialized) return;
+        view.dispatch({
+          changes: { from: live.from, to: live.to, insert: serialized },
+          selection: EditorSelection.cursor(live.from),
+        });
+      };
+
+      ta.onkeydown = (ev) => {
+        // Alt+Arrow moves rows/columns rapidly
+        if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+          if (ev.key === 'ArrowUp' && rIdx > 0) {
+            ev.preventDefault();
+            applyStructuralOp((t) => moveTableRow(t, rIdx, rIdx - 1), { row: rIdx - 1, col: cIdx });
+            return;
+          }
+          if (ev.key === 'ArrowDown' && rIdx >= 0 && rIdx < rowCount - 1) {
+            ev.preventDefault();
+            applyStructuralOp((t) => moveTableRow(t, rIdx, rIdx + 1), { row: rIdx + 1, col: cIdx });
+            return;
+          }
+          if (ev.key === 'ArrowLeft' && cIdx > 0) {
+            ev.preventDefault();
+            applyStructuralOp((t) => moveTableColumn(t, cIdx, cIdx - 1), { row: rIdx, col: cIdx - 1 });
+            return;
+          }
+          if (ev.key === 'ArrowRight' && cIdx < colCount - 1) {
+            ev.preventDefault();
+            applyStructuralOp((t) => moveTableColumn(t, cIdx, cIdx + 1), { row: rIdx, col: cIdx + 1 });
+            return;
+          }
+        }
+
+        if (ev.key === 'Tab') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (ev.shiftKey) {
+            if (cIdx > 0) focusCellInDom(rIdx, cIdx - 1);
+            else if (rIdx > -1) focusCellInDom(rIdx - 1, colCount - 1);
+          } else {
+            if (cIdx < colCount - 1) {
+              focusCellInDom(rIdx, cIdx + 1);
+            } else if (rIdx < rowCount - 1) {
+              focusCellInDom(rIdx + 1, 0);
+            } else {
+              // Tab in very last cell auto-appends a fresh row!
+              applyStructuralOp((t) => insertTableRow(t, t.rows.length), {
+                row: rowCount,
+                col: 0,
+              });
+            }
+          }
+          return;
+        }
+
+        if (ev.key === 'Enter' && !ev.shiftKey) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (rIdx < rowCount - 1) {
+            focusCellInDom(rIdx + 1, cIdx);
+          } else {
+            applyStructuralOp((t) => insertTableRow(t, t.rows.length), {
+              row: rowCount,
+              col: cIdx,
+            });
+          }
+          return;
+        }
+
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const live = findMarkdownTables(view.state.doc.toString())[this.ordinal];
+          if (live && live.to < view.state.doc.length) {
+            view.dispatch({
+              selection: EditorSelection.cursor(live.to + 1),
+              effects: closeTableVisualEffect.of(null),
+            });
+          } else {
+            view.dispatch({ effects: closeTableVisualEffect.of(null) });
+          }
+          view.focus();
+        }
+      };
+
+      requestAnimationFrame(() => autoSizeTableTextarea(ta));
+      return ta;
+    };
+
+    const thead = document.createElement('thead');
+    const headTr = document.createElement('tr');
+    table.headers.forEach((hText, cIdx) => {
+      const th = document.createElement('th');
+      th.className = 'cm-obs-te-th';
+      if (stateObj.activeRow === -1 && stateObj.activeCol === cIdx) {
+        th.classList.add('is-cell-active');
+      }
+      th.appendChild(buildCellInput(-1, cIdx, hText, true));
+      headTr.appendChild(th);
+    });
+    // Right-edge quick "+ Col" button inside header row
+    const addColTh = document.createElement('th');
+    addColTh.className = 'cm-obs-te-edge-col';
+    const edgeColBtn = document.createElement('button');
+    edgeColBtn.type = 'button';
+    edgeColBtn.className = 'cm-obs-te-edge-btn';
+    edgeColBtn.title = 'Append column';
+    edgeColBtn.textContent = '+';
+    edgeColBtn.onmousedown = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      applyStructuralOp((t) => insertTableColumn(t, t.headers.length), {
+        row: -1,
+        col: colCount,
+      });
+    };
+    addColTh.appendChild(edgeColBtn);
+    headTr.appendChild(addColTh);
+    thead.appendChild(headTr);
+    tbl.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    table.rows.forEach((row, rIdx) => {
+      const tr = document.createElement('tr');
+      row.forEach((cellVal, cIdx) => {
+        const td = document.createElement('td');
+        td.className = 'cm-obs-te-td';
+        if (stateObj.activeRow === rIdx && stateObj.activeCol === cIdx) {
+          td.classList.add('is-cell-active');
+        }
+        td.appendChild(buildCellInput(rIdx, cIdx, cellVal, false));
+        tr.appendChild(td);
+      });
+      const rowActTd = document.createElement('td');
+      rowActTd.className = 'cm-obs-te-edge-col';
+      const delRowBtn = document.createElement('button');
+      delRowBtn.type = 'button';
+      delRowBtn.className = 'cm-obs-te-edge-del';
+      delRowBtn.title = 'Delete this row';
+      delRowBtn.textContent = '×';
+      delRowBtn.onmousedown = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        applyStructuralOp((t) => deleteTableRow(t, rIdx), {
+          row: Math.max(-1, Math.min(rowCount - 2, rIdx)),
+          col: stateObj.activeCol,
+        });
+      };
+      rowActTd.appendChild(delRowBtn);
+      tr.appendChild(rowActTd);
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    scrollWrap.appendChild(tbl);
+    wrap.appendChild(scrollWrap);
+
+    // Bottom edge "+ Add row" strip (faster than Google Docs!)
+    const footBtn = document.createElement('button');
+    footBtn.type = 'button';
+    footBtn.className = 'cm-obs-te-add-row-strip';
+    footBtn.textContent = '+ Add row';
+    footBtn.title = 'Append a new row (or press Tab in the last cell)';
+    footBtn.onmousedown = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      applyStructuralOp((t) => insertTableRow(t, t.rows.length), {
+        row: rowCount,
+        col: 0,
+      });
+    };
+    wrap.appendChild(footBtn);
+
+    if (focusTarget || hadFocusInsideWrap) {
+      const targetRow = focusTarget ? focusTarget.row : stateObj.activeRow;
+      const targetCol = focusTarget ? focusTarget.col : stateObj.activeCol;
+      if (wrap.isConnected) {
+        focusCellInDom(targetRow, targetCol);
+      } else {
+        requestAnimationFrame(() => focusCellInDom(targetRow, targetCol));
+      }
+    }
+    } finally {
+      stateObj.isRerendering = false;
+    }
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-obs-table-editor';
+    wrap.setAttribute('data-testid', 'md-table-editor');
+    wrap.contentEditable = 'false';
+
+    // Close visual table editor when focus leaves to outside both the widget and CM6 editor
+    wrap.addEventListener('focusout', (ev) => {
+      const st = (wrap as unknown as Record<string, unknown>).__aeTableState as
+        | { isRerendering?: boolean }
+        | undefined;
+      if (st?.isRerendering) return;
+      const next = ev.relatedTarget as HTMLElement | null;
+      if (next && wrap.contains(next)) return;
+      if (next && view.dom.contains(next)) return;
+      requestAnimationFrame(() => {
+        const curSt = (wrap as unknown as Record<string, unknown>).__aeTableState as
+          | { isRerendering?: boolean }
+          | undefined;
+        if (curSt?.isRerendering) return;
+        const active = document.activeElement as HTMLElement | null;
+        if (active && (wrap.contains(active) || view.dom.contains(active))) return;
+        view.dispatch({
+          effects: [setEditorFocusedEffect.of(false), closeTableVisualEffect.of(null)],
+        });
+      });
+    });
+
+    this.renderEditor(wrap, view, this.initialCell ?? { row: 0, col: 0 });
+    trackWidgetHeight(wrap, view);
+    return wrap;
+  }
+
+  updateDOM(dom: HTMLElement, view: EditorView): boolean {
+    this.renderEditor(dom, view, this.initialCell);
+    return true;
+  }
+
+  destroy(dom: HTMLElement): void {
+    untrackWidgetHeight(dom);
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
 class TableRawBannerWidget extends WidgetType {
   readonly ordinal: number;
 
@@ -791,6 +1443,27 @@ class TableRawBannerWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
+    const group = document.createElement('span');
+    group.className = 'cm-obs-table-raw-banner';
+
+    const visualBtn = document.createElement('button');
+    visualBtn.type = 'button';
+    visualBtn.className = 'cm-obs-canvas-json-done';
+    visualBtn.setAttribute('data-testid', 'md-table-show-editor-btn');
+    visualBtn.textContent = 'Table Editor';
+    visualBtn.title = 'Reopen visual table editor';
+    visualBtn.onmousedown = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      view.dispatch({
+        effects: [
+          setEditorFocusedEffect.of(true),
+          openTableVisualEffect.of({ ordinal: this.ordinal, row: 0, col: 0 }),
+        ],
+      });
+    };
+    group.appendChild(visualBtn);
+
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'cm-obs-canvas-json-done';
@@ -804,17 +1477,18 @@ class TableRawBannerWidget extends WidgetType {
         view.dispatch({
           changes: { from: view.state.doc.length, to: view.state.doc.length, insert: '\n' },
           selection: EditorSelection.cursor(view.state.doc.length + 1),
-          effects: toggleTableRawEffect.of(this.ordinal),
+          effects: [toggleTableRawEffect.of(this.ordinal), closeTableVisualEffect.of(null)],
         });
       } else {
         const afterPos = Math.min(view.state.doc.length, live.to + 1);
         view.dispatch({
           selection: EditorSelection.cursor(afterPos),
-          effects: toggleTableRawEffect.of(this.ordinal),
+          effects: [toggleTableRawEffect.of(this.ordinal), closeTableVisualEffect.of(null)],
         });
       }
     };
-    return btn;
+    group.appendChild(btn);
+    return group;
   }
 
   ignoreEvent(): boolean {
@@ -824,36 +1498,84 @@ class TableRawBannerWidget extends WidgetType {
 
 interface TableFieldState {
   focused: boolean;
+  activeVisualOrdinal: number | null;
+  initialCell: { row: number; col: number } | null;
+  /** Table ordinal whose visual editor was hidden for the CURRENT selection period only. */
+  hiddenForSelectionOrdinal: number | null;
   renderedLineSet: Set<number>;
   decorations: DecorationSet;
 }
 
 function buildTableDecorations(
   state: EditorState,
-  focused: boolean
-): { renderedLineSet: Set<number>; decorations: DecorationSet } {
+  focused: boolean,
+  activeVisualOrdinal: number | null,
+  initialCell: { row: number; col: number } | null,
+  hiddenForSelectionOrdinal: number | null
+): {
+  renderedLineSet: Set<number>;
+  decorations: DecorationSet;
+  nextActiveVisual: number | null;
+  nextHiddenForSelection: number | null;
+} {
   const renderedLineSet = new Set<number>();
   const tables = findMarkdownTables(state.doc.toString());
   if (tables.length === 0) {
-    return { renderedLineSet, decorations: Decoration.none };
+    return {
+      renderedLineSet,
+      decorations: Decoration.none,
+      nextActiveVisual: null,
+      nextHiddenForSelection: null,
+    };
   }
 
   const selRanges = state.selection.ranges;
   const builder = new RangeSetBuilder<Decoration>();
+  let nextActiveVisual: number | null = null;
+  let nextHiddenForSelection: number | null = null;
+
   for (const table of tables) {
-    const active = focused && selectionTouchesRange(selRanges, table.from, table.to);
-    if (active) {
-      const openLine = state.doc.line(table.startLine);
+    const selTouches = focused && selectionTouchesRange(selRanges, table.from, table.to);
+    const isVisualOpen = activeVisualOrdinal === table.ordinal;
+    const isSelected = selTouches || isVisualOpen;
+
+    if (isSelected) {
+      if (hiddenForSelectionOrdinal === table.ordinal && !isVisualOpen) {
+        // Editor explicitly hidden for THIS selection period -> show raw GFM Markdown + banner
+        nextHiddenForSelection = table.ordinal;
+        const openLine = state.doc.line(table.startLine);
+        builder.add(
+          openLine.to,
+          openLine.to,
+          Decoration.widget({
+            widget: new TableRawBannerWidget(table.ordinal),
+            side: 1,
+          })
+        );
+        continue;
+      }
+
+      // Default selected state: show the interactive visual Table Editor (NOT raw pipes!)
+      nextActiveVisual = table.ordinal;
+      for (let ln = table.startLine; ln <= table.endLine; ln++) {
+        renderedLineSet.add(ln);
+      }
       builder.add(
-        openLine.to,
-        openLine.to,
-        Decoration.widget({
-          widget: new TableRawBannerWidget(table.ordinal),
-          side: 1,
+        table.from,
+        table.to,
+        Decoration.replace({
+          block: true,
+          widget: new InteractiveMarkdownTableWidget(
+            table.ordinal,
+            table.startLine,
+            table.raw,
+            activeVisualOrdinal === table.ordinal ? initialCell : null
+          ),
         })
       );
       continue;
     }
+
     for (let ln = table.startLine; ln <= table.endLine; ln++) {
       renderedLineSet.add(ln);
     }
@@ -867,35 +1589,88 @@ function buildTableDecorations(
       })
     );
   }
-  return { renderedLineSet, decorations: builder.finish() };
+  return {
+    renderedLineSet,
+    decorations: builder.finish(),
+    nextActiveVisual,
+    nextHiddenForSelection,
+  };
 }
 
 export const obsidianTableField = StateField.define<TableFieldState>({
   create(state) {
-    const built = buildTableDecorations(state, false);
+    const built = buildTableDecorations(state, false, null, null, null);
     return {
       focused: false,
+      activeVisualOrdinal: null,
+      initialCell: null,
+      hiddenForSelectionOrdinal: null,
       renderedLineSet: built.renderedLineSet,
       decorations: built.decorations,
     };
   },
   update(value, tr) {
     let focused = value.focused;
+    let activeVisualOrdinal = value.activeVisualOrdinal;
+    let initialCell = value.initialCell;
+    let hiddenForSelectionOrdinal = value.hiddenForSelectionOrdinal;
     let changed = tr.docChanged || tr.selection !== null;
+
+    // If selection changed to a range outside the active visual table, close visual editor
+    if (tr.selection && activeVisualOrdinal !== null) {
+      const tables = findMarkdownTables(tr.state.doc.toString());
+      const curTable = tables[activeVisualOrdinal];
+      if (!curTable || !selectionTouchesRange(tr.state.selection.ranges, curTable.from, curTable.to)) {
+        activeVisualOrdinal = null;
+        initialCell = null;
+      }
+    }
+
     for (const eff of tr.effects) {
       if (eff.is(setEditorFocusedEffect)) {
         if (focused !== eff.value) {
           focused = eff.value;
           changed = true;
         }
+        if (!eff.value) {
+          activeVisualOrdinal = null;
+          initialCell = null;
+          hiddenForSelectionOrdinal = null;
+        }
+      } else if (eff.is(openTableVisualEffect)) {
+        activeVisualOrdinal = eff.value.ordinal;
+        initialCell = { row: eff.value.row, col: eff.value.col };
+        hiddenForSelectionOrdinal = null;
+        focused = true;
+        changed = true;
+      } else if (eff.is(hideTableVisualForSelectionEffect)) {
+        activeVisualOrdinal = null;
+        initialCell = null;
+        hiddenForSelectionOrdinal = eff.value;
+        focused = true;
+        changed = true;
+      } else if (eff.is(closeTableVisualEffect)) {
+        activeVisualOrdinal = null;
+        initialCell = null;
+        hiddenForSelectionOrdinal = null;
+        changed = true;
       } else if (eff.is(toggleTableRawEffect)) {
         changed = true;
       }
     }
     if (!changed) return value;
-    const built = buildTableDecorations(tr.state, focused);
+    const built = buildTableDecorations(
+      tr.state,
+      focused,
+      activeVisualOrdinal,
+      initialCell,
+      hiddenForSelectionOrdinal
+    );
     return {
       focused,
+      activeVisualOrdinal: built.nextActiveVisual,
+      initialCell: built.nextActiveVisual === activeVisualOrdinal ? initialCell : null,
+      hiddenForSelectionOrdinal: built.nextHiddenForSelection,
       renderedLineSet: built.renderedLineSet,
       decorations: built.decorations,
     };
@@ -903,9 +1678,15 @@ export const obsidianTableField = StateField.define<TableFieldState>({
   provide: (field) => EditorView.decorations.from(field, (v) => v.decorations),
 });
 
-export const obsidianFocusTracker: Extension = EditorView.focusChangeEffect.of(
-  (_state, focusing) => setEditorFocusedEffect.of(focusing)
-);
+export const obsidianFocusTracker: Extension = EditorView.focusChangeEffect.of((_state, focusing) => {
+  if (!focusing && typeof document !== 'undefined') {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest('.cm-obs-table-editor')) {
+      return null;
+    }
+  }
+  return setEditorFocusedEffect.of(focusing);
+});
 
 /** External line class & `[data-block-row-idx]` decoration field (for SpecFlow comments & ProjectsView bubbles). */
 export const obsidianLineClassesField = StateField.define<DecorationSet>({
@@ -1487,7 +2268,10 @@ export const obsidianLivePreviewPlugin = ViewPlugin.fromClass(
               e.is(toggleCanvasJsonEffect) ||
               e.is(toggleMermaidCodeEffect) ||
               e.is(setEditorFocusedEffect) ||
-              e.is(toggleTableRawEffect)
+              e.is(toggleTableRawEffect) ||
+              e.is(openTableVisualEffect) ||
+              e.is(hideTableVisualForSelectionEffect) ||
+              e.is(closeTableVisualEffect)
           )
         )
       ) {
@@ -2075,5 +2859,171 @@ export const obsidianTheme: Extension = EditorView.theme({
     color: 'var(--ae-accent-primary)',
     textDecoration: 'underline',
     cursor: 'pointer',
+  },
+  '.cm-obs-table-raw-banner': {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    marginLeft: '8px',
+  },
+  '.cm-obs-table-editor': {
+    margin: '10px 0',
+    borderRadius: '10px',
+    border: '1px solid var(--ae-accent-primary)',
+    backgroundColor: 'var(--ae-bg-surface)',
+    boxShadow: '0 4px 18px rgba(0, 0, 0, 0.14)',
+    overflow: 'hidden',
+  },
+  '.cm-obs-te-bar': {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: '4px',
+    padding: '6px 8px',
+    backgroundColor: 'var(--ae-bg-elevated)',
+    borderBottom: '1px solid var(--ae-border-default)',
+    fontFamily: 'var(--ae-font-sans)',
+  },
+  '.cm-obs-te-badge': {
+    fontSize: '11px',
+    fontWeight: '650',
+    color: 'var(--ae-text-muted)',
+    fontFamily: 'var(--ae-font-mono)',
+    padding: '0 6px 0 2px',
+  },
+  '.cm-obs-te-sep': {
+    width: '1px',
+    height: '14px',
+    backgroundColor: 'var(--ae-border-subtle)',
+    margin: '0 2px',
+  },
+  '.cm-obs-te-spacer': {
+    flex: '1',
+    minWidth: '6px',
+  },
+  '.cm-obs-te-btn': {
+    height: '23px',
+    padding: '0 7px',
+    borderRadius: '5px',
+    border: '1px solid var(--ae-border-subtle)',
+    backgroundColor: 'var(--ae-bg-surface)',
+    color: 'var(--ae-text-secondary)',
+    fontSize: '11px',
+    fontFamily: 'var(--ae-font-sans)',
+    fontWeight: '600',
+    cursor: 'pointer',
+  },
+  '.cm-obs-te-btn:hover': {
+    color: 'var(--ae-text-primary)',
+    borderColor: 'var(--ae-border-strong)',
+    backgroundColor: 'var(--ae-bg-hover)',
+  },
+  '.cm-obs-te-btn.is-active': {
+    color: 'var(--ae-text-primary)',
+    borderColor: 'var(--ae-accent-primary)',
+    backgroundColor: 'var(--ae-bg-hover)',
+  },
+  '.cm-obs-te-btn--primary': {
+    backgroundColor: 'var(--ae-accent-primary)',
+    borderColor: 'var(--ae-accent-primary)',
+    color: '#ffffff',
+  },
+  '.cm-obs-te-btn--primary:hover': {
+    backgroundColor: 'var(--ae-accent-primary)',
+    color: '#ffffff',
+    opacity: '0.92',
+  },
+  '.cm-obs-te-btn--danger:hover': {
+    color: 'var(--ae-rose-fg, #fb7185)',
+    borderColor: 'var(--ae-rose-fg, #fb7185)',
+  },
+  '.cm-obs-te-scroll': {
+    width: '100%',
+    overflowX: 'auto',
+  },
+  '.cm-obs-te-grid': {
+    width: '100%',
+    borderCollapse: 'collapse',
+    tableLayout: 'auto',
+  },
+  '.cm-obs-te-th, .cm-obs-te-td': {
+    padding: '0',
+    borderBottom: '1px solid var(--ae-border-subtle)',
+    borderRight: '1px solid var(--ae-border-subtle)',
+    verticalAlign: 'top',
+    minWidth: '90px',
+  },
+  '.cm-obs-te-th': {
+    backgroundColor: 'var(--ae-bg-elevated)',
+    borderBottom: '1px solid var(--ae-border-default)',
+  },
+  '.cm-obs-te-th.is-cell-active, .cm-obs-te-td.is-cell-active': {
+    boxShadow: 'inset 0 0 0 1.5px var(--ae-accent-primary)',
+  },
+  '.cm-obs-te-input': {
+    display: 'block',
+    width: '100%',
+    minHeight: '26px',
+    padding: '6px 9px',
+    border: 'none',
+    outline: 'none',
+    resize: 'none',
+    overflow: 'hidden',
+    backgroundColor: 'transparent',
+    color: 'var(--ae-text-primary)',
+    fontFamily: 'var(--ae-font-sans)',
+    fontSize: '13px',
+    lineHeight: '1.45',
+    boxSizing: 'border-box',
+  },
+  '.cm-obs-te-input--head': {
+    fontWeight: '650',
+    fontSize: '12.5px',
+  },
+  '.cm-obs-te-edge-col': {
+    width: '28px',
+    minWidth: '28px',
+    padding: '0',
+    borderBottom: '1px solid var(--ae-border-subtle)',
+    textAlign: 'center',
+    verticalAlign: 'middle',
+    backgroundColor: 'var(--ae-bg-subtle)',
+  },
+  '.cm-obs-te-edge-btn, .cm-obs-te-edge-del': {
+    width: '22px',
+    height: '22px',
+    borderRadius: '4px',
+    border: 'none',
+    backgroundColor: 'transparent',
+    color: 'var(--ae-text-muted)',
+    fontSize: '14px',
+    fontWeight: '600',
+    cursor: 'pointer',
+    lineHeight: '1',
+  },
+  '.cm-obs-te-edge-btn:hover': {
+    color: 'var(--ae-accent-primary)',
+    backgroundColor: 'var(--ae-bg-hover)',
+  },
+  '.cm-obs-te-edge-del:hover': {
+    color: 'var(--ae-rose-fg, #fb7185)',
+    backgroundColor: 'var(--ae-bg-hover)',
+  },
+  '.cm-obs-te-add-row-strip': {
+    display: 'block',
+    width: '100%',
+    padding: '5px 10px',
+    border: 'none',
+    backgroundColor: 'var(--ae-bg-subtle)',
+    color: 'var(--ae-text-muted)',
+    fontSize: '11.5px',
+    fontFamily: 'var(--ae-font-sans)',
+    fontWeight: '600',
+    textAlign: 'left',
+    cursor: 'pointer',
+  },
+  '.cm-obs-te-add-row-strip:hover': {
+    color: 'var(--ae-text-primary)',
+    backgroundColor: 'var(--ae-bg-hover)',
   },
 });
