@@ -13,6 +13,7 @@ import {
   reconcileIncomingDraftClear,
   reconcileIncomingNote,
   resolvePersistedCollabEndpointMode,
+  shouldAutoPublishLocalDraftOnSnapshot,
   type CollabActorLike,
   type CollabDraftLike,
   type CollabNoteLiveLike,
@@ -380,4 +381,61 @@ test('applyRoomSnapshotToMaps routes project snapshots into per-session rooms an
   // Other projects' cached drafts & peers remain untouched
   assert.equal(nextDrafts['draft:proj_2:sess_x']?.[selfLaptop.user_id]?.text, 'Other project draft');
   assert.equal(nextPeers['draft:proj_2:sess_x']?.length, 1);
+});
+
+test('shouldAutoPublishLocalDraftOnSnapshot prevents sleeping/waking laptop from resurrecting stale drafts', () => {
+  // Sleeping Mac wakes briefly on Power Nap (document hidden) with old pre-sleep draft -> NEVER publish
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'old draft from before sleep',
+      hubHasOwnUserDraft: false,
+      hasUnsyncedOfflineEdit: false,
+      isDocumentHidden: true,
+    }),
+    false
+  );
+
+  // Even when visible, an old pre-sleep draft that was NOT edited offline while disconnected -> NEVER publish
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'old draft already cleared on desktop',
+      hubHasOwnUserDraft: false,
+      hasUnsyncedOfflineEdit: false,
+      isDocumentHidden: false,
+    }),
+    false
+  );
+
+  // Offline-authored edit on a background/hidden window waits until window is active/visible
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'typed offline',
+      hubHasOwnUserDraft: false,
+      hasUnsyncedOfflineEdit: true,
+      isDocumentHidden: true,
+    }),
+    false
+  );
+
+  // Genuine offline-authored edit on an active visible window with empty hub -> publishes cleanly!
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'typed offline on subway',
+      hubHasOwnUserDraft: false,
+      hasUnsyncedOfflineEdit: true,
+      isDocumentHidden: false,
+    }),
+    true
+  );
+
+  // Hub already has a live draft -> do not overwrite
+  assert.equal(
+    shouldAutoPublishLocalDraftOnSnapshot({
+      localText: 'typed offline',
+      hubHasOwnUserDraft: true,
+      hasUnsyncedOfflineEdit: true,
+      isDocumentHidden: false,
+    }),
+    false
+  );
 });
