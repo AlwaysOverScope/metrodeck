@@ -4544,14 +4544,36 @@ pub async fn api_list_infra_environments(
         )
     })?;
 
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": format!("http client: {e}") })),
-                )
-            })?;
+    let effective_mode = effective_infra_auth_mode(&infra);
+    let (pinned_client, transport_verified) =
+        match resolve_verified_infra_client_and_mode(&infra, base, std::time::Duration::from_secs(6))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(warning) => {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "infra_id": infra.id,
+                    "name": infra.name,
+                    "mode": infra.mode,
+                    "allocation_mode": infra.allocation_mode,
+                    "environments": [],
+                    "warning": warning,
+                })));
+            }
+        };
+    let client = match pinned_client {
+        Some(c) => c,
+        None => {
+            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(6), false)
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": format!("http client: {e}") })),
+                    )
+                })?
+        }
+    };
 
     let caller_bearer = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -4561,27 +4583,27 @@ pub async fn api_list_infra_environments(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let can_send_oidc_to_base = infra.auth_mode != InfraAuthMode::Oidc
-        || crate::peer_federation::is_secure_oidc_peer_transport(base).await;
-    let caller_oidc_jwt = if can_send_oidc_to_base {
-        caller_bearer
-            .as_deref()
-            .filter(|t| t.split('.').count() == 3 && !crate::auth::jwt_is_expired(t))
-            .map(String::from)
+    // Gate forwarded caller credentials strictly on verified OIDC transport on BOTH attempt 1
+    // and 401 retry so caller tokens can never leak over plaintext LAN/public HTTP.
+    let safe_caller_bearer = if transport_verified {
+        caller_bearer.clone()
     } else {
         None
     };
+    let caller_oidc_jwt = safe_caller_bearer
+        .as_deref()
+        .filter(|t| t.split('.').count() == 3 && !crate::auth::jwt_is_expired(t))
+        .map(String::from);
 
-    let mut token = resolve_infra_auth_token_fresh(&state, &infra, false)
-        .await
-        .or_else(|| caller_oidc_jwt.clone())
-        .or_else(|| {
-            if can_send_oidc_to_base {
-                caller_bearer.clone()
-            } else {
-                None
-            }
-        });
+    let mut token = resolve_infra_auth_token_with_verified_transport(
+        &state,
+        &infra,
+        false,
+        transport_verified,
+    )
+    .await
+    .or_else(|| caller_oidc_jwt.clone())
+    .or_else(|| safe_caller_bearer.clone());
     let url = format!("{base}/infra/v1/environments");
     let mut req = client.get(&url);
     if let Some(ref t) = token {
@@ -4602,15 +4624,28 @@ pub async fn api_list_infra_environments(
         }
     };
 
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && infra.auth_mode == InfraAuthMode::Oidc
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && effective_mode == InfraAuthMode::Oidc
+        && transport_verified
     {
         let prev_token = token.clone();
-        let refreshed = resolve_infra_auth_token_fresh(&state, &infra, true).await;
+        let refreshed = resolve_infra_auth_token_with_verified_transport(
+            &state,
+            &infra,
+            true,
+            transport_verified,
+        )
+        .await;
         token = match refreshed {
-            Some(ref t) if Some(t.as_str()) != prev_token.as_deref() && !crate::auth::jwt_is_expired(t) => {
+            Some(ref t)
+                if Some(t.as_str()) != prev_token.as_deref() && !crate::auth::jwt_is_expired(t) =>
+            {
                 Some(t.clone())
             }
-            _ => caller_oidc_jwt.clone().or(refreshed).or_else(|| caller_bearer.clone()),
+            _ => caller_oidc_jwt
+                .clone()
+                .or(refreshed)
+                .or_else(|| safe_caller_bearer.clone()),
         };
         let mut retry = client.get(&url);
         if let Some(ref t) = token {
@@ -4668,10 +4703,26 @@ pub async fn remote_infra_provision_session(
 ) -> Result<(String, Option<String>), String> {
     let resolved_base = resolve_active_infra_base_url(state, infra).await;
     let base = resolved_base.trim_end_matches('/');
-    let mut token = resolve_infra_auth_token_fresh(state, infra, false).await;
-    let client =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false)
-            .map_err(|e| format!("http client: {e}"))?;
+    crate::extensions::validate_outbound_http_url(base, &[])
+        .map_err(|e| format!("invalid infra endpoint URL: {e}"))?;
+    let effective_auth = effective_infra_auth_mode(infra);
+    let (pinned_client, transport_verified) =
+        resolve_verified_infra_client_and_mode(infra, base, std::time::Duration::from_secs(12))
+            .await?;
+    let client = match pinned_client {
+        Some(c) => c,
+        None => {
+            crate::net_security::build_lan_http_client(std::time::Duration::from_secs(12), false)
+                .map_err(|e| format!("http client: {e}"))?
+        }
+    };
+    let mut token = resolve_infra_auth_token_with_verified_transport(
+        state,
+        infra,
+        false,
+        transport_verified,
+    )
+    .await;
 
     let trimmed_existing = existing_env_id
         .map(str::trim)
@@ -4723,9 +4774,16 @@ pub async fn remote_infra_provision_session(
             }
         };
         if env_resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            && infra.auth_mode == InfraAuthMode::Oidc
+            && effective_auth == InfraAuthMode::Oidc
+            && transport_verified
         {
-            token = resolve_infra_auth_token_fresh(state, infra, true).await;
+            token = resolve_infra_auth_token_with_verified_transport(
+                state,
+                infra,
+                true,
+                transport_verified,
+            )
+            .await;
             let mut retry = client.post(&env_url).json(&env_body);
             if let Some(ref t) = token {
                 retry = retry.bearer_auth(t);
@@ -4741,7 +4799,7 @@ pub async fn remote_infra_provision_session(
         if !env_resp.status().is_success() {
             let code = env_resp.status();
             let text = env_resp.text().await.unwrap_or_default();
-            if code == reqwest::StatusCode::UNAUTHORIZED && infra.auth_mode == InfraAuthMode::Oidc {
+            if code == reqwest::StatusCode::UNAUTHORIZED && effective_auth == InfraAuthMode::Oidc {
                 return Err(format!(
                     "remote infra '{}' rejected environment spawn (HTTP {code}): {text} — sign in again in Settings -> Account to refresh your OIDC session",
                     infra.name
@@ -4764,32 +4822,37 @@ pub async fn remote_infra_provision_session(
         (created_id.clone(), json!(created_id))
     };
 
-    // Register the session handle on the remote `ae-infra` (use a tight timeout when creating a
-    // brand-new environment so session registration bookkeeping never stalls spawn responsiveness).
+    // Register the session handle on the remote `ae-infra` (use a tight per-request timeout when
+    // creating a brand-new environment while reusing the verified/pinned `client`).
     let sess_timeout = if trimmed_existing.is_some() {
         std::time::Duration::from_secs(8)
     } else {
         std::time::Duration::from_secs(3)
     };
-    let sess_client =
-        crate::net_security::build_lan_http_client(sess_timeout, false).unwrap_or(client);
     let sess_url = format!("{base}/infra/v1/sessions");
     let sess_body = json!({
         "name": session_name,
         "environment_id": session_env_payload,
         "command": runtime_label,
     });
-    let mut sess_req = sess_client.post(&sess_url).json(&sess_body);
+    let mut sess_req = client.post(&sess_url).timeout(sess_timeout).json(&sess_body);
     if let Some(ref t) = token {
         sess_req = sess_req.bearer_auth(t);
     }
     let mut sess_resp = sess_req.send().await;
     if let Ok(ref r) = sess_resp {
         if r.status() == reqwest::StatusCode::UNAUTHORIZED
-            && infra.auth_mode == InfraAuthMode::Oidc
+            && effective_auth == InfraAuthMode::Oidc
+            && transport_verified
         {
-            token = resolve_infra_auth_token_fresh(state, infra, true).await;
-            let mut retry = sess_client.post(&sess_url).json(&sess_body);
+            token = resolve_infra_auth_token_with_verified_transport(
+                state,
+                infra,
+                true,
+                transport_verified,
+            )
+            .await;
+            let mut retry = client.post(&sess_url).timeout(sess_timeout).json(&sess_body);
             if let Some(ref t) = token {
                 retry = retry.bearer_auth(t);
             }
@@ -4819,6 +4882,14 @@ pub async fn remote_infra_provision_session(
 
 /// Tear down a provisioned environment on a remote `ae-infra` when an agent shuts down.
 pub async fn remote_infra_destroy_environment(state: &AppState, infra_id: &str, env_id: &str) {
+    let Ok(safe_env_id) = crate::net_security::validate_url_path_segment("env_id", env_id) else {
+        tracing::warn!(
+            infra_id = %infra_id,
+            env_id = %env_id,
+            "Refusing remote_infra_destroy_environment with invalid env_id path segment"
+        );
+        return;
+    };
     let Ok(infra) = state.store.get_managed_infra(infra_id) else {
         return;
     };
@@ -4827,17 +4898,64 @@ pub async fn remote_infra_destroy_environment(state: &AppState, infra_id: &str, 
     }
     let resolved_base = resolve_active_infra_base_url(state, &infra).await;
     let base = resolved_base.trim_end_matches('/');
-    let token = resolve_infra_auth_token(state, &infra);
-    let Ok(client) =
-        crate::net_security::build_lan_http_client(std::time::Duration::from_secs(8), false)
+    if crate::extensions::validate_outbound_http_url(base, &[]).is_err() {
+        tracing::warn!(
+            infra_id = %infra.id,
+            endpoint = %base,
+            "Refusing remote_infra_destroy_environment for blocked outbound URL"
+        );
+        return;
+    }
+    let effective_auth = effective_infra_auth_mode(&infra);
+    let Ok((pinned_client, transport_verified)) =
+        resolve_verified_infra_client_and_mode(&infra, base, std::time::Duration::from_secs(8))
+            .await
     else {
         return;
     };
-    let mut req = client.delete(format!("{base}/infra/v1/environments/{env_id}"));
+    let client = match pinned_client {
+        Some(c) => c,
+        None => {
+            let Ok(c) = crate::net_security::build_lan_http_client(
+                std::time::Duration::from_secs(8),
+                false,
+            ) else {
+                return;
+            };
+            c
+        }
+    };
+    let token = resolve_infra_auth_token_with_verified_transport(
+        state,
+        &infra,
+        false,
+        transport_verified,
+    )
+    .await;
+    let url = format!("{base}/infra/v1/environments/{safe_env_id}");
+    let mut req = client.delete(&url);
     if let Some(ref t) = token {
         req = req.bearer_auth(t);
     }
-    let _ = req.send().await;
+    if let Ok(resp) = req.send().await {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && effective_auth == InfraAuthMode::Oidc
+            && transport_verified
+        {
+            if let Some(fresh) = resolve_infra_auth_token_with_verified_transport(
+                state,
+                &infra,
+                true,
+                transport_verified,
+            )
+            .await
+            {
+                if Some(fresh.as_str()) != token.as_deref() {
+                    let _ = client.delete(&url).bearer_auth(fresh).send().await;
+                }
+            }
+        }
+    }
 }
 
 async fn mark_infra_health_if_changed(
@@ -8698,11 +8816,15 @@ pub async fn api_setup_infra_tailscale(
     )
     .await
     {
-        let discovered: Vec<InfraEndpointCandidate> = prune_virtual_bridge_candidates(
-            info.get("endpoints")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default(),
-        );
+        let raw_discovered: Vec<InfraEndpointCandidate> = info
+            .get("endpoints")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let discovered = prune_virtual_bridge_candidates(filter_safe_probed_endpoints(
+            &infra.endpoint,
+            &infra.endpoints,
+            raw_discovered,
+        ));
         for ep in discovered {
             if !infra.endpoints.iter().any(|e| e.url == ep.url) {
                 infra.endpoints.push(ep);
@@ -9431,11 +9553,15 @@ pub async fn api_setup_infra_netbird(
     )
     .await
     {
-        let discovered: Vec<InfraEndpointCandidate> = prune_virtual_bridge_candidates(
-            info.get("endpoints")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default(),
-        );
+        let raw_discovered: Vec<InfraEndpointCandidate> = info
+            .get("endpoints")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let discovered = prune_virtual_bridge_candidates(filter_safe_probed_endpoints(
+            &infra.endpoint,
+            &infra.endpoints,
+            raw_discovered,
+        ));
         for ep in discovered {
             if !infra.endpoints.iter().any(|e| e.url == ep.url) {
                 infra.endpoints.push(ep);
@@ -11502,6 +11628,209 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
             .unwrap_or_default();
         assert!(tombstones.contains_key("infra-192-legacy"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_list_infra_environments_never_leaks_caller_bearer_over_plaintext_lan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-infra-env-bearer-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = AppConfig {
+            db_path: tmp.join("ae.db"),
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            ..AppConfig::default()
+        };
+        let store = Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Plaintext LAN OIDC infra (even if raw auth_mode is Disabled and daemon_auth_mode=oidc)
+        // must fail closed BEFORE sending any HTTP request or leaking caller_bearer.
+        let now = Utc::now();
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("daemon_auth_mode".into(), "oidc".into());
+        let lan_oidc_infra = ManagedInfraSpec {
+            id: "infra-lan-oidc".into(),
+            name: "LAN OIDC Box".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "http://192.168.1.99:8420".into(),
+            endpoints: vec![],
+            connectivity: InfraConnectivityMode::LanOnly,
+            auth_mode: InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata,
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(lan_oidc_infra).unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer secret-caller-oidc-jwt".parse().unwrap(),
+        );
+        let resp = api_list_infra_environments(
+            State(state.clone()),
+            headers,
+            axum::extract::Path("infra-lan-oidc".into()),
+        )
+        .await
+        .expect("should return warning JSON without leaking credentials");
+        let warning = resp.0.get("warning").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            warning.contains("insecure/unverified"),
+            "expected insecure/unverified OIDC transport refusal, got: {warning}"
+        );
+
+        // Also test remote_infra_destroy_environment rejects path traversal env_id without hitting server!
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_bg = std::sync::Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(move || {
+            let hits_bg = std::sync::Arc::clone(&hits_bg);
+            async move {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let loopback_infra = ManagedInfraSpec {
+            id: "infra-loopback-destroy".into(),
+            name: "Loopback Box".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: format!("http://127.0.0.1:{port}"),
+            endpoints: vec![],
+            connectivity: InfraConnectivityMode::LanOnly,
+            auth_mode: InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        state.store.upsert_managed_infra(loopback_infra).unwrap();
+
+        for bad_env_id in ["../secrets", "a/b", "env?foo=1", "env#frag", "bad id"] {
+            remote_infra_destroy_environment(&state, "infra-loopback-destroy", bad_env_id).await;
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "malicious env_id path segments must never trigger outbound DELETE"
+        );
+
+        remote_infra_destroy_environment(&state, "infra-loopback-destroy", "env-valid_123").await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "valid env_id must issue outbound DELETE"
+        );
+
+        // remote_infra_provision_session must reject metadata SSRF and plaintext LAN OIDC
+        let bad_url_infra = ManagedInfraSpec {
+            id: "infra-metadata-ssrf".into(),
+            name: "Metadata SSRF".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: "http://169.254.169.254".into(),
+            endpoints: vec![],
+            connectivity: InfraConnectivityMode::LanOnly,
+            auth_mode: InfraAuthMode::Disabled,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: None,
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        let ssrf_err = remote_infra_provision_session(
+            &state,
+            &bad_url_infra,
+            "sess",
+            "claude",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("metadata SSRF endpoint must be rejected");
+        assert!(
+            ssrf_err.contains("invalid infra endpoint URL"),
+            "unexpected error: {ssrf_err}"
+        );
+
+        let lan_oidc_spec = state.store.get_managed_infra("infra-lan-oidc").unwrap();
+        let oidc_err = remote_infra_provision_session(
+            &state,
+            &lan_oidc_spec,
+            "sess",
+            "claude",
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("plaintext LAN OIDC provision must fail closed");
+        assert!(
+            oidc_err.contains("insecure/unverified"),
+            "unexpected error: {oidc_err}"
+        );
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

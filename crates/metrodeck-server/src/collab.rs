@@ -3348,22 +3348,14 @@ pub async fn api_collab_peer_ws_ticket(
     }
     let oidc_transport_verified = oidc_transport.is_some();
 
-    let client = match oidc_transport
-        .as_ref()
-        .and_then(|tr| crate::peer_federation::build_pinned_oidc_client(tr, Duration::from_secs(10)))
-    {
-        Some(pinned) => pinned,
-        None => reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": format!("failed to build HTTP client: {e}") })),
-                )
-            })?,
-    };
+    let client = build_peer_collab_ticket_client(oidc_transport.as_ref(), &target.name).map_err(
+        |err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err })),
+            )
+        },
+    )?;
 
     let mut token =
         resolve_peer_ws_ticket_bearer(&state, &target, oidc_transport_verified, false).await;
@@ -4100,6 +4092,49 @@ async fn handle_collab_ws(
             send_task.abort();
         }
     }
+}
+
+/// Build the HTTP client for minting a peer collab WS ticket.
+/// Explicitly fails closed if a verified `PinnedMesh` transport cannot build a DNS-pinned client
+/// (never falls open to an unpinned client), and uses the hardened `build_lan_http_client`
+/// (with `SsrfBlockingResolver`, `.no_proxy()`, `.redirect(Policy::none())`, `.connect_timeout(2s)`)
+/// for `HttpsOrLoopback` or non-OIDC peers.
+fn build_peer_collab_ticket_client_with<F>(
+    oidc_transport: Option<&crate::peer_federation::ValidatedOidcTransport>,
+    hub_name: &str,
+    build_pinned: F,
+) -> Result<reqwest::Client, String>
+where
+    F: FnOnce(&crate::peer_federation::ValidatedOidcTransport, Duration) -> Option<reqwest::Client>,
+{
+    let timeout = Duration::from_secs(10);
+    match oidc_transport {
+        Some(tr @ crate::peer_federation::ValidatedOidcTransport::PinnedMesh { addrs, .. }) => {
+            if addrs.is_empty() {
+                return Err(format!(
+                    "failed to build pinned mesh HTTP client for collab hub '{hub_name}': no verified mesh addresses"
+                ));
+            }
+            build_pinned(tr, timeout).ok_or_else(|| {
+                format!("failed to build pinned mesh HTTP client for collab hub '{hub_name}'")
+            })
+        }
+        Some(crate::peer_federation::ValidatedOidcTransport::HttpsOrLoopback) | None => {
+            crate::net_security::build_lan_http_client(timeout, false)
+                .map_err(|e| format!("failed to build HTTP client: {e}"))
+        }
+    }
+}
+
+fn build_peer_collab_ticket_client(
+    oidc_transport: Option<&crate::peer_federation::ValidatedOidcTransport>,
+    hub_name: &str,
+) -> Result<reqwest::Client, String> {
+    build_peer_collab_ticket_client_with(
+        oidc_transport,
+        hub_name,
+        crate::peer_federation::build_pinned_oidc_client,
+    )
 }
 
 #[cfg(test)]
@@ -6421,5 +6456,47 @@ mod tests {
             }
             other => panic!("expected DraftAck, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn peer_collab_ticket_client_fails_closed_when_pinned_mesh_builder_returns_none() {
+        let pinned_tr = crate::peer_federation::ValidatedOidcTransport::PinnedMesh {
+            product: crate::net_routes::MeshProduct::Tailscale,
+            host: "box.tailnet.ts.net".into(),
+            addrs: vec!["100.64.0.10:8420".parse().unwrap()],
+        };
+        let err = build_peer_collab_ticket_client_with(Some(&pinned_tr), "homelab", |_, _| None)
+            .expect_err("PinnedMesh must fail closed instead of falling back to an unpinned client");
+        assert!(
+            err.contains("pinned mesh HTTP client"),
+            "unexpected error: {err}"
+        );
+
+        let empty_pinned_tr = crate::peer_federation::ValidatedOidcTransport::PinnedMesh {
+            product: crate::net_routes::MeshProduct::Tailscale,
+            host: "box.tailnet.ts.net".into(),
+            addrs: vec![],
+        };
+        assert!(
+            build_peer_collab_ticket_client(Some(&empty_pinned_tr), "homelab").is_err(),
+            "PinnedMesh with empty addresses must fail closed"
+        );
+
+        assert!(
+            build_peer_collab_ticket_client(Some(&pinned_tr), "homelab").is_ok(),
+            "valid PinnedMesh should build pinned client"
+        );
+        assert!(
+            build_peer_collab_ticket_client(
+                Some(&crate::peer_federation::ValidatedOidcTransport::HttpsOrLoopback),
+                "homelab"
+            )
+            .is_ok(),
+            "HttpsOrLoopback should build hardened LAN client"
+        );
+        assert!(
+            build_peer_collab_ticket_client(None, "homelab").is_ok(),
+            "None transport (non-OIDC) should build hardened LAN client"
+        );
     }
 }

@@ -183,6 +183,7 @@ export interface EmbeddedCoreStatus {
   client_only: boolean;
   can_host_local_sessions: boolean;
   url?: string | null;
+  loopback_token?: string | null;
   detail: string;
 }
 
@@ -282,6 +283,15 @@ export async function cancelCliOAuthLoopbackRelay(): Promise<void> {
     await invoke<void>('cli_oauth_loopback_relay_cancel');
   } catch {
     // ignore
+  }
+}
+
+export async function prepareRelaunchSkipDaemonShutdown(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>('prepare_relaunch_skip_daemon_shutdown');
+  } catch {
+    // ignore if unavailable on older desktop shell
   }
 }
 

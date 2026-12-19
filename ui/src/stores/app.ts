@@ -15,6 +15,7 @@ import {
 } from '@/utils/syncReconcile';
 import {
   infraAttachPriority,
+  infraMatchesServerUrl,
   pickBestReachableAttachCandidate,
   selectAttachableInfras,
   selectMatchingSavedProfiles,
@@ -351,7 +352,8 @@ export const useAppStore = defineStore('app', () => {
     } catch {
       // keep raw
     }
-    const existing = loadDeviceSession(base);
+    const siblings = siblingDeviceSessionUrls(base);
+    const existing = loadDeviceSession(base, siblings);
     if (existing && existing.refreshExpiresAt - Date.now() > 7 * 24 * 3600 * 1000) {
       enrolledDeviceOrigins.add(origin);
       // Prefer the longer-lived rotating device access token on remote OIDC daemons
@@ -376,9 +378,13 @@ export const useAppStore = defineStore('app', () => {
         ? 'Android Device'
         : 'MetroDeck Client';
     enrolledDeviceOrigins.add(origin);
-    const rec = await enrollDeviceSession(base, oidcToken, settings.clientId, deviceName).catch(
-      () => null
-    );
+    const rec = await enrollDeviceSession(
+      base,
+      oidcToken,
+      settings.clientId,
+      deviceName,
+      siblings
+    ).catch(() => null);
     if (rec && rec.accessToken) {
       if (settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase().startsWith(origin)) {
         settings.authToken = rec.accessToken;
@@ -407,11 +413,12 @@ export const useAppStore = defineStore('app', () => {
   async function ensureFreshSessionTokens(force = false): Promise<string | null> {
     // 1. Prefer rotating daemon device session (`mdk_ds_` / `mdk_dr_`) when available — works
     //    for 30 days even across Android Doze, local LAN/Tailscale without public broker, etc.
-    const devSess = loadDeviceSession(settings.serverUrl);
+    const siblings = siblingDeviceSessionUrls(settings.serverUrl);
+    const devSess = loadDeviceSession(settings.serverUrl, siblings);
     if (devSess) {
       const DEV_TIMED_OUT = Symbol('dev_refresh_timeout');
       const refreshedDev = await withTimeout<DeviceSessionRecord | null | typeof DEV_TIMED_OUT>(
-        refreshDeviceSession(settings.serverUrl, settings.clientId, force),
+        refreshDeviceSession(settings.serverUrl, settings.clientId, force, siblings),
         12_000,
         DEV_TIMED_OUT
       );
@@ -469,7 +476,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function refreshOidcAuthToken(): Promise<string | null> {
-    const hasDeviceSess = Boolean(loadDeviceSession(settings.serverUrl));
+    const hasDeviceSess = Boolean(loadDeviceSessionWithSiblings(settings.serverUrl));
     if (!hasDeviceSess && !cloudSession.value?.refreshToken) return null;
     if (!inflightOidcRefresh) {
       inflightOidcRefresh = ensureFreshSessionTokens(true).finally(() => {
@@ -482,6 +489,7 @@ export const useAppStore = defineStore('app', () => {
   const api = new AeApiClient(() => ({
     baseUrl: settings.serverUrl,
     authToken: settings.authToken,
+    loopbackToken: loopbackTokenForUrl(settings.serverUrl),
     onUnauthorized: refreshOidcAuthToken,
     onAuthExpired: (path, payload) => {
       // Storage sync 401 (`session_expired: true`) means Google Drive OAuth expired on the daemon,
@@ -492,7 +500,7 @@ export const useAppStore = defineStore('app', () => {
         void refreshStorageStatus().catch(() => null);
         return;
       }
-      const devSess = loadDeviceSession(settings.serverUrl);
+      const devSess = loadDeviceSessionWithSiblings(settings.serverUrl);
       const hasUnexpiredDeviceSession = Boolean(
         devSess && devSess.refreshExpiresAt > Date.now()
       );
@@ -840,6 +848,92 @@ export const useAppStore = defineStore('app', () => {
   const daemonClientOnly = ref<boolean>(isAndroidNativeApp());
   const canHostLocalSessions = ref<boolean>(!isAndroidNativeApp());
   const embeddedCoreUrl = ref<string | null>(null);
+  const embeddedCoreLoopbackToken = ref<string | null>(null);
+
+  function normalizeOriginKey(url?: string | null): string {
+    const trimmed = (url ?? '').trim().replace(/\/+$/, '');
+    if (!trimmed) return '';
+    try {
+      return new URL(trimmed).origin.toLowerCase();
+    } catch {
+      return trimmed.toLowerCase();
+    }
+  }
+
+  function recordEmbeddedCoreStatus(st: unknown): void {
+    if (!st || typeof st !== 'object') return;
+    const obj = st as {
+      running?: boolean;
+      url?: string | null;
+      loopback_token?: string | null;
+    };
+    if (obj.running && obj.url) {
+      embeddedCoreUrl.value = obj.url;
+    }
+    const tok = typeof obj.loopback_token === 'string' ? obj.loopback_token.trim() : '';
+    if (tok) {
+      embeddedCoreLoopbackToken.value = tok;
+    }
+  }
+
+  function loopbackTokenForUrl(targetUrl?: string | null): string | null {
+    const tok = embeddedCoreLoopbackToken.value?.trim();
+    const embUrl = embeddedCoreUrl.value?.trim();
+    if (!tok || !embUrl) return null;
+    const target = normalizeOriginKey(targetUrl ?? settings.serverUrl);
+    const emb = normalizeOriginKey(embUrl);
+    if (!target || !emb || target !== emb) return null;
+    return tok;
+  }
+
+  function siblingDeviceSessionUrls(
+    targetUrl?: string | null,
+    extraUrls?: readonly string[]
+  ): string[] {
+    const target = (targetUrl ?? settings.serverUrl).trim().replace(/\/+$/, '');
+    if (!target || isLocalhostUrl(target)) return [];
+    const seen = new Set<string>([normalizeOriginKey(target)]);
+    const urls: string[] = [];
+    const add = (candidate?: string | null) => {
+      const clean = (candidate ?? '').trim().replace(/\/+$/, '');
+      if (!clean || isLocalhostUrl(clean)) return;
+      const key = normalizeOriginKey(clean);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      urls.push(clean);
+    };
+    for (const extra of extraUrls ?? []) {
+      add(extra);
+    }
+    for (const inf of managedInfras.value) {
+      if (!infraMatchesServerUrl(inf, target)) continue;
+      add(inf.endpoint);
+      for (const ep of inf.endpoints ?? []) add(ep.url);
+      const daemonList = inf.metadata?.daemon_endpoints;
+      if (daemonList) {
+        for (const part of daemonList.split(/[,;\n]+/)) add(part);
+      }
+      add(inf.metadata?.daemon_endpoint);
+    }
+    for (const prof of selectMatchingSavedProfiles(loadSavedInfras(), target)) {
+      add(prof.url);
+      for (const ep of prof.endpoints ?? []) add(ep.url);
+    }
+    return urls;
+  }
+
+  function loadDeviceSessionWithSiblings(
+    targetUrl?: string | null,
+    extraUrls?: readonly string[]
+  ): DeviceSessionRecord | null {
+    const target = (targetUrl ?? settings.serverUrl).trim();
+    if (!target) return null;
+    return loadDeviceSession(target, siblingDeviceSessionUrls(target, extraUrls));
+  }
+
+  function revokeCurrentDeviceSession(): Promise<void> {
+    return revokeDeviceSession(settings.serverUrl, siblingDeviceSessionUrls()).catch(() => {});
+  }
   let pendingMigratedRemoteUrl: string | null = null;
   const syncedCoreInfraEndpoints = new Set<string>();
   const loading = ref<boolean>(false);
@@ -884,7 +978,7 @@ export const useAppStore = defineStore('app', () => {
     const current = settings.authToken?.trim() ?? '';
     // Keep active rotating device session token (`mdk_ds_...`) intact unless expired
     if (current.startsWith('mdk_ds_')) {
-      const dev = loadDeviceSession(settings.serverUrl);
+      const dev = loadDeviceSessionWithSiblings(settings.serverUrl);
       if (dev && dev.accessExpiresAt > Date.now() + 60_000) {
         return;
       }
@@ -1342,7 +1436,7 @@ export const useAppStore = defineStore('app', () => {
     if (isAndroidNativeApp()) {
       const st = await withTimeout(ensureEmbeddedCore().catch(() => null), 4_000, null);
       if (st?.running && st.url) {
-        embeddedCoreUrl.value = st.url;
+        recordEmbeddedCoreStatus(st);
         daemonClientOnly.value = st.client_only;
         canHostLocalSessions.value = st.can_host_local_sessions;
         if (settings.serverUrl !== st.url) {
@@ -1364,7 +1458,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function preferredBearerForUrl(targetUrl?: string | null): string | undefined {
-    const dev = targetUrl ? loadDeviceSession(targetUrl) : loadDeviceSession(settings.serverUrl);
+    const dev = loadDeviceSessionWithSiblings(targetUrl ?? settings.serverUrl);
     if (dev && dev.accessExpiresAt > Date.now() + 30_000) {
       return dev.accessToken;
     }
@@ -1413,8 +1507,14 @@ export const useAppStore = defineStore('app', () => {
         null
       );
       if (race?.reachable && race.isDaemon && race.url !== settings.serverUrl) {
+        const prevServerUrl = settings.serverUrl;
+        const siblingUrls = [
+          prevServerUrl,
+          profile.url,
+          ...(profile.endpoints ?? []).map((e) => e.url),
+        ];
         settings.setServerUrl(race.url);
-        const targetDev = loadDeviceSession(race.url);
+        const targetDev = loadDeviceSessionWithSiblings(race.url, siblingUrls);
         if (targetDev && targetDev.accessExpiresAt > Date.now() + 30_000) {
           settings.authToken = targetDev.accessToken;
         } else if (profile.token && !settings.authToken) {
@@ -1436,6 +1536,7 @@ export const useAppStore = defineStore('app', () => {
   const syncEngine = new DurableSyncEngine({
     getServerUrl: () => settings.serverUrl,
     getAuthToken: () => settings.authToken,
+    getLoopbackToken: () => loopbackTokenForUrl(settings.serverUrl),
     onRefreshAuthToken: refreshOidcAuthToken,
     getClientId: () => settings.clientId,
     isSimulatedOffline: () => settings.simulatedOffline,
@@ -1450,7 +1551,7 @@ export const useAppStore = defineStore('app', () => {
       syncError.value = errMsg ?? null;
       // Avoid flashing a false "Sign in" banner only on genuine transient network/Doze hiccups
       // or while a still-unexpired rotating device session is active.
-      const devSess = loadDeviceSession(settings.serverUrl);
+      const devSess = loadDeviceSessionWithSiblings(settings.serverUrl);
       const hasUnexpiredDeviceSession = Boolean(
         devSess && devSess.refreshExpiresAt > Date.now()
       );
@@ -1472,16 +1573,21 @@ export const useAppStore = defineStore('app', () => {
       if (consecutiveFailures < minFailures || now - lastAutoHealAt < cooldownMs) return;
       lastAutoHealAt = now;
       if (isTauriRuntime() && isLocalhostUrl(settings.serverUrl)) {
+        const prevUrl = settings.serverUrl;
         void tryAutoStartDesktopLocalDaemon().then((started) => {
-          if (started) {
+          if (started && (!watchersArmed || settings.serverUrl === prevUrl)) {
             void syncEngine.forceReconnectNow().then((ok) => {
               if (ok) void refreshAll(true);
             });
           }
         });
       } else if (!isLocalhostUrl(settings.serverUrl)) {
+        const prevUrl = settings.serverUrl;
         void tryFailoverSavedEndpoint().then((switched) => {
-          if (switched) {
+          // When `watchersArmed` is true and `settings.serverUrl` changed during failover,
+          // `watch(() => settings.serverUrl)` ALREADY triggers `syncEngine.handleResume(true)`
+          // and `refreshAll(true)`. Calling `forceReconnectNow()` again would abort that first pass!
+          if (switched && (!watchersArmed || settings.serverUrl === prevUrl)) {
             void syncEngine.forceReconnectNow().then((ok) => {
               if (ok) void refreshAll(true);
             });
@@ -2130,7 +2236,11 @@ export const useAppStore = defineStore('app', () => {
       void checkCloudSessionHealth(false).catch(() => null);
     }
     if (isAndroidNativeApp() && isTauriRuntime() && isLocalhostUrl(settings.serverUrl)) {
-      void ensureEmbeddedCore().catch(() => null);
+      void ensureEmbeddedCore()
+        .then((st) => {
+          if (st) recordEmbeddedCoreStatus(st);
+        })
+        .catch(() => null);
       void syncEmbeddedMobileAuthToken();
     }
     syncEngine.handleResume(false);
@@ -2409,7 +2519,7 @@ export const useAppStore = defineStore('app', () => {
           );
           if (embeddedStatus?.running && embeddedStatus.url) {
             embeddedUrl = embeddedStatus.url;
-            embeddedCoreUrl.value = embeddedStatus.url;
+            recordEmbeddedCoreStatus(embeddedStatus);
             daemonClientOnly.value = embeddedStatus.client_only;
             canHostLocalSessions.value = embeddedStatus.can_host_local_sessions;
           } else {
@@ -2502,7 +2612,7 @@ export const useAppStore = defineStore('app', () => {
       }
 
       // Restore valid device session access token if active for current serverUrl
-      const restoredDevSess = loadDeviceSession(settings.serverUrl);
+      const restoredDevSess = loadDeviceSessionWithSiblings(settings.serverUrl);
       if (restoredDevSess && restoredDevSess.accessExpiresAt > Date.now() + 60_000) {
         if (!settings.authToken || settings.authToken.startsWith('eyJ') || settings.authToken.startsWith('mdk_ds_')) {
           settings.authToken = restoredDevSess.accessToken;
@@ -2580,7 +2690,7 @@ export const useAppStore = defineStore('app', () => {
         hydrateRemainingTranscriptsLazily(settings.serverUrl);
         if (!deviceOfflineNow) {
           void (async () => {
-            const devSess = loadDeviceSession(settings.serverUrl);
+            const devSess = loadDeviceSessionWithSiblings(settings.serverUrl);
             const jwtExp = getJwtExpMs(settings.authToken);
             const needsBootRefresh =
               (devSess && devSess.accessExpiresAt - Date.now() < 2 * 60 * 60 * 1000) ||
@@ -2627,7 +2737,7 @@ export const useAppStore = defineStore('app', () => {
       // Proactively refresh expiring tokens before booting syncEngine so waking from
       // overnight Doze connects cleanly on the very first request instead of hitting 401.
       if (!deviceOfflineNow && !skipUnconfiguredMobileLocalhost) {
-        const devSess = loadDeviceSession(settings.serverUrl);
+        const devSess = loadDeviceSessionWithSiblings(settings.serverUrl);
         const jwtExp = getJwtExpMs(settings.authToken);
         const needsBootRefresh =
           (devSess && devSess.accessExpiresAt - Date.now() < 2 * 60 * 60 * 1000) ||
@@ -3498,6 +3608,7 @@ export const useAppStore = defineStore('app', () => {
     const client = new AeApiClient(() => ({
       baseUrl: targetUrl,
       authToken: settings.authToken,
+      loopbackToken: loopbackTokenForUrl(targetUrl),
     }));
     const start = performance.now();
     try {
@@ -6712,7 +6823,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function signOutAccount() {
-    await revokeDeviceSession(settings.serverUrl).catch(() => {});
+    await revokeCurrentDeviceSession();
     clearAllDeviceSessions();
     enrolledDeviceOrigins.clear();
     let res: Awaited<ReturnType<typeof api.signOutAccount>> | null = null;
@@ -7216,8 +7327,12 @@ export const useAppStore = defineStore('app', () => {
     }
     settings.activeBranchName = branchName;
     settings.activeBranchMode = 'sandbox';
+    const prevUrl = settings.serverUrl;
     settings.setServerUrl(sandboxUrl);
-    void syncEngine.forceReconnectNow();
+    // Avoid double-reconnecting when `watch(() => settings.serverUrl)` already handles the URL change.
+    if (!watchersArmed || settings.serverUrl === prevUrl) {
+      void syncEngine.forceReconnectNow();
+    }
     await refreshAll(true);
     await refreshBranches(false);
   }
@@ -7226,7 +7341,9 @@ export const useAppStore = defineStore('app', () => {
     const returnUrl = settings.branchReturnServerUrl;
     if (returnUrl && returnUrl !== settings.serverUrl) {
       settings.setServerUrl(returnUrl);
-      void syncEngine.forceReconnectNow();
+      if (!watchersArmed) {
+        void syncEngine.forceReconnectNow();
+      }
     }
     const res = await api.stopBranch({ restore_live_alpha: restoreLiveAlpha });
     settings.activeBranchName = null;
@@ -7736,7 +7853,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function signOutCloudSession() {
-    await revokeDeviceSession(settings.serverUrl).catch(() => {});
+    await revokeDeviceSession(settings.serverUrl, siblingDeviceSessionUrls()).catch(() => {});
     clearAllDeviceSessions();
     enrolledDeviceOrigins.clear();
     syncEngine.stop(true);
@@ -8066,11 +8183,17 @@ export const useAppStore = defineStore('app', () => {
         ? null
         : pickBestReachableAttachCandidate(attachable, probeResultsById);
       if (winner) {
-        const { race } = winner;
+        const { race, infra } = winner;
+        const prevServerUrl = settings.serverUrl;
+        const siblingUrls = [
+          prevServerUrl,
+          infra.endpoint,
+          ...(infra.endpoints ?? []).map((e) => e.url),
+        ];
         settings.setServerUrl(race.url);
         // Never clobber an active 30-day rotating device session token (`mdk_ds_`) with a
         // shorter-lived or expired Google JWT during failover / attach!
-        const activeDev = loadDeviceSession(race.url);
+        const activeDev = loadDeviceSessionWithSiblings(race.url, siblingUrls);
         if (activeDev && activeDev.accessExpiresAt > Date.now() + 30_000) {
           settings.authToken = activeDev.accessToken;
         } else if (bearerToken && !settings.authToken?.startsWith('mdk_ds_')) {

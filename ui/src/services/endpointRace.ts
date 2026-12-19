@@ -48,9 +48,116 @@ function looksLikeCoreDaemon(info?: Record<string, unknown>): boolean {
   return false;
 }
 
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4) return null;
+  const a = Number(ipv4[1]);
+  const b = Number(ipv4[2]);
+  const c = Number(ipv4[3]);
+  const d = Number(ipv4[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return null;
+  return [a, b, c, d];
+}
+
+function expandIpv6Hextets(host: string): number[] | null {
+  const clean = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/%.*$/, '');
+  if (!clean.includes(':')) return null;
+
+  let working = clean;
+  const lastColon = working.lastIndexOf(':');
+  const tail = working.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const octets = parseIpv4Octets(tail);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const dbl = working.split('::');
+  if (dbl.length > 2) return null;
+  const left = dbl[0] ? dbl[0].split(':') : [];
+  const right = dbl.length === 2 && dbl[1] ? dbl[1].split(':') : [];
+
+  const parsePart = (parts: string[]): number[] | null => {
+    const nums: number[] = [];
+    for (const part of parts) {
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+      nums.push(Number.parseInt(part, 16));
+    }
+    return nums;
+  };
+
+  const leftNums = parsePart(left);
+  const rightNums = parsePart(right);
+  if (!leftNums || !rightNums) return null;
+
+  if (dbl.length === 1) {
+    return leftNums.length === 8 ? leftNums : null;
+  }
+  const missing = 8 - (leftNums.length + rightNums.length);
+  if (missing < 1) return null;
+  return [...leftNums, ...new Array<number>(missing).fill(0), ...rightNums];
+}
+
+function isCloudMetadataIpv4(a: number, b: number, c: number, d: number): boolean {
+  // AWS/GCP/Azure link-local metadata (169.254.169.254)
+  if (a === 169 && b === 254 && c === 169 && d === 254) return true;
+  // Alibaba Cloud metadata (100.100.100.200) — sits inside RFC 6598 100.64.0.0/10!
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  return false;
+}
+
+function isCloudMetadataHost(host: string): boolean {
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!clean) return false;
+  const ipv4 = parseIpv4Octets(clean);
+  if (ipv4) {
+    return isCloudMetadataIpv4(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+  }
+  const hextets = expandIpv6Hextets(clean);
+  if (hextets) {
+    // AWS IPv6 IMDSv2 metadata address: fd00:ec2::254 (normalized across any shorthand/expanded form)
+    if (
+      hextets[0] === 0xfd00 &&
+      hextets[1] === 0x0ec2 &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      hextets[5] === 0 &&
+      hextets[6] === 0 &&
+      hextets[7] === 0x0254
+    ) {
+      return true;
+    }
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+    if (
+      hextets[0] === 0 &&
+      hextets[1] === 0 &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      hextets[5] === 0xffff
+    ) {
+      return isCloudMetadataIpv4(
+        hextets[6] >> 8,
+        hextets[6] & 0xff,
+        hextets[7] >> 8,
+        hextets[7] & 0xff
+      );
+    }
+  }
+  return false;
+}
+
 function isPrivateOrMeshHttpHost(host: string): boolean {
   const clean = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!clean) return false;
+  if (isCloudMetadataHost(clean)) return false;
   // Loopback
   if (clean === 'localhost' || clean === '127.0.0.1' || clean === '::1') {
     return true;
@@ -67,14 +174,10 @@ function isPrivateOrMeshHttpHost(host: string): boolean {
     return true;
   }
   // IPv4: RFC1918 private LAN & RFC6598 Tailscale/NetBird CGNAT (100.64.0.0/10).
-  // Explicitly excludes link-local / cloud metadata (169.254.0.0/16), 0.0.0.0, and public IPs.
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(clean);
+  // Explicitly excludes link-local / cloud metadata (169.254.0.0/16, 100.100.100.200), 0.0.0.0, and public IPs.
+  const ipv4 = parseIpv4Octets(clean);
   if (ipv4) {
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
-    const c = Number(ipv4[3]);
-    const d = Number(ipv4[4]);
-    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    const [a, b] = ipv4;
     if (a === 127) return true; // 127.0.0.0/8 loopback
     if (a === 10) return true; // 10.0.0.0/8 RFC1918
     if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
@@ -83,28 +186,26 @@ function isPrivateOrMeshHttpHost(host: string): boolean {
     return false;
   }
   // IPv6 Unique Local Address (fc00::/7, includes Tailscale fd7a:115c:a1e0::/48).
-  // Explicitly excludes link-local fe80::/10 and global unicast.
-  if (clean.includes(':')) {
-    const firstHextet = clean.split(':')[0];
-    if (firstHextet && /^[0-9a-f]{1,4}$/i.test(firstHextet)) {
-      const val = Number.parseInt(firstHextet, 16);
-      if ((val & 0xfe00) === 0xfc00) return true;
-    }
+  // Explicitly excludes cloud metadata (fd00:ec2::254), link-local fe80::/10, and global unicast.
+  const hextets = expandIpv6Hextets(clean);
+  if (hextets) {
+    if ((hextets[0] & 0xfe00) === 0xfc00) return true;
   }
   return false;
 }
 
 /**
  * Returns true when an endpoint is safe to receive a `Bearer` token:
- * - Any `https://` endpoint (TLS-encrypted)
+ * - Any `https://` endpoint (TLS-encrypted), except cloud metadata IPs
  * - `http://` ONLY on loopback, WireGuard mesh VPN (Tailscale/NetBird), or private RFC1918 LAN
- * - Never plaintext public-internet `http://` or link-local/cloud-metadata (`169.254.x.x`, `fe80::`)
+ * - Never plaintext public-internet `http://` or link-local/cloud-metadata (`169.254.x.x`, `100.100.100.200`, `fd00:ec2::254`, `fe80::`)
  */
 export function isSafeBearerEndpoint(url: string): boolean {
   const raw = url.trim();
   if (!raw) return false;
   try {
     const parsed = new URL(raw);
+    if (isCloudMetadataHost(parsed.hostname)) return false;
     if (parsed.protocol === 'https:') return true;
     if (parsed.protocol !== 'http:') return false;
     return isPrivateOrMeshHttpHost(parsed.hostname);
@@ -115,7 +216,8 @@ export function isSafeBearerEndpoint(url: string): boolean {
 
 /**
  * Returns true when `url` is plaintext `http://` targeting a raw RFC1918 LAN IP,
- * Tailscale/NetBird CGNAT IP (`100.64.0.0/10`), or IPv6 ULA (`fc00::/7`).
+ * Tailscale/NetBird CGNAT IP (`100.64.0.0/10`, excluding Alibaba metadata `100.100.100.200`),
+ * or IPv6 ULA (`fc00::/7`, excluding AWS metadata `fd00:ec2::254`).
  * Android's XML `network_security_config.xml` cannot express IP CIDRs when global cleartext
  * is disabled, so Android Tauri routes these through `mobile_private_http_fetch` in Rust.
  */
@@ -126,13 +228,10 @@ export function isRawPrivateIpHttpUrl(url: string): boolean {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'http:') return false;
     const clean = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(clean);
+    if (isCloudMetadataHost(clean)) return false;
+    const ipv4 = parseIpv4Octets(clean);
     if (ipv4) {
-      const a = Number(ipv4[1]);
-      const b = Number(ipv4[2]);
-      const c = Number(ipv4[3]);
-      const d = Number(ipv4[4]);
-      if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+      const [a, b] = ipv4;
       if (a === 10) return true;
       if (a === 172 && b >= 16 && b <= 31) return true;
       if (a === 192 && b === 168) return true;
@@ -140,10 +239,9 @@ export function isRawPrivateIpHttpUrl(url: string): boolean {
       return false;
     }
     if (clean.includes(':') && clean !== '::1') {
-      const firstHextet = clean.split(':')[0];
-      if (firstHextet && /^[0-9a-f]{1,4}$/i.test(firstHextet)) {
-        const val = Number.parseInt(firstHextet, 16);
-        if ((val & 0xfe00) === 0xfc00) return true;
+      const hextets = expandIpv6Hextets(clean);
+      if (hextets && (hextets[0] & 0xfe00) === 0xfc00) {
+        return true;
       }
     }
     return false;
@@ -577,10 +675,10 @@ export function isLocalhostUrl(url?: string | null): boolean {
 }
 
 function isTailscaleCgnatIp(host: string): boolean {
-  const m = host.match(/^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return false;
-  const second = Number(m[1]);
-  return second >= 64 && second <= 127;
+  const octets = parseIpv4Octets(host);
+  if (!octets) return false;
+  if (isCloudMetadataIpv4(octets[0], octets[1], octets[2], octets[3])) return false;
+  return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
 }
 
 function classifyEndpointKind(url: string): InfraEndpointKind {

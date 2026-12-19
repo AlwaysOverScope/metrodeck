@@ -1926,6 +1926,96 @@ fn peer_relay_poll_interval() -> Duration {
     Duration::from_secs(3)
 }
 
+const PEER_RELAY_BACKOFF_SECS: [u64; 4] = [3, 10, 30, 60];
+const PEER_RELAY_HEALTHY_STREAM_SECS: u64 = 30;
+const MAX_PEER_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerRelayOutcome {
+    delivered_events: u64,
+    connected_duration: Duration,
+}
+
+impl PeerRelayOutcome {
+    fn failed() -> Self {
+        Self {
+            delivered_events: 0,
+            connected_duration: Duration::ZERO,
+        }
+    }
+
+    fn was_healthy(&self) -> bool {
+        self.delivered_events > 0
+            || self.connected_duration >= Duration::from_secs(PEER_RELAY_HEALTHY_STREAM_SECS)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerRelayBackoff {
+    consecutive_failures: usize,
+    delay: Duration,
+    next_retry_at: Instant,
+}
+
+impl PeerRelayBackoff {
+    fn record_outcome(prev: Option<Self>, outcome: PeerRelayOutcome, now: Instant) -> Self {
+        if outcome.was_healthy() {
+            let delay = Duration::from_secs(PEER_RELAY_BACKOFF_SECS[0]);
+            Self {
+                consecutive_failures: 0,
+                delay,
+                next_retry_at: now + delay,
+            }
+        } else {
+            let fail_idx = prev
+                .map(|p| p.consecutive_failures)
+                .unwrap_or(0)
+                .min(PEER_RELAY_BACKOFF_SECS.len() - 1);
+            let delay = Duration::from_secs(PEER_RELAY_BACKOFF_SECS[fail_idx]);
+            Self {
+                consecutive_failures: (fail_idx + 1).min(PEER_RELAY_BACKOFF_SECS.len() - 1),
+                delay,
+                next_retry_at: now + delay,
+            }
+        }
+    }
+}
+
+/// Append a raw SSE chunk into a byte buffer capped at `max_line_bytes`, splitting on `b'\n'`
+/// BEFORE UTF-8 decoding so multi-byte UTF-8 characters split across TCP chunks never corrupt.
+/// Returns `Err(())` if any single buffered line exceeds `max_line_bytes`.
+fn drain_sse_lines_from_chunk(
+    line_buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_line_bytes: usize,
+) -> Result<Vec<String>, ()> {
+    let mut lines = Vec::new();
+    let mut rest = chunk;
+    while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+        let part = &rest[..nl_pos];
+        if line_buf.len().saturating_add(part.len()) > max_line_bytes {
+            line_buf.clear();
+            return Err(());
+        }
+        line_buf.extend_from_slice(part);
+        if line_buf.last() == Some(&b'\r') {
+            line_buf.pop();
+        }
+        let decoded = String::from_utf8_lossy(line_buf).into_owned();
+        line_buf.clear();
+        lines.push(decoded);
+        rest = &rest[nl_pos + 1..];
+    }
+    if !rest.is_empty() {
+        if line_buf.len().saturating_add(rest.len()) > max_line_bytes {
+            line_buf.clear();
+            return Err(());
+        }
+        line_buf.extend_from_slice(rest);
+    }
+    Ok(lines)
+}
+
 /// Continuously subscribe to live SSE streams from every reachable peer daemon (`?local_only=1`)
 /// and republish their live session/approval events into this local core's event stream.
 ///
@@ -1937,6 +2027,8 @@ fn peer_relay_poll_interval() -> Duration {
 pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let cursors: std::sync::Arc<Mutex<HashMap<String, i64>>> =
+            std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let backoffs: std::sync::Arc<Mutex<HashMap<String, PeerRelayBackoff>>> =
             std::sync::Arc::new(Mutex::new(HashMap::new()));
         let mut active_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
         let poll_every = peer_relay_poll_interval();
@@ -1962,7 +2054,14 @@ pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
                 }
                 true
             });
+            if let Ok(mut guard) = cursors.lock() {
+                guard.retain(|id, _| configured_ids.contains(id));
+            }
+            if let Ok(mut guard) = backoffs.lock() {
+                guard.retain(|id, _| configured_ids.contains(id));
+            }
 
+            let now = Instant::now();
             for peer in peers {
                 if !live_ids.contains(&peer.infra_id) {
                     continue;
@@ -1981,11 +2080,27 @@ pub fn spawn_peer_event_relay(state: AppState) -> tokio::task::JoinHandle<()> {
                 if active_tasks.contains_key(&peer.infra_id) {
                     continue;
                 }
+                let in_backoff = backoffs
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&peer.infra_id).copied())
+                    .is_some_and(|b| now < b.next_retry_at);
+                if in_backoff {
+                    continue;
+                }
                 let state_bg = state.clone();
                 let cursors_bg = std::sync::Arc::clone(&cursors);
+                let backoffs_bg = std::sync::Arc::clone(&backoffs);
                 let infra_id = peer.infra_id.clone();
+                let infra_id_bg = infra_id.clone();
                 let handle = tokio::spawn(async move {
-                    run_single_peer_sse_relay(state_bg, peer, cursors_bg).await;
+                    let outcome = run_single_peer_sse_relay(state_bg, peer, cursors_bg).await;
+                    if let Ok(mut guard) = backoffs_bg.lock() {
+                        let prev = guard.get(&infra_id_bg).copied();
+                        let next =
+                            PeerRelayBackoff::record_outcome(prev, outcome, Instant::now());
+                        guard.insert(infra_id_bg, next);
+                    }
                 });
                 active_tasks.insert(infra_id, handle);
             }
@@ -1999,12 +2114,14 @@ async fn run_single_peer_sse_relay(
     state: AppState,
     peer: PeerDaemon,
     cursors: std::sync::Arc<Mutex<HashMap<String, i64>>>,
-) {
+) -> PeerRelayOutcome {
     // Peer is reachable: immediately flush any locally-queued subway prompts waiting on it.
     let _ = crate::engine::drain_prompts_waiting_for_infra(&state, &peer.infra_id).await;
 
     // Determine starting cursor: on first connect, anchor at the peer's current `latest_seq` so
     // we stream live changes without replaying ancient history into the local SQLite log.
+    // Only record the cursor when `/healthz` succeeds with a valid `latest_seq`; if `/healthz`
+    // fails, return early so we never pin the cursor to `0` and replay full history.
     let start_seq = {
         let existing = cursors
             .lock()
@@ -2014,11 +2131,12 @@ async fn run_single_peer_sse_relay(
         if let Some(seq) = existing {
             seq
         } else {
-            let probe_seq = proxy_peer_get(&state, &peer, "/healthz")
-                .await
-                .ok()
-                .and_then(|v| v.get("latest_seq").and_then(|n| n.as_i64()))
-                .unwrap_or(0);
+            let Ok(health) = proxy_peer_get(&state, &peer, "/healthz").await else {
+                return PeerRelayOutcome::failed();
+            };
+            let Some(probe_seq) = health.get("latest_seq").and_then(|n| n.as_i64()) else {
+                return PeerRelayOutcome::failed();
+            };
             cursors
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2033,17 +2151,17 @@ async fn run_single_peer_sse_relay(
     );
 
     if crate::extensions::validate_outbound_http_url(&url, &[]).is_err() {
-        return;
+        return PeerRelayOutcome::failed();
     }
 
     // Build hardened streaming client (connect timeout only; no total request timeout for SSE,
     // no redirects, no proxy, SSRF-blocking or mesh-pinned DNS resolver).
     let (client, transport_verified) = if peer.auth_mode == InfraAuthMode::Oidc {
         if peer.configured_auth_mode != InfraAuthMode::Oidc {
-            return;
+            return PeerRelayOutcome::failed();
         }
         let Some(tr) = resolve_secure_oidc_peer_transport(&url).await else {
-            return;
+            return PeerRelayOutcome::failed();
         };
         let built = match &tr {
             ValidatedOidcTransport::HttpsOrLoopback => reqwest::Client::builder()
@@ -2060,7 +2178,7 @@ async fn run_single_peer_sse_relay(
             }
         };
         let Some(c) = built else {
-            return;
+            return PeerRelayOutcome::failed();
         };
         (c, true)
     } else {
@@ -2073,29 +2191,28 @@ async fn run_single_peer_sse_relay(
             ))
             .build()
         else {
-            return;
+            return PeerRelayOutcome::failed();
         };
         (c, true)
     };
 
+    let initial_token = if peer.auth_mode != InfraAuthMode::Disabled {
+        resolve_peer_auth_token_with_verified_transport(&state, &peer, false, transport_verified)
+            .await
+    } else {
+        None
+    };
     let mut req = client.get(&url).header("accept", "text/event-stream");
-    if peer.auth_mode != InfraAuthMode::Disabled {
-        if let Some(tok) = resolve_peer_auth_token_with_verified_transport(
-            &state,
-            &peer,
-            false,
-            transport_verified,
-        )
-        .await
-        {
-            req = req.bearer_auth(tok);
-        }
+    if let Some(ref tok) = initial_token {
+        req = req.bearer_auth(tok);
     }
 
     let Ok(Ok(mut resp)) = tokio::time::timeout(Duration::from_secs(5), req.send()).await else {
-        return;
+        return PeerRelayOutcome::failed();
     };
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && peer.auth_mode != InfraAuthMode::Disabled
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && peer.auth_mode == InfraAuthMode::Oidc
+        && transport_verified
     {
         if let Some(fresh) = resolve_peer_auth_token_with_verified_transport(
             &state,
@@ -2105,35 +2222,46 @@ async fn run_single_peer_sse_relay(
         )
         .await
         {
-            let Ok(Ok(r2)) = tokio::time::timeout(
-                Duration::from_secs(5),
-                client
-                    .get(&url)
-                    .header("accept", "text/event-stream")
-                    .bearer_auth(fresh)
-                    .send(),
-            )
-            .await
-            else {
-                return;
-            };
-            resp = r2;
+            if Some(fresh.as_str()) != initial_token.as_deref() {
+                let Ok(Ok(r2)) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client
+                        .get(&url)
+                        .header("accept", "text/event-stream")
+                        .bearer_auth(fresh)
+                        .send(),
+                )
+                .await
+                else {
+                    return PeerRelayOutcome::failed();
+                };
+                resp = r2;
+            }
         }
     }
     if !resp.status().is_success() {
-        return;
+        return PeerRelayOutcome::failed();
     }
 
-    let mut line_buf = String::new();
+    let connected_at = Instant::now();
+    let mut delivered_events: u64 = 0;
+    let mut line_buf: Vec<u8> = Vec::new();
     let mut last_transcript_ping: HashMap<String, Instant> = HashMap::new();
 
     loop {
         match tokio::time::timeout(Duration::from_secs(35), resp.chunk()).await {
             Ok(Ok(Some(chunk))) => {
-                line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(nl) = line_buf.find('\n') {
-                    let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
-                    line_buf.drain(..=nl);
+                let Ok(lines) =
+                    drain_sse_lines_from_chunk(&mut line_buf, &chunk, MAX_PEER_SSE_LINE_BYTES)
+                else {
+                    tracing::warn!(
+                        infra_id = %peer.infra_id,
+                        max_bytes = MAX_PEER_SSE_LINE_BYTES,
+                        "Peer SSE relay line exceeded maximum buffer size; closing stream"
+                    );
+                    break;
+                };
+                for raw_line in lines {
                     let Some(json_str) = raw_line.strip_prefix("data:") else {
                         continue;
                     };
@@ -2145,6 +2273,7 @@ async fn run_single_peer_sse_relay(
                     else {
                         continue;
                     };
+                    delivered_events = delivered_events.saturating_add(1);
                     // Advance peer cursor unconditionally so reconnections stay gap-free.
                     if let Ok(mut guard) = cursors.lock() {
                         let cur = guard.entry(peer.infra_id.clone()).or_insert(0);
@@ -2213,6 +2342,11 @@ async fn run_single_peer_sse_relay(
             // Stream closed, error, or keepalive silence > 35s -> exit task so supervisor reconnects.
             _ => break,
         }
+    }
+
+    PeerRelayOutcome {
+        delivered_events,
+        connected_duration: connected_at.elapsed(),
     }
 }
 
@@ -3657,5 +3791,178 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn peer_relay_backoff_progresses_and_resets_after_healthy_stream() {
+        let t0 = Instant::now();
+        let b1 = PeerRelayBackoff::record_outcome(None, PeerRelayOutcome::failed(), t0);
+        assert_eq!(b1.delay, Duration::from_secs(3));
+        let b2 = PeerRelayBackoff::record_outcome(Some(b1), PeerRelayOutcome::failed(), t0);
+        assert_eq!(b2.delay, Duration::from_secs(10));
+        let b3 = PeerRelayBackoff::record_outcome(Some(b2), PeerRelayOutcome::failed(), t0);
+        assert_eq!(b3.delay, Duration::from_secs(30));
+        let b4 = PeerRelayBackoff::record_outcome(Some(b3), PeerRelayOutcome::failed(), t0);
+        assert_eq!(b4.delay, Duration::from_secs(60));
+        let b5 = PeerRelayBackoff::record_outcome(Some(b4), PeerRelayOutcome::failed(), t0);
+        assert_eq!(b5.delay, Duration::from_secs(60));
+
+        // Reset after delivering >= 1 event
+        let healthy_ev = PeerRelayBackoff::record_outcome(
+            Some(b5),
+            PeerRelayOutcome {
+                delivered_events: 1,
+                connected_duration: Duration::from_secs(2),
+            },
+            t0,
+        );
+        assert_eq!(healthy_ev.delay, Duration::from_secs(3));
+        assert_eq!(healthy_ev.consecutive_failures, 0);
+
+        // Next failure restarts at 3s -> 10s
+        let after_reset =
+            PeerRelayBackoff::record_outcome(Some(healthy_ev), PeerRelayOutcome::failed(), t0);
+        assert_eq!(after_reset.delay, Duration::from_secs(3));
+        let second_after_reset =
+            PeerRelayBackoff::record_outcome(Some(after_reset), PeerRelayOutcome::failed(), t0);
+        assert_eq!(second_after_reset.delay, Duration::from_secs(10));
+
+        // Reset after lasting >= 30s even with zero events
+        let healthy_dur = PeerRelayBackoff::record_outcome(
+            Some(b5),
+            PeerRelayOutcome {
+                delivered_events: 0,
+                connected_duration: Duration::from_secs(30),
+            },
+            t0,
+        );
+        assert_eq!(healthy_dur.delay, Duration::from_secs(3));
+        assert_eq!(healthy_dur.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn peer_sse_byte_buffer_preserves_split_utf8_and_enforces_cap() {
+        let mut buf = Vec::new();
+        // Split a 3-byte UTF-8 em-dash ("—", 0xE2 0x80 0x94) and 4-byte character ("🚀") across chunks
+        let full = "data: {\"text\":\"hello — world 🚀\"}\r\n".as_bytes();
+        let mut collected = Vec::new();
+        for b in full {
+            let lines = drain_sse_lines_from_chunk(&mut buf, &[*b], MAX_PEER_SSE_LINE_BYTES)
+                .expect("valid line under cap");
+            collected.extend(lines);
+        }
+        assert_eq!(collected, vec!["data: {\"text\":\"hello — world 🚀\"}"]);
+        assert!(buf.is_empty());
+
+        // Exceeding max_line_bytes without a newline must fail closed and clear buffer.
+        let mut capped_buf = Vec::new();
+        assert!(drain_sse_lines_from_chunk(&mut capped_buf, &[b'a'; 16], 16).is_ok());
+        assert!(
+            drain_sse_lines_from_chunk(&mut capped_buf, &[b'b'], 16).is_err(),
+            "line exceeding cap must error so relay closes the stream"
+        );
+        assert!(capped_buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_relay_does_not_pin_cursor_zero_on_healthz_failure_and_skips_401_retry_for_pairing() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-relay-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            db_path: tmp.join("ae.db"),
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        // 1. Peer whose /healthz returns 500 must NOT insert cursor=0
+        let stream_hits_1 = std::sync::Arc::new(AtomicUsize::new(0));
+        let sh1 = std::sync::Arc::clone(&stream_hits_1);
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let app1 = Router::new()
+            .route("/healthz", get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }))
+            .route(
+                "/api/v1/events/stream",
+                get(move || {
+                    let sh1 = std::sync::Arc::clone(&sh1);
+                    async move {
+                        sh1.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+        let srv1 = tokio::spawn(async move {
+            let _ = axum::serve(listener1, app1).await;
+        });
+
+        let cursors = std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let peer1 = PeerDaemon {
+            infra_id: "peer-healthz-fail".into(),
+            infra_name: "FailBox".into(),
+            base_url: format!("http://127.0.0.1:{port1}"),
+            hosts: vec![],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+        };
+        let outcome1 =
+            run_single_peer_sse_relay(state.clone(), peer1, std::sync::Arc::clone(&cursors)).await;
+        assert!(!outcome1.was_healthy());
+        assert!(
+            !cursors.lock().unwrap().contains_key("peer-healthz-fail"),
+            "failed /healthz must not pin cursor to 0"
+        );
+        assert_eq!(stream_hits_1.load(Ordering::SeqCst), 0);
+
+        // 2. PairingToken peer returning 401 on /api/v1/events/stream must NOT retry 401
+        let stream_hits_2 = std::sync::Arc::new(AtomicUsize::new(0));
+        let sh2 = std::sync::Arc::clone(&stream_hits_2);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let app2 = Router::new()
+            .route("/healthz", get(|| async { Json(json!({ "ok": true, "latest_seq": 42 })) }))
+            .route(
+                "/api/v1/events/stream",
+                get(move || {
+                    let sh2 = std::sync::Arc::clone(&sh2);
+                    async move {
+                        sh2.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::UNAUTHORIZED
+                    }
+                }),
+            );
+        let srv2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+
+        let peer2 = PeerDaemon {
+            infra_id: "peer-pairing-401".into(),
+            infra_name: "PairBox".into(),
+            base_url: format!("http://127.0.0.1:{port2}"),
+            hosts: vec![],
+            auth_mode: InfraAuthMode::PairingToken,
+            configured_auth_mode: InfraAuthMode::PairingToken,
+        };
+        let outcome2 =
+            run_single_peer_sse_relay(state.clone(), peer2, std::sync::Arc::clone(&cursors)).await;
+        assert!(!outcome2.was_healthy());
+        assert_eq!(cursors.lock().unwrap().get("peer-pairing-401").copied(), Some(42));
+        assert_eq!(
+            stream_hits_2.load(Ordering::SeqCst),
+            1,
+            "PairingToken peer must not retry 401"
+        );
+
+        srv1.abort();
+        srv2.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -12,7 +12,7 @@ use axum::Json;
 use chrono::Utc;
 use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 
 use crate::engine::execute_idempotent_command;
 use crate::state::AppState;
@@ -114,6 +114,53 @@ fn is_truthy_query_flag(v: Option<&str>) -> bool {
 ///
 /// First subscribes to the live broadcast bus, then replays any missed events from SQLite WAL
 /// (`seq > cursor`), then streams live events strictly monotonically with 15s keepalive pings.
+/// Stream live broadcast events after `last_replayed`.
+/// When the broadcast ring buffer overflows (`BroadcastStreamRecvError::Lagged`), emits a single
+/// `sync.resync_required` SSE frame and closes the stream cleanly so clients immediately reconnect
+/// from `lastSeenSeq` and replay missed events gap-free from SQLite WAL.
+fn build_live_sse_stream(
+    rx: tokio::sync::broadcast::Receiver<ServerEvent>,
+    last_replayed: i64,
+    local_only: bool,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    stream::unfold(
+        (BroadcastStream::new(rx), false),
+        move |(mut bs, closing)| async move {
+            if closing {
+                return None;
+            }
+            loop {
+                match bs.next().await {
+                    Some(Ok(ev)) => {
+                        if ev.seq > last_replayed
+                            && (!local_only
+                                || ev.payload.get("_relayed_from_infra_id").is_none())
+                        {
+                            let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                            let frame = Event::default()
+                                .id(ev.seq.to_string())
+                                .event(ev.event_type)
+                                .data(data);
+                            return Some((Ok::<Event, Infallible>(frame), (bs, false)));
+                        }
+                    }
+                    Some(Err(BroadcastStreamRecvError::Lagged(skipped))) => {
+                        tracing::warn!(
+                            skipped,
+                            "SSE live broadcast lagged; emitting sync.resync_required and closing stream for WAL catch-up"
+                        );
+                        let frame = Event::default().event("sync.resync_required").data(
+                            serde_json::json!({ "skipped": skipped }).to_string(),
+                        );
+                        return Some((Ok::<Event, Infallible>(frame), (bs, true)));
+                    }
+                    None => return None,
+                }
+            }
+        },
+    )
+}
+
 pub async fn event_stream(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -155,24 +202,7 @@ pub async fn event_stream(
         )
     }));
 
-    let live_stream = BroadcastStream::new(rx).filter_map(move |msg| {
-        let out = match msg {
-            Ok(ev)
-                if ev.seq > last_replayed
-                    && (!local_only || ev.payload.get("_relayed_from_infra_id").is_none()) =>
-            {
-                let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-                Some(Ok::<Event, Infallible>(
-                    Event::default()
-                        .id(ev.seq.to_string())
-                        .event(ev.event_type)
-                        .data(data),
-                ))
-            }
-            _ => None,
-        };
-        std::future::ready(out)
-    });
+    let live_stream = build_live_sse_stream(rx, last_replayed, local_only);
 
     // Flush an immediate SSE comment frame so WebView2 / Chromium / reverse proxies receive
     // response headers and the first body chunk in <1ms even when `after_seq == latest_seq`.
@@ -229,6 +259,54 @@ mod tests {
                 (14, "agent.status_changed", Some("a1")),
                 (15, "agent.transcript_updated", Some("a1")),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_sse_stream_emits_resync_required_and_closes_on_broadcast_lag() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<ServerEvent>(4);
+        let mut live = Box::pin(build_live_sse_stream(rx, 5, true));
+
+        // Event <= last_replayed is skipped; relayed event under local_only=true is skipped;
+        // normal event > last_replayed is yielded.
+        let mut relayed = mk_event(6, "agent.status_changed", Some("a1"));
+        relayed.payload = json!({ "_relayed_from_infra_id": "peer-1" });
+        let _ = tx.send(mk_event(5, "agent.status_changed", Some("a1")));
+        let _ = tx.send(relayed);
+        let _ = tx.send(mk_event(7, "agent.status_changed", Some("a1")));
+
+        let first = live
+            .next()
+            .await
+            .expect("normal event should be yielded")
+            .unwrap();
+        let first_debug = format!("{first:?}");
+        assert!(
+            first_debug.contains("id: 7") && first_debug.contains("event: agent.status_changed"),
+            "unexpected first SSE frame: {first_debug}"
+        );
+
+        // Overflow the capacity-4 broadcast channel without polling `live` to trigger Lagged.
+        for seq in 8..=15 {
+            let _ = tx.send(mk_event(seq, "agent.status_changed", Some("a1")));
+        }
+
+        let lag_frame = live
+            .next()
+            .await
+            .expect("lagged stream must emit sync.resync_required frame instead of swallowing")
+            .unwrap();
+        let lag_debug = format!("{lag_frame:?}");
+        assert!(
+            lag_debug.contains("event: sync.resync_required") && lag_debug.contains("skipped"),
+            "expected sync.resync_required frame, got: {lag_debug}"
+        );
+
+        // Stream MUST terminate cleanly immediately after emitting sync.resync_required so the
+        // client reconnects from lastSeenSeq and replays missed events gap-free from SQLite WAL.
+        assert!(
+            live.next().await.is_none(),
+            "SSE stream must close cleanly after broadcast lag"
         );
     }
 }

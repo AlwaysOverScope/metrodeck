@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.3.13] - 2026-12-19
+
+### Security
+
+- **embedded-core, mobile**: Replaced wildcard CORS on Android/mobile embedded Core with strict WebView/localhost `Origin` + loopback `Host` validation and a per-launch random `X-MetroDeck-Loopback-Token` carried over Tauri IPC; hardened outbound peer HTTP clients with `Policy::none()`, `.no_proxy()`, `PrivateHttpSafeDnsResolver`, `validate_private_http_url`, and HTTPS/mesh Bearer transport enforcement.
+- **federation, oidc**: Closed plaintext OIDC token leaks and unpinned DNS paths in `storage_sync::run_homelab_peer_sync`, `infra_registry::api_list_infra_environments` (401 caller-bearer retry), `remote_infra_provision_session`, `remote_infra_destroy_environment` (plus `env_id` path validation and async MagicDNS `*.ts.net` auth), and `collab::api_mint_peer_collab_ws_ticket` (fail-closed `PinnedMesh` + `build_lan_http_client`); filtered Tailscale/NetBird probed endpoints and blocked `100.100.100.200` / `[fd00:ec2::254]` metadata IPs in `endpointRace.ts`.
+
+### Fixes
+
+- **networking, auth, sse**: Added 60s negative retry backoff to JWKS 24h stale-on-error grace (eliminating serial 2–5s `fetch_gate` stall storms during outages), moved `api_refresh_device_session` SQLite allowlist checks outside the cache mutex, added exponential backoff + `/healthz`-guarded cursors + 2 MiB UTF-8-safe byte line buffering to peer SSE relays, and terminated server/embedded SSE streams cleanly on `BroadcastStreamRecvError::Lagged` so clients replay missed events gap-free from SQLite WAL.
+- **ui, sync, failover**: Stopped window focus from aborting active `syncNow()` passes, wired epoch/AbortController cancellation and unconditional `in_flight` demotion into `dispatchCommandFast`, removed duplicate `forceReconnectNow()` calls on URL failover, switched `enrollDeviceSession`/`revokeDeviceSession` to `transportAwareFetch()` with cross-origin sibling lookup across LAN↔Tailscale failover, fixed `WorkView.vue` poll cadence during HTTP-poll fallback, and propagated persistent SSE 401 failures cleanly.
+- **desktop, supervisor**: Stopped Windows Host-mode tasks before restarting in `kick_host_service()`, added `SKIP_DAEMON_SHUTDOWN_ON_EXIT` to prevent exiting desktop updaters from killing incoming relaunched daemons, sorted `check_local_daemon` loopback probes IPv4-first with 150ms timeouts, fixed `build_status` downgrade false-positives (`version_newer`), and parallelized + cached mobile `embedded_core::discover_peers`.
+
 ## [v0.3.12] - 2026-12-19
 
 ### Features

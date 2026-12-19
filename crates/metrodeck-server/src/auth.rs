@@ -51,6 +51,7 @@ pub const SUPPORTED_OIDC_ALGS: &[&str] = &[
 const CLOCK_SKEW_SECS: i64 = 30;
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(3600);
 const JWKS_STALE_ON_ERROR_MAX: Duration = Duration::from_secs(24 * 3600);
+const JWKS_ERROR_BACKOFF: Duration = Duration::from_secs(60);
 const JWKS_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub const DEVICE_ACCESS_PREFIX: &str = "mdk_ds_";
@@ -252,6 +253,18 @@ fn verify_jwk_signature(
 struct CachedJwks {
     fetched_at: Instant,
     keys: Vec<JwkKey>,
+    next_retry_at: Option<Instant>,
+}
+
+impl CachedJwks {
+    fn is_fresh_or_in_error_backoff(&self, now: Instant) -> bool {
+        let age = now.saturating_duration_since(self.fetched_at);
+        if age < JWKS_CACHE_TTL {
+            return true;
+        }
+        age < JWKS_STALE_ON_ERROR_MAX
+            && self.next_retry_at.is_some_and(|retry_at| now < retry_at)
+    }
 }
 
 /// Security (SRV-R6-M2): DNS resolver for non-loopback OIDC issuers that blocks all cloud
@@ -479,9 +492,10 @@ impl DaemonOidcVerifier {
         let issuer_is_loopback = is_loopback_url_host(&key);
         validate_oidc_outbound_url("issuer_url", &key, issuer_is_loopback)?;
         if !force_refresh {
+            let now = Instant::now();
             let cache = self.jwks_cache.read().await;
             if let Some(entry) = cache.get(&key) {
-                if entry.fetched_at.elapsed() < JWKS_CACHE_TTL {
+                if entry.is_fresh_or_in_error_backoff(now) {
                     return Ok(entry.keys.clone());
                 }
             }
@@ -490,9 +504,10 @@ impl DaemonOidcVerifier {
         // Single-flight gate so concurrent requests never stampede upstream OIDC discovery/JWKS.
         let _gate = self.fetch_gate.lock().await;
         if !force_refresh {
+            let now = Instant::now();
             let cache = self.jwks_cache.read().await;
             if let Some(entry) = cache.get(&key) {
-                if entry.fetched_at.elapsed() < JWKS_CACHE_TTL {
+                if entry.is_fresh_or_in_error_backoff(now) {
                     return Ok(entry.keys.clone());
                 }
             }
@@ -521,21 +536,26 @@ impl DaemonOidcVerifier {
                     CachedJwks {
                         fetched_at: Instant::now(),
                         keys: keys.clone(),
+                        next_retry_at: None,
                     },
                 );
                 Ok(keys)
             }
             Err(err) => {
                 // Stale-on-error grace: during transient internet/DNS outages on a homelab,
-                // serve previously verified JWKS (up to 24h old) instead of returning 401.
-                let cache = self.jwks_cache.read().await;
-                if let Some(entry) = cache.get(&key) {
-                    let age = entry.fetched_at.elapsed();
+                // serve previously verified JWKS (up to 24h old) and apply a 60s retry backoff
+                // so requests return cached keys in <1ms without serially blocking on `fetch_gate`.
+                let mut cache = self.jwks_cache.write().await;
+                if let Some(entry) = cache.get_mut(&key) {
+                    let now = Instant::now();
+                    let age = now.saturating_duration_since(entry.fetched_at);
                     if age < JWKS_STALE_ON_ERROR_MAX {
+                        entry.next_retry_at = Some(now + JWKS_ERROR_BACKOFF);
                         tracing::warn!(
                             issuer = %key,
                             error = %err,
                             age_secs = age.as_secs(),
+                            retry_after_secs = JWKS_ERROR_BACKOFF.as_secs(),
                             "OIDC JWKS upstream fetch failed; serving stale cached JWKS within 24h grace"
                         );
                         return Ok(entry.keys.clone());
@@ -1590,12 +1610,105 @@ pub async fn api_refresh_device_session(
         )
     })?;
 
+    // Phase 1: validate token state under the device-sessions mutex and release BEFORE SQLite I/O.
+    let (sub, email, matched_session_id) = {
+        let mut guard = device_sessions_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let list = load_device_sessions_locked(&mut guard, &path);
+
+        // 1. Reuse detection: if this refresh token was already rotated out, revoke the entire family!
+        if let Some(reused_family) = list
+            .iter()
+            .find(|s| {
+                s.used_refresh_hashes
+                    .iter()
+                    .any(|h| constant_time_eq(h.as_bytes(), presented_hash.as_bytes()))
+            })
+            .map(|s| s.family_id.clone())
+        {
+            let mut kicked_sessions = Vec::new();
+            for s in list.iter_mut() {
+                if s.family_id == reused_family {
+                    s.revoked = true;
+                    kicked_sessions.push(s.session_id.clone());
+                }
+            }
+            persist_device_sessions(&path, list);
+            drop(guard);
+            for sid in kicked_sessions {
+                state.collab.kick_device_session(&sid);
+            }
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "refresh token reuse detected — device session revoked" })),
+            ));
+        }
+
+        let Some(idx) = list
+            .iter()
+            .position(|s| constant_time_eq(s.refresh_hash.as_bytes(), presented_hash.as_bytes()))
+        else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "invalid or expired device refresh token" })),
+            ));
+        };
+
+        let sess = &list[idx];
+        if sess.revoked {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "device session has been revoked" })),
+            ));
+        }
+        if now > sess.refresh_expires_at || now > sess.created_at + DEVICE_SESSION_MAX_AGE_SECS {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "device refresh token has expired — please sign in again" })),
+            ));
+        }
+        if let Some(cid) = body.client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if sess.client_id != cid {
+                return Err((
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "ok": false, "error": "device session client_id mismatch" })),
+                ));
+            }
+        }
+        (
+            sess.subject.clone(),
+            sess.email.clone(),
+            sess.session_id.clone(),
+        )
+    };
+
+    // Phase 2: perform SQLite allow-list verification OUTSIDE `device_sessions_cache()` mutex.
+    let still_allowed = identity_is_still_allowed(&state, &sub, email.as_deref());
+
+    // Phase 3: re-acquire mutex to commit revocation or atomic refresh-token rotation.
     let mut guard = device_sessions_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let list = load_device_sessions_locked(&mut guard, &path);
 
-    // 1. Reuse detection: if this refresh token was already rotated out, revoke the entire family!
+    if !still_allowed {
+        if let Some(s) = list
+            .iter_mut()
+            .find(|s| s.session_id == matched_session_id)
+        {
+            s.revoked = true;
+            persist_device_sessions(&path, list);
+        }
+        drop(guard);
+        state.collab.kick_device_session(&matched_session_id);
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "account is no longer authorized for this daemon" })),
+        ));
+    }
+
+    // Re-check reuse detection in case a concurrent refresh rotated this token during Phase 2.
     if let Some(reused_family) = list
         .iter()
         .find(|s| {
@@ -1632,36 +1745,17 @@ pub async fn api_refresh_device_session(
             Json(json!({ "ok": false, "error": "invalid or expired device refresh token" })),
         ));
     };
-
-    let sess = &list[idx];
-    if sess.revoked {
+    if list[idx].revoked {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "device session has been revoked" })),
         ));
     }
-    if now > sess.refresh_expires_at || now > sess.created_at + DEVICE_SESSION_MAX_AGE_SECS {
+    if now > list[idx].refresh_expires_at || now > list[idx].created_at + DEVICE_SESSION_MAX_AGE_SECS
+    {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "device refresh token has expired — please sign in again" })),
-        ));
-    }
-    if let Some(cid) = body.client_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if sess.client_id != cid {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "ok": false, "error": "device session client_id mismatch" })),
-            ));
-        }
-    }
-    let sub = sess.subject.clone();
-    let email = sess.email.clone();
-    if !identity_is_still_allowed(&state, &sub, email.as_deref()) {
-        list[idx].revoked = true;
-        persist_device_sessions(&path, list);
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "account is no longer authorized for this daemon" })),
         ));
     }
 
@@ -1682,6 +1776,7 @@ pub async fn api_refresh_device_session(
     let session_id = list[idx].session_id.clone();
 
     persist_device_sessions(&path, list);
+    drop(guard);
 
     Ok(Json(json!({
         "ok": true,
@@ -3483,6 +3578,7 @@ mod tests {
                 CachedJwks {
                     fetched_at: two_hours_ago,
                     keys: vec![cached_key.clone()],
+                    next_retry_at: None,
                 },
             );
             let served = verifier
@@ -3491,6 +3587,26 @@ mod tests {
                 .expect("stale JWKS within 24h grace must be served when upstream is unreachable");
             assert_eq!(served.len(), 1);
             assert_eq!(served[0].kid.as_deref(), Some("kid-cached-1"));
+
+            // Verify error backoff was recorded and subsequent reads bypass `fetch_gate` (<1ms).
+            {
+                let cache = verifier.jwks_cache.read().await;
+                let entry = cache.get(&issuer).expect("cached entry must remain");
+                assert!(
+                    entry.next_retry_at.is_some_and(|t| t > Instant::now()),
+                    "upstream error must set future next_retry_at backoff"
+                );
+            }
+            let _held_gate = verifier.fetch_gate.lock().await;
+            let fast_served = tokio::time::timeout(
+                Duration::from_millis(100),
+                verifier.fetch_jwks(&issuer, false),
+            )
+            .await
+            .expect("backoff-protected JWKS read must not block on fetch_gate")
+            .expect("stale JWKS within backoff window must succeed immediately");
+            assert_eq!(fast_served[0].kid.as_deref(), Some("kid-cached-1"));
+            drop(_held_gate);
         }
 
         // 2. When no cached entry exists (or cache expired past 24h), upstream failure must fail closed.
@@ -3507,12 +3623,112 @@ mod tests {
                 CachedJwks {
                     fetched_at: too_old,
                     keys: vec![cached_key],
+                    next_retry_at: Some(Instant::now() + JWKS_ERROR_BACKOFF),
                 },
             );
             assert!(
                 verifier.fetch_jwks(&issuer, false).await.is_err(),
-                "JWKS older than 24h grace must fail closed on upstream error"
+                "JWKS older than 24h grace must fail closed on upstream error even if next_retry_at is set"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn api_refresh_device_session_rotates_and_revokes_disallowed_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "ae-auth-refresh-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::state::AppConfig {
+            db_path: dir.join("ae.db"),
+            credentials_dir: dir.join("creds"),
+            workspaces_dir: dir.join("workspaces"),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc_allowed_subs: vec!["sub-ok".into()],
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        let allowed = VerifiedOidcIdentity {
+            sub: "sub-ok".into(),
+            email: Some("ok@example.com".into()),
+            from_device_session: false,
+            expires_at: Some(chrono::Utc::now().timestamp() + 300),
+            device_session_id: None,
+        };
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/device-session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "client_id": "c-refresh" }).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(allowed);
+        let created = api_create_device_session(State(state.clone()), req)
+            .await
+            .unwrap()
+            .0;
+        let refresh_1 = created["refresh_token"].as_str().unwrap().to_string();
+
+        // 1. Valid refresh rotates token cleanly.
+        let rotated = api_refresh_device_session(
+            State(state.clone()),
+            Json(RefreshDeviceSessionBody {
+                refresh_token: refresh_1.clone(),
+                client_id: Some("c-refresh".into()),
+            }),
+        )
+        .await
+        .expect("allowed identity must rotate cleanly")
+        .0;
+        let refresh_2 = rotated["refresh_token"].as_str().unwrap().to_string();
+        assert_ne!(refresh_1, refresh_2);
+
+        // 2. Disallowed subject is revoked and rejected with 403.
+        let disallowed = VerifiedOidcIdentity {
+            sub: "sub-removed".into(),
+            email: Some("removed@example.com".into()),
+            from_device_session: false,
+            expires_at: Some(chrono::Utc::now().timestamp() + 300),
+            device_session_id: None,
+        };
+        let mut req2 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/auth/device-session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "client_id": "c-disallowed" }).to_string()))
+            .unwrap();
+        req2.extensions_mut().insert(disallowed);
+        let created2 = api_create_device_session(State(state.clone()), req2)
+            .await
+            .unwrap()
+            .0;
+        let refresh_disallowed = created2["refresh_token"].as_str().unwrap().to_string();
+
+        let (status, _) = api_refresh_device_session(
+            State(state.clone()),
+            Json(RefreshDeviceSessionBody {
+                refresh_token: refresh_disallowed.clone(),
+                client_id: Some("c-disallowed".into()),
+            }),
+        )
+        .await
+        .expect_err("disallowed identity must be rejected");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Re-attempting after revocation returns 401 (revoked).
+        let (status2, _) = api_refresh_device_session(
+            State(state.clone()),
+            Json(RefreshDeviceSessionBody {
+                refresh_token: refresh_disallowed,
+                client_id: Some("c-disallowed".into()),
+            }),
+        )
+        .await
+        .expect_err("revoked session must remain revoked");
+        assert_eq!(status2, StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
