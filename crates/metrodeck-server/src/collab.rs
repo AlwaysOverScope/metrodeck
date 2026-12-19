@@ -789,6 +789,9 @@ struct RoomState {
     draft_versions: HashMap<String, u64>,
     /// Bounded recent committed OT ops per user slot for transforming concurrent edits.
     draft_op_history: HashMap<String, VecDeque<CommittedDraftOp>>,
+    /// Highest committed `client_op_id` per WebSocket connection (`conn_id -> op_id`) so a
+    /// duplicate/retransmitted op on the same connection is idempotently acked and never doubled.
+    last_client_op_id: HashMap<String, u64>,
     /// Latest ephemeral live note buffer / cursor overlay.
     note: Option<CollabNoteLiveState>,
     /// Monotonic server-assigned note revision.
@@ -803,6 +806,7 @@ impl RoomState {
             drafts: HashMap::new(),
             draft_versions: HashMap::new(),
             draft_op_history: HashMap::new(),
+            last_client_op_id: HashMap::new(),
             note: None,
             note_revision: 0,
             last_activity: Instant::now(),
@@ -987,6 +991,7 @@ fn disconnect_connections_locked(
                 let key = (scope_key.clone(), room_id.clone());
                 if let Some(room) = inner.rooms.get_mut(&key) {
                     room.peers.remove(&conn_id);
+                    room.last_client_op_id.remove(&conn_id);
                     room.last_activity = Instant::now();
                 }
                 let recipients = draft_or_room_recipients_locked(
@@ -2026,6 +2031,31 @@ impl CollabHub {
         let mut adj_cursor_end = cursor_end.or(cursor_start);
         let client_op_id = op.as_ref().and_then(|o| o.client_op_id);
 
+        // Idempotency guard: if this exact WebSocket connection already committed `client_op_id`
+        // (or a higher op ID), never apply it a second time — re-emit an authoritative `DraftAck`
+        // so duplicate retries can never double characters.
+        if let Some(cid) = client_op_id {
+            if room
+                .last_client_op_id
+                .get(conn_id)
+                .is_some_and(|&prev| cid <= prev)
+            {
+                let ack = CollabServerFrame::DraftAck {
+                    room_id,
+                    project_id,
+                    session_key,
+                    version: current_ver,
+                    client_op_id: Some(cid),
+                    text: current_text.to_string(),
+                    ops: Vec::new(),
+                    cursor_start: adj_cursor_start.map(|v| v.min(utf16_len(current_text))),
+                    cursor_end: adj_cursor_end.map(|v| v.min(utf16_len(current_text))),
+                };
+                broadcast_or_evict_locked(&mut inner, vec![conn_id.to_string()], ack);
+                return Ok(());
+            }
+        }
+
         let (committed_ops, next_text) = if let Some(incoming_op) = op {
             // If an existing warm draft was authored by a DIFFERENT device that is no longer
             // connected to this room (e.g. a laptop that went to sleep), and an active device
@@ -2140,6 +2170,9 @@ impl CollabHub {
 
         room.draft_versions
             .insert(actor.user_id.clone(), next_version);
+        if let Some(cid) = client_op_id {
+            room.last_client_op_id.insert(conn_id.to_string(), cid);
+        }
         {
             let hist = room
                 .draft_op_history
@@ -6315,6 +6348,76 @@ mod tests {
                     text, "Fresh desktop prompt",
                     "sleeping Mac's orphaned warm draft must NOT be merged back into Desktop's box"
                 );
+            }
+            other => panic!("expected DraftAck, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_client_op_id_on_same_connection_is_idempotent_and_never_doubles_text() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_idemp".into(),
+        };
+        let (tx_win, mut rx_win) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (conn_win, _) = hub
+            .register_connection(
+                scope,
+                make_actor("user_alex", "win-pc", "Windows PC", CollabRole::Owner),
+                tx_win,
+            )
+            .unwrap();
+        let room = "draft:proj_1:sess_idemp";
+        hub.join_room(&conn_win, room, 32, true).unwrap();
+        while rx_win.try_recv().is_ok() {}
+
+        let op = CollabTextOp {
+            base_version: 0,
+            index: 0,
+            delete_count: 0,
+            insert: "doubling".into(),
+            client_op_id: Some(7),
+        };
+        // First delivery commits "doubling" at v1
+        hub.handle_draft_update_with_op(
+            &conn_win,
+            room.into(),
+            "proj_1".into(),
+            "sess_idemp".into(),
+            "doubling".into(),
+            Some(8),
+            Some(8),
+            1,
+            Some(op.clone()),
+            true,
+        )
+        .unwrap();
+        match rx_win.try_recv().expect("first DraftAck") {
+            CollabServerFrame::DraftAck { version, text, .. } => {
+                assert_eq!(version, 1);
+                assert_eq!(text, "doubling");
+            }
+            other => panic!("expected DraftAck, got {other:?}"),
+        }
+
+        // Duplicate delivery of client_op_id=7 on the same connection MUST NOT double to "doublingdoubling"
+        hub.handle_draft_update_with_op(
+            &conn_win,
+            room.into(),
+            "proj_1".into(),
+            "sess_idemp".into(),
+            "doubling".into(),
+            Some(8),
+            Some(8),
+            1,
+            Some(op),
+            true,
+        )
+        .unwrap();
+        match rx_win.try_recv().expect("idempotent DraftAck") {
+            CollabServerFrame::DraftAck { version, text, .. } => {
+                assert_eq!(version, 1);
+                assert_eq!(text, "doubling");
             }
             other => panic!("expected DraftAck, got {other:?}"),
         }
