@@ -295,6 +295,33 @@ async function handleDragMouseDown(e: MouseEvent) {
       <button
         type="button"
         class="settings-btn"
+        :class="{ 'settings-btn--active': app.presentationOverlayOpen }"
+        data-testid="titlebar-present-btn"
+        :title="
+          app.presentationOverlayOpen
+            ? 'Exit Presentation Mode (Ctrl+Shift+L)'
+            : 'Presentation Mode — Laser, Draw, Highlight & Erase (Ctrl+Shift+L)'
+        "
+        :aria-label="
+          app.presentationOverlayOpen ? 'Exit Presentation Mode' : 'Open Presentation Mode'
+        "
+        :aria-pressed="app.presentationOverlayOpen"
+        @click="app.presentationOverlayOpen = !app.presentationOverlayOpen"
+      >
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+          <circle cx="11.2" cy="4.8" r="1.9" fill="currentColor" />
+          <path
+            d="M2.2 13.8 9.2 6.8M11.2 1.3v1.2M14.7 4.8h-1.2M13.5 2.5l-.85.85M13.5 7.1l-.85-.85"
+            stroke="currentColor"
+            stroke-width="1.35"
+            stroke-linecap="round"
+          />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="settings-btn"
         :class="{ 'settings-btn--active': props.area === 'config' }"
         :title="props.area === 'config' ? 'Close Settings' : 'Settings & Configuration'"
         :aria-label="props.area === 'config' ? 'Close Settings' : 'Open Settings'"
