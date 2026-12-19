@@ -515,6 +515,51 @@ fn shutdown_on_quit_respects_host_mode() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn shutdown_on_app_exit_respects_relaunch_skip_flag() {
+    let _home = TempHome::new("shutdown-skip");
+    let mut core = spawn_long_running_at(&installed_binary_path().unwrap());
+    save_config(&DaemonSupervisorConfig { host_mode: false, ..Default::default() }).unwrap();
+
+    super::set_skip_daemon_shutdown_on_exit(true);
+    super::shutdown_on_app_exit();
+    assert!(
+        is_alive(&mut core),
+        "relaunch handoff: shutdown_on_app_exit must not kill the incoming app's daemon when skip flag is set"
+    );
+
+    super::set_skip_daemon_shutdown_on_exit(false);
+    super::shutdown_on_app_exit();
+    assert!(
+        exits_within(&mut core, SHUTDOWN_TIMEOUT),
+        "normal exit after clearing skip flag must stop Core"
+    );
+}
+
+#[test]
+fn windows_host_service_kick_stops_existing_instance_before_run() {
+    // Because the Windows Host-mode task uses <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>,
+    // `kick_host_service` must end the running task and stop app-managed Core before `schtasks /Run`.
+    let kick_start = SUPERVISOR_SRC
+        .find("fn kick_host_service() -> bool")
+        .expect("kick_host_service must exist");
+    let kick_body = &SUPERVISOR_SRC[kick_start..kick_start + 1400];
+    let end_pos = kick_body
+        .find(r#"["/End", "/TN", WINDOWS_TASK]"#)
+        .expect("Windows kick_host_service must call schtasks /End before /Run");
+    let stop_pos = kick_body
+        .find("stop_app_managed(&load_config_fast())")
+        .expect("Windows kick_host_service must call stop_app_managed before /Run");
+    let run_pos = kick_body
+        .find(r#"["/Run", "/TN", WINDOWS_TASK]"#)
+        .expect("Windows kick_host_service must call schtasks /Run");
+    assert!(
+        end_pos < run_pos && stop_pos < run_pos,
+        "Windows kick_host_service must stop existing task/process before /Run"
+    );
+}
+
 #[test]
 fn quit_hook_is_wired_to_app_exit() {
     assert!(

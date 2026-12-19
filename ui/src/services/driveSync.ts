@@ -106,12 +106,34 @@ function saveDeviceSessionMap(map: Record<string, DeviceSessionRecord>): void {
   void durableStorage.setMetaValue(DEVICE_SESSIONS_KEY, map).catch(() => {});
 }
 
-export function loadDeviceSession(serverUrl: string): DeviceSessionRecord | null {
+export function loadDeviceSession(
+  serverUrl: string,
+  fallbackUrls?: readonly string[]
+): DeviceSessionRecord | null {
   const origin = normalizeServerOrigin(serverUrl);
   if (!origin) return null;
-  const rec = loadDeviceSessionMap()[origin];
-  if (!rec || !rec.accessToken || !rec.refreshToken) return null;
-  return rec;
+  const map = loadDeviceSessionMap();
+  const direct = map[origin];
+  if (direct && direct.accessToken && direct.refreshToken) {
+    return direct;
+  }
+  if (fallbackUrls && fallbackUrls.length > 0) {
+    for (const candidate of fallbackUrls) {
+      const altOrigin = normalizeServerOrigin(candidate);
+      if (!altOrigin || altOrigin === origin) continue;
+      const alt = map[altOrigin];
+      if (alt && alt.accessToken && alt.refreshToken) {
+        const reassociated: DeviceSessionRecord = {
+          ...alt,
+          serverOrigin: origin,
+        };
+        map[origin] = reassociated;
+        saveDeviceSessionMap(map);
+        return reassociated;
+      }
+    }
+  }
+  return null;
 }
 
 export function saveDeviceSession(serverUrl: string, rec: DeviceSessionRecord): void {
@@ -119,6 +141,15 @@ export function saveDeviceSession(serverUrl: string, rec: DeviceSessionRecord): 
   if (!origin) return;
   const map = loadDeviceSessionMap();
   map[origin] = { ...rec, serverOrigin: origin };
+  // Keep any sibling LAN/Tailscale origin entries sharing the same sessionId synchronized
+  // so rotating a single-use refresh token on Tailscale never leaves a stale token under LAN.
+  if (rec.sessionId) {
+    for (const [key, existing] of Object.entries(map)) {
+      if (key !== origin && existing?.sessionId === rec.sessionId) {
+        map[key] = { ...rec, serverOrigin: key };
+      }
+    }
+  }
   saveDeviceSessionMap(map);
 }
 
@@ -127,7 +158,15 @@ export function clearDeviceSession(serverUrl: string): void {
   if (!origin) return;
   const map = loadDeviceSessionMap();
   if (origin in map) {
+    const removedSessionId = map[origin]?.sessionId;
     delete map[origin];
+    if (removedSessionId) {
+      for (const [key, existing] of Object.entries(map)) {
+        if (existing?.sessionId === removedSessionId) {
+          delete map[key];
+        }
+      }
+    }
     saveDeviceSessionMap(map);
   }
 }
@@ -173,32 +212,37 @@ export async function enrollDeviceSession(
   serverUrl: string,
   oidcBearerToken: string,
   clientId: string,
-  deviceName: string
+  deviceName: string,
+  fallbackUrls?: readonly string[]
 ): Promise<DeviceSessionRecord | null> {
   const base = serverUrl.trim().replace(/\/+$/, '');
   const tok = oidcBearerToken.trim();
   if (!base || !tok || !isSafeBearerEndpoint(base)) return null;
-  // Already have a healthy non-expiring device session for this server
-  const existing = loadDeviceSession(base);
+  // Already have a healthy non-expiring device session for this server (or a sibling LAN/Tailscale endpoint)
+  const existing = loadDeviceSession(base, fallbackUrls);
   if (existing && existing.refreshExpiresAt - Date.now() > 7 * 24 * 3600 * 1000) {
     return existing;
   }
   try {
     const ctrl = new AbortController();
     const tid = setTimeout(() => ctrl.abort(), 10_000);
-    const resp = await fetch(`${base}/api/v1/auth/device-session`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${tok}`,
+    const resp = await transportAwareFetch(
+      `${base}/api/v1/auth/device-session`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${tok}`,
+        },
+        body: JSON.stringify({
+          client_id: clientId,
+          device_name: deviceName,
+        }),
+        signal: ctrl.signal,
       },
-      body: JSON.stringify({
-        client_id: clientId,
-        device_name: deviceName,
-      }),
-      signal: ctrl.signal,
-    }).finally(() => clearTimeout(tid));
+      10_000
+    ).finally(() => clearTimeout(tid));
     if (!resp.ok) return null;
     const data = (await resp.json().catch(() => null)) as {
       ok?: boolean;
@@ -237,12 +281,13 @@ export async function enrollDeviceSession(
 export async function refreshDeviceSession(
   serverUrl: string,
   clientId: string,
-  force = false
+  force = false,
+  fallbackUrls?: readonly string[]
 ): Promise<DeviceSessionRecord | null> {
   const base = serverUrl.trim().replace(/\/+$/, '');
   const origin = normalizeServerOrigin(base);
   if (!origin || !isSafeBearerEndpoint(base)) return null;
-  const current = loadDeviceSession(base);
+  const current = loadDeviceSession(base, fallbackUrls);
   if (!current) return null;
   const now = Date.now();
   if (!force && current.accessExpiresAt - now > DEVICE_SESSION_REFRESH_MARGIN_MS) {
@@ -330,20 +375,27 @@ export async function refreshDeviceSession(
   return task;
 }
 
-export async function revokeDeviceSession(serverUrl: string): Promise<void> {
+export async function revokeDeviceSession(
+  serverUrl: string,
+  fallbackUrls?: readonly string[]
+): Promise<void> {
   const base = serverUrl.trim().replace(/\/+$/, '');
-  const rec = loadDeviceSession(base);
+  const rec = loadDeviceSession(base, fallbackUrls);
   clearDeviceSession(base);
   if (!rec || !base || !isSafeBearerEndpoint(base)) return;
   try {
-    await fetch(`${base}/api/v1/auth/device-session/revoke`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        refresh_token: rec.refreshToken,
-        access_token: rec.accessToken,
-      }),
-    });
+    await transportAwareFetch(
+      `${base}/api/v1/auth/device-session/revoke`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          refresh_token: rec.refreshToken,
+          access_token: rec.accessToken,
+        }),
+      },
+      10_000
+    );
   } catch {
     // best-effort revoke
   }

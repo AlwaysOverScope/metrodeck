@@ -130,7 +130,7 @@ import type {
   SpecFlowTaskActionRequest,
   SpecFlowTasksResponse,
 } from '@/types/specflow';
-import { isSafeBearerEndpoint, transportAwareFetch } from './endpointRace';
+import { isLocalhostUrl, isSafeBearerEndpoint, transportAwareFetch } from './endpointRace';
 
 export class ApiHttpError extends Error {
   constructor(
@@ -146,6 +146,8 @@ export class ApiHttpError extends Error {
 export interface ApiClientConfig {
   baseUrl: string;
   authToken?: string;
+  /** Optional per-process loopback token for Android embedded core (`X-MetroDeck-Loopback-Token`). */
+  loopbackToken?: string | null;
   /** Called once on HTTP 401 to refresh an expired OIDC JWT and retry the request seamlessly. */
   onUnauthorized?: () => Promise<string | null>;
   /** Called when an authenticated request still returns HTTP 401 after refresh failed. */
@@ -164,9 +166,15 @@ export class AeApiClient {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     };
-    const token = (tokenOverride ?? this.getConfig().authToken)?.trim();
-    if (token && isSafeBearerEndpoint(this.base())) {
+    const cfg = this.getConfig();
+    const base = this.base();
+    const token = (tokenOverride ?? cfg.authToken)?.trim();
+    if (token && isSafeBearerEndpoint(base)) {
       h.Authorization = `Bearer ${token}`;
+    }
+    const loopbackToken = cfg.loopbackToken?.trim();
+    if (loopbackToken && isLocalhostUrl(base)) {
+      h['X-MetroDeck-Loopback-Token'] = loopbackToken;
     }
     return h;
   }

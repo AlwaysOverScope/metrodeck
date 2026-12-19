@@ -75,6 +75,31 @@ fn normalize_loopback_host(host: Option<String>) -> Result<String, String> {
     }
 }
 
+#[cfg(not(mobile))]
+fn sort_loopback_addrs_ipv4_first(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut loopback: Vec<SocketAddr> = addrs.into_iter().filter(|a| a.ip().is_loopback()).collect();
+    loopback.sort_by_key(|a| !a.is_ipv4());
+    loopback
+}
+
+#[cfg(not(mobile))]
+fn probe_loopback_addrs_tcp(addrs: &[SocketAddr], per_addr_timeout: Duration) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err("Could not resolve loopback daemon host address".to_string());
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, per_addr_timeout) {
+            Ok(_) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(match last_err {
+        Some(err) => format!("Connection refused or timed out: {err}"),
+        None => "Could not resolve loopback daemon host address".to_string(),
+    })
+}
+
 #[tauri::command]
 async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonProbeResult {
     #[cfg(mobile)]
@@ -107,16 +132,11 @@ async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonPr
 
         let target_clone = target.clone();
         let probe = tokio::task::spawn_blocking(move || {
-            let resolved: Option<SocketAddr> = target_clone
+            let resolved = target_clone
                 .to_socket_addrs()
-                .ok()
-                .and_then(|mut iter| iter.find(|a| a.ip().is_loopback()));
-            let Some(addr) = resolved else {
-                return Err("Could not resolve loopback daemon host address".to_string());
-            };
-            TcpStream::connect_timeout(&addr, Duration::from_millis(900))
-                .map(|_| ())
-                .map_err(|err| format!("Connection refused or timed out: {err}"))
+                .map(sort_loopback_addrs_ipv4_first)
+                .unwrap_or_default();
+            probe_loopback_addrs_tcp(&resolved, Duration::from_millis(150))
         })
         .await;
 
@@ -144,7 +164,13 @@ async fn check_local_daemon(host: Option<String>, port: Option<u16>) -> DaemonPr
 }
 
 #[tauri::command]
+fn prepare_relaunch_skip_daemon_shutdown() {
+    daemon_supervisor::set_skip_daemon_shutdown_on_exit(true);
+}
+
+#[tauri::command]
 fn restart_desktop_app(app: tauri::AppHandle) {
+    daemon_supervisor::set_skip_daemon_shutdown_on_exit(true);
     app.restart();
 }
 
@@ -216,6 +242,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             check_local_daemon,
+            prepare_relaunch_skip_daemon_shutdown,
             restart_desktop_app,
             desktop_updater::check_desktop_app_update,
             desktop_updater::apply_desktop_app_update,
@@ -313,6 +340,35 @@ mod tests {
         assert!(normalize_loopback_host(Some("169.254.169.254".into())).is_err());
         assert!(normalize_loopback_host(Some("example.com".into())).is_err());
         assert!(normalize_loopback_host(Some("0.0.0.0".into())).is_err());
+    }
+
+    #[cfg(not(mobile))]
+    #[test]
+    fn check_local_daemon_sorts_ipv4_first_and_falls_back_across_loopback_addrs() {
+        use super::{probe_loopback_addrs_tcp, sort_loopback_addrs_ipv4_first};
+        use std::net::{SocketAddr, TcpListener};
+        use std::time::Duration;
+
+        let v6: SocketAddr = "[::1]:8420".parse().unwrap();
+        let v4: SocketAddr = "127.0.0.1:8420".parse().unwrap();
+        let non_loopback: SocketAddr = "192.168.1.50:8420".parse().unwrap();
+        let sorted = sort_loopback_addrs_ipv4_first([v6, non_loopback, v4]);
+        assert_eq!(sorted, vec![v4, v6]);
+
+        // Closed port followed by a live IPv4 listener must succeed via multi-addr fallback
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dead_addr: SocketAddr = format!("127.0.0.1:{dead_port}").parse().unwrap();
+        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+
+        assert!(
+            probe_loopback_addrs_tcp(&[dead_addr, live_addr], Duration::from_millis(150)).is_ok(),
+            "probe_loopback_addrs_tcp must try subsequent resolved addresses"
+        );
+        assert!(probe_loopback_addrs_tcp(&[], Duration::from_millis(150)).is_err());
     }
 
     #[test]

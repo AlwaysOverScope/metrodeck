@@ -943,9 +943,15 @@ pub async fn apply_desktop_app_update(
                     let _ = fs::remove_file(&staged);
                     return Err(format!("Failed replacing AppImage atomically: {e}"));
                 }
-                Command::new(&appimage_path)
-                    .spawn()
-                    .map_err(|e| format!("Replaced AppImage but failed to relaunch: {e}"))?;
+                // Stop the old app-owned daemon synchronously before launching the updated
+                // AppImage and skip exit-time shutdown so the exiting process cannot kill
+                // the incoming AppImage's freshly started daemon.
+                crate::daemon_supervisor::set_skip_daemon_shutdown_on_exit(true);
+                crate::daemon_supervisor::shutdown_owned_daemon_before_relaunch();
+                if let Err(e) = Command::new(&appimage_path).spawn() {
+                    crate::daemon_supervisor::set_skip_daemon_shutdown_on_exit(false);
+                    return Err(format!("Replaced AppImage but failed to relaunch: {e}"));
+                }
                 schedule_clean_exit(app);
                 return Ok(DesktopAppApplyResult {
                     ok: true,
@@ -986,8 +992,18 @@ pub async fn apply_desktop_app_update(
             if let Some(dir_arg) = custom_windows_install_dir_arg() {
                 cmd.arg(dir_arg);
             }
-            cmd.spawn()
-                .map_err(|e| format!("Failed launching verified installer {}: {e}", final_path.display()))?;
+            // Stop the old app-owned daemon synchronously before launching the silent
+            // installer (`--launch`) and skip exit-time shutdown so exiting cannot kill
+            // the incoming app's freshly started daemon.
+            crate::daemon_supervisor::set_skip_daemon_shutdown_on_exit(true);
+            crate::daemon_supervisor::shutdown_owned_daemon_before_relaunch();
+            if let Err(e) = cmd.spawn() {
+                crate::daemon_supervisor::set_skip_daemon_shutdown_on_exit(false);
+                return Err(format!(
+                    "Failed launching verified installer {}: {e}",
+                    final_path.display()
+                ));
+            }
             schedule_clean_exit(app);
             Ok(DesktopAppApplyResult {
                 ok: true,

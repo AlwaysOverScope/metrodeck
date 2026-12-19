@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSettingsStore } from '@/stores/settings';
 import { APP_BUILD_TIME, APP_GIT_SHA, APP_VERSION, formatShortVersion } from '@/services/version';
+import { invoke } from '@tauri-apps/api/core';
 import { isTauriRuntime, restartDesktopApp, restartLocalDaemon } from '@/services/tauriBridge';
 import { isAndroidNativeApp, openAuthBrowser } from '@/services/androidBridge';
 import { isLocalhostUrl } from '@/services/endpointRace';
@@ -605,6 +606,13 @@ async function handleRestartDaemon() {
 
     // Relaunch Desktop app (or reload Web/Android UI) so the frontend activates cleanly too
     if (inTauri) {
+      // Best-effort: tell the Tauri exit handler not to kill the freshly restarted local daemon
+      // while the exiting process hands off to the incoming relaunched Desktop binary.
+      try {
+        await invoke('prepare_relaunch_skip_daemon_shutdown');
+      } catch {
+        // Ignore on older desktop builds that do not expose this command.
+      }
       await restartDesktopApp();
     } else if (typeof window !== 'undefined') {
       window.location.reload();

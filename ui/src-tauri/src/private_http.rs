@@ -168,9 +168,83 @@ pub fn validate_private_http_url(raw: &str) -> Result<reqwest::Url, String> {
     }
 }
 
+pub fn is_loopback_or_mesh_vpn_ip(ip: IpAddr) -> bool {
+    if is_disallowed_ip(ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_loopback_or_mesh_vpn_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || (segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0)
+        }
+    }
+}
+
+/// Returns `true` only when sending an OIDC/device `Authorization: Bearer` token to `url` is safe:
+/// - `https://` to any non-metadata, non-disallowed host
+/// - `http://` ONLY to loopback (`127.0.0.0/8`, `::1`, `localhost`) or verified mesh VPN
+///   (Tailscale/NetBird CGNAT `100.64.0.0/10`, Tailscale IPv6 `fd7a:115c:a1e0::/48`,
+///   `.ts.net`, `.netbird.cloud`, `.netbird.selfhosted`).
+/// Plaintext HTTP to RFC1918 LAN IPs or arbitrary public hosts returns `false`.
+pub fn is_safe_for_bearer_auth(url: &reqwest::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() || is_blocked_metadata_hostname(&clean) {
+        return false;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return false;
+        }
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => {
+            if clean == "localhost"
+                || clean.ends_with(".ts.net")
+                || clean.ends_with(".netbird.cloud")
+                || clean.ends_with(".netbird.selfhosted")
+            {
+                return true;
+            }
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                return is_loopback_or_mesh_vpn_ip(ip);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug)]
-struct PrivateHttpSafeDnsResolver {
-    require_private_or_mesh: bool,
+pub struct PrivateHttpSafeDnsResolver {
+    pub require_private_or_mesh: bool,
+}
+
+impl PrivateHttpSafeDnsResolver {
+    pub fn new(require_private_or_mesh: bool) -> Self {
+        Self {
+            require_private_or_mesh,
+        }
+    }
 }
 
 impl Resolve for PrivateHttpSafeDnsResolver {
@@ -386,6 +460,42 @@ mod tests {
                 validate_private_http_url(bad).is_err(),
                 "expected blocked URL: {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn is_safe_for_bearer_auth_blocks_plaintext_lan_and_public_http() {
+        use super::is_safe_for_bearer_auth;
+
+        for ok in [
+            "https://deck.example.com/api/v1/agents",
+            "https://192.168.1.50:8443/api/v1/agents",
+            "http://127.0.0.1:8420/api/v1/agents",
+            "http://localhost:8420/api/v1/agents",
+            "http://[::1]:8420/api/v1/agents",
+            "http://100.86.10.5:8420/api/v1/agents",
+            "http://[fd7a:115c:a1e0::1]:8420/api/v1/agents",
+            "http://homelab.tail1234.ts.net:8420/api/v1/agents",
+            "http://node.netbird.cloud:8420/api/v1/agents",
+            "http://node.netbird.selfhosted:8420/api/v1/agents",
+        ] {
+            let u = reqwest::Url::parse(ok).unwrap();
+            assert!(is_safe_for_bearer_auth(&u), "expected bearer-safe URL: {ok}");
+        }
+
+        for bad in [
+            "http://192.168.1.50:8420/api/v1/agents",
+            "http://10.0.0.12:8420/api/v1/agents",
+            "http://172.16.5.2:8420/api/v1/agents",
+            "http://homelab.local:8420/api/v1/agents",
+            "http://homelab.lan:8420/api/v1/agents",
+            "http://example.com/api/v1/agents",
+            "http://100.100.100.200/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            let u = reqwest::Url::parse(bad).unwrap();
+            assert!(!is_safe_for_bearer_auth(&u), "expected bearer-blocked URL: {bad}");
         }
     }
 }
