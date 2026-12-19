@@ -128,19 +128,35 @@ export async function saveExportedBytes(
   // 1. Desktop Tauri: native OS Save As dialog via Rust command
   if (isDesktopTauriEnv()) {
     const { invoke } = await import('@tauri-apps/api/core');
-    const res = await invoke<TauriSaveExportResult>('save_exported_file', {
-      defaultFilename: filename,
-      mimeType,
-      contentBase64: bytesToBase64(bytes),
-    });
-    return {
-      saved: Boolean(res.saved),
-      cancelled: Boolean(res.cancelled),
-      filename: res.filename || filename,
-      path: res.path ?? null,
-      byteLength: res.byte_length ?? (res.saved ? bytes.byteLength : 0),
-      method: 'tauri-save-as',
+    // If the Save As dialog is minimized or buried behind another app, clicking anywhere in
+    // MetroDeck or refocusing the window immediately restores & surfaces it.
+    let lastFocusPokeAt = 0;
+    const pokeActiveDialog = () => {
+      const now = Date.now();
+      if (now - lastFocusPokeAt < 350) return;
+      lastFocusPokeAt = now;
+      void invoke<boolean>('focus_active_export_dialog').catch(() => {});
     };
+    window.addEventListener('focus', pokeActiveDialog);
+    window.addEventListener('pointerdown', pokeActiveDialog, true);
+    try {
+      const res = await invoke<TauriSaveExportResult>('save_exported_file', {
+        defaultFilename: filename,
+        mimeType,
+        contentBase64: bytesToBase64(bytes),
+      });
+      return {
+        saved: Boolean(res.saved),
+        cancelled: Boolean(res.cancelled),
+        filename: res.filename || filename,
+        path: res.path ?? null,
+        byteLength: res.byte_length ?? (res.saved ? bytes.byteLength : 0),
+        method: 'tauri-save-as',
+      };
+    } finally {
+      window.removeEventListener('focus', pokeActiveDialog);
+      window.removeEventListener('pointerdown', pokeActiveDialog, true);
+    }
   }
 
   // 2. Web Browser with File System Access API: native Save As picker
