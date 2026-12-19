@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue';
 import {
+  EXPORT_THEME_PRESET_OPTIONS,
   FILE_OPEN_EDITOR_OPTIONS,
   MONO_FONT_OPTIONS,
   NOTIFICATION_CHIME_OPTIONS,
   THEME_PRESET_OPTIONS,
   UI_FONT_OPTIONS,
   useSettingsStore,
+  type ExportThemeMode,
+  type ExportThemePresetId,
   type NotificationChimeId,
 } from '@/stores/settings';
+import { buildBoardSvgMarkup, type ExportBoardState } from '@/utils/canvasPdfExport';
+import { resolveMarkdownExportPalette } from '@/utils/exportThemes';
 import {
   deliverUserNotification,
   requestBrowserNotificationPermissionIfNeeded,
@@ -92,12 +97,125 @@ async function sendTestNotification() {
   });
 }
 
+const activeExportPreset = computed(
+  () =>
+    EXPORT_THEME_PRESET_OPTIONS.find((p) => p.id === settings.exportThemePreset) ??
+    EXPORT_THEME_PRESET_OPTIONS[0]
+);
+
+const exportModeOptions: Array<{ id: ExportThemeMode; label: string }> = [
+  { id: 'light', label: 'Light' },
+  { id: 'dark', label: 'Dark' },
+  { id: 'match-app', label: 'Match App' },
+];
+
+const SAMPLE_PREVIEW_BOARD: ExportBoardState = {
+  version: 1,
+  nodes: [
+    {
+      id: 'pv-sec',
+      type: 'section',
+      x: 16,
+      y: 16,
+      w: 500,
+      h: 225,
+      text: 'Replication Pipeline',
+      color: 'sky',
+    },
+    {
+      id: 'pv-gw',
+      type: 'shape',
+      x: 40,
+      y: 66,
+      w: 138,
+      h: 64,
+      text: 'Spoke PoP',
+      color: 'sky',
+      shape: 'rect',
+    },
+    {
+      id: 'pv-db',
+      type: 'shape',
+      x: 232,
+      y: 62,
+      w: 134,
+      h: 72,
+      text: 'Hub Primary',
+      color: 'emerald',
+      shape: 'database',
+    },
+    {
+      id: 'pv-note',
+      type: 'sticky',
+      x: 386,
+      y: 62,
+      w: 112,
+      h: 78,
+      text: 'Target RTT\n< 50ms p95',
+      color: 'amber',
+    },
+    {
+      id: 'pv-alert',
+      type: 'shape',
+      x: 146,
+      y: 164,
+      w: 170,
+      h: 52,
+      text: 'Audit & Telemetry',
+      color: 'violet',
+      shape: 'pill',
+    },
+  ],
+  connectors: [
+    {
+      id: 'pv-c1',
+      fromId: 'pv-gw',
+      toId: 'pv-db',
+      label: 'gRPC',
+      color: 'sky',
+      direction: 'forward',
+      fromAnchor: 'right',
+      toAnchor: 'left',
+    },
+    {
+      id: 'pv-c2',
+      fromId: 'pv-db',
+      toId: 'pv-alert',
+      color: 'emerald',
+      direction: 'both',
+      fromAnchor: 'bottom',
+      toAnchor: 'top',
+    },
+  ],
+  strokes: [],
+};
+
+const exportDiagramPreviewSvg = computed(() => {
+  const { svg } = buildBoardSvgMarkup(SAMPLE_PREVIEW_BOARD, {
+    title: 'Architecture Diagram',
+    theme: settings.resolvedExportThemeMode,
+    preset: settings.exportThemePreset,
+    exportedAt: 'Preview',
+  });
+  return svg;
+});
+
+const exportMarkdownPreview = computed(() =>
+  resolveMarkdownExportPalette(settings.resolvedExportThemeMode, settings.exportThemePreset).hex
+);
+
+function selectExportPreset(id: ExportThemePresetId) {
+  settings.setExportThemePreset(id);
+}
+
 const isDefaultTheme = computed(
   () =>
     settings.themePreset === 'oled-ink' &&
     settings.themePreference === 'system' &&
     settings.uiFont === 'inter' &&
-    settings.monoFont === 'jetbrains-mono'
+    settings.monoFont === 'jetbrains-mono' &&
+    settings.exportThemeMode === 'light' &&
+    settings.exportThemePreset === 'porcelain'
 );
 
 function resetToDefault() {
@@ -105,6 +223,8 @@ function resetToDefault() {
   settings.setThemePreference('system');
   settings.setUiFont('inter');
   settings.setMonoFont('jetbrains-mono');
+  settings.setExportThemeMode('light');
+  settings.setExportThemePreset('porcelain');
 }
 </script>
 
@@ -166,6 +286,238 @@ function resetToDefault() {
         <span class="section-hint">Applied instantly across Desktop, Web, and Mobile</span>
       </div>
       <AeThemePicker />
+    </section>
+
+    <!-- PDF & PNG Export Appearance -->
+    <section class="ae-card picker-section" data-testid="export-appearance-section">
+      <div class="section-head">
+        <h2>PDF &amp; PNG Export Colors</h2>
+        <span class="section-hint mono">
+          {{ activeExportPreset.name }} ·
+          {{ settings.resolvedExportThemeMode === 'dark' ? 'Dark' : 'Light' }}
+          <template v-if="settings.exportThemeMode === 'match-app'"> (Match App)</template>
+        </span>
+      </div>
+
+      <div class="export-mode-row">
+        <div class="export-mode-copy">
+          <span class="font-group__title">Export Color Mode</span>
+          <span class="font-group__hint">
+            Applies to Spatial Canvas diagram PDFs/PNGs and exported Markdown note PDFs
+          </span>
+        </div>
+        <div class="export-mode-pills" role="radiogroup" aria-label="Export color mode">
+          <button
+            v-for="opt in exportModeOptions"
+            :key="opt.id"
+            type="button"
+            role="radio"
+            class="export-mode-pill"
+            :class="{ 'export-mode-pill--active': settings.exportThemeMode === opt.id }"
+            :aria-checked="settings.exportThemeMode === opt.id"
+            :data-testid="`export-mode-${opt.id}`"
+            @click="settings.setExportThemeMode(opt.id)"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+      </div>
+
+      <div class="export-preset-grid" role="radiogroup" aria-label="Export color preset">
+        <button
+          v-for="preset in EXPORT_THEME_PRESET_OPTIONS"
+          :key="preset.id"
+          type="button"
+          role="radio"
+          class="export-preset-card"
+          :class="{ 'export-preset-card--active': settings.exportThemePreset === preset.id }"
+          :aria-checked="settings.exportThemePreset === preset.id"
+          :data-testid="`export-preset-${preset.id}`"
+          @click="selectExportPreset(preset.id)"
+        >
+          <div class="export-preset-card__top">
+            <span class="export-preset-swatches" aria-hidden="true">
+              <span
+                v-for="(hex, idx) in settings.resolvedExportThemeMode === 'dark'
+                  ? preset.darkSwatches
+                  : preset.lightSwatches"
+                :key="idx"
+                class="export-preset-dot"
+                :style="{ background: hex }"
+              />
+            </span>
+            <span v-if="preset.badge" class="font-card__badge">{{ preset.badge }}</span>
+            <span
+              v-if="settings.exportThemePreset === preset.id"
+              class="font-card__check"
+              aria-hidden="true"
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+                <path
+                  d="M3.5 8.5 6.5 11.5 12.5 4.5"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+          </div>
+          <div class="font-card__name">{{ preset.name }}</div>
+          <div class="font-card__tagline">{{ preset.tagline }}</div>
+        </button>
+      </div>
+
+      <!-- Live WYSIWYG Export Previews -->
+      <div class="export-preview-grid" data-testid="export-appearance-preview">
+        <div class="export-preview-tile">
+          <div class="export-preview-tile__head">
+            <span class="preview-tile__label">Diagram Export Preview</span>
+            <span class="export-preview-badge mono">PDF · PNG 2x</span>
+          </div>
+          <div
+            class="export-diagram-frame"
+            data-testid="export-preview-diagram"
+            :style="{
+              background: exportMarkdownPreview.pageBg,
+              borderColor: exportMarkdownPreview.borderLight,
+            }"
+            v-html="exportDiagramPreviewSvg"
+          />
+        </div>
+
+        <div class="export-preview-tile">
+          <div class="export-preview-tile__head">
+            <span class="preview-tile__label">Markdown Note Preview</span>
+            <span class="export-preview-badge mono">PDF</span>
+          </div>
+          <div
+            class="export-md-sheet"
+            data-testid="export-preview-markdown"
+            :style="{
+              background: exportMarkdownPreview.pageBg,
+              color: exportMarkdownPreview.textBody,
+              borderColor: exportMarkdownPreview.borderLight,
+            }"
+          >
+            <div
+              class="export-md-sheet__title"
+              :style="{
+                color: exportMarkdownPreview.textPrimary,
+                borderBottomColor: exportMarkdownPreview.border,
+              }"
+            >
+              <span>Replication Spec</span>
+              <span class="export-md-sheet__meta" :style="{ color: exportMarkdownPreview.textMuted }">
+                Exported · MetroDeck
+              </span>
+            </div>
+            <p class="export-md-sheet__p" :style="{ color: exportMarkdownPreview.textBody }">
+              Controls <strong :style="{ color: exportMarkdownPreview.textPrimary }">global HA</strong>
+              via
+              <code
+                class="export-md-sheet__code mono"
+                :style="{
+                  background: exportMarkdownPreview.codePillBg,
+                  color: exportMarkdownPreview.codeText,
+                }"
+              >
+                global-registry
+              </code>
+              and links to
+              <span class="export-md-sheet__link" :style="{ color: exportMarkdownPreview.link }">
+                Runbook
+              </span>.
+            </p>
+            <div
+              class="export-md-sheet__quote"
+              :style="{
+                background: exportMarkdownPreview.quoteBg,
+                borderLeftColor: exportMarkdownPreview.quoteBar,
+                color: exportMarkdownPreview.textMuted,
+              }"
+            >
+              Keep control plane authoritative across PoPs.
+            </div>
+            <div
+              class="export-md-sheet__table"
+              :style="{ borderColor: exportMarkdownPreview.border }"
+            >
+              <div
+                class="export-md-sheet__tr export-md-sheet__tr--head"
+                :style="{
+                  background: exportMarkdownPreview.tableHeaderBg,
+                  color: exportMarkdownPreview.textPrimary,
+                  borderBottomColor: exportMarkdownPreview.border,
+                }"
+              >
+                <span>Domain</span>
+                <span>Writer</span>
+                <span>Sync</span>
+              </div>
+              <div
+                class="export-md-sheet__tr"
+                :style="{ borderBottomColor: exportMarkdownPreview.borderLight }"
+              >
+                <span>Observed VMs</span>
+                <span>Regional PoP</span>
+                <strong :style="{ color: exportMarkdownPreview.textPrimary }">Yes</strong>
+              </div>
+              <div
+                class="export-md-sheet__tr"
+                :style="{ background: exportMarkdownPreview.tableZebraBg }"
+              >
+                <span>Entitlements</span>
+                <span>Global HA</span>
+                <strong :style="{ color: exportMarkdownPreview.textPrimary }">No</strong>
+              </div>
+            </div>
+            <div class="export-md-sheet__tasks">
+              <div class="export-md-sheet__task">
+                <span
+                  class="export-md-sheet__box"
+                  :style="{
+                    background: exportMarkdownPreview.checkFill,
+                    borderColor: exportMarkdownPreview.checkFill,
+                    color: exportMarkdownPreview.checkMark,
+                  }"
+                >
+                  <svg viewBox="0 0 12 12" width="9" height="9" fill="none" aria-hidden="true">
+                    <path
+                      d="M2.5 6.3 5 8.8 9.6 3.5"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </span>
+                <span :style="{ color: exportMarkdownPreview.textMuted }">Verify batching SLA</span>
+              </div>
+              <div class="export-md-sheet__task">
+                <span
+                  class="export-md-sheet__box"
+                  :style="{
+                    background: exportMarkdownPreview.pageBg,
+                    borderColor: exportMarkdownPreview.checkStroke,
+                  }"
+                />
+                <span>Audit failover drill</span>
+              </div>
+            </div>
+            <div
+              class="export-md-sheet__foot"
+              :style="{
+                color: exportMarkdownPreview.textSubtle,
+                borderTopColor: exportMarkdownPreview.borderLight,
+              }"
+            >
+              <span>Replication Spec</span>
+              <span>Page 1 of 1</span>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Typography & Fonts -->
@@ -1019,5 +1371,258 @@ function resetToDefault() {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+/* PDF & PNG Export Appearance */
+.export-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.export-mode-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.export-mode-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--ae-radius-md);
+  background: var(--ae-bg-subtle);
+  border: 1px solid var(--ae-border-subtle);
+}
+
+.export-mode-pill {
+  padding: 5px 12px;
+  border: none;
+  border-radius: calc(var(--ae-radius-md) - 3px);
+  background: transparent;
+  color: var(--ae-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.export-mode-pill:hover {
+  color: var(--ae-text-primary);
+}
+
+.export-mode-pill--active {
+  background: var(--ae-accent-primary);
+  color: #ffffff;
+}
+
+.export-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.export-preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 11px 12px;
+  border-radius: var(--ae-radius-md);
+  background: var(--ae-bg-subtle);
+  border: 1px solid var(--ae-border-subtle);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.export-preset-card:hover {
+  border-color: var(--ae-border-strong);
+  background: var(--ae-bg-elevated);
+}
+
+.export-preset-card--active {
+  border-color: var(--ae-accent-primary);
+  background: var(--ae-bg-elevated);
+  box-shadow: 0 0 0 1px var(--ae-accent-primary);
+}
+
+.export-preset-card__top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.export-preset-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: auto;
+}
+
+.export-preset-dot {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+}
+
+.export-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ae-border-subtle);
+}
+
+.export-preview-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.export-preview-tile__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.export-preview-badge {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--ae-bg-subtle);
+  border: 1px solid var(--ae-border-subtle);
+  color: var(--ae-text-muted);
+}
+
+.export-diagram-frame {
+  border: 1px solid var(--ae-border-default);
+  border-radius: var(--ae-radius-md);
+  overflow: hidden;
+  padding: 4px;
+  min-height: 224px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.export-diagram-frame :deep(svg) {
+  width: 100%;
+  height: auto;
+  display: block;
+  max-height: 250px;
+}
+
+.export-md-sheet {
+  border: 1px solid var(--ae-border-default);
+  border-radius: var(--ae-radius-md);
+  padding: 13px 15px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.export-md-sheet__title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.export-md-sheet__meta {
+  font-size: 9.5px;
+  font-weight: 500;
+  font-style: italic;
+}
+
+.export-md-sheet__p {
+  margin: 0;
+  font-size: 10.5px;
+}
+
+.export-md-sheet__code {
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+}
+
+.export-md-sheet__link {
+  text-decoration: underline;
+  font-weight: 500;
+}
+
+.export-md-sheet__quote {
+  padding: 5px 8px;
+  border-left: 3px solid;
+  border-radius: 3px;
+  font-size: 10px;
+  font-style: italic;
+}
+
+.export-md-sheet__table {
+  border: 1px solid;
+  border-radius: 3px;
+  overflow: hidden;
+  font-size: 9.5px;
+}
+
+.export-md-sheet__tr {
+  display: grid;
+  grid-template-columns: 1.3fr 1.2fr 0.6fr;
+  gap: 6px;
+  padding: 4px 7px;
+  border-bottom: 1px solid transparent;
+}
+
+.export-md-sheet__tr--head {
+  font-weight: 700;
+}
+
+.export-md-sheet__tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 10px;
+}
+
+.export-md-sheet__task {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.export-md-sheet__box {
+  width: 12px;
+  height: 12px;
+  border-radius: 2.5px;
+  border: 1px solid;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.export-md-sheet__foot {
+  margin-top: 2px;
+  padding-top: 5px;
+  border-top: 1px solid;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9px;
 }
 </style>

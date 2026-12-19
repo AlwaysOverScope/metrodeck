@@ -240,6 +240,8 @@ async function handleExportActiveMarkdownPdf() {
       : ((specEditorRef.value?.$el as HTMLElement | undefined) ?? null);
     const res = await exportMarkdownToPdf(content, {
       title,
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
       editorContainerEl: editorEl,
     });
     app.notifyExportLanded('PDF', res, 'Note');
@@ -263,7 +265,12 @@ async function handleExportActiveBoardPdf() {
       await canvasBoardRef.value.exportToPdf();
       return;
     }
-    const res = await exportBoardJsonToPdf(sf.activeContent, activeBreadcrumb.value.title);
+    const res = await exportBoardJsonToPdf(
+      sf.activeContent,
+      activeBreadcrumb.value.title,
+      settings.resolvedExportThemeMode,
+      settings.exportThemePreset
+    );
     app.notifyExportLanded('PDF', res);
   } catch (err) {
     app.addToast(
@@ -285,7 +292,12 @@ async function handleExportEntryPdf(entry: NoteTreeEntry) {
         sf.activeSpecPath === entry.rel_path
           ? sf.activeContent
           : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
-      const res = await exportBoardJsonToPdf(raw, sf.displayNameForPath(entry.rel_path));
+      const res = await exportBoardJsonToPdf(
+        raw,
+        sf.displayNameForPath(entry.rel_path),
+        settings.resolvedExportThemeMode,
+        settings.exportThemePreset
+      );
       app.notifyExportLanded('PDF', res);
       return;
     }
@@ -299,6 +311,8 @@ async function handleExportEntryPdf(entry: NoteTreeEntry) {
         : null;
     const res = await exportMarkdownToPdf(raw, {
       title: sf.displayNameForPath(entry.rel_path),
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
       editorContainerEl: editorEl,
     });
     app.notifyExportLanded('PDF', res, 'Note');
@@ -324,7 +338,12 @@ async function handleExportActiveBoardPng() {
       await canvasBoardRef.value.exportToPng();
       return;
     }
-    const res = await exportBoardJsonToPng(sf.activeContent, activeBreadcrumb.value.title);
+    const res = await exportBoardJsonToPng(
+      sf.activeContent,
+      activeBreadcrumb.value.title,
+      settings.resolvedExportThemeMode,
+      settings.exportThemePreset
+    );
     app.notifyExportLanded('PNG', res);
   } catch (err) {
     app.addToast(
@@ -346,7 +365,12 @@ async function handleExportBoardEntryPng(entry: NoteTreeEntry) {
       sf.activeSpecPath === entry.rel_path
         ? sf.activeContent
         : (await app.notesReadFile(entry.rel_path, sf.projectId)).content;
-    const res = await exportBoardJsonToPng(raw, sf.displayNameForPath(entry.rel_path));
+    const res = await exportBoardJsonToPng(
+      raw,
+      sf.displayNameForPath(entry.rel_path),
+      settings.resolvedExportThemeMode,
+      settings.exportThemePreset
+    );
     app.notifyExportLanded('PNG', res);
   } catch (err) {
     app.addToast(
