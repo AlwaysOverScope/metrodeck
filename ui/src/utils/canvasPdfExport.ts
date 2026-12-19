@@ -15,6 +15,13 @@ import {
   extractMermaidSvgDimensions,
   renderMermaidToSvg,
 } from './mermaidRenderer.ts';
+import {
+  DEFAULT_EXPORT_THEME_PRESET,
+  resolveDiagramExportPalette,
+  type DiagramExportPalette,
+  type ExportRgb,
+  type ExportThemePresetId,
+} from './exportThemes.ts';
 import { saveExportedBytes, type SaveExportResult } from '../services/fileExport.ts';
 
 export type ExportBoardColor = 'amber' | 'sky' | 'emerald' | 'rose' | 'violet' | 'slate';
@@ -70,6 +77,7 @@ export interface EmbeddedJpegImage {
 export interface BuildBoardPdfOptions {
   title?: string;
   theme?: 'light' | 'dark';
+  preset?: ExportThemePresetId;
   paddingPt?: number;
   exportedAt?: string;
   mermaidImages?: Record<string, EmbeddedJpegImage>;
@@ -85,142 +93,13 @@ export interface BoardExportBounds {
   isEmpty: boolean;
 }
 
-interface Rgb {
-  r: number;
-  g: number;
-  b: number;
-}
+type Rgb = ExportRgb;
 
-interface ColorThemeEntry {
-  stickyBg: Rgb;
-  stickyBorder: Rgb;
-  stickyText: Rgb;
-  shapeBg: Rgb;
-  shapeBorder: Rgb;
-  shapeText: Rgb;
-  sectionBg: Rgb;
-  sectionBorder: Rgb;
-  sectionText: Rgb;
-  stroke: Rgb;
-}
-
-function hexToRgb(hex: string): Rgb {
-  const clean = hex.replace('#', '').trim();
-  const num = Number.parseInt(clean, 16);
-  if (!Number.isFinite(num)) return { r: 0.2, g: 0.2, b: 0.25 };
-  return {
-    r: ((num >> 16) & 255) / 255,
-    g: ((num >> 8) & 255) / 255,
-    b: (num & 255) / 255,
-  };
-}
-
-function blendRgb(fg: Rgb, bg: Rgb, alpha: number): Rgb {
-  const a = Math.max(0, Math.min(1, alpha));
-  return {
-    r: fg.r * a + bg.r * (1 - a),
-    g: fg.g * a + bg.g * (1 - a),
-    b: fg.b * a + bg.b * (1 - a),
-  };
-}
-
-function buildPalette(theme: 'light' | 'dark'): {
-  pageBg: Rgb;
-  headerBg: Rgb;
-  headerBorder: Rgb;
-  textPrimary: Rgb;
-  textMuted: Rgb;
-  shadow: Rgb;
-  pillBg: Rgb;
-  pillBorder: Rgb;
-  mermaidBg: Rgb;
-  mermaidBorder: Rgb;
-  colors: Record<ExportBoardColor, ColorThemeEntry>;
-} {
-  const isDark = theme === 'dark';
-  const pageBg = isDark ? hexToRgb('#0F121B') : hexToRgb('#FFFFFF');
-  const textPrimary = isDark ? hexToRgb('#F3F4FA') : hexToRgb('#090D16');
-  const textMuted = isDark ? hexToRgb('#94A3B8') : hexToRgb('#334155');
-
-  const raw: Record<
-    ExportBoardColor,
-    { stickyBg: string; stickyBorder: string; stickyText: string; accent: string; darkText: string }
-  > = {
-    amber: {
-      stickyBg: '#FDE047',
-      stickyBorder: '#B45309',
-      stickyText: '#422006',
-      accent: '#B45309',
-      darkText: '#451A03',
-    },
-    sky: {
-      stickyBg: '#7DD3FC',
-      stickyBorder: '#0369A1',
-      stickyText: '#082F49',
-      accent: '#0369A1',
-      darkText: '#082F49',
-    },
-    emerald: {
-      stickyBg: '#6EE7B7',
-      stickyBorder: '#047857',
-      stickyText: '#022C22',
-      accent: '#047857',
-      darkText: '#022C22',
-    },
-    rose: {
-      stickyBg: '#FDA4AF',
-      stickyBorder: '#BE123C',
-      stickyText: '#4C0519',
-      accent: '#BE123C',
-      darkText: '#4C0519',
-    },
-    violet: {
-      stickyBg: '#C4B5FD',
-      stickyBorder: '#6D28D9',
-      stickyText: '#2E1065',
-      accent: '#6D28D9',
-      darkText: '#2E1065',
-    },
-    slate: {
-      stickyBg: '#CBD5E1',
-      stickyBorder: '#334155',
-      stickyText: '#0F172A',
-      accent: '#334155',
-      darkText: '#0F172A',
-    },
-  };
-
-  const colors = {} as Record<ExportBoardColor, ColorThemeEntry>;
-  for (const key of Object.keys(raw) as ExportBoardColor[]) {
-    const spec = raw[key];
-    const accentRgb = hexToRgb(spec.accent);
-    colors[key] = {
-      stickyBg: hexToRgb(spec.stickyBg),
-      stickyBorder: hexToRgb(spec.stickyBorder),
-      stickyText: hexToRgb(spec.stickyText),
-      shapeBg: blendRgb(accentRgb, pageBg, isDark ? 0.22 : 0.28),
-      shapeBorder: accentRgb,
-      shapeText: isDark ? textPrimary : hexToRgb(spec.darkText),
-      sectionBg: blendRgb(accentRgb, pageBg, isDark ? 0.1 : 0.14),
-      sectionBorder: blendRgb(accentRgb, pageBg, isDark ? 0.55 : 0.85),
-      sectionText: isDark ? textPrimary : hexToRgb(spec.darkText),
-      stroke: accentRgb,
-    };
-  }
-
-  return {
-    pageBg,
-    headerBg: isDark ? hexToRgb('#151926') : hexToRgb('#E8EEF5'),
-    headerBorder: isDark ? hexToRgb('#272E42') : hexToRgb('#94A3B8'),
-    textPrimary,
-    textMuted,
-    shadow: isDark ? hexToRgb('#07090E') : hexToRgb('#CBD5E1'),
-    pillBg: isDark ? hexToRgb('#1B2030') : hexToRgb('#FFFFFF'),
-    pillBorder: isDark ? hexToRgb('#334155') : hexToRgb('#64748B'),
-    mermaidBg: isDark ? hexToRgb('#141824') : hexToRgb('#F1F5F9'),
-    mermaidBorder: isDark ? hexToRgb('#334155') : hexToRgb('#64748B'),
-    colors,
-  };
+function buildPalette(
+  theme: 'light' | 'dark',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
+): DiagramExportPalette {
+  return resolveDiagramExportPalette(theme, preset);
 }
 
 function rgbFill(c: Rgb): string {
@@ -754,7 +633,7 @@ export function buildBoardPdfBytes(
   opts: BuildBoardPdfOptions = {}
 ): Uint8Array {
   const theme = opts.theme ?? 'light';
-  const palette = buildPalette(theme);
+  const palette = buildPalette(theme, opts.preset);
   const title = (opts.title ?? '').trim() || 'Diagram Note';
   const exportedAt = opts.exportedAt ?? new Date().toISOString().slice(0, 10);
   const bounds = computeBoardExportBounds(board);
@@ -1331,10 +1210,11 @@ export interface BoardPngExportResult extends SaveExportResult {
 async function renderBoardMermaidSnapshots(
   board: ExportBoardState,
   boardStageEl: HTMLElement | null | undefined,
-  theme: 'light' | 'dark' = 'light'
+  theme: 'light' | 'dark' = 'light',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
 ): Promise<Record<string, EmbeddedJpegImage>> {
   const snapshots: Record<string, EmbeddedJpegImage> = {};
-  const bgColor = theme === 'dark' ? '#141824' : '#FFFFFF';
+  const bgColor = resolveDiagramExportPalette(theme, preset).mermaidBgHex;
   const mermaidNodes = (board.nodes ?? []).filter((n) => n.type === 'mermaid' && n.text?.trim());
 
   if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
@@ -1374,14 +1254,17 @@ export async function exportBoardToPdf(
   opts: {
     title?: string;
     theme?: 'light' | 'dark';
+    preset?: ExportThemePresetId;
     boardStageEl?: HTMLElement | null;
   } = {}
 ): Promise<BoardPdfExportResult> {
   const theme = opts.theme ?? 'light';
-  const mermaidImages = await renderBoardMermaidSnapshots(board, opts.boardStageEl, theme);
+  const preset = opts.preset ?? DEFAULT_EXPORT_THEME_PRESET;
+  const mermaidImages = await renderBoardMermaidSnapshots(board, opts.boardStageEl, theme, preset);
   const bytes = buildBoardPdfBytes(board, {
     title: opts.title,
     theme,
+    preset,
     mermaidImages,
   });
   const filename = sanitizePdfFilename(opts.title);
@@ -1399,10 +1282,11 @@ export async function exportBoardToPdf(
 export async function exportBoardJsonToPdf(
   rawJson: string,
   title?: string,
-  theme: 'light' | 'dark' = 'light'
+  theme: 'light' | 'dark' = 'light',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
 ): Promise<BoardPdfExportResult> {
   const board = parseBoardJsonForExport(rawJson);
-  return exportBoardToPdf(board, { title, theme });
+  return exportBoardToPdf(board, { title, theme, preset });
 }
 
 // ============================================================================
@@ -1412,6 +1296,7 @@ export async function exportBoardJsonToPdf(
 export interface BuildBoardSvgOptions {
   title?: string;
   theme?: 'light' | 'dark';
+  preset?: ExportThemePresetId;
   paddingPx?: number;
   exportedAt?: string;
   mermaidDataUrls?: Record<string, string>;
@@ -1488,7 +1373,7 @@ export function buildBoardSvgMarkup(
   opts: BuildBoardSvgOptions = {}
 ): BoardSvgResult {
   const theme = opts.theme ?? 'light';
-  const palette = buildPalette(theme);
+  const palette = buildPalette(theme, opts.preset);
   const title = (opts.title ?? '').trim() || 'Diagram Note';
   const exportedAt = opts.exportedAt ?? new Date().toISOString().slice(0, 10);
   const bounds = computeBoardExportBounds(board);
@@ -1776,9 +1661,10 @@ export function buildBoardSvgMarkup(
 async function captureBoardMermaidDataUrls(
   board: ExportBoardState,
   boardStageEl: HTMLElement | null | undefined,
-  theme: 'light' | 'dark' = 'light'
+  theme: 'light' | 'dark' = 'light',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
 ): Promise<Record<string, string>> {
-  const snaps = await renderBoardMermaidSnapshots(board, boardStageEl, theme);
+  const snaps = await renderBoardMermaidSnapshots(board, boardStageEl, theme, preset);
   const out: Record<string, string> = {};
   for (const [id, img] of Object.entries(snaps)) {
     let bin = '';
@@ -1799,15 +1685,24 @@ export async function exportBoardToPng(
   opts: {
     title?: string;
     theme?: 'light' | 'dark';
+    preset?: ExportThemePresetId;
     pixelRatio?: number;
     boardStageEl?: HTMLElement | null;
   } = {}
 ): Promise<BoardPngExportResult> {
   const theme = opts.theme ?? 'light';
-  const mermaidDataUrls = await captureBoardMermaidDataUrls(board, opts.boardStageEl, theme);
+  const preset = opts.preset ?? DEFAULT_EXPORT_THEME_PRESET;
+  const palette = resolveDiagramExportPalette(theme, preset);
+  const mermaidDataUrls = await captureBoardMermaidDataUrls(
+    board,
+    opts.boardStageEl,
+    theme,
+    preset
+  );
   const { svg, width, height } = buildBoardSvgMarkup(board, {
     title: opts.title,
     theme,
+    preset,
     mermaidDataUrls,
   });
 
@@ -1832,7 +1727,7 @@ export async function exportBoardToPng(
     canvas.height = outH;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable for PNG export');
-    ctx.fillStyle = theme === 'dark' ? '#0F121B' : '#FFFFFF';
+    ctx.fillStyle = palette.pageBgHex;
     ctx.fillRect(0, 0, outW, outH);
     ctx.drawImage(img, 0, 0, outW, outH);
 
@@ -1863,8 +1758,9 @@ export async function exportBoardToPng(
 export async function exportBoardJsonToPng(
   rawJson: string,
   title?: string,
-  theme: 'light' | 'dark' = 'light'
+  theme: 'light' | 'dark' = 'light',
+  preset: ExportThemePresetId = DEFAULT_EXPORT_THEME_PRESET
 ): Promise<BoardPngExportResult> {
   const board = parseBoardJsonForExport(rawJson);
-  return exportBoardToPng(board, { title, theme });
+  return exportBoardToPng(board, { title, theme, preset });
 }

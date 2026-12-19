@@ -3976,7 +3976,8 @@ async function handleExportPdf(): Promise<BoardPdfExportResult | null> {
   try {
     const result = await exportBoardToPdf(board, {
       title: props.boardTitle,
-      theme: 'light',
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
       boardStageEl: stageRef.value,
     });
     if (result.saved && !result.cancelled) {
@@ -3994,7 +3995,8 @@ async function handleExportPng(): Promise<BoardPngExportResult | null> {
   try {
     const result = await exportBoardToPng(board, {
       title: props.boardTitle,
-      theme: 'light',
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
       pixelRatio: 2,
       boardStageEl: stageRef.value,
     });
