@@ -3133,6 +3133,7 @@ pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
         "allocation_mode": "shared_host",
         "drivers": ["local", "tmux"],
         "version": env!("CARGO_PKG_VERSION"),
+        "update_state": crate::updater::current_update_job_state(),
         "protocol_version": "infra/v1",
     }))
 }
@@ -4138,6 +4139,20 @@ pub async fn api_probe_infra(
             spec.last_seen_at = Some(now);
             if let Some(v) = info.get("version").and_then(|x| x.as_str()) {
                 spec.version = Some(v.to_string());
+            }
+            if let Some(upd_state) = info
+                .get("update_state")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                spec.metadata
+                    .insert("update_state".into(), upd_state.to_string());
+                spec.metadata
+                    .insert("update_started_at".into(), now.to_rfc3339());
+            } else {
+                spec.metadata.remove("update_state");
+                spec.metadata.remove("update_started_at");
             }
             if let Some(d) = info.get("drivers").and_then(|x| serde_json::from_value::<Vec<String>>(x.clone()).ok()) {
                 spec.drivers = d;
@@ -7672,6 +7687,24 @@ async fn trigger_peer_daemon_system_update(
     }
 }
 
+fn set_infra_update_metadata(state: &AppState, id: &str, update_state: Option<&str>) {
+    if let Ok(mut spec) = state.store.get_managed_infra(id) {
+        match update_state {
+            Some(s) => {
+                spec.metadata.insert("update_state".into(), s.to_string());
+                spec.metadata
+                    .insert("update_started_at".into(), Utc::now().to_rfc3339());
+            }
+            None => {
+                spec.metadata.remove("update_state");
+                spec.metadata.remove("update_started_at");
+            }
+        }
+        spec.updated_at = Utc::now();
+        let _ = state.store.update_managed_infra_if_exists(spec);
+    }
+}
+
 /// `POST /api/v1/infras/{id}/update` — Ping a remote Infra or peer `metrodeck-daemon` to self-update
 /// via `/infra/v1/update`, falling back automatically to `/api/v1/system/update/*` for older peer
 /// daemons (`v0.2.x` / `v0.3.0`) and SSH atomic binary push when configured.
@@ -7693,6 +7726,48 @@ pub async fn api_trigger_infra_update(
             "message": "Local Machine updates automatically with MetroDeck Desktop / metrodeck-daemon (use Settings → Updates).",
         })));
     }
+
+    if !req.dry_run {
+        set_infra_update_metadata(&state, &id, Some("updating"));
+    }
+    let auto_restart = req.auto_restart;
+    let dry_run = req.dry_run;
+    let outcome = execute_trigger_infra_update(state.clone(), spec, req).await;
+    if !dry_run {
+        let keep_updating = outcome.as_ref().ok().is_some_and(|Json(val)| {
+            let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let res = val.get("result");
+            let status = res
+                .and_then(|r| r.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let restart_scheduled = res
+                .and_then(|r| r.get("restart_scheduled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let updated = res
+                .and_then(|r| r.get("updated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            ok && (restart_scheduled
+                || (updated && auto_restart)
+                || matches!(
+                    status,
+                    "updating" | "updating_restarting" | "restarting" | "downloading" | "installing"
+                ))
+        });
+        if !keep_updating {
+            set_infra_update_metadata(&state, &id, None);
+        }
+    }
+    outcome
+}
+
+async fn execute_trigger_infra_update(
+    state: AppState,
+    spec: ManagedInfraSpec,
+    req: TriggerInfraUpdateRequest,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
 
     let mut http_result: Option<Value> = None;
     if !req.prefer_ssh_push {
