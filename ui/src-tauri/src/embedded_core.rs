@@ -686,6 +686,19 @@ impl EmbeddedCoreState {
         body: Option<&Value>,
         token: Option<&str>,
     ) -> Result<Value, String> {
+        self.proxy_peer_json_with_timeout(peer, method, path, body, token, None)
+            .await
+    }
+
+    async fn proxy_peer_json_with_timeout(
+        &self,
+        peer: &ResolvedPeer,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        token: Option<&str>,
+        timeout_override: Option<Duration>,
+    ) -> Result<Value, String> {
         let url = format!("{}{}", peer.base_url, path);
         let parsed = crate::private_http::validate_private_http_url(&url)
             .map_err(|e| format!("blocked peer '{}' URL: {e}", peer.infra_name))?;
@@ -695,6 +708,9 @@ impl EmbeddedCoreState {
             .client_for_url(&parsed)
             .request(method, parsed)
             .header("X-MetroDeck-Client-Version", env!("CARGO_PKG_VERSION"));
+        if let Some(t) = timeout_override {
+            req = req.timeout(t);
+        }
         if attach_bearer {
             if let Some(tok) = token.or(peer.auth_token.as_deref()) {
                 req = req.bearer_auth(tok);
@@ -1318,23 +1334,34 @@ async fn handle_spawn_agent(
             format!("Target compute machine '{infra_id}' is currently offline."),
         ));
     };
-    let res = st
-        .proxy_peer_json(
+    // Strip client-side routing fields so the remote daemon spawns the session locally on itself
+    // (mirroring `peer_federation::spawn_agent_on_peer`).
+    let mut forwarded = body.clone();
+    if let Some(obj) = forwarded.as_object_mut() {
+        obj.remove("infra_id");
+        obj.remove("host_id");
+        obj.remove("sandbox_id");
+        obj.insert("execution_target".into(), Value::String("native".into()));
+        obj.remove("execution_distro");
+    }
+    let mut res = st
+        .proxy_peer_json_with_timeout(
             &peer,
             reqwest::Method::POST,
-            "/api/v1/agents/spawn",
-            Some(&body),
+            "/api/v1/agents",
+            Some(&forwarded),
             tok.as_deref(),
+            Some(Duration::from_secs(20)),
         )
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
-    if let Some(aid) = res
-        .get("agent")
-        .and_then(|a| a.get("entity_id"))
-        .and_then(Value::as_str)
-    {
-        if let Ok(mut routes) = st.agent_routes.lock() {
-            routes.insert(aid.to_string(), peer);
+    if let Some(agent_obj) = res.get_mut("agent").and_then(Value::as_object_mut) {
+        agent_obj.insert("infra_id".into(), Value::String(peer.infra_id.clone()));
+        agent_obj.insert("host_id".into(), Value::String(peer.infra_id.clone()));
+        if let Some(aid) = agent_obj.get("entity_id").and_then(Value::as_str) {
+            if let Ok(mut routes) = st.agent_routes.lock() {
+                routes.insert(aid.to_string(), peer);
+            }
         }
     }
     Ok(Json(res))
@@ -1597,6 +1624,31 @@ async fn handle_agent_shutdown(
     handle_agent_action_post(&st, &id, "/shutdown", &headers, None).await
 }
 
+async fn handle_agent_tmux_recover(
+    State(st): State<EmbeddedCoreState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> ApiRes {
+    let tok = st.current_auth_token(Some(&headers));
+    let Some(peer) = resolve_agent_peer(&st, &id).await else {
+        return Err(api_err(StatusCode::NOT_FOUND, format!("agent '{id}' not found")));
+    };
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({ "force": true }));
+    let res = st
+        .proxy_peer_json_with_timeout(
+            &peer,
+            reqwest::Method::POST,
+            &format!("/api/v1/agents/{id}/tmux/recover"),
+            Some(&payload),
+            tok.as_deref(),
+            Some(Duration::from_secs(55)),
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(res))
+}
+
 async fn handle_agent_rename(
     State(st): State<EmbeddedCoreState>,
     AxumPath(id): AxumPath<String>,
@@ -1611,7 +1663,7 @@ async fn handle_agent_rename(
         .proxy_peer_json(
             &peer,
             reqwest::Method::PATCH,
-            &format!("/api/v1/agents/{id}/rename"),
+            &format!("/api/v1/agents/{id}"),
             Some(&body),
             tok.as_deref(),
         )
@@ -2400,8 +2452,12 @@ pub fn build_embedded_router(state: EmbeddedCoreState) -> Router {
         .route("/api/v1/infras", get(handle_list_managed_infras))
         .route("/api/v1/infras/connect", post(handle_upsert_managed_infra))
         .route("/api/v1/infras/{id}", delete(handle_delete_managed_infra))
-        .route("/api/v1/agents", get(handle_list_agents))
+        .route("/api/v1/agents", get(handle_list_agents).post(handle_spawn_agent))
         .route("/api/v1/agents/spawn", post(handle_spawn_agent))
+        .route(
+            "/api/v1/agents/{id}",
+            patch(handle_agent_rename).delete(handle_agent_shutdown),
+        )
         .route("/api/v1/agents/{id}/prompt", post(handle_prompt_agent))
         .route("/api/v1/agents/{id}/transcript", get(handle_agent_transcript))
         .route("/api/v1/agents/{id}/background", get(handle_agent_background))
@@ -2417,6 +2473,7 @@ pub fn build_embedded_router(state: EmbeddedCoreState) -> Router {
         .route("/api/v1/agents/{id}/attachments", post(handle_upload_agent_attachment))
         .route("/api/v1/attachments/{agent_id}/{filename}", get(handle_get_agent_attachment))
         .route("/api/v1/agents/{id}/tmux/ensure", post(handle_agent_tmux_ensure))
+        .route("/api/v1/agents/{id}/tmux/recover", post(handle_agent_tmux_recover))
         .route("/api/v1/agents/{id}/interrupt", post(handle_agent_interrupt))
         .route("/api/v1/agents/{id}/shutdown", post(handle_agent_shutdown))
         .route("/api/v1/agents/{id}/rename", patch(handle_agent_rename))
@@ -2605,19 +2662,28 @@ mod tests {
                             "runtime": "claude",
                         }]
                     }))
-                }),
-            )
-            .route(
-                "/api/v1/agents/spawn",
-                post(|Json(req): Json<Value>| async move {
+                })
+                .post(|Json(req): Json<Value>| async move {
+                    // Peer must receive stripped local routing fields (`infra_id` removed)
+                    assert!(req.get("infra_id").is_none());
                     Json(json!({
                         "agent": {
                             "entity_id": "agt-homelab-spawned",
                             "name": req.get("name").and_then(Value::as_str).unwrap_or("remote"),
                             "status": "idle",
-                            "infra_id": "homelab",
                         },
                         "seq": 2,
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/agents/{id}/tmux/recover",
+                post(|AxumPath(id): AxumPath<String>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "agent_id": id,
+                        "transport": "acp",
+                        "recovered": true,
                     }))
                 }),
             )
@@ -2691,7 +2757,7 @@ mod tests {
         assert_eq!(reg.status(), reqwest::StatusCode::OK);
 
         let good_spawn: Value = client
-            .post(format!("{core_url}/api/v1/agents/spawn"))
+            .post(format!("{core_url}/api/v1/agents"))
             .header(LOOPBACK_TOKEN_HEADER, &loopback_tok)
             .json(&json!({ "name": "remote-coder", "runtime": "claude", "infra_id": "homelab" }))
             .send()
@@ -2701,6 +2767,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(good_spawn["agent"]["entity_id"], json!("agt-homelab-spawned"));
+        assert_eq!(good_spawn["agent"]["infra_id"], json!("homelab"));
+
+        let recover_res: Value = client
+            .post(format!("{core_url}/api/v1/agents/agt-homelab-spawned/tmux/recover"))
+            .header(LOOPBACK_TOKEN_HEADER, &loopback_tok)
+            .json(&json!({ "force": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(recover_res["ok"], json!(true));
+        assert_eq!(recover_res["transport"], json!("acp"));
 
         let agents: Value = client
             .get(format!("{core_url}/api/v1/agents"))

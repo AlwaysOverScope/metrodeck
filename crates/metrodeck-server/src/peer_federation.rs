@@ -239,6 +239,13 @@ fn shared_peer_lan_client() -> Result<reqwest::Client, String> {
         .clone()
 }
 
+fn shared_peer_long_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_secs(60), false))
+        .clone()
+}
+
 fn shared_peer_get_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
@@ -2008,8 +2015,22 @@ pub async fn proxy_peer_post(
     path: &str,
     payload: Option<&Value>,
 ) -> Result<Value, String> {
+    proxy_peer_post_with_timeout(state, peer, path, payload, Duration::from_secs(15)).await
+}
+
+pub async fn proxy_peer_post_with_timeout(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path: &str,
+    payload: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value, String> {
     validate_peer_proxy_path(path)?;
-    let client = shared_peer_lan_client()?;
+    let client = if timeout > Duration::from_secs(15) {
+        shared_peer_long_client()?
+    } else {
+        shared_peer_lan_client()?
+    };
     let url = format!("{}{}", peer.base_url, path);
     let resp = send_peer_request_with_timeout(
         state,
@@ -2018,7 +2039,7 @@ pub async fn proxy_peer_post(
         reqwest::Method::POST,
         &url,
         payload,
-        Duration::from_secs(15),
+        timeout,
     )
     .await
     .map_err(|e| format!("peer '{}' POST failed: {e}", peer.infra_name))?;

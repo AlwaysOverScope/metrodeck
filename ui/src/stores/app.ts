@@ -9180,6 +9180,7 @@ export const useAppStore = defineStore('app', () => {
     daemonClientOnly,
     canHostLocalSessions,
     embeddedCoreUrl,
+    loopbackTokenForUrl,
     desktopSetupMissing,
     infraLiveEndpoints,
     recordDaemonActiveEndpoint,

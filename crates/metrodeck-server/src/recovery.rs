@@ -2310,11 +2310,14 @@ pub async fn api_tmux_recover_one(
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
     if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
         let payload = json!({ "force": force });
-        let val = crate::peer_federation::proxy_peer_post(
+        // ACP crash recovery may initialize + fail over from a stale session/load to session/new
+        // on the remote host (up to ~45s), so use a 55s peer proxy timeout instead of 15s.
+        let val = crate::peer_federation::proxy_peer_post_with_timeout(
             &state,
             &peer,
             &format!("/api/v1/agents/{id}/tmux/recover"),
             Some(&payload),
+            std::time::Duration::from_secs(55),
         )
         .await
         .map_err(|e| {
