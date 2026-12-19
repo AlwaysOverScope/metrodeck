@@ -318,7 +318,54 @@ export const useCollabStore = defineStore('collab', () => {
     emitDraftToListeners(draft, false);
   }
 
+  function syncOwnCachedDraftInRoom(opts: {
+    roomId: string;
+    projectId: string;
+    sessionKey: string;
+    text: string;
+    version: number;
+    cursorStart?: number | null;
+    cursorEnd?: number | null;
+    ops?: CollabTextOp[];
+  }) {
+    const self = selfActor.value;
+    const curRoom = { ...(roomDrafts.value[opts.roomId] ?? {}) };
+    if (opts.text) {
+      if (!self) return;
+      curRoom[self.user_id] = {
+        room_id: opts.roomId,
+        project_id: opts.projectId,
+        session_key: opts.sessionKey,
+        text: opts.text,
+        cursor_start: opts.cursorStart ?? null,
+        cursor_end: opts.cursorEnd ?? null,
+        version: opts.version,
+        ops: opts.ops ?? [],
+        updated_by: self,
+        updated_at: new Date().toISOString(),
+      };
+      roomDrafts.value = { ...roomDrafts.value, [opts.roomId]: curRoom };
+    } else if (self) {
+      if (self.user_id in curRoom) {
+        delete curRoom[self.user_id];
+        roomDrafts.value = { ...roomDrafts.value, [opts.roomId]: curRoom };
+      }
+    } else if (scope.value?.kind === 'personal' && Object.keys(curRoom).length > 0) {
+      roomDrafts.value = { ...roomDrafts.value, [opts.roomId]: {} };
+    }
+  }
+
   function notifyDraftAck(ack: CollabDraftAck) {
+    syncOwnCachedDraftInRoom({
+      roomId: ack.room_id,
+      projectId: ack.project_id,
+      sessionKey: ack.session_key,
+      text: ack.text,
+      version: ack.version,
+      cursorStart: ack.cursor_start,
+      cursorEnd: ack.cursor_end,
+      ops: ack.ops,
+    });
     const set = draftAckListeners.get(ack.room_id);
     if (set) {
       for (const fn of set) {
@@ -1122,6 +1169,15 @@ export const useCollabStore = defineStore('collab', () => {
     op?: CollabTextOp | null;
   }) {
     if (!settings.collabEnabled || !settings.collabDraftSync) return;
+    syncOwnCachedDraftInRoom({
+      roomId: payload.roomId,
+      projectId: payload.projectId,
+      sessionKey: payload.sessionKey,
+      text: payload.text,
+      version: payload.version,
+      cursorStart: payload.cursorStart,
+      cursorEnd: payload.cursorEnd,
+    });
     client.sendDraftUpdate(payload);
   }
 
@@ -1132,6 +1188,13 @@ export const useCollabStore = defineStore('collab', () => {
     version: number;
   }) {
     if (!settings.collabEnabled || !settings.collabDraftSync) return;
+    syncOwnCachedDraftInRoom({
+      roomId: payload.roomId,
+      projectId: payload.projectId,
+      sessionKey: payload.sessionKey,
+      text: '',
+      version: payload.version,
+    });
     client.sendDraftClear(payload);
   }
 

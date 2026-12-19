@@ -2027,8 +2027,23 @@ impl CollabHub {
         let client_op_id = op.as_ref().and_then(|o| o.client_op_id);
 
         let (committed_ops, next_text) = if let Some(incoming_op) = op {
+            // If an existing warm draft was authored by a DIFFERENT device that is no longer
+            // connected to this room (e.g. a laptop that went to sleep), and an active device
+            // starts typing fresh from base_version == 0, replace the orphaned warm draft cleanly
+            // instead of OT-merging the sleeping device's stale text back into the active composer.
+            let orphaned_disconnected_warm_draft = incoming_op.base_version == 0
+                && active_draft.is_some_and(|d| {
+                    !d.text.is_empty()
+                        && d.updated_by.client_id != actor.client_id
+                        && !room
+                            .peers
+                            .values()
+                            .any(|p| p.actor.client_id == d.updated_by.client_id)
+                });
             let history = room.draft_op_history.get(&actor.user_id);
-            let can_ot_against_history = if incoming_op.base_version == current_ver
+            let can_ot_against_history = if orphaned_disconnected_warm_draft {
+                false
+            } else if incoming_op.base_version == current_ver
                 || (current_text.is_empty() && incoming_op.base_version <= current_ver)
             {
                 true
@@ -2196,6 +2211,7 @@ impl CollabHub {
         };
         if draft.text.is_empty() {
             room.drafts.remove(&actor.user_id);
+            room.draft_op_history.remove(&actor.user_id);
         } else {
             room.drafts.insert(actor.user_id.clone(), draft.clone());
         }
@@ -6215,6 +6231,90 @@ mod tests {
             CollabServerFrame::DraftAck { version, text, .. } => {
                 assert_eq!(version, 2);
                 assert_eq!(text, "Hello world");
+            }
+            other => panic!("expected DraftAck, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disconnected_sleeping_peer_warm_draft_does_not_replay_into_fresh_desktop_typing() {
+        let hub = CollabHub::new();
+        let scope = CollabScope::Personal {
+            profile_id: "prof_sleep".into(),
+        };
+        let (tx_mac, _rx_mac) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (tx_win, mut rx_win) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+
+        let (conn_mac, _) = hub
+            .register_connection(
+                scope.clone(),
+                make_actor("user_alex", "mac-mbp", "MacBook Pro", CollabRole::Owner),
+                tx_mac,
+            )
+            .unwrap();
+        let room = "draft:proj_1:sess_sleep";
+        hub.join_room(&conn_mac, room, 32, true).unwrap();
+
+        // Mac types a draft and then goes to sleep (disconnects).
+        hub.handle_draft_update_with_op(
+            &conn_mac,
+            room.into(),
+            "proj_1".into(),
+            "sess_sleep".into(),
+            "Old text from sleeping Mac".into(),
+            Some(26),
+            Some(26),
+            1,
+            Some(CollabTextOp {
+                base_version: 0,
+                index: 0,
+                delete_count: 0,
+                insert: "Old text from sleeping Mac".into(),
+                client_op_id: Some(1),
+            }),
+            true,
+        )
+        .unwrap();
+        hub.unregister_connection(&conn_mac);
+
+        // Desktop connects while Mac is asleep and starts typing fresh at base_version=0.
+        let (conn_win, _) = hub
+            .register_connection(
+                scope,
+                make_actor("user_alex", "win-pc", "Windows PC", CollabRole::Owner),
+                tx_win,
+            )
+            .unwrap();
+        hub.join_room(&conn_win, room, 32, true).unwrap();
+        while rx_win.try_recv().is_ok() {}
+
+        hub.handle_draft_update_with_op(
+            &conn_win,
+            room.into(),
+            "proj_1".into(),
+            "sess_sleep".into(),
+            "Fresh desktop prompt".into(),
+            Some(20),
+            Some(20),
+            1,
+            Some(CollabTextOp {
+                base_version: 0,
+                index: 0,
+                delete_count: 0,
+                insert: "Fresh desktop prompt".into(),
+                client_op_id: Some(1),
+            }),
+            true,
+        )
+        .unwrap();
+
+        match rx_win.try_recv().expect("Desktop must receive clean DraftAck") {
+            CollabServerFrame::DraftAck { version, text, .. } => {
+                assert_eq!(version, 2);
+                assert_eq!(
+                    text, "Fresh desktop prompt",
+                    "sleeping Mac's orphaned warm draft must NOT be merged back into Desktop's box"
+                );
             }
             other => panic!("expected DraftAck, got {other:?}"),
         }

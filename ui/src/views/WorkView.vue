@@ -9,6 +9,7 @@ import {
   makeDraftRoomId,
   makeProjectRoomId,
   reconcileIncomingDraftClear,
+  shouldAutoPublishLocalDraftOnSnapshot,
 } from '@/utils/collabReconcile';
 import {
   dedupeLegacyHostsAgainstInfras,
@@ -6179,6 +6180,7 @@ function flushDraftSync(
       pendingCollabDraftPublish = null;
     }
     clearRemoteDraftTyping(sessionKey);
+    dirtyOfflineDraftKeys.delete(sessionKey);
     const ot = collabOtSessions.get(sessionKey);
     const nextVer = Math.max(collabDraftVersions[sessionKey] ?? 0, ot?.serverVersion ?? 0) + 1;
     collabDraftVersions[sessionKey] = nextVer;
@@ -6315,6 +6317,12 @@ const activeCollabDraftRoom = ref<string | null>(null);
 const activeCollabProjectRoom = ref<string | null>(null);
 const collabDraftVersions: Record<string, number> = {};
 const collabOtSessions = new Map<string, CollabDraftOtSession>();
+/**
+ * Tracks session keys that the user explicitly edited locally while collab was disconnected.
+ * Prevents a sleeping/waking device from resurrecting an already-cleared pre-sleep draft on
+ * reconnect while still publishing genuine offline-authored drafts when back online.
+ */
+const dirtyOfflineDraftKeys = new Set<string>();
 const collabMirrorSourceLabel = ref<string | null>(null);
 let collabMirrorClearTimer: ReturnType<typeof setTimeout> | null = null;
 let collabDraftPublishTimer: ReturnType<typeof setTimeout> | null = null;
@@ -6436,6 +6444,11 @@ function sendCollabDraftOpNow(payload: {
     // or settings toggle intercepted a throttled publish.
     if (ot) {
       ot.resetTransportState(ot.localText);
+      if (ot.localText.trim()) {
+        dirtyOfflineDraftKeys.add(payload.sessionKey);
+      } else {
+        dirtyOfflineDraftKeys.delete(payload.sessionKey);
+      }
     }
     return;
   }
@@ -6670,6 +6683,7 @@ function applyIncomingCollabDraft(
     }
     const hydrated = ot.hydrateFromSnapshot({ text: incoming.text, version: incoming.version });
     collabDraftVersions[sessionKey] = ot.serverVersion;
+    dirtyOfflineDraftKeys.delete(sessionKey);
     if (!hydrated.changed) return;
     persistMergedCollabDraft(sessionKey, hydrated.nextLocalText);
     if (!hydrated.nextLocalText.trim()) {
@@ -6695,6 +6709,7 @@ function applyIncomingCollabDraft(
 
   const merged = ot.handleRemoteBroadcast(incoming);
   collabDraftVersions[sessionKey] = ot.serverVersion;
+  dirtyOfflineDraftKeys.delete(sessionKey);
 
   // Align the authoring peer's cursor in the roomPeers overlay with our local OT state
   if (merged.remoteCursorStart !== null) {
@@ -6776,6 +6791,7 @@ function applyIncomingCollabDraftClear(payload: {
   if (res.action === 'clear_local') {
     collabDraftVersions[sessionKey] = res.version;
     collabOtSessions.get(sessionKey)?.handleClear(res.version);
+    dirtyOfflineDraftKeys.delete(sessionKey);
     draftCache[sessionKey] = '';
     setDraftPreview(sessionKey, '');
     clearRemoteDraftTyping(sessionKey);
@@ -6830,11 +6846,20 @@ function attachCollabDraftRoom(sessionKey: string | null) {
     );
     if (!hubHasOwnUserDraft) {
       // Authoritative snapshot says the hub has no active draft for this user (e.g. room was
-      // evicted or hub restarted). Reset stale local version tracking so v1 peer edits apply cleanly.
+      // evicted, hub restarted, or another device cleared/sent it). Reset stale version tracking.
+      // Only auto-publish local text if it was genuinely edited offline on this visible window —
+      // never resurrect a stale pre-sleep draft from a sleeping/waking laptop!
       collabDraftVersions[sessionKey] = 0;
       const ot = getCollabOtSession(sessionKey, '');
-      ot.resetTransportState(localVal.trim() ? '' : localVal);
-      if (localVal.trim()) {
+      const shouldPublish = shouldAutoPublishLocalDraftOnSnapshot({
+        localText: localVal,
+        hubHasOwnUserDraft,
+        hasUnsyncedOfflineEdit: dirtyOfflineDraftKeys.has(sessionKey),
+        isDocumentHidden: typeof document !== 'undefined' && document.hidden === true,
+      });
+      if (shouldPublish) {
+        dirtyOfflineDraftKeys.delete(sessionKey);
+        ot.resetTransportState('');
         const { opToSend } = ot.applyLocalEdit(localVal);
         if (opToSend) {
           dispatchCollabDraftOp(
@@ -6842,6 +6867,8 @@ function attachCollabDraftRoom(sessionKey: string | null) {
             true
           );
         }
+      } else {
+        ot.resetTransportState(localVal);
       }
     }
     if (composerEl.value && document.activeElement === composerEl.value) {
@@ -6863,8 +6890,14 @@ function scheduleCollabDraftPublish(sessionKey: string, val: string) {
   const ot = getCollabOtSession(sessionKey, '');
   if (collab.connectionState !== 'connected') {
     ot.syncLocalOnly(val);
+    if (val.trim()) {
+      dirtyOfflineDraftKeys.add(sessionKey);
+    } else {
+      dirtyOfflineDraftKeys.delete(sessionKey);
+    }
     return;
   }
+  dirtyOfflineDraftKeys.delete(sessionKey);
   const pid = activeProject.value?.id ?? 'global';
   const { opToSend, appliedLocalOps } = ot.applyLocalEdit(val);
   if (appliedLocalOps.length > 0) {

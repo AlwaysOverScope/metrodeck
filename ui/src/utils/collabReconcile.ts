@@ -471,3 +471,24 @@ export function applyRoomSnapshotToMaps<
     nextDrafts: { ...currentDrafts, [roomId]: draftMap },
   };
 }
+
+/**
+ * Decides whether a client receiving an empty `RoomSnapshot` (hub has no active draft for this
+ * user) should auto-publish its local composer text.
+ *
+ * Only genuinely offline-authored edits on a visible, active window should auto-publish — NEVER
+ * an old pre-sleep draft from a laptop waking up in the background (Power Nap / Dark Wake) or
+ * reconnecting after another device already cleared/sent the draft.
+ */
+export function shouldAutoPublishLocalDraftOnSnapshot(opts: {
+  localText: string;
+  hubHasOwnUserDraft: boolean;
+  hasUnsyncedOfflineEdit: boolean;
+  isDocumentHidden: boolean;
+}): boolean {
+  if (opts.hubHasOwnUserDraft) return false;
+  if (!opts.localText.trim()) return false;
+  if (!opts.hasUnsyncedOfflineEdit) return false;
+  if (opts.isDocumentHidden) return false;
+  return true;
+}
