@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.3.11] - 2026-12-19
+
+### Features
+
+- **export**: Added a unified top-right Export button and high-contrast white-theme diagram and note exports (#250).
+
+### Fixes
+
+- **collab**: Added translucent idle-hiding cursors and bidirectional OT version resync (#248).
+- **agy**: Auto-repaired mismatched AGY conversation DB `cascade_id` before resuming (#249).
+- **status**: Detected running AGY, Claude, and tmux subagents and strengthened the thinking status indicator (#247).
+- **mermaid**: Auto-escaped unescaped semicolons in `sequenceDiagram` text on parse fallback (#246).
+
 ## [v0.3.10] - 2026-12-18
 
 ### Performance
