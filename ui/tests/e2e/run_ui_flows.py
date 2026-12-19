@@ -3627,6 +3627,82 @@ def test_38_canvas_markdown_table_node(page: Page, h: FlowHarness) -> None:
     h.assert_no_runtime_errors("canvas_markdown_table_node")
 
 
+def test_39_presentation_annotation_overlay(page: Page, h: FlowHarness) -> None:
+    """App-wide Presentation Mode overlay: open from titlebar, sweep laser beam, draw with pen,
+    highlighter, and arrow, erase a stroke, undo/clear, switch to click-through, and exit."""
+    h.goto_hash(page, "/specflow")
+    present_btn = page.get_by_test_id("titlebar-present-btn")
+    expect(present_btn).to_be_visible(timeout=8_000)
+
+    # 1. Open Presentation Mode -> defaults to laser beam tool
+    present_btn.click()
+    overlay = page.get_by_test_id("presentation-overlay")
+    canvas = page.get_by_test_id("presentation-canvas")
+    expect(overlay).to_be_visible(timeout=5_000)
+    expect(canvas).to_have_attribute("data-tool", "laser")
+    expect(canvas).to_have_attribute("data-stroke-count", "0")
+
+    # Sweep laser trail across viewport
+    page.mouse.move(320, 220)
+    page.mouse.down()
+    page.mouse.move(480, 260, steps=6)
+    page.mouse.up()
+    expect(canvas).to_have_attribute("data-stroke-count", "0")
+
+    # 2. Pen draw -> commits stroke #1
+    page.get_by_test_id("pres-tool-pen").click()
+    expect(canvas).to_have_attribute("data-tool", "pen")
+    page.mouse.move(280, 300)
+    page.mouse.down()
+    page.mouse.move(420, 300, steps=6)
+    page.mouse.up()
+    expect(canvas).to_have_attribute("data-stroke-count", "1")
+
+    # 3. Highlighter draw -> commits stroke #2
+    page.get_by_test_id("pres-tool-highlighter").click()
+    expect(canvas).to_have_attribute("data-tool", "highlighter")
+    page.mouse.move(280, 380)
+    page.mouse.down()
+    page.mouse.move(440, 380, steps=6)
+    page.mouse.up()
+    expect(canvas).to_have_attribute("data-stroke-count", "2")
+
+    # 4. Arrow draw -> commits stroke #3
+    page.get_by_test_id("pres-tool-arrow").click()
+    expect(canvas).to_have_attribute("data-tool", "arrow")
+    page.mouse.move(500, 280)
+    page.mouse.down()
+    page.mouse.move(620, 340, steps=4)
+    page.mouse.up()
+    expect(canvas).to_have_attribute("data-stroke-count", "3")
+
+    # 5. Eraser sweeps across pen stroke at y=300 -> erases stroke #1 (count -> 2)
+    page.get_by_test_id("pres-tool-eraser").click()
+    expect(canvas).to_have_attribute("data-tool", "eraser")
+    page.mouse.move(340, 290)
+    page.mouse.down()
+    page.mouse.move(360, 310, steps=4)
+    page.mouse.up()
+    expect(canvas).to_have_attribute("data-stroke-count", "2")
+
+    # 6. Undo restores erased stroke (count -> 3), then Clear resets to 0
+    page.get_by_test_id("pres-undo-btn").click()
+    expect(canvas).to_have_attribute("data-stroke-count", "3")
+    page.get_by_test_id("pres-clear-btn").click()
+    expect(canvas).to_have_attribute("data-stroke-count", "0")
+
+    # 7. Passthrough mode sets pointer-events: none on canvas so app underneath stays clickable
+    page.get_by_test_id("pres-tool-passthrough").click()
+    expect(canvas).to_have_attribute("data-tool", "passthrough")
+    pe = canvas.evaluate("el => getComputedStyle(el).pointerEvents")
+    assert pe == "none", f"Expected pointer-events: none in passthrough mode, got {pe}"
+
+    # 8. Escape exits Presentation Mode cleanly
+    page.keyboard.press("Escape")
+    expect(overlay).to_have_count(0, timeout=5_000)
+    h.assert_no_runtime_errors("presentation_annotation_overlay")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -3666,6 +3742,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("36_network_stall_sse_drop_and_usage_reconnect_regression", test_36_network_stall_sse_drop_and_usage_reconnect_regression),
     ("37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness", test_37_subway_proof_offline_queue_choppy_rtt_and_ui_responsiveness),
     ("38_canvas_markdown_table_node", test_38_canvas_markdown_table_node),
+    ("39_presentation_annotation_overlay", test_39_presentation_annotation_overlay),
 ]
 
 
