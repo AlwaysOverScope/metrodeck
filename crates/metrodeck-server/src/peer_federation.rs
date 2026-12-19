@@ -71,8 +71,31 @@ struct CachedPeerEntry {
 
 static INSTANCE_ID: OnceLock<String> = OnceLock::new();
 static PEER_CACHE: OnceLock<Mutex<HashMap<String, CachedPeerEntry>>> = OnceLock::new();
+static PEER_REPORTED_VERSIONS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static REMOTE_SESSION_ROUTES: OnceLock<Mutex<HashMap<String, PeerDaemon>>> = OnceLock::new();
 static REMOTE_APPROVAL_ROUTES: OnceLock<Mutex<HashMap<String, PeerDaemon>>> = OnceLock::new();
+
+fn peer_reported_versions() -> &'static Mutex<HashMap<String, String>> {
+    PEER_REPORTED_VERSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_peer_reported_version(infra_id: &str, version: &str) {
+    let clean = version.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let mut guard = peer_reported_versions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(infra_id.to_string(), clean.to_string());
+}
+
+fn get_peer_reported_version(infra_id: &str) -> Option<String> {
+    let guard = peer_reported_versions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.get(infra_id).cloned()
+}
 
 pub fn daemon_instance_id() -> &'static str {
     INSTANCE_ID
@@ -397,6 +420,15 @@ async fn probe_peer_daemon(my_instance_id: &str, infra: &ManagedInfraSpec) -> Op
                     // Self-loop guard: never federate with our own process.
                     return None;
                 }
+                let reported_version = body
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if let Some(ref rv) = reported_version {
+                    record_peer_reported_version(&infra.id, rv);
+                }
                 let reported_auth = body
                     .get("auth_mode")
                     .and_then(Value::as_str)
@@ -627,6 +659,9 @@ async fn send_peer_request_with_timeout(
             .await;
     for attempt in 0..2 {
         let mut req = effective_client.request(method.clone(), url);
+        if let Some(target_ver) = crate::updater::effective_fleet_target_version() {
+            req = req.header(crate::updater::CLIENT_VERSION_HEADER, target_ver.to_string());
+        }
         if let Some(ref tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -831,10 +866,20 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
         let my_instance_id = state.instance_id.clone();
         for (key, inf) in bg_to_probe {
             let my_id = my_instance_id.clone();
+            let bg_state = state.clone();
             tokio::spawn(async move {
                 let guard = PeerProbeGuard::new(key);
                 let peer = probe_peer_daemon(&my_id, &inf).await;
+                let found_online = peer.is_some();
                 guard.commit(peer);
+                if found_online {
+                    let reported = get_peer_reported_version(&inf.id);
+                    crate::infra_registry::maybe_schedule_peer_fleet_auto_update(
+                        &bg_state,
+                        &inf,
+                        reported.as_deref(),
+                    );
+                }
             });
         }
     }
@@ -879,11 +924,21 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
         for (key, inf) in truly_cold {
             let my_id = my_instance_id.clone();
             let tx = tx.clone();
+            let bg_state = state.clone();
             tokio::spawn(async move {
                 let guard = PeerProbeGuard::new(key);
                 let peer = probe_peer_daemon(&my_id, &inf).await;
                 let res = peer.clone();
+                let found_online = peer.is_some();
                 guard.commit(peer);
+                if found_online {
+                    let reported = get_peer_reported_version(&inf.id);
+                    crate::infra_registry::maybe_schedule_peer_fleet_auto_update(
+                        &bg_state,
+                        &inf,
+                        reported.as_deref(),
+                    );
+                }
                 let _ = tx.send(res).await;
             });
         }

@@ -56,6 +56,17 @@ pub struct SemVer {
     pub pre: Option<String>,
 }
 
+impl std::fmt::Display for SemVer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.pre.as_deref() {
+            Some(pre) if !pre.is_empty() => {
+                write!(f, "{}.{}.{}-{}", self.major, self.minor, self.patch, pre)
+            }
+            _ => write!(f, "{}.{}.{}", self.major, self.minor, self.patch),
+        }
+    }
+}
+
 impl SemVer {
     pub fn parse(raw: &str) -> Option<Self> {
         let cleaned = raw.trim().trim_start_matches(['v', 'V']);
@@ -140,6 +151,11 @@ pub struct UpdateConfig {
     pub auto_check: bool,
     #[serde(default)]
     pub auto_apply: bool,
+    /// When `true` (default), standalone daemons automatically self-update up to the highest
+    /// authenticated client version that connects (strictly upward, never downgrading, and
+    /// never jumping ahead of the newest client). Set to `false` to pin this host manually.
+    #[serde(default = "default_true")]
+    pub auto_sync_to_client_version: bool,
     #[serde(default = "default_release_repo")]
     pub release_repo: String,
     #[serde(default = "default_dashboard_repo")]
@@ -194,6 +210,7 @@ impl Default for UpdateConfig {
             channel: default_channel(),
             auto_check: true,
             auto_apply: false,
+            auto_sync_to_client_version: true,
             release_repo: default_release_repo(),
             dashboard_repo: default_dashboard_repo(),
             custom_manifest_url: None,
@@ -1554,10 +1571,49 @@ async fn fetch_release_sha256(
     sha256_from_sums(&body, asset_name)
 }
 
+/// Select the highest non-draft GitHub release matching `allow_prerelease` and (when provided)
+/// capped at `<= target_cap` so client-version fleet sync never jumps past the highest client.
+pub(crate) fn select_best_github_release<'a>(
+    releases: &'a [Value],
+    allow_prerelease: bool,
+    target_cap: Option<&SemVer>,
+) -> Option<(SemVer, &'a Value)> {
+    let mut best: Option<(SemVer, &'a Value)> = None;
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let is_pre = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_pre && !allow_prerelease {
+            continue;
+        }
+        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(ver) = SemVer::parse(tag) else {
+            continue;
+        };
+        if ver.is_prerelease() && !allow_prerelease {
+            continue;
+        }
+        if let Some(cap) = target_cap {
+            if &ver > cap {
+                continue;
+            }
+        }
+        if best.as_ref().map(|(b, _)| &ver > b).unwrap_or(true) {
+            best = Some((ver, rel));
+        }
+    }
+    best
+}
+
 async fn check_github_releases(
     state: &AppState,
     repo: &str,
     channel: &str,
+    target_cap: Option<&SemVer>,
 ) -> Result<UpdateCheckResult, String> {
     let repo = validate_github_repo_slug(repo)?;
     let client =
@@ -1597,29 +1653,7 @@ async fn check_github_releases(
         .map_err(|e| format!("invalid GitHub releases JSON: {e}"))?;
 
     let allow_prerelease = matches!(channel, "alpha" | "beta" | "nightly");
-    let mut best: Option<(SemVer, &Value)> = None;
-    for rel in &releases {
-        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
-            continue;
-        }
-        let is_pre = rel
-            .get("prerelease")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if is_pre && !allow_prerelease {
-            continue;
-        }
-        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
-        let Some(ver) = SemVer::parse(tag) else {
-            continue;
-        };
-        if ver.is_prerelease() && !allow_prerelease {
-            continue;
-        }
-        if best.as_ref().map(|(b, _)| &ver > b).unwrap_or(true) {
-            best = Some((ver, rel));
-        }
-    }
+    let best = select_best_github_release(&releases, allow_prerelease, target_cap);
 
     let drift = detect_binary_drift();
     let bin_dir = daemon_bin_dir();
@@ -1890,7 +1924,18 @@ async fn check_git_workspace_updates(cfg: &UpdateConfig) -> UpdateCheckResult {
 }
 
 pub async fn run_update_check(state: &AppState) -> UpdateCheckResult {
+    run_update_check_for_target(state, None).await
+}
+
+pub async fn run_update_check_for_target(
+    state: &AppState,
+    target_version: Option<&str>,
+) -> UpdateCheckResult {
     let cfg = load_update_config(state);
+    let target_cap = target_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(SemVer::parse);
     let result = if let Some(url) = cfg
         .custom_manifest_url
         .as_deref()
@@ -1930,7 +1975,9 @@ pub async fn run_update_check(state: &AppState) -> UpdateCheckResult {
     } else if matches!(cfg.channel.as_str(), "branch" | "git") {
         check_git_workspace_updates(&cfg).await
     } else {
-        match check_github_releases(state, &cfg.release_repo, &cfg.channel).await {
+        match check_github_releases(state, &cfg.release_repo, &cfg.channel, target_cap.as_ref())
+            .await
+        {
             Ok(r) => r,
             Err(err_msg) => {
                 // Gracefully fall back to local git/binary status if GitHub is unreachable or repo has no releases yet
@@ -1945,10 +1992,12 @@ pub async fn run_update_check(state: &AppState) -> UpdateCheckResult {
         }
     };
 
-    if let Ok(mut guard) = runtime_state().lock() {
-        guard.last_check = Some(result.clone());
-        if result.restart_required {
-            guard.job.restart_required = true;
+    if target_cap.is_none() {
+        if let Ok(mut guard) = runtime_state().lock() {
+            guard.last_check = Some(result.clone());
+            if result.restart_required {
+                guard.job.restart_required = true;
+            }
         }
     }
     result
@@ -1967,11 +2016,31 @@ pub struct ApplyUpdateRequest {
     pub rebuild_dashboard: bool,
     #[serde(default)]
     pub auto_restart: bool,
+    /// Optional target SemVer cap (used by fleet client-version auto-sync so remote daemons
+    /// update strictly up to the highest observed client version without jumping ahead).
+    #[serde(default)]
+    pub target_version: Option<String>,
 }
 
 async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
     let cfg = load_update_config(&state);
-    let check = run_update_check(&state).await;
+    let check = run_update_check_for_target(&state, req.target_version.as_deref()).await;
+    if req.target_version.is_some() && !check.update_available && !check.restart_required {
+        let msg = if check.status_message.trim().is_empty() {
+            format!("Already running v{} (at or above requested target).", check.current_version)
+        } else {
+            check.status_message.clone()
+        };
+        if let Ok(mut guard) = runtime_state().lock() {
+            guard.job.state = "completed".into();
+            guard.job.finished_at = Some(Utc::now());
+            guard.job.message = Some(msg.clone());
+            guard.job.error = None;
+            guard.job.restart_required = false;
+            guard.job.logs.push(format!("[completed] {msg}"));
+        }
+        return;
+    }
 
     let strategy = match req.strategy.as_deref().unwrap_or("auto") {
         "git" => "git",
@@ -2913,7 +2982,18 @@ pub fn schedule_self_restart() -> Result<(), String> {
 
     #[cfg(not(unix))]
     {
-        let mut cmd = std::process::Command::new(&exe);
+        // On Windows, `replace_executable` moves the running binary aside to `.old` before placing
+        // the new binary at the original path; resolve the live path (stripping `.old` if needed)
+        // and launch it detached. Paired with `main.rs`'s bounded `AddrInUse` retry, the new
+        // process cleanly takes over the port as soon as this process exits 250ms later.
+        let launch_exe = exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|name| name.strip_suffix(".old"))
+            .map(|orig| exe.with_file_name(orig))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| exe.clone());
+        let mut cmd = std::process::Command::new(&launch_exe);
         cmd.args(&args);
         for (k, v) in &secret_envs {
             cmd.env(k, v);
@@ -2989,6 +3069,8 @@ pub async fn api_update_status(State(state): State<AppState>) -> Json<Value> {
         "job": job,
         "rollback_backups": backups,
         "companion_tools": companion_tools,
+        "highest_client_version": highest_observed_client_version(),
+        "fleet_target_version": effective_fleet_target_version().map(|v| v.to_string()),
     }))
 }
 
@@ -3024,6 +3106,8 @@ pub struct UpdateConfigPatch {
     #[serde(default)]
     pub auto_apply: Option<bool>,
     #[serde(default)]
+    pub auto_sync_to_client_version: Option<bool>,
+    #[serde(default)]
     pub release_repo: Option<String>,
     #[serde(default)]
     pub dashboard_repo: Option<String>,
@@ -3055,6 +3139,9 @@ pub async fn api_update_config(
     }
     if let Some(v) = patch.auto_apply {
         cfg.auto_apply = v;
+    }
+    if let Some(v) = patch.auto_sync_to_client_version {
+        cfg.auto_sync_to_client_version = v;
     }
     if let Some(repo) = patch.release_repo {
         let trimmed = repo.trim().to_string();
@@ -3206,6 +3293,235 @@ pub async fn api_update_apply(
     })))
 }
 
+/// HTTP request header carried by Desktop, Android, Web, and federated peers so standalone
+/// daemons (like Homelab) learn the highest connected client version and stay in sync.
+pub const CLIENT_VERSION_HEADER: &str = "x-metrodeck-client-version";
+
+const CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS: u64 = 15 * 60;
+
+static HIGHEST_OBSERVED_CLIENT_VERSION: OnceLock<Mutex<Option<SemVer>>> = OnceLock::new();
+static SELF_AUTO_SYNC_LAST_ATTEMPT: OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
+    OnceLock::new();
+
+fn highest_client_version_lock() -> &'static Mutex<Option<SemVer>> {
+    HIGHEST_OBSERVED_CLIENT_VERSION.get_or_init(|| Mutex::new(None))
+}
+
+fn self_auto_sync_cooldown_lock() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    SELF_AUTO_SYNC_LAST_ATTEMPT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn highest_observed_client_version() -> Option<String> {
+    highest_client_version_lock()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|v| v.to_string())
+}
+
+/// Target version this machine should advertise/sync remote peers toward:
+/// `max(local DAEMON_VERSION, highest_observed_client_version)`.
+pub fn effective_fleet_target_version() -> Option<SemVer> {
+    let local = SemVer::parse(DAEMON_VERSION);
+    let client = highest_client_version_lock()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    match (local, client) {
+        (Some(l), Some(c)) => Some(if c > l { c } else { l }),
+        (Some(l), None) => Some(l),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+/// True when this process is a local developer cargo build (`debug_assertions` or running directly
+/// from `target/debug` / `target/release`), so local dev binaries never self-overwrite with
+/// published GitHub releases or auto-push dev versions onto production hosts.
+pub(crate) fn is_local_dev_binary() -> bool {
+    if std::env::var("MDT_ALLOW_DEV_AUTO_SYNC")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return false;
+    }
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let s = exe.to_string_lossy().replace('\\', "/");
+        if s.contains("/target/debug/") || s.contains("/target/release/") {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SelfAutoSyncCheck {
+    pub current_version: String,
+    pub observed_client_version: String,
+    pub client_only: bool,
+    pub is_local_dev_binary: bool,
+    pub auto_sync_enabled: bool,
+    pub channel: String,
+    pub env_disabled: bool,
+}
+
+/// Pure decision function for whether a daemon should self-update in response to an
+/// authenticated client reporting a newer `X-MetroDeck-Client-Version`.
+pub(crate) fn should_auto_sync_self_to_client_version(input: &SelfAutoSyncCheck) -> bool {
+    if input.client_only
+        || input.is_local_dev_binary
+        || !input.auto_sync_enabled
+        || input.env_disabled
+    {
+        return false;
+    }
+    if matches!(input.channel.as_str(), "branch" | "git") {
+        return false;
+    }
+    let Some(cur) = SemVer::parse(&input.current_version) else {
+        return false;
+    };
+    let Some(client) = SemVer::parse(&input.observed_client_version) else {
+        return false;
+    };
+    client > cur
+}
+
+async fn has_active_acp_turn(state: &AppState) -> bool {
+    let Ok(sessions) = state.store.list_agent_sessions() else {
+        return false;
+    };
+    for spec in sessions {
+        if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+            if let Some(snap) = state.acp.live_snapshot(&spec.entity_id).await {
+                if matches!(snap.status, Some(metrodeck_protocol::EntityStatus::Working)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Record an authenticated client's version (from `X-MetroDeck-Client-Version`) monotonically and,
+/// if this daemon is an older standalone server with `auto_sync_to_client_version` enabled,
+/// schedule a cooldown-guarded background self-update up to that client version.
+pub fn observe_authenticated_client_version(state: &AppState, raw_version: &str) {
+    let Some(parsed) = SemVer::parse(raw_version) else {
+        return;
+    };
+    let highest = {
+        let Ok(mut guard) = highest_client_version_lock().lock() else {
+            return;
+        };
+        let updated = match guard.as_ref() {
+            Some(prev) if &parsed > prev => {
+                *guard = Some(parsed.clone());
+                parsed
+            }
+            Some(prev) => prev.clone(),
+            None => {
+                *guard = Some(parsed.clone());
+                parsed
+            }
+        };
+        updated
+    };
+
+    let env_disabled = std::env::var("MDT_DISABLE_CLIENT_VERSION_AUTO_SYNC")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let cfg = load_update_config(state);
+    let check = SelfAutoSyncCheck {
+        current_version: DAEMON_VERSION.to_string(),
+        observed_client_version: highest.to_string(),
+        client_only: state.config.client_only,
+        is_local_dev_binary: is_local_dev_binary(),
+        auto_sync_enabled: cfg.auto_sync_to_client_version,
+        channel: cfg.channel,
+        env_disabled,
+    };
+    if !should_auto_sync_self_to_client_version(&check) {
+        return;
+    }
+
+    let target_str = highest.to_string();
+    let should_trigger = {
+        let Ok(mut cooldowns) = self_auto_sync_cooldown_lock().lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let in_cooldown = cooldowns.get(&target_str).is_some_and(|last| {
+            now.duration_since(*last)
+                < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
+        });
+        if in_cooldown {
+            false
+        } else {
+            if cooldowns.len() > 32 {
+                cooldowns.retain(|_, last| {
+                    now.duration_since(*last)
+                        < std::time::Duration::from_secs(CLIENT_VERSION_AUTO_SYNC_COOLDOWN_SECS)
+                });
+            }
+            cooldowns.insert(target_str.clone(), now);
+            true
+        }
+    };
+    if !should_trigger {
+        return;
+    }
+
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        // Wait briefly for any live streaming ACP turns to settle before swapping/restarting
+        // (detached tmux sessions survive daemon restarts with zero interruption).
+        let wait_start = std::time::Instant::now();
+        while has_active_acp_turn(&bg_state).await
+            && wait_start.elapsed() < std::time::Duration::from_secs(120)
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+        tracing::info!(
+            current_version = %DAEMON_VERSION,
+            target_version = %target_str,
+            "Authenticated client reported newer MetroDeck version; auto-syncing daemon to match"
+        );
+        match trigger_self_update_for_infra_target(
+            &bg_state,
+            true,
+            false,
+            Some(target_str.as_str()),
+            true,
+        )
+        .await
+        {
+            Ok(val) => {
+                let status = val
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                tracing::info!(
+                    target_version = %target_str,
+                    status = %status,
+                    "Client-version daemon auto-sync check finished"
+                );
+            }
+            Err((code, Json(val))) => {
+                tracing::warn!(
+                    target_version = %target_str,
+                    status_code = %code,
+                    error = %val,
+                    "Client-version daemon auto-sync failed"
+                );
+            }
+        }
+    });
+}
+
 /// Shared self-update entry point used by embedded `POST /infra/v1/update` so remote
 /// peers and Hosting & Machines can check/apply `metrodeck-daemon` updates directly
 /// over the `/infra/v1/*` protocol without requiring a separate `ae-infra` binary.
@@ -3214,6 +3530,16 @@ pub async fn trigger_self_update_for_infra(
     auto_restart: bool,
     dry_run: bool,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
+    trigger_self_update_for_infra_target(state, auto_restart, dry_run, None, false).await
+}
+
+pub async fn trigger_self_update_for_infra_target(
+    state: &AppState,
+    auto_restart: bool,
+    dry_run: bool,
+    requested_target_version: Option<&str>,
+    enforce_auto_sync_policy: bool,
+) -> Result<Value, (StatusCode, Json<Value>)> {
     if state.config.client_only {
         return Ok(json!({
             "ok": false,
@@ -3221,6 +3547,40 @@ pub async fn trigger_self_update_for_infra(
             "updated": false,
             "message": "Embedded client-only Core updates with its host application rather than daemon self-update.",
         }));
+    }
+
+    if enforce_auto_sync_policy {
+        let cfg = load_update_config(state);
+        if !cfg.auto_sync_to_client_version {
+            return Ok(json!({
+                "ok": true,
+                "status": "policy_disabled",
+                "updated": false,
+                "current_version": DAEMON_VERSION,
+                "message": "Automatic client-version sync is disabled on this daemon.",
+            }));
+        }
+    }
+
+    let clean_target = requested_target_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(target_raw), Some(cur_sv)) = (clean_target, SemVer::parse(DAEMON_VERSION)) {
+        if let Some(target_sv) = SemVer::parse(target_raw) {
+            if target_sv <= cur_sv {
+                return Ok(json!({
+                    "ok": true,
+                    "status": "up_to_date",
+                    "updated": false,
+                    "current_version": DAEMON_VERSION,
+                    "available_version": DAEMON_VERSION,
+                    "message": format!(
+                        "Already running v{} (at or above target v{}).",
+                        DAEMON_VERSION, target_sv
+                    ),
+                }));
+            }
+        }
     }
 
     if let Ok(guard) = runtime_state().lock() {
@@ -3243,7 +3603,7 @@ pub async fn trigger_self_update_for_infra(
         }
     }
 
-    let check = run_update_check(state).await;
+    let check = run_update_check_for_target(state, clean_target).await;
     if dry_run {
         let status = if check.update_available {
             "update_available"
@@ -3313,6 +3673,7 @@ pub async fn trigger_self_update_for_infra(
             strategy: Some("auto".to_string()),
             rebuild_dashboard: false,
             auto_restart,
+            target_version: clean_target.map(String::from),
         }),
     )
     .await;
@@ -3526,6 +3887,7 @@ mod tests {
                 channel: None,
                 auto_check: None,
                 auto_apply: None,
+                auto_sync_to_client_version: None,
                 release_repo: None,
                 dashboard_repo: None,
                 custom_manifest_url: None,
@@ -3543,6 +3905,7 @@ mod tests {
                 channel: None,
                 auto_check: None,
                 auto_apply: None,
+                auto_sync_to_client_version: None,
                 release_repo: None,
                 dashboard_repo: None,
                 custom_manifest_url: None,
@@ -3560,6 +3923,7 @@ mod tests {
                 channel: None,
                 auto_check: None,
                 auto_apply: None,
+                auto_sync_to_client_version: None,
                 release_repo: None,
                 dashboard_repo: None,
                 custom_manifest_url: None,
@@ -3807,6 +4171,126 @@ mod tests {
         let cli_bin = cli_dir.join("metrodeck");
         std::fs::write(&cli_bin, b"cli-stub").unwrap();
         assert!(!is_desktop_gui_bundle_binary("metrodeck", &cli_bin));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn select_best_github_release_caps_at_target_version_and_never_jumps_ahead() {
+        let releases = vec![
+            json!({ "tag_name": "v0.3.12", "draft": false, "prerelease": false }),
+            json!({ "tag_name": "v0.3.11", "draft": false, "prerelease": false }),
+            json!({ "tag_name": "v0.3.10", "draft": false, "prerelease": false }),
+            json!({ "tag_name": "v0.3.13", "draft": true, "prerelease": false }),
+        ];
+
+        // Uncapped picks highest non-draft release (v0.3.12).
+        let (uncapped, _) = select_best_github_release(&releases, true, None).unwrap();
+        assert_eq!(uncapped.to_string(), "0.3.12");
+
+        // Capped at highest client version v0.3.11 selects exact v0.3.11 (never jumps ahead to v0.3.12).
+        let cap_11 = SemVer::parse("0.3.11").unwrap();
+        let (capped, _) = select_best_github_release(&releases, true, Some(&cap_11)).unwrap();
+        assert_eq!(capped.to_string(), "0.3.11");
+
+        // Capped at v0.3.9 finds no release <= 0.3.9.
+        let cap_9 = SemVer::parse("0.3.9").unwrap();
+        assert!(select_best_github_release(&releases, true, Some(&cap_9)).is_none());
+    }
+
+    #[test]
+    fn should_auto_sync_self_to_client_version_enforces_upward_only_and_safety_guards() {
+        let base = SelfAutoSyncCheck {
+            current_version: "0.3.10".into(),
+            observed_client_version: "0.3.11".into(),
+            client_only: false,
+            is_local_dev_binary: false,
+            auto_sync_enabled: true,
+            channel: "alpha".into(),
+            env_disabled: false,
+        };
+        assert!(should_auto_sync_self_to_client_version(&base));
+
+        // Never downgrade or re-apply same version.
+        assert!(!should_auto_sync_self_to_client_version(&SelfAutoSyncCheck {
+            observed_client_version: "0.3.10".into(),
+            ..base.clone()
+        }));
+        assert!(!should_auto_sync_self_to_client_version(&SelfAutoSyncCheck {
+            observed_client_version: "0.3.9".into(),
+            ..base.clone()
+        }));
+
+        // Respects client_only, dev binary, opt-out policy, env disable, and git/branch channel.
+        assert!(!should_auto_sync_self_to_client_version(&SelfAutoSyncCheck {
+            client_only: true,
+            ..base.clone()
+        }));
+        assert!(!should_auto_sync_self_to_client_version(&SelfAutoSyncCheck {
+            is_local_dev_binary: true,
+            ..base.clone()
+        }));
+        assert!(!should_auto_sync_self_to_client_version(&SelfAutoSyncCheck {
+            auto_sync_enabled: false,
+            ..base.clone()
+        }));
+        assert!(!should_auto_sync_self_to_client_version(&SelfAutoSyncCheck {
+            env_disabled: true,
+            ..base.clone()
+        }));
+        assert!(!should_auto_sync_self_to_client_version(&SelfAutoSyncCheck {
+            channel: "branch".into(),
+            ..base
+        }));
+    }
+
+    #[tokio::test]
+    async fn trigger_self_update_for_infra_target_blocks_downgrade_and_respects_policy_opt_out() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-target-self-update-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // Requesting target <= DAEMON_VERSION immediately returns up_to_date without hitting GitHub.
+        let same = trigger_self_update_for_infra_target(
+            &state,
+            true,
+            false,
+            Some(DAEMON_VERSION),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(same.get("status").and_then(Value::as_str), Some("up_to_date"));
+        assert_eq!(same.get("updated").and_then(Value::as_bool), Some(false));
+
+        let lower = trigger_self_update_for_infra_target(&state, true, false, Some("0.0.1"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            lower.get("status").and_then(Value::as_str),
+            Some("up_to_date")
+        );
+
+        // Disabling `auto_sync_to_client_version` blocks automated pings with `policy_disabled`.
+        let mut upd_cfg = load_update_config(&state);
+        upd_cfg.auto_sync_to_client_version = false;
+        save_update_config(&state, &upd_cfg).unwrap();
+        let blocked =
+            trigger_self_update_for_infra_target(&state, true, false, Some("9.9.9"), true)
+                .await
+                .unwrap();
+        assert_eq!(
+            blocked.get("status").and_then(Value::as_str),
+            Some("policy_disabled")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
