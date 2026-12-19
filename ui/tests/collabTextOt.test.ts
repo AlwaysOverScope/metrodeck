@@ -366,25 +366,82 @@ test('CollabDraftOtSession handleAck and hydrateFromSnapshot adopt authoritative
   assert.equal(win.serverVersion, 3);
 });
 
-test('CollabDraftOtSession retransmits lost op on modern ack-capable hub without faking version', () => {
-  const mac = new CollabDraftOtSession('mac-mbp', '');
-  const e1 = mac.applyLocalEdit('a', 1000);
+test('CollabDraftOtSession does not retransmit or double words when RTT exceeds 350ms on modern ack hub', () => {
+  const desktop = new CollabDraftOtSession('win-pc', '');
+  let serverText = '';
+  let serverVersion = 0;
+
+  // First op establishes that the hub emits authoritative DraftAcks.
+  const e1 = desktop.applyLocalEdit('N', 1000);
   assert.ok(e1.opToSend);
-  mac.handleAck(
+  serverText = applyTextOp(serverText, e1.opToSend);
+  serverVersion += 1;
+  desktop.handleAck(
     {
-      version: 1,
+      version: serverVersion,
       client_op_id: e1.opToSend.client_op_id,
-      text: 'a',
+      text: serverText,
       ops: [e1.opToSend],
     },
     1020
   );
-  // Second edit is sent but dropped before reaching hub (no ack arrives)
-  const e2 = mac.applyLocalEdit('ab', 1100);
-  assert.ok(e2.opToSend);
-  const retry = mac.flushUnackedTimeout(1600);
-  assert.ok(retry);
-  assert.equal(retry.base_version, 1);
-  assert.equal(retry.insert, 'b');
-  assert.equal(mac.serverVersion, 1);
+
+  // User types a full sentence rapidly while an ack takes 700ms (> LEGACY_ACK_TIMEOUT_MS).
+  const sentence = 'Now my collab words are doubling (just like that) fix it';
+  let cur = 'N';
+  let t = 1100;
+  let wireOp: CollabTextOp | null = null;
+  for (let i = 1; i < sentence.length; i += 1) {
+    cur += sentence[i];
+    t += 45;
+    const res = desktop.applyLocalEdit(cur, t);
+    if (res.opToSend) {
+      // Must NEVER have two ops simultaneously in flight on a modern ack hub!
+      assert.equal(wireOp, null);
+      wireOp = res.opToSend;
+    }
+    // Even if flushUnackedTimeout runs after 500ms while wireOp is in flight, it must NOT
+    // retransmit with a new client_op_id or bump serverVersion (which caused character doubling!).
+    assert.equal(desktop.flushUnackedTimeout(t + 500), null);
+
+    // Deliver delayed ack every ~10 keystrokes (> 450ms after send)
+    if (wireOp && (i % 10 === 0 || i === sentence.length - 1)) {
+      const opText = applyTextOp(desktop.syncedText, wireOp);
+      serverText = applyTextOp(serverText, wireOp);
+      assert.equal(serverText, opText);
+      serverVersion += 1;
+      const ackRes = desktop.handleAck(
+        {
+          version: serverVersion,
+          client_op_id: wireOp.client_op_id,
+          text: serverText,
+          ops: [wireOp],
+        },
+        t
+      );
+      // Solo rapid typing must NEVER rewrite/clobber the local composer text!
+      assert.equal(ackRes.reconciledText, null);
+      wireOp = ackRes.nextOpToSend;
+    }
+  }
+
+  // Drain any remaining batched pending op
+  while (wireOp) {
+    serverText = applyTextOp(serverText, wireOp);
+    serverVersion += 1;
+    const ackRes = desktop.handleAck(
+      {
+        version: serverVersion,
+        client_op_id: wireOp.client_op_id,
+        text: serverText,
+        ops: [wireOp],
+      },
+      t + 50
+    );
+    assert.equal(ackRes.reconciledText, null);
+    wireOp = ackRes.nextOpToSend;
+  }
+
+  assert.equal(desktop.localText, sentence);
+  assert.equal(serverText, sentence);
 });

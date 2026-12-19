@@ -25,6 +25,7 @@ import {
   type SpawnRuntimeId,
 } from '@/utils/spawnRuntimeAuth';
 import {
+  applyTextOp,
   assignCollaboratorColor,
   CollabDraftOtSession,
   transformCursorRange,
@@ -6327,6 +6328,7 @@ const collabMirrorSourceLabel = ref<string | null>(null);
 let collabMirrorClearTimer: ReturnType<typeof setTimeout> | null = null;
 let collabDraftPublishTimer: ReturnType<typeof setTimeout> | null = null;
 let collabAckFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+let hubSupportsDraftAck = false;
 let lastCollabDraftSendAt = 0;
 let pendingCollabDraftPublish: {
   roomId: string;
@@ -6384,9 +6386,15 @@ function getCollabOtSession(sessionKey: string, initialText = ''): CollabDraftOt
   let sess = collabOtSessions.get(sessionKey);
   if (!sess) {
     sess = new CollabDraftOtSession(myClientId, initialText);
+    if (hubSupportsDraftAck) {
+      sess.markServerSupportsAck(true);
+    }
     collabOtSessions.set(sessionKey, sess);
   } else {
     sess.setSelfClientId(myClientId);
+    if (hubSupportsDraftAck) {
+      sess.markServerSupportsAck(true);
+    }
   }
   return sess;
 }
@@ -6400,8 +6408,11 @@ function clearCollabAckFallbackTimer() {
 
 function armCollabAckFallbackTimer(roomId: string, projectId: string, sessionKey: string) {
   clearCollabAckFallbackTimer();
+  // Once the connected hub has emitted any `draft_ack`, never run the legacy pre-OT fallback timer.
+  if (hubSupportsDraftAck) return;
   collabAckFallbackTimer = setTimeout(() => {
     collabAckFallbackTimer = null;
+    if (hubSupportsDraftAck) return;
     if (collab.connectionState !== 'connected' || activeCollabDraftRoom.value !== roomId) return;
     const ot = collabOtSessions.get(sessionKey);
     if (!ot) return;
@@ -6415,17 +6426,19 @@ function armCollabAckFallbackTimer(roomId: string, projectId: string, sessionKey
         op: nextOp,
       });
     }
-  }, 380);
+  }, 1500);
 }
 
 function resetCollabDraftVersions() {
   clearCollabAckFallbackTimer();
+  hubSupportsDraftAck = false;
   for (const k of Object.keys(collabDraftVersions)) {
     delete collabDraftVersions[k];
   }
   for (const [key, sess] of collabOtSessions.entries()) {
     const curText =
       selectedKey.value === key ? promptText.value : (draftCache[key] ?? '');
+    sess.markServerSupportsAck(false);
     sess.resetTransportState(curText);
   }
   lastSentCursorSig = '';
@@ -6457,18 +6470,25 @@ function sendCollabDraftOpNow(payload: {
     ot?.inFlight && ot.inFlight.client_op_id === payload.op.client_op_id
       ? ot.inFlight
       : payload.op;
-  const liveText = ot ? ot.localText : payload.text;
+  // Send the EXACT op-consistent document (`applyTextOp(syncedText, liveOp)`), never `ot.localText`
+  // which may already contain unsent `pendingOps` — otherwise a server diff fallback would bake
+  // `pendingOps` into `ack.text`, and `handleAck` would re-apply `pendingOps` a second time (doubling!).
+  const opConsistentText = ot ? applyTextOp(ot.syncedText, liveOp) : payload.text;
   const nextVer = Math.max(collabDraftVersions[payload.sessionKey] ?? 0, liveOp.base_version) + 1;
   collabDraftVersions[payload.sessionKey] = nextVer;
   const el = selectedKey.value === payload.sessionKey ? composerEl.value : null;
-  const cursorStart = typeof el?.selectionStart === 'number' ? el.selectionStart : liveText.length;
-  const cursorEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : cursorStart;
+  const rawCursorStart =
+    typeof el?.selectionStart === 'number' ? el.selectionStart : opConsistentText.length;
+  const rawCursorEnd =
+    typeof el?.selectionEnd === 'number' ? el.selectionEnd : rawCursorStart;
+  const cursorStart = Math.max(0, Math.min(opConsistentText.length, rawCursorStart));
+  const cursorEnd = Math.max(0, Math.min(opConsistentText.length, rawCursorEnd));
   lastCollabDraftSendAt = Date.now();
   collab.publishDraftUpdate({
     roomId: payload.roomId,
     projectId: payload.projectId,
     sessionKey: payload.sessionKey,
-    text: liveText,
+    text: opConsistentText,
     cursorStart,
     cursorEnd,
     version: nextVer,
@@ -6595,6 +6615,12 @@ function persistMergedCollabDraft(sessionKey: string, text: string) {
 function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraftAck) {
   const sessionKey = ack.session_key;
   if (!sessionKey) return;
+  if (!hubSupportsDraftAck) {
+    hubSupportsDraftAck = true;
+    for (const sess of collabOtSessions.values()) {
+      sess.markServerSupportsAck(true);
+    }
+  }
   clearCollabAckFallbackTimer();
   const ot = collabOtSessions.get(sessionKey);
   if (!ot) {
@@ -6606,7 +6632,7 @@ function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraft
   const prevSelStart = typeof el?.selectionStart === 'number' ? el.selectionStart : null;
   const prevSelEnd = typeof el?.selectionEnd === 'number' ? el.selectionEnd : null;
 
-  const { nextOpToSend, reconciledText } = ot.handleAck(ack);
+  const { nextOpToSend, reconciledText, reconciledOps } = ot.handleAck(ack);
   collabDraftVersions[sessionKey] = ot.serverVersion;
 
   if (reconciledText !== null) {
@@ -6629,22 +6655,32 @@ function applyIncomingCollabDraftAck(ack: import('@/types/protocol').CollabDraft
           prevSelEnd !== null &&
           document.activeElement === curEl
         ) {
-          const clampedStart = Math.min(prevSelStart, reconciledText.length);
-          const clampedEnd = Math.min(prevSelEnd, reconciledText.length);
-          curEl.setSelectionRange(clampedStart, clampedEnd);
+          const nextSel = transformCursorRange(
+            prevSelStart,
+            prevSelEnd,
+            reconciledOps,
+            reconciledText.length,
+            true
+          );
+          curEl.setSelectionRange(nextSel.start, nextSel.end);
         }
       });
     }
   }
 
   if (nextOpToSend && activeCollabDraftRoom.value === ack.room_id) {
-    dispatchCollabDraftOp({
-      roomId: ack.room_id,
-      projectId: ack.project_id,
-      sessionKey,
-      text: ot.localText,
-      op: nextOpToSend,
-    });
+    // Jupiter OT already enforces at-most-one op in flight; flush the coalesced next batch
+    // immediately on ack without adding an extra 25ms defer timer.
+    dispatchCollabDraftOp(
+      {
+        roomId: ack.room_id,
+        projectId: ack.project_id,
+        sessionKey,
+        text: applyTextOp(ot.syncedText, nextOpToSend),
+        op: nextOpToSend,
+      },
+      true
+    );
   }
 }
 

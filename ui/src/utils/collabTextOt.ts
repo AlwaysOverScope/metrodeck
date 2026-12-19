@@ -364,7 +364,6 @@ export class CollabDraftOtSession {
   private nextClientOpId = 1;
   private selfClientId: string;
   private hasReceivedServerAck = false;
-  private unackedRetransmits = 0;
 
   constructor(selfClientId: string, initialText = '') {
     this.selfClientId = selfClientId;
@@ -376,6 +375,14 @@ export class CollabDraftOtSession {
     this.selfClientId = clientId;
   }
 
+  /**
+   * Mark that the connected collab hub supports authoritative `draft_ack` frames so we never
+   * trigger the legacy pre-OT 350ms fallback timeout while a real op is simply in flight on TCP.
+   */
+  markServerSupportsAck(supported = true): void {
+    this.hasReceivedServerAck = supported;
+  }
+
   resetTransportState(localText: string): void {
     this.serverVersion = 0;
     this.syncedText = '';
@@ -383,7 +390,6 @@ export class CollabDraftOtSession {
     this.inFlight = null;
     this.inFlightSentAt = 0;
     this.pendingOps = [];
-    this.unackedRetransmits = 0;
   }
 
   /**
@@ -429,8 +435,15 @@ export class CollabDraftOtSession {
     }
     this.localText = nextLocalText;
 
-    // Graceful fallback when talking to an older daemon that does not emit `draft_ack`
-    if (this.inFlight && nowMs - this.inFlightSentAt > LEGACY_ACK_TIMEOUT_MS) {
+    // Graceful fallback ONLY when talking to an older pre-OT daemon that never emits `draft_ack`.
+    // Once the server has emitted any `draft_ack` (modern OT hub over ordered TCP WebSocket),
+    // never fabricate a local version bump or retransmit with a new client_op_id — doing so while
+    // the original op is still on the wire causes the server to OT-merge both copies and double text.
+    if (
+      !this.hasReceivedServerAck &&
+      this.inFlight &&
+      nowMs - this.inFlightSentAt > LEGACY_ACK_TIMEOUT_MS
+    ) {
       this.syncedText = applyTextOp(this.syncedText, this.inFlight);
       this.serverVersion += 1;
       this.inFlight = null;
@@ -458,41 +471,19 @@ export class CollabDraftOtSession {
   }
 
   /**
-   * Flush buffered `pendingOps` (or retransmit an unacknowledged `inFlight` edit on a modern OT
-   * daemon) if the server has not emitted a `DraftAck` within `LEGACY_ACK_TIMEOUT_MS`.
-   * Prevents typing from ever stalling in `pendingOps` or silently dropping a first keystroke.
+   * Flush buffered `pendingOps` ONLY when talking to an older pre-OT daemon that does not emit
+   * `draft_ack`. On modern OT hubs (`hasReceivedServerAck === true`), TCP WebSocket guarantees
+   * ordered delivery of the in-flight op and its `draft_ack`, so retransmitting on a short timer
+   * would double characters when RTT exceeds the timer.
    */
   flushUnackedTimeout(nowMs = Date.now()): CollabTextOp | null {
-    if (!this.inFlight) return null;
+    if (!this.inFlight || this.hasReceivedServerAck) return null;
     if (nowMs - this.inFlightSentAt < LEGACY_ACK_TIMEOUT_MS) return null;
-
-    if (this.hasReceivedServerAck && this.unackedRetransmits < 2) {
-      // Server supports `draft_ack`, so a missing ack means the frame was likely lost/raced
-      // during room join or reconnect. Recompute one clean op from `syncedText -> localText`
-      // without fabricating a local version bump ahead of the server.
-      this.unackedRetransmits += 1;
-      const retryOp = computeTextOp(
-        this.syncedText,
-        this.localText,
-        this.serverVersion,
-        this.nextClientOpId++
-      );
-      this.pendingOps = [];
-      if (retryOp) {
-        this.inFlight = retryOp;
-        this.inFlightSentAt = nowMs;
-      } else {
-        this.inFlight = null;
-        this.inFlightSentAt = 0;
-      }
-      return retryOp;
-    }
 
     this.syncedText = applyTextOp(this.syncedText, this.inFlight);
     this.serverVersion += 1;
     this.inFlight = null;
     this.inFlightSentAt = 0;
-    this.unackedRetransmits = 0;
 
     if (this.pendingOps.length === 0) {
       return null;
@@ -518,15 +509,19 @@ export class CollabDraftOtSession {
   handleAck(
     ack: Pick<CollabDraftAck, 'version' | 'client_op_id' | 'text' | 'ops'>,
     nowMs = Date.now()
-  ): { nextOpToSend: CollabTextOp | null; reconciledText: string | null } {
+  ): {
+    nextOpToSend: CollabTextOp | null;
+    reconciledText: string | null;
+    reconciledOps: CollabTextOp[];
+  } {
     this.hasReceivedServerAck = true;
-    this.unackedRetransmits = 0;
     if (
       this.inFlight &&
       (ack.client_op_id == null || this.inFlight.client_op_id === ack.client_op_id)
     ) {
       // Adopt exact authoritative server version (never Math.max, so optimistic/stale client
       // versions always self-heal downward to match the hub).
+      const prevLocal = this.localText;
       this.serverVersion = ack.version;
       this.syncedText = ack.text;
       this.inFlight = null;
@@ -534,7 +529,10 @@ export class CollabDraftOtSession {
 
       if (this.pendingOps.length > 0) {
         const expectedLocal = applyTextOps(this.syncedText, this.pendingOps);
-        const reconciled = expectedLocal !== this.localText ? expectedLocal : null;
+        const reconciled = expectedLocal !== prevLocal ? expectedLocal : null;
+        const reconciledOp = reconciled
+          ? computeTextOp(prevLocal, reconciled, this.serverVersion)
+          : null;
         this.localText = expectedLocal;
         const nextOp = computeTextOp(
           this.syncedText,
@@ -547,18 +545,27 @@ export class CollabDraftOtSession {
           this.inFlight = nextOp;
           this.inFlightSentAt = nowMs;
         }
-        return { nextOpToSend: nextOp, reconciledText: reconciled };
+        return {
+          nextOpToSend: nextOp,
+          reconciledText: reconciled,
+          reconciledOps: reconciledOp ? [reconciledOp] : [],
+        };
       }
 
-      if (this.localText !== ack.text) {
+      if (prevLocal !== ack.text) {
+        const reconciledOp = computeTextOp(prevLocal, ack.text, this.serverVersion);
         this.localText = ack.text;
-        return { nextOpToSend: null, reconciledText: ack.text };
+        return {
+          nextOpToSend: null,
+          reconciledText: ack.text,
+          reconciledOps: reconciledOp ? [reconciledOp] : [],
+        };
       }
-      return { nextOpToSend: null, reconciledText: null };
+      return { nextOpToSend: null, reconciledText: null, reconciledOps: [] };
     }
 
     this.serverVersion = ack.version;
-    return { nextOpToSend: null, reconciledText: null };
+    return { nextOpToSend: null, reconciledText: null, reconciledOps: [] };
   }
 
   /**
