@@ -311,6 +311,7 @@ jobs:
             -p metrodeck-tools-bridge \
             -p metrodeck-clawtree \
             -p metrodeck-server \
+            -p metrodeck-cloudkit \
             -p metrodeck-cli
       - name: Print Subway & Responsiveness SLA Scorecard
         run: |
