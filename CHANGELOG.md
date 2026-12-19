@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.3.12] - 2026-12-19
+
+### Features
+
+- **appearance**: Added PDF/PNG export color mode, themed presets, and live previews (#252).
+
+### Fixes
+
+- **collab**: Eliminated OT character doubling and mid-word caret jumps during rapid typing (#254), and prevented sleeping or disconnected peer drafts from replaying into the active composer (#253).
+
 ## [v0.3.11] - 2026-12-19
 
 ### Features
