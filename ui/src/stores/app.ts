@@ -26,6 +26,10 @@ import {
   needsCloudMachinePublish,
 } from '@/utils/cloudPeerMerge';
 import { reconcileUsageSummary } from '@/utils/usageLimits';
+import {
+  isRemoteUpdateInProgressStatus,
+  type InfraUpdateTrackerEntry,
+} from '@/utils/machineUpdateState';
 import type {
   AccountProfileResponse,
   ActivateBranchRequest,
@@ -6195,6 +6199,63 @@ export const useAppStore = defineStore('app', () => {
     return res;
   }
 
+  const updatingInfras = ref<Record<string, InfraUpdateTrackerEntry>>({});
+  const infraUpdatePollTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
+
+  function clearInfraUpdateTracking(id: string) {
+    const timers = infraUpdatePollTimers.get(id);
+    if (timers) {
+      for (const t of timers) clearTimeout(t);
+      infraUpdatePollTimers.delete(id);
+    }
+    if (updatingInfras.value[id]) {
+      const next = { ...updatingInfras.value };
+      delete next[id];
+      updatingInfras.value = next;
+    }
+  }
+
+  function scheduleInfraUpdateCompletionProbes(id: string, previousVersion: string | null) {
+    const prevTimers = infraUpdatePollTimers.get(id);
+    if (prevTimers) {
+      for (const t of prevTimers) clearTimeout(t);
+    }
+    const startedAt = updatingInfras.value[id]?.startedAt ?? Date.now();
+    const delaysMs = [3000, 8000, 15_000, 25_000, 40_000, 60_000, 90_000];
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    for (let i = 0; i < delaysMs.length; i += 1) {
+      const isLast = i === delaysMs.length - 1;
+      const timer = setTimeout(() => {
+        if (!updatingInfras.value[id]) return;
+        void api
+          .probeManagedInfra(id)
+          .then(async (probeRes) => {
+            if (!updatingInfras.value[id]) return;
+            const probed = probeRes.infra;
+            const remoteUpdateState = probed?.metadata?.update_state ?? null;
+            const versionChanged = Boolean(
+              probed?.version && previousVersion && probed.version !== previousVersion
+            );
+            const settledAfterRestart =
+              probed?.health === 'healthy' &&
+              !remoteUpdateState &&
+              (versionChanged || Date.now() - startedAt >= 8000);
+            if (settledAfterRestart || isLast) {
+              clearInfraUpdateTracking(id);
+              await refreshAll(true).catch(() => null);
+            }
+          })
+          .catch(() => {
+            if (isLast) {
+              clearInfraUpdateTracking(id);
+            }
+          });
+      }, delaysMs[i]);
+      timers.push(timer);
+    }
+    infraUpdatePollTimers.set(id, timers);
+  }
+
   async function triggerInfraUpdate(
     id: string,
     payload: {
@@ -6205,19 +6266,55 @@ export const useAppStore = defineStore('app', () => {
       prefer_ssh_push?: boolean;
     } = {}
   ) {
-    const res = await api.triggerInfraUpdate(id, payload);
-    const msg = res.result?.message ?? (res.ok ? 'Machine update request completed' : 'Machine update failed');
-    addToast(
-      res.result?.updated ? 'success' : res.ok ? 'info' : 'warning',
-      res.result?.updated ? 'Machine Updated' : 'Machine Update Check',
-      msg
-    );
-    if (res.result?.restart_scheduled) {
-      setTimeout(() => {
-        void probeManagedInfra(id).catch(() => null);
-      }, 2800);
+    const existing = managedInfras.value.find((inf) => inf.id === id);
+    const previousVersion = existing?.version ?? null;
+    if (!payload.dry_run) {
+      updatingInfras.value = {
+        ...updatingInfras.value,
+        [id]: {
+          startedAt: Date.now(),
+          phase: 'requesting',
+          message: 'Checking and applying update…',
+          previousVersion,
+        },
+      };
     }
-    return res;
+    try {
+      const res = await api.triggerInfraUpdate(id, payload);
+      const msg = res.result?.message ?? (res.ok ? 'Machine update request completed' : 'Machine update failed');
+      addToast(
+        res.result?.updated ? 'success' : res.ok ? 'info' : 'warning',
+        res.result?.updated ? 'Machine Updated' : 'Machine Update Check',
+        msg
+      );
+      const stillUpdating =
+        !payload.dry_run &&
+        res.ok &&
+        isRemoteUpdateInProgressStatus(
+          res.result?.status,
+          res.result?.restart_scheduled,
+          res.result?.updated,
+          payload.auto_restart
+        );
+      if (stillUpdating) {
+        updatingInfras.value = {
+          ...updatingInfras.value,
+          [id]: {
+            startedAt: updatingInfras.value[id]?.startedAt ?? Date.now(),
+            phase: res.result?.restart_scheduled ? 'restarting' : 'applying',
+            message: res.result?.message ?? 'Applying update and restarting…',
+            previousVersion,
+          },
+        };
+        scheduleInfraUpdateCompletionProbes(id, previousVersion);
+      } else {
+        clearInfraUpdateTracking(id);
+      }
+      return res;
+    } catch (err) {
+      clearInfraUpdateTracking(id);
+      throw err;
+    }
   }
 
   async function infraPowerAction(
@@ -6919,6 +7016,7 @@ export const useAppStore = defineStore('app', () => {
    * daemon is up but before the app relaunches, and the screen used to open in that window.
    */
   const updateRestartInFlight = ref(false);
+  const desktopUpdateInFlight = ref(false);
   const branchesOverview = ref<BranchesOverviewResponse | null>(null);
   const loadingBranches = ref(false);
 
@@ -7015,9 +7113,19 @@ export const useAppStore = defineStore('app', () => {
   async function applyDesktopAppUpdate(
     targetVersion?: string | null
   ): Promise<DesktopAppApplyResult> {
-    return await tauriApplyDesktopAppUpdate({
-      targetVersion: targetVersion ?? desktopAppUpdate.value?.available_version ?? null,
-    });
+    desktopUpdateInFlight.value = true;
+    try {
+      const res = await tauriApplyDesktopAppUpdate({
+        targetVersion: targetVersion ?? desktopAppUpdate.value?.available_version ?? null,
+      });
+      if (!res.will_exit) {
+        desktopUpdateInFlight.value = false;
+      }
+      return res;
+    } catch (err) {
+      desktopUpdateInFlight.value = false;
+      throw err;
+    }
   }
 
   function beginUpdateRestart() {
@@ -8784,6 +8892,8 @@ export const useAppStore = defineStore('app', () => {
     getStackTopology,
     probeManagedInfra,
     triggerInfraUpdate,
+    updatingInfras,
+    desktopUpdateInFlight,
     infraPowerAction,
     getInfraRemoteConfig,
     putInfraRemoteConfig,

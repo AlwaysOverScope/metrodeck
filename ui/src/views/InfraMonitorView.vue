@@ -37,6 +37,10 @@ import {
   isSelfDesktopMachineInfra,
 } from '@/utils/cloudPeerMerge';
 import {
+  resolveInfraRowUpdateState,
+  resolveSelfRowUpdateState,
+} from '@/utils/machineUpdateState';
+import {
   buildUtilizationPaths,
   dedupeStandaloneInfraNodes,
   extractMetricValues,
@@ -700,6 +704,18 @@ const inviteUserRole = ref<'member' | 'admin'>('member');
 const customOidcIssuerInput = ref('');
 const infraUpdateBusy = ref(false);
 const infraUpdateStatus = ref<{ ok: boolean; status?: string; message?: string; method?: string } | null>(null);
+const isInspectingInfraUpdating = computed(() => {
+  const inf = inspectingInfra.value;
+  if (!inf) return infraUpdateBusy.value;
+  return (
+    infraUpdateBusy.value ||
+    resolveInfraRowUpdateState({
+      updatingEntry: app.updatingInfras[inf.id],
+      metadataUpdateState: inf.metadata?.update_state ?? null,
+      metadataUpdateStartedAt: inf.metadata?.update_started_at ?? null,
+    }).updating
+  );
+});
 
 interface InfraAccessUser {
   identifier: string;
@@ -2378,6 +2394,11 @@ function agentCountForInfra(infraId: string): number {
 
 function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
   const setupState = getStationSetupState(inf);
+  const updateState = resolveInfraRowUpdateState({
+    updatingEntry: app.updatingInfras[inf.id],
+    metadataUpdateState: inf.metadata?.update_state ?? null,
+    metadataUpdateStartedAt: inf.metadata?.update_started_at ?? null,
+  });
   const entry = computeCatalog.value[inf.id];
   const live = app.infraLiveEndpoints[inf.id];
   const unopened = isUnopenedPcStation(inf);
@@ -2386,7 +2407,11 @@ function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
   let stateTone = healthTone(inf.health);
   let note: string | null = null;
 
-  if (setupState === 'installing') {
+  if (updateState.updating) {
+    stateLabel = updateState.label;
+    stateTone = 'cyan';
+    note = updateState.note ?? 'Applying update…';
+  } else if (setupState === 'installing') {
     stateLabel = 'Installing';
     stateTone = 'cyan';
     const steps = getStationSetupSteps(inf);
@@ -2424,7 +2449,7 @@ function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
         : displayAddress,
     stateLabel,
     stateTone,
-    live: inf.health === 'healthy' || setupState === 'installing',
+    live: inf.health === 'healthy' || setupState === 'installing' || updateState.updating,
     availability: availability?.label ?? null,
     availabilityTone: availability?.tone ?? 'muted',
     capacity: capacityFromTelemetry(telemetry, entry?.capabilities?.cpu_cores ?? null),
@@ -2434,12 +2459,13 @@ function buildInfraRow(inf: ManagedInfraSpec, role: FleetRole): FleetRow {
     jobs: entry?.active_jobs ?? 0,
     note,
     attention:
-      setupState === 'failed' ||
-      unopened ||
-      inf.health === 'warning' ||
-      inf.health === 'critical' ||
-      inf.health === 'offline',
-    dim: inf.health === 'offline' || unopened,
+      !updateState.updating &&
+      (setupState === 'failed' ||
+        unopened ||
+        inf.health === 'warning' ||
+        inf.health === 'critical' ||
+        inf.health === 'offline'),
+    dim: !updateState.updating && (inf.health === 'offline' || unopened),
     isSelf: false,
     infra: inf,
     host: null,
@@ -2463,6 +2489,12 @@ function buildSelfRow(): FleetRow {
   const policy = (app.localInfra?.config?.compute_policy ?? inf?.compute_policy) || null;
   const availability = describeAvailability(policy);
   const hosted = isLocalMachineHosted.value;
+  const selfUpdate = resolveSelfRowUpdateState({
+    jobState: app.systemUpdateStatus?.job?.state ?? null,
+    jobMessage: app.systemUpdateStatus?.job?.message ?? null,
+    restartInFlight: app.updateRestartInFlight,
+    desktopUpdateInFlight: app.desktopUpdateInFlight,
+  });
 
   return {
     key: 'infra:local-pc',
@@ -2470,8 +2502,8 @@ function buildSelfRow(): FleetRow {
     name: inf?.name || app.localInfra?.config?.public_url || 'This machine',
     address: app.localInfra?.config?.bind_addr || inf?.endpoint || stationApiBase(),
     // The daemon answering this request *is* this machine, so reachability is not in question.
-    stateLabel: hosted ? 'Hosting' : 'Local only',
-    stateTone: hosted ? 'emerald' : 'muted',
+    stateLabel: selfUpdate.updating ? selfUpdate.label : hosted ? 'Hosting' : 'Local only',
+    stateTone: selfUpdate.updating ? 'cyan' : hosted ? 'emerald' : 'muted',
     live: true,
     availability: availability?.label ?? null,
     availabilityTone: availability?.tone ?? 'muted',
@@ -2480,9 +2512,11 @@ function buildSelfRow(): FleetRow {
     history: extractMetricValues(telemetryHistoryMap.value['infra:local-pc'], 'cpu'),
     agents: inf ? agentCountForInfra(inf.id) : 0,
     jobs: entry?.active_jobs ?? 0,
-    note: hosted
-      ? null
-      : 'Not reachable from your phone or other machines yet — start hosting to share it.',
+    note: selfUpdate.updating
+      ? selfUpdate.note
+      : hosted
+        ? null
+        : 'Not reachable from your phone or other machines yet — start hosting to share it.',
     attention: false,
     dim: false,
     isSelf: true,
@@ -5244,16 +5278,16 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="ae-btn ae-btn--primary ae-btn--sm"
-                    :disabled="infraUpdateBusy"
+                    :disabled="isInspectingInfraUpdating"
                     @click="runInfraUpdateNow(inspectingInfra.id, false)"
                   >
-                    {{ infraUpdateBusy ? 'Updating…' : 'Check & Update Now' }}
+                    {{ isInspectingInfraUpdating ? 'Updating…' : 'Check & Update Now' }}
                   </button>
                   <button
                     v-if="!isAndroid && inspectingInfra.metadata?.ssh_target"
                     type="button"
                     class="ae-btn ae-btn--ghost ae-btn--sm"
-                    :disabled="infraUpdateBusy"
+                    :disabled="isInspectingInfraUpdating"
                     title="Push locally compiled metrodeck-daemon binary over SSH with automatic .prev rollback (preserves tmux sessions & DB)"
                     @click="runInfraUpdateNow(inspectingInfra.id, true)"
                   >
