@@ -407,8 +407,20 @@ async fn main() -> anyhow::Result<()> {
         .attach_router(app.clone(), tls_pair.is_some());
 
     // Bind the primary TCP listener BEFORE running host/mesh discovery (`tailscale`/`netbird`/`ipconfig`)
-    // so daemon startup accepts local requests in <50ms.
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    // so daemon startup accepts local requests in <50ms. Retry briefly on `AddrInUse` so an
+    // overlapping self-update restart (especially on Windows) hands off the port cleanly without
+    // crashing the incoming daemon.
+    let mut bind_attempt = 0u32;
+    let listener = loop {
+        match tokio::net::TcpListener::bind(&bind_addr).await {
+            Ok(l) => break l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && bind_attempt < 25 => {
+                bind_attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     {
         let boot_state = state.clone();
         tokio::spawn(async move {

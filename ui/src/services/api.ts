@@ -131,6 +131,7 @@ import type {
   SpecFlowTasksResponse,
 } from '@/types/specflow';
 import { isLocalhostUrl, isSafeBearerEndpoint, transportAwareFetch } from './endpointRace';
+import { APP_VERSION } from './version';
 
 export class ApiHttpError extends Error {
   constructor(
@@ -165,6 +166,7 @@ export class AeApiClient {
     const h: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      'X-MetroDeck-Client-Version': APP_VERSION,
     };
     const cfg = this.getConfig();
     const base = this.base();
