@@ -58,6 +58,7 @@ import { METRODECK_ENTRY_MIME } from '@/utils/canvasDrop';
 import { exportBoardJsonToPdf, exportBoardJsonToPng } from '@/utils/canvasPdfExport';
 import { buildCanvasViewportKey, remapSavedCanvasViewport } from '@/utils/canvasViewport';
 import { exportMarkdownToPdf } from '@/utils/markdownPdfExport';
+import { pickActiveNotePath } from '@/utils/noteSelection';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -519,13 +520,42 @@ async function drainProjectsNoteOutbox() {
   }
 }
 
+let vaultRefreshSeq = 0;
+let lastLoadedVaultProjectId: string | null | undefined = undefined;
+
+function selectVaultTargetPath(
+  files: readonly NoteTreeEntry[],
+  pid: string | null,
+  preferredPath?: string,
+  treeLoadedFromServer = true
+): string {
+  const selectable = files.filter((f) => !isContextPath(f.rel_path));
+  const pool = selectable.length > 0 ? selectable : files;
+  const availablePaths = pool.map((f) => f.rel_path);
+  if (preferredPath && files.some((f) => f.rel_path === preferredPath)) {
+    return preferredPath;
+  }
+  const currentForProject =
+    lastLoadedVaultProjectId === pid ? activeNotePath.value : '';
+  const picked = pickActiveNotePath({
+    currentPath: currentForProject,
+    rememberedPath: settings.getRememberedProjectNote(pid),
+    availablePaths,
+    treeLoadedFromServer,
+  });
+  return picked ?? files[0]?.rel_path ?? 'Scratchpad.md';
+}
+
 async function refreshVault(preferredPath?: string) {
   const pid = activeProjectId.value;
+  const seq = ++vaultRefreshSeq;
   try {
     if (!isProjectsOfflineNow()) {
       await drainProjectsNoteOutbox();
     }
+    if (seq !== vaultRefreshSeq || activeProjectId.value !== pid) return;
     const tree = await app.notesList(pid);
+    if (seq !== vaultRefreshSeq || activeProjectId.value !== pid) return;
     vaultRootDir.value = tree.root_dir;
     entries.value = tree.entries;
     void durableStorage.saveCachedNoteEntry({
@@ -537,30 +567,25 @@ async function refreshVault(preferredPath?: string) {
     });
 
     const files = tree.entries.filter((e) => e.kind === 'file');
-    const target =
-      preferredPath && files.some((f) => f.rel_path === preferredPath)
-        ? preferredPath
-        : files.some((f) => f.rel_path === activeNotePath.value)
-          ? activeNotePath.value
-          : files[0]?.rel_path ?? 'Scratchpad.md';
+    const target = selectVaultTargetPath(files, pid, preferredPath, true);
+    lastLoadedVaultProjectId = pid;
 
     await openNote(target, true);
+    if (seq !== vaultRefreshSeq || activeProjectId.value !== pid) return;
     saveState.value = 'saved';
   } catch {
+    if (seq !== vaultRefreshSeq || activeProjectId.value !== pid) return;
     // Offline fallback: prefer server+project-scoped IndexedDB cache before legacy localStorage
     const cachedTree = await durableStorage.loadCachedNoteEntry(pid, PROJECTS_TREE_CACHE_PATH);
+    if (seq !== vaultRefreshSeq || activeProjectId.value !== pid) return;
     if (cachedTree?.content) {
       try {
         const parsed = JSON.parse(cachedTree.content) as NoteTreeEntry[];
         if (Array.isArray(parsed) && parsed.length > 0) {
           entries.value = parsed;
           const files = parsed.filter((e) => e.kind === 'file');
-          const target =
-            preferredPath && files.some((f) => f.rel_path === preferredPath)
-              ? preferredPath
-              : files.some((f) => f.rel_path === activeNotePath.value)
-                ? activeNotePath.value
-                : files[0]?.rel_path ?? 'Scratchpad.md';
+          const target = selectVaultTargetPath(files, pid, preferredPath, true);
+          lastLoadedVaultProjectId = pid;
           await openNote(target, true);
           saveState.value = 'offline';
           return;
@@ -578,9 +603,15 @@ async function refreshVault(preferredPath?: string) {
       kind: 'file',
       updated_at: null,
     }));
-    const target = offlineMap[activeNotePath.value] !== undefined
-      ? activeNotePath.value
-      : Object.keys(offlineMap)[0] || 'Scratchpad.md';
+    const offlinePaths = Object.keys(offlineMap);
+    const target =
+      pickActiveNotePath({
+        currentPath: lastLoadedVaultProjectId === pid ? activeNotePath.value : '',
+        rememberedPath: settings.getRememberedProjectNote(pid),
+        availablePaths: offlinePaths,
+        treeLoadedFromServer: true,
+      }) ?? 'Scratchpad.md';
+    lastLoadedVaultProjectId = pid;
     activeNotePath.value = target;
     activeAbsPath.value = '';
     activeContent.value = offlineMap[target] ?? '';
@@ -604,6 +635,7 @@ async function openNote(relPath: string, silent = false) {
   selectedText.value = '';
   clearFloating();
   const pid = activeProjectId.value;
+  settings.rememberProjectNote(pid, relPath);
 
   try {
     const file = await app.notesReadFile(relPath, pid);
@@ -989,7 +1021,13 @@ function syncTreeOrderFromStorage() {
 
 watch(
   activeProjectId,
-  () => {
+  (nextPid, prevPid) => {
+    if (prevPid !== undefined && nextPid !== prevPid) {
+      activeNotePath.value = '';
+      activeContentLoadedKey.value = '';
+      activeContent.value = '';
+      entries.value = [];
+    }
     syncTreeOrderFromStorage();
     void refreshVault();
   },
@@ -1452,6 +1490,7 @@ async function commitVaultMove(
     // Keep active note open at its new path if it (or its parent folder) moved
     remapSavedCanvasViewport(activeProjectId.value, fromPath, moved.rel_path, fromKind === 'folder');
     remapNoteTreeOrderOnMove(activeProjectId.value, fromPath, moved.rel_path, fromKind === 'folder');
+    settings.remapRememberedProjectNote(activeProjectId.value, fromPath, moved.rel_path, fromKind === 'folder');
     if (placement) {
       const srcParent = parentFolderOf(fromPath);
       const srcName = normalizeVaultRelPath(fromPath).split('/').pop() || fromPath;
@@ -3920,7 +3959,12 @@ onMounted(() => {
 onActivated(() => {
   isProjectsViewActive.value = true;
   startNotesTimers();
-  void refreshVault(activeNotePath.value || undefined);
+  const remembered = settings.getRememberedProjectNote(activeProjectId.value);
+  const preferred =
+    lastLoadedVaultProjectId === activeProjectId.value
+      ? remembered || activeNotePath.value || undefined
+      : undefined;
+  void refreshVault(preferred);
   void pollExternalDiskEdits();
 });
 
