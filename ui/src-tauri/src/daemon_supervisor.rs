@@ -756,6 +756,27 @@ mod desktop {
         default_native_db_path().and_then(|db| db.parent().map(|p| p.to_path_buf()))
     }
 
+    const DAEMON_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+    /// Rotate `daemon.log` to `daemon.log.prev` on startup when it exceeds `max_bytes` so repeated
+    /// transient errors cannot grow the local log file without bound.
+    pub fn rotate_daemon_log_if_oversized(path: &std::path::Path, max_bytes: u64) {
+        let Ok(meta) = fs::metadata(path) else {
+            return;
+        };
+        if meta.len() <= max_bytes {
+            return;
+        }
+        let mut prev_name = path.as_os_str().to_os_string();
+        prev_name.push(".prev");
+        let prev_path = PathBuf::from(prev_name);
+        let _ = fs::remove_file(&prev_path);
+        if fs::rename(path, &prev_path).is_err() {
+            // On Windows, if another handle still holds the log file open, truncate in place.
+            let _ = fs::OpenOptions::new().write(true).truncate(true).open(path);
+        }
+    }
+
     pub fn log_path() -> Option<PathBuf> {
         data_dir().map(|d| d.join("logs").join("daemon.log"))
     }
@@ -2023,6 +2044,7 @@ mod desktop {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
+            rotate_daemon_log_if_oversized(p, DAEMON_LOG_MAX_BYTES);
             fs::OpenOptions::new().create(true).append(true).open(p).ok()
         });
         match log_file.as_ref().and_then(|f| Some((f.try_clone().ok()?, f.try_clone().ok()?))) {
@@ -3733,6 +3755,33 @@ mod tests {
         std::fs::write(&bundled, b"bin-v2-longer").unwrap();
         let bfp2 = file_fingerprint(&bundled).unwrap();
         assert_ne!(bfp, bfp2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_daemon_log_if_oversized_rotates_to_prev_and_keeps_small_logs() {
+        use super::desktop::rotate_daemon_log_if_oversized;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mdt-sup-log-rot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let log = dir.join("daemon.log");
+        let prev = dir.join("daemon.log.prev");
+
+        std::fs::write(&log, b"small").unwrap();
+        rotate_daemon_log_if_oversized(&log, 1024);
+        assert!(log.exists(), "small log must not be rotated");
+        assert!(!prev.exists());
+
+        std::fs::write(&log, vec![b'x'; 2048]).unwrap();
+        rotate_daemon_log_if_oversized(&log, 1024);
+        assert!(!log.exists(), "oversized log must be moved to .prev");
+        assert_eq!(std::fs::metadata(&prev).unwrap().len(), 2048);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
