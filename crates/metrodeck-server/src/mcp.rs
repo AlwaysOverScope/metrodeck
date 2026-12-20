@@ -1005,8 +1005,132 @@ pub fn mcp_tool_definitions() -> Value {
         arr.extend(canvas_mcp_tool_definitions());
         arr.extend(project_mcp_tool_definitions());
         arr.extend(mcp_integration_tool_definitions());
+        arr.extend(subagent_pool_mcp_tool_definitions());
     }
     tools
+}
+
+fn subagent_pool_mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "subagent_pool_list",
+            "description": "List all long-lived specialist subagents in the MetroDeck Subagent Pool, including each specialist's role, capabilities, live warm/dormant state, warm_cache_likely indicator, last_worked_on summary, handoff_notes, learned_facts, and latest Agent Capsule ID so you can judge which specialist to delegate to.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": {
+                        "type": "string",
+                        "description": "Optional project_id filter (returns project-scoped and global specialists)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "subagent_pool_dispatch",
+            "description": "Dispatch a task to a chosen specialist from the Long-Lived Subagent Pool. Reuses its warm resident session if active, or wakes it from its versioned Agent Capsule / curated handoff notes while auto-clearing its ephemeral scratch directory so disk data never piles up.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pool_id": {
+                        "type": "string",
+                        "description": "The pool_id of the specialist from subagent_pool_list."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Clear task prompt to deliver to the specialist."
+                    },
+                    "resume_mode": {
+                        "type": "string",
+                        "enum": ["auto", "resume_capsule", "fresh_with_notes"],
+                        "description": "Wake strategy when dormant: 'auto' (default, resumes capsule when cache-warm or compact, uses lean handoff notes if stale & huge), 'resume_capsule' (always restore full capsule), or 'fresh_with_notes'."
+                    },
+                    "workspace_mode": {
+                        "type": "string",
+                        "enum": ["clean_scratch", "project_worktree", "project_workspace"],
+                        "description": "Working directory mode: 'clean_scratch' (default, stable auto-cleared scratch dir), 'project_worktree', or 'project_workspace'."
+                    },
+                    "clear_scratch_before_dispatch": {
+                        "type": "boolean",
+                        "description": "Override whether to wipe the specialist's scratch directory contents before dispatching."
+                    },
+                    "delivery_mode": {
+                        "type": "string",
+                        "enum": ["queue", "steer"],
+                        "description": "Whether to queue until idle (default) or steer immediately."
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "description": "Optional project_id override."
+                    }
+                },
+                "required": ["pool_id", "prompt"]
+            }
+        }),
+        json!({
+            "name": "subagent_pool_save_notes",
+            "description": "Save a pooled specialist's `last_worked_on`, `handoff_notes`, and durable `append_facts`, snapshot a fresh versioned Agent Capsule into the database (and optional external sync), and optionally clear its scratch directory or hibernate it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pool_id": {
+                        "type": "string",
+                        "description": "The pool_id of the specialist."
+                    },
+                    "last_worked_on": {
+                        "type": "string",
+                        "description": "Short summary of what this specialist just worked on."
+                    },
+                    "handoff_notes": {
+                        "type": "string",
+                        "description": "Detailed context/handoff notes for the next time this specialist is called."
+                    },
+                    "append_facts": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Durable domain facts discovered to append to this specialist's long-term memory."
+                    },
+                    "snapshot_capsule": {
+                        "type": "boolean",
+                        "description": "Capture a fresh versioned Agent Capsule snapshot (default true)."
+                    },
+                    "replicate_capsule": {
+                        "type": "boolean",
+                        "description": "Also replicate the captured capsule to external DB / cloud storage sync (default false)."
+                    },
+                    "clear_scratch": {
+                        "type": "boolean",
+                        "description": "Wipe all temporary files inside the specialist's scratch directory."
+                    },
+                    "hibernate_now": {
+                        "type": "boolean",
+                        "description": "Stop the live process after snapshotting its capsule to reclaim RAM."
+                    }
+                },
+                "required": ["pool_id"]
+            }
+        }),
+        json!({
+            "name": "subagent_pool_register",
+            "description": "Register a new named long-lived specialist subagent in the MetroDeck Subagent Pool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Display name (e.g. 'DB Migration Auditor')." },
+                    "role": { "type": "string", "description": "Specialist role (e.g. 'database-auditor')." },
+                    "description": { "type": "string", "description": "What this specialist owns and when main agents should pick it." },
+                    "capabilities": { "type": "array", "items": { "type": "string" } },
+                    "runtime": { "type": "string", "enum": ["claude", "agy", "codex"] },
+                    "security_profile": { "type": "string", "enum": ["isolated", "guarded", "spicy"] },
+                    "residency_mode": { "type": "string", "enum": ["always_warm", "warm_ttl", "on_demand"] },
+                    "warm_ttl_secs": { "type": "integer", "description": "Seconds to keep warm before hibernating to capsule (default 900)." },
+                    "auto_clear_scratch": { "type": "boolean", "description": "Auto-clear scratch dir contents every dispatch (default true)." },
+                    "initial_handoff_notes": { "type": "string" },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["name", "role"]
+            }
+        }),
+    ]
 }
 
 fn canvas_mcp_tool_definitions() -> Vec<Value> {
@@ -1891,6 +2015,200 @@ async fn execute_mcp_tool_direct(
             }
             Err(e) => mcp_tool_err(e),
         },
+        "subagent_pool_list" => {
+            let pid_filter = args
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| project_id.clone());
+            match state.store.list_subagent_pool_members(pid_filter.as_deref()) {
+                Ok(mut members) => {
+                    for m in &mut members {
+                        crate::subagent_pool::refresh_pool_member_live_state(state, m);
+                    }
+                    mcp_tool_ok(json!({
+                        "count": members.len(),
+                        "members": members,
+                    }))
+                }
+                Err(e) => mcp_tool_err(e.to_string()),
+            }
+        }
+        "subagent_pool_dispatch" => {
+            let pool_id = args
+                .get("pool_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if pool_id.is_empty() || prompt.trim().is_empty() {
+                return mcp_tool_err("pool_id and prompt are required");
+            }
+            let resume_mode = args
+                .get("resume_mode")
+                .and_then(|v| serde_json::from_value::<metrodeck_protocol::SubagentResumeMode>(v.clone()).ok())
+                .unwrap_or_default();
+            let workspace_mode = args
+                .get("workspace_mode")
+                .and_then(|v| serde_json::from_value::<metrodeck_protocol::SubagentWorkspaceMode>(v.clone()).ok())
+                .unwrap_or_default();
+            let req = metrodeck_protocol::DispatchSubagentPoolRequest {
+                prompt: prompt.to_string(),
+                requested_by_agent_id: ctx.agent_id.clone(),
+                project_id: args
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| project_id.clone()),
+                resume_mode,
+                workspace_mode,
+                clear_scratch_before_dispatch: args
+                    .get("clear_scratch_before_dispatch")
+                    .and_then(|v| v.as_bool()),
+                delivery_mode: args
+                    .get("delivery_mode")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            };
+            match crate::subagent_pool::dispatch_subagent_pool_member(state, pool_id, req).await {
+                Ok(res) => mcp_tool_ok(res),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "subagent_pool_save_notes" => {
+            let pool_id = args
+                .get("pool_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if pool_id.is_empty() {
+                return mcp_tool_err("pool_id is required");
+            }
+            let req = metrodeck_protocol::SaveSubagentPoolNotesRequest {
+                last_worked_on: args
+                    .get("last_worked_on")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                handoff_notes: args
+                    .get("handoff_notes")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                learned_facts: None,
+                append_facts: args
+                    .get("append_facts")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                snapshot_capsule: args
+                    .get("snapshot_capsule")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                replicate_capsule: args
+                    .get("replicate_capsule")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                clear_scratch: args.get("clear_scratch").and_then(|v| v.as_bool()),
+                hibernate_now: args
+                    .get("hibernate_now")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                dispatch_summary: args
+                    .get("last_worked_on")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            };
+            match crate::subagent_pool::save_subagent_pool_notes(state, pool_id, req).await {
+                Ok(res) => mcp_tool_ok(res),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "subagent_pool_register" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let role = args
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("specialist")
+                .to_string();
+            let runtime = match args.get("runtime") {
+                None | Some(Value::Null) => metrodeck_protocol::AgentRuntime::Claude,
+                Some(v) => match serde_json::from_value::<metrodeck_protocol::AgentRuntime>(v.clone()) {
+                    Ok(metrodeck_protocol::AgentRuntime::Custom(_)) => {
+                        return mcp_tool_err("custom runtimes are not permitted via MCP subagent_pool_register");
+                    }
+                    Ok(rt) => rt,
+                    Err(_) => return mcp_tool_err("invalid runtime; allowed: claude, agy, codex"),
+                },
+            };
+            let security_profile = args
+                .get("security_profile")
+                .and_then(|v| serde_json::from_value::<metrodeck_protocol::AgentSecurityProfile>(v.clone()).ok())
+                .unwrap_or_default();
+            let residency_mode = args
+                .get("residency_mode")
+                .and_then(|v| serde_json::from_value::<metrodeck_protocol::SubagentResidencyMode>(v.clone()).ok())
+                .unwrap_or_default();
+            let req = metrodeck_protocol::RegisterSubagentPoolRequest {
+                pool_id: None,
+                name,
+                role,
+                description: args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                capabilities: args
+                    .get("capabilities")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
+                runtime,
+                transport: Default::default(),
+                security_profile,
+                model: None,
+                effort: None,
+                project_id: args
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| project_id.clone()),
+                infra_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                residency_mode,
+                warm_ttl_secs: args
+                    .get("warm_ttl_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(900),
+                auto_clear_scratch: args
+                    .get("auto_clear_scratch")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                cold_resume_turn_threshold: 40,
+                initial_handoff_notes: args
+                    .get("initial_handoff_notes")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                seed_from_agent_id: None,
+                seed_from_capsule_id: None,
+            };
+            match crate::subagent_pool::register_subagent_pool_member(state, req).await {
+                Ok(member) => mcp_tool_ok(json!({ "member": member })),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
         "notes_list" => {
             let res = if state.cloud_vault.is_cloud_notes_mode(state) {
                 state.cloud_vault.list_notes(state, project_id.as_deref()).await

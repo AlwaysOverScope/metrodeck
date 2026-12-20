@@ -3550,6 +3550,291 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskItem> {
     })
 }
 
+// ============================================================================
+// Transferable Agent Capsules & Long-Lived Subagent Pool Persistence
+// ============================================================================
+
+impl Store {
+    pub fn save_agent_capsule(
+        &self,
+        manifest: &metrodeck_protocol::AgentCapsuleManifest,
+        payload_blob: &[u8],
+    ) -> StoreResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let kind_s = serde_json::to_string(&manifest.kind)?;
+        let runtime_s = serde_json::to_string(&manifest.session.runtime)?;
+        let manifest_json = serde_json::to_string(manifest)?;
+        let replication_json = serde_json::to_string(&manifest.replication)?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO agent_capsules (
+                capsule_id, kind, pool_id, source_agent_id, project_id, label,
+                runtime, security_profile, harness_version, adapter_id, adapter_version,
+                payload_sha256, size_bytes, manifest_json, payload_blob, replication_json,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+             ON CONFLICT(capsule_id) DO UPDATE SET
+                kind = excluded.kind,
+                pool_id = excluded.pool_id,
+                source_agent_id = excluded.source_agent_id,
+                project_id = excluded.project_id,
+                label = excluded.label,
+                runtime = excluded.runtime,
+                security_profile = excluded.security_profile,
+                harness_version = excluded.harness_version,
+                adapter_id = excluded.adapter_id,
+                adapter_version = excluded.adapter_version,
+                payload_sha256 = excluded.payload_sha256,
+                size_bytes = excluded.size_bytes,
+                manifest_json = excluded.manifest_json,
+                payload_blob = excluded.payload_blob,
+                replication_json = excluded.replication_json,
+                updated_at = excluded.updated_at",
+            params![
+                manifest.capsule_id,
+                kind_s,
+                manifest.pool_id,
+                manifest.session.source_agent_id,
+                manifest.session.project_id,
+                manifest.label,
+                runtime_s,
+                manifest.session.security_profile.as_str(),
+                manifest.harness.harness_version,
+                manifest.harness.adapter_id,
+                manifest.harness.adapter_version as i64,
+                manifest.payload_sha256,
+                payload_blob.len() as i64,
+                manifest_json,
+                payload_blob,
+                replication_json,
+                manifest.created_at.to_rfc3339(),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_agent_capsule_manifest(
+        &self,
+        capsule_id: &str,
+    ) -> StoreResult<metrodeck_protocol::AgentCapsuleManifest> {
+        let conn = self.lock()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT manifest_json, replication_json FROM agent_capsules WHERE capsule_id = ?1",
+                params![capsule_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((manifest_json, replication_json)) => {
+                let mut manifest: metrodeck_protocol::AgentCapsuleManifest =
+                    serde_json::from_str(&manifest_json)?;
+                if let Ok(rep) = serde_json::from_str(&replication_json) {
+                    manifest.replication = rep;
+                }
+                Ok(manifest)
+            }
+            None => Err(StoreError::NotFound(format!("agent capsule {capsule_id}"))),
+        }
+    }
+
+    pub fn get_agent_capsule_with_blob(
+        &self,
+        capsule_id: &str,
+    ) -> StoreResult<(metrodeck_protocol::AgentCapsuleManifest, Vec<u8>)> {
+        let conn = self.lock()?;
+        let row: Option<(String, String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT manifest_json, replication_json, payload_blob FROM agent_capsules WHERE capsule_id = ?1",
+                params![capsule_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((manifest_json, replication_json, blob)) => {
+                let mut manifest: metrodeck_protocol::AgentCapsuleManifest =
+                    serde_json::from_str(&manifest_json)?;
+                if let Ok(rep) = serde_json::from_str(&replication_json) {
+                    manifest.replication = rep;
+                }
+                Ok((manifest, blob))
+            }
+            None => Err(StoreError::NotFound(format!("agent capsule {capsule_id}"))),
+        }
+    }
+
+    pub fn list_agent_capsules(
+        &self,
+        project_id: Option<&str>,
+        source_agent_id: Option<&str>,
+        pool_id: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<metrodeck_protocol::AgentCapsuleSummary>> {
+        let conn = self.lock()?;
+        let capped = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT manifest_json, replication_json
+             FROM agent_capsules
+             WHERE (?1 IS NULL OR project_id = ?1)
+               AND (?2 IS NULL OR source_agent_id = ?2)
+               AND (?3 IS NULL OR pool_id = ?3)
+             ORDER BY created_at DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![project_id, source_agent_id, pool_id, capped], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (manifest_json, replication_json) = row?;
+            if let Ok(mut m) =
+                serde_json::from_str::<metrodeck_protocol::AgentCapsuleManifest>(&manifest_json)
+            {
+                if let Ok(rep) = serde_json::from_str(&replication_json) {
+                    m.replication = rep;
+                }
+                out.push(metrodeck_protocol::AgentCapsuleSummary::from(&m));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn update_agent_capsule_replication(
+        &self,
+        capsule_id: &str,
+        replication: &metrodeck_protocol::CapsuleReplicationState,
+    ) -> StoreResult<metrodeck_protocol::AgentCapsuleManifest> {
+        let mut manifest = self.get_agent_capsule_manifest(capsule_id)?;
+        manifest.replication = replication.clone();
+        let manifest_json = serde_json::to_string(&manifest)?;
+        let replication_json = serde_json::to_string(replication)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE agent_capsules
+             SET manifest_json = ?2, replication_json = ?3, updated_at = ?4
+             WHERE capsule_id = ?1",
+            params![capsule_id, manifest_json, replication_json, now],
+        )?;
+        Ok(manifest)
+    }
+
+    pub fn delete_agent_capsule(&self, capsule_id: &str) -> StoreResult<bool> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "DELETE FROM agent_capsules WHERE capsule_id = ?1",
+            params![capsule_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn upsert_subagent_pool_member(
+        &self,
+        member: &metrodeck_protocol::SubagentPoolMember,
+    ) -> StoreResult<()> {
+        let runtime_s = serde_json::to_string(&member.runtime)?;
+        let state_s = serde_json::to_string(&member.state)?;
+        let payload_json = serde_json::to_string(member)?;
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO subagent_pool (
+                pool_id, name, role, project_id, runtime, state,
+                active_agent_id, latest_capsule_id, payload_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(pool_id) DO UPDATE SET
+                name = excluded.name,
+                role = excluded.role,
+                project_id = excluded.project_id,
+                runtime = excluded.runtime,
+                state = excluded.state,
+                active_agent_id = excluded.active_agent_id,
+                latest_capsule_id = excluded.latest_capsule_id,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![
+                member.pool_id,
+                member.name,
+                member.role,
+                member.project_id,
+                runtime_s,
+                state_s,
+                member.active_agent_id,
+                member.latest_capsule_id,
+                payload_json,
+                member.created_at.to_rfc3339(),
+                member.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_subagent_pool_member(
+        &self,
+        pool_id: &str,
+    ) -> StoreResult<metrodeck_protocol::SubagentPoolMember> {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM subagent_pool WHERE pool_id = ?1",
+                params![pool_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s)?),
+            None => Err(StoreError::NotFound(format!("subagent pool member {pool_id}"))),
+        }
+    }
+
+    pub fn find_subagent_pool_member_by_active_agent(
+        &self,
+        agent_id: &str,
+    ) -> StoreResult<Option<metrodeck_protocol::SubagentPoolMember>> {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM subagent_pool WHERE active_agent_id = ?1 LIMIT 1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_subagent_pool_members(
+        &self,
+        project_id: Option<&str>,
+    ) -> StoreResult<Vec<metrodeck_protocol::SubagentPoolMember>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json FROM subagent_pool
+             WHERE (?1 IS NULL OR project_id = ?1 OR project_id IS NULL)
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(m) = serde_json::from_str::<metrodeck_protocol::SubagentPoolMember>(&row?) {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_subagent_pool_member(&self, pool_id: &str) -> StoreResult<bool> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "DELETE FROM subagent_pool WHERE pool_id = ?1",
+            params![pool_id],
+        )?;
+        Ok(affected > 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3669,7 +3954,10 @@ mod tests {
         let store = Store::open(&db_path).expect("open & migrate legacy v0 db");
         let info = store.schema_info().unwrap();
         assert_eq!(info.schema_version, migrations::CURRENT_SCHEMA_VERSION);
-        assert_eq!(info.applied_migrations.len(), 2);
+        assert_eq!(
+            info.applied_migrations.len(),
+            migrations::CURRENT_SCHEMA_VERSION as usize
+        );
 
         // Pre-migration backup file was created automatically!
         let has_backup = std::fs::read_dir(&tmp)
@@ -4306,5 +4594,127 @@ mod tests {
             store.get_agent_session("agt-rename-race").unwrap().name,
             "Renamed Session"
         );
+    }
+
+    #[test]
+    fn agent_capsules_and_subagent_pool_roundtrip_and_replication_update() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+        let manifest = metrodeck_protocol::AgentCapsuleManifest {
+            capsule_id: "cap_store_test_1".into(),
+            kind: metrodeck_protocol::AgentCapsuleKind::SubagentPool,
+            pool_id: Some("pool-test".into()),
+            label: "Store Capsule Test".into(),
+            notes: Some("checkpoint".into()),
+            handoff_notes: Some("ready for next task".into()),
+            last_worked_on: Some("migrations.rs".into()),
+            tags: vec!["sqlite".into()],
+            created_at: now,
+            harness: metrodeck_protocol::AgentCapsuleHarnessInfo {
+                harness_name: "metrodeck".into(),
+                harness_version: "0.3.14".into(),
+                schema_version: metrodeck_protocol::AGENT_CAPSULE_SCHEMA_VERSION,
+                adapter_id: "claude-v1".into(),
+                adapter_version: 1,
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                runtime_cli_version: Some("1.0.0".into()),
+                source_os: "linux".into(),
+                source_arch: "x86_64".into(),
+                source_host_id: Some("homelab".into()),
+            },
+            session: metrodeck_protocol::AgentCapsuleSessionMeta {
+                source_agent_id: Some("agt_1".into()),
+                name: "DB Auditor".into(),
+                role: "auditor".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                security_profile: metrodeck_protocol::AgentSecurityProfile::Spicy,
+                yolo: true,
+                permission_mode: Some("bypassPermissions".into()),
+                model: None,
+                effort: Some("high".into()),
+                conversation_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                project_id: Some("prj_1".into()),
+                source_cwd: Some("/workspace".into()),
+                worktree_mode: metrodeck_protocol::WorktreeMode::Shared,
+                worktree_branch: None,
+                mcp_ids: vec![],
+                integration_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+            },
+            files: vec![],
+            payload_sha256: "abc123".into(),
+            uncompressed_bytes: 12,
+            compressed_bytes: 8,
+            replication: metrodeck_protocol::CapsuleReplicationState::default(),
+        };
+
+        store.save_agent_capsule(&manifest, b"blobdata").unwrap();
+        let (loaded, blob) = store.get_agent_capsule_with_blob("cap_store_test_1").unwrap();
+        assert_eq!(loaded.label, "Store Capsule Test");
+        assert_eq!(blob, b"blobdata");
+
+        let listed = store
+            .list_agent_capsules(Some("prj_1"), None, Some("pool-test"), 50)
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].security_profile, metrodeck_protocol::AgentSecurityProfile::Spicy);
+
+        let updated = store
+            .update_agent_capsule_replication(
+                "cap_store_test_1",
+                &metrodeck_protocol::CapsuleReplicationState {
+                    backend: "google_drive".into(),
+                    status: "replicated".into(),
+                    remote_ref: Some("gdrive:file123".into()),
+                    replicated_at: Some(Utc::now()),
+                    last_error: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.replication.status, "replicated");
+        assert_eq!(updated.replication.remote_ref.as_deref(), Some("gdrive:file123"));
+
+        let member = metrodeck_protocol::SubagentPoolMember {
+            pool_id: "pool-test".into(),
+            name: "DB Auditor".into(),
+            role: "auditor".into(),
+            description: "Checks migrations".into(),
+            capabilities: vec!["sqlite".into()],
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: metrodeck_protocol::AgentTransport::Tmux,
+            security_profile: metrodeck_protocol::AgentSecurityProfile::Guarded,
+            model: None,
+            effort: None,
+            project_id: Some("prj_1".into()),
+            infra_id: Some("homelab".into()),
+            integration_id: None,
+            mcp_ids: vec![],
+            residency_mode: metrodeck_protocol::SubagentResidencyMode::WarmTtl,
+            warm_ttl_secs: 900,
+            auto_clear_scratch: true,
+            cold_resume_turn_threshold: 40,
+            scratch_dir: Some("/tmp/scratch".into()),
+            active_agent_id: Some("agt_1".into()),
+            latest_capsule_id: Some("cap_store_test_1".into()),
+            state: metrodeck_protocol::SubagentPoolState::WarmIdle,
+            warm_cache_likely: true,
+            last_worked_on: Some("v3 schema".into()),
+            handoff_notes: Some("All indexes good".into()),
+            learned_facts: vec!["WAL mode enabled".into()],
+            dispatch_count: 2,
+            estimated_turns_in_capsule: 6,
+            last_active_at: Some(now),
+            recent_dispatches: vec![],
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_subagent_pool_member(&member).unwrap();
+        let found = store.find_subagent_pool_member_by_active_agent("agt_1").unwrap();
+        assert_eq!(found.as_ref().map(|m| m.pool_id.as_str()), Some("pool-test"));
+        assert_eq!(store.list_subagent_pool_members(Some("prj_1")).unwrap().len(), 1);
+        assert!(store.delete_subagent_pool_member("pool-test").unwrap());
+        assert!(store.delete_agent_capsule("cap_store_test_1").unwrap());
     }
 }

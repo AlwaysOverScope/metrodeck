@@ -31,6 +31,8 @@ import {
   transformCursorRange,
 } from '@/utils/collabTextOt';
 import AeCollabCursorsOverlay from '@/components/AeCollabCursorsOverlay.vue';
+import AgentCapsulesModal from '@/components/AgentCapsulesModal.vue';
+import { base64ToUint8Array, formatCapsuleBytes } from '@/utils/agentCapsules';
 import { durableStorage } from '@/services/storage';
 import {
   formatCompactDuration,
@@ -466,6 +468,100 @@ async function ctxForkSession() {
   } finally {
     ctxBusyFork.value = false;
   }
+}
+
+const showCapsulesModal = ref(false);
+const capsulesModalInitialTab = ref<'capsules' | 'pool'>('capsules');
+const capsulesTransferAgentId = ref<string | null>(null);
+const capsulesTransferAgentLabel = ref<string | null>(null);
+const capsulesSeedPoolAgentId = ref<string | null>(null);
+const capsulesSeedPoolAgentLabel = ref<string | null>(null);
+const ctxBusyCapsule = ref(false);
+
+function openCapsulesModal(opts?: {
+  tab?: 'capsules' | 'pool';
+  transferAgentId?: string | null;
+  transferAgentLabel?: string | null;
+  seedPoolAgentId?: string | null;
+  seedPoolAgentLabel?: string | null;
+}) {
+  capsulesModalInitialTab.value = opts?.tab || 'capsules';
+  capsulesTransferAgentId.value = opts?.transferAgentId ?? null;
+  capsulesTransferAgentLabel.value = opts?.transferAgentLabel ?? null;
+  capsulesSeedPoolAgentId.value = opts?.seedPoolAgentId ?? null;
+  capsulesSeedPoolAgentLabel.value = opts?.seedPoolAgentLabel ?? null;
+  showCapsulesModal.value = true;
+}
+
+async function ctxSaveSessionCapsule() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId || ctxBusyCapsule.value) return;
+  ctxBusyCapsule.value = true;
+  try {
+    const res = await app.api.createAgentCapsule(s.entityId, {
+      label: `${s.label} snapshot`,
+    });
+    closeSessionContextMenu();
+    app.addToast(
+      'success',
+      'Agent capsule saved',
+      `${res.capsule.label} (${res.capsule.file_count} files, ${formatCapsuleBytes(res.capsule.size_bytes)})`
+    );
+  } catch (err) {
+    app.addToast('danger', 'Capsule snapshot failed', String(err));
+  } finally {
+    ctxBusyCapsule.value = false;
+  }
+}
+
+async function ctxExportSessionCapsule() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId || ctxBusyCapsule.value) return;
+  ctxBusyCapsule.value = true;
+  try {
+    const created = await app.api.createAgentCapsule(s.entityId, {
+      label: `${s.label} export`,
+    });
+    const exp = await app.api.exportCapsuleJson(created.capsule.capsule_id);
+    const bytes = base64ToUint8Array(exp.mdk_agent_base64);
+    const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = exp.filename || `${created.capsule.capsule_id}.mdk-agent`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5_000);
+    closeSessionContextMenu();
+    app.addToast('success', 'Capsule exported', `Saved ${exp.filename}`);
+  } catch (err) {
+    app.addToast('danger', 'Capsule export failed', String(err));
+  } finally {
+    ctxBusyCapsule.value = false;
+  }
+}
+
+function ctxOpenTransferModal() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId) return;
+  closeSessionContextMenu();
+  openCapsulesModal({
+    tab: 'capsules',
+    transferAgentId: s.entityId,
+    transferAgentLabel: s.label,
+  });
+}
+
+function ctxPromoteToSubagentPool() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId) return;
+  closeSessionContextMenu();
+  openCapsulesModal({
+    tab: 'pool',
+    seedPoolAgentId: s.entityId,
+    seedPoolAgentLabel: s.label,
+  });
 }
 
 function openSessionContextMenu(e: MouseEvent, session: UnifiedSession) {
@@ -12913,6 +13009,19 @@ async function quickApproveSessionReview(approvalId: string) {
               </button>
 
               <button
+                type="button"
+                class="stage-more-item"
+                role="menuitem"
+                @click="openCapsulesModal({ tab: 'capsules' }); stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M2.5 5.2 8 2.4l5.5 2.8v5.6L8 13.6 2.5 10.8V5.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+                  <path d="M2.5 5.2 8 8l5.5-2.8M8 8v5.6" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+                </svg>
+                <span class="stage-more-item__label">Capsules &amp; Subagent Pool</span>
+              </button>
+
+              <button
                 v-if="activeProject && !isAndroidMobile"
                 type="button"
                 class="stage-more-item stage-desktop-only"
@@ -14812,6 +14921,40 @@ async function quickApproveSessionReview(approvalId: string) {
             v-if="sessionCtxMenu.session.entityId"
             type="button"
             class="ctx-item"
+            :disabled="ctxBusyCapsule"
+            @click="ctxSaveSessionCapsule"
+          >
+            <span>{{ ctxBusyCapsule ? 'Saving Capsule…' : 'Save State Capsule' }}</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            @click="ctxOpenTransferModal"
+          >
+            <span>Transfer to Machine…</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            :disabled="ctxBusyCapsule"
+            @click="ctxExportSessionCapsule"
+          >
+            <span>Export Capsule (.mdk-agent)</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            @click="ctxPromoteToSubagentPool"
+          >
+            <span>Promote to Subagent Pool…</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
             @click="ctxSetAsDefaultSession"
           >
             <span>
@@ -16461,6 +16604,18 @@ async function quickApproveSessionReview(approvalId: string) {
       :default-agent-id="workMcpEditorTarget === 'session' ? activeSession?.entityId ?? null : null"
       @close="showWorkMcpEditor = false"
       @saved="handleWorkMcpSaved"
+    />
+
+    <AgentCapsulesModal
+      :open="showCapsulesModal"
+      :initial-tab="capsulesModalInitialTab"
+      :project-id="activeProject?.id ?? null"
+      :transfer-agent-id="capsulesTransferAgentId"
+      :transfer-agent-label="capsulesTransferAgentLabel"
+      :seed-pool-agent-id="capsulesSeedPoolAgentId"
+      :seed-pool-agent-label="capsulesSeedPoolAgentLabel"
+      @close="showCapsulesModal = false"
+      @select-agent="(aid) => selectSession(`agent:${aid}`, { focusComposer: true })"
     />
     </div>
   </div>
