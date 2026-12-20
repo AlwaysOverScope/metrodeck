@@ -37,6 +37,28 @@ export const PENDING_PROMPT_GRACE_MS = 15_000;
  */
 export const ACCEPTED_PROMPT_GRACE_MS = 120_000;
 
+/**
+ * Hard expiration ceiling for an already-accepted prompt once no turn is active and it is no
+ * longer in the outbox. Prevents an accepted bubble whose echo was altered or omitted by the CLI
+ * from sticking to the bottom of the chat feed forever, while still preserving a resend window
+ * between `ACCEPTED_PROMPT_GRACE_MS` (120s) and `ACCEPTED_PROMPT_EXPIRE_MS` (300s).
+ */
+export const ACCEPTED_PROMPT_EXPIRE_MS = 300_000;
+
+export interface PersistedPendingPrompt {
+  id: string;
+  text: string;
+  createdAt: string;
+  sentAt: number;
+  afterServerTs: string | null;
+  /** Newest non-synthetic transcript timestamp (user or assistant) at send time. */
+  baselineServerTs?: string | null;
+  commandId?: string;
+  /** Whether the daemon already acked the command carrying this prompt (preserved across reload). */
+  accepted?: boolean;
+  failedError?: string;
+}
+
 export type PendingPromptDisposition =
   /** Represented somewhere durable. The local copy has done its job and can go. */
   | 'settled'
@@ -81,7 +103,13 @@ export interface PendingPromptInput {
    * real evidence of loss and the badge fires on the next pass.
    */
   turnActive?: boolean;
+  /** A newer real (non-pending, non-queued) user message appeared in the transcript after send. */
+  supersededByUser?: boolean;
+  /** A subsequent assistant reply appeared in the transcript after send (settled once turn ends). */
+  supersededByAssistant?: boolean;
   graceMs?: number;
+  /** Optional override for the accepted-prompt age expiration ceiling (defaults to 300s). */
+  acceptedExpireMs?: number;
 }
 
 export function pendingPromptDisposition(input: PendingPromptInput): PendingPromptDisposition {
@@ -93,10 +121,30 @@ export function pendingPromptDisposition(input: PendingPromptInput): PendingProm
   // is nothing to warn about either, so age does not get a vote.
   if (input.inOutbox) return 'pending';
 
+  // If the daemon already acked this prompt and a newer real user message has since appeared in
+  // the transcript, this bubble was either echoed under modified text or superseded by later turns.
+  if (input.accepted && input.supersededByUser) return 'settled';
+
   // The agent is visibly mid-turn. Whatever the echo says, something is being worked on, and an
   // accepted prompt is the only thing it can be. Waiting out the turn costs nothing; crying wolf
   // over a message that is being answered right now is the complaint this exists to avoid.
   if (input.turnActive && input.accepted) return 'pending';
+
+  // Once the turn is no longer active, a subsequent assistant reply after send proves the accepted
+  // prompt was processed even if the CLI never echoed a matching user line.
+  if (input.accepted && input.supersededByAssistant) return 'settled';
+
+  // Expire very old accepted prompts so a stale bubble cannot permanently stick at the bottom of
+  // the feed (unaccepted/offline prompts remain governed by outbox state & explicit user action).
+  const expireMs = input.acceptedExpireMs ?? ACCEPTED_PROMPT_EXPIRE_MS;
+  if (
+    input.accepted &&
+    input.graceMs === undefined &&
+    Number.isFinite(input.ageMs) &&
+    input.ageMs > expireMs
+  ) {
+    return 'settled';
+  }
 
   const grace =
     input.graceMs ?? (input.accepted ? ACCEPTED_PROMPT_GRACE_MS : PENDING_PROMPT_GRACE_MS);
@@ -106,6 +154,76 @@ export function pendingPromptDisposition(input: PendingPromptInput): PendingProm
   if (!Number.isFinite(input.ageMs) || input.ageMs <= grace) return 'pending';
 
   return 'unconfirmed';
+}
+
+export interface SupersessionTranscriptMessageLike {
+  id?: string;
+  role: string;
+  text?: string | null;
+  queued?: boolean;
+  created_at?: string | null;
+  tool_calls?: readonly unknown[] | null;
+}
+
+function isPlumbingUserText(text: string): boolean {
+  const trimmed = text.trimStart();
+  return (
+    trimmed.startsWith('<task-notification>') ||
+    trimmed.startsWith('<system-reminder>') ||
+    trimmed.startsWith('<local-command') ||
+    trimmed.startsWith('<command-name>')
+  );
+}
+
+/**
+ * Inspects a transcript to determine whether a newer non-pending user message or a subsequent
+ * assistant reply has appeared since a pending prompt was sent.
+ */
+export function evaluateTranscriptSupersession(
+  messages: readonly SupersessionTranscriptMessageLike[],
+  opts: {
+    sentAtMs: number;
+    afterServerTs?: string | null;
+    baselineServerTs?: string | null;
+  }
+): { supersededByUser: boolean; supersededByAssistant: boolean } {
+  const afterMs = opts.afterServerTs ? Date.parse(opts.afterServerTs) : Number.NaN;
+  const baselineMs = opts.baselineServerTs ? Date.parse(opts.baselineServerTs) : Number.NaN;
+  let supersededByUser = false;
+  let supersededByAssistant = false;
+
+  for (const m of messages) {
+    if (m.queued || (typeof m.id === 'string' && m.id.startsWith('pending-ev-'))) continue;
+    if (!m.created_at) continue;
+    const msgMs = Date.parse(m.created_at);
+    if (!Number.isFinite(msgMs)) continue;
+
+    if (m.role === 'user') {
+      if (isPlumbingUserText(m.text ?? '')) continue;
+      if (Number.isFinite(afterMs)) {
+        if (msgMs > afterMs) supersededByUser = true;
+      } else if (Number.isFinite(opts.sentAtMs) && msgMs > opts.sentAtMs + 5_000) {
+        supersededByUser = true;
+      }
+    } else if (m.role === 'assistant') {
+      const hasBody =
+        Boolean((m.text ?? '').trim()) || Boolean(m.tool_calls && m.tool_calls.length > 0);
+      if (!hasBody) continue;
+      if (Number.isFinite(baselineMs)) {
+        if (msgMs > baselineMs) supersededByAssistant = true;
+      } else if (Number.isFinite(afterMs)) {
+        if (msgMs > afterMs && Number.isFinite(opts.sentAtMs) && msgMs > opts.sentAtMs + 5_000) {
+          supersededByAssistant = true;
+        }
+      } else if (Number.isFinite(opts.sentAtMs) && msgMs > opts.sentAtMs + 5_000) {
+        supersededByAssistant = true;
+      }
+    }
+
+    if (supersededByUser && supersededByAssistant) break;
+  }
+
+  return { supersededByUser, supersededByAssistant };
 }
 
 /**

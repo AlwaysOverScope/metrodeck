@@ -2280,16 +2280,23 @@ pub async fn send_queued_prompt_now(
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     crate::net_security::validate_url_path_segment("queue_id", &queue_id)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
-        let res = crate::peer_federation::proxy_peer_post(
-            &state,
-            &peer,
-            &format!("/api/v1/agents/{id}/queue/{queue_id}/send_now"),
-            None,
-        )
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
-        return Ok(Json(res));
+    // Check whether this queued item exists locally (e.g. a locally-held `waiting_for_infra`
+    // prompt for a federated agent) BEFORE proxying to the remote peer.
+    let exists_locally = engine::list_queued_prompts(&id)
+        .iter()
+        .any(|q| q.id == queue_id);
+    if !exists_locally {
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+            let res = crate::peer_federation::proxy_peer_post(
+                &state,
+                &peer,
+                &format!("/api/v1/agents/{id}/queue/{queue_id}/send_now"),
+                None,
+            )
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+            return Ok(Json(res));
+        }
     }
     match engine::send_queued_prompt_now(&state, &id, &queue_id).await {
         Ok((item, remaining, seq)) => Ok(Json(json!({

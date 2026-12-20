@@ -16,27 +16,162 @@ export interface LocalPendingLike {
 }
 
 export interface TranscriptMessageLike {
+  id?: string;
   role: string;
   text: string;
   queued?: boolean;
   /** Server-side ISO timestamp. Absent on some sources, so never relied on for correctness. */
   created_at?: string | null;
+  images?: string[];
+}
+
+const ATTACH_IMAGE_LINE_RE = /^\[Attached image:\s*(.+?)\]\s*$/i;
+const LEADING_SYSTEM_NOTICE_RE = /^\s*\[MetroDeck System Notice:\s*[^\]]*\]\s*/i;
+
+export function stripLeadingSystemNotices(raw: string): string {
+  let cur = raw;
+  while (LEADING_SYSTEM_NOTICE_RE.test(cur)) {
+    cur = cur.replace(LEADING_SYSTEM_NOTICE_RE, '');
+  }
+  return cur;
 }
 
 export function stripAttachedImageMarkers(raw: string): string {
   return raw
     .split('\n')
-    .filter((line) => !/^\[Attached image:\s*.+\]\s*$/i.test(line.trim()))
+    .filter((line) => !ATTACH_IMAGE_LINE_RE.test(line.trim()))
     .join('\n');
 }
 
-export function normalizeQueuedPromptText(raw: string): string {
-  return stripAttachedImageMarkers(raw)
+function basenameForImageRef(ref: string): string {
+  const trimmed = ref.trim();
+  if (!trimmed || trimmed.startsWith('data:')) return '';
+  const clean = trimmed.split(/[?#]/)[0];
+  const segs = clean.replace(/\\/g, '/').split('/').filter(Boolean);
+  return (segs[segs.length - 1] ?? '').trim().toLowerCase();
+}
+
+export function extractAttachedImageNames(
+  raw: string,
+  extraImages?: readonly string[]
+): string[] {
+  const names: string[] = [];
+  for (const line of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const m = line.trim().match(ATTACH_IMAGE_LINE_RE);
+    if (m) {
+      const name = basenameForImageRef(m[1]);
+      names.push(name || 'image');
+    }
+  }
+  if (extraImages && extraImages.length > 0) {
+    for (const img of extraImages) {
+      if (!img) continue;
+      const name = basenameForImageRef(img);
+      names.push(name || 'image');
+    }
+  }
+  return names.sort();
+}
+
+export function normalizeQueuedPromptText(
+  raw: string,
+  extraImages?: readonly string[]
+): string {
+  const withoutNotice = stripLeadingSystemNotices(raw);
+  const stripped = stripAttachedImageMarkers(withoutNotice)
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
     .join('\n');
+  if (stripped) return stripped;
+  const imgNames = extractAttachedImageNames(withoutNotice, extraImages);
+  if (imgNames.length > 0) {
+    const named = imgNames.filter((n) => n !== 'image');
+    return named.length > 0 ? `[image-only:${named.join(',')}]` : '[image-only]';
+  }
+  return '';
+}
+
+/**
+ * Returns `true` when `transcriptUser` reflects `pendingText`, tolerating:
+ * - leading `[MetroDeck System Notice: ...]` blocks
+ * - image-only prompts (`[Attached image: ...]` markers matched against `images.length > 0` with empty text)
+ * - short (`< 120` chars) and long multi-line prompts where the CLI wraps/reformats newlines or prefixes/suffixes slightly
+ */
+export function isPendingPromptReflected(
+  pendingText: string,
+  transcriptUser: string | Pick<TranscriptMessageLike, 'text' | 'images'>
+): boolean {
+  const uText = typeof transcriptUser === 'string' ? transcriptUser : (transcriptUser.text ?? '');
+  const uImages = typeof transcriptUser === 'string' ? undefined : transcriptUser.images;
+
+  const norm = normalizeQueuedPromptText(pendingText);
+  const uNorm = normalizeQueuedPromptText(uText, uImages);
+  if (!norm || !uNorm) return false;
+
+  const isPendingImgOnly = norm.startsWith('[image-only');
+  const isTranscriptImgOnly = uNorm.startsWith('[image-only');
+  if (isPendingImgOnly || isTranscriptImgOnly) {
+    if (!isPendingImgOnly || !isTranscriptImgOnly) return false;
+    if (norm === uNorm) return true;
+    return norm === '[image-only]' || uNorm === '[image-only]';
+  }
+
+  if (uNorm === norm || uNorm.split('\n').includes(norm)) return true;
+
+  const normCollapsed = norm.replace(/\s+/g, ' ').trim();
+  const uCollapsed = uNorm.replace(/\s+/g, ' ').trim();
+  if (normCollapsed === uCollapsed) return true;
+
+  // Support short and long multi-line prompts where the CLI wraps/reformats newlines
+  // or adds minor prefixes/suffixes (without requiring >= 120 chars).
+  const isMultiLine = norm.includes('\n') || uNorm.includes('\n');
+  if (isMultiLine) {
+    const minLen = Math.min(normCollapsed.length, uCollapsed.length);
+    if (minLen >= 8 && (uCollapsed.includes(normCollapsed) || normCollapsed.includes(uCollapsed))) {
+      return true;
+    }
+    const pendingLines = norm.split('\n').filter(Boolean);
+    if (pendingLines.length >= 2) {
+      const firstLine = pendingLines[0].replace(/\s+/g, ' ').trim();
+      const lastLine = pendingLines[pendingLines.length - 1].replace(/\s+/g, ' ').trim();
+      if (firstLine.length >= 4 && lastLine.length >= 4) {
+        const firstIdx = uCollapsed.indexOf(firstLine);
+        if (firstIdx !== -1) {
+          const lastIdx = uCollapsed.indexOf(lastLine, firstIdx + firstLine.length);
+          if (lastIdx !== -1) return true;
+        }
+      }
+    }
+  } else if (
+    normCollapsed.length >= 24 &&
+    uCollapsed.includes(normCollapsed) &&
+    normCollapsed.length / Math.max(1, uCollapsed.length) >= 0.5
+  ) {
+    return true;
+  }
+
+  // For multi-paragraph / mega prompts, allow minor whitespace/wrapper differences between the
+  // optimistic bubble and the persisted JSONL entry so a single mega prompt never renders twice.
+  if (norm.length >= 120 && uNorm.length >= 120) {
+    const head = norm.slice(0, 100);
+    const tail = norm.slice(-60);
+    if (uNorm.includes(head) && uNorm.includes(tail)) return true;
+    const uHead = uNorm.slice(0, 100);
+    const uTail = uNorm.slice(-60);
+    if (norm.includes(uHead) && norm.includes(uTail)) return true;
+  }
+  if (normCollapsed.length >= 120 && uCollapsed.length >= 120) {
+    const head = normCollapsed.slice(0, 100);
+    const tail = normCollapsed.slice(-60);
+    if (uCollapsed.includes(head) && uCollapsed.includes(tail)) return true;
+    const uHead = uCollapsed.slice(0, 100);
+    const uTail = uCollapsed.slice(-60);
+    if (normCollapsed.includes(uHead) && normCollapsed.includes(uTail)) return true;
+  }
+
+  return false;
 }
 
 export function buildQueuedPromptNormSet(queued: Iterable<QueueLikeItem>): Set<string> {
@@ -59,7 +194,7 @@ export function isDuplicateQueuedTranscriptMessage(
   queuedNorms: ReadonlySet<string>
 ): boolean {
   if (msg.role !== 'user' || !msg.queued) return false;
-  const norm = normalizeQueuedPromptText(msg.text);
+  const norm = normalizeQueuedPromptText(msg.text, msg.images);
   return Boolean(norm && queuedNorms.has(norm));
 }
 
@@ -108,9 +243,21 @@ export interface EchoWindow {
   tail?: number;
 }
 
+/** Clock-skew slack tolerated when comparing echo timestamps against `afterServerTs`. */
+export const ECHO_CLOCK_SKEW_SLACK_MS = 30_000;
+
+/** Default bounded tail size when no explicit `tail` or server timestamp floor is provided. */
+export const DEFAULT_ECHO_TAIL = 40;
+
+export function isSyntheticPendingTranscriptMessage(
+  m: Pick<TranscriptMessageLike, 'id' | 'queued'>
+): boolean {
+  return Boolean(m.queued || (typeof m.id === 'string' && m.id.startsWith('pending-ev-')));
+}
+
 export function echoCandidatesForPendingPrompt<T extends TranscriptMessageLike>(
   messages: readonly T[],
-  { afterServerTs, tail = 8 }: EchoWindow = {}
+  { afterServerTs, tail }: EchoWindow = {}
 ): T[] {
   const delivered: T[] = [];
   const queuedOverlays: T[] = [];
@@ -123,18 +270,30 @@ export function echoCandidatesForPendingPrompt<T extends TranscriptMessageLike>(
     else delivered.push(m);
   }
 
-  let candidates = tail > 0 ? delivered.slice(-tail) : [];
-
   const floor = afterServerTs ? Date.parse(afterServerTs) : Number.NaN;
-  if (!Number.isNaN(floor)) {
-    candidates = candidates.filter((m) => {
+  const skewedFloor = Number.isNaN(floor) ? Number.NaN : floor - ECHO_CLOCK_SKEW_SLACK_MS;
+
+  let candidates: T[];
+  if (typeof tail === 'number') {
+    candidates = tail > 0 ? delivered.slice(-tail) : [];
+    if (!Number.isNaN(skewedFloor)) {
+      candidates = candidates.filter((m) => {
+        const at = m.created_at ? Date.parse(m.created_at) : Number.NaN;
+        return Number.isNaN(at) || at >= skewedFloor;
+      });
+    }
+  } else if (!Number.isNaN(skewedFloor)) {
+    // When we have a server timestamp floor, scan all delivered user messages within the
+    // skewed timestamp window so rapid multi-message turns never push an echo past a small
+    // fixed cutoff, while bounding untimestamped fallback entries to the recent tail.
+    const untimestampedStart = Math.max(0, delivered.length - DEFAULT_ECHO_TAIL);
+    candidates = delivered.filter((m, idx) => {
       const at = m.created_at ? Date.parse(m.created_at) : Number.NaN;
-      // An absent or unusable timestamp cannot be judged, so it stays a candidate — excluding it
-      // would bring the duplicate straight back for any source that does not populate one.
-      // `>=` rather than `>` because these timestamps are second-granularity and a prompt sent
-      // within the same second as the previous one is concurrent, not history.
-      return Number.isNaN(at) || at >= floor;
+      if (Number.isNaN(at)) return idx >= untimestampedStart;
+      return at >= skewedFloor;
     });
+  } else {
+    candidates = delivered.slice(-DEFAULT_ECHO_TAIL);
   }
 
   return [...candidates, ...queuedOverlays];
@@ -143,8 +302,9 @@ export function echoCandidatesForPendingPrompt<T extends TranscriptMessageLike>(
 /**
  * Newest delivered-prompt timestamp in a transcript, for use as the window floor above.
  *
- * Deliberately ignores queued overlays: one is not a delivered prompt, and taking its timestamp
- * as the floor would exclude the echo that follows it.
+ * Deliberately ignores queued overlays and synthetic `pending-ev-*` daemon overlays: neither is
+ * a delivered prompt, and taking an overlay's timestamp as the floor would exclude the echo that
+ * follows it.
  */
 export function newestDeliveredUserTimestamp(
   messages: readonly TranscriptMessageLike[]
@@ -152,7 +312,27 @@ export function newestDeliveredUserTimestamp(
   let bestMs = Number.NEGATIVE_INFINITY;
   let best: string | null = null;
   for (const m of messages) {
-    if (m.role !== 'user' || m.queued || !m.created_at) continue;
+    if (m.role !== 'user' || isSyntheticPendingTranscriptMessage(m) || !m.created_at) continue;
+    const ms = Date.parse(m.created_at);
+    if (Number.isNaN(ms) || ms <= bestMs) continue;
+    bestMs = ms;
+    best = m.created_at;
+  }
+  return best;
+}
+
+/**
+ * Newest non-synthetic transcript message timestamp (user or assistant), used as a server-clock
+ * baseline to detect subsequent replies after a pending prompt was sent without clock skew.
+ */
+export function newestTranscriptMessageTimestamp(
+  messages: readonly TranscriptMessageLike[]
+): string | null {
+  let bestMs = Number.NEGATIVE_INFINITY;
+  let best: string | null = null;
+  for (const m of messages) {
+    if (isSyntheticPendingTranscriptMessage(m) || !m.created_at) continue;
+    if (m.role !== 'user' && m.role !== 'assistant') continue;
     const ms = Date.parse(m.created_at);
     if (Number.isNaN(ms) || ms <= bestMs) continue;
     bestMs = ms;
@@ -186,23 +366,23 @@ export function recentUserPromptNorms(
   { count = 6, includeQueued = false }: RecentPromptWindow = {}
 ): Set<string> {
   const norms = new Set<string>();
-  const add = (text: string) => {
-    const norm = normalizeQueuedPromptText(text);
+  const add = (text: string, images?: readonly string[]) => {
+    const norm = normalizeQueuedPromptText(text, images);
     if (norm) norms.add(norm);
   };
   let seen = 0;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
     if (m.role !== 'user') continue;
-    if (m.queued) {
-      // Never counted against the window: a queued overlay is not a delivered prompt, and
+    if (isSyntheticPendingTranscriptMessage(m)) {
+      // Never counted against the window: a queued/pending overlay is not a delivered prompt, and
       // letting a run of them consume the budget is how the window came up empty.
-      if (includeQueued) add(m.text);
+      if (includeQueued) add(m.text, m.images);
       continue;
     }
     if (seen >= count) break;
     seen += 1;
-    add(m.text);
+    add(m.text, m.images);
   }
   return norms;
 }
@@ -242,4 +422,74 @@ export function shouldOptimisticallyQueuePrompt(opts: {
   if (opts.isActivelyWorking || opts.isOfflineInfra) return true;
   const st = (opts.agentStatus ?? '').toLowerCase();
   return st === 'working' || st === 'provisioning';
+}
+
+const LOCAL_SLASH_COMMAND_RE = /^\/(?:goal|compact|clear|model|status|help)(?:\s|$)/i;
+
+/**
+ * Returns `true` for daemon/CLI local slash commands that execute immediately on ack and do not
+ * emit a durable user message echo in the agent transcript.
+ */
+export function isLocalSlashCommand(text: string): boolean {
+  return LOCAL_SLASH_COMMAND_RE.test(text.trim());
+}
+
+export interface OptimisticQueueItemLike {
+  id: string;
+  prompt: string;
+  created_at: string;
+  command_id?: string;
+}
+
+export const OPTIMISTIC_QUEUE_RETAIN_MS = 8_000;
+
+/**
+ * Merges incoming server queue items with in-flight optimistic `opt-q-*` entries so an
+ * intermediate poll or SSE tick cannot wipe an optimistic queue entry before its send request
+ * resolves/acks on the server.
+ */
+export function retainInFlightOptimisticQueueItems<T extends OptimisticQueueItemLike>(opts: {
+  previousItems: readonly T[];
+  incomingItems: readonly T[];
+  nowMs?: number;
+  maxAgeMs?: number;
+  ackedCommandIds?: ReadonlySet<string>;
+  inFlightOutboxCommandIds?: ReadonlySet<string>;
+  inFlightOutboxNorms?: ReadonlySet<string>;
+  dismissedIds?: ReadonlyMap<string, number>;
+}): T[] {
+  const nowMs = opts.nowMs ?? Date.now();
+  const maxAgeMs = opts.maxAgeMs ?? OPTIMISTIC_QUEUE_RETAIN_MS;
+  const incomingIds = new Set(opts.incomingItems.map((q) => q.id));
+  const incomingCmdIds = new Set(
+    opts.incomingItems.map((q) => q.command_id).filter((id): id is string => Boolean(id))
+  );
+  const incomingNorms = new Set(
+    opts.incomingItems.map((q) => normalizeQueuedPromptText(q.prompt)).filter(Boolean)
+  );
+
+  const retained: T[] = [];
+  for (const q of opts.previousItems) {
+    if (!q.id.startsWith('opt-q-')) continue;
+    if (incomingIds.has(q.id)) continue;
+    if (opts.dismissedIds?.has(q.id)) continue;
+    if (q.command_id && incomingCmdIds.has(q.command_id)) continue;
+    if (q.command_id && opts.ackedCommandIds?.has(q.command_id)) continue;
+
+    const norm = normalizeQueuedPromptText(q.prompt);
+    if (norm && incomingNorms.has(norm)) continue;
+
+    const createdMs = Date.parse(q.created_at);
+    const ageMs = Number.isFinite(createdMs) ? nowMs - createdMs : Number.POSITIVE_INFINITY;
+    const isFresh = ageMs >= -5_000 && ageMs <= maxAgeMs;
+    const isInOutbox =
+      (Boolean(q.command_id) && Boolean(opts.inFlightOutboxCommandIds?.has(q.command_id!))) ||
+      (Boolean(norm) && Boolean(opts.inFlightOutboxNorms?.has(norm)));
+
+    if (isFresh || isInOutbox) {
+      retained.push(q);
+    }
+  }
+
+  return retained.length > 0 ? [...opts.incomingItems, ...retained] : [...opts.incomingItems];
 }

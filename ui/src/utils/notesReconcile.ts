@@ -24,15 +24,107 @@ function getMessageId(msg: unknown): string | null {
   return typeof id === 'string' && id.length > 0 ? id : null;
 }
 
+function getMessageRoleAndText(msg: unknown): { id: string; role: string; text: string } | null {
+  if (!msg || typeof msg !== 'object') return null;
+  const rec = msg as { id?: unknown; role?: unknown; text?: unknown };
+  const id = typeof rec.id === 'string' ? rec.id : '';
+  const role = typeof rec.role === 'string' ? rec.role : '';
+  const text = typeof rec.text === 'string' ? rec.text : '';
+  if (!role) return null;
+  return { id, role, text };
+}
+
+function isSyntheticOverlayMessage(msg: unknown): boolean {
+  if (!msg || typeof msg !== 'object') return false;
+  const rec = msg as { id?: unknown; queued?: unknown };
+  if (rec.queued === true) return true;
+  return typeof rec.id === 'string' && rec.id.startsWith('pending-ev-');
+}
+
+function stripPersistenceSeamOverlap(prefix: readonly unknown[], tail: readonly unknown[]): unknown[] {
+  let out = prefix.slice();
+  if (out.length === 0 || tail.length === 0) return out;
+
+  const maxK = Math.min(6, out.length, tail.length);
+  for (let k = maxK; k >= 1; k -= 1) {
+    let allMatch = true;
+    for (let j = 0; j < k; j += 1) {
+      const a = getMessageRoleAndText(out[out.length - k + j]);
+      const b = getMessageRoleAndText(tail[j]);
+      if (!a || !b) {
+        allMatch = false;
+        break;
+      }
+      const aText = a.text.trim();
+      const bText = b.text.trim();
+      if (a.role !== b.role || !aText || aText !== bText) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      out = out.slice(0, out.length - k);
+      break;
+    }
+  }
+
+  if (out.length === 0) return out;
+
+  const isLiveAcp = (msg: unknown) => {
+    const id = getMessageId(msg);
+    return Boolean(id && (id.startsWith('acp-u-') || id.startsWith('acp-a-')));
+  };
+  let runStart = out.length;
+  const minRunStart = Math.max(0, out.length - 8);
+  while (runStart > minRunStart && isLiveAcp(out[runStart - 1])) {
+    runStart -= 1;
+  }
+  if (runStart < out.length) {
+    const tailHead = tail
+      .slice(0, 12)
+      .map((m) => getMessageRoleAndText(m))
+      .filter((x): x is { id: string; role: string; text: string } => Boolean(x));
+    let cutAt = -1;
+    for (let idx = runStart; idx < out.length; idx += 1) {
+      const cand = getMessageRoleAndText(out[idx]);
+      if (!cand) continue;
+      const candText = cand.text.trim();
+      if (!candText) continue;
+      const matched = tailHead.some((t) => {
+        if (t.role !== cand.role) return false;
+        const tText = t.text.trim();
+        if (!tText) return false;
+        if (candText === tText) return true;
+        if (cand.role === 'assistant' && Math.min(candText.length, tText.length) >= 12) {
+          return candText.includes(tText) || tText.includes(candText);
+        }
+        return false;
+      });
+      if (matched) {
+        cutAt = idx;
+        break;
+      }
+    }
+    if (cutAt !== -1) {
+      out = out.slice(0, cutAt);
+    }
+  }
+
+  return out;
+}
+
 /**
  * Safely trims a transcript snapshot to at most `maxMessages` (keeping the newest tail)
- * while adjusting `startIndex` and `hasMore` so pagination metadata is NEVER corrupted.
+ * while stripping synthetic `pending-ev-*` / `queued: true` overlays and adjusting
+ * `startIndex` and `hasMore` so pagination metadata is NEVER corrupted.
  */
 export function trimTranscriptSnapshotForPersistence<T extends TranscriptSnapshotShape>(
   snap: T,
   maxMessages = 300
 ): T {
-  const rawMsgs = Array.isArray(snap.messages) ? snap.messages : [];
+  const rawMsgs = Array.isArray(snap.messages)
+    ? snap.messages.filter((m) => !isSyntheticOverlayMessage(m))
+    : [];
   const cap = Math.max(1, Math.floor(maxMessages));
   const dropped = Math.max(0, rawMsgs.length - cap);
   const trimmedMsgs = dropped > 0 ? rawMsgs.slice(-cap) : rawMsgs.slice();
@@ -72,6 +164,9 @@ export function mergeTranscriptSnapshotForPersistence<T extends TranscriptSnapsh
     return normIncoming;
   }
   const normExisting = trimTranscriptSnapshotForPersistence(existing, maxMessages);
+  if (normExisting.messages.length === 0) {
+    return normIncoming;
+  }
   if (normIncoming.messages.length === 0) {
     return {
       ...normExisting,
@@ -81,18 +176,54 @@ export function mergeTranscriptSnapshotForPersistence<T extends TranscriptSnapsh
 
   const prevStart = normExisting.startIndex ?? 0;
   const incStart = normIncoming.startIndex ?? 0;
+  const prevEnd = prevStart + normExisting.messages.length;
 
   // Case 1: Incoming explicitly starts AFTER existing (classic tail refresh / boot limit=45 / prefetch limit=10)
   if (incStart > prevStart) {
-    const keepPrefixCount = Math.min(normExisting.messages.length, incStart - prevStart);
-    const mergedMsgs = [...normExisting.messages.slice(0, keepPrefixCount), ...normIncoming.messages];
+    let rawPrefix: unknown[] | null = null;
+    if (incStart <= prevEnd) {
+      // Contiguous/overlapping range: preserve `[prevStart .. incStart)`.
+      const keepPrefixCount = Math.min(normExisting.messages.length, incStart - prevStart);
+      rawPrefix = normExisting.messages.slice(0, keepPrefixCount);
+    } else {
+      // Disjoint range: only stitch when there is a shared message ID anchor; otherwise replace
+      // cleanly with `normIncoming` so a gap never corrupts `startIndex`.
+      const firstIncId = getMessageId(normIncoming.messages[0]);
+      if (firstIncId) {
+        const overlapIdx = normExisting.messages.findIndex((m) => getMessageId(m) === firstIncId);
+        if (overlapIdx > 0) {
+          rawPrefix = normExisting.messages.slice(0, overlapIdx);
+        }
+      }
+    }
+
+    if (!rawPrefix) {
+      return normIncoming;
+    }
+
+    const incIds = new Set(
+      normIncoming.messages.map((m) => getMessageId(m)).filter((id): id is string => Boolean(id))
+    );
+    const dedupPrefix = stripPersistenceSeamOverlap(
+      rawPrefix.filter((m) => {
+        const id = getMessageId(m);
+        return !id || !incIds.has(id);
+      }),
+      normIncoming.messages
+    );
+    if (dedupPrefix.length === 0) {
+      return normIncoming;
+    }
+    const firstKeptIdx = normExisting.messages.indexOf(dedupPrefix[0]);
+    const mergedStart = Math.max(0, prevStart + (firstKeptIdx >= 0 ? firstKeptIdx : 0));
+    const mergedMsgs = [...dedupPrefix, ...normIncoming.messages];
     return trimTranscriptSnapshotForPersistence(
       {
         ...normIncoming,
         messages: mergedMsgs,
-        startIndex: prevStart,
-        totalCount: Math.max(normIncoming.totalCount ?? 0, prevStart + mergedMsgs.length),
-        hasMore: Boolean(normExisting.hasMore) || prevStart > 0,
+        startIndex: mergedStart,
+        totalCount: Math.max(normIncoming.totalCount ?? 0, mergedStart + mergedMsgs.length),
+        hasMore: Boolean(normExisting.hasMore) || mergedStart > 0,
       },
       maxMessages
     );

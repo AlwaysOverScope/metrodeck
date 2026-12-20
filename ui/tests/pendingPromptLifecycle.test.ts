@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  ACCEPTED_PROMPT_EXPIRE_MS,
   ACCEPTED_PROMPT_GRACE_MS,
   PENDING_PROMPT_GRACE_MS,
+  evaluateTranscriptSupersession,
   pendingPromptDisposition,
   shouldKeepPendingPrompt,
   type PendingPromptInput,
@@ -266,5 +268,117 @@ test('an explicit grace does not override an active turn', () => {
   assert.equal(
     pendingPromptDisposition({ ...MID_TURN, ageMs: 10 * 60_000, graceMs: 10 }),
     'pending'
+  );
+});
+
+test('accepted prompts expire past ACCEPTED_PROMPT_EXPIRE_MS while unaccepted prompts stay unconfirmed', () => {
+  assert.equal(
+    pendingPromptDisposition({
+      ...ACCEPTED,
+      turnActive: false,
+      inOutbox: false,
+      ageMs: ACCEPTED_PROMPT_EXPIRE_MS + 1,
+    }),
+    'settled'
+  );
+  // Unaccepted prompt is NOT silently dropped by age
+  assert.equal(
+    pendingPromptDisposition({
+      ...JUST_SENT,
+      accepted: false,
+      turnActive: false,
+      inOutbox: false,
+      ageMs: ACCEPTED_PROMPT_EXPIRE_MS + 1,
+    }),
+    'unconfirmed'
+  );
+  // Mid-turn accepted prompt stays pending even past expire ceiling
+  assert.equal(
+    pendingPromptDisposition({
+      ...MID_TURN,
+      ageMs: ACCEPTED_PROMPT_EXPIRE_MS + 60_000,
+    }),
+    'pending'
+  );
+});
+
+test('accepted prompts settle when superseded by a newer real user message or post-turn assistant reply', () => {
+  // Newer real user message settles an accepted prompt immediately
+  assert.equal(
+    pendingPromptDisposition({
+      ...ACCEPTED,
+      supersededByUser: true,
+    }),
+    'settled'
+  );
+  // Subsequent assistant reply settles once the turn ends (not while mid-turn)
+  assert.equal(
+    pendingPromptDisposition({
+      ...ACCEPTED,
+      turnActive: true,
+      supersededByAssistant: true,
+    }),
+    'pending'
+  );
+  assert.equal(
+    pendingPromptDisposition({
+      ...ACCEPTED,
+      turnActive: false,
+      supersededByAssistant: true,
+    }),
+    'settled'
+  );
+  // Unaccepted/in-outbox prompts are NOT prematurely settled by supersession
+  assert.equal(
+    pendingPromptDisposition({
+      ...JUST_SENT,
+      supersededByUser: true,
+      supersededByAssistant: true,
+    }),
+    'pending'
+  );
+});
+
+test('evaluateTranscriptSupersession ignores synthetic overlays and prior replies while detecting newer turns', () => {
+  const sentAtMs = Date.parse('2026-12-20T02:00:00Z');
+  const prior = [
+    { id: 'u1', role: 'user', text: 'first', created_at: '2026-12-20T01:59:00Z' },
+    { id: 'a1', role: 'assistant', text: 'prior reply', created_at: '2026-12-20T01:59:50Z' },
+    { id: 'pending-ev-1', role: 'user', text: 'overlay', created_at: '2026-12-20T02:00:05Z' },
+    { id: 'q-1', role: 'user', text: 'queued', queued: true, created_at: '2026-12-20T02:00:06Z' },
+  ];
+  assert.deepEqual(
+    evaluateTranscriptSupersession(prior, {
+      sentAtMs,
+      afterServerTs: '2026-12-20T01:59:00Z',
+      baselineServerTs: '2026-12-20T01:59:50Z',
+    }),
+    { supersededByUser: false, supersededByAssistant: false }
+  );
+
+  const afterReply = [
+    ...prior,
+    { id: 'a2', role: 'assistant', text: 'new reply', created_at: '2026-12-20T02:00:08Z' },
+  ];
+  assert.deepEqual(
+    evaluateTranscriptSupersession(afterReply, {
+      sentAtMs,
+      afterServerTs: '2026-12-20T01:59:00Z',
+      baselineServerTs: '2026-12-20T01:59:50Z',
+    }),
+    { supersededByUser: false, supersededByAssistant: true }
+  );
+
+  const afterNewUser = [
+    ...prior,
+    { id: 'u2', role: 'user', text: 'follow up', created_at: '2026-12-20T02:00:10Z' },
+  ];
+  assert.deepEqual(
+    evaluateTranscriptSupersession(afterNewUser, {
+      sentAtMs,
+      afterServerTs: '2026-12-20T01:59:00Z',
+      baselineServerTs: '2026-12-20T01:59:50Z',
+    }),
+    { supersededByUser: true, supersededByAssistant: false }
   );
 });

@@ -66,6 +66,7 @@ import {
   buildChatFeedQueueNorms,
   findOrphanedOutboxPrompts,
   loadPersistedLocalPending,
+  normalizePendingBubbleId,
   resolveBubbleDeliveryStage,
   savePersistedLocalPending,
 } from '@/utils/messageDelivery';
@@ -86,7 +87,11 @@ import {
 import {
   buildQueuedPromptNormSet,
   echoCandidatesForPendingPrompt,
+  isLocalSlashCommand,
+  isPendingPromptReflected,
   newestDeliveredUserTimestamp,
+  newestTranscriptMessageTimestamp,
+  normalizeQueuedPromptText,
   recentUserPromptNorms,
   findQueueItemForText,
   isDuplicateQueuedTranscriptMessage,
@@ -130,6 +135,7 @@ import {
   shouldMarkRead,
 } from '@/utils/unreadDivider';
 import {
+  evaluateTranscriptSupersession,
   pendingPromptDisposition,
   shouldKeepPendingPrompt,
 } from '@/utils/pendingPromptLifecycle';
@@ -1453,16 +1459,6 @@ async function onWindowPaste(e: ClipboardEvent) {
   }
 }
 
-const ATTACH_IMAGE_LINE_RE = /^\[Attached image:\s*(.+?)\]\s*$/i;
-
-function stripAttachedImageLines(s: string): string {
-  return s
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .filter((line) => !ATTACH_IMAGE_LINE_RE.test(line.trim()))
-    .join('\n');
-}
-
 /** Base the feed resolves image attachments against; empty when running without a daemon backend. */
 const attachmentBaseUrl = computed(() =>
   app.hasNoDaemonBackend
@@ -2158,6 +2154,7 @@ interface TranscriptMessage {
   created_at?: string;
   queued?: boolean;
   images?: string[];
+  command_id?: string | null;
 }
 
 interface LocalPendingPrompt {
@@ -2171,11 +2168,15 @@ interface LocalPendingPrompt {
    * its echo, compared server-clock to server-clock so skew plays no part.
    */
   afterServerTs: string | null;
+  /** Newest non-synthetic transcript message timestamp (user or assistant) at send time. */
+  baselineServerTs?: string | null;
   /**
    * Outbox command that carried this prompt. Its absence from the outbox is the daemon's ack —
    * the signal that the prompt is not lost, independent of whether the transcript has echoed it.
    */
   commandId?: string;
+  /** Whether the daemon already acked the command carrying this prompt (persisted across reload). */
+  accepted?: boolean;
   /** Explicit daemon rejection or delivery failure message so the user can retry without losing text. */
   failedError?: string;
 }
@@ -2242,19 +2243,78 @@ const transcriptFetchedIds = ref<Set<string>>(new Set());
 const localPendingPrompts = reactive<Record<string, LocalPendingPrompt[]>>(
   loadPersistedLocalPending(settings.serverUrl)
 );
+let switchingPendingServer = false;
 watch(
-  () => ({
-    url: settings.serverUrl,
-    snapshot: Object.entries(localPendingPrompts).map(([k, v]) => [
+  () => settings.serverUrl,
+  (nextUrl, prevUrl) => {
+    if (nextUrl === prevUrl) return;
+    if (prevUrl) {
+      savePersistedLocalPending(prevUrl, localPendingPrompts);
+    }
+    switchingPendingServer = true;
+    try {
+      for (const k of Object.keys(localPendingPrompts)) {
+        delete localPendingPrompts[k];
+      }
+      const reloaded = loadPersistedLocalPending(nextUrl);
+      for (const [k, list] of Object.entries(reloaded)) {
+        localPendingPrompts[k] = list;
+      }
+    } finally {
+      switchingPendingServer = false;
+    }
+  },
+  { flush: 'sync' }
+);
+watch(
+  () =>
+    Object.entries(localPendingPrompts).map(([k, v]) => [
       k,
-      v.map((p) => `${p.id}:${p.commandId ?? ''}:${p.failedError ?? ''}`),
+      v.map(
+        (p) => `${p.id}:${p.commandId ?? ''}:${p.accepted ? '1' : '0'}:${p.failedError ?? ''}`
+      ),
     ]),
-  }),
   () => {
+    if (switchingPendingServer) return;
     savePersistedLocalPending(settings.serverUrl, localPendingPrompts);
   },
   { deep: true }
 );
+
+// Lightweight reactive clock ticked ONLY while `localPendingPrompts` is non-empty so age-based
+// settling/expiration and grace transitions in `feedItems` fire without waiting on unrelated state.
+const pendingClockNow = ref(Date.now());
+let pendingClockTimer: ReturnType<typeof setInterval> | null = null;
+const hasAnyLocalPendingPrompts = computed(() =>
+  Object.values(localPendingPrompts).some((list) => Array.isArray(list) && list.length > 0)
+);
+watch(
+  hasAnyLocalPendingPrompts,
+  (active) => {
+    if (active) {
+      pendingClockNow.value = Date.now();
+      if (!pendingClockTimer) {
+        pendingClockTimer = setInterval(() => {
+          pendingClockNow.value = Date.now();
+          const activeId = activeSession.value?.entityId;
+          if (activeId && localPendingPrompts[activeId]?.length) {
+            pruneLocalPendingForAgent(activeId, displayMessages.value);
+          }
+        }, 3_000);
+      }
+    } else if (pendingClockTimer) {
+      clearInterval(pendingClockTimer);
+      pendingClockTimer = null;
+    }
+  },
+  { immediate: true }
+);
+onUnmounted(() => {
+  if (pendingClockTimer) {
+    clearInterval(pendingClockTimer);
+    pendingClockTimer = null;
+  }
+});
 const activeGoalByAgent = reactive<Record<string, AgentGoalState | null>>({});
 const liveInteractivePrompts = reactive<Record<string, InteractivePromptInfo | null>>({});
 const dismissedInteractivePromptKey = ref<string | null>(null);
@@ -2382,58 +2442,15 @@ watch(
   { deep: true, immediate: true }
 );
 
-function normalizePromptText(s: string): string {
-  return stripAttachedImageLines(s)
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .join('\n');
-}
-
-function stripAttachedImageMarkersForMatch(text: string): string {
-  return text
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .filter((line) => {
-      const t = line.trim();
-      return !(t.startsWith('[Attached image:') && t.endsWith(']'));
-    })
-    .join('\n');
-}
-
-function isPendingPromptReflected(pendingText: string, transcriptUserText: string): boolean {
-  const norm = normalizePromptText(stripAttachedImageMarkersForMatch(pendingText));
-  const uNorm = normalizePromptText(stripAttachedImageMarkersForMatch(transcriptUserText));
-  if (!norm || !uNorm) return false;
-  if (uNorm === norm || uNorm.split('\n').includes(norm)) return true;
-  // For multi-paragraph / mega prompts, allow minor whitespace/wrapper differences between the
-  // optimistic bubble and the persisted JSONL entry so a single mega prompt never renders twice.
-  if (norm.length >= 120 && uNorm.length >= 120) {
-    const head = norm.slice(0, 100);
-    const tail = norm.slice(-60);
-    if (uNorm.includes(head) && uNorm.includes(tail)) return true;
-    const uHead = uNorm.slice(0, 100);
-    const uTail = uNorm.slice(-60);
-    if (norm.includes(uHead) && norm.includes(uTail)) return true;
-  }
-  return false;
+function normalizePromptText(s: string, extraImages?: readonly string[]): string {
+  return normalizeQueuedPromptText(s, extraImages);
 }
 
 /**
  * Drop the local copies of prompts that now exist somewhere durable.
  *
- * Age deliberately does not drop anything. It used to — any item older than 15s was swept
- * whether or not it had been reflected — which deleted the only copy of a message that never
- * landed, silently. An unacknowledged prompt is now kept and labelled instead; see
- * `pendingPromptLifecycle`.
- */
-/**
- * Whether the daemon acked the command that carried this prompt.
- *
- * `SyncEngine` splices an entry out of the outbox the moment the server acks it ok, and marks it
- * `failed` when the server rejects it. So "gone from the outbox" is acceptance, and anything still
- * sitting there — queued, in flight, ambiguously retrying, or failed — is not.
+ * Unaccepted/offline prompts are kept and labelled rather than silently dropped; accepted prompts
+ * settle once reflected, superseded by newer transcript turns, or expired past the hard ceiling.
  */
 function localPendingOutboxEntry(item: LocalPendingPrompt) {
   if (!item.commandId) return null;
@@ -2441,7 +2458,9 @@ function localPendingOutboxEntry(item: LocalPendingPrompt) {
 }
 
 function localPendingWasAccepted(item: LocalPendingPrompt): boolean {
-  if (!item.commandId || item.failedError) return false;
+  if (item.failedError) return false;
+  if (item.accepted) return true;
+  if (!item.commandId) return false;
   return app.isCommandAcked(item.commandId);
 }
 
@@ -2481,18 +2500,25 @@ function pruneLocalPendingForAgent(agentId: string, messages: TranscriptMessage[
     const tailUsers = echoCandidatesForPendingPrompt(messages, {
       afterServerTs: item.afterServerTs,
     });
+    const supersession = evaluateTranscriptSupersession(messages, {
+      sentAtMs: item.sentAt,
+      afterServerTs: item.afterServerTs,
+      baselineServerTs: item.baselineServerTs,
+    });
     return shouldKeepPendingPrompt(
       pendingPromptDisposition({
         // Identity first: the daemon says which message this command became, so the text match
         // below is only a fallback for prompts it could not attribute.
         reflected:
           transcriptHasCommand(messages, item.commandId) ||
-          tailUsers.some((u) => isPendingPromptReflected(item.text, u.text)),
+          tailUsers.some((u) => isPendingPromptReflected(item.text, u)),
         queued: isLocalPendingRepresentedInQueue(item.text, queuedNorms),
         ageMs: now - item.sentAt,
         accepted: localPendingWasAccepted(item),
         inOutbox: localPendingIsInOutbox(item),
         turnActive: agentTurnActive(agentId),
+        supersededByUser: supersession.supersededByUser,
+        supersededByAssistant: supersession.supersededByAssistant,
       })
     );
   });
@@ -2513,10 +2539,18 @@ function fingerprintTranscript(
   const tail = lastText.length > 64 ? lastText.slice(-64) : lastText;
   const toolLen = last.tool_calls?.length ?? 0;
   let queuedCount = 0;
+  let commandIdCount = 0;
+  const overlaySig: string[] = [];
   for (let i = 0; i < n; i++) {
-    if (messages[i].queued) queuedCount++;
+    const m = messages[i];
+    if (m.queued) queuedCount++;
+    if (m.command_id) commandIdCount++;
+    if (m.queued || m.id.startsWith('pending-ev-')) {
+      overlaySig.push(`${i}:${m.id}:${m.queued ? 1 : 0}:${(m.text ?? '').length}`);
+    }
   }
-  return `${source ?? 'none'}:${n}:q${queuedCount}:${first.id}:${last.id}:${lastText.length}:${toolLen}:${tail}`;
+  const overlayPart = overlaySig.length > 0 ? `:ov[${overlaySig.join(',')}]` : '';
+  return `${source ?? 'none'}:${n}:q${queuedCount}:c${commandIdCount}${overlayPart}:${first.id}:${last.id}:${lastText.length}:${toolLen}:${tail}`;
 }
 
 function extractLastBlockPreview(
@@ -3656,6 +3690,12 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       if (e.command.action.type !== 'prompt_agent' || e.command.action.agent_id !== curEntityId) {
         continue;
       }
+      const stranded = isOutboxEntryStranded(e, settings.serverUrl, app.managedInfras);
+      // Single-home invariant: non-stranded failed `prompt_agent` entries live exclusively in
+      // the chat feed (with Retry/Dismiss), never duplicated in the Queue Tray.
+      if (e.status === 'failed' && !stranded) {
+        continue;
+      }
       const pText = e.command.action.request.prompt;
       const norm = normalizePromptText(pText);
       if (!norm || curLocalNorms.has(norm)) continue;
@@ -3667,7 +3707,7 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           isDisconnected: isDisconnectedForTray,
           isSyncing: isSyncingForTray,
           nowMs: nowTrayMs,
-          isStranded: isOutboxEntryStranded(e, settings.serverUrl, app.managedInfras),
+          isStranded: stranded,
         })
       ) {
         visibleTrayOfflinePrompts.push({ prompt: pText });
@@ -3692,10 +3732,15 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
   const clientOfflineNow =
     isClientOffline() || app.syncState === 'offline' || app.syncState === 'reconnecting';
   if (localList.length > 0) {
-    const nowMs = Date.now();
+    const nowMs = pendingClockNow.value;
     for (const lp of localList) {
       const tailUsers = echoCandidatesForPendingPrompt(displayMessages.value, {
         afterServerTs: lp.afterServerTs,
+      });
+      const supersession = evaluateTranscriptSupersession(displayMessages.value, {
+        sentAtMs: lp.sentAt,
+        afterServerTs: lp.afterServerTs,
+        baselineServerTs: lp.baselineServerTs,
       });
       const outboxEntry = localPendingOutboxEntry(lp);
       const effectiveError =
@@ -3704,12 +3749,14 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       const disposition = pendingPromptDisposition({
         reflected:
           transcriptHasCommand(displayMessages.value, lp.commandId) ||
-          tailUsers.some((u) => isPendingPromptReflected(lp.text, u.text)),
+          tailUsers.some((u) => isPendingPromptReflected(lp.text, u)),
         queued: !effectiveError && isLocalPendingRepresentedInQueue(lp.text, activeQueueNorms),
         ageMs: nowMs - lp.sentAt,
         accepted,
         inOutbox: localPendingIsInOutbox(lp),
         turnActive: entityId ? agentTurnActive(entityId) : false,
+        supersededByUser: supersession.supersededByUser,
+        supersededByAssistant: supersession.supersededByAssistant,
       });
       const stage = resolveBubbleDeliveryStage({
         disposition,
@@ -3763,6 +3810,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
         queuedAt: e.command.queued_at,
         status: e.status,
         lastError: e.lastError,
+        serverOrigin: e.serverOrigin,
+        stranded: isOutboxEntryStranded(e, settings.serverUrl, app.managedInfras),
       }));
     const orphaned = findOrphanedOutboxPrompts({
       entityId,
@@ -3770,6 +3819,8 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
       localPending: localList,
       queueTrayNorms: activeQueueNorms,
       transcriptMessages: displayMessages.value,
+      activeServerUrl: settings.serverUrl,
+      knownInfras: app.managedInfras,
     });
     for (const entry of orphaned) {
       const stage = resolveBubbleDeliveryStage({
@@ -8192,6 +8243,17 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
   const offlineOutboxItems: UnifiedQueuedPrompt[] = [];
   for (const entry of app.outbox) {
     const stranded = isOutboxEntryStranded(entry, settings.serverUrl, app.managedInfras);
+    // Single-home invariant: non-stranded failed `prompt_agent` outbox entries surface with
+    // Retry/Dismiss exclusively in the chat feed (`feedItems`), never duplicated in the Queue Tray.
+    if (
+      entry.status === 'failed' &&
+      !stranded &&
+      entry.command.action.type === 'prompt_agent' &&
+      entityId &&
+      entry.command.action.agent_id === entityId
+    ) {
+      continue;
+    }
     if (
       !shouldShowOutboxEntryInQueueTray({
         status: entry.status,
@@ -8267,7 +8329,8 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
         // so the message never appears in both Queued (N) and the chat stream simultaneously.
         app.setAgentQueue(
           entityId,
-          previousQueue.filter((q) => q.id !== item.id)
+          previousQueue.filter((q) => q.id !== item.id),
+          { replaceOptimistic: true }
         );
         if (!localPendingPrompts[entityId]) {
           localPendingPrompts[entityId] = [];
@@ -8278,6 +8341,8 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
           createdAt: new Date().toISOString(),
           sentAt: Date.now(),
           afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
+          baselineServerTs: newestTranscriptMessageTimestamp(displayMessages.value),
+          commandId: item.command_id,
         });
         scrollChatToBottom(true);
 
@@ -8293,13 +8358,56 @@ async function quickSendQueuedPrompt(item: UnifiedQueuedPrompt) {
           if (matchingQueuedOutbox) {
             await app.cancelQueuedCommand(matchingQueuedOutbox.command.command_id);
           }
-          await app.promptAgent(entityId, {
+          const promptRes = await app.promptAgent(entityId, {
             prompt: item.prompt,
             source: 'workspace',
             metadata: { immediate: 'true' },
           });
+          const cmdId = promptRes?.command?.command_id;
+          const carried = localPendingPrompts[entityId]?.find((lp) => lp.id === localId);
+          if (carried && cmdId) {
+            carried.commandId = cmdId;
+          }
+          if (cmdId) {
+            void app.waitForCommandAck(cmdId).then((ack) => {
+              if (ack?.ok) {
+                app.recordAckedCommandId(cmdId);
+                const lp = localPendingPrompts[entityId]?.find((x) => x.id === localId);
+                if (lp) lp.accepted = true;
+              }
+              const outcome = interpretPromptAck<QueuedPromptItem>(ack);
+              if (outcome.rejected) {
+                const lp = localPendingPrompts[entityId]?.find((x) => x.id === localId);
+                if (lp) lp.failedError = outcome.error || 'Prompt rejected by daemon';
+              } else if (ack?.ok && !outcome.queued && isLocalSlashCommand(item.prompt)) {
+                if (localPendingPrompts[entityId]) {
+                  localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+                    (lp) => lp.id !== localId
+                  );
+                }
+              }
+              void fetchLiveTranscript(entityId, false);
+            });
+          }
         } else {
-          await app.sendQueuedPromptNow(entityId, item.id);
+          const res = await app.sendQueuedPromptNow(entityId, item.id);
+          const resolvedCmdId =
+            (res as { command_id?: string } | null | undefined)?.command_id ||
+            item.command_id ||
+            item.id;
+          const carried = localPendingPrompts[entityId]?.find((lp) => lp.id === localId);
+          if (carried) {
+            carried.commandId = resolvedCmdId;
+            carried.accepted = true;
+          }
+          if (resolvedCmdId) {
+            app.recordAckedCommandId(resolvedCmdId);
+          }
+          if (isLocalSlashCommand(item.prompt) && localPendingPrompts[entityId]) {
+            localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+              (lp) => lp.id !== localId
+            );
+          }
         }
         void fetchLiveTranscript(entityId, false);
         setTimeout(() => {
@@ -8377,7 +8485,8 @@ async function saveEditQueuedPrompt(item: UnifiedQueuedPrompt) {
         entityId,
         (app.agentQueues[entityId] ?? []).map((q) =>
           q.id === item.id ? { ...q, prompt: nextPrompt } : q
-        )
+        ),
+        { replaceOptimistic: true }
       );
       cancelEditQueuedPrompt();
       return;
@@ -8442,7 +8551,8 @@ async function removeQueuedPrompt(item: UnifiedQueuedPrompt) {
     if (item.id.startsWith('opt-q-')) {
       app.setAgentQueue(
         entityId,
-        (app.agentQueues[entityId] ?? []).filter((q) => q.id !== item.id)
+        (app.agentQueues[entityId] ?? []).filter((q) => q.id !== item.id),
+        { replaceOptimistic: true }
       );
     } else {
       await app.deleteQueuedPrompt(entityId, item.id);
@@ -8641,6 +8751,7 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
         createdAt: item.createdAt,
         sentAt: Date.now(),
         afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
+        baselineServerTs: newestTranscriptMessageTimestamp(displayMessages.value),
       });
       scrollChatToBottom(true);
     }
@@ -8652,12 +8763,23 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
         source: 'workspace',
         metadata: item.immediate ? { immediate: 'true' } : undefined,
       });
+      const cmdId = promptRes?.command?.command_id;
+      if (localId && cmdId) {
+        const carried = localPendingPrompts[entityId]?.find((lp) => lp.id === localId);
+        if (carried) {
+          carried.commandId = cmdId;
+        }
+      }
       // The outbox resolves before the round trip, so the server's actual answer has to be waited
       // for. Read off the ack rather than the entry: `OutboxEntry` has no `result`, and the cast
       // that used to pretend otherwise meant this branch never ran.
       const ack = await app.waitForCommandAck(promptRes.command.command_id);
       if (ack?.ok) {
         app.recordAckedCommandId(promptRes.command.command_id);
+        if (localId) {
+          const carried = localPendingPrompts[entityId]?.find((lp) => lp.id === localId);
+          if (carried) carried.accepted = true;
+        }
       }
       const outcome = interpretPromptAck<QueuedPromptItem>(ack);
       if (outcome.queued) {
@@ -8668,6 +8790,12 @@ async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnP
         }
         if (outcome.items) {
           app.setAgentQueue(entityId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+        }
+      } else if (ack?.ok && isLocalSlashCommand(text)) {
+        if (localId && localPendingPrompts[entityId]) {
+          localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+            (lp) => lp.id !== localId
+          );
         }
       }
     } catch (err) {
@@ -8820,6 +8948,9 @@ async function sendPrompt(immediate = false) {
       const currentQueue = app.agentQueues[targetId] ?? [];
       const normText = normalizePromptText(text);
       const nowMs = Date.now();
+      const optQueueId = `opt-q-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+      const sendAfterServerTs = newestDeliveredUserTimestamp(displayMessages.value);
+      const sendBaselineServerTs = newestTranscriptMessageTimestamp(displayMessages.value);
       const alreadyQueuedRecently = currentQueue.some(
         (q) =>
           normalizePromptText(q.prompt) === normText &&
@@ -8829,7 +8960,7 @@ async function sendPrompt(immediate = false) {
         app.setAgentQueue(targetId, [
           ...currentQueue,
           {
-            id: `opt-q-${nowMs}-${Math.random().toString(36).slice(2, 6)}`,
+            id: optQueueId,
             agent_id: targetId,
             prompt: text,
             source: 'workspace',
@@ -8838,7 +8969,76 @@ async function sendPrompt(immediate = false) {
           },
         ]);
       }
-      await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
+      const promptRes = await app.promptAgent(targetId, { prompt: text, source: 'workspace' });
+      const cmdId = promptRes?.command?.command_id;
+      if (cmdId && !alreadyQueuedRecently) {
+        const curQ = app.agentQueues[targetId] ?? [];
+        if (curQ.some((q) => q.id === optQueueId)) {
+          app.setAgentQueue(
+            targetId,
+            curQ.map((q) => (q.id === optQueueId ? { ...q, command_id: cmdId } : q)),
+            { replaceOptimistic: true }
+          );
+        }
+      }
+      if (cmdId) {
+        void app.waitForCommandAck(cmdId).then((ack) => {
+          if (ack?.ok) {
+            app.recordAckedCommandId(cmdId);
+          }
+          const outcome = interpretPromptAck<QueuedPromptItem>(ack);
+          if (outcome.rejected) {
+            app.setAgentQueue(
+              targetId,
+              (app.agentQueues[targetId] ?? []).filter((q) => q.id !== optQueueId),
+              { replaceOptimistic: true }
+            );
+            if (!localPendingPrompts[targetId]) localPendingPrompts[targetId] = [];
+            localPendingPrompts[targetId].push({
+              id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              text,
+              createdAt: new Date(nowMs).toISOString(),
+              sentAt: nowMs,
+              afterServerTs: sendAfterServerTs,
+              baselineServerTs: sendBaselineServerTs,
+              commandId: cmdId,
+              failedError: outcome.error || 'Prompt rejected by daemon',
+            });
+            app.addToast('danger', 'Prompt rejected', outcome.error ?? undefined);
+          } else if (outcome.queued) {
+            if (outcome.items) {
+              app.setAgentQueue(targetId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+            }
+          } else if (ack?.ok && !outcome.unknown) {
+            // Race: agent went idle right before dispatch so server delivered immediately (`queued: false`).
+            // Promote from the optimistic Queue Tray into `localPendingPrompts` so the prompt stays
+            // visible until the transcript poll reflects it.
+            app.setAgentQueue(
+              targetId,
+              outcome.items ?? (app.agentQueues[targetId] ?? []).filter((q) => q.id !== optQueueId),
+              { serverSeq: ack?.event_seq ?? undefined, replaceOptimistic: true }
+            );
+            if (!isLocalSlashCommand(text)) {
+              const existingLocal = localPendingPrompts[targetId] ?? [];
+              if (!existingLocal.some((lp) => lp.commandId === cmdId)) {
+                if (!localPendingPrompts[targetId]) localPendingPrompts[targetId] = [];
+                localPendingPrompts[targetId].push({
+                  id: `local-q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  text,
+                  createdAt: new Date(nowMs).toISOString(),
+                  sentAt: nowMs,
+                  afterServerTs: sendAfterServerTs,
+                  baselineServerTs: sendBaselineServerTs,
+                  commandId: cmdId,
+                  accepted: true,
+                });
+                scrollChatToBottom(true);
+              }
+            }
+          }
+          void fetchLiveTranscript(targetId, false);
+        });
+      }
       // Let `/api/v1/sync` ack + SSE `agent.queue_updated` update the queue cleanly instead of
       // racing an immediate `GET /transcript` before the command has even reached the server.
       setTimeout(() => {
@@ -8857,6 +9057,7 @@ async function sendPrompt(immediate = false) {
         createdAt: new Date().toISOString(),
         sentAt: Date.now(),
         afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
+        baselineServerTs: newestTranscriptMessageTimestamp(displayMessages.value),
       });
       scrollChatToBottom(true);
 
@@ -8879,6 +9080,10 @@ async function sendPrompt(immediate = false) {
       void app.waitForCommandAck(promptRes.command.command_id).then((ack) => {
         if (ack?.ok) {
           app.recordAckedCommandId(promptRes.command.command_id);
+          const item = localPendingPrompts[targetId]?.find((lp) => lp.id === localId);
+          if (item) {
+            item.accepted = true;
+          }
         }
         const outcome = interpretPromptAck<QueuedPromptItem>(ack);
         if (outcome.rejected) {
@@ -8896,6 +9101,14 @@ async function sendPrompt(immediate = false) {
           }
           if (outcome.items) {
             app.setAgentQueue(targetId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+          }
+        } else if (ack?.ok && isLocalSlashCommand(text)) {
+          // Local slash commands (`/goal`, `/compact`, `/clear`, `/model`, `/status`, `/help`)
+          // execute immediately on server ack and do not produce a user echo in the transcript.
+          if (localPendingPrompts[targetId]) {
+            localPendingPrompts[targetId] = localPendingPrompts[targetId].filter(
+              (lp) => lp.id !== localId
+            );
           }
         }
         if (isGoalCmd) {
@@ -8920,7 +9133,8 @@ async function sendPrompt(immediate = false) {
 async function handleResendPendingBubble(item: CorrelatedTurnItem) {
   const entityId = activeSession.value?.entityId;
   if (!entityId) return;
-  const cmdId = item.pendingCommandId;
+  const { baseId, outboxCommandId } = normalizePendingBubbleId(item.id);
+  const cmdId = item.pendingCommandId || outboxCommandId || undefined;
   const failedOutbox = cmdId
     ? app.outbox.find((e) => e.command.command_id === cmdId && e.status === 'failed')
     : null;
@@ -8928,7 +9142,7 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
   // Clear the previous failed/unconfirmed local bubble before resending so it never duplicates.
   if (localPendingPrompts[entityId]) {
     localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
-      (lp) => lp.id !== item.id && (!cmdId || lp.commandId !== cmdId)
+      (lp) => lp.id !== baseId && lp.id !== item.id && (!cmdId || lp.commandId !== cmdId)
     );
   }
 
@@ -8947,6 +9161,7 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
     createdAt: new Date().toISOString(),
     sentAt: Date.now(),
     afterServerTs: newestDeliveredUserTimestamp(displayMessages.value),
+    baselineServerTs: newestTranscriptMessageTimestamp(displayMessages.value),
   });
   scrollChatToBottom(true);
 
@@ -8962,6 +9177,8 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
   void app.waitForCommandAck(promptRes.command.command_id).then((ack) => {
     if (ack?.ok) {
       app.recordAckedCommandId(promptRes.command.command_id);
+      const lp = localPendingPrompts[entityId]?.find((x) => x.id === localId);
+      if (lp) lp.accepted = true;
     }
     const outcome = interpretPromptAck<QueuedPromptItem>(ack);
     if (outcome.rejected) {
@@ -8976,6 +9193,10 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
       if (outcome.items) {
         app.setAgentQueue(entityId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
       }
+    } else if (ack?.ok && isLocalSlashCommand(item.text) && localPendingPrompts[entityId]) {
+      localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
+        (lp) => lp.id !== localId
+      );
     }
     void fetchLiveTranscript(entityId, false);
   });
@@ -8983,16 +9204,17 @@ async function handleResendPendingBubble(item: CorrelatedTurnItem) {
 
 async function handleDismissPendingBubble(item: CorrelatedTurnItem) {
   const entityId = activeSession.value?.entityId;
-  const cmdId = item.pendingCommandId;
+  const { baseId, outboxCommandId } = normalizePendingBubbleId(item.id);
+  const cmdId = item.pendingCommandId || outboxCommandId || undefined;
   if (entityId && localPendingPrompts[entityId]) {
     localPendingPrompts[entityId] = localPendingPrompts[entityId].filter(
-      (lp) => lp.id !== item.id && (!cmdId || lp.commandId !== cmdId)
+      (lp) => lp.id !== baseId && lp.id !== item.id && (!cmdId || lp.commandId !== cmdId)
     );
   }
   if (cmdId) {
     const outboxEntry = app.outbox.find((e) => e.command.command_id === cmdId);
-    if (outboxEntry?.status === 'failed') {
-      await app.dismissFailedCommand(cmdId);
+    if (outboxEntry) {
+      await app.discardOutboxCommand(cmdId);
     }
   }
 }

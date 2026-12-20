@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {
   buildChatFeedQueueNorms,
   findOrphanedOutboxPrompts,
+  loadPersistedLocalPending,
+  normalizePendingBubbleId,
   resolveBubbleDeliveryStage,
+  savePersistedLocalPending,
 } from '../src/utils/messageDelivery.ts';
 import { pendingPromptDisposition } from '../src/utils/pendingPromptLifecycle.ts';
 import { isLocalPendingRepresentedInQueue } from '../src/utils/chatQueueDedup.ts';
@@ -209,4 +212,111 @@ test('orphaned outbox prompts after reload or failure are recovered without dupl
     recovered.map((r) => r.commandId),
     ['cmd-reloaded', 'cmd-failed']
   );
+});
+
+test('findOrphanedOutboxPrompts recognizes unstamped text echoes and filters out stranded entries', () => {
+  const recovered = findOrphanedOutboxPrompts({
+    entityId: 'ag-1',
+    activeServerUrl: 'http://192.168.1.10:8420',
+    outboxPrompts: [
+      // Echoed in transcript WITHOUT command_id -> text-echo fallback suppresses orphan!
+      {
+        commandId: 'cmd-echoed-by-text',
+        agentId: 'ag-1',
+        prompt: 'Check auth.ts\nFix token expiry',
+        queuedAt: '2026-12-16T00:00:10Z',
+        status: 'ambiguous_retry',
+        serverOrigin: 'http://192.168.1.10:8420',
+      },
+      // Stranded against a different server origin -> filtered out of feed!
+      {
+        commandId: 'cmd-stranded-origin',
+        agentId: 'ag-1',
+        prompt: 'sent to another machine',
+        queuedAt: '2026-12-16T00:00:11Z',
+        status: 'queued',
+        serverOrigin: 'http://10.0.0.99:8420',
+      },
+      // Precomputed stranded flag -> filtered out!
+      {
+        commandId: 'cmd-stranded-flag',
+        agentId: 'ag-1',
+        prompt: 'precomputed stranded',
+        queuedAt: '2026-12-16T00:00:12Z',
+        status: 'failed',
+        stranded: true,
+      },
+      // Genuine un-echoed entry for active server -> recovered!
+      {
+        commandId: 'cmd-real-orphan',
+        agentId: 'ag-1',
+        prompt: 'still waiting for delivery',
+        queuedAt: '2026-12-16T00:00:13Z',
+        status: 'ambiguous_retry',
+        serverOrigin: 'http://192.168.1.10:8420',
+      },
+    ],
+    localPending: [],
+    queueTrayNorms: new Set(),
+    transcriptMessages: [
+      {
+        id: 'u-1',
+        role: 'user',
+        text: 'Check auth.ts Fix token expiry',
+        created_at: '2026-12-16T00:00:05Z', // within 30s clock-skew slack
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    recovered.map((r) => r.commandId),
+    ['cmd-real-orphan']
+  );
+});
+
+test('PersistedPendingPrompt roundtrips accepted flag and isolates per serverUrl', () => {
+  const store = new Map<string, string>();
+  const origSessionStorage = (globalThis as { sessionStorage?: unknown }).sessionStorage;
+  (globalThis as { sessionStorage?: unknown }).sessionStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+    removeItem: (k: string) => store.delete(k),
+  };
+  try {
+    savePersistedLocalPending('http://server-a:8420', {
+      'ag-1': [
+        {
+          id: 'local-1',
+          text: 'hello',
+          createdAt: '2026-12-20T00:00:00Z',
+          sentAt: Date.now(),
+          afterServerTs: null,
+          commandId: 'cmd-1',
+          accepted: true,
+        },
+      ],
+    });
+    const loadedA = loadPersistedLocalPending('http://server-a:8420');
+    const loadedB = loadPersistedLocalPending('http://server-b:8420');
+    assert.equal(loadedA['ag-1']?.[0]?.accepted, true);
+    assert.equal(loadedA['ag-1']?.[0]?.commandId, 'cmd-1');
+    assert.deepEqual(loadedB, {});
+  } finally {
+    (globalThis as { sessionStorage?: unknown }).sessionStorage = origSessionStorage;
+  }
+});
+
+test('normalizePendingBubbleId strips #seg-N suffix and extracts outbox commandId', () => {
+  assert.deepEqual(normalizePendingBubbleId('local-q-123#seg-2'), {
+    baseId: 'local-q-123',
+    outboxCommandId: null,
+  });
+  assert.deepEqual(normalizePendingBubbleId('outbox-bubble:cmd-99#seg-1'), {
+    baseId: 'outbox-bubble:cmd-99',
+    outboxCommandId: 'cmd-99',
+  });
+  assert.deepEqual(normalizePendingBubbleId('outbox-bubble:cmd-42'), {
+    baseId: 'outbox-bubble:cmd-42',
+    outboxCommandId: 'cmd-42',
+  });
 });
