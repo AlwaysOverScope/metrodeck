@@ -2527,6 +2527,31 @@ pub(crate) fn managed_infra_materially_changed(
     managed_infra_material_fingerprint(prev) != managed_infra_material_fingerprint(next)
 }
 
+fn extract_probed_version(info: &Value) -> Option<String> {
+    let raw = info
+        .get("version")
+        .or_else(|| info.get("new_version"))
+        .or_else(|| info.get("current_version"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    let stripped = raw.trim_start_matches('v').trim();
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn sync_explicit_self_version(explicit_self: &mut ManagedInfraSpec) -> bool {
+    let current = env!("CARGO_PKG_VERSION");
+    if explicit_self.version.as_deref() != Some(current) {
+        explicit_self.version = Some(current.to_string());
+        true
+    } else {
+        false
+    }
+}
+
 /// Keep both the local-only `"local-pc"` alias AND this machine's unique shareable peer record
 /// (`host-<machine_id>`) up to date in SQLite so other same-account machines automatically see this
 /// computer in Direct Machines and auto-elect it for realtime collaboration.
@@ -2562,11 +2587,13 @@ pub fn upsert_local_hosted_infra_records(
                 &shareable_endpoints,
                 cfg.public_url.as_deref(),
             ) {
-                if merge_explicit_self_daemon_endpoints(
+                let eps_changed = merge_explicit_self_daemon_endpoints(
                     &mut explicit_self,
                     &shareable_endpoints,
                     &shareable_primary,
-                ) {
+                );
+                let ver_changed = sync_explicit_self_version(&mut explicit_self);
+                if eps_changed || ver_changed {
                     explicit_self.updated_at = Utc::now();
                     let _ = state.store.upsert_managed_infra(explicit_self);
                     crate::storage_sync::mark_storage_dirty("explicit_self_daemon_endpoints");
@@ -2638,11 +2665,13 @@ pub fn upsert_local_hosted_infra_records(
             cfg.public_url.as_deref(),
         ) {
             let _ = delete_and_tombstone_managed_infra(state, &machine_id);
-            if merge_explicit_self_daemon_endpoints(
+            let eps_changed = merge_explicit_self_daemon_endpoints(
                 &mut explicit_self,
                 &shareable_endpoints,
                 &shareable_primary,
-            ) {
+            );
+            let ver_changed = sync_explicit_self_version(&mut explicit_self);
+            if eps_changed || ver_changed {
                 explicit_self.updated_at = now;
                 let _ = state.store.upsert_managed_infra(explicit_self);
                 crate::storage_sync::mark_storage_dirty("explicit_self_daemon_endpoints");
@@ -3825,10 +3854,7 @@ pub async fn api_connect_infra(
                 .get("drivers")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_else(|| vec!["local".into()]);
-            let version = info
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(String::from);
+            let version = extract_probed_version(&info);
             let raw_eps: Vec<InfraEndpointCandidate> = info
                 .get("endpoints")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -4160,8 +4186,8 @@ pub async fn api_probe_infra(
         Ok((_active_ep, info)) => {
             spec.health = HealthState::Healthy;
             spec.last_seen_at = Some(now);
-            if let Some(v) = info.get("version").and_then(|x| x.as_str()) {
-                spec.version = Some(v.to_string());
+            if let Some(v) = extract_probed_version(&info) {
+                spec.version = Some(v);
             }
             if let Some(upd_state) = info
                 .get("update_state")
@@ -5008,28 +5034,47 @@ async fn mark_infra_health_if_changed(
     infra: &ManagedInfraSpec,
     next_health: HealthState,
 ) {
-    if infra.health == next_health {
+    mark_infra_health_and_version_if_changed(state, infra, next_health, None).await;
+}
+
+async fn mark_infra_health_and_version_if_changed(
+    state: &AppState,
+    infra: &ManagedInfraSpec,
+    next_health: HealthState,
+    probed_version: Option<String>,
+) {
+    let health_changed = infra.health != next_health;
+    let version_changed = probed_version
+        .as_deref()
+        .is_some_and(|v| infra.version.as_deref() != Some(v));
+    if !health_changed && !version_changed {
         return;
     }
     let mut updated = infra.clone();
     updated.health = next_health;
+    if let Some(v) = probed_version {
+        updated.version = Some(v);
+    }
     if next_health == HealthState::Healthy {
         updated.last_seen_at = Some(Utc::now());
     }
+    updated.updated_at = Utc::now();
     // Only update if the Infra still exists — NEVER resurrect an Infra deleted during the probe!
     if let Ok(Some((saved, _))) = state.store.update_managed_infra_if_exists(updated) {
-        let _ = state.store.append_event(
-            "infra.health_changed",
-            Some(saved.id.clone()),
-            None,
-            json!({
-                "infra_id": saved.id,
-                "name": saved.name,
-                "health": saved.health,
-            }),
-        );
-        if next_health == HealthState::Healthy {
-            let _ = crate::engine::drain_prompts_waiting_for_infra(state, &saved.id).await;
+        if health_changed {
+            let _ = state.store.append_event(
+                "infra.health_changed",
+                Some(saved.id.clone()),
+                None,
+                json!({
+                    "infra_id": saved.id,
+                    "name": saved.name,
+                    "health": saved.health,
+                }),
+            );
+            if next_health == HealthState::Healthy {
+                let _ = crate::engine::drain_prompts_waiting_for_infra(state, &saved.id).await;
+            }
         }
     }
 }
@@ -5041,15 +5086,18 @@ pub async fn verify_infra_online_fast(state: &AppState, infra: &ManagedInfraSpec
     }
     // `/infra/v1/info` is public discovery — probing without a bearer token avoids spurious
     // plaintext-LAN OIDC warnings while still selecting the preferred secure endpoint.
-    let ok = probe_remote_infra_endpoints(infra, None, std::time::Duration::from_secs(4))
+    let probed_info = probe_remote_infra_endpoints(infra, None, std::time::Duration::from_secs(4))
         .await
-        .is_ok();
+        .ok()
+        .map(|(_, info)| info);
+    let ok = probed_info.is_some();
     let next_health = if ok {
         HealthState::Healthy
     } else {
         HealthState::Offline
     };
-    mark_infra_health_if_changed(state, infra, next_health).await;
+    let probed_version = probed_info.as_ref().and_then(extract_probed_version);
+    mark_infra_health_and_version_if_changed(state, infra, next_health, probed_version).await;
     ok
 }
 
@@ -5162,8 +5210,12 @@ async fn sample_local_and_remote_telemetry_once(state: &AppState) {
         .collect();
 
     let mut set = tokio::task::JoinSet::new();
-    for infra in infras {
+    for mut infra in infras {
         if is_self_machine_infra(state, &infra) {
+            if sync_explicit_self_version(&mut infra) {
+                infra.updated_at = Utc::now();
+                let _ = state.store.update_managed_infra_if_exists(infra);
+            }
             continue;
         }
         let st = state.clone();
@@ -5202,7 +5254,7 @@ pub fn spawn_infra_health_watcher(state: AppState) {
             // Re-reconcile peer listener & hosted machine endpoints on network/Tailscale changes
             state.peer_listener.reconcile(&state);
             let local_cfg = get_local_infra_config(&state);
-            if local_cfg.enabled {
+            if local_cfg.enabled || !is_loopback_bind_addr_str(&state.config.bind_addr) {
                 let _ = upsert_local_hosted_infra_records(&state, &local_cfg);
             }
             sample_local_and_remote_telemetry_once(&state).await;
@@ -8266,6 +8318,17 @@ pub async fn api_trigger_infra_update(
             set_infra_update_metadata(&state, &id, None);
         }
     }
+    if let Ok(Json(ref val)) = outcome {
+        if let Some(live_ver) = val.get("result").and_then(extract_probed_version) {
+            if let Ok(mut current_spec) = state.store.get_managed_infra(&id) {
+                if current_spec.version.as_deref() != Some(live_ver.as_str()) {
+                    current_spec.version = Some(live_ver);
+                    current_spec.updated_at = Utc::now();
+                    let _ = state.store.update_managed_infra_if_exists(current_spec);
+                }
+            }
+        }
+    }
     outcome
 }
 
@@ -9135,6 +9198,9 @@ pub async fn api_setup_infra_tailscale(
                 infra.endpoints.push(ep);
             }
         }
+        if let Some(v) = extract_probed_version(&info) {
+            infra.version = Some(v);
+        }
         infra.health = HealthState::Healthy;
         infra.last_seen_at = Some(Utc::now());
     }
@@ -9871,6 +9937,9 @@ pub async fn api_setup_infra_netbird(
             if !infra.endpoints.iter().any(|e| e.url == ep.url) {
                 infra.endpoints.push(ep);
             }
+        }
+        if let Some(v) = extract_probed_version(&info) {
+            infra.version = Some(v);
         }
         infra.health = HealthState::Healthy;
         infra.last_seen_at = Some(Utc::now());
@@ -11101,6 +11170,126 @@ Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
             &shareable,
             "http://labhost.tailabc123.ts.net:8420",
         ));
+
+        // Explicit self record version is also kept in sync with the running daemon binary.
+        homelab.version = Some("0.1.0".into());
+        assert!(sync_explicit_self_version(&mut homelab));
+        assert_eq!(homelab.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert!(!sync_explicit_self_version(&mut homelab));
+    }
+
+    #[tokio::test]
+    async fn verify_infra_online_fast_refreshes_stale_remote_version_while_healthy() {
+        use axum::{routing::get, Json as AxumJson, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+
+        let mock_app = Router::new().route(
+            "/infra/v1/info",
+            get(|| async {
+                AxumJson(json!({
+                    "ok": true,
+                    "version": "v0.2.33",
+                    "drivers": ["local", "tmux"],
+                }))
+            }),
+        );
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("mdt-ver-sync-{}", uuid::Uuid::new_v4()));
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.workspaces_dir = tmp.join("ws");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let now = Utc::now();
+        let spec = ManagedInfraSpec {
+            id: "infra-remote-homelab".into(),
+            name: "Homelab".into(),
+            mode: ManagedInfraMode::HostNode,
+            endpoint: url.clone(),
+            endpoints: vec![InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: url.clone(),
+                priority: 10,
+            }],
+            connectivity: InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: Default::default(),
+            drivers: vec!["local".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.1.0".into()),
+            last_seen_at: Some(now - chrono::Duration::hours(2)),
+            setup_state: Some(InfraSetupState::Ready),
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now - chrono::Duration::days(10),
+            updated_at: now - chrono::Duration::hours(2),
+        };
+        let (saved_initial, _) = state.store.upsert_managed_infra(spec).unwrap();
+        let seq_before = state.store.latest_seq().unwrap_or(0);
+
+        // Remote host is already Healthy, so health does not change — version MUST still update!
+        assert!(verify_infra_online_fast(&state, &saved_initial).await);
+
+        let updated = state.store.get_managed_infra("infra-remote-homelab").unwrap();
+        assert_eq!(updated.version.as_deref(), Some("0.2.33"));
+        assert_eq!(updated.health, HealthState::Healthy);
+
+        // No spurious `infra.health_changed` event should have been emitted.
+        let (events, _, _) = state.store.list_events_after(seq_before, 50).unwrap();
+        assert!(
+            !events.iter().any(|e| e.event_type == "infra.health_changed"),
+            "unexpected health_changed event when only version updated"
+        );
+
+        // Cloud sync with a stale 0.1.0 bundle (older last_seen_at) must NOT overwrite live 0.2.33,
+        // while a fresher cloud bundle with 0.2.34 MUST propagate.
+        let mut stale_remote = updated.clone();
+        stale_remote.version = Some("0.1.0".into());
+        stale_remote.last_seen_at = Some(now - chrono::Duration::hours(1));
+        stale_remote.updated_at = Utc::now() + chrono::Duration::seconds(5);
+        stale_remote.tags.push("stale-tag".into());
+        let _ = crate::storage_sync::merge_cloud_peer_state(
+            &state,
+            vec![stale_remote],
+            vec![],
+            Default::default(),
+        );
+        let after_stale = state.store.get_managed_infra("infra-remote-homelab").unwrap();
+        assert_eq!(after_stale.version.as_deref(), Some("0.2.33"));
+
+        let mut newer_remote = after_stale.clone();
+        newer_remote.version = Some("0.2.34".into());
+        newer_remote.last_seen_at = Some(Utc::now() + chrono::Duration::seconds(20));
+        newer_remote.updated_at = Utc::now() + chrono::Duration::seconds(20);
+        let (merged_count, _) = crate::storage_sync::merge_cloud_peer_state(
+            &state,
+            vec![newer_remote],
+            vec![],
+            Default::default(),
+        );
+        assert_eq!(merged_count, 1);
+        let after_newer = state.store.get_managed_infra("infra-remote-homelab").unwrap();
+        assert_eq!(after_newer.version.as_deref(), Some("0.2.34"));
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
