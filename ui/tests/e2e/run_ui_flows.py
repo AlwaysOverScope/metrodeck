@@ -3938,12 +3938,13 @@ def main() -> int:
     daemon_port = pick_free_port()
     daemon_url = f"http://127.0.0.1:{daemon_port}"
     daemon_log_path = tmp_dir / "daemon.log"
+    e2e_tmux_socket = f"mdt-ui-e2e-{os.getpid()}"
 
     httpd, ui_port = start_static_server(ui_dist, exclude_port=daemon_port)
     ui_url = f"http://127.0.0.1:{ui_port}"
     print(f"==> Serving {ui_dist} on {ui_url}")
 
-    print(f"==> Starting isolated metrodeck-daemon ({daemon_bin}) on {daemon_url}")
+    print(f"==> Starting isolated metrodeck-daemon ({daemon_bin}) on {daemon_url} (tmux socket {e2e_tmux_socket})")
     daemon_log = open(daemon_log_path, "wb")
     daemon_proc = subprocess.Popen(
         [
@@ -3957,7 +3958,11 @@ def main() -> int:
             "--workspaces-dir",
             str(tmp_dir / "workspaces"),
         ],
-        env={**os.environ, "METRODECK_ALLOWED_ORIGINS": ui_url},
+        env={
+            **os.environ,
+            "METRODECK_ALLOWED_ORIGINS": ui_url,
+            "AE_TMUX_SOCKET": e2e_tmux_socket,
+        },
         stdout=daemon_log,
         stderr=subprocess.STDOUT,
     )
@@ -4020,6 +4025,15 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             daemon_proc.kill()
         daemon_log.close()
+        try:
+            subprocess.run(
+                ["tmux", "-L", e2e_tmux_socket, "kill-server"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            pass
         if failed == 0:
             shutil.rmtree(tmp_dir, ignore_errors=True)
         else:

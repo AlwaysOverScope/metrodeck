@@ -53,14 +53,55 @@ pub fn tmux_session_name(agent_id: &str, _label: Option<&str>) -> String {
     }
 }
 
+#[cfg(test)]
+fn default_isolated_test_tmux_socket() -> String {
+    static TEST_SOCK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEST_SOCK
+        .get_or_init(|| {
+            let sock = format!("metrodeck-test-{}", std::process::id());
+            #[cfg(unix)]
+            {
+                extern "C" fn cleanup_test_tmux_server() {
+                    let sock = format!("metrodeck-test-{}", std::process::id());
+                    let _ = std::process::Command::new("tmux")
+                        .args(["-L", &sock, "kill-server"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                unsafe {
+                    libc::atexit(cleanup_test_tmux_server);
+                }
+            }
+            sock
+        })
+        .clone()
+}
+
 /// Optional private tmux server socket (`AE_TMUX_SOCKET`, matching Clawtree's
 /// `CLAWTREE_TMUX_SOCKET` pattern) so integration tests & crash simulations run completely
 /// isolated from user tmux sessions.
+///
+/// Under `#[cfg(test)]`, defaults to a per-process isolated socket (`metrodeck-test-<pid>`) with
+/// automatic `kill-server` cleanup on exit so `cargo test` can never leak sessions into the host's
+/// default live tmux server.
 pub fn tmux_socket_name() -> Option<String> {
-    std::env::var("AE_TMUX_SOCKET")
+    if let Some(explicit) = std::env::var("AE_TMUX_SOCKET")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+    {
+        return Some(explicit);
+    }
+    #[cfg(test)]
+    {
+        return Some(default_isolated_test_tmux_socket());
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
 }
 
 /// Shorthand for a native `tmux` subprocess command honoring `AE_TMUX_SOCKET`.
@@ -8102,5 +8143,20 @@ mod image_caption_tests {
         let never_err = finalize_prompt_delivery(PromptDelivery::NeverArrived, "mdt-test")
             .expect_err("NeverArrived must fail delivery");
         assert!(never_err.contains("no agent CLI is running"));
+    }
+
+    #[test]
+    fn unit_tests_default_to_isolated_tmux_socket() {
+        if std::env::var("AE_TMUX_SOCKET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            let sock = super::tmux_socket_name().expect("unit tests must isolate tmux socket");
+            assert!(
+                sock.starts_with("metrodeck-test-"),
+                "expected isolated metrodeck-test-* socket, got {sock}"
+            );
+        }
     }
 }

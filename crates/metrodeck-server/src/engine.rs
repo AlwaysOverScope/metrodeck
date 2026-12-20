@@ -2413,6 +2413,7 @@ pub async fn prompt_agent_with_command_id(
         if infra_id != "local-pc" {
             if let Ok(infra) = state.store.get_managed_infra(infra_id) {
                 if infra.mode != metrodeck_protocol::ManagedInfraMode::LocalHosted
+                    && !crate::infra_registry::is_self_machine_infra(state, &infra)
                     && infra.health == metrodeck_protocol::HealthState::Offline
                 {
                     let trimmed = req.prompt.trim();
