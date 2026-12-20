@@ -1269,7 +1269,8 @@ fn merge_remote_managed_infras_locked(
                     || local.auth_mode != infra.auth_mode
                     || local.allocation_mode != infra.allocation_mode
                     || local.tags != infra.tags
-                    || local.metadata != infra.metadata;
+                    || local.metadata != infra.metadata
+                    || (infra.version.is_some() && local.version != infra.version);
                 durable_diff && infra.updated_at > local.updated_at
             }
             None => true,
@@ -1285,6 +1286,13 @@ fn merge_remote_managed_infras_locked(
                 infra.health = local.health;
                 if local.last_seen_at > infra.last_seen_at {
                     infra.last_seen_at = local.last_seen_at;
+                    // Keep the locally probed version when this daemon saw the host more recently
+                    // than the remote sync bundle (prevents stale 0.1.0 bundles overwriting live versions).
+                    if local.version.is_some() {
+                        infra.version = local.version.clone();
+                    }
+                } else if infra.version.is_none() {
+                    infra.version = local.version.clone();
                 }
                 // Wipe local vaulted infra token if the endpoint origin changed so credentials
                 // cannot be redirected to a different host/scheme/port.
