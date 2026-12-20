@@ -43,6 +43,7 @@ import {
 } from '@/utils/folderTree';
 import { METRODECK_ENTRY_MIME } from '@/utils/canvasDrop';
 import { exportBoardJsonToPdf, exportBoardJsonToPng } from '@/utils/canvasPdfExport';
+import { buildCanvasViewportKey, remapSavedCanvasViewport } from '@/utils/canvasViewport';
 import { exportMarkdownToPdf } from '@/utils/markdownPdfExport';
 
 const app = useAppStore();
@@ -107,6 +108,7 @@ Describe what we are building and why it matters.
 const vaultRootDir = ref<string>('');
 const entries = ref<NoteTreeEntry[]>([]);
 const activeNotePath = ref<string>('Scratchpad.md');
+const activeContentLoadedKey = ref<string>('');
 const activeAbsPath = ref<string>('');
 const activeContent = ref<string>('');
 const activeUpdatedAt = ref<string | null>(null);
@@ -292,6 +294,12 @@ function isContextPath(path: string): boolean {
 }
 
 const isActiveBoard = computed(() => isBoardPath(activeNotePath.value));
+const activeBoardViewportKey = computed(() =>
+  buildCanvasViewportKey(activeProjectId.value, activeNotePath.value)
+);
+const activeBoardModelValue = computed(() =>
+  activeContentLoadedKey.value === activeBoardViewportKey.value ? activeContent.value : ''
+);
 
 // Shared Obsidian Live-Preview Editor ref (unified with SpecFlow)
 const obsidianEditorRef = ref<InstanceType<typeof AeObsidianEditor> | null>(null);
@@ -563,6 +571,7 @@ async function refreshVault(preferredPath?: string) {
     activeNotePath.value = target;
     activeAbsPath.value = '';
     activeContent.value = offlineMap[target] ?? '';
+    activeContentLoadedKey.value = buildCanvasViewportKey(pid, target);
     activeNoteBaseContent.value = activeContent.value;
     saveState.value = 'offline';
   }
@@ -587,6 +596,7 @@ async function openNote(relPath: string, silent = false) {
     const file = await app.notesReadFile(relPath, pid);
     if (activeNotePath.value !== relPath || activeProjectId.value !== pid) return;
     activeContent.value = file.content;
+    activeContentLoadedKey.value = buildCanvasViewportKey(pid, relPath);
     activeNoteBaseContent.value = file.content;
     activeAbsPath.value = file.abs_path;
     vaultRootDir.value = file.root_dir;
@@ -610,6 +620,7 @@ async function openNote(relPath: string, silent = false) {
     const cached = await durableStorage.loadCachedNoteEntry(pid, relPath);
     if (cached && activeNotePath.value === relPath) {
       activeContent.value = cached.content;
+      activeContentLoadedKey.value = buildCanvasViewportKey(pid, relPath);
       activeNoteBaseContent.value = cached.content;
       versionCount.value = cached.versionCount ?? 0;
       saveState.value = 'offline';
@@ -618,6 +629,7 @@ async function openNote(relPath: string, silent = false) {
     const offlineMap = readOfflineVault();
     if (offlineMap[relPath] !== undefined) {
       activeContent.value = offlineMap[relPath];
+      activeContentLoadedKey.value = buildCanvasViewportKey(pid, relPath);
       activeNoteBaseContent.value = activeContent.value;
       saveState.value = 'offline';
     } else if (!silent) {
@@ -1241,6 +1253,7 @@ async function commitVaultMove(fromPath: string, fromKind: 'file' | 'folder', ta
     }
 
     // Keep active note open at its new path if it (or its parent folder) moved
+    remapSavedCanvasViewport(activeProjectId.value, fromPath, moved.rel_path, fromKind === 'folder');
     let nextPreferred = activeNotePath.value;
     if (activeNotePath.value === fromPath) {
       nextPreferred = moved.rel_path;
@@ -3637,6 +3650,7 @@ function onProjectsSignOutClearCaches() {
   }
   entries.value = [];
   activeNotePath.value = 'Scratchpad.md';
+  activeContentLoadedKey.value = '';
   activeContent.value = '';
   activeNoteBaseContent.value = '';
   historyItems.value = [];
@@ -4440,8 +4454,9 @@ const selectedWordCount = computed(() =>
           <template v-if="isActiveBoard">
             <AeCanvasBoard
               ref="projectsCanvasBoardRef"
-              :key="activeNotePath"
-              :model-value="activeContent"
+              :key="activeBoardViewportKey || activeNotePath"
+              :viewport-key="activeBoardViewportKey"
+              :model-value="activeBoardModelValue"
               @selection-change="projectsCanvasSelectionCount = $event"
               :board-title="
                 activeNotePath

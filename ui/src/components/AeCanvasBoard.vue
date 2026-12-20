@@ -7,6 +7,11 @@ import AeCanvasApiFlowBody from '@/components/AeCanvasApiFlowBody.vue';
 import { useSettingsStore } from '@/stores/settings';
 import { canvasGridStyle } from '@/utils/canvasGrid';
 import {
+  loadSavedCanvasViewport,
+  resolveBoardLoadViewport,
+  saveCanvasViewport,
+} from '@/utils/canvasViewport';
+import {
   DEFAULT_MERMAID_TEMPLATE,
   detectMermaidDiagramKind,
 } from '@/utils/mermaidRenderer';
@@ -148,6 +153,7 @@ const props = withDefaults(
     canRedo?: boolean;
     embedded?: boolean;
     boardTitle?: string;
+    viewportKey?: string;
     remotePeers?: CollabPresenceEntry[];
     selfUserId?: string | null;
   }>(),
@@ -157,6 +163,7 @@ const props = withDefaults(
     canRedo: false,
     embedded: false,
     boardTitle: 'Diagram Note',
+    viewportKey: '',
     remotePeers: () => [],
     selfUserId: null,
   }
@@ -448,9 +455,67 @@ function parseBoardJson(raw: string): BoardState {
 
 // ---- Core Reactive Board State ----
 const settings = useSettingsStore();
-const board = reactive<BoardState>(parseBoardJson(props.modelValue));
+const initialParsedBoard = parseBoardJson(props.modelValue);
+const initialSavedViewport = loadSavedCanvasViewport(props.viewportKey);
+let hasLoadedInitialContent = Boolean(props.modelValue && props.modelValue.trim());
+let userInteractedViewport = false;
+let viewportDirty = false;
+let viewportSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+const initialViewportDecision = resolveBoardLoadViewport({
+  savedLocal: initialSavedViewport,
+  jsonViewport: initialParsedBoard.viewport,
+  hasContent: initialParsedBoard.nodes.length > 0 || initialParsedBoard.strokes.length > 0,
+  wasEmpty: true,
+  hasLoadedInitialContent: false,
+  userInteractedViewport: false,
+});
+if (initialViewportDecision.action === 'apply') {
+  initialParsedBoard.viewport = { ...initialViewportDecision.viewport };
+}
+const board = reactive<BoardState>(initialParsedBoard);
+let pendingInitialAutoFit = initialViewportDecision.action === 'fit-to-view';
 let lastEmittedJson = props.modelValue;
 const localHistory = ref<HistoryStackState>(createHistoryStack(props.modelValue));
+
+function flushSavedViewport() {
+  if (viewportSaveTimer) {
+    clearTimeout(viewportSaveTimer);
+    viewportSaveTimer = null;
+  }
+  if (!viewportDirty || !props.viewportKey) return;
+  saveCanvasViewport(props.viewportKey, board.viewport);
+  viewportDirty = false;
+}
+
+function markViewportChanged(opts?: { immediate?: boolean; userInitiated?: boolean }) {
+  if (opts?.userInitiated !== false) {
+    userInteractedViewport = true;
+    pendingInitialAutoFit = false;
+  }
+  if (!props.viewportKey) return;
+  viewportDirty = true;
+  if (opts?.immediate) {
+    flushSavedViewport();
+    return;
+  }
+  if (viewportSaveTimer) clearTimeout(viewportSaveTimer);
+  viewportSaveTimer = setTimeout(() => {
+    viewportSaveTimer = null;
+    flushSavedViewport();
+  }, 120);
+}
+
+function scheduleInitialAutoFit(attempt = 0) {
+  void nextTick(() => {
+    if (!pendingInitialAutoFit || userInteractedViewport) return;
+    if (fitToView({ userInitiated: false })) {
+      pendingInitialAutoFit = false;
+    } else if (attempt < 4 && typeof requestAnimationFrame !== 'undefined') {
+      requestAnimationFrame(() => scheduleInitialAutoFit(attempt + 1));
+    }
+  });
+}
 
 const effectiveCanUndo = computed(() =>
   props.controlledHistory ? props.canUndo : localHistory.value.past.length > 0
@@ -678,6 +743,30 @@ function finishInlineNodeEdit() {
 }
 
 watch(
+  () => props.viewportKey,
+  (nextKey, prevKey) => {
+    if (nextKey === prevKey) return;
+    if (prevKey && viewportDirty) {
+      if (viewportSaveTimer) {
+        clearTimeout(viewportSaveTimer);
+        viewportSaveTimer = null;
+      }
+      saveCanvasViewport(prevKey, board.viewport);
+      viewportDirty = false;
+    }
+    if (nextKey && !userInteractedViewport) {
+      const saved = loadSavedCanvasViewport(nextKey);
+      if (saved) {
+        board.viewport.x = saved.x;
+        board.viewport.y = saved.y;
+        board.viewport.zoom = saved.zoom;
+        pendingInitialAutoFit = false;
+      }
+    }
+  }
+);
+
+watch(
   () => props.modelValue,
   (nextVal) => {
     if (nextVal === lastEmittedJson) return;
@@ -694,13 +783,35 @@ watch(
       return;
     }
     const wasEmpty = board.nodes.length === 0 && board.strokes.length === 0;
+    const parsed = parseBoardJson(nextVal);
+    const decision = resolveBoardLoadViewport({
+      savedLocal: loadSavedCanvasViewport(props.viewportKey),
+      jsonViewport: parsed.viewport,
+      hasContent: parsed.nodes.length > 0 || parsed.strokes.length > 0,
+      wasEmpty,
+      hasLoadedInitialContent,
+      userInteractedViewport,
+    });
     lastEmittedJson = nextVal;
     if (!props.controlledHistory) {
       localHistory.value = createHistoryStack(nextVal);
     }
-    applySerializedBoard(nextVal, !wasEmpty, !wasEmpty);
-    if (wasEmpty && board.nodes.length > 0 && board.viewport.x === 0 && board.viewport.y === 0) {
-      void nextTick(() => fitToView());
+    applySerializedBoard(
+      nextVal,
+      decision.action === 'keep-current',
+      hasLoadedInitialContent && !wasEmpty
+    );
+    if (nextVal && nextVal.trim()) {
+      hasLoadedInitialContent = true;
+    }
+    if (decision.action === 'apply') {
+      board.viewport.x = decision.viewport.x;
+      board.viewport.y = decision.viewport.y;
+      board.viewport.zoom = decision.viewport.zoom;
+      pendingInitialAutoFit = false;
+    } else if (decision.action === 'fit-to-view') {
+      pendingInitialAutoFit = true;
+      scheduleInitialAutoFit();
     }
   }
 );
@@ -2545,6 +2656,7 @@ function onStagePointerMove(e: PointerEvent) {
       board.viewport.y =
         localMidY - (localMidY - board.viewport.y) * ratio + (midY - pinchState.prevMidY);
       board.viewport.zoom = nextZoom;
+      markViewportChanged();
     }
     pinchState = { prevDist: dist, prevMidX: midX, prevMidY: midY };
     return;
@@ -2566,6 +2678,7 @@ function onStagePointerMove(e: PointerEvent) {
   if (interaction.mode === 'pan') {
     board.viewport.x = interaction.startVpX + (e.clientX - interaction.startClientX);
     board.viewport.y = interaction.startVpY + (e.clientY - interaction.startClientY);
+    markViewportChanged();
     return;
   }
 
@@ -2813,8 +2926,9 @@ function onStagePointerMove(e: PointerEvent) {
 
 function onStagePointerUp(e: PointerEvent) {
   activePointers.delete(e.pointerId);
-  if (activePointers.size < 2) {
+  if (activePointers.size < 2 && pinchState) {
     pinchState = null;
+    flushSavedViewport();
   }
   clearTouchLongPress();
   if (interaction.mode === 'none') return;
@@ -2824,7 +2938,9 @@ function onStagePointerUp(e: PointerEvent) {
     // ignore
   }
 
-  if (interaction.mode === 'drag-nodes') {
+  if (interaction.mode === 'pan') {
+    flushSavedViewport();
+  } else if (interaction.mode === 'drag-nodes') {
     if (interaction.dragMoved) {
       if (interaction.detachSectionMove) {
         const nonSections: string[] = [];
@@ -2956,6 +3072,7 @@ function onWheel(e: WheelEvent) {
     board.viewport.x -= dx;
     board.viewport.y -= dy;
   }
+  markViewportChanged();
 }
 
 function zoomBy(factor: number) {
@@ -2968,6 +3085,7 @@ function zoomBy(factor: number) {
   board.viewport.x = cx - (cx - board.viewport.x) * ratio;
   board.viewport.y = cy - (cy - board.viewport.y) * ratio;
   board.viewport.zoom = nextZoom;
+  markViewportChanged({ immediate: true });
 }
 
 function resetZoom() {
@@ -2975,6 +3093,7 @@ function resetZoom() {
   const rect = stageRef.value?.getBoundingClientRect();
   if (!rect) {
     board.viewport.zoom = 1;
+    markViewportChanged({ immediate: true });
     return;
   }
   const cx = rect.width / 2;
@@ -2983,17 +3102,23 @@ function resetZoom() {
   board.viewport.x = cx - (cx - board.viewport.x) * ratio;
   board.viewport.y = cy - (cy - board.viewport.y) * ratio;
   board.viewport.zoom = 1;
+  markViewportChanged({ immediate: true });
 }
 
-function fitToView() {
+function fitToView(opts?: { userInitiated?: boolean } | Event): boolean {
   closeContextMenu();
+  const userInitiated =
+    opts && typeof opts === 'object' && 'userInitiated' in opts
+      ? opts.userInitiated !== false
+      : true;
   const rect = stageRef.value?.getBoundingClientRect();
-  if (!rect) return;
+  if (!rect || rect.width < 40 || rect.height < 40) return false;
   if (board.nodes.length === 0 && board.strokes.length === 0) {
     board.viewport.x = 0;
     board.viewport.y = 0;
     board.viewport.zoom = 1;
-    return;
+    markViewportChanged({ immediate: true, userInitiated });
+    return true;
   }
 
   let minX = Infinity;
@@ -3028,6 +3153,8 @@ function fitToView() {
   board.viewport.zoom = zoom;
   board.viewport.x = rect.width / 2 - contentCx * zoom;
   board.viewport.y = (rect.height - 40) / 2 - contentCy * zoom;
+  markViewportChanged({ immediate: true, userInitiated });
+  return true;
 }
 
 // ---- Actions: Color, Duplicate, Delete ----
@@ -4061,12 +4188,15 @@ onMounted(() => {
   window.addEventListener('focusin', onWindowFocusIn, true);
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('resize', onWindowResize);
-  if (board.nodes.length > 0 && board.viewport.x === 0 && board.viewport.y === 0) {
-    void nextTick(() => fitToView());
+  window.addEventListener('beforeunload', flushSavedViewport);
+  window.addEventListener('pagehide', flushSavedViewport);
+  if (pendingInitialAutoFit) {
+    scheduleInitialAutoFit();
   }
 });
 
 onUnmounted(() => {
+  flushSavedViewport();
   cancelDockDrag();
   cancelConnectorDrag();
   clearTouchLongPress();
@@ -4091,6 +4221,8 @@ onUnmounted(() => {
   window.removeEventListener('focusin', onWindowFocusIn, true);
   window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('resize', onWindowResize);
+  window.removeEventListener('beforeunload', flushSavedViewport);
+  window.removeEventListener('pagehide', flushSavedViewport);
 });
 
 const stageCursorClass = computed(() => {

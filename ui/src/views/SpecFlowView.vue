@@ -16,6 +16,7 @@ import {
   type BoardPdfExportResult,
   type BoardPngExportResult,
 } from '@/utils/canvasPdfExport';
+import { buildCanvasViewportKey } from '@/utils/canvasViewport';
 import { exportMarkdownToPdf } from '@/utils/markdownPdfExport';
 import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
@@ -257,6 +258,12 @@ async function handleExportActiveMarkdownPdf() {
 }
 
 const canvasSelectionCount = ref(0);
+const activeBoardViewportKey = computed(() =>
+  buildCanvasViewportKey(sf.projectId, sf.activeSpecPath)
+);
+const activeBoardModelValue = computed(() =>
+  sf.activeContentLoadedPath === sf.activeSpecPath ? sf.activeContent : ''
+);
 
 async function handleExportActiveBoardSelectedPdf() {
   overflowOpen.value = false;
@@ -2511,8 +2518,9 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
             <div v-else-if="activeIsBoard" class="sf-canvas-wrap">
               <AeCanvasBoard
                 ref="canvasBoardRef"
-                :key="sf.activeSpecPath || 'empty'"
-                :model-value="sf.activeContent"
+                :key="activeBoardViewportKey || sf.activeSpecPath || 'empty'"
+                :viewport-key="activeBoardViewportKey"
+                :model-value="activeBoardModelValue"
                 :board-title="activeBreadcrumb.title"
                 :controlled-history="true"
                 :can-undo="sf.canUndoPath(activeSpecPath)"

@@ -13,11 +13,13 @@ const props = withDefaults(
     height?: number;
     expanded?: boolean;
     collabRoomId?: string | null;
+    viewportKey?: string;
   }>(),
   {
     height: DEFAULT_INLINE_CANVAS_HEIGHT,
     expanded: false,
     collabRoomId: null,
+    viewportKey: '',
   }
 );
 
@@ -186,6 +188,7 @@ onUnmounted(() => {
       <AeCanvasBoard
         v-else
         :model-value="modelValue"
+        :viewport-key="viewportKey"
         :embedded="true"
         :remote-peers="inlineRemotePeers"
         :self-user-id="collab.selfActor?.user_id ?? null"
