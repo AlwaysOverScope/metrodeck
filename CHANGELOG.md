@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Improvements
+
+- **daemon, performance, sql**: Hardened `metrodeck-daemon` against CPU/disk overload stalls when multiple agents run heavy builds simultaneously:
+  - Cached `daemon_effective_oidc_audiences` per `AppState` keyed by a lock-free `Store::system_settings_version()` counter (and read the stored profile directly without scanning vault files on disk), so `GET /health` and `daemon_auth_middleware` on OIDC nodes (`homelab`) never block on SQLite or disk I/O.
+  - Added a dedicated read-only SQLite WAL connection (`Store::read_conn`) for file-backed databases so concurrent reads (`/api/v1/agents`, `/transcript`, SSE catch-up, settings) never stall behind SQLite write transactions or WAL checkpoints.
+  - Offloaded transcript directory scans and SQLite receipt/event overlays in `api_agent_transcript` onto `tokio::task::spawn_blocking`.
+- **linux, cgroups, headroom**: Reserved OS-level CPU, I/O, and memory headroom for `metrodeck-daemon` on Linux:
+  - Added `CPUWeight=500`, `IOWeight=500`, and `MemoryLow=256M` to `scripts/install-standalone.sh` and Linux Host-mode systemd units (and applied them live at startup for existing systemd `--user` installs).
+  - Created `metrodeck-agents.slice` (`CPUWeight=50`, `IOWeight=50`, `CPUQuota=<max_cpu_pct*cores>%`, `MemoryHigh=85%`) honoring `compute_policy.max_cpu_pct` (default `75%`) and launched spawned ACP and tmux agent workloads inside the bounded slice with `nice +10` and lowest best-effort `ionice` so runaway builds can never starve the daemon or SSH.
+- **federation, resiliency**: Raised peer `GET` proxy timeout from `8s` to `15s` (preventing `502` transcript timeouts under heavy load), raised peer health probe timeout from `1.5s` to `3s` (with early-exit racing keeping healthy LAN/Tailscale probes at ~2–5ms), and added 1-retry hysteresis before flipping a previously-online peer to offline.
+
 ## [v0.3.14] - 2026-12-19
 
 ### Features
