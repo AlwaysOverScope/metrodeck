@@ -1422,32 +1422,60 @@ pub async fn send_prompt_to_tmux(
         let _ = send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await;
     }
 
-    if delivery == PromptDelivery::RejectedBusy {
-        tracing::warn!(
-            agent_id = %agent_id,
-            tmux_session = %session_name,
-            "AGY rejected prompt because executor has not processed the previous input yet"
-        );
-        return Err(format!(
-            "{TMUX_EXECUTOR_BUSY_PREFIX} executor has not processed the previous input yet in tmux session `{session_name}`"
-        ));
+    match delivery {
+        PromptDelivery::RejectedBusy => {
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "AGY rejected prompt because executor has not processed the previous input yet"
+            );
+        }
+        PromptDelivery::NeverArrived => {
+            // Nothing in this pane took the prompt — the agent CLI is gone and a bare shell ate it.
+            // Returning `Err` routes into the caller's retry-then-surface path, which recreates the
+            // session and shows the failure, instead of acking a prompt that does not exist anywhere.
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "prompt left no trace in the pane; agent CLI is not running"
+            );
+        }
+        PromptDelivery::DraftUnsent => {
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "prompt remained unsent in the tmux draft buffer after all Enter retries"
+            );
+        }
+        PromptDelivery::Submitted => {}
     }
 
-    if delivery == PromptDelivery::NeverArrived {
-        // Nothing in this pane took the prompt — the agent CLI is gone and a bare shell ate it.
-        // Returning `Err` routes into the caller's retry-then-surface path, which recreates the
-        // session and shows the failure, instead of acking a prompt that does not exist anywhere.
-        tracing::warn!(
-            agent_id = %agent_id,
-            tmux_session = %session_name,
-            "prompt left no trace in the pane; agent CLI is not running"
-        );
-        return Err(format!(
-            "prompt was not delivered: no agent CLI is running in tmux session `{session_name}`"
-        ));
-    }
+    finalize_prompt_delivery(delivery, &session_name)?;
 
     Ok((session_name, before, created))
+}
+
+/// Convert the final post-retry [`PromptDelivery`] verdict into an explicit `Result`.
+///
+/// Only [`PromptDelivery::Submitted`] succeeds; `DraftUnsent` after all Enter retries MUST return
+/// `Err` so the caller retracts `agent.prompted` / surfaces the failure instead of reporting a
+/// stuck draft as delivered.
+pub(crate) fn finalize_prompt_delivery(
+    delivery: PromptDelivery,
+    session_name: &str,
+) -> Result<(), String> {
+    match delivery {
+        PromptDelivery::Submitted => Ok(()),
+        PromptDelivery::RejectedBusy => Err(format!(
+            "{TMUX_EXECUTOR_BUSY_PREFIX} executor has not processed the previous input yet in tmux session `{session_name}`"
+        )),
+        PromptDelivery::NeverArrived => Err(format!(
+            "prompt was not delivered: no agent CLI is running in tmux session `{session_name}`"
+        )),
+        PromptDelivery::DraftUnsent => Err(format!(
+            "prompt was not delivered: text remained unsent in the tmux draft buffer after Enter retries in tmux session `{session_name}`"
+        )),
+    }
 }
 
 fn is_tui_rule_line(line: &str) -> bool {
@@ -8046,5 +8074,31 @@ mod image_caption_tests {
         assert!(shells_stale.is_empty(), "stale AGY background task must expire");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finalize_prompt_delivery_returns_err_when_draft_remains_unsent() {
+        use super::{finalize_prompt_delivery, is_tmux_executor_busy_error, PromptDelivery};
+
+        assert!(finalize_prompt_delivery(PromptDelivery::Submitted, "mdt-test").is_ok());
+
+        let draft_err = finalize_prompt_delivery(PromptDelivery::DraftUnsent, "mdt-test")
+            .expect_err("DraftUnsent after all Enter retries must fail delivery");
+        assert!(
+            draft_err.contains("draft buffer") && draft_err.contains("mdt-test"),
+            "unexpected DraftUnsent error: {draft_err}"
+        );
+        assert!(
+            !is_tmux_executor_busy_error(&draft_err),
+            "DraftUnsent must not be misclassified as executor_busy"
+        );
+
+        let busy_err = finalize_prompt_delivery(PromptDelivery::RejectedBusy, "mdt-test")
+            .expect_err("RejectedBusy must fail delivery");
+        assert!(is_tmux_executor_busy_error(&busy_err));
+
+        let never_err = finalize_prompt_delivery(PromptDelivery::NeverArrived, "mdt-test")
+            .expect_err("NeverArrived must fail delivery");
+        assert!(never_err.contains("no agent CLI is running"));
     }
 }

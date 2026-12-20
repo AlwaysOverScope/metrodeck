@@ -367,6 +367,72 @@ impl Store {
         Ok(events)
     }
 
+    /// Fetch the most recent `limit` events targeting `entity_id` restricted to `event_types`
+    /// (returned in ascending `seq` order). Filtering by `event_type` in SQL prevents high-volume
+    /// events (such as `agent.transcript_updated`) from pushing older lifecycle/prompt events out
+    /// of the `LIMIT` window.
+    pub fn list_events_for_entity_by_types(
+        &self,
+        entity_id: &str,
+        event_types: &[&str],
+        limit: usize,
+    ) -> StoreResult<Vec<ServerEvent>> {
+        if event_types.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.clamp(1, 2000) as i64;
+        let placeholders = (0..event_types.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let limit_param = event_types.len() + 2;
+        let sql = format!(
+            "SELECT seq, event_id, event_type, entity_id, project_id, payload_json, created_at
+             FROM events
+             WHERE entity_id = ?1 AND event_type IN ({placeholders})
+             ORDER BY seq DESC
+             LIMIT ?{limit_param}"
+        );
+        let conn = self.read_lock()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(event_types.len() + 2);
+        bound.push(&entity_id);
+        for et in event_types {
+            bound.push(et);
+        }
+        bound.push(&capped);
+        let rows = stmt.query_map(bound.as_slice(), |row| {
+            let payload_str: String = row.get(5)?;
+            let created_str: String = row.get(6)?;
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                payload_str,
+                created_str,
+            ))
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (seq, event_id, event_type, eid, project_id, payload_str, created_str) = row?;
+            let payload = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+            let created_at = parse_dt(&created_str);
+            events.push(ServerEvent {
+                seq,
+                event_id,
+                event_type,
+                entity_id: eid,
+                project_id,
+                payload,
+                created_at,
+            });
+        }
+        events.reverse();
+        Ok(events)
+    }
+
     /// Durable per-agent prompt queue persistence (survives daemon restarts & reconnects).
     pub fn list_agent_prompt_queue(&self, agent_id: &str) -> StoreResult<Vec<Value>> {
         let conn = self.read_lock()?;
@@ -4379,5 +4445,88 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_events_for_entity_by_types_survives_noisy_transcript_updates() {
+        let store = Store::open_in_memory().unwrap();
+
+        let prompted = store
+            .append_event(
+                "agent.prompted",
+                Some("agt-noisy".into()),
+                None,
+                serde_json::json!({ "prompt": "ship it" }),
+            )
+            .unwrap();
+        let retracted = store
+            .append_event(
+                "agent.prompt_retracted",
+                Some("agt-noisy".into()),
+                None,
+                serde_json::json!({ "retracted_seq": prompted.seq }),
+            )
+            .unwrap();
+        let other_entity = store
+            .append_event(
+                "agent.prompted",
+                Some("agt-other".into()),
+                None,
+                serde_json::json!({ "prompt": "different agent" }),
+            )
+            .unwrap();
+
+        for i in 0..650 {
+            store
+                .append_event(
+                    "agent.transcript_updated",
+                    Some("agt-noisy".into()),
+                    None,
+                    serde_json::json!({ "tick": i }),
+                )
+                .unwrap();
+        }
+
+        let status = store
+            .append_event(
+                "agent.status_changed",
+                Some("agt-noisy".into()),
+                None,
+                serde_json::json!({ "status": "idle" }),
+            )
+            .unwrap();
+
+        // Unfiltered query capped at 500 loses the early prompted/retracted events behind noise.
+        let unfiltered = store.list_events_for_entity("agt-noisy", 500).unwrap();
+        assert!(!unfiltered.iter().any(|e| e.seq == prompted.seq));
+
+        // Filtered query retains all matching lifecycle events in strictly ascending seq order.
+        let filtered = store
+            .list_events_for_entity_by_types(
+                "agt-noisy",
+                &[
+                    "agent.prompted",
+                    "agent.prompt_retracted",
+                    "agent.status_changed",
+                ],
+                500,
+            )
+            .unwrap();
+        let seqs: Vec<i64> = filtered.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![prompted.seq, retracted.seq, status.seq]);
+        assert!(!seqs.contains(&other_entity.seq));
+        assert_eq!(filtered[0].event_type, "agent.prompted");
+        assert_eq!(filtered[1].event_type, "agent.prompt_retracted");
+        assert_eq!(filtered[2].event_type, "agent.status_changed");
+
+        // Edge cases: empty filter list or zero limit return empty without error.
+        assert!(store
+            .list_events_for_entity_by_types("agt-noisy", &[], 100)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .list_events_for_entity_by_types("agt-noisy", &["agent.prompted"], 0)
+            .unwrap()
+            .is_empty());
     }
 }

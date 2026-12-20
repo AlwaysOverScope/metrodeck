@@ -316,3 +316,41 @@ test('nullable model and created_at from the wire are tolerated', () => {
   assert.equal(items[0].model, undefined);
   assert.equal(items[0].created_at, undefined);
 });
+
+// ── stale synthetic pending-ev-* overlays ───────────────────────────────────
+
+test('stale pending-ev-* older by position than the newest real user message is dropped', () => {
+  const { items } = correlateTranscript([
+    user('pending-ev-1', 'stale overlay above', { created_at: '2026-12-20T01:00:00Z' }),
+    user('u1', 'delivered prompt', { created_at: '2026-12-20T01:00:05Z' }),
+    assistant('a1', { text: 'done' }),
+  ]);
+  assert.deepEqual(
+    items.map((i) => i.id),
+    ['u1', 'a1']
+  );
+});
+
+test('stale pending-ev-* lingering below a newer real user message with older timestamp is dropped', () => {
+  const { items } = correlateTranscript([
+    user('u1', 'newer delivered prompt', { created_at: '2026-12-20T01:00:10Z' }),
+    assistant('a1', { text: 'working on it' }),
+    user('pending-ev-2', 'stale overlay below', { created_at: '2026-12-20T01:00:02Z' }),
+  ]);
+  assert.deepEqual(
+    items.map((i) => i.id),
+    ['u1', 'a1']
+  );
+});
+
+test('a genuinely newer trailing pending-ev-* after the newest real user message is kept', () => {
+  const { items } = correlateTranscript([
+    user('u1', 'earlier delivered prompt', { created_at: '2026-12-20T01:00:00Z' }),
+    assistant('a1', { text: 'answered' }),
+    user('pending-ev-3', 'just sent prompt', { created_at: '2026-12-20T01:00:15Z' }),
+  ]);
+  assert.deepEqual(
+    items.map((i) => i.id),
+    ['u1', 'a1', 'pending-ev-3']
+  );
+});
