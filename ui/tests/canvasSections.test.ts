@@ -83,4 +83,26 @@ describe('canvasSections', () => {
     detachChildrenOfDeletedSections(nodes, new Set(['outer']));
     assert.equal(nodes[2].parentId, null);
   });
+
+  it('ctrl-dragging a section leaves children at global positions and reparents cleanly by new bounds', () => {
+    const nodes: SectionableNode[] = [
+      { id: 'sec', type: 'section', x: 100, y: 100, w: 300, h: 240, parentId: null },
+      { id: 'card-a', type: 'sticky', x: 150, y: 150, w: 120, h: 80, parentId: 'sec' },
+      { id: 'card-b', type: 'sticky', x: 640, y: 150, w: 120, h: 80, parentId: null },
+    ];
+
+    // Simulate Ctrl-dragging ONLY the section far to the right (without moving card-a)
+    nodes[0].x = 600;
+    nodes[0].y = 100;
+    const changed = reparentForSectionBounds(nodes, 'sec');
+    assert.equal(changed, true);
+    // card-a stayed at global (150, 150) and was detached from sec
+    assert.equal(nodes[1].x, 150);
+    assert.equal(nodes[1].y, 150);
+    assert.equal(nodes[1].parentId, null);
+    // card-b stayed at global (640, 150) and is now enclosed/parented by sec
+    assert.equal(nodes[2].x, 640);
+    assert.equal(nodes[2].y, 150);
+    assert.equal(nodes[2].parentId, 'sec');
+  });
 });
