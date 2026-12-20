@@ -17,6 +17,7 @@ import {
   remapMovedEntryPath,
   remapMovedRecordKeys,
 } from '@/utils/folderTree';
+import { remapSavedCanvasViewport } from '@/utils/canvasViewport';
 import type {
   AgentRuntime,
   AgentSessionSpec,
@@ -1732,6 +1733,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           activeContentLoadedPath.value = nextActive;
         }
       }
+      remapSavedCanvasViewport(projectId.value, fromPath, nextPath, isFolder);
     }
     for (const anc of ancestorFolderPaths(nextPath)) {
       collapsedFolders.value[anc] = false;
@@ -2536,6 +2538,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         if (detail.from_path && detail.to_path && activeSpecPath.value === detail.from_path) {
           activeSpecPath.value = detail.to_path;
           activeContentLoadedPath.value = detail.to_path;
+          remapSavedCanvasViewport(projectId.value, detail.from_path, detail.to_path, false);
         }
         const stillExists = Boolean(
           activeSpecPath.value &&
@@ -2714,6 +2717,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     (nextPid, prevPid) => {
       if (nextPid !== prevPid) {
         activeSpecPath.value = null;
+        activeContentLoadedPath.value = null;
         historyStacks.value = {};
         versionHistoryByPath.value = {};
         versionCountByPath.value = {};
