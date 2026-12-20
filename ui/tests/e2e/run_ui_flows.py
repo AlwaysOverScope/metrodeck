@@ -4059,6 +4059,9 @@ def test_41_canvas_viewport_persistence_between_diagrams(page: Page, h: FlowHarn
     # 6. Full page reload preserves both diagrams' viewports
     page.reload(wait_until="domcontentloaded")
     expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    beta_after_reload = page.locator(".sf-tree-row--file", has_text="ViewportBeta").first
+    expect(beta_after_reload).to_be_visible(timeout=8_000)
+    beta_after_reload.click()
     expect(page.locator(".sf-canvas-wrap .board-node", has_text="Beta Node").first).to_be_visible(timeout=8_000)
     page.wait_for_timeout(180)
     beta_reloaded = read_world_viewport()
