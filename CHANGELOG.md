@@ -12,6 +12,10 @@
   - Added `CPUWeight=500`, `IOWeight=500`, and `MemoryLow=256M` to `scripts/install-standalone.sh` and Linux Host-mode systemd units (and applied them live at startup for existing systemd `--user` installs).
   - Created `metrodeck-agents.slice` (`CPUWeight=50`, `IOWeight=50`, `CPUQuota=<max_cpu_pct*cores>%`, `MemoryHigh=85%`) honoring `compute_policy.max_cpu_pct` (default `75%`) and launched spawned ACP and tmux agent workloads inside the bounded slice with `nice +10` and lowest best-effort `ionice` so runaway builds can never starve the daemon or SSH.
 - **federation, resiliency**: Raised peer `GET` proxy timeout from `8s` to `15s` (preventing `502` transcript timeouts under heavy load), raised peer health probe timeout from `1.5s` to `3s` (with early-exit racing keeping healthy LAN/Tailscale probes at ~2–5ms), and added 1-retry hysteresis before flipping a previously-online peer to offline.
+- **tmux, transcripts, performance**: Eliminated long-session history lag while keeping all warm tmux connections alive for instant session/tab switching:
+  - Lowered tmux `history-limit` (`10000` → `2500`) and xterm.js scrollback (`5000` → `2000` desktop, `1500` → `600` mobile), switched the tmux PTY WebSocket reader to a bounded 64-chunk (`1 MiB`) backpressure channel, and throttled background warm-pane xterm flushes to 250ms (flushing synchronously on pane activation so switching back is instant).
+  - Replaced eager background full-file JSONL transcript parsing (and startup full-prewarming on `>= 512 KiB` files) with a bounded LRU tail-slice cache (`512 KiB` → `1.5 MiB` → `4 MiB` adaptive windows) and on-demand full hydration via `before_id` when scrolling up into older history.
+  - Removed the 260ms `partial` auto-refetch loop in `WorkView.vue` and added pinned-bottom DOM history window trimming (`> 240` desktop / `> 140` mobile messages trimmed back to the newest `90` / `60` when pinned at bottom) so browser DOM size stays bounded on long sessions.
 
 ### Fixes
 
