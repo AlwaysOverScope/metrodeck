@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixes
+
+- **linux, cgroups, headroom**: Automatically migrated pre-existing leftover `tmux`/agent processes out of `ae-daemon.service`'s cgroup into `metrodeck-agents.slice/legacy-agents` (with `nice +10` and lowest best-effort `ioprio`) on Linux daemon startup *before* raising `CPUWeight=500`, preventing legacy builds from inheriting daemon priority and starving `tailscaled` or `sshd`.
+- **federation, messaging**: Fixed standalone machines (e.g. `homelab-5ee2ef81`) misidentifying themselves as offline and parking submitted prompts in `waiting_for_infra` ("waiting for machine") when `local_machine_infra_id` differed from the standalone infra ID: `is_self_machine_infra` now matches non-loopback self endpoints from `local_host_infra_config`, `engine::prompt_agent_with_command_id` never blocks local self-hosted sessions as offline, and `reconcile_remote_infra_health_once` heals stale `Offline` self records and drains any parked prompts.
+- **tmux, testing**: Permanently isolated Rust unit tests (`#[cfg(test)]` per-process `metrodeck-test-<pid>` socket with `atexit` `kill-server` cleanup) and Playwright UI E2E runs (`AE_TMUX_SOCKET=mdt-ui-e2e-<pid>` + teardown `kill-server`) from the host's default live tmux server so test runs can never leak `ae-backend-worker-*` or `ae-specflow-coordinator-*` sessions.
+- **windows, git, logging**: Preserved essential Windows OS runtime variables (`SYSTEMROOT`, `WINDIR`, `COMSPEC`, `TEMP`, `USERPROFILE`, etc.) after `env_clear()` in isolated `git` invocations (fixing `getaddrinfo() thread failed to start`), switched Windows `core.hooksPath` to `NUL` (eliminating `/dev/null` warnings), added exponential backoff (60s → 600s) + in-lock re-checking + non-spammy logging for failed synced-repo auto-clones, and rotated `daemon.log` to `daemon.log.prev` on startup when `> 5 MiB`.
+
 ## [v0.3.15] - 2026-12-20
 
 ### Improvements
