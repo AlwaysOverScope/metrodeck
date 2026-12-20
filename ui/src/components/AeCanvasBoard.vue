@@ -12,6 +12,16 @@ import {
   saveCanvasViewport,
 } from '@/utils/canvasViewport';
 import {
+  buildCanvasClipboardSelection,
+  bumpCanvasClipboardPasteCount,
+  CANVAS_CLIPBOARD_CHANGED_EVENT,
+  CANVAS_CLIPBOARD_STORAGE_KEY,
+  materializeClipboardPaste,
+  readCanvasClipboard,
+  writeCanvasClipboard,
+  type CanvasClipboardPayload,
+} from '@/utils/canvasClipboard';
+import {
   DEFAULT_MERMAID_TEMPLATE,
   detectMermaidDiagramKind,
 } from '@/utils/mermaidRenderer';
@@ -1022,17 +1032,26 @@ const contextMenu = reactive<{
   connectorId: null,
 });
 
-const clipboard = reactive<{
-  nodes: BoardNode[];
-  connectors: BoardConnector[];
-  pasteCount: number;
-}>({
-  nodes: [],
-  connectors: [],
-  pasteCount: 0,
-});
+const sharedClipboard = ref<CanvasClipboardPayload<BoardNode, BoardConnector, BoardStroke> | null>(
+  readCanvasClipboard<BoardNode, BoardConnector, BoardStroke>()
+);
 
-const hasClipboard = computed(() => clipboard.nodes.length > 0);
+function syncSharedClipboard() {
+  sharedClipboard.value = readCanvasClipboard<BoardNode, BoardConnector, BoardStroke>();
+}
+
+function onClipboardStorageEvent(ev: StorageEvent) {
+  if (ev.key === null || ev.key === CANVAS_CLIPBOARD_STORAGE_KEY) {
+    syncSharedClipboard();
+  }
+}
+
+const hasClipboard = computed(() => {
+  const clip = sharedClipboard.value;
+  return Boolean(
+    clip && (clip.nodes.length > 0 || clip.connectors.length > 0 || clip.strokes.length > 0)
+  );
+});
 
 const activeContextNodeColor = computed<BoardColor | null>(() => {
   if (selectedNodeIds.value.size === 0) return null;
@@ -3273,78 +3292,63 @@ function selectAll() {
   selectedStrokeIds.value = new Set(board.strokes.map((s) => s.id));
 }
 
-function copySelected() {
-  if (selectedNodeIds.value.size === 0) return;
-  const sel = selectedNodeIds.value;
-  const copiedNodes = board.nodes
-    .filter((n) => sel.has(n.id))
-    .map((n) => ({ ...n }));
-  if (copiedNodes.length === 0) return;
-  const copiedConnectors = board.connectors
-    .filter((c) => sel.has(c.fromId) && sel.has(c.toId))
-    .map((c) => ({ ...c }));
-  clipboard.nodes = copiedNodes;
-  clipboard.connectors = copiedConnectors;
-  clipboard.pasteCount = 0;
+function copySelected(): boolean {
+  if (totalSelectedCount.value === 0) return false;
+  const payload = buildCanvasClipboardSelection(
+    board,
+    {
+      nodeIds: selectedNodeIds.value,
+      connectorIds: selectedConnectorIds.value,
+      strokeIds: selectedStrokeIds.value,
+    },
+    props.viewportKey || ''
+  );
+  if (!payload) return false;
+  writeCanvasClipboard(payload);
+  sharedClipboard.value = payload;
+  return true;
+}
+
+function cutSelected() {
+  if (copySelected()) {
+    deleteSelected();
+  }
 }
 
 function pasteClipboard(targetWorld?: { x: number; y: number }) {
-  if (clipboard.nodes.length === 0) return;
-  let dx = 24;
-  let dy = 24;
+  const payload = readCanvasClipboard<BoardNode, BoardConnector, BoardStroke>();
+  if (!payload) return;
+  const pasteIndex = bumpCanvasClipboardPasteCount();
+  syncSharedClipboard();
 
-  if (targetWorld) {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const n of clipboard.nodes) {
-      minX = Math.min(minX, n.x);
-      minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + n.w);
-      maxY = Math.max(maxY, n.y + n.h);
-    }
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-    dx = targetWorld.x - cx;
-    dy = targetWorld.y - cy;
-  } else {
-    clipboard.pasteCount += 1;
-    dx = 24 * clipboard.pasteCount;
-    dy = 24 * clipboard.pasteCount;
+  let viewportCenterWorld: { x: number; y: number } | null = null;
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (rect && rect.width > 0 && rect.height > 0) {
+    viewportCenterWorld = clientToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
   }
 
-  const idMap = new Map<string, string>();
-  const newSelectedNodes = new Set<string>();
-  for (const orig of clipboard.nodes) {
-    const copy: BoardNode = {
-      ...orig,
-      id: makeId(orig.type),
-      x: Math.round(orig.x + dx),
-      y: Math.round(orig.y + dy),
-    };
-    board.nodes.push(copy);
-    idMap.set(orig.id, copy.id);
-    newSelectedNodes.add(copy.id);
+  const materialized = materializeClipboardPaste(payload, {
+    targetWorld: targetWorld ?? null,
+    viewportCenterWorld,
+    targetBoardKey: props.viewportKey || '',
+    pasteIndex,
+    makeId,
+  });
+
+  if (
+    materialized.nodes.length === 0 &&
+    materialized.connectors.length === 0 &&
+    materialized.strokes.length === 0
+  ) {
+    return;
   }
 
-  const newConns: BoardConnector[] = [];
-  for (const c of clipboard.connectors) {
-    const nf = idMap.get(c.fromId);
-    const nt = idMap.get(c.toId);
-    if (nf && nt) {
-      newConns.push({
-        ...c,
-        id: makeId('conn'),
-        fromId: nf,
-        toId: nt,
-      });
-    }
-  }
-  board.connectors.push(...newConns);
-  selectedNodeIds.value = newSelectedNodes;
-  selectedConnectorIds.value = new Set(newConns.map((c) => c.id));
-  selectedStrokeIds.value = new Set();
+  board.nodes.push(...materialized.nodes);
+  board.connectors.push(...materialized.connectors);
+  board.strokes.push(...materialized.strokes);
+  selectedNodeIds.value = new Set(materialized.nodes.map((n) => n.id));
+  selectedConnectorIds.value = new Set(materialized.connectors.map((c) => c.id));
+  selectedStrokeIds.value = new Set(materialized.strokes.map((s) => s.id));
   emitBoardState();
 }
 
@@ -4036,17 +4040,33 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
 
-  if (isMod && e.key.toLowerCase() === 'c' && selectedNodeIds.value.size > 0) {
-    e.preventDefault();
-    copySelected();
-    return;
+  if (isMod && e.key.toLowerCase() === 'c' && totalSelectedCount.value > 0) {
+    const domSel = typeof window !== 'undefined' ? window.getSelection()?.toString()?.trim() : '';
+    if (!domSel) {
+      e.preventDefault();
+      copySelected();
+      return;
+    }
   }
 
-  if (isMod && e.key.toLowerCase() === 'v' && hasClipboard.value) {
-    e.preventDefault();
-    closeContextMenu();
-    pasteClipboard();
-    return;
+  if (isMod && e.key.toLowerCase() === 'x' && totalSelectedCount.value > 0) {
+    const domSel = typeof window !== 'undefined' ? window.getSelection()?.toString()?.trim() : '';
+    if (!domSel) {
+      e.preventDefault();
+      closeContextMenu();
+      cutSelected();
+      return;
+    }
+  }
+
+  if (isMod && e.key.toLowerCase() === 'v') {
+    syncSharedClipboard();
+    if (hasClipboard.value) {
+      e.preventDefault();
+      closeContextMenu();
+      pasteClipboard();
+      return;
+    }
   }
 
   if (isMod && e.key.toLowerCase() === 'a') {
@@ -4190,6 +4210,8 @@ onMounted(() => {
   window.addEventListener('resize', onWindowResize);
   window.addEventListener('beforeunload', flushSavedViewport);
   window.addEventListener('pagehide', flushSavedViewport);
+  window.addEventListener(CANVAS_CLIPBOARD_CHANGED_EVENT, syncSharedClipboard);
+  window.addEventListener('storage', onClipboardStorageEvent);
   if (pendingInitialAutoFit) {
     scheduleInitialAutoFit();
   }
@@ -4223,6 +4245,8 @@ onUnmounted(() => {
   window.removeEventListener('resize', onWindowResize);
   window.removeEventListener('beforeunload', flushSavedViewport);
   window.removeEventListener('pagehide', flushSavedViewport);
+  window.removeEventListener(CANVAS_CLIPBOARD_CHANGED_EVENT, syncSharedClipboard);
+  window.removeEventListener('storage', onClipboardStorageEvent);
 });
 
 const stageCursorClass = computed(() => {
@@ -6077,6 +6101,21 @@ const uid = Math.random().toString(36).slice(2, 7);
             </svg>
             <span class="ctx-label">Copy</span>
             <span class="ctx-kbd mono">⌘C</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            @click="runCtxAction(cutSelected)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="4.5" cy="11.5" r="2" stroke="currentColor" stroke-width="1.3" />
+              <circle cx="11.5" cy="11.5" r="2" stroke="currentColor" stroke-width="1.3" />
+              <path d="M5.9 10L11 3M10.1 10L5 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+            <span class="ctx-label">Cut</span>
+            <span class="ctx-kbd mono">⌘X</span>
           </button>
 
           <button

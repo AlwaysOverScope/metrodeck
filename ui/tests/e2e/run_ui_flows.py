@@ -4211,6 +4211,102 @@ def test_42_sidebar_drag_and_drop_reorganize(page: Page, h: FlowHarness) -> None
     h.assert_no_runtime_errors("sidebar_drag_and_drop_reorganize")
 
 
+def test_43_canvas_copy_paste_between_diagrams(page: Page, h: FlowHarness) -> None:
+    """Selecting nodes/sections/connectors in Diagram A, copying (Ctrl+C), switching to Diagram B, and pasting (Ctrl+V) transfers the full selection cleanly."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+    projects = projects_resp.get("projects") if isinstance(projects_resp, dict) else projects_resp
+    assert isinstance(projects, list) and len(projects) > 0
+    project_id = page.locator(".sf-sidebar select").first.input_value() or projects[0]["id"]
+
+    # Seed Source diagram with a Section containing two connected nodes, and an empty Target diagram
+    source_board = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "sec_copy", "type": "section", "x": 80, "y": 80, "w": 460, "h": 240, "text": "Copied Plane", "color": "sky"},
+                {"id": "n_copy_1", "type": "sticky", "x": 110, "y": 140, "w": 160, "h": 110, "text": "Service Alpha", "color": "amber", "parentId": "sec_copy"},
+                {"id": "n_copy_2", "type": "shape", "x": 340, "y": 140, "w": 160, "h": 110, "text": "Primary DB", "color": "emerald", "shapeVariant": "database", "parentId": "sec_copy"},
+            ],
+            "connectors": [
+                {"id": "c_copy", "fromId": "n_copy_1", "toId": "n_copy_2", "label": "SQL", "color": "sky", "direction": "forward"},
+            ],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    target_board = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_existing", "type": "sticky", "x": 100, "y": 100, "w": 180, "h": 110, "text": "Target Existing", "color": "violet"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    for rel_path, content in [
+        ("CopySource.board.json", source_board),
+        ("CopyTarget.board.json", target_board),
+    ]:
+        http_json(
+            f"{h.daemon_url}/api/v1/notes/file",
+            method="PUT",
+            body={"project_id": project_id, "path": rel_path, "content": content},
+        )
+
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    source_row = page.locator(".sf-tree-row--file", has_text="CopySource").first
+    target_row = page.locator(".sf-tree-row--file", has_text="CopyTarget").first
+    expect(source_row).to_be_visible(timeout=8_000)
+    expect(target_row).to_be_visible(timeout=8_000)
+
+    # 1. Open CopySource, select the 'Copied Plane' section pill, and press Ctrl+C
+    source_row.click()
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+    sec_header = stage.locator(".board-section .section-pill", has_text="Copied Plane").first
+    expect(sec_header).to_be_visible(timeout=5_000)
+    sec_header.click()
+    page.keyboard.press("Control+c")
+    page.wait_for_timeout(120)
+
+    # 2. Switch to CopyTarget and press Ctrl+V — section + both child nodes + connector must appear
+    target_row.click()
+    expect(stage.locator(".board-node", has_text="Target Existing").first).to_be_visible(timeout=8_000)
+    page.keyboard.press("Control+v")
+
+    expect(stage.locator(".board-section .section-pill", has_text="Copied Plane").first).to_be_visible(timeout=5_000)
+    expect(stage.locator(".board-node", has_text="Service Alpha").first).to_be_visible(timeout=5_000)
+    expect(stage.locator(".board-node", has_text="Primary DB").first).to_be_visible(timeout=5_000)
+    expect(stage.locator(".connector-label-pill", has_text="SQL").first).to_be_visible(timeout=5_000)
+
+    # 3. Also verify right-click 'Paste here' works on a fresh reload of CopyTarget
+    page.wait_for_timeout(750)  # allow autosave
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    page.locator(".sf-tree-row--file", has_text="CopyTarget").first.click()
+    expect(stage.locator(".board-node", has_text="Service Alpha").first).to_be_visible(timeout=8_000)
+
+    stage_box = stage.bounding_box()
+    assert stage_box is not None
+    page.mouse.click(stage_box["x"] + stage_box["width"] - 90, stage_box["y"] + 90, button="right")
+    paste_here = page.get_by_role("menuitem", name="Paste here").first
+    expect(paste_here).to_be_visible(timeout=5_000)
+    expect(paste_here).to_be_enabled(timeout=5_000)
+    paste_here.click()
+    expect(stage.locator(".board-node", has_text="Service Alpha")).to_have_count(2, timeout=5_000)
+
+    h.assert_no_runtime_errors("canvas_copy_paste_between_diagrams")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -4254,6 +4350,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("40_canvas_api_flow_diagram_and_mcp", test_40_canvas_api_flow_diagram_and_mcp),
     ("41_canvas_viewport_persistence_between_diagrams", test_41_canvas_viewport_persistence_between_diagrams),
     ("42_sidebar_drag_and_drop_reorganize", test_42_sidebar_drag_and_drop_reorganize),
+    ("43_canvas_copy_paste_between_diagrams", test_43_canvas_copy_paste_between_diagrams),
 ]
 
 
