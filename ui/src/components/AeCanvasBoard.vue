@@ -876,7 +876,6 @@ const connectorDrag = reactive<{
 });
 const cursorWorld = reactive({ x: 0, y: 0 });
 const spacePressed = ref(false);
-const ctrlPressed = ref(false);
 const stageActive = ref(false);
 
 function onStageActivate(e?: PointerEvent) {
@@ -1109,7 +1108,7 @@ function showHotspotsForNode(nodeId: string): boolean {
   if (editingNodeId.value === nodeId) return false;
   if (activeTool.value === 'connector') return true;
   if (connectorDrag.active) return true;
-  return activeTool.value === 'select' && ctrlPressed.value;
+  return false;
 }
 
 function isHotspotSnapped(nodeId: string, side: ConcreteAnchorSide): boolean {
@@ -1852,7 +1851,7 @@ function nodeById(id: string): BoardNode | undefined {
 }
 
 // ---- Pointer Interaction State ----
-type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se';
+type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 'e' | 's' | 'w';
 
 const interaction = reactive<{
   mode: 'none' | 'pan' | 'drag-nodes' | 'marquee' | 'resize' | 'draw' | 'create-drag';
@@ -2121,9 +2120,6 @@ function onStagePointerDown(e: PointerEvent) {
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
   pointerOnStage = true;
-  if (ctrlPressed.value !== Boolean(e.ctrlKey || e.metaKey)) {
-    ctrlPressed.value = Boolean(e.ctrlKey || e.metaKey);
-  }
   emitCanvasCollabPresence(false);
 
   if (activeTool.value === 'connector') {
@@ -2341,22 +2337,6 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
 
   finishInlineNodeEdit();
 
-  // Ctrl/Cmd + click on a regular (non-section) node in Select mode starts an arrow from the nearest edge point
-  if (activeTool.value === 'select' && (e.ctrlKey || e.metaKey) && node.type !== 'section') {
-    e.preventDefault();
-    ctrlPressed.value = true;
-    const world = clientToWorld(e.clientX, e.clientY);
-    const hp = findNearestHotspot([node], world.x, world.y, board.viewport.zoom);
-    startNewConnectorDrag(e, {
-      fromId: node.id,
-      fromAnchor: hp ? hp.side : null,
-      fromPoint: null,
-      cursorX: hp ? hp.x : world.x,
-      cursorY: hp ? hp.y : world.y,
-    });
-    return;
-  }
-
   if (activeTool.value === 'connector') {
     const world = clientToWorld(e.clientX, e.clientY);
     if (!pendingConnectorFromId.value) {
@@ -2571,9 +2551,6 @@ function onStagePointerMove(e: PointerEvent) {
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
   pointerOnStage = true;
-  if (ctrlPressed.value !== Boolean(e.ctrlKey || e.metaKey)) {
-    ctrlPressed.value = Boolean(e.ctrlKey || e.metaKey);
-  }
   emitCanvasCollabPresence(false);
 
   if (activeTool.value === 'connector' && pendingConnectorFromId.value && !connectorDrag.active) {
@@ -3898,9 +3875,6 @@ function onKeyDown(e: KeyboardEvent) {
   if (typing) return;
 
   const isMod = e.metaKey || e.ctrlKey;
-  if (e.key === 'Control' || e.key === 'Meta' || isMod) {
-    ctrlPressed.value = true;
-  }
 
   if (isMod && !e.altKey && e.key.toLowerCase() === 'z') {
     e.preventDefault();
@@ -4021,9 +3995,6 @@ function onKeyUp(e: KeyboardEvent) {
   if (e.code === 'Space') {
     spacePressed.value = false;
   }
-  if (e.key === 'Control' || e.key === 'Meta' || (!e.ctrlKey && !e.metaKey)) {
-    ctrlPressed.value = false;
-  }
 }
 
 function onWindowPointerDown(e: PointerEvent) {
@@ -4031,7 +4002,6 @@ function onWindowPointerDown(e: PointerEvent) {
   if (props.embedded && stageActive.value && (!target || !stageRef.value?.contains(target))) {
     stageActive.value = false;
     spacePressed.value = false;
-    ctrlPressed.value = false;
   }
   if (!contextMenu.open) return;
   if (target && contextMenuRef.value?.contains(target)) return;
@@ -4050,7 +4020,6 @@ function onWindowFocusIn(e: FocusEvent) {
   if (props.embedded && stageActive.value && (!target || !stageRef.value?.contains(target))) {
     stageActive.value = false;
     spacePressed.value = false;
-    ctrlPressed.value = false;
   }
 }
 
@@ -4061,7 +4030,6 @@ function onWindowBlur() {
   externalDrop.depth = 0;
   stageActive.value = false;
   spacePressed.value = false;
-  ctrlPressed.value = false;
   interaction.detachSectionMove = false;
   activePointers.clear();
   pinchState = null;
@@ -4293,16 +4261,24 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
         </template>
 
-        <!-- Resize Handles when single selected (hidden while holding Ctrl for arrow hotspots) -->
+        <!-- Edge & Corner Resize Handles when single selected -->
         <template
           v-if="
             selectedNodeIds.size === 1 &&
             selectedNodeIds.has(sec.id) &&
             activeTool === 'select' &&
-            editingNodeId !== sec.id &&
-            !ctrlPressed
+            editingNodeId !== sec.id
           "
         >
+          <span
+            v-for="edge in (['n', 'e', 's', 'w'] as const)"
+            :key="`edge-${edge}`"
+            class="resize-edge"
+            :class="`resize-edge--${edge}`"
+            :data-resize-edge="edge"
+            @pointerdown="onResizePointerDown(sec, edge, $event)"
+            @dblclick.stop
+          />
           <span
             v-for="h in (['nw', 'ne', 'sw', 'se'] as const)"
             :key="h"
@@ -4768,16 +4744,24 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
         </template>
 
-        <!-- Selection Resize Handles (hidden while holding Ctrl for arrow hotspots) -->
+        <!-- Selection Edge & Corner Resize Handles -->
         <template
           v-if="
             selectedNodeIds.size === 1 &&
             selectedNodeIds.has(node.id) &&
             activeTool === 'select' &&
-            editingNodeId !== node.id &&
-            !ctrlPressed
+            editingNodeId !== node.id
           "
         >
+          <span
+            v-for="edge in (['n', 'e', 's', 'w'] as const)"
+            :key="`edge-${edge}`"
+            class="resize-edge"
+            :class="`resize-edge--${edge}`"
+            :data-resize-edge="edge"
+            @pointerdown="onResizePointerDown(node, edge, $event)"
+            @dblclick.stop
+          />
           <span
             v-for="h in (['nw', 'ne', 'sw', 'se'] as const)"
             :key="h"
@@ -6527,6 +6511,7 @@ const uid = Math.random().toString(36).slice(2, 7);
   position: absolute;
   top: -13px;
   left: 14px;
+  z-index: 16;
   padding: 2px 10px;
   border-radius: 999px;
   color: #0b0f17;
@@ -6893,6 +6878,86 @@ const uid = Math.random().toString(36).slice(2, 7);
   outline: none;
   width: 96px;
   text-align: center;
+}
+
+/* Full-Length Edge Resize Strips (single-axis scale) */
+.resize-edge {
+  position: absolute;
+  z-index: 13;
+  background: transparent;
+}
+
+.resize-edge::after {
+  content: '';
+  position: absolute;
+  border-radius: 999px;
+  background: var(--ae-accent-primary);
+  opacity: 0;
+  transition: opacity 110ms ease;
+}
+
+.resize-edge:hover::after {
+  opacity: 0.72;
+}
+
+.resize-edge--n {
+  top: -5px;
+  left: 8px;
+  right: 8px;
+  height: 10px;
+  cursor: ns-resize;
+}
+
+.resize-edge--n::after {
+  left: 0;
+  right: 0;
+  top: 4px;
+  height: 2px;
+}
+
+.resize-edge--s {
+  bottom: -5px;
+  left: 8px;
+  right: 8px;
+  height: 10px;
+  cursor: ns-resize;
+}
+
+.resize-edge--s::after {
+  left: 0;
+  right: 0;
+  bottom: 4px;
+  height: 2px;
+}
+
+.resize-edge--w {
+  left: -5px;
+  top: 8px;
+  bottom: 8px;
+  width: 10px;
+  cursor: ew-resize;
+}
+
+.resize-edge--w::after {
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 2px;
+}
+
+.resize-edge--e {
+  right: -5px;
+  top: 8px;
+  bottom: 8px;
+  width: 10px;
+  cursor: ew-resize;
+}
+
+.resize-edge--e::after {
+  top: 0;
+  bottom: 0;
+  right: 4px;
+  width: 2px;
 }
 
 /* Corner Resize Handles */

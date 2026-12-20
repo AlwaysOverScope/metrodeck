@@ -83,4 +83,39 @@ describe('canvasSnap', () => {
     assert.equal(res.x + res.w, 300);
     assert.equal(res.guides.some((g) => g.axis === 'x' && g.pos === 300), true);
   });
+
+  it('single-edge resize handles (n/e/s/w) snap ONLY the moving edge and leave perpendicular axis untouched', () => {
+    const others: SnapRect[] = [{ id: 'ref', x: 100, y: 50, w: 200, h: 120 }];
+    // East edge near ref right (300), while bottom edge is also near ref bottom (170):
+    // ONLY east edge should snap; y and h must remain untouched!
+    const resE = computeResizeSnap({ x: 100, y: 80, w: 197, h: 88 }, 'e', others, 60, 40, 1);
+    assert.equal(resE.x, 100);
+    assert.equal(resE.w, 200);
+    assert.equal(resE.y, 80);
+    assert.equal(resE.h, 88);
+    assert.equal(resE.guides.length, 1);
+    assert.equal(resE.guides[0].axis, 'x');
+
+    // South edge near ref bottom (170), while right edge is near ref right (300):
+    // ONLY south edge should snap; x and w must remain untouched!
+    const resS = computeResizeSnap({ x: 100, y: 80, w: 197, h: 88 }, 's', others, 60, 40, 1);
+    assert.equal(resS.x, 100);
+    assert.equal(resS.w, 197);
+    assert.equal(resS.y, 80);
+    assert.equal(resS.h, 90);
+    assert.equal(resS.guides.length, 1);
+    assert.equal(resS.guides[0].axis, 'y');
+
+    // West edge near ref left (100)
+    const resW = computeResizeSnap({ x: 103, y: 80, w: 150, h: 88 }, 'w', others, 60, 40, 1);
+    assert.equal(resW.x, 100);
+    assert.equal(resW.w, 153);
+    assert.equal(resW.h, 88);
+
+    // North edge near ref top (50)
+    const resN = computeResizeSnap({ x: 140, y: 53, w: 150, h: 88 }, 'n', others, 60, 40, 1);
+    assert.equal(resN.y, 50);
+    assert.equal(resN.h, 91);
+    assert.equal(resN.w, 150);
+  });
 });

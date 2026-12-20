@@ -40,7 +40,7 @@ export interface DragSnapResult {
   spacingGuides: SnapSpacingGuide[];
 }
 
-export type SnapResizeHandle = 'nw' | 'ne' | 'sw' | 'se';
+export type SnapResizeHandle = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 'e' | 's' | 'w';
 
 export interface ResizeSnapResult {
   x: number;
@@ -433,7 +433,8 @@ export function computeDragSnap(
 }
 
 /**
- * Compute edge snapping while resizing a node from a corner handle (`nw`, `ne`, `sw`, `se`).
+ * Compute edge snapping while resizing a node from a corner (`nw`, `ne`, `sw`, `se`)
+ * or single-edge (`n`, `e`, `s`, `w`) handle. Only snaps edges that are actually moving.
  */
 export function computeResizeSnap(
   rect: { x: number; y: number; w: number; h: number },
@@ -452,73 +453,77 @@ export function computeResizeSnap(
   let { x, y, w, h } = rect;
   const guides: SnapAlignmentGuide[] = [];
 
-  const movingLeft = handle === 'nw' || handle === 'sw';
-  const movingRight = handle === 'ne' || handle === 'se';
-  const movingTop = handle === 'nw' || handle === 'ne';
-  const movingBottom = handle === 'sw' || handle === 'se';
+  const movingLeft = handle === 'nw' || handle === 'sw' || handle === 'w';
+  const movingRight = handle === 'ne' || handle === 'se' || handle === 'e';
+  const movingTop = handle === 'nw' || handle === 'ne' || handle === 'n';
+  const movingBottom = handle === 'sw' || handle === 'se' || handle === 's';
 
-  // Snap moving vertical edge (left or right)
-  const targetEdgeX = movingLeft ? x : x + w;
-  let bestDeltaX = 0;
-  let bestAbsX = threshold + 0.001;
-  let matchedX: { pos: number; start: number; end: number } | null = null;
+  // Snap moving vertical edge (left or right) only when resizing horizontally
+  if (movingLeft || movingRight) {
+    const targetEdgeX = movingLeft ? x : x + w;
+    let bestDeltaX = 0;
+    let bestAbsX = threshold + 0.001;
+    let matchedX: { pos: number; start: number; end: number } | null = null;
 
-  for (const o of others) {
-    const candidates = [o.x, o.x + o.w / 2, o.x + o.w];
-    for (const c of candidates) {
-      const d = c - targetEdgeX;
-      const abs = Math.abs(d);
-      if (abs < bestAbsX) {
-        const nextW = movingLeft ? w - d : w + d;
-        if (nextW >= minW) {
-          bestAbsX = abs;
-          bestDeltaX = d;
-          matchedX = { pos: c, start: Math.min(y, o.y), end: Math.max(y + h, o.y + o.h) };
+    for (const o of others) {
+      const candidates = [o.x, o.x + o.w / 2, o.x + o.w];
+      for (const c of candidates) {
+        const d = c - targetEdgeX;
+        const abs = Math.abs(d);
+        if (abs < bestAbsX) {
+          const nextW = movingLeft ? w - d : w + d;
+          if (nextW >= minW) {
+            bestAbsX = abs;
+            bestDeltaX = d;
+            matchedX = { pos: c, start: Math.min(y, o.y), end: Math.max(y + h, o.y + o.h) };
+          }
         }
       }
     }
-  }
 
-  if (matchedX) {
-    if (movingLeft) {
-      x += bestDeltaX;
-      w -= bestDeltaX;
-    } else if (movingRight) {
-      w += bestDeltaX;
+    if (matchedX) {
+      if (movingLeft) {
+        x += bestDeltaX;
+        w -= bestDeltaX;
+      } else if (movingRight) {
+        w += bestDeltaX;
+      }
+      guides.push({ axis: 'x', pos: matchedX.pos, start: matchedX.start, end: matchedX.end, kind: 'edge' });
     }
-    guides.push({ axis: 'x', pos: matchedX.pos, start: matchedX.start, end: matchedX.end, kind: 'edge' });
   }
 
-  // Snap moving horizontal edge (top or bottom)
-  const targetEdgeY = movingTop ? y : y + h;
-  let bestDeltaY = 0;
-  let bestAbsY = threshold + 0.001;
-  let matchedY: { pos: number; start: number; end: number } | null = null;
+  // Snap moving horizontal edge (top or bottom) only when resizing vertically
+  if (movingTop || movingBottom) {
+    const targetEdgeY = movingTop ? y : y + h;
+    let bestDeltaY = 0;
+    let bestAbsY = threshold + 0.001;
+    let matchedY: { pos: number; start: number; end: number } | null = null;
 
-  for (const o of others) {
-    const candidates = [o.y, o.y + o.h / 2, o.y + o.h];
-    for (const c of candidates) {
-      const d = c - targetEdgeY;
-      const abs = Math.abs(d);
-      if (abs < bestAbsY) {
-        const nextH = movingTop ? h - d : h + d;
-        if (nextH >= minH) {
-          bestAbsY = abs;
-          bestDeltaY = d;
-          matchedY = { pos: c, start: Math.min(x, o.x), end: Math.max(x + w, o.x + o.w) };
+    for (const o of others) {
+      const candidates = [o.y, o.y + o.h / 2, o.y + o.h];
+      for (const c of candidates) {
+        const d = c - targetEdgeY;
+        const abs = Math.abs(d);
+        if (abs < bestAbsY) {
+          const nextH = movingTop ? h - d : h + d;
+          if (nextH >= minH) {
+            bestAbsY = abs;
+            bestDeltaY = d;
+            matchedY = { pos: c, start: Math.min(x, o.x), end: Math.max(x + w, o.x + o.w) };
+          }
         }
       }
     }
-  }
 
-  if (matchedY) {
-    if (movingTop) {
-      y += bestDeltaY;
-      h -= bestDeltaY;
-    } else if (movingBottom) {
-      h += bestDeltaY;
+    if (matchedY) {
+      if (movingTop) {
+        y += bestDeltaY;
+        h -= bestDeltaY;
+      } else if (movingBottom) {
+        h += bestDeltaY;
+      }
+      guides.push({ axis: 'y', pos: matchedY.pos, start: matchedY.start, end: matchedY.end, kind: 'edge' });
     }
-    guides.push({ axis: 'y', pos: matchedY.pos, start: matchedY.start, end: matchedY.end, kind: 'edge' });
   }
 
   return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h), guides };

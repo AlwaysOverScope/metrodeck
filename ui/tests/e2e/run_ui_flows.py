@@ -2841,23 +2841,59 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     page.mouse.up()
     expect(conn_group).to_have_attribute("data-to-anchor", "free", timeout=5_000)
 
-    # 9. In Select mode without Ctrl, selecting Sticky shows resize handles with ZERO arrow hotspots
-    #    (no interference with resizing). Holding Ctrl reveals arrow drag hotspots so Ctrl+drag connects!
+    # 9. In Select mode, selecting Sticky shows 4 corner resize handles + 4 single-edge resize strips
+    #    with ZERO arrow hotspots (even if Ctrl is held); dragging right/bottom edges scales ONLY that edge!
     sticky.click()
     expect(sticky.locator(".resize-handle")).to_have_count(4, timeout=5_000)
+    expect(sticky.locator(".resize-edge")).to_have_count(4, timeout=5_000)
     expect(sticky.locator(".node-hotspot")).to_have_count(0, timeout=5_000)
 
-    page.keyboard.down("Control")
+    before_edge_box = sticky.bounding_box()
+    assert before_edge_box is not None
+    # Drag east (right) edge right by +50px -> width grows, height stays unchanged!
+    e_edge = sticky.locator(".resize-edge--e").first
+    e_box = e_edge.bounding_box()
+    assert e_box is not None
+    page.mouse.move(e_box["x"] + e_box["width"] * 0.5, e_box["y"] + e_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(e_box["x"] + e_box["width"] * 0.5 + 50, e_box["y"] + e_box["height"] * 0.5 + 35, steps=8)
+    page.mouse.up()
+    after_e_box = sticky.bounding_box()
+    assert after_e_box is not None
+    assert after_e_box["width"] - before_edge_box["width"] >= 40, (
+        f"Expected east edge drag to widen node: {before_edge_box} -> {after_e_box}"
+    )
+    assert abs(after_e_box["height"] - before_edge_box["height"]) <= 2, (
+        f"Expected east edge drag to keep height unchanged: {before_edge_box} -> {after_e_box}"
+    )
+
+    # Drag south (bottom) edge down by +45px -> height grows, width stays unchanged!
+    s_edge = sticky.locator(".resize-edge--s").first
+    s_box = s_edge.bounding_box()
+    assert s_box is not None
+    page.mouse.move(s_box["x"] + s_box["width"] * 0.5, s_box["y"] + s_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(s_box["x"] + s_box["width"] * 0.5 + 30, s_box["y"] + s_box["height"] * 0.5 + 45, steps=8)
+    page.mouse.up()
+    after_s_box = sticky.bounding_box()
+    assert after_s_box is not None
+    assert after_s_box["height"] - after_e_box["height"] >= 35, (
+        f"Expected south edge drag to increase height: {after_e_box} -> {after_s_box}"
+    )
+    assert abs(after_s_box["width"] - after_e_box["width"]) <= 2, (
+        f"Expected south edge drag to keep width unchanged: {after_e_box} -> {after_s_box}"
+    )
+
+    # 9b. Switch to Connector Arrow (C) mode -> hotspots appear cleanly; drag bottom -> bottom connects!
+    page.locator(".sf-canvas-wrap .dock-tool[title='Connector Arrow (C)']").first.click()
     sticky_bottom_hs = sticky.locator(".node-hotspot--bottom").first
     expect(sticky_bottom_hs).to_be_visible(timeout=5_000)
-    expect(sticky.locator(".resize-handle")).to_have_count(0, timeout=5_000)
     hs_box = sticky_bottom_hs.bounding_box()
     assert hs_box is not None
     page.mouse.move(hs_box["x"] + hs_box["width"] * 0.5, hs_box["y"] + hs_box["height"] * 0.5)
     page.mouse.down()
     page.mouse.move(shape_box["x"] + shape_box["width"] * 0.5, shape_box["y"] + shape_box["height"], steps=10)
     page.mouse.up()
-    page.keyboard.up("Control")
     expect(stage.locator(".connector-group")).to_have_count(2, timeout=5_000)
     second_conn = stage.locator(".connector-group").nth(1)
     expect(second_conn).to_have_attribute("data-from-anchor", "bottom", timeout=5_000)
