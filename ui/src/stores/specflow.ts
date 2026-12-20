@@ -18,6 +18,7 @@ import {
   remapMovedRecordKeys,
 } from '@/utils/folderTree';
 import { remapSavedCanvasViewport } from '@/utils/canvasViewport';
+import { remapNoteTreeOrderOnMove } from '@/utils/noteTreeOrder';
 import type {
   AgentRuntime,
   AgentSessionSpec,
@@ -1701,11 +1702,11 @@ export const useSpecFlowStore = defineStore('specflow', () => {
     notesTree.value = tree.entries ?? [];
   }
 
-  async function moveSpecToFolder(fromPath: string, toFolder: string) {
+  async function moveSpecToFolder(fromPath: string, toFolder: string): Promise<string | null> {
     const existing = notesTree.value.find((e) => e.rel_path === fromPath);
     const isFolder = existing?.kind === 'folder';
     if (isInvalidFolderDropTarget(fromPath, isFolder ? 'folder' : 'file', toFolder)) {
-      return;
+      return null;
     }
     const res = await app.notesMoveEntry(fromPath, toFolder, projectId.value);
     const nextPath =
@@ -1734,6 +1735,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
         }
       }
       remapSavedCanvasViewport(projectId.value, fromPath, nextPath, isFolder);
+      remapNoteTreeOrderOnMove(projectId.value, fromPath, nextPath, isFolder);
     }
     for (const anc of ancestorFolderPaths(nextPath)) {
       collapsedFolders.value[anc] = false;
@@ -1748,6 +1750,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
       isFolder ? 'Moved folder' : 'Moved spec',
       `${isFolder ? fromPath.split('/').pop() || fromPath : displayNameForPath(fromPath)} → ${toFolder || 'Root'}`
     );
+    return nextPath;
   }
 
   async function deleteSpecEntry(relPath: string) {
@@ -2539,6 +2542,7 @@ export const useSpecFlowStore = defineStore('specflow', () => {
           activeSpecPath.value = detail.to_path;
           activeContentLoadedPath.value = detail.to_path;
           remapSavedCanvasViewport(projectId.value, detail.from_path, detail.to_path, false);
+          remapNoteTreeOrderOnMove(projectId.value, detail.from_path, detail.to_path, false);
         }
         const stillExists = Boolean(
           activeSpecPath.value &&
