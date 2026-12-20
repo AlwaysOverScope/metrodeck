@@ -2817,6 +2817,7 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     assert conn_path.get_attribute("marker-end") is not None
 
     # 7. Drag the selected connector's end handle to Shape's top hotspot -> lands on 'top'
+    page.wait_for_timeout(140)  # let context menu transition finish before dragging endpoint handle
     end_handle = stage.locator(".connector-endpoint-handle--end").first
     expect(end_handle).to_be_visible(timeout=5_000)
     eh_box = end_handle.bounding_box()
@@ -2825,7 +2826,8 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     page.mouse.move(eh_box["x"] + eh_box["width"] * 0.5, eh_box["y"] + eh_box["height"] * 0.5)
     page.mouse.down()
     # Move directly to Shape's top-center hotspot
-    page.mouse.move(shape_box["x"] + shape_box["width"] * 0.5, shape_box["y"], steps=10)
+    page.mouse.move(shape_box["x"] + shape_box["width"] * 0.5, shape_box["y"], steps=12)
+    page.wait_for_timeout(60)
     page.mouse.up()
     expect(conn_group).to_have_attribute("data-to-anchor", "top", timeout=5_000)
 
