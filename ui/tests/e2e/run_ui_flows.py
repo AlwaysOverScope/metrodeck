@@ -4080,6 +4080,137 @@ def test_41_canvas_viewport_persistence_between_diagrams(page: Page, h: FlowHarn
     h.assert_no_runtime_errors("canvas_viewport_persistence_between_diagrams")
 
 
+def test_42_sidebar_drag_and_drop_reorganize(page: Page, h: FlowHarness) -> None:
+    """Users can drag-and-drop left-side files to reorder and move into/out of folders in both SpecFlow and Notes."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+    projects = projects_resp.get("projects") if isinstance(projects_resp, dict) else projects_resp
+    assert isinstance(projects, list) and len(projects) > 0
+    project_id = page.locator(".sf-sidebar select").first.input_value() or projects[0]["id"]
+
+    # Seed 1 folder (sorts last among folders) + 3 files (sort first among files) so all 4 rows sit adjacent
+    http_json(
+        f"{h.daemon_url}/api/v1/notes/folder",
+        method="POST",
+        body={"project_id": project_id, "path": "zz_OrgBucket"},
+    )
+    for fname in ["01_OrgAlpha.md", "02_OrgBeta.md", "03_OrgGamma.md"]:
+        http_json(
+            f"{h.daemon_url}/api/v1/notes/file",
+            method="PUT",
+            body={"project_id": project_id, "path": fname, "content": f"# {fname}\n"},
+        )
+
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    def sf_paths() -> list[str]:
+        return page.locator(".sf-tree-scroll .sf-tree-row[data-rel-path]").evaluate_all(
+            "els => els.map(e => e.getAttribute('data-rel-path') || '')"
+        )
+
+    alpha_sf = page.locator(".sf-tree-row[data-rel-path='01_OrgAlpha.md']").first
+    beta_sf = page.locator(".sf-tree-row[data-rel-path='02_OrgBeta.md']").first
+    gamma_sf = page.locator(".sf-tree-row[data-rel-path='03_OrgGamma.md']").first
+    bucket_sf = page.locator(".sf-tree-row[data-rel-path='zz_OrgBucket']").first
+    expect(alpha_sf).to_be_visible(timeout=8_000)
+    expect(gamma_sf).to_be_visible(timeout=8_000)
+    expect(bucket_sf).to_be_visible(timeout=8_000)
+    bucket_sf.scroll_into_view_if_needed()
+
+    # 1. SpecFlow: drag 03_OrgGamma above 01_OrgAlpha (same-folder reorder)
+    paths_before = sf_paths()
+    assert paths_before.index("01_OrgAlpha.md") < paths_before.index("03_OrgGamma.md")
+    gamma_sf.drag_to(alpha_sf, target_position={"x": 40, "y": 3})
+    page.wait_for_timeout(180)
+    paths_after_reorder = sf_paths()
+    assert paths_after_reorder.index("03_OrgGamma.md") < paths_after_reorder.index("01_OrgAlpha.md"), (
+        f"Expected 03_OrgGamma before 01_OrgAlpha in SpecFlow, got: {paths_after_reorder}"
+    )
+
+    # 2. SpecFlow: drag 02_OrgBeta into zz_OrgBucket (middle of folder row)
+    bucket_sf.scroll_into_view_if_needed()
+    bucket_box = bucket_sf.bounding_box()
+    assert bucket_box is not None
+    beta_sf.drag_to(
+        bucket_sf,
+        target_position={"x": 40, "y": max(8, bucket_box["height"] * 0.5)},
+    )
+    moved_beta_sf = page.locator(".sf-tree-row[data-rel-path='zz_OrgBucket/02_OrgBeta.md']").first
+    expect(moved_beta_sf).to_be_visible(timeout=8_000)
+
+    # 3. SpecFlow: drag zz_OrgBucket/02_OrgBeta.md back to root right after 03_OrgGamma.md
+    gamma_sf.scroll_into_view_if_needed()
+    gamma_box = gamma_sf.bounding_box()
+    assert gamma_box is not None
+    moved_beta_sf.drag_to(
+        gamma_sf,
+        target_position={"x": 40, "y": max(10, gamma_box["height"] - 3)},
+    )
+    beta_back_sf = page.locator(".sf-tree-row[data-rel-path='02_OrgBeta.md']").first
+    expect(beta_back_sf).to_be_visible(timeout=8_000)
+    paths_after_return = sf_paths()
+    assert paths_after_return.index("03_OrgGamma.md") < paths_after_return.index("02_OrgBeta.md") < paths_after_return.index("01_OrgAlpha.md"), (
+        f"Expected 03_OrgGamma < 02_OrgBeta < 01_OrgAlpha in SpecFlow, got: {paths_after_return}"
+    )
+
+    # 4. Regular Notes (/projects): verify shared custom order carries over, then reorder + move into folder
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+
+    def vault_paths() -> list[str]:
+        return page.locator(".vault-tree .tree-row[data-rel-path]").evaluate_all(
+            "els => els.map(e => e.getAttribute('data-rel-path') || '')"
+        )
+
+    alpha_nv = page.locator(".vault-tree .tree-row[data-rel-path='01_OrgAlpha.md']").first
+    gamma_nv = page.locator(".vault-tree .tree-row[data-rel-path='03_OrgGamma.md']").first
+    bucket_nv = page.locator(".vault-tree .tree-row[data-rel-path='zz_OrgBucket']").first
+    expect(alpha_nv).to_be_visible(timeout=8_000)
+    expect(gamma_nv).to_be_visible(timeout=8_000)
+    expect(bucket_nv).to_be_visible(timeout=8_000)
+    bucket_nv.scroll_into_view_if_needed()
+
+    nv_initial = vault_paths()
+    assert nv_initial.index("03_OrgGamma.md") < nv_initial.index("02_OrgBeta.md") < nv_initial.index("01_OrgAlpha.md"), (
+        f"Expected shared order in ProjectsView, got: {nv_initial}"
+    )
+
+    # Drag 01_OrgAlpha above 03_OrgGamma in ProjectsView
+    alpha_nv.drag_to(gamma_nv, target_position={"x": 40, "y": 3})
+    page.wait_for_timeout(180)
+    nv_reordered = vault_paths()
+    assert nv_reordered.index("01_OrgAlpha.md") < nv_reordered.index("03_OrgGamma.md"), (
+        f"Expected 01_OrgAlpha before 03_OrgGamma in ProjectsView, got: {nv_reordered}"
+    )
+
+    # Drag 03_OrgGamma into zz_OrgBucket in ProjectsView
+    bucket_nv.scroll_into_view_if_needed()
+    bucket_nv_box = bucket_nv.bounding_box()
+    assert bucket_nv_box is not None
+    gamma_nv.drag_to(
+        bucket_nv,
+        target_position={"x": 40, "y": max(8, bucket_nv_box["height"] * 0.5)},
+    )
+    expect(page.locator(".vault-tree .tree-row[data-rel-path='zz_OrgBucket/03_OrgGamma.md']").first).to_be_visible(
+        timeout=8_000
+    )
+
+    # Reload /projects and verify both folder move and custom order persist
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".vault-tree .tree-row[data-rel-path='zz_OrgBucket/03_OrgGamma.md']").first).to_be_visible(
+        timeout=8_000
+    )
+    nv_reloaded = vault_paths()
+    assert nv_reloaded.index("01_OrgAlpha.md") < nv_reloaded.index("02_OrgBeta.md"), (
+        f"Expected custom order to persist after reload, got: {nv_reloaded}"
+    )
+
+    h.assert_no_runtime_errors("sidebar_drag_and_drop_reorganize")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -4122,6 +4253,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("39_presentation_annotation_overlay", test_39_presentation_annotation_overlay),
     ("40_canvas_api_flow_diagram_and_mcp", test_40_canvas_api_flow_diagram_and_mcp),
     ("41_canvas_viewport_persistence_between_diagrams", test_41_canvas_viewport_persistence_between_diagrams),
+    ("42_sidebar_drag_and_drop_reorganize", test_42_sidebar_drag_and_drop_reorganize),
 ]
 
 

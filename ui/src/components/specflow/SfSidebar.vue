@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useAppStore } from '@/stores/app';
 import { useSpecFlowStore } from '@/stores/specflow';
 import { shouldTriggerHoverRenameKey } from '@/utils/hoverRenameShortcut';
@@ -14,10 +14,20 @@ import {
 } from '@/composables/useContextMenu';
 import {
   buildNestedFolderTree,
+  computeTreeDropTarget,
   flattenVisibleFolderTree,
-  isInvalidFolderDropTarget,
+  normalizeVaultRelPath,
+  parentFolderOf,
+  type FolderOrderMap,
   type FolderTreeNode,
+  type TreeDropTarget,
 } from '@/utils/folderTree';
+import {
+  applyTreeDropOrder,
+  clearNoteTreeOrder,
+  loadNoteTreeOrder,
+  NOTE_TREE_ORDER_CHANGED_EVENT,
+} from '@/utils/noteTreeOrder';
 import { METRODECK_ENTRY_MIME } from '@/utils/canvasDrop';
 
 const props = defineProps<{
@@ -53,10 +63,49 @@ const sf = useSpecFlowStore();
 const sidebarWidth = ref<number>(loadSidebarWidth());
 const draggingSpecPath = ref<string | null>(null);
 const draggingKind = ref<'file' | 'folder' | null>(null);
-const dragOverFolder = ref<string | null>(null); // '' = vault root, 'a/b' = folder
+const dropTarget = ref<TreeDropTarget | null>(null);
+const treeOrderMap = ref<FolderOrderMap>(loadNoteTreeOrder(sf.projectId));
+let hoverExpandTimer: ReturnType<typeof setTimeout> | null = null;
+let hoverExpandFolder: string | null = null;
 const permDropdownOpen = ref(false);
 const permWrapEl = ref<HTMLElement | null>(null);
 const busyPermKey = ref<string | null>(null);
+
+function syncTreeOrderFromStorage() {
+  treeOrderMap.value = loadNoteTreeOrder(sf.projectId);
+}
+
+watch(
+  () => sf.projectId,
+  () => {
+    syncTreeOrderFromStorage();
+  }
+);
+
+function clearHoverExpand() {
+  if (hoverExpandTimer) {
+    clearTimeout(hoverExpandTimer);
+    hoverExpandTimer = null;
+  }
+  hoverExpandFolder = null;
+}
+
+function scheduleHoverExpand(folderPath: string) {
+  if (!sf.collapsedFolders[folderPath]) {
+    clearHoverExpand();
+    return;
+  }
+  if (hoverExpandFolder === folderPath && hoverExpandTimer) return;
+  clearHoverExpand();
+  hoverExpandFolder = folderPath;
+  hoverExpandTimer = setTimeout(() => {
+    hoverExpandTimer = null;
+    if (dropTarget.value?.position === 'inside' && dropTarget.value.targetPath === folderPath) {
+      sf.collapsedFolders[folderPath] = false;
+    }
+    hoverExpandFolder = null;
+  }, 550);
+}
 
 function loadSidebarWidth(): number {
   try {
@@ -183,14 +232,17 @@ onMounted(() => {
   document.addEventListener('mousedown', onDocClick);
   window.addEventListener('keydown', onDocKeydown);
   window.addEventListener('blur', onSidebarWindowBlur);
+  window.addEventListener(NOTE_TREE_ORDER_CHANGED_EVENT, syncTreeOrderFromStorage);
 });
 
 onUnmounted(() => {
   resizing = false;
+  clearHoverExpand();
   hoveredAgentId.value = null;
   document.removeEventListener('mousedown', onDocClick);
   window.removeEventListener('keydown', onDocKeydown);
   window.removeEventListener('blur', onSidebarWindowBlur);
+  window.removeEventListener(NOTE_TREE_ORDER_CHANGED_EVENT, syncTreeOrderFromStorage);
 });
 
 type TreeNode = FolderTreeNode<NoteTreeEntry>;
@@ -206,7 +258,7 @@ const treeNodes = computed<TreeNode[]>(() => {
       e.kind === 'folder' ||
       (!sf.isContextPath(e.rel_path) && !archived.has(e.rel_path))
   );
-  return buildNestedFolderTree(visible);
+  return buildNestedFolderTree(visible, treeOrderMap.value);
 });
 
 const flattenedTree = computed<TreeNode[]>(() =>
@@ -317,31 +369,164 @@ function onDragStartEntry(entry: NoteTreeEntry, ev: DragEvent) {
   }
 }
 
-function onDragOverFolder(folderPath: string, ev: DragEvent) {
+function getSiblingNamesForFolder(folderPath: string): string[] {
+  const norm = normalizeVaultRelPath(folderPath);
+  if (!norm) return treeNodes.value.map((n) => n.entry.name);
+  const findFolder = (nodes: TreeNode[]): TreeNode | null => {
+    for (const n of nodes) {
+      if (n.isFolder && normalizeVaultRelPath(n.entry.rel_path) === norm) return n;
+      if (n.children.length > 0) {
+        const hit = findFolder(n.children);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  const found = findFolder(treeNodes.value);
+  return found ? found.children.map((c) => c.entry.name) : [];
+}
+
+function resolveRowDropTarget(node: TreeNode, ev: DragEvent): TreeDropTarget | null {
+  const src = draggingSpecPath.value || ev.dataTransfer?.getData('text/plain') || '';
+  const kind = draggingKind.value ?? 'file';
+  if (!src) return null;
+  const el = ev.currentTarget as HTMLElement | null;
+  let yRatio = 0.5;
+  if (el && ev.clientY > 0) {
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0) {
+      yRatio = (ev.clientY - rect.top) / rect.height;
+    }
+  } else if (
+    dropTarget.value &&
+    dropTarget.value.targetPath === normalizeVaultRelPath(node.entry.rel_path)
+  ) {
+    return dropTarget.value;
+  }
+  return computeTreeDropTarget({
+    sourcePath: src,
+    sourceKind: kind,
+    targetPath: node.entry.rel_path,
+    targetKind: node.isFolder ? 'folder' : 'file',
+    targetParentFolder: node.parentFolder,
+    yRatio,
+  });
+}
+
+function autoScrollTreeContainer(container: HTMLElement | null, clientY: number) {
+  if (!container || clientY <= 0) return;
+  const rect = container.getBoundingClientRect();
+  const edge = 36;
+  if (clientY < rect.top + edge) {
+    container.scrollTop -= Math.max(4, Math.round((rect.top + edge - clientY) * 0.45));
+  } else if (clientY > rect.bottom - edge) {
+    container.scrollTop += Math.max(4, Math.round((clientY - (rect.bottom - edge)) * 0.45));
+  }
+}
+
+function onDragOverRow(node: TreeNode, ev: DragEvent) {
   if (!draggingSpecPath.value || !draggingKind.value) return;
-  if (isInvalidFolderDropTarget(draggingSpecPath.value, draggingKind.value, folderPath)) {
+  autoScrollTreeContainer(
+    (ev.currentTarget as HTMLElement | null)?.closest('.sf-tree-scroll') as HTMLElement | null,
+    ev.clientY
+  );
+  const target = resolveRowDropTarget(node, ev);
+  if (!target) {
+    dropTarget.value = null;
+    clearHoverExpand();
     return;
   }
   ev.preventDefault();
-  dragOverFolder.value = folderPath;
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+  dropTarget.value = target;
+  if (target.position === 'inside') {
+    scheduleHoverExpand(target.targetPath);
+  } else {
+    clearHoverExpand();
+  }
 }
 
-async function onDropOnFolder(folderPath: string, ev: DragEvent) {
+function onDragOverRoot(ev: DragEvent) {
+  if (!draggingSpecPath.value || !draggingKind.value) return;
+  autoScrollTreeContainer(
+    (ev.currentTarget as HTMLElement | null)?.closest('.sf-tree-scroll') as HTMLElement | null,
+    ev.clientY
+  );
   ev.preventDefault();
-  const src = draggingSpecPath.value || ev.dataTransfer?.getData('text/plain');
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+  dropTarget.value = { position: 'root-end', targetPath: '', destFolder: '' };
+  clearHoverExpand();
+}
+
+async function commitTreeDrop(src: string, kind: 'file' | 'folder', target: TreeDropTarget) {
+  const normSrc = normalizeVaultRelPath(src);
+  const srcParent = parentFolderOf(normSrc);
+  const srcName = normSrc.split('/').pop() || normSrc;
+  const destFolder = normalizeVaultRelPath(target.destFolder);
+  const anchorName =
+    target.position === 'before' || target.position === 'after'
+      ? normalizeVaultRelPath(target.targetPath).split('/').pop() || null
+      : null;
+
+  const currentSiblings = getSiblingNamesForFolder(destFolder);
+
+  if (srcParent === destFolder) {
+    treeOrderMap.value = applyTreeDropOrder(sf.projectId, {
+      currentSiblingNames: currentSiblings,
+      destFolder,
+      movedName: srcName,
+      position: target.position,
+      anchorName,
+    });
+    return;
+  }
+
+  const movedPath = await sf.moveSpecToFolder(normSrc, destFolder);
+  if (!movedPath) return;
+  const movedName = normalizeVaultRelPath(movedPath).split('/').pop() || srcName;
+  treeOrderMap.value = applyTreeDropOrder(sf.projectId, {
+    currentSiblingNames: currentSiblings,
+    destFolder,
+    movedName,
+    position: target.position,
+    anchorName,
+    prevParentFolder: srcParent,
+    prevName: srcName,
+  });
+}
+
+async function onDropOnRow(node: TreeNode, ev: DragEvent) {
+  ev.preventDefault();
+  const src = draggingSpecPath.value || ev.dataTransfer?.getData('text/plain') || '';
   const kind = draggingKind.value ?? 'file';
-  draggingSpecPath.value = null;
-  draggingKind.value = null;
-  dragOverFolder.value = null;
+  const target = resolveRowDropTarget(node, ev);
+  onDragEnd();
+  if (!src || !target) return;
+  await commitTreeDrop(src, kind, target);
+}
+
+async function onDropOnRoot(ev: DragEvent) {
+  ev.preventDefault();
+  const src = draggingSpecPath.value || ev.dataTransfer?.getData('text/plain') || '';
+  const kind = draggingKind.value ?? 'file';
+  onDragEnd();
   if (!src) return;
-  if (isInvalidFolderDropTarget(src, kind, folderPath)) return;
-  await sf.moveSpecToFolder(src, folderPath);
+  await commitTreeDrop(src, kind, { position: 'root-end', targetPath: '', destFolder: '' });
 }
 
 function onDragEnd() {
   draggingSpecPath.value = null;
   draggingKind.value = null;
-  dragOverFolder.value = null;
+  dropTarget.value = null;
+  clearHoverExpand();
+}
+
+function onTreeDragLeave(ev: DragEvent) {
+  const container = ev.currentTarget as HTMLElement | null;
+  const related = ev.relatedTarget as Node | null;
+  if (container && related && container.contains(related)) return;
+  dropTarget.value = null;
+  clearHoverExpand();
 }
 
 function openTreeEntryMenu(ev: MouseEvent, entry: NoteTreeEntry) {
@@ -561,6 +746,18 @@ function openTreeBackgroundMenu(ev: MouseEvent) {
         action: () => sf.collapseAllFolders(),
       }
     );
+  }
+  if (Object.keys(treeOrderMap.value).length > 0) {
+    items.push({
+      id: 'sf-bg-reset-order',
+      label: 'Reset to A–Z Order',
+      icon: 'refresh',
+      separatorBefore: !hasFolders,
+      action: () => {
+        clearNoteTreeOrder(sf.projectId);
+        treeOrderMap.value = {};
+      },
+    });
   }
   items.push({
     id: 'sf-bg-refresh',
@@ -908,9 +1105,9 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
       <!-- Top Half: Specs & Boards Tree -->
       <section
         class="sf-sb-half sf-sb-half--tree"
-        :class="{ 'is-drop-root': dragOverFolder === '' }"
-        @dragover="onDragOverFolder('', $event)"
-        @drop="onDropOnFolder('', $event)"
+        :class="{ 'is-drop-root': dropTarget?.position === 'root-end' }"
+        @dragover="onDragOverRoot($event)"
+        @drop="onDropOnRoot($event)"
       >
         <div class="sf-sb-sec-head">
           <span>Specs &amp; Boards</span>
@@ -956,10 +1153,11 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
 
         <div
           class="sf-tree-scroll"
-          :class="{ 'is-drop-root': draggingSpecPath !== null && dragOverFolder === '' }"
+          :class="{ 'is-drop-root': draggingSpecPath !== null && dropTarget?.position === 'root-end' }"
           @contextmenu="openTreeBackgroundMenu"
-          @dragover="onDragOverFolder('', $event)"
-          @drop="onDropOnFolder('', $event)"
+          @dragover="onDragOverRoot($event)"
+          @dragleave="onTreeDragLeave($event)"
+          @drop="onDropOnRoot($event)"
         >
           <div v-if="sf.loadingTree && flattenedTree.length === 0" class="sf-sb-empty">
             Loading specs…
@@ -973,8 +1171,14 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
             <div
               v-if="node.isFolder"
               class="sf-tree-row sf-tree-row--folder"
+              :data-rel-path="node.entry.rel_path"
               :class="{
-                'is-drop-target': dragOverFolder === node.entry.rel_path,
+                'is-drop-target':
+                  dropTarget?.position === 'inside' && dropTarget.targetPath === node.entry.rel_path,
+                'is-drop-before':
+                  dropTarget?.position === 'before' && dropTarget.targetPath === node.entry.rel_path,
+                'is-drop-after':
+                  dropTarget?.position === 'after' && dropTarget.targetPath === node.entry.rel_path,
                 'is-dragging': draggingSpecPath === node.entry.rel_path,
                 'is-nested': node.depth > 0,
               }"
@@ -984,9 +1188,17 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
               @contextmenu.prevent.stop="openTreeEntryMenu($event, node.entry)"
               @dragstart.stop="onDragStartEntry(node.entry, $event)"
               @dragend="onDragEnd"
-              @dragover.stop="onDragOverFolder(node.entry.rel_path, $event)"
-              @drop.stop="onDropOnFolder(node.entry.rel_path, $event)"
+              @dragover.stop="onDragOverRow(node, $event)"
+              @drop.stop="onDropOnRow(node, $event)"
             >
+              <svg class="sf-drag-grip" width="8" height="12" viewBox="0 0 8 12" fill="none" aria-hidden="true">
+                <circle cx="2" cy="2.5" r="0.95" fill="currentColor" />
+                <circle cx="6" cy="2.5" r="0.95" fill="currentColor" />
+                <circle cx="2" cy="6" r="0.95" fill="currentColor" />
+                <circle cx="6" cy="6" r="0.95" fill="currentColor" />
+                <circle cx="2" cy="9.5" r="0.95" fill="currentColor" />
+                <circle cx="6" cy="9.5" r="0.95" fill="currentColor" />
+              </svg>
               <svg
                 class="sf-tree-chev"
                 :class="{ 'is-collapsed': sf.collapsedFolders[node.entry.rel_path] }"
@@ -1060,24 +1272,40 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
             </div>
 
             <!-- File Row (Spec Note or Canvas Board) -->
-            <button
+            <div
               v-else
-              type="button"
+              role="button"
+              tabindex="0"
               class="sf-tree-row sf-tree-row--file"
+              :data-rel-path="node.entry.rel_path"
               :class="{
                 'is-active': sf.activeSpecPath === node.entry.rel_path,
                 'is-dragging': draggingSpecPath === node.entry.rel_path,
+                'is-drop-before':
+                  dropTarget?.position === 'before' && dropTarget.targetPath === node.entry.rel_path,
+                'is-drop-after':
+                  dropTarget?.position === 'after' && dropTarget.targetPath === node.entry.rel_path,
                 'is-nested': node.depth > 0,
               }"
-              :style="{ paddingLeft: `${18 + node.depth * 14}px` }"
+              :style="{ paddingLeft: `${16 + node.depth * 14}px` }"
               draggable="true"
               @click="emit('select-spec', node.entry.rel_path)"
+              @keydown.enter.prevent="emit('select-spec', node.entry.rel_path)"
+              @keydown.space.prevent="emit('select-spec', node.entry.rel_path)"
               @contextmenu.prevent.stop="openTreeEntryMenu($event, node.entry)"
               @dragstart.stop="onDragStartEntry(node.entry, $event)"
               @dragend="onDragEnd"
-              @dragover.stop="onDragOverFolder(node.parentFolder, $event)"
-              @drop.stop="onDropOnFolder(node.parentFolder, $event)"
+              @dragover.stop="onDragOverRow(node, $event)"
+              @drop.stop="onDropOnRow(node, $event)"
             >
+              <svg class="sf-drag-grip" width="8" height="12" viewBox="0 0 8 12" fill="none" aria-hidden="true">
+                <circle cx="2" cy="2.5" r="0.95" fill="currentColor" />
+                <circle cx="6" cy="2.5" r="0.95" fill="currentColor" />
+                <circle cx="2" cy="6" r="0.95" fill="currentColor" />
+                <circle cx="6" cy="6" r="0.95" fill="currentColor" />
+                <circle cx="2" cy="9.5" r="0.95" fill="currentColor" />
+                <circle cx="6" cy="9.5" r="0.95" fill="currentColor" />
+              </svg>
               <SfStatusIcon :status="sf.getSpecStatus(node.entry.rel_path)" :size="13" />
               <span class="sf-tree-label">{{ sf.displayNameForPath(node.entry.rel_path) }}</span>
               <span
@@ -1102,8 +1330,18 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
               >
                 Canvas
               </span>
-            </button>
+            </div>
           </template>
+
+          <div
+            v-if="draggingSpecPath !== null"
+            class="sf-root-drop-bar"
+            :class="{ 'is-active': dropTarget?.position === 'root-end' }"
+            @dragover.stop="onDragOverRoot($event)"
+            @drop.stop="onDropOnRoot($event)"
+          >
+            Drop here to move to root
+          </div>
         </div>
       </section>
 
@@ -1734,10 +1972,11 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
 }
 
 .sf-tree-row {
+  position: relative;
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   padding: 5px 8px;
   border: none;
   border-radius: 6px;
@@ -1746,6 +1985,24 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
   font-size: 12.5px;
   cursor: pointer;
   text-align: left;
+  user-select: none;
+}
+
+.sf-drag-grip {
+  flex-shrink: 0;
+  opacity: 0;
+  color: var(--ae-text-muted, #8a92a6);
+  cursor: grab;
+  transition: opacity 0.12s ease;
+}
+
+.sf-tree-row:hover .sf-drag-grip,
+.sf-tree-row.is-dragging .sf-drag-grip {
+  opacity: 0.65;
+}
+
+.sf-tree-row.is-dragging .sf-drag-grip {
+  cursor: grabbing;
 }
 
 .sf-tree-row:hover {
@@ -1764,8 +2021,29 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
 }
 
 .sf-tree-row--folder.is-drop-target {
-  outline: 1.5px dashed var(--ae-accent-primary, #8b7dff);
-  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 12%, transparent);
+  outline: 1.5px solid var(--ae-accent-primary, #8b7dff);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 14%, transparent);
+}
+
+.sf-tree-row.is-drop-before::before,
+.sf-tree-row.is-drop-after::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--ae-accent-primary, #8b7dff);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.sf-tree-row.is-drop-before::before {
+  top: -1px;
+}
+
+.sf-tree-row.is-drop-after::after {
+  bottom: -1px;
 }
 
 .sf-tree-row.is-dragging {
@@ -1776,6 +2054,23 @@ function openAgentContextMenu(ev: MouseEvent, agent: AgentSessionSpec) {
   outline: 1.5px dashed color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 60%, transparent);
   outline-offset: -3px;
   border-radius: 8px;
+}
+
+.sf-root-drop-bar {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--ae-border-default, rgba(255, 255, 255, 0.16));
+  color: var(--ae-text-muted, #8a92a6);
+  font-size: 11px;
+  text-align: center;
+  transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.sf-root-drop-bar.is-active {
+  border-color: var(--ae-accent-primary, #8b7dff);
+  background: color-mix(in srgb, var(--ae-accent-primary, #8b7dff) 12%, transparent);
+  color: var(--ae-text-primary, #f3f4fa);
 }
 
 .sf-tree-chev {

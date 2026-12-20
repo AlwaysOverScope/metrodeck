@@ -38,9 +38,22 @@ import { copyTextWithToast, openContextMenu, type ContextMenuItem } from '@/comp
 import {
   ancestorFolderPaths,
   buildNestedFolderTree,
+  computeTreeDropTarget,
   flattenVisibleFolderTree,
   isInvalidFolderDropTarget,
+  normalizeVaultRelPath,
+  parentFolderOf,
+  type FolderOrderMap,
+  type FolderTreeNode,
+  type TreeDropTarget,
 } from '@/utils/folderTree';
+import {
+  applyTreeDropOrder,
+  clearNoteTreeOrder,
+  loadNoteTreeOrder,
+  NOTE_TREE_ORDER_CHANGED_EVENT,
+  remapNoteTreeOrderOnMove,
+} from '@/utils/noteTreeOrder';
 import { METRODECK_ENTRY_MIME } from '@/utils/canvasDrop';
 import { exportBoardJsonToPdf, exportBoardJsonToPng } from '@/utils/canvasPdfExport';
 import { buildCanvasViewportKey, remapSavedCanvasViewport } from '@/utils/canvasViewport';
@@ -968,25 +981,35 @@ async function pollExternalDiskEdits() {
   }
 }
 
+const treeOrderMap = ref<FolderOrderMap>(loadNoteTreeOrder(activeProjectId.value));
+
+function syncTreeOrderFromStorage() {
+  treeOrderMap.value = loadNoteTreeOrder(activeProjectId.value);
+}
+
 watch(
   activeProjectId,
   () => {
+    syncTreeOrderFromStorage();
     void refreshVault();
   },
   { immediate: true }
 );
 
-// ---- Folder Tree Computation (Multi-Layered Hierarchical Sort) ----
-const visibleTreeRows = computed<TreeRow[]>(() => {
-  const roots = buildNestedFolderTree(entries.value);
-  return flattenVisibleFolderTree(roots, (relPath) => collapsedFolders.value.has(relPath)).map(
-    (node) => ({
-      entry: node.entry,
-      depth: node.depth,
-      parentFolder: node.parentFolder,
-    })
-  );
-});
+// ---- Folder Tree Computation (Multi-Layered Hierarchical Sort + Custom Drag Order) ----
+const nestedTreeRoots = computed<FolderTreeNode<NoteTreeEntry>[]>(() =>
+  buildNestedFolderTree(entries.value, treeOrderMap.value)
+);
+
+const visibleTreeRows = computed<TreeRow[]>(() =>
+  flattenVisibleFolderTree(nestedTreeRoots.value, (relPath) =>
+    collapsedFolders.value.has(relPath)
+  ).map((node) => ({
+    entry: node.entry,
+    depth: node.depth,
+    parentFolder: node.parentFolder,
+  }))
+);
 
 function toggleFolder(relPath: string) {
   const next = new Set(collapsedFolders.value);
@@ -1177,6 +1200,19 @@ function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
     });
   }
 
+  if (Object.keys(treeOrderMap.value).length > 0) {
+    items.push({
+      id: 'reset-tree-order',
+      label: 'Reset to A–Z Order',
+      icon: 'refresh',
+      separatorBefore: true,
+      action: () => {
+        clearNoteTreeOrder(activeProjectId.value);
+        treeOrderMap.value = {};
+      },
+    });
+  }
+
   openContextMenu(ev, {
     title: entry.name.replace(/\.(md|board\.json)$/i, ''),
     subtitle: entry.rel_path,
@@ -1184,13 +1220,134 @@ function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
   });
 }
 
-// ---- Vault Drag & Drop (Move Files & Folders) ----
+function openVaultBackgroundContextMenu(ev: MouseEvent) {
+  const items: ContextMenuItem[] = [
+    {
+      id: 'vault-bg-new-note',
+      label: 'New Note',
+      icon: 'plus',
+      action: () => {
+        selectedFolder.value = '';
+        startCreate('file');
+      },
+    },
+    {
+      id: 'vault-bg-new-board',
+      label: 'New Canvas Board',
+      icon: 'plus',
+      action: () => {
+        selectedFolder.value = '';
+        startCreate('board');
+      },
+    },
+    {
+      id: 'vault-bg-new-folder',
+      label: 'New Folder',
+      icon: 'folder',
+      action: () => {
+        selectedFolder.value = '';
+        startCreate('folder');
+      },
+    },
+  ];
+  if (Object.keys(treeOrderMap.value).length > 0) {
+    items.push({
+      id: 'vault-bg-reset-order',
+      label: 'Reset to A–Z Order',
+      icon: 'refresh',
+      separatorBefore: true,
+      action: () => {
+        clearNoteTreeOrder(activeProjectId.value);
+        treeOrderMap.value = {};
+      },
+    });
+  }
+  openContextMenu(ev, {
+    title: 'Notes Vault',
+    items,
+  });
+}
+
+// ---- Vault Drag & Drop (Reorder & Move Files & Folders) ----
 const draggingPath = ref<string | null>(null);
 const draggingKind = ref<'file' | 'folder' | null>(null);
-const dropTargetFolder = ref<string | null>(null); // '' = vault root, 'sub/dir' = folder
+const dropTarget = ref<TreeDropTarget | null>(null);
+let hoverExpandTimer: ReturnType<typeof setTimeout> | null = null;
+let hoverExpandFolder: string | null = null;
 
 function isInvalidDropTarget(fromPath: string, fromKind: 'file' | 'folder', targetFolder: string): boolean {
   return isInvalidFolderDropTarget(fromPath, fromKind, targetFolder);
+}
+
+function clearHoverExpand() {
+  if (hoverExpandTimer) {
+    clearTimeout(hoverExpandTimer);
+    hoverExpandTimer = null;
+  }
+  hoverExpandFolder = null;
+}
+
+function scheduleHoverExpand(folderPath: string) {
+  if (!collapsedFolders.value.has(folderPath)) {
+    clearHoverExpand();
+    return;
+  }
+  if (hoverExpandFolder === folderPath && hoverExpandTimer) return;
+  clearHoverExpand();
+  hoverExpandFolder = folderPath;
+  hoverExpandTimer = setTimeout(() => {
+    hoverExpandTimer = null;
+    if (dropTarget.value?.position === 'inside' && dropTarget.value.targetPath === folderPath) {
+      const next = new Set(collapsedFolders.value);
+      next.delete(folderPath);
+      collapsedFolders.value = next;
+    }
+    hoverExpandFolder = null;
+  }, 550);
+}
+
+function getVaultSiblingNamesForFolder(folderPath: string): string[] {
+  const norm = normalizeVaultRelPath(folderPath);
+  if (!norm) return nestedTreeRoots.value.map((n) => n.entry.name);
+  const findFolder = (nodes: FolderTreeNode<NoteTreeEntry>[]): FolderTreeNode<NoteTreeEntry> | null => {
+    for (const n of nodes) {
+      if (n.isFolder && normalizeVaultRelPath(n.entry.rel_path) === norm) return n;
+      if (n.children.length > 0) {
+        const hit = findFolder(n.children);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  const found = findFolder(nestedTreeRoots.value);
+  return found ? found.children.map((c) => c.entry.name) : [];
+}
+
+function resolveVaultRowDropTarget(row: TreeRow, e: DragEvent): TreeDropTarget | null {
+  const src = draggingPath.value || e.dataTransfer?.getData('text/plain') || '';
+  const kind = draggingKind.value ?? 'file';
+  if (!src) return null;
+  const el = e.currentTarget as HTMLElement | null;
+  let yRatio = 0.5;
+  if (el && e.clientY > 0) {
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0) {
+      yRatio = (e.clientY - rect.top) / rect.height;
+    }
+  } else if (
+    dropTarget.value &&
+    dropTarget.value.targetPath === normalizeVaultRelPath(row.entry.rel_path)
+  ) {
+    return dropTarget.value;
+  }
+  return computeTreeDropTarget({
+    sourcePath: src,
+    sourceKind: kind,
+    targetPath: row.entry.rel_path,
+    targetKind: row.entry.kind === 'folder' ? 'folder' : 'file',
+    targetParentFolder: row.parentFolder,
+    yRatio,
+  });
 }
 
 function handleTreeDragStart(entry: NoteTreeEntry, e: DragEvent) {
@@ -1214,32 +1371,69 @@ function handleTreeDragStart(entry: NoteTreeEntry, e: DragEvent) {
 function handleTreeDragEnd() {
   draggingPath.value = null;
   draggingKind.value = null;
-  dropTargetFolder.value = null;
+  dropTarget.value = null;
+  clearHoverExpand();
+}
+
+function handleTreeDragLeave(e: DragEvent) {
+  const container = e.currentTarget as HTMLElement | null;
+  const related = e.relatedTarget as Node | null;
+  if (container && related && container.contains(related)) return;
+  dropTarget.value = null;
+  clearHoverExpand();
+}
+
+function autoScrollVaultTree(container: HTMLElement | null, clientY: number) {
+  if (!container || clientY <= 0) return;
+  const rect = container.getBoundingClientRect();
+  const edge = 36;
+  if (clientY < rect.top + edge) {
+    container.scrollTop -= Math.max(4, Math.round((rect.top + edge - clientY) * 0.45));
+  } else if (clientY > rect.bottom - edge) {
+    container.scrollTop += Math.max(4, Math.round((clientY - (rect.bottom - edge)) * 0.45));
+  }
 }
 
 function handleTreeRowDragOver(row: TreeRow, e: DragEvent) {
   if (!draggingPath.value || !draggingKind.value) return;
-  const targetFolder = row.entry.kind === 'folder' ? row.entry.rel_path : row.parentFolder;
-  if (isInvalidDropTarget(draggingPath.value, draggingKind.value, targetFolder)) {
-    dropTargetFolder.value = null;
+  autoScrollVaultTree(
+    (e.currentTarget as HTMLElement | null)?.closest('.vault-tree') as HTMLElement | null,
+    e.clientY
+  );
+  const target = resolveVaultRowDropTarget(row, e);
+  if (!target) {
+    dropTarget.value = null;
+    clearHoverExpand();
     return;
   }
   e.preventDefault();
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-  dropTargetFolder.value = targetFolder;
+  dropTarget.value = target;
+  if (target.position === 'inside') {
+    scheduleHoverExpand(target.targetPath);
+  } else {
+    clearHoverExpand();
+  }
 }
 
 function handleTreeRootDragOver(e: DragEvent) {
   if (!draggingPath.value || !draggingKind.value) return;
-  if (isInvalidDropTarget(draggingPath.value, draggingKind.value, '')) {
-    return;
-  }
+  autoScrollVaultTree(
+    (e.currentTarget as HTMLElement | null)?.closest('.vault-tree') as HTMLElement | null,
+    e.clientY
+  );
   e.preventDefault();
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-  dropTargetFolder.value = '';
+  dropTarget.value = { position: 'root-end', targetPath: '', destFolder: '' };
+  clearHoverExpand();
 }
 
-async function commitVaultMove(fromPath: string, fromKind: 'file' | 'folder', targetFolder: string) {
+async function commitVaultMove(
+  fromPath: string,
+  fromKind: 'file' | 'folder',
+  targetFolder: string,
+  placement?: { position: TreeDropTarget['position']; anchorName?: string | null; prevSiblings?: string[] }
+) {
   handleTreeDragEnd();
   if (isInvalidDropTarget(fromPath, fromKind, targetFolder)) return;
 
@@ -1249,11 +1443,30 @@ async function commitVaultMove(fromPath: string, fromKind: 'file' | 'folder', ta
     if (targetFolder) {
       const next = new Set(collapsedFolders.value);
       next.delete(targetFolder);
+      for (const anc of ancestorFolderPaths(moved.rel_path)) {
+        next.delete(anc);
+      }
       collapsedFolders.value = next;
     }
 
     // Keep active note open at its new path if it (or its parent folder) moved
     remapSavedCanvasViewport(activeProjectId.value, fromPath, moved.rel_path, fromKind === 'folder');
+    remapNoteTreeOrderOnMove(activeProjectId.value, fromPath, moved.rel_path, fromKind === 'folder');
+    if (placement) {
+      const srcParent = parentFolderOf(fromPath);
+      const srcName = normalizeVaultRelPath(fromPath).split('/').pop() || fromPath;
+      const destSiblings = placement.prevSiblings ?? getVaultSiblingNamesForFolder(targetFolder);
+      treeOrderMap.value = applyTreeDropOrder(activeProjectId.value, {
+        currentSiblingNames: destSiblings,
+        destFolder: targetFolder,
+        movedName: moved.name,
+        position: placement.position,
+        anchorName: placement.anchorName ?? null,
+        prevParentFolder: srcParent,
+        prevName: srcName,
+      });
+    }
+
     let nextPreferred = activeNotePath.value;
     if (activeNotePath.value === fromPath) {
       nextPreferred = moved.rel_path;
@@ -1272,17 +1485,47 @@ async function commitVaultMove(fromPath: string, fromKind: 'file' | 'folder', ta
   }
 }
 
+function commitVaultDrop(fromPath: string, fromKind: 'file' | 'folder', target: TreeDropTarget) {
+  const normSrc = normalizeVaultRelPath(fromPath);
+  const srcParent = parentFolderOf(normSrc);
+  const srcName = normSrc.split('/').pop() || normSrc;
+  const destFolder = normalizeVaultRelPath(target.destFolder);
+  const anchorName =
+    target.position === 'before' || target.position === 'after'
+      ? normalizeVaultRelPath(target.targetPath).split('/').pop() || null
+      : null;
+  const destSiblings = getVaultSiblingNamesForFolder(destFolder);
+
+  if (srcParent === destFolder) {
+    handleTreeDragEnd();
+    treeOrderMap.value = applyTreeDropOrder(activeProjectId.value, {
+      currentSiblingNames: destSiblings,
+      destFolder,
+      movedName: srcName,
+      position: target.position,
+      anchorName,
+    });
+    return;
+  }
+
+  void commitVaultMove(normSrc, fromKind, destFolder, {
+    position: target.position,
+    anchorName,
+    prevSiblings: destSiblings,
+  });
+}
+
 function handleTreeRowDrop(row: TreeRow, e: DragEvent) {
   e.preventDefault();
   e.stopPropagation();
   const fromPath = draggingPath.value || e.dataTransfer?.getData('text/plain') || '';
   const fromKind = draggingKind.value ?? 'file';
-  if (!fromPath) {
+  const target = resolveVaultRowDropTarget(row, e);
+  if (!fromPath || !target) {
     handleTreeDragEnd();
     return;
   }
-  const targetFolder = row.entry.kind === 'folder' ? row.entry.rel_path : row.parentFolder;
-  void commitVaultMove(fromPath, fromKind, targetFolder);
+  commitVaultDrop(fromPath, fromKind, target);
 }
 
 function handleTreeRootDrop(e: DragEvent) {
@@ -1293,7 +1536,7 @@ function handleTreeRootDrop(e: DragEvent) {
     handleTreeDragEnd();
     return;
   }
-  void commitVaultMove(fromPath, fromKind, '');
+  commitVaultDrop(fromPath, fromKind, { position: 'root-end', targetPath: '', destFolder: '' });
 }
 
 // ---- Obsidian-Style Single-Page Live Preview Blocks ----
@@ -3664,6 +3907,7 @@ onMounted(() => {
   window.addEventListener('ae-notes-updated', onProjectsSseNotesUpdated);
   window.addEventListener('ae-sync-online', onProjectsSyncOnline);
   window.addEventListener('ae-sign-out-clear-caches', onProjectsSignOutClearCaches);
+  window.addEventListener(NOTE_TREE_ORDER_CHANGED_EVENT, syncTreeOrderFromStorage);
   document.addEventListener('selectionchange', handleDocumentSelectionChange);
   startNotesTimers();
   if (typeof ResizeObserver !== 'undefined') {
@@ -3688,6 +3932,7 @@ onDeactivated(() => {
 });
 
 onUnmounted(() => {
+  clearHoverExpand();
   isProjectsViewActive.value = false;
   detachCollabNoteRoom();
   void flushPendingSave();
@@ -3697,6 +3942,7 @@ onUnmounted(() => {
   window.removeEventListener('ae-notes-updated', onProjectsSseNotesUpdated);
   window.removeEventListener('ae-sync-online', onProjectsSyncOnline);
   window.removeEventListener('ae-sign-out-clear-caches', onProjectsSignOutClearCaches);
+  window.removeEventListener(NOTE_TREE_ORDER_CHANGED_EVENT, syncTreeOrderFromStorage);
   document.removeEventListener('selectionchange', handleDocumentSelectionChange);
   if (stageResizeObserver) stageResizeObserver.disconnect();
   if (selectionChangeRaf !== null) cancelAnimationFrame(selectionChangeRaf);
@@ -3799,17 +4045,20 @@ const selectedWordCount = computed(() =>
         />
       </form>
 
-      <!-- Recursive Folder & File Tree (Drag & Drop enabled) -->
+      <!-- Recursive Folder & File Tree (Drag & Drop Reorder + Folder Move) -->
       <div
         class="vault-tree"
-        :class="{ 'vault-tree--drop-root': draggingPath !== null && dropTargetFolder === '' }"
+        :class="{ 'vault-tree--drop-root': draggingPath !== null && dropTarget?.position === 'root-end' }"
+        @contextmenu.self="openVaultBackgroundContextMenu($event)"
         @dragover="handleTreeRootDragOver($event)"
+        @dragleave="handleTreeDragLeave($event)"
         @drop="handleTreeRootDrop($event)"
       >
         <div
           v-for="row in visibleTreeRows"
           :key="row.entry.rel_path"
           class="tree-row"
+          :data-rel-path="row.entry.rel_path"
           :class="{
             'tree-row--active':
               row.entry.kind === 'file' && row.entry.rel_path === activeNotePath,
@@ -3819,9 +4068,18 @@ const selectedWordCount = computed(() =>
             'tree-row--drop-target':
               row.entry.kind === 'folder' &&
               draggingPath !== null &&
-              dropTargetFolder === row.entry.rel_path,
+              dropTarget?.position === 'inside' &&
+              dropTarget.targetPath === row.entry.rel_path,
+            'tree-row--drop-before':
+              draggingPath !== null &&
+              dropTarget?.position === 'before' &&
+              dropTarget.targetPath === row.entry.rel_path,
+            'tree-row--drop-after':
+              draggingPath !== null &&
+              dropTarget?.position === 'after' &&
+              dropTarget.targetPath === row.entry.rel_path,
           }"
-          :style="{ paddingLeft: `${10 + row.depth * 14}px` }"
+          :style="{ paddingLeft: `${8 + row.depth * 14}px` }"
           draggable="true"
           @dragstart="handleTreeDragStart(row.entry, $event)"
           @dragend="handleTreeDragEnd"
@@ -3832,8 +4090,16 @@ const selectedWordCount = computed(() =>
               ? toggleFolder(row.entry.rel_path)
               : openNote(row.entry.rel_path)
           "
-          @contextmenu="openNoteTreeContextMenu($event, row.entry)"
+          @contextmenu.stop="openNoteTreeContextMenu($event, row.entry)"
         >
+          <svg class="tree-drag-grip" width="8" height="12" viewBox="0 0 8 12" fill="none" aria-hidden="true">
+            <circle cx="2" cy="2.5" r="0.95" fill="currentColor" />
+            <circle cx="6" cy="2.5" r="0.95" fill="currentColor" />
+            <circle cx="2" cy="6" r="0.95" fill="currentColor" />
+            <circle cx="6" cy="6" r="0.95" fill="currentColor" />
+            <circle cx="2" cy="9.5" r="0.95" fill="currentColor" />
+            <circle cx="6" cy="9.5" r="0.95" fill="currentColor" />
+          </svg>
           <!-- Folder Row -->
           <template v-if="row.entry.kind === 'folder'">
             <svg
@@ -3907,6 +4173,16 @@ const selectedWordCount = computed(() =>
               <circle cx="12" cy="8" r="1.2" fill="currentColor" />
             </svg>
           </button>
+        </div>
+
+        <div
+          v-if="draggingPath !== null"
+          class="vault-root-drop-bar"
+          :class="{ 'is-active': dropTarget?.position === 'root-end' }"
+          @dragover.stop="handleTreeRootDragOver($event)"
+          @drop.stop="handleTreeRootDrop($event)"
+        >
+          Drop here to move to root
         </div>
       </div>
 
@@ -5494,9 +5770,10 @@ const selectedWordCount = computed(() =>
 }
 
 .tree-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 6px 8px;
   border-radius: 6px;
   cursor: pointer;
@@ -5504,6 +5781,23 @@ const selectedWordCount = computed(() =>
   font-size: 12.5px;
   user-select: none;
   transition: background-color var(--ae-duration-instant) var(--ae-ease-standard);
+}
+
+.tree-drag-grip {
+  flex-shrink: 0;
+  opacity: 0;
+  color: var(--ae-text-muted);
+  cursor: grab;
+  transition: opacity 0.12s ease;
+}
+
+.tree-row:hover .tree-drag-grip,
+.tree-row--dragging .tree-drag-grip {
+  opacity: 0.65;
+}
+
+.tree-row--dragging .tree-drag-grip {
+  cursor: grabbing;
 }
 
 .tree-row:hover {
@@ -5528,12 +5822,50 @@ const selectedWordCount = computed(() =>
 .tree-row--drop-target {
   background: var(--ae-accent-primary-soft) !important;
   color: var(--ae-accent-primary) !important;
-  box-shadow: inset 0 0 0 1px var(--ae-accent-primary);
+  box-shadow: inset 0 0 0 1.5px var(--ae-accent-primary);
+}
+
+.tree-row--drop-before::before,
+.tree-row--drop-after::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--ae-accent-primary);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.tree-row--drop-before::before {
+  top: -1px;
+}
+
+.tree-row--drop-after::after {
+  bottom: -1px;
 }
 
 .vault-tree--drop-root {
   box-shadow: inset 0 0 0 1.5px var(--ae-accent-border);
   background: color-mix(in srgb, var(--ae-accent-primary-soft) 35%, transparent);
+}
+
+.vault-root-drop-bar {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--ae-border-default);
+  color: var(--ae-text-muted);
+  font-size: 11px;
+  text-align: center;
+  transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.vault-root-drop-bar.is-active {
+  border-color: var(--ae-accent-primary);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-text-primary);
 }
 
 .tree-chev {
