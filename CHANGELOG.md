@@ -1,39 +1,41 @@
 # Changelog
 
-## [Unreleased]
+## [v0.3.15] - 2026-12-20
 
 ### Improvements
 
-- **daemon, performance, sql**: Hardened `metrodeck-daemon` against CPU/disk overload stalls when multiple agents run heavy builds simultaneously:
+- **daemon, performance, sql**: Hardened `metrodeck-daemon` against CPU/disk overload stalls when multiple agents run heavy builds simultaneously (#264):
   - Cached `daemon_effective_oidc_audiences` per `AppState` keyed by a lock-free `Store::system_settings_version()` counter (and read the stored profile directly without scanning vault files on disk), so `GET /health` and `daemon_auth_middleware` on OIDC nodes (`homelab`) never block on SQLite or disk I/O.
   - Added a dedicated read-only SQLite WAL connection (`Store::read_conn`) for file-backed databases so concurrent reads (`/api/v1/agents`, `/transcript`, SSE catch-up, settings) never stall behind SQLite write transactions or WAL checkpoints.
   - Offloaded transcript directory scans and SQLite receipt/event overlays in `api_agent_transcript` onto `tokio::task::spawn_blocking`.
-- **linux, cgroups, headroom**: Reserved OS-level CPU, I/O, and memory headroom for `metrodeck-daemon` on Linux:
+- **linux, cgroups, headroom**: Reserved OS-level CPU, I/O, and memory headroom for `metrodeck-daemon` on Linux (#264):
   - Added `CPUWeight=500`, `IOWeight=500`, and `MemoryLow=256M` to `scripts/install-standalone.sh` and Linux Host-mode systemd units (and applied them live at startup for existing systemd `--user` installs).
   - Created `metrodeck-agents.slice` (`CPUWeight=50`, `IOWeight=50`, `CPUQuota=<max_cpu_pct*cores>%`, `MemoryHigh=85%`) honoring `compute_policy.max_cpu_pct` (default `75%`) and launched spawned ACP and tmux agent workloads inside the bounded slice with `nice +10` and lowest best-effort `ionice` so runaway builds can never starve the daemon or SSH.
-- **federation, resiliency**: Raised peer `GET` proxy timeout from `8s` to `15s` (preventing `502` transcript timeouts under heavy load), raised peer health probe timeout from `1.5s` to `3s` (with early-exit racing keeping healthy LAN/Tailscale probes at ~2–5ms), and added 1-retry hysteresis before flipping a previously-online peer to offline.
-- **tmux, transcripts, performance**: Eliminated long-session history lag while keeping all warm tmux connections alive for instant session/tab switching:
+- **federation, resiliency**: Raised peer `GET` proxy timeout from `8s` to `15s` (preventing `502` transcript timeouts under heavy load), raised peer health probe timeout from `1.5s` to `3s` (with early-exit racing keeping healthy LAN/Tailscale probes at ~2–5ms), and added 1-retry hysteresis before flipping a previously-online peer to offline (#264).
+- **tmux, transcripts, performance**: Eliminated long-session history lag while keeping all warm tmux connections alive for instant session/tab switching (#268):
   - Lowered tmux `history-limit` (`10000` → `2500`) and xterm.js scrollback (`5000` → `2000` desktop, `1500` → `600` mobile), switched the tmux PTY WebSocket reader to a bounded 64-chunk (`1 MiB`) backpressure channel, and throttled background warm-pane xterm flushes to 250ms (flushing synchronously on pane activation so switching back is instant).
   - Replaced eager background full-file JSONL transcript parsing (and startup full-prewarming on `>= 512 KiB` files) with a bounded LRU tail-slice cache (`512 KiB` → `1.5 MiB` → `4 MiB` adaptive windows) and on-demand full hydration via `before_id` when scrolling up into older history.
   - Removed the 260ms `partial` auto-refetch loop in `WorkView.vue` and added pinned-bottom DOM history window trimming (`> 240` desktop / `> 140` mobile messages trimmed back to the newest `90` / `60` when pinned at bottom) so browser DOM size stays bounded on long sessions.
 
 ### Fixes
 
-- **messaging, transcript, overlays**: Fixed previously typed prompts reappearing and sticking to the bottom of tmux and ACP chats:
+- **messaging, transcript, overlays**: Fixed previously typed prompts reappearing and sticking to the bottom of tmux and ACP chats (#267):
   - Added `Store::list_events_for_entity_by_types` so 180ms `agent.transcript_updated` streaming bursts can never crowd out `agent.prompted` / `agent.prompt_retracted` / `agent.status_changed` lifecycle events.
   - Added a `max_echoed_seq` high-water watermark in `drop_echoed_prompts`, `agent.prompt_retracted` suppression, `reset_seq` advancement on clean `Idle` transitions, tail-window floor checks, local slash-command filtering (`/compact`, `/clear`, `/model`, `/status`, `/help`, `/goal`), a 180s hard age ceiling + assistant-reply timestamp cutoff even while busy, and timestamp-aware repeated-prompt matching in `compute_unconsumed_queued_prompts`.
   - Fixed Claude JSONL `claude_live_queue` permanently pinning stale entries by removing matched `attachment`/`queued_command` items, skipping internal `<task-notification>` XML envelopes on `remove`/`dequeue`, evicting entries superseded by completed assistant turns or `[Request interrupted by user]`, and suppressing `claude-q-*` overlays when idle.
   - Stripped `[MetroDeck System Notice: ...]` prefixes in `normalize_prompt_text`, preserved receipts/echo matching for image-only prompts, and bounded `created_at: None` receipt matching in `annotate_prompt_receipts`.
-- **acp, responses, sessions**: Fixed duplicated ACP assistant responses and concurrent session races:
+- **acp, responses, sessions**: Fixed duplicated ACP assistant responses and concurrent session races (#267):
   - Fixed Claude `stream-json` multi-step turns copying `result_text` back into an empty step-1 tool-call slot (`assistant_idx`) when the final answer had already streamed into a subsequent assistant message, and added whitespace-safe turn-wide deduplication in Claude `"assistant"` and Codex `"item/completed"` frames.
   - Suppressed `session/load` history replay `session/update` notifications via `loading_session` (`AtomicBool`), cleared `retained` transcripts on fresh `session/new`, serialized turns per agent before `ensure_session` via a manager-level turn mutex (propagating `command_id` into `live.messages`), fixed case-insensitive `[Attached image:` parsing with `/api/v1/agents/{id}/media` URLs, and anchored `merge_acp_disk_and_live_messages` on `live.first()` with `±30s` seam matching and timestamp-bounded overlap checks.
-- **tmux, queue, dispatch**: Hardened prompt receipts, queue persistence, and delivery failure handling:
+- **tmux, queue, dispatch**: Hardened prompt receipts, queue persistence, and delivery failure handling (#267):
   - Recorded `PromptReceipt` only on actual local `agent.prompted` dispatch (propagating `command_id` across `push_front_queued_prompt`, `send_queued_prompt_now`, and all queue drainers) and emitted `agent.prompt_retracted` on failed tmux delivery (`DraftUnsent` now returns `Err`), AGY `executor_busy` re-queues, and cooldown supersedes.
   - Eliminated the `prompt_queue_map()` pop-last SQLite re-hydration gap, kept ACP status continuously `Working` across post-turn queue drains, checked `is_turn_watcher_active` + `try_enter_exclusive` in `prompt_agent_with_command_id`, guarded `dispatch_next_queued_prompt` with `agent_prompt_dispatch_lock`, closed ACP sessions on `set_agent_integration`, checked local queues before proxying `send_queued_prompt_now`, merged local `waiting_for_infra` items into federated `GET /transcript`, preserved FIFO order in local `drain_prompts_waiting_for_infra`, and stopped permanent 4xx / `CommandAck { ok: false }` peer rejections from re-entering `waiting_for_infra` poison loops.
-- **ui, correlation, pagination, drafts**: Hardened frontend message lifecycle, transcript caching, and collaborative draft clearing:
+- **ui, correlation, pagination, drafts**: Hardened frontend message lifecycle, transcript caching, and collaborative draft clearing (#267):
   - Dropped stale `pending-ev-*` overlays older than the newest real user message in `correlateTranscript`, skipped `pending-ev-*` in `newestDeliveredUserTimestamp`, added 30s clock-skew slack + wider echo candidate scanning, supported image-only and short multi-line prompt matching, settled local slash commands and `/goal` on ack, persisted `accepted` state with reactive age/supersession settling, isolated `localPendingPrompts` across `settings.serverUrl` switches, gave `failed` outbox prompts a single home in the feed, retained in-flight `opt-q-*` items in `setAgentQueue`, promoted `willQueue` -> `queued: false` sends, and normalized `#seg-*` IDs on pending bubble dismiss/retry.
   - Stripped synthetic `pending-ev-*` / `queued: true` overlays and guarded disjoint gaps in `mergeTailTranscriptPage` and `mergeTranscriptSnapshotForPersistence`, with ACP live→disk ID seam deduplication so transitioning from `acp-a-*` IDs to disk UUIDs never duplicates responses.
   - Cancelled pending 80ms `collabTimer` in `useChatDraft.clear()` and queued offline `publishDraftClear` calls to flush before remote snapshots apply on reconnect.
+- **infra, markdown**: Kept remote and explicit self machine versions synced with live `/infra/v1/info` during health watcher heartbeats and `storage_sync`, preferred live `daemonVersion` on the Machines self row, and stripped trailing Markdown emphasis delimiters from autolinked URLs (#201).
+- **canvas**: Displayed section member counts on selection, allowed Ctrl-dragging a section independently of its children, and Ctrl-gated arrow hotspots (#266).
 
 ## [v0.3.14] - 2026-12-19
 
