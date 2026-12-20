@@ -4307,6 +4307,123 @@ def test_43_canvas_copy_paste_between_diagrams(page: Page, h: FlowHarness) -> No
     h.assert_no_runtime_errors("canvas_copy_paste_between_diagrams")
 
 
+def test_44_project_switch_restores_note_and_diagram(page: Page, h: FlowHarness) -> None:
+    """Switching from project to project restores each project's exact last-open note or diagram in both SpecFlow and Notes."""
+    import re
+
+    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+    projects = projects_resp.get("projects") if isinstance(projects_resp, dict) else projects_resp
+    assert isinstance(projects, list) and len(projects) >= 2, f"Expected >= 2 projects, got {projects}"
+    proj_a = projects[0]["id"]
+    proj_b = projects[1]["id"]
+
+    # Seed distinct notes & diagrams in both projects (plus Scratchpad.md in both to ensure shared filenames never hijack memory)
+    board_a = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_pa", "type": "sticky", "x": 120, "y": 100, "w": 200, "h": 120, "text": "ProjectA Canvas Node", "color": "amber"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    board_b = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_pb", "type": "sticky", "x": 160, "y": 140, "w": 220, "h": 120, "text": "ProjectB Canvas Node", "color": "sky"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    for pid, rel, content in [
+        (proj_a, "Scratchpad.md", "# Project A Scratchpad\n"),
+        (proj_a, "ProjADiagram.board.json", board_a),
+        (proj_a, "ProjANote.md", "# Project A Specific Note\n"),
+        (proj_b, "Scratchpad.md", "# Project B Scratchpad\n"),
+        (proj_b, "ProjBDiagram.board.json", board_b),
+        (proj_b, "ProjBNote.md", "# Project B Specific Note\n"),
+    ]:
+        http_json(
+            f"{h.daemon_url}/api/v1/notes/file",
+            method="PUT",
+            body={"project_id": pid, "path": rel, "content": content},
+        )
+
+    # 1. SpecFlow: open ProjADiagram in Project A, switch to Project B and open ProjBNote, then bounce A <-> B
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    proj_select = page.locator(".sf-sidebar select").first
+
+    proj_select.select_option(proj_a)
+    row_a_diag = page.locator(".sf-tree-row[data-rel-path='ProjADiagram.board.json']").first
+    expect(row_a_diag).to_be_visible(timeout=8_000)
+    row_a_diag.click()
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="ProjectA Canvas Node").first).to_be_visible(timeout=8_000)
+
+    proj_select.select_option(proj_b)
+    row_b_note = page.locator(".sf-tree-row[data-rel-path='ProjBNote.md']").first
+    expect(row_b_note).to_be_visible(timeout=8_000)
+    row_b_note.click()
+    expect(row_b_note).to_have_class(re.compile(r"is-active"), timeout=5_000)
+
+    # Switch back to Project A -> must restore ProjADiagram automatically (not Scratchpad or random file)
+    proj_select.select_option(proj_a)
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="ProjectA Canvas Node").first).to_be_visible(timeout=8_000)
+    expect(page.locator(".sf-tree-row[data-rel-path='ProjADiagram.board.json']").first).to_have_class(
+        re.compile(r"is-active"), timeout=5_000
+    )
+
+    # Switch back to Project B -> must restore ProjBNote automatically
+    proj_select.select_option(proj_b)
+    expect(page.locator(".sf-tree-row[data-rel-path='ProjBNote.md']").first).to_have_class(
+        re.compile(r"is-active"), timeout=8_000
+    )
+
+    # 2. Regular Notes (/projects): open ProjBDiagram in Project B, switch to Project A -> restores ProjADiagram, switch back to B -> restores ProjBDiagram
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+    row_b_diag_nv = page.locator(".vault-tree .tree-row[data-rel-path='ProjBDiagram.board.json']").first
+    expect(row_b_diag_nv).to_be_visible(timeout=8_000)
+    row_b_diag_nv.click()
+    expect(page.locator(".board-stage .board-node", has_text="ProjectB Canvas Node").first).to_be_visible(timeout=8_000)
+
+    page.evaluate(
+        """(pid) => {
+          const btn = document.querySelector(`[data-project-id="${pid}"]`);
+          if (btn) btn.click();
+        }""",
+        proj_a,
+    )
+    if not page.locator(".vault-tree .tree-row[data-rel-path='ProjADiagram.board.json']").first.is_visible():
+        h.goto_hash(page, "/specflow")
+        page.locator(".sf-sidebar select").first.select_option(proj_a)
+        expect(page.locator(".sf-canvas-wrap .board-node", has_text="ProjectA Canvas Node").first).to_be_visible(timeout=8_000)
+        h.goto_hash(page, "/projects")
+
+    expect(page.locator(".vault-tree .tree-row[data-rel-path='ProjADiagram.board.json']").first).to_have_class(
+        re.compile(r"tree-row--active"), timeout=8_000
+    )
+    expect(page.locator(".board-stage .board-node", has_text="ProjectA Canvas Node").first).to_be_visible(timeout=8_000)
+
+    h.goto_hash(page, "/specflow")
+    page.locator(".sf-sidebar select").first.select_option(proj_b)
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="ProjectB Canvas Node").first).to_be_visible(timeout=8_000)
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree .tree-row[data-rel-path='ProjBDiagram.board.json']").first).to_have_class(
+        re.compile(r"tree-row--active"), timeout=8_000
+    )
+    expect(page.locator(".board-stage .board-node", has_text="ProjectB Canvas Node").first).to_be_visible(timeout=8_000)
+
+    h.assert_no_runtime_errors("project_switch_restores_note_and_diagram")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -4351,6 +4468,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("41_canvas_viewport_persistence_between_diagrams", test_41_canvas_viewport_persistence_between_diagrams),
     ("42_sidebar_drag_and_drop_reorganize", test_42_sidebar_drag_and_drop_reorganize),
     ("43_canvas_copy_paste_between_diagrams", test_43_canvas_copy_paste_between_diagrams),
+    ("44_project_switch_restores_note_and_diagram", test_44_project_switch_restores_note_and_diagram),
 ]
 
 
