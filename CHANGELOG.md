@@ -1,5 +1,20 @@
 # Changelog
 
+## [v0.3.17] - 2026-12-20
+
+### Features
+
+- **canvas**: allow copying, cutting, and pasting across diagrams (#275)
+- **notes**: drag-and-drop sidebar reorganization (reorder + folder moves) in SpecFlow and Notes (#274)
+- **canvas**: add Export Selected (PDF & PNG) for sections, single nodes, and node groups (#271)
+- **canvas**: add single-edge N/E/S/W resizing and remove Ctrl-arrow overlay (#270)
+
+### Fixes
+
+- **notes**: restore each project's exact last-open note or diagram when switching projects (#276)
+- **canvas**: persist per-diagram viewport positions across switches and reloads (#272)
+- **linux,windows,infra,tmux**: cgroup legacy migration, self-infra waiting-for-machine fix, test tmux isolation, and Windows git/log fixes (#269)
+
 ## [v0.3.16] - 2026-12-20
 
 ### Features
