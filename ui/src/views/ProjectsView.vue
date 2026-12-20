@@ -1383,8 +1383,23 @@ function handleTreeDragLeave(e: DragEvent) {
   clearHoverExpand();
 }
 
+function autoScrollVaultTree(container: HTMLElement | null, clientY: number) {
+  if (!container || clientY <= 0) return;
+  const rect = container.getBoundingClientRect();
+  const edge = 36;
+  if (clientY < rect.top + edge) {
+    container.scrollTop -= Math.max(4, Math.round((rect.top + edge - clientY) * 0.45));
+  } else if (clientY > rect.bottom - edge) {
+    container.scrollTop += Math.max(4, Math.round((clientY - (rect.bottom - edge)) * 0.45));
+  }
+}
+
 function handleTreeRowDragOver(row: TreeRow, e: DragEvent) {
   if (!draggingPath.value || !draggingKind.value) return;
+  autoScrollVaultTree(
+    (e.currentTarget as HTMLElement | null)?.closest('.vault-tree') as HTMLElement | null,
+    e.clientY
+  );
   const target = resolveVaultRowDropTarget(row, e);
   if (!target) {
     dropTarget.value = null;
@@ -1403,6 +1418,10 @@ function handleTreeRowDragOver(row: TreeRow, e: DragEvent) {
 
 function handleTreeRootDragOver(e: DragEvent) {
   if (!draggingPath.value || !draggingKind.value) return;
+  autoScrollVaultTree(
+    (e.currentTarget as HTMLElement | null)?.closest('.vault-tree') as HTMLElement | null,
+    e.clientY
+  );
   e.preventDefault();
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
   dropTarget.value = { position: 'root-end', targetPath: '', destFolder: '' };

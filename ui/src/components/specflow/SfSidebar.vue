@@ -413,8 +413,23 @@ function resolveRowDropTarget(node: TreeNode, ev: DragEvent): TreeDropTarget | n
   });
 }
 
+function autoScrollTreeContainer(container: HTMLElement | null, clientY: number) {
+  if (!container || clientY <= 0) return;
+  const rect = container.getBoundingClientRect();
+  const edge = 36;
+  if (clientY < rect.top + edge) {
+    container.scrollTop -= Math.max(4, Math.round((rect.top + edge - clientY) * 0.45));
+  } else if (clientY > rect.bottom - edge) {
+    container.scrollTop += Math.max(4, Math.round((clientY - (rect.bottom - edge)) * 0.45));
+  }
+}
+
 function onDragOverRow(node: TreeNode, ev: DragEvent) {
   if (!draggingSpecPath.value || !draggingKind.value) return;
+  autoScrollTreeContainer(
+    (ev.currentTarget as HTMLElement | null)?.closest('.sf-tree-scroll') as HTMLElement | null,
+    ev.clientY
+  );
   const target = resolveRowDropTarget(node, ev);
   if (!target) {
     dropTarget.value = null;
@@ -433,6 +448,10 @@ function onDragOverRow(node: TreeNode, ev: DragEvent) {
 
 function onDragOverRoot(ev: DragEvent) {
   if (!draggingSpecPath.value || !draggingKind.value) return;
+  autoScrollTreeContainer(
+    (ev.currentTarget as HTMLElement | null)?.closest('.sf-tree-scroll') as HTMLElement | null,
+    ev.clientY
+  );
   ev.preventDefault();
   if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
   dropTarget.value = { position: 'root-end', targetPath: '', destFolder: '' };
