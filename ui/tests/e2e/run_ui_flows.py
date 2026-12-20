@@ -3952,12 +3952,16 @@ def test_41_canvas_viewport_persistence_between_diagrams(page: Page, h: FlowHarn
         assert m, f"Expected translate/scale transform on .board-world, got: {transform!r}"
         return float(m.group(1)), float(m.group(2)), float(m.group(3))
 
-    # 1. Seed two separate diagrams with distinct nodes and default origin viewport
-    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
-    projects = projects_resp.get("projects", [])
-    assert len(projects) > 0, "Expected at least one project"
-    project_id = projects[0]["id"]
+    # 1. Open SpecFlow and resolve the active project ID
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
 
+    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+    projects = projects_resp.get("projects") if isinstance(projects_resp, dict) else projects_resp
+    assert isinstance(projects, list) and len(projects) > 0, "Expected at least one project"
+    project_id = page.locator(".sf-sidebar select").first.input_value() or projects[0]["id"]
+
+    # Seed two separate diagrams with distinct nodes and default origin viewport
     board_alpha = json.dumps(
         {
             "version": 1,
@@ -3989,11 +3993,11 @@ def test_41_canvas_viewport_persistence_between_diagrams(page: Page, h: FlowHarn
         http_json(
             f"{h.daemon_url}/api/v1/notes/file",
             method="PUT",
-            body={"project_id": project_id, "rel_path": rel_path, "content": content},
+            body={"project_id": project_id, "path": rel_path, "content": content},
         )
 
-    # 2. Open SpecFlow and select ViewportAlpha
-    page.goto(f"{h.ui_url}/#/specflow", wait_until="domcontentloaded")
+    # 2. Reload SpecFlow so both seeded diagrams appear in the tree, then select ViewportAlpha
+    page.reload(wait_until="domcontentloaded")
     expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
     alpha_row = page.locator(".sf-tree-row--file", has_text="ViewportAlpha").first
     beta_row = page.locator(".sf-tree-row--file", has_text="ViewportBeta").first
