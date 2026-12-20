@@ -3314,6 +3314,45 @@ def test_34_diagram_note_export_to_pdf(page: Page, h: FlowHarness) -> None:
     assert ctx_png_path is not None
     assert Path(ctx_png_path).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
+    # 6b. Export Selected: highlight ONLY the Database shape -> exports ONLY that node (excluding Sticky!)
+    sticky_node = stage.locator(".board-node--sticky").first
+    sticky_node.dblclick()
+    sticky_ta = stage.locator(".sticky-textarea").first
+    expect(sticky_ta).to_be_visible(timeout=5_000)
+    sticky_ta.fill("UnselectedSecretNote")
+    page.keyboard.press("Escape")
+
+    db_shape = stage.locator(".board-node--shape").first
+    db_shape.click()
+    sel_pdf_btn = stage.get_by_test_id("selection-export-pdf-btn").first
+    expect(sel_pdf_btn).to_be_visible(timeout=5_000)
+    with page.expect_download(timeout=10_000) as sel_dl_info:
+        sel_pdf_btn.click()
+    sel_dl = sel_dl_info.value
+    assert "Database" in sel_dl.suggested_filename and sel_dl.suggested_filename.endswith(".pdf"), (
+        f"Expected selection PDF filename with Database, got {sel_dl.suggested_filename}"
+    )
+    sel_pdf_path = sel_dl.path()
+    assert sel_pdf_path is not None
+    sel_pdf_bytes = Path(sel_pdf_path).read_bytes()
+    assert sel_pdf_bytes.startswith(b"%PDF-1.4\n")
+    assert b"Database" in sel_pdf_bytes
+    assert b"UnselectedSecretNote" not in sel_pdf_bytes, (
+        "Export Selected PDF must omit unselected nodes outside the selection"
+    )
+
+    # Also verify top-right Export menu exposes Export Selected as PNG when a node is highlighted
+    top_export_btn.click()
+    top_sel_png = page.get_by_test_id("board-export-selected-png-btn")
+    expect(top_sel_png).to_be_visible(timeout=5_000)
+    with page.expect_download(timeout=10_000) as sel_png_dl_info:
+        top_sel_png.click()
+    sel_png_dl = sel_png_dl_info.value
+    assert sel_png_dl.suggested_filename.endswith(".png")
+    sel_png_path = sel_png_dl.path()
+    assert sel_png_path is not None
+    assert Path(sel_png_path).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
     # 7. Create a Markdown spec (.md) and export it to PDF via topbar button -> downloads valid PDF + landing toast
     page.locator("button[title='New Spec Note']").first.click()
     md_modal_input = page.locator(".sf-modal input.sf-input").first

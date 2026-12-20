@@ -75,6 +75,8 @@ import {
 import {
   exportBoardToPdf,
   exportBoardToPng,
+  filterBoardToSelection,
+  resolveSelectionExportTitle,
   type BoardPdfExportResult,
   type BoardPngExportResult,
 } from '@/utils/canvasPdfExport';
@@ -166,6 +168,7 @@ const emit = defineEmits<{
   (e: 'redo'): void;
   (e: 'exported-pdf', payload: BoardPdfExportResult): void;
   (e: 'exported-png', payload: BoardPngExportResult): void;
+  (e: 'selection-change', count: number): void;
   (
     e: 'collab-presence',
     payload: {
@@ -4150,9 +4153,73 @@ async function handleExportPng(): Promise<BoardPngExportResult | null> {
   }
 }
 
+async function handleExportSelectedPdf(): Promise<BoardPdfExportResult | null> {
+  if (exportingPdf.value || totalSelectedCount.value === 0) return null;
+  exportingPdf.value = true;
+  try {
+    const selection = {
+      nodeIds: selectedNodeIds.value,
+      connectorIds: selectedConnectorIds.value,
+      strokeIds: selectedStrokeIds.value,
+    };
+    const selectedBoard = filterBoardToSelection(board, selection);
+    const title = resolveSelectionExportTitle(props.boardTitle, board, selection);
+    const result = await exportBoardToPdf(selectedBoard, {
+      title,
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
+      boardStageEl: stageRef.value,
+    });
+    if (result.saved && !result.cancelled) {
+      emit('exported-pdf', result);
+    }
+    return result;
+  } finally {
+    exportingPdf.value = false;
+  }
+}
+
+async function handleExportSelectedPng(): Promise<BoardPngExportResult | null> {
+  if (exportingPng.value || totalSelectedCount.value === 0) return null;
+  exportingPng.value = true;
+  try {
+    const selection = {
+      nodeIds: selectedNodeIds.value,
+      connectorIds: selectedConnectorIds.value,
+      strokeIds: selectedStrokeIds.value,
+    };
+    const selectedBoard = filterBoardToSelection(board, selection);
+    const title = resolveSelectionExportTitle(props.boardTitle, board, selection);
+    const result = await exportBoardToPng(selectedBoard, {
+      title,
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
+      pixelRatio: 2,
+      boardStageEl: stageRef.value,
+    });
+    if (result.saved && !result.cancelled) {
+      emit('exported-png', result);
+    }
+    return result;
+  } finally {
+    exportingPng.value = false;
+  }
+}
+
+watch(
+  totalSelectedCount,
+  (count) => {
+    emit('selection-change', count);
+  },
+  { immediate: true }
+);
+
 defineExpose({
   exportToPdf: handleExportPdf,
   exportToPng: handleExportPng,
+  exportSelectedToPdf: handleExportSelectedPdf,
+  exportSelectedToPng: handleExportSelectedPng,
+  selectionCount: totalSelectedCount,
 });
 
 const uid = Math.random().toString(36).slice(2, 7);
@@ -5255,6 +5322,50 @@ const uid = Math.random().toString(36).slice(2, 7);
 
         <span class="sel-divider" />
 
+        <button
+          type="button"
+          class="sel-secondary-btn"
+          data-testid="selection-export-pdf-btn"
+          :disabled="exportingPdf"
+          title="Export highlighted selection as PDF"
+          @click="void handleExportSelectedPdf()"
+        >
+          <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+            <path
+              d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+              stroke="currentColor"
+              stroke-width="1.3"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>PDF</span>
+        </button>
+
+        <button
+          type="button"
+          class="sel-secondary-btn"
+          data-testid="selection-export-png-btn"
+          :disabled="exportingPng"
+          title="Export highlighted selection as PNG (2x)"
+          @click="void handleExportSelectedPng()"
+        >
+          <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+            <rect x="2.2" y="2.6" width="11.6" height="10.8" rx="1.6" stroke="currentColor" stroke-width="1.35" />
+            <circle cx="5.7" cy="6" r="1.15" stroke="currentColor" stroke-width="1.2" />
+            <path d="M3.2 11.8 6.4 8.7l2.2 2.1 2-2.2 2.2 3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>PNG</span>
+        </button>
+
+        <span class="sel-divider" />
+
         <!-- Quick-Note & Quick-Send Buttons -->
         <button
           type="button"
@@ -5922,6 +6033,50 @@ const uid = Math.random().toString(36).slice(2, 7);
               <span class="ctx-label">Start connector from here</span>
             </button>
           </template>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            data-testid="board-ctx-export-selected-pdf"
+            :disabled="exportingPdf"
+            @click="runCtxAction(() => void handleExportSelectedPdf())"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+              />
+              <path
+                d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Export selected as PDF</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            data-testid="board-ctx-export-selected-png"
+            :disabled="exportingPng"
+            @click="runCtxAction(() => void handleExportSelectedPng())"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.2" y="2.6" width="11.6" height="10.8" rx="1.6" stroke="currentColor" stroke-width="1.35" />
+              <circle cx="5.7" cy="6" r="1.15" stroke="currentColor" stroke-width="1.2" />
+              <path d="M3.2 11.8 6.4 8.7l2.2 2.1 2-2.2 2.2 3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="ctx-label">Export selected as PNG</span>
+          </button>
 
           <div class="ctx-sep" role="separator" />
 

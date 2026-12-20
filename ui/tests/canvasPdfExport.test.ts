@@ -4,7 +4,9 @@ import {
   buildBoardPdfBytes,
   buildBoardSvgMarkup,
   computeBoardExportBounds,
+  filterBoardToSelection,
   parseBoardJsonForExport,
+  resolveSelectionExportTitle,
   sanitizePdfFilename,
   sanitizePdfText,
   sanitizePngFilename,
@@ -482,4 +484,72 @@ test('diagram PDF and SVG exports render first-class API Flow sequence nodes cle
   assert.ok(svg.includes('CaptureFunds'), 'SVG should embed API flow step labels');
   assert.ok(svg.includes('15 ms'), 'SVG should include step latency pill');
   assert.equal(svg.includes('<foreignObject'), false);
+});
+
+test('filterBoardToSelection tightly bounds single node, section with children, or node group', () => {
+  const board: ExportBoardState = {
+    version: 1,
+    nodes: [
+      { id: 'sec-auth', type: 'section', x: 50, y: 50, w: 420, h: 260, text: 'Auth Plane', color: 'sky' },
+      { id: 'n-gw', type: 'shape', x: 80, y: 110, w: 140, h: 80, text: 'Gateway', color: 'sky', shape: 'rect', parentId: 'sec-auth' },
+      { id: 'n-id', type: 'shape', x: 280, y: 110, w: 140, h: 80, text: 'Identity', color: 'violet', shape: 'database', parentId: 'sec-auth' },
+      { id: 'n-out', type: 'sticky', x: 800, y: 600, w: 200, h: 150, text: 'Outside Note', color: 'amber' },
+    ],
+    connectors: [
+      { id: 'c-in', fromId: 'n-gw', toId: 'n-id', label: 'Verify', color: 'sky', direction: 'forward' },
+      { id: 'c-out', fromId: 'n-id', toId: 'n-out', label: 'External', color: 'rose', direction: 'forward' },
+    ],
+    strokes: [
+      { id: 'st-in', color: 'sky', width: 2, points: [[100, 220], [160, 240]] },
+      { id: 'st-out', color: 'rose', width: 2, points: [[820, 620], [880, 640]] },
+    ],
+  };
+
+  // 1. Selecting a section exports the section + nested children + internal connector + internal stroke,
+  //    excluding unrelated outside nodes/arrows/strokes and tightly bounding the section!
+  const secFiltered = filterBoardToSelection(board, { nodeIds: ['sec-auth'] });
+  assert.deepEqual(
+    secFiltered.nodes.map((n) => n.id),
+    ['sec-auth', 'n-gw', 'n-id']
+  );
+  assert.deepEqual(secFiltered.connectors.map((c) => c.id), ['c-in']);
+  assert.deepEqual(secFiltered.strokes.map((s) => s.id), ['st-in']);
+  const secBounds = computeBoardExportBounds(secFiltered);
+  assert.equal(secBounds.minX, 50);
+  assert.equal(secBounds.maxX, 470);
+  assert.equal(
+    resolveSelectionExportTitle('SystemArch', board, { nodeIds: ['sec-auth'] }),
+    'SystemArch - Auth Plane'
+  );
+
+  // 2. Selecting a single node tightly bounds ONLY that node
+  const singleFiltered = filterBoardToSelection(board, { nodeIds: ['n-out'] });
+  assert.deepEqual(singleFiltered.nodes.map((n) => n.id), ['n-out']);
+  assert.equal(singleFiltered.connectors.length, 0);
+  assert.equal(singleFiltered.strokes.length, 0);
+  const singleBounds = computeBoardExportBounds(singleFiltered);
+  assert.equal(singleBounds.width, 200);
+  assert.equal(singleBounds.height, 150);
+  assert.equal(
+    resolveSelectionExportTitle('SystemArch', board, { nodeIds: ['n-out'] }),
+    'SystemArch - Outside Note'
+  );
+
+  // 3. Selecting a group of nodes includes connectors between them and uses "Selection" title
+  const groupFiltered = filterBoardToSelection(board, { nodeIds: ['n-gw', 'n-id'] });
+  assert.deepEqual(groupFiltered.nodes.map((n) => n.id), ['n-gw', 'n-id']);
+  assert.deepEqual(groupFiltered.connectors.map((c) => c.id), ['c-in']);
+  assert.equal(
+    resolveSelectionExportTitle('SystemArch', board, { nodeIds: ['n-gw', 'n-id'] }),
+    'SystemArch - Selection'
+  );
+
+  const pdfBytes = buildBoardPdfBytes(singleFiltered, {
+    title: resolveSelectionExportTitle('SystemArch', board, { nodeIds: ['n-out'] }),
+    theme: 'light',
+  });
+  const pdfText = new TextDecoder('latin1').decode(pdfBytes);
+  assertValidPdfStructure(pdfBytes);
+  assert.ok(pdfText.includes('Outside Note'), 'Selected node PDF must include selected node text');
+  assert.equal(pdfText.includes('Auth Plane'), false, 'Selected node PDF must omit unselected section');
 });

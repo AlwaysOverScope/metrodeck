@@ -256,6 +256,38 @@ async function handleExportActiveMarkdownPdf() {
   }
 }
 
+const canvasSelectionCount = ref(0);
+
+async function handleExportActiveBoardSelectedPdf() {
+  overflowOpen.value = false;
+  exportMenuOpen.value = false;
+  if (!activeSpecPath.value || !activeIsBoard.value || !canvasBoardRef.value) return;
+  try {
+    await canvasBoardRef.value.exportSelectedToPdf();
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PDF export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+async function handleExportActiveBoardSelectedPng() {
+  overflowOpen.value = false;
+  exportMenuOpen.value = false;
+  if (!activeSpecPath.value || !activeIsBoard.value || !canvasBoardRef.value) return;
+  try {
+    await canvasBoardRef.value.exportSelectedToPng();
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PNG export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
 async function handleExportActiveBoardPdf() {
   overflowOpen.value = false;
   exportMenuOpen.value = false;
@@ -2053,6 +2085,36 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   </svg>
                 </button>
                 <div v-if="exportMenuOpen" class="sf-pop-menu" role="menu">
+                  <template v-if="canvasSelectionCount > 0">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="sf-pop-item"
+                      data-testid="board-export-selected-pdf-btn"
+                      @click="void handleExportActiveBoardSelectedPdf()"
+                    >
+                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                        <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="1.6" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.4 1.8" />
+                        <path d="M8 5.2v5.4m0 0-2-2m2 2 2-2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <span>Export Selected as PDF ({{ canvasSelectionCount }})</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="sf-pop-item"
+                      data-testid="board-export-selected-png-btn"
+                      @click="void handleExportActiveBoardSelectedPng()"
+                    >
+                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                        <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="1.6" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.4 1.8" />
+                        <circle cx="5.8" cy="6" r="1.05" stroke="currentColor" stroke-width="1.15" />
+                        <path d="M3.4 11.4 6.4 8.6l2 1.9 1.8-2 2.2 2.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <span>Export Selected as PNG ({{ canvasSelectionCount }})</span>
+                    </button>
+                    <div class="sf-pop-divider" role="separator" />
+                  </template>
                   <button
                     type="button"
                     role="menuitem"
@@ -2456,6 +2518,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                 :can-undo="sf.canUndoPath(activeSpecPath)"
                 :can-redo="sf.canRedoPath(activeSpecPath)"
                 @update:model-value="sf.updateActiveContent"
+                @selection-change="canvasSelectionCount = $event"
                 @undo="handleUndoActive"
                 @redo="handleRedoActive"
                 @dispatch-selection="handleCanvasDispatch"

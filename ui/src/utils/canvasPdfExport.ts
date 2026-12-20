@@ -8,7 +8,7 @@
  */
 
 import { computeConnectorGeometry, type AnchorSide } from './canvasConnectors.ts';
-import { sortSectionsForRender } from './canvasSections.ts';
+import { collectSectionDescendants, sortSectionsForRender } from './canvasSections.ts';
 import { buildComplexShapePaths, normalizeShapeVariant, type CanvasShapeVariant } from './canvasShapes.ts';
 import {
   detectMermaidDiagramKind,
@@ -270,6 +270,125 @@ export function parseBoardJsonForExport(raw: string): ExportBoardState {
   } catch {
     return { version: 1, nodes: [], connectors: [], strokes: [] };
   }
+}
+
+export interface ExportBoardSelection {
+  nodeIds?: Iterable<string>;
+  connectorIds?: Iterable<string>;
+  strokeIds?: Iterable<string>;
+}
+
+/**
+ * Filter a board down to ONLY the user's highlighted selection so PDF and PNG exports
+ * tightly bound that exact section, single node, or group of nodes:
+ * - Includes every selected node plus all recursively nested descendants of any selected section.
+ * - Includes explicitly selected connectors (and any endpoint nodes they connect to) plus any
+ *   connector whose endpoints both lie inside the included node set (so internal arrows inside a
+ *   highlighted section or node group come along automatically).
+ * - Includes explicitly selected freehand strokes plus any stroke fully enclosed by a selected section.
+ */
+export function filterBoardToSelection(
+  board: ExportBoardState,
+  selection: ExportBoardSelection
+): ExportBoardState {
+  const rawNodes = Array.isArray(board.nodes) ? board.nodes : [];
+  const rawConnectors = Array.isArray(board.connectors) ? board.connectors : [];
+  const rawStrokes = Array.isArray(board.strokes) ? board.strokes : [];
+
+  const selectedNodeSet = new Set(selection.nodeIds ?? []);
+  const selectedConnSet = new Set(selection.connectorIds ?? []);
+  const selectedStrokeSet = new Set(selection.strokeIds ?? []);
+
+  // 1. Expand selected sections to include all recursively nested children & sub-sections
+  const includedNodeIds = collectSectionDescendants(rawNodes, selectedNodeSet);
+
+  // 2. If connectors were explicitly selected, include any endpoint nodes they attach to
+  for (const c of rawConnectors) {
+    if (!selectedConnSet.has(c.id)) continue;
+    if (c.fromId) includedNodeIds.add(c.fromId);
+    if (c.toId) includedNodeIds.add(c.toId);
+  }
+
+  const nodes = rawNodes.filter((n) => includedNodeIds.has(n.id));
+
+  // 3. Keep explicitly selected connectors AND any connector connecting two included nodes
+  const connectors = rawConnectors.filter((c) => {
+    if (selectedConnSet.has(c.id)) return true;
+    const fromIncluded = c.fromId ? includedNodeIds.has(c.fromId) : false;
+    const toIncluded = c.toId ? includedNodeIds.has(c.toId) : false;
+    return fromIncluded && toIncluded;
+  });
+
+  // 4. Keep explicitly selected strokes AND strokes enclosed within any included section
+  const includedSections = nodes.filter((n) => n.type === 'section');
+  const strokeInsideAnySection = (s: ExportBoardStroke): boolean => {
+    if (includedSections.length === 0 || s.points.length === 0) return false;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const [px, py] of s.points) {
+      if (px < minX) minX = px;
+      if (py < minY) minY = py;
+      if (px > maxX) maxX = px;
+      if (py > maxY) maxY = py;
+    }
+    return includedSections.some(
+      (sec) =>
+        minX >= sec.x - 2 &&
+        minY >= sec.y - 2 &&
+        maxX <= sec.x + sec.w + 2 &&
+        maxY <= sec.y + sec.h + 2
+    );
+  };
+
+  const strokes = rawStrokes.filter(
+    (s) => selectedStrokeSet.has(s.id) || strokeInsideAnySection(s)
+  );
+
+  return {
+    version: board.version ?? 1,
+    viewport: board.viewport,
+    nodes,
+    connectors,
+    strokes,
+  };
+}
+
+/**
+ * Derive a clean export title/filename for a highlighted selection (e.g. "SystemArch - Auth Plane").
+ */
+export function resolveSelectionExportTitle(
+  baseTitle: string | null | undefined,
+  board: ExportBoardState,
+  selection: ExportBoardSelection
+): string {
+  const cleanBase = (baseTitle || '').trim();
+  const nodeIds = Array.from(selection.nodeIds ?? []);
+  const connIds = Array.from(selection.connectorIds ?? []);
+  const strokeIds = Array.from(selection.strokeIds ?? []);
+
+  let suffix = 'Selection';
+  if (nodeIds.length === 1 && connIds.length === 0 && strokeIds.length === 0) {
+    const target = (board.nodes ?? []).find((n) => n.id === nodeIds[0]);
+    if (target) {
+      let label = '';
+      if (target.type === 'api_flow') {
+        label = parseApiFlowDiagram(target.text).title || 'API Flow';
+      } else if (target.type === 'mermaid') {
+        label = `Mermaid ${detectMermaidDiagramKind(target.text)}`;
+      } else if (target.type === 'table') {
+        label = 'Table';
+      } else {
+        label = (target.text || '').split(/\r?\n/)[0]?.trim() || '';
+      }
+      if (label) {
+        suffix = label.slice(0, 48).trim();
+      }
+    }
+  }
+
+  return cleanBase ? `${cleanBase} - ${suffix}` : suffix;
 }
 
 /**
