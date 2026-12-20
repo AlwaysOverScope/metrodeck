@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { generateUuidV7 } from '@/services/uuid7';
 import { syncAndroidStatusBar } from '@/services/androidBridge';
 import { resolveCanvasGridVisible } from '@/utils/canvasGrid';
+import { remapMovedEntryPath } from '@/utils/folderTree';
 import { resolveSortSessionsByStatus } from '@/utils/sessionOrder';
 import {
   FILE_OPEN_EDITOR_OPTIONS,
@@ -1055,11 +1056,39 @@ export const useSettingsStore = defineStore('settings', () => {
     return lastSessionByProject.value[sessionScopeKey(projectId)] ?? null;
   }
 
-  /** Record the note a project was last editing. */
+  function noteScopeKey(projectId: string | null | undefined): string {
+    const trimmed = projectId?.trim();
+    return trimmed ? trimmed : '__global__';
+  }
+
+  /** Retrieve the note/diagram a project (or default workspace) was last editing. */
+  function getRememberedProjectNote(projectId: string | null | undefined): string | null {
+    return lastNoteByProject.value[noteScopeKey(projectId)] ?? null;
+  }
+
+  /** Record the note/diagram a project (or default workspace) was last editing. */
   function rememberProjectNote(projectId: string | null | undefined, relPath: string) {
-    if (!projectId || !relPath.trim()) return;
-    if (lastNoteByProject.value[projectId] === relPath) return;
-    lastNoteByProject.value = { ...lastNoteByProject.value, [projectId]: relPath };
+    const cleanPath = relPath.trim();
+    if (!cleanPath) return;
+    const scope = noteScopeKey(projectId);
+    if (lastNoteByProject.value[scope] === cleanPath) return;
+    lastNoteByProject.value = { ...lastNoteByProject.value, [scope]: cleanPath };
+  }
+
+  /** Keep remembered note/diagram accurate when a file or parent folder is moved/renamed. */
+  function remapRememberedProjectNote(
+    projectId: string | null | undefined,
+    fromPath: string,
+    toPath: string,
+    isFolder: boolean
+  ) {
+    const scope = noteScopeKey(projectId);
+    const current = lastNoteByProject.value[scope];
+    if (!current) return;
+    const next = remapMovedEntryPath(current, fromPath, toPath, isFolder);
+    if (next !== current) {
+      lastNoteByProject.value = { ...lastNoteByProject.value, [scope]: next };
+    }
   }
 
   /**
@@ -1146,7 +1175,9 @@ export const useSettingsStore = defineStore('settings', () => {
     lastRouteByProject,
     rememberProjectRoute,
     lastNoteByProject,
+    getRememberedProjectNote,
     rememberProjectNote,
+    remapRememberedProjectNote,
     lastReadBySession,
     markSessionRead,
     lastWorkMode,

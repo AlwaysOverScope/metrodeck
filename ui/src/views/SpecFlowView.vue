@@ -1047,10 +1047,30 @@ onMounted(async () => {
   }
 });
 
+watch(
+  () => sf.projectId,
+  (nextPid, prevPid) => {
+    if (nextPid !== prevPid) {
+      activeSubView.value = 'doc';
+    }
+  }
+);
+
 onActivated(() => {
   isSpecFlowActive.value = true;
   sf.startBackgroundSync();
-  void sf.refreshNotesTree();
+  const remembered = settings.getRememberedProjectNote(sf.projectId);
+  if (sf.notesTree.length === 0 || !sf.activeSpecPath) {
+    void sf.loadProject();
+  } else if (
+    remembered &&
+    remembered !== sf.activeSpecPath &&
+    sf.notesTree.some((e) => e.kind === 'file' && e.rel_path === remembered)
+  ) {
+    void sf.openSpec(remembered);
+  } else {
+    void sf.refreshNotesTree();
+  }
   if (selectedAgent.value) {
     void sf.refreshAgentTranscript(selectedAgent.value.entity_id);
   }
