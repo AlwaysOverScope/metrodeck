@@ -90,6 +90,8 @@ pub struct AcpLiveState {
     pub active_turn_id: Option<String>,
     pub messages: Vec<TranscriptMessage>,
     pub active_assistant_idx: Option<usize>,
+    /// Start index in `messages` of the assistant slots created for the current in-flight turn.
+    pub turn_start_idx: Option<usize>,
     pub tool_call_indices: HashMap<String, usize>,
     pub pending_permission: Option<PendingAcpPermission>,
     pub status: Option<EntityStatus>,
@@ -153,7 +155,43 @@ pub struct AcpSessionHandle {
     /// the stall the turn timeout exists to catch.
     last_frame_at: Mutex<Instant>,
     stderr_tail: Mutex<String>,
+    /// True while `session/load` is in flight so replayed historical `session/update` frames are
+    /// ignored instead of being stamped with `Utc::now()` at the bottom of the live transcript.
+    loading_session: AtomicBool,
     closed: AtomicBool,
+}
+
+struct LoadingSessionGuard<'a>(&'a AtomicBool);
+
+impl<'a> LoadingSessionGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for LoadingSessionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct PendingPromptGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, Vec<TranscriptMessage>>>>,
+    agent_id: String,
+    msg_id: String,
+}
+
+impl Drop for PendingPromptGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.get_mut(&self.agent_id) {
+            list.retain(|m| m.id != self.msg_id);
+            if list.is_empty() {
+                guard.remove(&self.agent_id);
+            }
+        }
+    }
 }
 
 /// How long a cancelled turn may still claim its trailing completion frame.
@@ -347,6 +385,13 @@ pub struct AcpManager {
     /// skipped on subsequent `session/load` attempts so recovery opens a fresh working session instead
     /// of looping on a dead trajectory ID.
     stale_session_ids: RwLock<HashSet<String>>,
+    /// Manager-level per-agent turn mutex so concurrent turns serialize BEFORE `ensure_session`
+    /// and BEFORE mutating `handle.live.messages`. If Turn 1 fails and recycles its handle, Turn 2
+    /// acquires this lock afterwards and spawns a fresh child instead of waking up on a dead one.
+    agent_turn_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Prompts currently waiting on `agent_turn_locks` so `live_snapshot` can still show accepted
+    /// queued prompts without polluting the active handle's `live.messages` or `self.retained`.
+    pending_prompts: Arc<std::sync::Mutex<HashMap<String, Vec<TranscriptMessage>>>>,
     turn_timeout_override: RwLock<Option<Duration>>,
 }
 
@@ -374,9 +419,42 @@ impl AcpManager {
         Self {
             retained: RwLock::new(HashMap::new()),
             stale_session_ids: RwLock::new(HashSet::new()),
+            agent_turn_locks: std::sync::Mutex::new(HashMap::new()),
+            pending_prompts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             sessions: RwLock::new(HashMap::new()),
             bin_override: RwLock::new(None),
             turn_timeout_override: RwLock::new(None),
+        }
+    }
+
+    fn agent_turn_lock(&self, agent_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .agent_turn_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() > 2048 {
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        guard
+            .entry(agent_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn append_pending_prompts(&self, agent_id: &str, messages: &mut Vec<TranscriptMessage>) {
+        let pending = {
+            let guard = self
+                .pending_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(agent_id).cloned()
+        };
+        if let Some(items) = pending {
+            for item in items {
+                if !messages.iter().any(|m| m.id == item.id) {
+                    messages.push(item);
+                }
+            }
         }
     }
 
@@ -446,16 +524,23 @@ impl AcpManager {
         let handle = { self.sessions.read().await.get(agent_id).cloned() };
         if let Some(handle) = handle {
             if !handle.closed.load(Ordering::Relaxed) {
-                let guard = handle.live.lock().await;
+                let (session_id, mut messages, interactive_prompt, status, activity) = {
+                    let guard = handle.live.lock().await;
+                    (
+                        guard.acp_session_id.clone(),
+                        guard.messages.clone(),
+                        guard.pending_permission.as_ref().map(|p| p.info.clone()),
+                        guard.status,
+                        guard.activity.clone(),
+                    )
+                };
+                self.append_pending_prompts(agent_id, &mut messages);
                 return Some(AcpLiveSnapshot {
-                    session_id: guard.acp_session_id.clone(),
-                    messages: guard.messages.clone(),
-                    interactive_prompt: guard
-                        .pending_permission
-                        .as_ref()
-                        .map(|p| p.info.clone()),
-                    status: guard.status,
-                    activity: guard.activity.clone(),
+                    session_id,
+                    messages,
+                    interactive_prompt,
+                    status,
+                    activity,
                 });
             }
         }
@@ -463,9 +548,11 @@ impl AcpManager {
         // failure and any partial reply, which is exactly what the operator needs to see.
         // No interactive prompt is reported — nothing is left alive to answer one.
         let retained = self.retained.read().await.get(agent_id).cloned()?;
+        let mut messages = retained.messages;
+        self.append_pending_prompts(agent_id, &mut messages);
         Some(AcpLiveSnapshot {
             session_id: retained.session_id,
-            messages: retained.messages,
+            messages,
             interactive_prompt: None,
             status: retained.status,
             activity: None,
@@ -689,6 +776,7 @@ impl AcpManager {
             last_stream_emit: Mutex::new(Instant::now()),
             last_frame_at: Mutex::new(Instant::now()),
             stderr_tail: Mutex::new(String::new()),
+            loading_session: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
 
@@ -726,17 +814,30 @@ impl AcpManager {
 
         match spawn_cfg.protocol {
             AcpProtocolKind::StandardAcp => {
-                if let Err(e) =
-                    init_standard_acp_session(state, spec, &handle, &effective_cwd, initial_cid)
-                        .await
+                match init_standard_acp_session(state, spec, &handle, &effective_cwd, initial_cid)
+                    .await
                 {
-                    let detail = {
-                        let tail = handle.stderr_tail.lock().await.trim().to_string();
-                        if tail.is_empty() { String::new() } else { format!(": {tail}") }
-                    };
-                    handle.closed.store(true, Ordering::Relaxed);
-                    let _ = handle.child.lock().await.kill().await;
-                    return Err(format!("{e}{detail}"));
+                    Ok(created_fresh) => {
+                        if created_fresh {
+                            // Clear stale retained errors/unsent prompts when a brand-new ACP
+                            // session starts cleanly via `session/new`.
+                            handle.live.lock().await.messages.clear();
+                            self.forget_retained(agent_id).await;
+                        }
+                    }
+                    Err(e) => {
+                        let detail = {
+                            let tail = handle.stderr_tail.lock().await.trim().to_string();
+                            if tail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {tail}")
+                            }
+                        };
+                        handle.closed.store(true, Ordering::Relaxed);
+                        let _ = handle.child.lock().await.kill().await;
+                        return Err(format!("{e}{detail}"));
+                    }
                 }
             }
             AcpProtocolKind::ClaudeStreamJson => {
@@ -776,58 +877,112 @@ impl AcpManager {
         agent_id: &str,
         prompt_text: &str,
     ) -> Result<(String, String), String> {
-        let handle = self.ensure_session(state, agent_id).await?;
+        self.run_prompt_with_command_id(state, agent_id, prompt_text, None)
+            .await
+    }
+
+    /// Execute one full prompt turn over the session's structured protocol, propagating `command_id`
+    /// onto the live user `TranscriptMessage` and serializing concurrent turns per agent before
+    /// `ensure_session` and before mutating `handle.live.messages`.
+    pub async fn run_prompt_with_command_id(
+        &self,
+        state: &AppState,
+        agent_id: &str,
+        prompt_text: &str,
+        command_id: Option<&str>,
+    ) -> Result<(String, String), String> {
         let parsed = parse_prompt_with_images(state, agent_id, prompt_text);
+        let clean_cmd_id = command_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
 
         // A new prompt may arrive while the agent is still blocked on a permission request (a
         // pending prompt leaves the session `NeedsInput`, which does not gate new prompts).
-        // Deny it first — dropping it would deadlock the child on a response that never comes.
+        // Deny it BEFORE waiting on the per-agent turn lock — otherwise the blocked turn could
+        // never unwind and we would deadlock waiting for it.
+        if let Some(existing) = { self.sessions.read().await.get(agent_id).cloned() } {
+            if !existing.closed.load(Ordering::Relaxed) {
+                let superseded_permission = { existing.live.lock().await.pending_permission.take() };
+                if let Some(pending) = superseded_permission {
+                    deny_pending_permission(
+                        &existing,
+                        pending,
+                        "Superseded by a new operator prompt",
+                    )
+                    .await;
+                    emit_permission_cleared(state, agent_id, "superseded_by_prompt").await;
+                }
+            }
+        }
+
+        // Track this accepted prompt in `pending_prompts` while waiting on the manager-level
+        // per-agent turn lock so `live_snapshot` reflects it immediately without writing into an
+        // in-flight handle's `live.messages` (which could be killed/retained if Turn 1 fails).
+        let user_msg_id = format!("acp-u-{}", uuid::Uuid::now_v7().simple());
+        let user_created_at = Utc::now().to_rfc3339();
+        let pending_guard = {
+            let pending_msg = TranscriptMessage {
+                id: user_msg_id.clone(),
+                role: "user".into(),
+                text: parsed.clean_text.clone(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                created_at: Some(user_created_at.clone()),
+                queued: true,
+                images: parsed.image_paths.clone(),
+                command_id: clean_cmd_id.clone(),
+            };
+            let mut guard = self
+                .pending_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(agent_id.to_string())
+                .or_default()
+                .push(pending_msg);
+            PendingPromptGuard {
+                map: Arc::clone(&self.pending_prompts),
+                agent_id: agent_id.to_string(),
+                msg_id: user_msg_id.clone(),
+            }
+        };
+
+        // Acquire the manager-level per-agent turn lock BEFORE calling `ensure_session` and BEFORE
+        // pushing the user message into `handle.live.messages`. If Turn 1 fails and recycles its
+        // handle, Turn 2 wakes up after the recycle completes and spawns a fresh healthy child.
+        let agent_lock = self.agent_turn_lock(agent_id);
+        let _agent_turn_guard = agent_lock.lock().await;
+
+        let handle = self.ensure_session(state, agent_id).await?;
+
         let superseded_permission = { handle.live.lock().await.pending_permission.take() };
         if let Some(pending) = superseded_permission {
             deny_pending_permission(&handle, pending, "Superseded by a new operator prompt").await;
             emit_permission_cleared(state, agent_id, "superseded_by_prompt").await;
         }
 
-        // Wait for any in-flight turn on this session to finish. Held for the whole turn.
-        //
-        // Without this a prompt arriving mid-turn replaced the running turn's completion waiter,
-        // and the running turn died with "process exited mid-turn" — which is doubly misleading,
-        // since the child was perfectly healthy. The deny above runs first on purpose: a turn
-        // blocked on an unanswered permission must still be unblockable by the new prompt
-        // instead of deadlocking behind it.
-        // Record the prompt BEFORE waiting on the turn lock.
-        //
-        // A prompt queued behind a running turn is already accepted work, but until the lock was
-        // acquired it lived nowhere the server could serve — chat's optimistic echo was the only
-        // copy of it. Switching sessions and coming back refetched the transcript, which did not
-        // contain the prompt, so it vanished from the feed and only reappeared once the previous
-        // turn finished. Append it up front so every transcript read includes it from the moment
-        // it is accepted; the assistant slot below still belongs to the turn and waits its turn.
-        {
+        let _turn_guard = handle.turn_lock.lock().await;
+
+        // Push the user message and prepare an active assistant accumulator slot under the turn lock.
+        let assistant_idx = {
             let mut live = handle.live.lock().await;
             live.status = Some(EntityStatus::Working);
             live.activity = Some(crate::activity::activity_thinking());
-            let msg_num = live.messages.len() + 1;
+            live.pending_permission = None;
             live.messages.push(TranscriptMessage {
-                id: format!("acp-u-{msg_num}-{}", Utc::now().timestamp_millis()),
+                id: user_msg_id,
                 role: "user".into(),
                 text: parsed.clean_text.clone(),
                 thinking: None,
                 tool_calls: Vec::new(),
                 model: None,
-                created_at: Some(Utc::now().to_rfc3339()),
+                created_at: Some(user_created_at),
                 queued: false,
                 images: parsed.image_paths.clone(),
-                command_id: None,
+                command_id: clean_cmd_id,
             });
-        }
-
-        let _turn_guard = handle.turn_lock.lock().await;
-
-        // Prepare an active assistant accumulator slot for this turn.
-        let assistant_idx = {
-            let mut live = handle.live.lock().await;
-            live.pending_permission = None;
             let now_iso = Utc::now().to_rfc3339();
             let a_idx = live.messages.len();
             live.messages.push(TranscriptMessage {
@@ -843,9 +998,11 @@ impl AcpManager {
                 command_id: None,
             });
             live.active_assistant_idx = Some(a_idx);
+            live.turn_start_idx = Some(a_idx);
             live.tool_call_indices.clear();
             a_idx
         };
+        drop(pending_guard);
 
         let _ = state.store.append_event(
             "agent.transcript_updated",
@@ -909,10 +1066,59 @@ impl AcpManager {
                 } else {
                     match await_turn_until_child_goes_silent(&handle, rx, turn_timeout).await {
                         Ok(Ok(Ok((result_text, subtype)))) => {
-                            if !result_text.is_empty() {
+                            if !result_text.trim().is_empty() {
                                 let mut live = handle.live.lock().await;
-                                if let Some(msg) = live.messages.get_mut(assistant_idx) {
-                                    if msg.text.trim().is_empty() {
+                                let turn_slice_start = assistant_idx.min(live.messages.len());
+                                // Only backfill `result_text` when NO assistant message from this
+                                // turn received any streamed text. On multi-step turns where step 1
+                                // only holds `tool_use` / `thinking` and step 2 streamed the final
+                                // answer, copying `result_text` into `assistant_idx` would duplicate
+                                // the entire answer into both messages.
+                                let any_turn_text = live.messages[turn_slice_start..]
+                                    .iter()
+                                    .any(|m| m.role == "assistant" && !m.text.trim().is_empty());
+                                if !any_turn_text {
+                                    let has_later_or_tools = live.messages.len() > turn_slice_start + 1
+                                        || live
+                                            .messages
+                                            .get(turn_slice_start)
+                                            .is_some_and(|m| !m.tool_calls.is_empty());
+                                    if has_later_or_tools {
+                                        let last_clean_idx = live.messages[turn_slice_start..]
+                                            .iter()
+                                            .rposition(|m| {
+                                                m.role == "assistant"
+                                                    && m.text.trim().is_empty()
+                                                    && m.tool_calls.is_empty()
+                                                    && m.thinking
+                                                        .as_deref()
+                                                        .unwrap_or("")
+                                                        .trim()
+                                                        .is_empty()
+                                            })
+                                            .map(|rel| turn_slice_start + rel);
+                                        if let Some(idx) = last_clean_idx {
+                                            live.messages[idx].text = result_text;
+                                        } else {
+                                            let now_iso = Utc::now().to_rfc3339();
+                                            let new_idx = live.messages.len();
+                                            live.messages.push(TranscriptMessage {
+                                                id: format!(
+                                                    "acp-a-{new_idx}-{}",
+                                                    Utc::now().timestamp_millis()
+                                                ),
+                                                role: "assistant".into(),
+                                                text: result_text,
+                                                thinking: None,
+                                                tool_calls: Vec::new(),
+                                                model: None,
+                                                created_at: Some(now_iso),
+                                                queued: false,
+                                                images: Vec::new(),
+                                                command_id: None,
+                                            });
+                                        }
+                                    } else if let Some(msg) = live.messages.get_mut(assistant_idx) {
                                         msg.text = result_text;
                                     }
                                 }
@@ -992,6 +1198,7 @@ impl AcpManager {
                 let final_text = {
                     let mut live = handle.live.lock().await;
                     live.active_assistant_idx = None;
+                    live.turn_start_idx = None;
                     live.active_turn_id = None;
                     live.pending_permission = None;
                     live.status = Some(EntityStatus::Idle);
@@ -1026,21 +1233,33 @@ impl AcpManager {
                 let had_pending_permission = {
                     let mut live = handle.live.lock().await;
                     live.active_assistant_idx = None;
+                    live.turn_start_idx = None;
                     live.active_turn_id = None;
                     let had_perm = live.pending_permission.take().is_some();
                     live.status = Some(EntityStatus::Idle);
                     live.activity = None;
-                    // A turn can fail *after* text has already streamed in — a timeout, the
-                    // child dying mid-reply, a cancelled turn. Replacing the message would
-                    // throw away what did arrive, but leaving it alone presents a half-finished
-                    // answer as a complete one, which is worse: nothing downstream can tell it
-                    // was cut off. Keep the partial text and mark it as truncated.
-                    let truncated_partial = live
-                        .messages
-                        .get(assistant_idx)
-                        .map(|m| !m.text.trim().is_empty() || !m.tool_calls.is_empty())
-                        .unwrap_or(false);
+                    // A turn can fail *after* text or tool calls have already streamed in (across
+                    // one or more assistant messages in this turn) — a timeout, the child dying
+                    // mid-reply, a cancelled turn. Keep any partial output and mark it truncated.
+                    let turn_slice_start = assistant_idx.min(live.messages.len());
+                    let truncated_partial = live.messages[turn_slice_start..].iter().any(|m| {
+                        m.role == "assistant"
+                            && (!m.text.trim().is_empty() || !m.tool_calls.is_empty())
+                    });
                     if truncated_partial {
+                        // Drop an untouched placeholder slot at `assistant_idx` if later slots carry
+                        // the partial output so no empty bubble lingers before the real work.
+                        if live.messages.len() > turn_slice_start + 1 {
+                            if let Some(first) = live.messages.get(turn_slice_start) {
+                                if first.role == "assistant"
+                                    && first.text.trim().is_empty()
+                                    && first.thinking.as_deref().unwrap_or("").trim().is_empty()
+                                    && first.tool_calls.is_empty()
+                                {
+                                    live.messages.remove(turn_slice_start);
+                                }
+                            }
+                        }
                         let now_iso = Utc::now().to_rfc3339();
                         live.messages.push(TranscriptMessage {
                             id: format!("acp-trunc-{}", Utc::now().timestamp_millis()),
@@ -1057,8 +1276,7 @@ impl AcpManager {
                             images: Vec::new(),
                             command_id: None,
                         });
-                    }
-                    if let Some(msg) = live.messages.get_mut(assistant_idx) {
+                    } else if let Some(msg) = live.messages.get_mut(assistant_idx) {
                         if msg.text.trim().is_empty() && msg.tool_calls.is_empty() {
                             msg.role = "error".into();
                             msg.text = format!("ACP turn error: {err_msg}");
@@ -1474,7 +1692,7 @@ async fn init_standard_acp_session(
     handle: &Arc<AcpSessionHandle>,
     effective_cwd: &str,
     existing_cid: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let init = handle
         .call_rpc(
             "initialize",
@@ -1502,20 +1720,25 @@ async fn init_standard_acp_session(
         == Some(false);
 
     let existing_cid = existing_cid.filter(|_| !load_session_unsupported);
-    let acp_session_id = if let Some(cid) = existing_cid {
-        match handle
-            .call_rpc(
-                "session/load",
-                json!({
-                    "sessionId": cid,
-                    "cwd": effective_cwd,
-                    "mcpServers": mcp_servers,
-                }),
-                Duration::from_secs(25),
-            )
-            .await
-        {
-            Ok(_) => cid,
+    let (acp_session_id, created_fresh) = if let Some(cid) = existing_cid {
+        // Suppress replayed historical `session/update` notifications while `session/load` is in
+        // flight so old messages are not stamped with `Utc::now()` at the bottom of the transcript.
+        let load_res = {
+            let _loading_guard = LoadingSessionGuard::enter(&handle.loading_session);
+            handle
+                .call_rpc(
+                    "session/load",
+                    json!({
+                        "sessionId": cid,
+                        "cwd": effective_cwd,
+                        "mcpServers": mcp_servers,
+                    }),
+                    Duration::from_secs(25),
+                )
+                .await
+        };
+        match load_res {
+            Ok(_) => (cid, false),
             Err(load_err) => {
                 tracing::warn!(
                     agent_id = %spec.entity_id,
@@ -1533,11 +1756,12 @@ async fn init_standard_acp_session(
                         Duration::from_secs(25),
                     )
                     .await?;
-                created
+                let new_sid = created
                     .get("sessionId")
                     .and_then(|v| v.as_str())
                     .map(String::from)
-                    .ok_or_else(|| "ACP session/new returned no sessionId".to_string())?
+                    .ok_or_else(|| "ACP session/new returned no sessionId".to_string())?;
+                (new_sid, true)
             }
         }
     } else {
@@ -1551,11 +1775,12 @@ async fn init_standard_acp_session(
                 Duration::from_secs(25),
             )
             .await?;
-        created
+        let new_sid = created
             .get("sessionId")
             .and_then(|v| v.as_str())
             .map(String::from)
-            .ok_or_else(|| "ACP session/new returned no sessionId".to_string())?
+            .ok_or_else(|| "ACP session/new returned no sessionId".to_string())?;
+        (new_sid, true)
     };
 
     persist_session_conversation_id(state, spec, handle, &acp_session_id).await;
@@ -1590,7 +1815,7 @@ async fn init_standard_acp_session(
                 .await;
         }
     }
-    Ok(())
+    Ok(created_fresh)
 }
 
 async fn init_codex_app_server_session(
@@ -2008,6 +2233,9 @@ async fn handle_standard_acp_frame(
     }
 
     if method == Some("session/update") {
+        if handle.loading_session.load(Ordering::SeqCst) {
+            return false;
+        }
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         return apply_standard_acp_update(handle, &params).await;
     }
@@ -2169,14 +2397,22 @@ async fn handle_claude_stream_frame(
                     }
                     Some("text") => {
                         // Without `--include-partial-messages` this is the only copy of the
-                        // text; with it, the deltas already carry it. Append whichever blocks
-                        // are genuinely new, separated, rather than keeping only the first.
+                        // text; with it, the deltas already carry it. Deduplicate whitespace-safely
+                        // across the current turn's assistant messages so a delayed/repeated
+                        // `assistant` frame never re-appends streamed text.
                         if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                            if !text.is_empty() {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
                                 let mut live = handle.live.lock().await;
-                                let idx = ensure_assistant_idx_locked(&mut live);
-                                let already = live.messages[idx].text.contains(text);
+                                let turn_start = live
+                                    .turn_start_idx
+                                    .unwrap_or_else(|| live.messages.len().saturating_sub(1))
+                                    .min(live.messages.len());
+                                let already = live.messages[turn_start..]
+                                    .iter()
+                                    .any(|m| m.role == "assistant" && m.text.contains(trimmed));
                                 if !already {
+                                    let idx = ensure_assistant_idx_locked(&mut live);
                                     if !ends_with_break(&live.messages[idx].text) {
                                         live.messages[idx].text.push_str(BLOCK_SEPARATOR);
                                     }
@@ -2189,12 +2425,23 @@ async fn handle_claude_stream_frame(
                     }
                     Some("thinking") => {
                         if let Some(th) = block.get("thinking").and_then(|v| v.as_str()) {
-                            if !th.is_empty() {
+                            let trimmed = th.trim();
+                            if !trimmed.is_empty() {
                                 let mut live = handle.live.lock().await;
-                                let idx = ensure_assistant_idx_locked(&mut live);
-                                let entry =
-                                    live.messages[idx].thinking.get_or_insert_with(String::new);
-                                if !entry.contains(th) {
+                                let turn_start = live
+                                    .turn_start_idx
+                                    .unwrap_or_else(|| live.messages.len().saturating_sub(1))
+                                    .min(live.messages.len());
+                                let already = live.messages[turn_start..].iter().any(|m| {
+                                    m.role == "assistant"
+                                        && m.thinking
+                                            .as_deref()
+                                            .is_some_and(|existing| existing.contains(trimmed))
+                                });
+                                if !already {
+                                    let idx = ensure_assistant_idx_locked(&mut live);
+                                    let entry =
+                                        live.messages[idx].thinking.get_or_insert_with(String::new);
                                     if !ends_with_break(entry) {
                                         entry.push_str(BLOCK_SEPARATOR);
                                     }
@@ -2577,10 +2824,18 @@ async fn handle_codex_app_server_frame(
                 }
                 "agentMessage" if method == "item/completed" => {
                     if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                        if !text.is_empty() {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
                             let mut live = handle.live.lock().await;
-                            let idx = ensure_assistant_idx_locked(&mut live);
-                            if !live.messages[idx].text.contains(text) {
+                            let turn_start = live
+                                .turn_start_idx
+                                .unwrap_or_else(|| live.messages.len().saturating_sub(1))
+                                .min(live.messages.len());
+                            let already = live.messages[turn_start..]
+                                .iter()
+                                .any(|m| m.role == "assistant" && m.text.contains(trimmed));
+                            if !already {
+                                let idx = ensure_assistant_idx_locked(&mut live);
                                 if !ends_with_break(&live.messages[idx].text) {
                                     live.messages[idx].text.push_str(BLOCK_SEPARATOR);
                                 }
@@ -3377,6 +3632,38 @@ fn validate_and_read_attached_image(
     Some((canonical.to_string_lossy().into_owned(), mime, bytes))
 }
 
+fn strip_attached_image_marker(trimmed: &str) -> Option<&str> {
+    const PREFIX: &str = "[attached image:";
+    if trimmed.len() <= PREFIX.len() || !trimmed.ends_with(']') {
+        return None;
+    }
+    let head = trimmed.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    Some(trimmed[PREFIX.len()..trimmed.len() - 1].trim())
+}
+
+fn format_agent_media_url(agent_id: &str, path: &str) -> String {
+    fn encode(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char);
+                }
+                _ => out.push_str(&format!("%{:02X}", b)),
+            }
+        }
+        out
+    }
+    format!(
+        "/api/v1/agents/{}/media?path={}",
+        encode(agent_id),
+        encode(path)
+    )
+}
+
 fn parse_prompt_with_images(
     state: &AppState,
     agent_id: &str,
@@ -3388,15 +3675,12 @@ fn parse_prompt_with_images(
 
     for line in prompt_text.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("[attached image:")
-            .and_then(|s| s.strip_suffix(']'))
-        {
+        if let Some(rest) = strip_attached_image_marker(trimmed) {
             if let Some((canon_path, mime, bytes)) =
                 validate_and_read_attached_image(state, agent_id, rest)
             {
                 let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                image_paths.push(canon_path.clone());
+                image_paths.push(format_agent_media_url(agent_id, &canon_path));
                 image_entries.push((canon_path, mime.to_string(), data));
                 continue;
             }
@@ -6011,5 +6295,323 @@ for raw in sys.stdin:
 
         state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_prompt_with_images_matches_case_insensitive_marker_and_emits_media_urls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-acp-img-case-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let ws = tmp.join("workspaces");
+        let creds = tmp.join("credentials");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&creds).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: creds,
+            workspaces_dir: ws,
+            db_path: tmp.join("test.db"),
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, Store::open_in_memory().unwrap());
+
+        let uploads_agent = crate::routes::api::uploads_root_dir(&state).join("agt-case-1");
+        std::fs::create_dir_all(&uploads_agent).unwrap();
+        let valid_png = uploads_agent.join("diagram.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake";
+        std::fs::write(&valid_png, png_bytes).unwrap();
+        let canon = std::fs::canonicalize(&valid_png).unwrap();
+
+        for marker in [
+            format!("Check this\n[Attached image: {}]", valid_png.display()),
+            format!("Check this\n[attached image: {}]", valid_png.display()),
+            format!("Check this\n[ATTACHED IMAGE: {}]", valid_png.display()),
+        ] {
+            let parsed = parse_prompt_with_images(&state, "agt-case-1", &marker);
+            assert_eq!(parsed.clean_text, "Check this");
+            assert_eq!(parsed.image_entries.len(), 1);
+            assert_eq!(parsed.image_entries[0].0, canon.to_string_lossy());
+            assert_eq!(parsed.image_paths.len(), 1);
+            assert!(
+                parsed.image_paths[0].starts_with("/api/v1/agents/agt-case-1/media?path="),
+                "expected media API URL, got {}",
+                parsed.image_paths[0]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn session_load_suppresses_replayed_session_updates() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-acp-load-replay-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, store);
+
+        let mock = write_exec_script(
+            &tmp,
+            "mock_acp_load_replay.py",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}), flush=True)
+    elif m == "session/load":
+        sid = msg["params"]["sessionId"]
+        # Replay historical update BEFORE answering session/load
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "HISTORICAL REPLAY"}}}}), flush=True)
+        time.sleep(0.05)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}), flush=True)
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "FRESH LIVE REPLY"}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+        state
+            .acp
+            .set_bin_override(Some(mock.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt-load-replay";
+        let mut spec = make_acp_spec(agent_id, AgentRuntime::Agy);
+        spec.conversation_id = Some("existing-cid-1".into());
+        state.store.upsert_agent_session(spec).unwrap();
+
+        let _ = state
+            .acp
+            .ensure_session(&state, agent_id)
+            .await
+            .expect("session/load succeeds");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let snap_after_load = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        assert!(
+            snap_after_load
+                .messages
+                .iter()
+                .all(|m| !m.text.contains("HISTORICAL REPLAY")),
+            "replayed session/load updates must be ignored, got {:?}",
+            snap_after_load.messages
+        );
+
+        let (reply, reason) = state
+            .acp
+            .run_prompt_with_command_id(&state, agent_id, "new question", Some("cmd-live-1"))
+            .await
+            .expect("prompt succeeds after load");
+        assert_eq!(reason, "end_turn");
+        assert_eq!(reply, "FRESH LIVE REPLY");
+
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        let user_msg = snap
+            .messages
+            .iter()
+            .find(|m| m.role == "user" && m.text == "new question")
+            .expect("user message present");
+        assert_eq!(user_msg.command_id.as_deref(), Some("cmd-live-1"));
+        assert!(
+            snap.messages
+                .iter()
+                .all(|m| !m.text.contains("HISTORICAL REPLAY")),
+            "historical replay must never appear in live messages"
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn concurrent_turn_serializes_across_recycle_and_clears_retained_on_session_new() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-acp-recycle-serial-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = Store::open(&db_path).unwrap();
+        let mut cfg = crate::AppConfig::default();
+        cfg.db_path = db_path;
+        cfg.credentials_dir = tmp.join("creds");
+        cfg.enable_local_agent_exec = false;
+        let state = AppState::new(cfg, store);
+
+        let mock = write_exec_script(
+            &tmp,
+            "mock_acp_recycle_serial.py",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+cur_sid = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}}), flush=True)
+    elif m == "session/load":
+        cur_sid = msg["params"]["sessionId"]
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": cur_sid}}), flush=True)
+    elif m == "session/new":
+        cur_sid = "brand-new-sid-2"
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": cur_sid}}), flush=True)
+    elif m == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        if sid == "stale-sid-1":
+            time.sleep(0.25)
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "not_found: trajectory not found: stale-sid-1"}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Clean reply on fresh child"}}}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+"#,
+        );
+        state
+            .acp
+            .set_bin_override(Some(mock.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt-recycle-serial";
+        let mut spec = make_acp_spec(agent_id, AgentRuntime::Agy);
+        spec.conversation_id = Some("stale-sid-1".into());
+        state.store.upsert_agent_session(spec).unwrap();
+
+        let s1 = state.clone();
+        let t1 = tokio::spawn(async move {
+            s1.acp
+                .run_prompt_with_command_id(&s1, agent_id, "turn 1 fails", Some("cmd-t1"))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let s2 = state.clone();
+        let t2 = tokio::spawn(async move {
+            s2.acp
+                .run_prompt_with_command_id(&s2, agent_id, "turn 2 succeeds", Some("cmd-t2"))
+                .await
+        });
+
+        let r1 = t1.await.unwrap();
+        assert!(r1.is_err(), "turn 1 must fail against stale trajectory");
+        let (reply2, reason2) = t2
+            .await
+            .unwrap()
+            .expect("turn 2 must wait for recycle, open session/new, and succeed");
+        assert_eq!(reason2, "end_turn");
+        assert_eq!(reply2, "Clean reply on fresh child");
+
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        assert!(
+            snap.messages.iter().all(|m| m.role != "error"),
+            "fresh session/new must clear stale retained errors; got {:?}",
+            snap.messages
+        );
+        let u2 = snap
+            .messages
+            .iter()
+            .find(|m| m.role == "user" && m.text == "turn 2 succeeds")
+            .expect("turn 2 user message present");
+        assert_eq!(u2.command_id.as_deref(), Some("cmd-t2"));
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn claude_multistep_tool_then_answer_does_not_duplicate_result_text() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-claude-multistep-dedup-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-multistep-dedup",
+            r#"#!/usr/bin/env python3
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sys.stdin.readline()
+send({"type": "system", "subtype": "init", "session_id": "multistep-dedup-1"})
+# Step 1: assistant emits ONLY tool_use (empty text!)
+send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1"}}})
+send({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"file_path": "Cargo.toml"}}]}})
+send({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"}]}})
+# Step 2: new assistant message streams the final answer
+send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m2"}}})
+send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Here is the single final answer."}}})
+# Delayed/whitespace-padded duplicate assistant frame should also be ignored
+send({"type": "assistant", "message": {"content": [{"type": "text", "text": "  Here is the single final answer.\n"}]}})
+# Result frame repeats the final answer text (standard Claude CLI stream-json behaviour)
+send({"type": "result", "subtype": "success", "is_error": False, "result": "Here is the single final answer."})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt_claude_multistep_dedup";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+
+        let (reply, subtype) = state
+            .acp
+            .run_prompt(&state, agent_id, "Read Cargo.toml and summarize")
+            .await
+            .expect("multistep turn succeeds");
+        assert_eq!(subtype, "success");
+        assert_eq!(reply, "Here is the single final answer.");
+
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        let answer_msgs: Vec<&TranscriptMessage> = snap
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant" && m.text.contains("Here is the single final answer."))
+            .collect();
+        assert_eq!(
+            answer_msgs.len(),
+            1,
+            "final answer must appear EXACTLY ONCE across live.messages (not backfilled into step-1 tool_use message); got {:?}",
+            snap.messages
+        );
+        let tool_msg = snap
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant" && !m.tool_calls.is_empty())
+            .expect("step-1 tool_use message must remain present");
+        assert!(
+            tool_msg.text.trim().is_empty(),
+            "step-1 tool_use message must NOT have final answer copied into it; got {:?}",
+            tool_msg.text
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

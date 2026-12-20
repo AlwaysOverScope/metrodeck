@@ -1,6 +1,18 @@
-import { normalizeQueuedPromptText, type QueueLikeItem } from './chatQueueDedup.ts';
-import type { PendingPromptDisposition } from './pendingPromptLifecycle.ts';
+import {
+  echoCandidatesForPendingPrompt,
+  isPendingPromptReflected,
+  normalizeQueuedPromptText,
+  type QueueLikeItem,
+} from './chatQueueDedup.ts';
+import type {
+  PendingPromptDisposition,
+  PersistedPendingPrompt,
+} from './pendingPromptLifecycle.ts';
 import { transcriptHasCommand, type IdentifiableMessage } from './promptIdentity.ts';
+import { type FailoverInfraLike } from './endpointFailover.ts';
+import { isOutboxEntryStranded } from './syncReconcile.ts';
+
+export type { PersistedPendingPrompt };
 
 /**
  * Single-Home Message Delivery Invariant & Honest Lifecycle Status.
@@ -100,12 +112,38 @@ export interface OutboxPromptCandidate {
   queuedAt: string;
   status: OutboxEntryStatusLike;
   lastError?: string;
+  /** Optional server origin bound to this outbox command (for stranded filtering). */
+  serverOrigin?: string;
+  /** Optional precomputed stranded flag. */
+  stranded?: boolean;
 }
 
 export interface LocalPendingEntryLike {
   id: string;
   text: string;
   commandId?: string;
+}
+
+export interface OrphanTranscriptMessageLike extends IdentifiableMessage {
+  id?: string;
+  text?: string | null;
+  created_at?: string | null;
+  images?: string[];
+}
+
+/**
+ * Normalizes a rendered pending bubble ID (which may include a `#seg-N` segment suffix or
+ * `outbox-bubble:` prefix) back to its base pending ID and optional outbox `commandId`.
+ */
+export function normalizePendingBubbleId(itemId: string): {
+  baseId: string;
+  outboxCommandId: string | null;
+} {
+  const baseId = itemId.replace(/#seg-\d+$/, '');
+  const outboxCommandId = baseId.startsWith('outbox-bubble:')
+    ? baseId.slice('outbox-bubble:'.length) || null
+    : null;
+  return { baseId, outboxCommandId };
 }
 
 /**
@@ -118,7 +156,9 @@ export function findOrphanedOutboxPrompts(opts: {
   outboxPrompts: readonly OutboxPromptCandidate[];
   localPending: readonly LocalPendingEntryLike[];
   queueTrayNorms: ReadonlySet<string>;
-  transcriptMessages: readonly IdentifiableMessage[];
+  transcriptMessages: readonly OrphanTranscriptMessageLike[];
+  activeServerUrl?: string | null;
+  knownInfras?: readonly FailoverInfraLike[];
 }): OutboxPromptCandidate[] {
   const localCmdIds = new Set(
     opts.localPending.map((lp) => lp.commandId).filter((id): id is string => Boolean(id))
@@ -129,8 +169,30 @@ export function findOrphanedOutboxPrompts(opts: {
   const seenCmdIds = new Set<string>();
   const recovered: OutboxPromptCandidate[] = [];
 
+  const normalizedTranscript = opts.transcriptMessages.map((m) => ({
+    id: m.id,
+    role: m.role ?? '',
+    text: m.text ?? '',
+    queued: m.queued,
+    created_at: m.created_at,
+    images: m.images,
+  }));
+
   for (const entry of opts.outboxPrompts) {
     if (entry.agentId !== opts.entityId) continue;
+    // Filter out entries stranded against a different server origin so they do not haunt the feed.
+    if (
+      entry.stranded === true ||
+      (opts.activeServerUrl &&
+        entry.serverOrigin &&
+        isOutboxEntryStranded(
+          { serverOrigin: entry.serverOrigin },
+          opts.activeServerUrl,
+          opts.knownInfras
+        ))
+    ) {
+      continue;
+    }
     if (seenCmdIds.has(entry.commandId)) continue;
     if (localCmdIds.has(entry.commandId)) continue;
     if (transcriptHasCommand(opts.transcriptMessages, entry.commandId)) continue;
@@ -142,6 +204,18 @@ export function findOrphanedOutboxPrompts(opts: {
     // already rendered in the Queue Tray stay in the tray so they never duplicate.
     if (entry.status !== 'failed' && opts.queueTrayNorms.has(norm)) continue;
 
+    // Text-echo fallback: if an in-flight / ambiguous / queued outbox prompt was delivered and
+    // echoed without its `command_id` stamped on the transcript message, treat it as delivered
+    // instead of letting it stick as an orphan at the bottom of the feed.
+    if (entry.status !== 'failed' && normalizedTranscript.length > 0) {
+      const candidates = echoCandidatesForPendingPrompt(normalizedTranscript, {
+        afterServerTs: entry.queuedAt,
+      });
+      if (candidates.some((u) => isPendingPromptReflected(entry.prompt, u))) {
+        continue;
+      }
+    }
+
     seenCmdIds.add(entry.commandId);
     recovered.push(entry);
   }
@@ -151,16 +225,6 @@ export function findOrphanedOutboxPrompts(opts: {
 
 const PENDING_STORAGE_KEY_PREFIX = 'mdt_pending_prompts_v1:';
 const MAX_PERSISTED_PENDING_AGE_MS = 30 * 60 * 1000; // 30 minutes
-
-export interface PersistedPendingPrompt {
-  id: string;
-  text: string;
-  createdAt: string;
-  sentAt: number;
-  afterServerTs: string | null;
-  commandId?: string;
-  failedError?: string;
-}
 
 export function loadPersistedLocalPending(
   serverUrl: string

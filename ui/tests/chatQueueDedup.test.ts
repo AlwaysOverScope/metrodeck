@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import {
   buildQueuedPromptNormSet,
   echoCandidatesForPendingPrompt,
+  isLocalSlashCommand,
+  isPendingPromptReflected,
   newestDeliveredUserTimestamp,
+  normalizeQueuedPromptText,
   recentUserPromptNorms,
+  retainInFlightOptimisticQueueItems,
   findQueueItemForText,
   isDuplicateQueuedTranscriptMessage,
   isLocalPendingRepresentedInQueue,
@@ -356,4 +360,136 @@ test('a zero or negative window yields nothing rather than everything', () => {
   const transcript = [u('a'), u('b')];
   assert.equal(recentUserPromptNorms(transcript, { count: 0 }).size, 0);
   assert.equal(recentUserPromptNorms(transcript, { count: -1 }).size, 0);
+});
+
+test('newestDeliveredUserTimestamp ignores synthetic pending-ev-* daemon overlays', () => {
+  const transcript = [
+    { id: 'u1', ...u('delivered'), ...at('2026-12-10T01:00:00Z') },
+    { id: 'pending-ev-99', ...u('overlay'), ...at('2026-12-10T04:00:00Z') },
+  ];
+  assert.equal(newestDeliveredUserTimestamp(transcript), '2026-12-10T01:00:00Z');
+});
+
+test('echoCandidatesForPendingPrompt allows 30s clock-skew slack and scans >8 rapid messages', () => {
+  // 15s older than anchor -> within 30s skew slack -> included
+  const skewed = { ...u('skewed echo'), ...at('2026-12-10T01:59:45Z') };
+  // 45s older than anchor -> outside 30s skew slack -> excluded
+  const tooOld = { ...u('ancient echo'), ...at('2026-12-10T01:59:15Z') };
+  // 14 rapid follow-up user messages after anchor -> none dropped by old 8-message cutoff
+  const rapid = Array.from({ length: 14 }, (_, i) => ({
+    ...u(`rapid ${i}`),
+    ...at(`2026-12-10T02:00:${String(i + 1).padStart(2, '0')}Z`),
+  }));
+  const found = echoCandidatesForPendingPrompt([tooOld, skewed, ...rapid], {
+    afterServerTs: ANCHOR,
+  }).map((m) => m.text);
+  assert.ok(!found.includes('ancient echo'), '45s before anchor must remain excluded');
+  assert.ok(found.includes('skewed echo'), '15s clock skew must be tolerated');
+  assert.ok(found.includes('rapid 0'), 'first of 14 rapid turns must not fall off an 8-item cap');
+  assert.ok(found.includes('rapid 13'));
+});
+
+test('normalizeQueuedPromptText and isPendingPromptReflected handle image-only prompts, system notices, and short multi-line wrapping', () => {
+  // Image-only prompts produce a non-empty signature and match transcript messages with images[] + empty text
+  const imgNorm = normalizeQueuedPromptText('[attached image: /tmp/uploads/ag-1/ScreenShot.PNG]');
+  assert.equal(imgNorm, '[image-only:screenshot.png]');
+  assert.equal(
+    isPendingPromptReflected('[Attached image: /tmp/uploads/ag-1/ScreenShot.PNG]', {
+      text: '',
+      images: ['/api/v1/attachments/ag-1/screenshot.png'],
+    }),
+    true
+  );
+  assert.equal(
+    isPendingPromptReflected('[Attached image: /tmp/uploads/ag-1/ScreenShot.PNG]', {
+      text: '',
+      images: ['data:image/png;base64,iVBORw0KGgo='],
+    }),
+    true
+  );
+  assert.equal(
+    isPendingPromptReflected('[Attached image: /tmp/uploads/ag-1/ScreenShot.PNG]', {
+      text: 'some text prompt',
+      images: [],
+    }),
+    false
+  );
+
+  // Leading [MetroDeck System Notice: ...] is stripped when normalizing
+  assert.equal(
+    normalizeQueuedPromptText('[MetroDeck System Notice: Context compacted]\n\nFix the parser'),
+    'Fix the parser'
+  );
+  assert.equal(
+    isPendingPromptReflected('Fix the parser', {
+      text: '[MetroDeck System Notice: Resumed session]\n\nFix the parser',
+    }),
+    true
+  );
+
+  // Short (< 120 chars) multi-line prompts match even when CLI collapses or wraps newlines/prefixes
+  assert.equal(
+    isPendingPromptReflected('Check auth.ts\nFix token expiry', {
+      text: 'Check auth.ts Fix token expiry',
+    }),
+    true
+  );
+  assert.equal(
+    isPendingPromptReflected('Check auth.ts\nFix token expiry', {
+      text: '> Check auth.ts — Fix token expiry [ok]',
+    }),
+    true
+  );
+  // Single-word short prompts still must not false-match unrelated text
+  assert.equal(isPendingPromptReflected('ok', { text: 'looking good' }), false);
+});
+
+test('isLocalSlashCommand identifies local slash commands and ignores regular prompts', () => {
+  for (const cmd of ['/goal ship it', '/compact', '/CLEAR', '/model opus', '/status', '/help']) {
+    assert.equal(isLocalSlashCommand(cmd), true, cmd);
+  }
+  for (const prompt of ['hello', '/unknown-cmd', 'please run /compact later']) {
+    assert.equal(isLocalSlashCommand(prompt), false, prompt);
+  }
+});
+
+test('retainInFlightOptimisticQueueItems preserves fresh opt-q-* items across intermediate server ticks', () => {
+  const now = 1_700_000_010_000;
+  const opt1 = {
+    id: 'opt-q-1',
+    prompt: 'first follow-up',
+    created_at: new Date(now - 1_500).toISOString(),
+    command_id: 'cmd-1',
+  };
+  const opt2 = {
+    id: 'opt-q-2',
+    prompt: 'already on server',
+    created_at: new Date(now - 1_000).toISOString(),
+    command_id: 'cmd-2',
+  };
+  const opt3 = {
+    id: 'opt-q-3',
+    prompt: 'already acked',
+    created_at: new Date(now - 1_000).toISOString(),
+    command_id: 'cmd-3',
+  };
+  const optExpired = {
+    id: 'opt-q-4',
+    prompt: 'stale expired opt',
+    created_at: new Date(now - 30_000).toISOString(),
+  };
+
+  const merged = retainInFlightOptimisticQueueItems({
+    previousItems: [opt1, opt2, opt3, optExpired],
+    incomingItems: [
+      { id: 'srv-2', prompt: 'already on server', created_at: new Date(now - 500).toISOString() },
+    ],
+    nowMs: now,
+    ackedCommandIds: new Set(['cmd-3']),
+  });
+
+  assert.deepEqual(
+    merged.map((q) => q.id),
+    ['srv-2', 'opt-q-1']
+  );
 });
