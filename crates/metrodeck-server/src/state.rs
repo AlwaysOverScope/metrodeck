@@ -197,6 +197,10 @@ pub struct AppState {
     /// streaks for agents missing from `store`: two states sharing one global would have every
     /// pass wipe the other's agents, and the supervisor would never reach its settle threshold.
     pub queue_idle_streaks: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    /// Per-daemon cached effective OIDC audiences keyed by `store.system_settings_version()`.
+    /// Eliminates synchronous SQLite locks and disk vault reads on `GET /health` and every
+    /// authenticated request in `daemon_auth_middleware`.
+    pub oidc_audiences_cache: Arc<std::sync::RwLock<Option<(u64, Vec<String>)>>>,
 }
 
 fn generate_random_32_bytes() -> [u8; 32] {
@@ -307,6 +311,7 @@ impl AppState {
         let app = Self {
             instance_id: format!("mdt-{}", uuid::Uuid::now_v7()),
             queue_idle_streaks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            oidc_audiences_cache: Arc::new(std::sync::RwLock::new(None)),
             config,
             store,
             hosts,
@@ -385,6 +390,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
                         queue_idle_streaks: Arc::new(std::sync::Mutex::new(
                             std::collections::HashMap::new(),
                         )),
+                        oidc_audiences_cache: Arc::new(std::sync::RwLock::new(None)),
                         config: self.config.clone(),
                         store: self.store.clone(),
                         hosts: self.hosts.clone(),
@@ -444,6 +450,7 @@ impl BuiltinToolDelegate for GitBuiltinToolDelegate {
             instance_id: crate::peer_federation::daemon_instance_id().to_string(),
             // Short-lived and never swept by the queue supervisor, so an empty map.
             queue_idle_streaks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            oidc_audiences_cache: Arc::new(std::sync::RwLock::new(None)),
             config: self.config.clone(),
             store: self.store.clone(),
             hosts: self.hosts.clone(),

@@ -1237,38 +1237,54 @@ pub async fn api_agent_transcript(
         let mut disk_messages_arc: Option<Arc<Vec<TranscriptMessage>>> = None;
         let mut acp_partial = false;
         if let Some(ref cid) = effective_cid {
-            let claimed = HashSet::new();
-            let disk_path = match &spec.runtime {
-                AgentRuntime::Agy => resolved_env
-                    .as_ref()
-                    .and_then(|m| m.get("HOME"))
-                    .and_then(|home| {
-                        find_agy_transcript(Path::new(home), Some(cid.as_str()), &claimed, None)
+            // Offload filesystem directory scans (`read_dir`/`stat` across workspaces/profiles)
+            // onto Tokio's blocking pool so slow storage never stalls HTTP/health worker threads.
+            let state_c = state.clone();
+            let runtime_c = spec.runtime.clone();
+            let cid_c = cid.clone();
+            let resolved_env_c = resolved_env.clone();
+            let disk_path = tokio::task::spawn_blocking(move || {
+                let claimed = HashSet::new();
+                match &runtime_c {
+                    AgentRuntime::Agy => resolved_env_c
+                        .as_ref()
+                        .and_then(|m| m.get("HOME"))
+                        .and_then(|home| {
+                            find_agy_transcript(Path::new(home), Some(cid_c.as_str()), &claimed, None)
+                                .map(|(_, p)| p)
+                        })
+                        .or_else(|| find_pinned_across_profiles(&state_c, &runtime_c, &cid_c)),
+                    AgentRuntime::Claude => resolved_env_c
+                        .as_ref()
+                        .and_then(|m| m.get("CLAUDE_CONFIG_DIR"))
+                        .and_then(|dir| {
+                            find_claude_transcript(
+                                Path::new(dir),
+                                Some(cid_c.as_str()),
+                                &claimed,
+                                None,
+                            )
                             .map(|(_, p)| p)
-                    })
-                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
-                AgentRuntime::Claude => resolved_env
-                    .as_ref()
-                    .and_then(|m| m.get("CLAUDE_CONFIG_DIR"))
-                    .and_then(|dir| {
-                        find_claude_transcript(Path::new(dir), Some(cid.as_str()), &claimed, None)
-                            .map(|(_, p)| p)
-                    })
-                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
-                AgentRuntime::Codex => resolved_env
-                    .as_ref()
-                    .and_then(|m| {
-                        m.get("CODEX_HOME")
-                            .map(PathBuf::from)
-                            .or_else(|| m.get("HOME").map(|h| Path::new(h).join(".codex")))
-                    })
-                    .and_then(|dir| {
-                        find_codex_transcript(&dir, Some(cid.as_str()), &claimed, None)
-                            .map(|(_, p)| p)
-                    })
-                    .or_else(|| find_pinned_across_profiles(&state, &spec.runtime, cid)),
-                AgentRuntime::Custom(_) => None,
-            };
+                        })
+                        .or_else(|| find_pinned_across_profiles(&state_c, &runtime_c, &cid_c)),
+                    AgentRuntime::Codex => resolved_env_c
+                        .as_ref()
+                        .and_then(|m| {
+                            m.get("CODEX_HOME")
+                                .map(PathBuf::from)
+                                .or_else(|| m.get("HOME").map(|h| Path::new(h).join(".codex")))
+                        })
+                        .and_then(|dir| {
+                            find_codex_transcript(&dir, Some(cid_c.as_str()), &claimed, None)
+                                .map(|(_, p)| p)
+                        })
+                        .or_else(|| find_pinned_across_profiles(&state_c, &runtime_c, &cid_c)),
+                    AgentRuntime::Custom(_) => None,
+                }
+            })
+            .await
+            .ok()
+            .flatten();
             let tail_fast_limit = if query.before_index.is_none() {
                 query.limit
             } else {
@@ -1308,38 +1324,47 @@ pub async fn api_agent_transcript(
         let queue_seq = state.store.latest_seq().ok();
         let queued_prompts = crate::engine::list_queued_prompts(&id);
 
-        // Slice cached disk transcript BEFORE cloning on tail-only polls; `overlay_unconsumed_prompted_events`
-        // stamps prompt receipts ONCE, so we paginate directly without a redundant second pass.
-        let (messages, total_count, start_index, mut has_more) =
-            if let (Some(disk_arc), Some(raw_lim), None) =
-                (disk_messages_arc.as_ref(), query.limit, query.before_index)
-            {
-                let lim = raw_lim.clamp(1, 500);
-                let disk_len = disk_arc.len();
-                let window_start = disk_len
-                    .saturating_sub(lim.saturating_add(live_messages.len()).saturating_add(64));
-                let disk_tail = disk_arc[window_start..].to_vec();
-                let mut merged = merge_acp_disk_and_live_messages(disk_tail, live_messages);
-                overlay_unconsumed_prompted_events(&state, &spec, &mut merged);
-                let total_count = window_start + merged.len();
-                let start = total_count.saturating_sub(lim);
-                let rel_start = start.saturating_sub(window_start);
-                let slice = if rel_start == 0 {
-                    merged
-                } else if rel_start >= merged.len() {
-                    Vec::new()
+        // Slice cached disk transcript BEFORE cloning on tail-only polls and offload the SQLite
+        // receipt/event overlay onto the blocking pool so Tokio workers stay non-blocking.
+        let (messages, total_count, start_index, mut has_more) = {
+            let state_c = state.clone();
+            let spec_c = spec.clone();
+            let q_limit = query.limit;
+            let q_before = query.before_index;
+            tokio::task::spawn_blocking(move || {
+                if let (Some(disk_arc), Some(raw_lim), None) =
+                    (disk_messages_arc.as_ref(), q_limit, q_before)
+                {
+                    let lim = raw_lim.clamp(1, 500);
+                    let disk_len = disk_arc.len();
+                    let window_start = disk_len
+                        .saturating_sub(lim.saturating_add(live_messages.len()).saturating_add(64));
+                    let disk_tail = disk_arc[window_start..].to_vec();
+                    let mut merged = merge_acp_disk_and_live_messages(disk_tail, live_messages);
+                    overlay_unconsumed_prompted_events(&state_c, &spec_c, &mut merged);
+                    let total_count = window_start + merged.len();
+                    let start = total_count.saturating_sub(lim);
+                    let rel_start = start.saturating_sub(window_start);
+                    let slice = if rel_start == 0 {
+                        merged
+                    } else if rel_start >= merged.len() {
+                        Vec::new()
+                    } else {
+                        merged.into_iter().skip(rel_start).collect()
+                    };
+                    (slice, total_count, start, start > 0)
                 } else {
-                    merged.into_iter().skip(rel_start).collect()
-                };
-                (slice, total_count, start, start > 0)
-            } else {
-                let disk_messages = disk_messages_arc
-                    .map(|arc| (*arc).clone())
-                    .unwrap_or_default();
-                let mut messages = merge_acp_disk_and_live_messages(disk_messages, live_messages);
-                overlay_unconsumed_prompted_events(&state, &spec, &mut messages);
-                paginate_messages_recent_first(messages, query.limit, query.before_index)
-            };
+                    let disk_messages = disk_messages_arc
+                        .map(|arc| (*arc).clone())
+                        .unwrap_or_default();
+                    let mut messages = merge_acp_disk_and_live_messages(disk_messages, live_messages);
+                    overlay_unconsumed_prompted_events(&state_c, &spec_c, &mut messages);
+                    paginate_messages_recent_first(messages, q_limit, q_before)
+                }
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), 0, 0, false))
+        };
         if acp_partial {
             has_more = true;
         }
@@ -1383,7 +1408,17 @@ pub async fn api_agent_transcript(
     // on disk (the common case for every established session), run `reconcile_live_state_from_tmux`
     // AND disk/cache transcript loading concurrently via `tokio::join!` instead of waiting for
     // `tmux capture-pane` before starting the transcript read.
-    let pinned_fast = resolve_pinned_transcript_path(&state, &spec, resolved_env.as_ref());
+    let pinned_fast = {
+        let state_c = state.clone();
+        let spec_c = spec.clone();
+        let env_c = resolved_env.clone();
+        tokio::task::spawn_blocking(move || {
+            resolve_pinned_transcript_path(&state_c, &spec_c, env_c.as_ref())
+        })
+        .await
+        .ok()
+        .flatten()
+    };
     let ((reconciled_status, interactive_prompt, live_activity), fast_loaded) =
         if let Some((cid, path)) = pinned_fast {
             let runtime_clone = spec.runtime.clone();

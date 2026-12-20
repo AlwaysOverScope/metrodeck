@@ -215,6 +215,9 @@ EnvironmentFile=${ENV_FILE}
 ExecStart=${LIVE_BIN} --headless
 Restart=always
 RestartSec=2
+CPUWeight=500
+IOWeight=500
+MemoryLow=256M
 
 [Install]
 WantedBy=default.target

@@ -662,7 +662,19 @@ pub(crate) fn daemon_oidc_issuer(state: &AppState) -> &str {
 /// Resolve the effective expected OIDC audiences for the daemon (env + CLI/config + linked profile +
 /// default MetroDeck Google OAuth Client ID when issuer is Google). Used identically by both
 /// `daemon_auth_middleware` and `/health` readiness checks so misconfigurations are caught immediately.
+///
+/// Cached per `AppState` keyed by `store.system_settings_version()` so `GET /health` and every
+/// authenticated request avoid SQLite locking and disk vault reads on the hot path.
 pub(crate) fn daemon_effective_oidc_audiences(state: &AppState) -> Vec<String> {
+    let settings_ver = state.store.system_settings_version();
+    if let Ok(guard) = state.oidc_audiences_cache.read() {
+        if let Some((cached_ver, ref auds)) = *guard {
+            if cached_ver == settings_ver {
+                return auds.clone();
+            }
+        }
+    }
+
     let issuer = daemon_oidc_issuer(state);
     let mut extra_audiences = state.config.oidc_audiences.clone();
     if extra_audiences.is_empty() {
@@ -679,16 +691,29 @@ pub(crate) fn daemon_effective_oidc_audiences(state: &AppState) -> Vec<String> {
                 }
             }
         }
-        let prof = crate::account_sync::get_or_init_profile(state);
-        for acct in prof.linked_accounts {
-            if let Some(cid) = acct.oidc_client_id.filter(|s| !s.trim().is_empty()) {
-                if !extra_audiences.iter().any(|a| a == &cid) {
-                    extra_audiences.push(cid);
+        // Read the stored profile directly (never calling `get_or_init_profile` which scans
+        // vault files on disk via `has_account_vault_token` for every linked account).
+        if let Ok(Some(prof)) = state
+            .store
+            .get_system_setting::<metrodeck_protocol::SetupSyncProfile>(
+                crate::account_sync::PROFILE_SETTING_KEY,
+            )
+        {
+            for acct in prof.linked_accounts {
+                if let Some(cid) = acct.oidc_client_id.filter(|s| !s.trim().is_empty()) {
+                    if !extra_audiences.iter().any(|a| a == &cid) {
+                        extra_audiences.push(cid);
+                    }
                 }
             }
         }
     }
-    resolve_expected_oidc_audiences(issuer, &configured_oidc_audiences(), &extra_audiences)
+    let resolved =
+        resolve_expected_oidc_audiences(issuer, &configured_oidc_audiences(), &extra_audiences);
+    if let Ok(mut guard) = state.oidc_audiences_cache.write() {
+        *guard = Some((settings_ver, resolved.clone()));
+    }
+    resolved
 }
 
 pub fn daemon_oidc_audience_configured(state: &AppState) -> bool {
@@ -3751,6 +3776,62 @@ mod tests {
         .await
         .expect_err("revoked session must remain revoked");
         assert_eq!(status2, StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_effective_oidc_audiences_caches_without_sqlite_locks_and_invalidates_on_settings_change() {
+        let dir = std::env::temp_dir().join(format!("mdt-oidc-aud-cache-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::state::AppConfig {
+            db_path: dir.join("ae.db"),
+            credentials_dir: dir.join("creds"),
+            workspaces_dir: dir.join("workspaces"),
+            auth_mode: InfraAuthMode::Oidc,
+            oidc_issuer: Some("https://idp.example.com".into()),
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Initially no audiences configured for custom issuer
+        assert!(!daemon_oidc_audience_configured(&state));
+
+        // Update local_infra OIDC config -> system_settings_version bumps -> cache invalidates immediately
+        let mut local_cfg = crate::infra_registry::get_local_infra_config(&state);
+        local_cfg.oidc = Some(metrodeck_protocol::InfraOidcSettings {
+            issuer_url: "https://idp.example.com".into(),
+            client_id: "custom-client-123".into(),
+            audience: None,
+            allowed_emails: vec![],
+            allowed_subjects: vec![],
+            admin_emails: vec![],
+            admin_subjects: vec![],
+            admin_groups: vec![],
+            trusted_providers: vec![],
+            allow_github_oauth: false,
+        });
+        state
+            .store
+            .set_system_setting(crate::infra_registry::LOCAL_INFRA_SETTING_KEY, &local_cfg)
+            .unwrap();
+
+        let auds = daemon_effective_oidc_audiences(&state);
+        assert!(auds.iter().any(|a| a == "custom-client-123"));
+        assert!(daemon_oidc_audience_configured(&state));
+
+        // While the SQLite write lock is held, warm cache hits without touching SQLite at all.
+        let state_c = state.clone();
+        state
+            .store
+            .with_connection_lock_for_test(|| {
+                assert!(daemon_oidc_audience_configured(&state_c));
+                assert!(daemon_effective_oidc_audiences(&state_c)
+                    .iter()
+                    .any(|a| a == "custom-client-123"));
+            })
+            .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

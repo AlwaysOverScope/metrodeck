@@ -249,14 +249,14 @@ fn shared_peer_long_client() -> Result<reqwest::Client, String> {
 fn shared_peer_get_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_secs(8), false))
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_secs(15), false))
         .clone()
 }
 
 fn shared_peer_probe_client() -> Result<reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_millis(1500), false))
+        .get_or_init(|| crate::net_security::build_lan_http_client(Duration::from_millis(3000), false))
         .clone()
 }
 
@@ -960,17 +960,18 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
 
     let now = Instant::now();
     let mut active: Vec<PeerDaemon> = Vec::new();
-    let mut bg_to_probe: Vec<(String, ManagedInfraSpec)> = Vec::new();
+    let mut bg_to_probe: Vec<(String, ManagedInfraSpec, bool)> = Vec::new();
     let mut cold_to_probe: Vec<(String, ManagedInfraSpec)> = Vec::new();
 
     {
         let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
         for (key, inf) in remote_infras {
             if let Some(entry) = cache.get_mut(&key) {
+                let was_online = entry.peer.is_some();
                 if let Some(ref p) = entry.peer {
                     active.push(p.clone());
                 }
-                let ttl = if entry.peer.is_some() {
+                let ttl = if was_online {
                     PEER_PROBE_POSITIVE_TTL
                 } else if inf.metadata.get("update_state").map(String::as_str) == Some("updating") {
                     offline_peer_backoff(entry.consecutive_failures).min(Duration::from_secs(3))
@@ -979,7 +980,7 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
                 };
                 if now.saturating_duration_since(entry.checked_at) >= ttl && !entry.probing {
                     entry.probing = true;
-                    bg_to_probe.push((key, inf));
+                    bg_to_probe.push((key, inf, was_online));
                 }
             } else {
                 cold_to_probe.push((key, inf));
@@ -990,12 +991,18 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
     // Spawn non-blocking background refresh probes for expired cached entries (online or offline).
     if !bg_to_probe.is_empty() {
         let my_instance_id = state.instance_id.clone();
-        for (key, inf) in bg_to_probe {
+        for (key, inf, was_online) in bg_to_probe {
             let my_id = my_instance_id.clone();
             let bg_state = state.clone();
             tokio::spawn(async move {
                 let guard = PeerProbeGuard::new(key);
-                let peer = probe_peer_daemon(&my_id, &inf).await;
+                let mut peer = probe_peer_daemon(&my_id, &inf).await;
+                // Hysteresis for previously-online peers: retry once after a brief pause before
+                // flipping offline so a momentary CPU/disk spike on the remote host never drops sessions.
+                if peer.is_none() && was_online {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    peer = probe_peer_daemon(&my_id, &inf).await;
+                }
                 let (prev_online, found_online) = guard.commit(peer);
                 let reported = if found_online {
                     get_peer_reported_version(&inf.id)
@@ -1992,7 +1999,7 @@ pub async fn proxy_peer_get(
         reqwest::Method::GET,
         &url,
         None,
-        Duration::from_secs(8),
+        Duration::from_secs(15),
     )
     .await
     .map_err(|e| format!("peer '{}' GET failed: {e}", peer.infra_name))?;

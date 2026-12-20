@@ -28,7 +28,7 @@ use metrodeck_protocol::{
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex, RwLock};
 
 use crate::state::AppState;
@@ -581,9 +581,13 @@ impl AcpManager {
         let override_bin = self.bin_override.read().await.clone();
         let spawn_cfg = build_acp_spawn_config(state, spec, override_bin.as_deref()).await?;
 
-        let mut cmd = Command::new(&spawn_cfg.bin);
-        cmd.args(&spawn_cfg.args)
-            .stdin(Stdio::piped())
+        let mut cmd = crate::resource_guard::build_acp_child_command(
+            state,
+            &spawn_cfg.bin,
+            &spawn_cfg.args,
+            override_bin.is_none(),
+        );
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);

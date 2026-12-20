@@ -3073,14 +3073,20 @@ fn apply_isolated_tmux_env_for(
     unset_keys
 }
 
-/// Prepend `-- env -u KEY1 -u KEY2 ...` to `tmux new-session`'s command argv so ambient host
-/// API keys are truly unset (not empty-string) inside OAuth sessions.
-fn push_unset_env_prefix(create: &mut Command, unset_keys: &[&str]) {
-    if !unset_keys.is_empty() {
+/// Prepend `-- [systemd-run/ionice/nice] env -u KEY1 -u KEY2 ...` to `tmux new-session`'s
+/// command argv so agent workloads stay bounded below daemon priority and ambient host API keys
+/// are truly unset (not empty-string) inside OAuth sessions.
+fn push_unset_env_prefix(create: &mut Command, unset_keys: &[&str], resource_prefix: &[String]) {
+    if !unset_keys.is_empty() || !resource_prefix.is_empty() {
         create.arg("--");
-        create.arg("env");
-        for k in unset_keys {
-            create.args(["-u", k]);
+        for arg in resource_prefix {
+            create.arg(arg);
+        }
+        if !unset_keys.is_empty() {
+            create.arg("env");
+            for k in unset_keys {
+                create.args(["-u", k]);
+            }
         }
     }
 }
@@ -3427,6 +3433,11 @@ pub async fn ensure_tmux_session_detailed(
     };
 
     let daemon_url = local_daemon_http_url(state);
+    let agent_resource_prefix: Vec<String> = if !cross_to_windows && !cross_to_wsl {
+        crate::resource_guard::tmux_agent_prefix_args(state)
+    } else {
+        Vec::new()
+    };
     let pipeline_mode = linked_project
         .as_ref()
         .map(crate::code_review::project_git_pipeline_mode)
@@ -3562,7 +3573,7 @@ pub async fn ensure_tmux_session_detailed(
                     .unwrap_or_else(|| "agy".to_string());
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 let mut explicit_agy_mode_set = false;
                 if yolo_enabled {
                     create.args([
@@ -3663,7 +3674,7 @@ pub async fn ensure_tmux_session_detailed(
                     .unwrap_or_else(|| "claude".to_string());
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.args([claude_bin.as_str(), "--add-dir", &uploads_arg]);
                 if let Some(ref mcp_path) = mcp_cfg_path {
                     let mcp_arg = translate_arg_path(mcp_path);
@@ -3745,7 +3756,7 @@ pub async fn ensure_tmux_session_detailed(
                     .unwrap_or_else(|| "codex".to_string());
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.arg(codex_bin);
                 if yolo_enabled {
                     create.arg("--dangerously-bypass-approvals-and-sandbox");
@@ -3762,7 +3773,7 @@ pub async fn ensure_tmux_session_detailed(
                         exec_target,
                         git_helper_path,
                     );
-                    push_unset_env_prefix(&mut create, &unset_keys);
+                    push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                     create.arg(exe.to_string_lossy().as_ref());
                 } else {
                     configure_windows_powershell_fallback(
@@ -3778,7 +3789,7 @@ pub async fn ensure_tmux_session_detailed(
             } else {
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.arg(bin);
             }
         }
@@ -3791,7 +3802,7 @@ pub async fn ensure_tmux_session_detailed(
                     } else {
                         CONFLICTING_PROVIDER_ENV_KEYS.to_vec()
                     };
-                    push_unset_env_prefix(&mut create, &unset_keys);
+                    push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                     create.arg(exe.to_string_lossy().as_ref());
                 } else {
                     configure_windows_powershell_fallback(
@@ -3810,7 +3821,7 @@ pub async fn ensure_tmux_session_detailed(
                 } else {
                     CONFLICTING_PROVIDER_ENV_KEYS.to_vec()
                 };
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.arg(bin);
             }
         }
@@ -3837,7 +3848,7 @@ pub async fn ensure_tmux_session_detailed(
                 create.args(["-e", "AE_TMUX_UNAUTH=1"]);
                 create.args(["-e", &format!("AE_TMUX_NOTICE={notice}")]);
                 create.args(["-e", &format!("AE_TMUX_RT={}", rt.default_command())]);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.args([
                     "bash",
                     "-lc",

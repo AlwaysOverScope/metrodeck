@@ -421,6 +421,7 @@ async fn main() -> anyhow::Result<()> {
             Err(e) => return Err(e.into()),
         }
     };
+    metrodeck_server::resource_guard::spawn_daemon_headroom_setup(state.clone());
     {
         let boot_state = state.clone();
         tokio::spawn(async move {
