@@ -233,7 +233,7 @@ pub(crate) fn mark_tmux_session_unconfigured(session_name: &str) {
 }
 
 /// Apply embedded MetroDeck tmux options (`mouse on`, `status off`, `window-size latest`,
-/// `aggressive-resize on`, `history-limit 10000`) to a session in a **single** batched `tmux`
+/// `aggressive-resize on`, `history-limit 2500`) to a session in a **single** batched `tmux`
 /// invocation (instead of 7 sequential subprocess spawns!). Uses the `=session:` target form so
 /// tmux 3.2a (Ubuntu 22.04) and newer accept it reliably, and caches already-configured live
 /// sessions in memory so subsequent WebSocket attaches skip the subprocess completely.
@@ -255,7 +255,7 @@ async fn configure_tmux_session_options(
     batch_cmd.args([
         "set-option", "-t", opt_target.as_str(), "status", "off", ";",
         "set-option", "-t", opt_target.as_str(), "mouse", "on", ";",
-        "set-option", "-t", opt_target.as_str(), "history-limit", "10000", ";",
+        "set-option", "-t", opt_target.as_str(), "history-limit", "2500", ";",
         "set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color", ";",
         "set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off", ";",
         "set-window-option", "-t", opt_target.as_str(), "window-size", "latest", ";",
@@ -278,7 +278,7 @@ async fn configure_tmux_session_options(
     for opt in [
         ["set-option", "-t", opt_target.as_str(), "status", "off"],
         ["set-option", "-t", opt_target.as_str(), "mouse", "on"],
-        ["set-option", "-t", opt_target.as_str(), "history-limit", "10000"],
+        ["set-option", "-t", opt_target.as_str(), "history-limit", "2500"],
         ["set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color"],
         ["set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off"],
         ["set-window-option", "-t", opt_target.as_str(), "window-size", "latest"],
@@ -6538,7 +6538,9 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
     };
     let master = pair.master;
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // Bounded channel (64 × 16 KiB = 1 MiB max queued per pane) applies kernel PTY backpressure
+    // so runaway build output or slow Tailscale/mobile clients cannot grow daemon RAM unboundedly.
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
 
     // Blocking reader thread streaming PTY bytes -> async WebSocket
     std::thread::spawn(move || {
@@ -6547,7 +6549,7 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if out_tx.send(buf[..n].to_vec()).is_err() {
+                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
                         break;
                     }
                 }

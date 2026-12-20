@@ -659,7 +659,7 @@ export class AeApiClient {
 
   async getAgentTranscript(
     id: string,
-    opts?: { limit?: number; beforeIndex?: number; signal?: AbortSignal }
+    opts?: { limit?: number; beforeIndex?: number; beforeId?: string; signal?: AbortSignal }
   ): Promise<AgentTranscriptResponse> {
     const params = new URLSearchParams();
     if (typeof opts?.limit === 'number' && opts.limit > 0) {
@@ -667,6 +667,9 @@ export class AeApiClient {
     }
     if (typeof opts?.beforeIndex === 'number' && opts.beforeIndex >= 0) {
       params.set('before_index', String(Math.floor(opts.beforeIndex)));
+    }
+    if (typeof opts?.beforeId === 'string' && opts.beforeId.trim().length > 0) {
+      params.set('before_id', opts.beforeId.trim());
     }
     const qs = params.toString();
     const suffix = qs ? `?${qs}` : '';

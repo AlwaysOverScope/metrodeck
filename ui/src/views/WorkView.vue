@@ -210,6 +210,7 @@ import {
 import {
   mergeTailTranscriptPage,
   prependOlderTranscriptPage,
+  trimTranscriptWindowToTail,
 } from '@/utils/transcriptPagination';
 import {
   formatOutboxOriginHost,
@@ -2233,6 +2234,7 @@ interface CachedTranscript {
   totalCount: number;
   startIndex: number;
   hasMore: boolean;
+  partial?: boolean;
 }
 
 const transcriptCache = reactive<Record<string, CachedTranscript>>({});
@@ -2422,6 +2424,7 @@ function hydratePrefetchedTranscript(agentId: string | undefined) {
     totalCount: pre.totalCount ?? msgs.length,
     startIndex: pre.startIndex ?? 0,
     hasMore: Boolean(pre.hasMore),
+    partial: pre.partial ?? (Boolean(pre.hasMore) && (pre.startIndex ?? 0) <= 0),
   };
   const prevBlock = extractLastBlockPreview(msgs);
   if (prevBlock) {
@@ -3257,23 +3260,49 @@ async function fetchLiveTranscript(
             };
           })()
         : pageMerged;
-    const nextMsgs = mergedWindow.messages;
+    const isActiveStream =
+      !prefetchOnly && activeSession.value?.entityId === agentId && workMode.value === 'chat';
+    const isPinnedAtBottom =
+      isActiveStream &&
+      isUserNearBottom.value &&
+      !isStreamTouching &&
+      !loadingOlderByAgent[agentId] &&
+      !(selectedKey.value && pendingScrollRestoreKey === selectedKey.value);
+    const nextPartial =
+      prefetchOnly && prev && prev.messages.length > pageMerged.messages.length
+        ? Boolean(prev.partial)
+        : Boolean(data.partial) && mergedWindow.startIndex === 0;
+    const maxDomMsgs = isAndroidMobile.value ? 140 : 240;
+    const keepTail = isAndroidMobile.value ? 60 : 90;
+    const trimmedWindow =
+      isPinnedAtBottom && mergedWindow.messages.length > maxDomMsgs
+        ? trimTranscriptWindowToTail(mergedWindow, keepTail, maxDomMsgs)
+        : mergedWindow;
+    const finalWindow =
+      nextPartial && trimmedWindow !== mergedWindow
+        ? {
+            ...trimmedWindow,
+            startIndex: 0,
+            totalCount: trimmedWindow.messages.length,
+            hasMore: true,
+          }
+        : trimmedWindow;
+    const nextMsgs = finalWindow.messages;
     const nextFp = fingerprintTranscript(nextSource, nextMsgs);
     // A refresh can widen the loaded window upward (the rail only prefetches a 10-message tail,
     // so the first full fetch after a session switch prepends ~65 turns), which is handled by
     // anchoring on a visible turn below, exactly like "Load older messages" does.
-    const isActiveStream =
-      !prefetchOnly && activeSession.value?.entityId === agentId && workMode.value === 'chat';
     const anchorEl = isActiveStream ? streamEl.value : null;
-    const grewUpward = Boolean(prev) && mergedWindow.startIndex < (prev?.startIndex ?? 0);
+    const grewUpward = Boolean(prev) && finalWindow.startIndex < (prev?.startIndex ?? 0);
     const shouldApply =
       nextMsgs.length > 0 || !prev || prev.messages.length === 0;
     const changed =
       shouldApply &&
       (!prev ||
         prev.fingerprint !== nextFp ||
-        prev.hasMore !== mergedWindow.hasMore ||
-        prev.totalCount !== mergedWindow.totalCount);
+        prev.hasMore !== finalWindow.hasMore ||
+        prev.totalCount !== finalWindow.totalCount ||
+        Boolean(prev.partial) !== nextPartial);
 
     if (changed) {
       delete locallySettledIdleFp[agentId];
@@ -3281,9 +3310,10 @@ async function fetchLiveTranscript(
         source: nextSource,
         messages: nextMsgs,
         fingerprint: nextFp,
-        totalCount: mergedWindow.totalCount,
-        startIndex: mergedWindow.startIndex,
-        hasMore: mergedWindow.hasMore,
+        totalCount: finalWindow.totalCount,
+        startIndex: finalWindow.startIndex,
+        hasMore: finalWindow.hasMore,
+        partial: nextPartial,
       };
       transcriptStablePolls.set(agentId, 0);
       const prevBlock = extractLastBlockPreview(nextMsgs);
@@ -3301,9 +3331,9 @@ async function fetchLiveTranscript(
         source: persistSrc,
         messages: nextMsgs,
         fingerprint: nextFp,
-        totalCount: mergedWindow.totalCount,
-        startIndex: mergedWindow.startIndex,
-        hasMore: mergedWindow.hasMore,
+        totalCount: finalWindow.totalCount,
+        startIndex: finalWindow.startIndex,
+        hasMore: finalWindow.hasMore,
       });
     } else {
       transcriptStablePolls.set(agentId, (transcriptStablePolls.get(agentId) ?? 0) + 1);
@@ -3311,16 +3341,6 @@ async function fetchLiveTranscript(
     delete transcriptErrorByAgent[agentId];
     markTranscriptFetched(agentId);
     pruneLocalPendingForAgent(agentId, nextMsgs);
-    // When the daemon returned an instant tail-only cold slice while hydrating the full transcript
-    // cache in the background, schedule one quiet refresh so `totalCount`/`startIndex` settle to
-    // canonical indices before the operator scrolls up for older turns.
-    if (data.partial && !prefetchOnly && activeSession.value?.entityId === agentId) {
-      setTimeout(() => {
-        if (activeSession.value?.entityId === agentId && !isClientOffline()) {
-          void fetchLiveTranscript(agentId, false, false);
-        }
-      }, 260);
-    }
 
     // Keep live agent status (and matching clawtree session mirror) in sync so Chat never gets
     // stuck showing "working…" after tmux finishes or hides live `needs_input` permission cards.
@@ -3434,7 +3454,7 @@ const activeTranscriptPagination = computed(() => {
     return { hasMore: false, remainingCount: 0, loading: false, offline };
   }
   const cached = transcriptCache[entityId];
-  if (!cached || !cached.hasMore || cached.startIndex <= 0) {
+  if (!cached || !cached.hasMore || (cached.startIndex <= 0 && !cached.partial)) {
     return {
       hasMore: false,
       remainingCount: 0,
@@ -3539,40 +3559,75 @@ async function loadOlderTranscriptMessages(agentId = activeSession.value?.entity
   if (!agentId || isClientOffline()) return;
   if (app.hasNoDaemonBackend) return;
   const cached = transcriptCache[agentId];
-  if (!cached || !cached.hasMore || cached.startIndex <= 0 || loadingOlderByAgent[agentId]) {
+  if (
+    !cached ||
+    !cached.hasMore ||
+    (cached.startIndex <= 0 && !cached.partial) ||
+    loadingOlderByAgent[agentId]
+  ) {
     return;
   }
   loadingOlderByAgent[agentId] = true;
   const pageSize = isAndroidMobile.value ? 45 : 75;
+  const needsPartialHydration = cached.startIndex <= 0 && Boolean(cached.partial);
+  const anchorId = needsPartialHydration
+    ? cached.messages.find(
+        (m) => !m.id.startsWith('pending-ev-') && !m.id.startsWith('claude-q-')
+      )?.id
+    : undefined;
   try {
-    const data = await app.getAgentTranscript(agentId, {
-      limit: pageSize,
-      beforeIndex: cached.startIndex,
-    });
+    const data = await app.getAgentTranscript(
+      agentId,
+      needsPartialHydration
+        ? anchorId
+          ? { limit: pageSize, beforeId: anchorId }
+          : { limit: pageSize }
+        : { limit: pageSize, beforeIndex: cached.startIndex }
+    );
     const latestCached = transcriptCache[agentId];
     if (!latestCached) return;
-    const prepended = prependOlderTranscriptPage(latestCached, {
-      messages: (data.messages ?? []) as TranscriptMessage[],
-      totalCount: data.total_count,
-      startIndex: data.start_index,
-      hasMore: data.has_more,
-    });
-    const nextFp = fingerprintTranscript(latestCached.source, prepended.messages);
+    const incomingMsgs = (data.messages ?? []) as TranscriptMessage[];
+    const existingIds = new Set(latestCached.messages.map((m) => m.id));
+    const allIncomingOverlapCached =
+      incomingMsgs.length > 0 && incomingMsgs.every((m) => existingIds.has(m.id));
+    const isOlderDaemonTailFallback =
+      needsPartialHydration &&
+      !data.partial &&
+      allIncomingOverlapCached &&
+      typeof data.start_index === 'number' &&
+      data.start_index > 0;
+
+    const updated = isOlderDaemonTailFallback
+      ? mergeTailTranscriptPage(latestCached, {
+          messages: incomingMsgs,
+          totalCount: data.total_count,
+          startIndex: data.start_index,
+          hasMore: data.has_more,
+        })
+      : prependOlderTranscriptPage(latestCached, {
+          messages: incomingMsgs,
+          totalCount: data.total_count,
+          startIndex: data.start_index,
+          hasMore: data.has_more,
+        });
+    const nextPartial = Boolean(data.partial) && updated.startIndex === 0;
+    const nextFp = fingerprintTranscript(latestCached.source, updated.messages);
     transcriptCache[agentId] = {
       source: latestCached.source,
-      messages: prepended.messages,
+      messages: updated.messages,
       fingerprint: nextFp,
-      totalCount: prepended.totalCount,
-      startIndex: prepended.startIndex,
-      hasMore: prepended.hasMore,
+      totalCount: updated.totalCount,
+      startIndex: updated.startIndex,
+      hasMore: updated.hasMore,
+      partial: nextPartial,
     };
     void durableStorage.saveTranscriptSnapshot(agentId, {
       source: latestCached.source,
-      messages: prepended.messages,
+      messages: updated.messages,
       fingerprint: nextFp,
-      totalCount: prepended.totalCount,
-      startIndex: prepended.startIndex,
-      hasMore: prepended.hasMore,
+      totalCount: updated.totalCount,
+      startIndex: updated.startIndex,
+      hasMore: updated.hasMore,
     });
     // Keep the turn the reader is on exactly where it is. Measured here rather than before the
     // request: during a slow fetch the reader keeps scrolling, and the old code restored them to
@@ -4438,6 +4493,38 @@ function scrollChatToBottom(force = false) {
   });
 }
 
+function maybeTrimPinnedTranscriptCache(agentId: string | undefined) {
+  if (!agentId || activeSession.value?.entityId !== agentId) return;
+  if (workMode.value !== 'chat') return;
+  if (!isUserNearBottom.value || isStreamTouching || loadingOlderByAgent[agentId]) return;
+  const cached = transcriptCache[agentId];
+  if (!cached) return;
+  const maxDomMsgs = isAndroidMobile.value ? 140 : 240;
+  const keepTail = isAndroidMobile.value ? 60 : 90;
+  if (cached.messages.length <= maxDomMsgs) return;
+  const trimmed = trimTranscriptWindowToTail(cached, keepTail, maxDomMsgs);
+  if (trimmed === cached) return;
+  const isPartial = Boolean(cached.partial) && cached.startIndex === 0;
+  const nextWindow = isPartial
+    ? {
+        ...trimmed,
+        startIndex: 0,
+        totalCount: trimmed.messages.length,
+        hasMore: true,
+      }
+    : trimmed;
+  const nextFp = fingerprintTranscript(cached.source, nextWindow.messages);
+  transcriptCache[agentId] = {
+    source: cached.source,
+    messages: nextWindow.messages,
+    fingerprint: nextFp,
+    totalCount: nextWindow.totalCount,
+    startIndex: nextWindow.startIndex,
+    hasMore: nextWindow.hasMore,
+    partial: isPartial,
+  };
+}
+
 function jumpToBottomSmooth() {
   cancelPendingRestoreRaf();
   pendingScrollRestoreKey = null;
@@ -4446,6 +4533,7 @@ function jumpToBottomSmooth() {
   streamTouchDraggedUp = false;
   unseenMessagesCount.value = 0;
   isUserNearBottom.value = true;
+  maybeTrimPinnedTranscriptCache(activeSession.value?.entityId);
   void nextTick(() => {
     const el = streamEl.value;
     if (!isStreamDomLive(el)) return;
@@ -13695,8 +13783,12 @@ async function quickApproveSessionReview(approvalId: string) {
                     activeTranscriptPagination.loading
                       ? 'Loading older messages…'
                       : activeTranscriptPagination.offline
-                        ? `Reconnect to load ${activeTranscriptPagination.remainingCount} earlier messages`
-                        : `Load older messages (${activeTranscriptPagination.remainingCount} earlier)`
+                        ? activeTranscriptPagination.remainingCount > 0
+                          ? `Reconnect to load ${activeTranscriptPagination.remainingCount} earlier messages`
+                          : 'Reconnect to load earlier messages'
+                        : activeTranscriptPagination.remainingCount > 0
+                          ? `Load older messages (${activeTranscriptPagination.remainingCount} earlier)`
+                          : 'Load older messages'
                   }}
                 </span>
               </button>

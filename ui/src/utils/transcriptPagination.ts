@@ -217,8 +217,13 @@ export function prependOlderTranscriptPage<T extends PaginatedTranscriptMessage>
 ): PaginatedTranscriptWindow<T> {
   const olderMsgs = older.messages ?? [];
   if (olderMsgs.length === 0) {
+    const emptyTotal =
+      typeof older.totalCount === 'number' && older.totalCount > 0
+        ? Math.max(older.totalCount, prev.totalCount)
+        : prev.totalCount;
     return {
       ...prev,
+      totalCount: emptyTotal,
       startIndex: 0,
       hasMore: false,
     };
@@ -229,10 +234,11 @@ export function prependOlderTranscriptPage<T extends PaginatedTranscriptMessage>
     typeof older.startIndex === 'number'
       ? Math.max(0, older.startIndex)
       : Math.max(0, prev.startIndex - uniqueOlder.length);
+  const combinedLen = uniqueOlder.length + prev.messages.length;
   const nextTotal =
     typeof older.totalCount === 'number' && older.totalCount > 0
-      ? Math.max(older.totalCount, prev.totalCount)
-      : Math.max(prev.totalCount, uniqueOlder.length + prev.messages.length);
+      ? Math.max(older.totalCount, prev.totalCount, nextStart + combinedLen)
+      : Math.max(prev.totalCount, nextStart + combinedLen);
   const nextHasMore =
     typeof older.hasMore === 'boolean' ? older.hasMore : nextStart > 0;
 
@@ -241,5 +247,33 @@ export function prependOlderTranscriptPage<T extends PaginatedTranscriptMessage>
     totalCount: nextTotal,
     startIndex: nextStart,
     hasMore: nextHasMore,
+  };
+}
+
+/**
+ * Trims an expanded transcript window back down to its newest `keepCount` messages once its
+ * length exceeds `maxBeforeTrim` (used when the operator returns to the bottom of the stream
+ * to reclaim DOM nodes while keeping `startIndex`/`hasMore` canonical for future scroll-up).
+ */
+export function trimTranscriptWindowToTail<T extends PaginatedTranscriptMessage>(
+  win: PaginatedTranscriptWindow<T>,
+  keepCount: number,
+  maxBeforeTrim: number
+): PaginatedTranscriptWindow<T> {
+  if (
+    win.messages.length <= maxBeforeTrim ||
+    keepCount <= 0 ||
+    keepCount >= win.messages.length
+  ) {
+    return win;
+  }
+  const dropped = win.messages.length - keepCount;
+  const trimmed = win.messages.slice(dropped);
+  const nextStart = win.startIndex + dropped;
+  return {
+    messages: trimmed,
+    totalCount: Math.max(win.totalCount, nextStart + trimmed.length),
+    startIndex: nextStart,
+    hasMore: true,
   };
 }
