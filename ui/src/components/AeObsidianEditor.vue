@@ -290,6 +290,10 @@ function buildExtensions() {
             height: params.height,
             expanded: params.expanded,
             collabRoomId: props.collabRoomId ?? null,
+            viewportKey:
+              props.collabRoomId || props.docKey
+                ? `inline::${props.collabRoomId || props.docKey}::${params.ordinal}`
+                : '',
             'onUpdate:modelValue': params.onUpdateJson,
             'onUpdate:height': params.onUpdateHeight,
             onExpand: params.onExpand,
@@ -882,6 +886,11 @@ defineExpose({
         <div class="ae-ed-canvas-modal-body">
           <AeCanvasBoard
             :model-value="expandedCanvasFence.json"
+            :viewport-key="
+              (props.collabRoomId || props.docKey) && expandedCanvasOrdinal !== null
+                ? `inline::${props.collabRoomId || props.docKey}::${expandedCanvasOrdinal}`
+                : ''
+            "
             :embedded="false"
             :remote-peers="expandedCanvasRemotePeers"
             :self-user-id="collab.selfActor?.user_id ?? null"

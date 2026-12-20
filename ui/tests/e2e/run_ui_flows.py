@@ -3937,6 +3937,142 @@ def test_40_canvas_api_flow_diagram_and_mcp(page: Page, h: FlowHarness) -> None:
     h.assert_no_runtime_errors("canvas_api_flow_diagram_and_mcp")
 
 
+def test_41_canvas_viewport_persistence_between_diagrams(page: Page, h: FlowHarness) -> None:
+    """Switching between diagrams preserves each diagram's saved pan/zoom viewport without leaking cameras."""
+    import re
+
+    def read_world_viewport() -> tuple[float, float, float]:
+        transform = page.locator(".sf-canvas-wrap .board-world").first.evaluate(
+            "(el) => el.style.transform || ''"
+        )
+        m = re.search(
+            r"translate\(\s*([-\d.]+)px,\s*([-\d.]+)px\s*\)\s*scale\(\s*([-\d.]+)\s*\)",
+            transform,
+        )
+        assert m, f"Expected translate/scale transform on .board-world, got: {transform!r}"
+        return float(m.group(1)), float(m.group(2)), float(m.group(3))
+
+    # 1. Seed two separate diagrams with distinct nodes and default origin viewport
+    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+    projects = projects_resp.get("projects", [])
+    assert len(projects) > 0, "Expected at least one project"
+    project_id = projects[0]["id"]
+
+    board_alpha = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_alpha", "type": "sticky", "x": 120, "y": 100, "w": 200, "h": 140, "text": "Alpha Node", "color": "amber"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    board_beta = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_beta", "type": "sticky", "x": 540, "y": 360, "w": 220, "h": 140, "text": "Beta Node", "color": "sky"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    for rel_path, content in [
+        ("ViewportAlpha.board.json", board_alpha),
+        ("ViewportBeta.board.json", board_beta),
+    ]:
+        http_json(
+            f"{h.daemon_url}/api/v1/notes/file",
+            method="PUT",
+            body={"project_id": project_id, "rel_path": rel_path, "content": content},
+        )
+
+    # 2. Open SpecFlow and select ViewportAlpha
+    page.goto(f"{h.ui_url}/#/specflow", wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    alpha_row = page.locator(".sf-tree-row--file", has_text="ViewportAlpha").first
+    beta_row = page.locator(".sf-tree-row--file", has_text="ViewportBeta").first
+    expect(alpha_row).to_be_visible(timeout=8_000)
+    expect(beta_row).to_be_visible(timeout=8_000)
+
+    alpha_row.click()
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+    expect(stage.locator(".board-node", has_text="Alpha Node").first).to_be_visible(timeout=5_000)
+
+    # Pan + zoom Alpha to a distinct camera position
+    box = stage.bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+    page.mouse.wheel(-180, -110)
+    stage.locator('button[aria-label="Zoom in"]').click()
+    stage.locator('button[aria-label="Zoom in"]').click()
+    page.wait_for_timeout(220)
+    alpha_vp = read_world_viewport()
+    assert alpha_vp[2] > 1.15, f"Expected Alpha zoomed in, got {alpha_vp}"
+
+    # 3. Switch to ViewportBeta — must NOT inherit Alpha's zoomed-in viewport
+    beta_row.click()
+    expect(stage.locator(".board-node", has_text="Beta Node").first).to_be_visible(timeout=5_000)
+    page.wait_for_timeout(200)
+    beta_initial_vp = read_world_viewport()
+    assert abs(beta_initial_vp[0] - alpha_vp[0]) > 5 or abs(beta_initial_vp[2] - alpha_vp[2]) > 0.05, (
+        f"ViewportBeta unexpectedly inherited ViewportAlpha's viewport: alpha={alpha_vp}, beta={beta_initial_vp}"
+    )
+
+    # Pan + zoom out Beta to a completely different camera position
+    page.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+    page.mouse.wheel(240, 150)
+    for _ in range(4):
+        stage.locator('button[aria-label="Zoom out"]').click()
+    page.wait_for_timeout(220)
+    beta_vp = read_world_viewport()
+    assert beta_vp[2] < 0.95, f"Expected Beta zoomed out, got {beta_vp}"
+
+    # 4. Switch back to ViewportAlpha and verify its exact saved viewport is restored
+    alpha_row.click()
+    expect(stage.locator(".board-node", has_text="Alpha Node").first).to_be_visible(timeout=5_000)
+    page.wait_for_timeout(180)
+    alpha_restored = read_world_viewport()
+    assert abs(alpha_restored[0] - alpha_vp[0]) < 1.5, f"Alpha x drifted: {alpha_vp} -> {alpha_restored}"
+    assert abs(alpha_restored[1] - alpha_vp[1]) < 1.5, f"Alpha y drifted: {alpha_vp} -> {alpha_restored}"
+    assert abs(alpha_restored[2] - alpha_vp[2]) < 0.01, f"Alpha zoom drifted: {alpha_vp} -> {alpha_restored}"
+
+    # 5. Switch back to ViewportBeta and verify its exact saved viewport is restored
+    beta_row.click()
+    expect(stage.locator(".board-node", has_text="Beta Node").first).to_be_visible(timeout=5_000)
+    page.wait_for_timeout(180)
+    beta_restored = read_world_viewport()
+    assert abs(beta_restored[0] - beta_vp[0]) < 1.5, f"Beta x drifted: {beta_vp} -> {beta_restored}"
+    assert abs(beta_restored[1] - beta_vp[1]) < 1.5, f"Beta y drifted: {beta_vp} -> {beta_restored}"
+    assert abs(beta_restored[2] - beta_vp[2]) < 0.01, f"Beta zoom drifted: {beta_vp} -> {beta_restored}"
+
+    # 6. Full page reload preserves both diagrams' viewports
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="Beta Node").first).to_be_visible(timeout=8_000)
+    page.wait_for_timeout(180)
+    beta_reloaded = read_world_viewport()
+    assert abs(beta_reloaded[0] - beta_vp[0]) < 1.5, f"Beta x lost on reload: {beta_vp} -> {beta_reloaded}"
+    assert abs(beta_reloaded[1] - beta_vp[1]) < 1.5, f"Beta y lost on reload: {beta_vp} -> {beta_reloaded}"
+    assert abs(beta_reloaded[2] - beta_vp[2]) < 0.01, f"Beta zoom lost on reload: {beta_vp} -> {beta_reloaded}"
+
+    page.locator(".sf-tree-row--file", has_text="ViewportAlpha").first.click()
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="Alpha Node").first).to_be_visible(timeout=8_000)
+    page.wait_for_timeout(180)
+    alpha_reloaded = read_world_viewport()
+    assert abs(alpha_reloaded[0] - alpha_vp[0]) < 1.5, f"Alpha x lost on reload: {alpha_vp} -> {alpha_reloaded}"
+    assert abs(alpha_reloaded[1] - alpha_vp[1]) < 1.5, f"Alpha y lost on reload: {alpha_vp} -> {alpha_reloaded}"
+    assert abs(alpha_reloaded[2] - alpha_vp[2]) < 0.01, f"Alpha zoom lost on reload: {alpha_vp} -> {alpha_reloaded}"
+
+    h.assert_no_runtime_errors("canvas_viewport_persistence_between_diagrams")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -3978,6 +4114,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("38_canvas_markdown_table_node", test_38_canvas_markdown_table_node),
     ("39_presentation_annotation_overlay", test_39_presentation_annotation_overlay),
     ("40_canvas_api_flow_diagram_and_mcp", test_40_canvas_api_flow_diagram_and_mcp),
+    ("41_canvas_viewport_persistence_between_diagrams", test_41_canvas_viewport_persistence_between_diagrams),
 ]
 
 
