@@ -4358,6 +4358,7 @@ def test_44_project_switch_restores_note_and_diagram(page: Page, h: FlowHarness)
 
     # 1. SpecFlow: open ProjADiagram in Project A, switch to Project B and open ProjBNote, then bounce A <-> B
     h.goto_hash(page, "/specflow")
+    page.reload(wait_until="domcontentloaded")
     expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
     proj_select = page.locator(".sf-sidebar select").first
 
