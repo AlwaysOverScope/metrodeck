@@ -1838,8 +1838,34 @@ pub fn get_or_create_local_machine_infra_id(state: &AppState) -> String {
     id
 }
 
-/// Returns `true` when `infra` represents *this* machine (either the local-only `"local-pc"` alias
-/// or this machine's unique shareable `host-<machine_id>` record).
+fn collect_infra_non_loopback_hosts(infra: &ManagedInfraSpec) -> std::collections::HashSet<String> {
+    let mut hosts = std::collections::HashSet::new();
+    if let Some(h) = extract_non_loopback_host(&infra.endpoint) {
+        hosts.insert(h);
+    }
+    for ep in &infra.endpoints {
+        if let Some(h) = extract_non_loopback_host(&ep.url) {
+            hosts.insert(h);
+        }
+    }
+    if let Some(ep) = infra.metadata.get("daemon_endpoint") {
+        if let Some(h) = extract_non_loopback_host(ep) {
+            hosts.insert(h);
+        }
+    }
+    if let Some(eps) = infra.metadata.get("daemon_endpoints") {
+        for raw in eps.split(',') {
+            if let Some(h) = extract_non_loopback_host(raw) {
+                hosts.insert(h);
+            }
+        }
+    }
+    hosts
+}
+
+/// Returns `true` when `infra` represents *this* machine (either the local-only `"local-pc"` alias,
+/// this machine's unique shareable `host-<machine_id>` record, or a standalone control-plane record
+/// whose non-loopback LAN/Tailscale endpoints match this daemon's own `local_host_infra_config`).
 pub fn is_self_machine_infra(state: &AppState, infra: &ManagedInfraSpec) -> bool {
     if infra.id == "local-pc" || infra.mode == ManagedInfraMode::LocalHosted {
         return true;
@@ -1850,6 +1876,26 @@ pub fn is_self_machine_infra(state: &AppState, infra: &ManagedInfraSpec) -> bool
     {
         if !self_id.trim().is_empty() && infra.id == self_id.trim() {
             return true;
+        }
+    }
+    let local_cfg = get_local_infra_config(state);
+    if local_cfg.enabled {
+        let mut self_hosts = std::collections::HashSet::new();
+        if let Some(pub_url) = local_cfg.public_url.as_deref() {
+            if let Some(h) = extract_non_loopback_host(pub_url) {
+                self_hosts.insert(h);
+            }
+        }
+        for ep in &local_cfg.endpoints {
+            if let Some(h) = extract_non_loopback_host(&ep.url) {
+                self_hosts.insert(h);
+            }
+        }
+        if !self_hosts.is_empty() {
+            let infra_hosts = collect_infra_non_loopback_hosts(infra);
+            if infra_hosts.iter().any(|h| self_hosts.contains(h)) {
+                return true;
+            }
         }
     }
     false
@@ -5212,9 +5258,17 @@ async fn sample_local_and_remote_telemetry_once(state: &AppState) {
     let mut set = tokio::task::JoinSet::new();
     for mut infra in infras {
         if is_self_machine_infra(state, &infra) {
-            if sync_explicit_self_version(&mut infra) {
+            let was_offline = infra.health != HealthState::Healthy;
+            let version_changed = sync_explicit_self_version(&mut infra);
+            if was_offline || version_changed {
+                infra.health = HealthState::Healthy;
+                infra.last_seen_at = Some(Utc::now());
                 infra.updated_at = Utc::now();
+                let infra_id = infra.id.clone();
                 let _ = state.store.update_managed_infra_if_exists(infra);
+                if was_offline {
+                    let _ = crate::engine::drain_prompts_waiting_for_infra(state, &infra_id).await;
+                }
             }
             continue;
         }
@@ -12377,5 +12431,99 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
             ..base
         })
         .is_none());
+    }
+
+    #[test]
+    fn is_self_machine_infra_matches_standalone_endpoints_and_rejects_remote_or_loopback() {
+        let tmp = std::env::temp_dir().join(format!("ae-self-infra-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+        let store = metrodeck_store::Store::open(&db_path).unwrap();
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("credentials"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path,
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, store);
+
+        state
+            .store
+            .set_system_setting(LOCAL_MACHINE_INFRA_ID_KEY, &"host-sorrerserver-01a267f3")
+            .unwrap();
+        let mut local_cfg = get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.endpoints = vec![
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Lan,
+                url: "http://192.168.50.95:8420".into(),
+                priority: 10,
+            },
+            InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: "http://sorrerserver.tailaec756.ts.net:8420".into(),
+                priority: 20,
+            },
+        ];
+        state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &local_cfg)
+            .unwrap();
+
+        let now = Utc::now();
+        let mut standalone_self = ManagedInfraSpec {
+            id: "homelab-5ee2ef81".into(),
+            name: "homelab".into(),
+            mode: ManagedInfraMode::ControlPlane,
+            endpoint: "http://192.168.50.95:8430".into(),
+            endpoints: vec![InfraEndpointCandidate {
+                kind: InfraEndpointKind::Tailscale,
+                url: "http://sorrerserver.tailaec756.ts.net:8420".into(),
+                priority: 20,
+            }],
+            connectivity: InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec![],
+            has_credentials: false,
+            health: HealthState::Offline,
+            version: None,
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(
+            is_self_machine_infra(&state, &standalone_self),
+            "standalone self machine must match by non-loopback endpoint even when id differs from local_machine_infra_id"
+        );
+
+        // Remote peer with distinct IP must NOT match self.
+        standalone_self.id = "host-remote-peer".into();
+        standalone_self.endpoint = "http://100.101.132.27:8420".into();
+        standalone_self.endpoints = vec![InfraEndpointCandidate {
+            kind: InfraEndpointKind::Tailscale,
+            url: "http://100.101.132.27:8420".into(),
+            priority: 20,
+        }];
+        assert!(!is_self_machine_infra(&state, &standalone_self));
+
+        // Loopback-only endpoint must NEVER falsely match self across hosts.
+        standalone_self.endpoint = "http://127.0.0.1:8420".into();
+        standalone_self.endpoints = vec![];
+        assert!(!is_self_machine_infra(&state, &standalone_self));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

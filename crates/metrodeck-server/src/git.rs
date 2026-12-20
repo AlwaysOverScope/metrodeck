@@ -1446,7 +1446,7 @@ pub async fn project_git_status(
     let local_path = match ensure_project_repo_cloned_for_host(state, &project).await {
         Ok(p) => p,
         Err(e) => {
-            tracing::warn!(project_id = %project.id, error = %e, "auto-clone of synced project repo failed");
+            tracing::debug!(project_id = %project.id, error = %e, "auto-clone of synced project repo unavailable");
             auto_clone_error = Some(e);
             resolve_project_repo_dir_for_state(state, &project)
         }
@@ -2771,15 +2771,40 @@ fn project_auto_clone_lock(project_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+#[derive(Debug, Clone)]
+struct AutoCloneBackoffEntry {
+    failed_at: std::time::Instant,
+    consecutive_failures: u32,
+    error: String,
+}
+
 fn project_auto_clone_failure_backoff(
-) -> &'static std::sync::Mutex<HashMap<(String, String), (std::time::Instant, String)>> {
-    static BACKOFF: OnceLock<
-        std::sync::Mutex<HashMap<(String, String), (std::time::Instant, String)>>,
-    > = OnceLock::new();
+) -> &'static std::sync::Mutex<HashMap<(String, String), AutoCloneBackoffEntry>> {
+    static BACKOFF: OnceLock<std::sync::Mutex<HashMap<(String, String), AutoCloneBackoffEntry>>> =
+        OnceLock::new();
     BACKOFF.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
 const AUTO_CLONE_FAILURE_BACKOFF_SECS: u64 = 60;
+const AUTO_CLONE_FAILURE_BACKOFF_MAX_SECS: u64 = 600;
+
+fn auto_clone_backoff_duration(consecutive_failures: u32) -> std::time::Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let secs = AUTO_CLONE_FAILURE_BACKOFF_SECS
+        .saturating_mul(1u64 << shift)
+        .min(AUTO_CLONE_FAILURE_BACKOFF_MAX_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+fn check_auto_clone_backoff(cache_key: &(String, String)) -> Option<String> {
+    let guard = project_auto_clone_failure_backoff().lock().ok()?;
+    let entry = guard.get(cache_key)?;
+    if entry.failed_at.elapsed() < auto_clone_backoff_duration(entry.consecutive_failures) {
+        Some(entry.error.clone())
+    } else {
+        None
+    }
+}
 
 /// Ensures a synced project with a linked remote Git URL has a local bare+worktree clone on THIS
 /// host (`state.config.workspaces_dir/<slug>`), cloning lazily on first access without mutating
@@ -2795,24 +2820,23 @@ pub async fn ensure_project_repo_cloned_for_host(
         return Ok(None);
     };
 
-    // Short negative-cache backoff so broken/unauthenticated remote URLs do not block repeated
-    // session spawns back-to-back with failing `git clone --bare` network attempts.
+    // Negative-cache backoff (60s -> 120s -> 240s -> 480s -> 600s) so broken/unreachable remote
+    // URLs do not flood daemon logs or spawn repeated failing `git clone --bare` processes.
     let cache_key = (project.id.clone(), remote_url.clone());
-    if let Ok(guard) = project_auto_clone_failure_backoff().lock() {
-        if let Some((failed_at, err_msg)) = guard.get(&cache_key) {
-            if failed_at.elapsed() < std::time::Duration::from_secs(AUTO_CLONE_FAILURE_BACKOFF_SECS)
-            {
-                return Err(err_msg.clone());
-            }
-        }
+    if let Some(err_msg) = check_auto_clone_backoff(&cache_key) {
+        return Err(err_msg);
     }
 
     let lock = project_auto_clone_lock(&project.id);
     let _guard = lock.lock().await;
 
-    // Re-check after acquiring lock in case a concurrent request just finished cloning.
+    // Re-check both repo existence and failure backoff after acquiring the per-project lock so
+    // concurrent `GET /git/status` polls never stampede duplicate `git clone --bare` attempts.
     if let Some(existing) = resolve_project_repo_dir_for_state(state, project) {
         return Ok(Some(existing));
+    }
+    if let Some(err_msg) = check_auto_clone_backoff(&cache_key) {
+        return Err(err_msg);
     }
 
     let slug = metrodeck_protocol::slugify_name(&project.name, "project");
@@ -2865,9 +2889,33 @@ pub async fn ensure_project_repo_cloned_for_host(
             Ok(Some(cloned.worktree_dir))
         }
         Err(err) => {
-            if let Ok(mut guard) = project_auto_clone_failure_backoff().lock() {
-                guard.insert(cache_key, (std::time::Instant::now(), err.clone()));
-            }
+            let (failures, backoff_secs) =
+                if let Ok(mut guard) = project_auto_clone_failure_backoff().lock() {
+                    let prev = guard
+                        .get(&cache_key)
+                        .map(|e| e.consecutive_failures)
+                        .unwrap_or(0);
+                    let next_failures = prev.saturating_add(1);
+                    let dur = auto_clone_backoff_duration(next_failures);
+                    guard.insert(
+                        cache_key,
+                        AutoCloneBackoffEntry {
+                            failed_at: std::time::Instant::now(),
+                            consecutive_failures: next_failures,
+                            error: err.clone(),
+                        },
+                    );
+                    (next_failures, dur.as_secs())
+                } else {
+                    (1, AUTO_CLONE_FAILURE_BACKOFF_SECS)
+                };
+            tracing::warn!(
+                project_id = %project.id,
+                consecutive_failures = failures,
+                retry_after_secs = backoff_secs,
+                error = %err,
+                "auto-clone of synced project repo failed; backing off"
+            );
             Err(err)
         }
     }
@@ -3352,6 +3400,49 @@ async fn current_branch(local_dir: &Path) -> Option<String> {
     }
 }
 
+fn disabled_hooks_path_config() -> &'static str {
+    if cfg!(windows) {
+        // Git for Windows emits 4x `warning: encountered old-style '/dev/null'` if given
+        // `/dev/null`; `NUL` disables hooks cleanly without warnings.
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    }
+}
+
+/// Preserve essential Windows OS runtime environment variables after `cmd.env_clear()` so
+/// Winsock (`getaddrinfo()`), TLS certificate stores, and temp directories work inside isolated
+/// `git` / `gh` / `glab` subprocesses instead of failing with `getaddrinfo() thread failed to start`.
+fn apply_isolated_os_runtime_env(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        for key in [
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "PROGRAMFILES",
+            "COMMONPROGRAMFILES",
+            "LOCALAPPDATA",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                if !val.is_empty() {
+                    cmd.env(key, val);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 pub(crate) async fn run_git_cmd(
     cwd: Option<&Path>,
     args: &[&str],
@@ -3364,7 +3455,7 @@ pub(crate) async fn run_git_cmd(
         "-c",
         "protocol.file.allow=never",
         "-c",
-        "core.hooksPath=/dev/null",
+        disabled_hooks_path_config(),
         "-c",
         "core.fsmonitor=false",
     ]);
@@ -3373,8 +3464,10 @@ pub(crate) async fn run_git_cmd(
         cmd.current_dir(dir);
     }
 
-    // Strict env isolation: preserve PATH/LANG only + our isolated Git credential bundle.
+    // Strict env isolation: preserve PATH/LANG (+ Windows OS runtime vars needed by Winsock)
+    // and our isolated Git credential bundle.
     cmd.env_clear();
+    apply_isolated_os_runtime_env(&mut cmd);
     let path_env =
         std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
     cmd.env("PATH", path_env);
@@ -3657,5 +3750,21 @@ mod tests {
         assert!(resolve_target_workspace_dir(&state, "demo", Some(&inside.to_string_lossy())).is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_clone_backoff_scales_exponentially_and_hooks_path_is_platform_safe() {
+        assert_eq!(auto_clone_backoff_duration(1).as_secs(), 60);
+        assert_eq!(auto_clone_backoff_duration(2).as_secs(), 120);
+        assert_eq!(auto_clone_backoff_duration(3).as_secs(), 240);
+        assert_eq!(auto_clone_backoff_duration(4).as_secs(), 480);
+        assert_eq!(auto_clone_backoff_duration(5).as_secs(), 600);
+        assert_eq!(auto_clone_backoff_duration(99).as_secs(), 600);
+
+        let hooks = disabled_hooks_path_config();
+        #[cfg(windows)]
+        assert_eq!(hooks, "core.hooksPath=NUL");
+        #[cfg(not(windows))]
+        assert_eq!(hooks, "core.hooksPath=/dev/null");
     }
 }

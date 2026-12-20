@@ -317,6 +317,29 @@ fn init_daemon_headroom_linux_sync(state: &AppState) {
         }
     }
 
+    // Activate `metrodeck-agents.slice` first so its cgroup directory exists, then migrate any
+    // pre-existing leftover agent/tmux/build processes out of this daemon's `.service` cgroup
+    // BEFORE raising `CPUWeight=500` on the daemon service (so legacy builds can never inherit
+    // `CPUWeight=500` and starve `tailscaled` or `sshd`).
+    let scope_ok = slice_ready
+        && command_succeeds_quickly(
+            "systemd-run",
+            &[
+                "--user",
+                "--scope",
+                "--quiet",
+                &format!("--slice={}", policy.slice_name),
+                "true",
+            ],
+        );
+    let _ = SYSTEMD_USER_SCOPE_AVAILABLE.set(scope_ok);
+
+    let migrated_legacy_pids = if scope_ok {
+        migrate_legacy_daemon_cgroup_children(&policy)
+    } else {
+        0
+    };
+
     // Apply live daemon headroom properties on existing systemd --user installs (non-fatal).
     if std::env::var_os("INVOCATION_ID").is_some() {
         for unit in ["ae-daemon.service", "metrodeck-daemon.service"] {
@@ -337,32 +360,192 @@ fn init_daemon_headroom_linux_sync(state: &AppState) {
         }
     }
 
-    let scope_ok = slice_ready
-        && command_succeeds_quickly(
-            "systemd-run",
-            &[
-                "--user",
-                "--scope",
-                "--quiet",
-                &format!("--slice={}", policy.slice_name),
-                "true",
-            ],
-        );
-    let _ = SYSTEMD_USER_SCOPE_AVAILABLE.set(scope_ok);
-
     tracing::info!(
         systemd_agent_scope = scope_ok,
         nice_fallback = has_nice,
         ionice_fallback = has_ionice,
         max_cpu_pct = policy.max_cpu_pct,
         cpu_quota_pct = policy.cpu_quota_total_pct,
+        migrated_legacy_pids = migrated_legacy_pids,
         "Linux daemon headroom & agent resource isolation initialized"
     );
+}
+
+/// Extract the unified cgroup v2 relative path (without leading `/`) from `/proc/self/cgroup`.
+pub(crate) fn parse_cgroup_v2_self_path(proc_self_cgroup: &str) -> Option<&str> {
+    for line in proc_self_cgroup.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            let trimmed = rest.trim().trim_start_matches('/');
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// Expand a systemd slice name (e.g. `metrodeck-agents.slice`) into its cgroup hierarchy path
+/// segments (`metrodeck.slice/metrodeck-agents.slice`), matching systemd's dash-delimited tree.
+pub(crate) fn systemd_slice_relative_path(slice_name: &str) -> Option<PathBuf> {
+    let stem = slice_name.trim().strip_suffix(".slice")?;
+    if stem.is_empty() || stem.contains('/') || stem.contains("..") {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    let mut prefix = String::new();
+    for part in stem.split('-') {
+        if part.is_empty() {
+            return None;
+        }
+        if !prefix.is_empty() {
+            prefix.push('-');
+        }
+        prefix.push_str(part);
+        rel.push(format!("{prefix}.slice"));
+    }
+    Some(rel)
+}
+
+/// Given the daemon's own cgroup v2 relative path (e.g.
+/// `user.slice/user-1000.slice/user@1000.service/app.slice/ae-daemon.service`), resolve the leaf
+/// cgroup directory (`.../metrodeck.slice/metrodeck-agents.slice/legacy-agents`) under the same
+/// `user@<uid>.service` root where pre-existing leftover tmux/agent processes can be safely moved
+/// without signals or downtime.
+pub(crate) fn resolve_legacy_agents_cgroup_paths(
+    cgroup_root: &std::path::Path,
+    self_rel_path: &str,
+    slice_name: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    let components: Vec<&str> = self_rel_path
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    let last = *components.last()?;
+    if !last.ends_with(".service") {
+        return None;
+    }
+    let user_mgr_idx = components
+        .iter()
+        .position(|c| c.starts_with("user@") && c.ends_with(".service"))?;
+    if user_mgr_idx >= components.len() - 1 {
+        return None;
+    }
+    let slice_rel = systemd_slice_relative_path(slice_name)?;
+
+    let mut self_dir = cgroup_root.to_path_buf();
+    for c in &components {
+        self_dir.push(c);
+    }
+
+    let mut target_slice_dir = cgroup_root.to_path_buf();
+    for c in &components[..=user_mgr_idx] {
+        target_slice_dir.push(c);
+    }
+    target_slice_dir.push(slice_rel);
+    let legacy_leaf = target_slice_dir.join("legacy-agents");
+
+    Some((self_dir, legacy_leaf))
+}
+
+#[cfg(target_os = "linux")]
+fn migrate_legacy_daemon_cgroup_children(policy: &AgentResourcePolicy) -> usize {
+    let Ok(proc_cg) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return 0;
+    };
+    let Some(self_rel) = parse_cgroup_v2_self_path(&proc_cg) else {
+        return 0;
+    };
+    let Some((self_dir, legacy_leaf)) = resolve_legacy_agents_cgroup_paths(
+        std::path::Path::new("/sys/fs/cgroup"),
+        self_rel,
+        policy.slice_name,
+    ) else {
+        return 0;
+    };
+    let Some(parent_slice) = legacy_leaf.parent() else {
+        return 0;
+    };
+    if !parent_slice.is_dir() {
+        return 0;
+    }
+    let Ok(procs_raw) = std::fs::read_to_string(self_dir.join("cgroup.procs")) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let other_pids: Vec<u32> = procs_raw
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|&pid| pid != my_pid)
+        .collect();
+    if other_pids.is_empty() {
+        return 0;
+    }
+    if std::fs::create_dir_all(&legacy_leaf).is_err() {
+        return 0;
+    }
+    let dst_procs = legacy_leaf.join("cgroup.procs");
+    let mut moved = 0usize;
+    for pid in other_pids {
+        if std::fs::write(&dst_procs, format!("{pid}\n")).is_ok() {
+            moved += 1;
+            unsafe {
+                let _ = libc::setpriority(
+                    libc::PRIO_PROCESS,
+                    pid as libc::id_t,
+                    policy.nice_level as libc::c_int,
+                );
+                const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+                const IOPRIO_BE_LOWEST: libc::c_long = (2 << 13) | 7;
+                let _ = libc::syscall(
+                    libc::SYS_ioprio_set,
+                    IOPRIO_WHO_PROCESS,
+                    pid as libc::c_long,
+                    IOPRIO_BE_LOWEST,
+                );
+            }
+        }
+    }
+    moved
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_systemd_user_legacy_agents_cgroup_paths() {
+        let proc_cg = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ae-daemon.service\n";
+        let rel = parse_cgroup_v2_self_path(proc_cg).expect("cgroup v2 path");
+        assert_eq!(
+            rel,
+            "user.slice/user-1000.slice/user@1000.service/app.slice/ae-daemon.service"
+        );
+        let (self_dir, legacy_leaf) = resolve_legacy_agents_cgroup_paths(
+            std::path::Path::new("/sys/fs/cgroup"),
+            rel,
+            AGENTS_SLICE_NAME,
+        )
+        .expect("resolved legacy paths");
+        assert_eq!(
+            self_dir,
+            PathBuf::from(
+                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ae-daemon.service"
+            )
+        );
+        assert_eq!(
+            legacy_leaf,
+            PathBuf::from(
+                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/metrodeck.slice/metrodeck-agents.slice/legacy-agents"
+            )
+        );
+        // System-level or non-service paths are declined safely.
+        assert!(resolve_legacy_agents_cgroup_paths(
+            std::path::Path::new("/sys/fs/cgroup"),
+            "system.slice/ae-daemon.service",
+            AGENTS_SLICE_NAME
+        )
+        .is_none());
+    }
 
     #[test]
     fn compute_agent_cpu_quota_pct_scales_with_cores_and_clamps_bounds() {
