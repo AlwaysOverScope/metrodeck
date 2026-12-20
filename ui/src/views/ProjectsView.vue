@@ -3313,6 +3313,42 @@ function formatKeepExportPayload(raw: unknown): { title: string; markdown: strin
 const exportingNotePdf = ref(false);
 const exportingNotePng = ref(false);
 
+const projectsCanvasSelectionCount = ref(0);
+
+async function handleExportSelectedBoardPdf() {
+  if (exportingNotePdf.value || !activeNotePath.value || !isActiveBoard.value || !projectsCanvasBoardRef.value) return;
+  exportingNotePdf.value = true;
+  showSyncExportMenu.value = false;
+  try {
+    await projectsCanvasBoardRef.value.exportSelectedToPdf();
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PDF export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    exportingNotePdf.value = false;
+  }
+}
+
+async function handleExportSelectedBoardPng() {
+  if (exportingNotePng.value || !activeNotePath.value || !isActiveBoard.value || !projectsCanvasBoardRef.value) return;
+  exportingNotePng.value = true;
+  showSyncExportMenu.value = false;
+  try {
+    await projectsCanvasBoardRef.value.exportSelectedToPng();
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PNG export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    exportingNotePng.value = false;
+  }
+}
+
 async function handleExportActiveNotePdf() {
   if (exportingNotePdf.value || !activeNotePath.value) return;
   exportingNotePdf.value = true;
@@ -4148,6 +4184,40 @@ const selectedWordCount = computed(() =>
               <div class="default-picker-head">
                 <span class="overline">Notes Sync &amp; Export</span>
               </div>
+              <template v-if="isActiveBoard && projectsCanvasSelectionCount > 0">
+                <button
+                  type="button"
+                  class="default-picker-item sync-export-item"
+                  data-testid="notes-export-selected-pdf-item"
+                  :disabled="exportingNotePdf"
+                  @click="void handleExportSelectedBoardPdf()"
+                >
+                  <div class="sync-export-item__text">
+                    <span class="sync-export-item__title">
+                      Export Selected as PDF ({{ projectsCanvasSelectionCount }})
+                    </span>
+                    <span class="sync-export-item__sub">
+                      Tightly bound and export only your highlighted section or nodes
+                    </span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  class="default-picker-item sync-export-item"
+                  data-testid="notes-export-selected-png-item"
+                  :disabled="exportingNotePng"
+                  @click="void handleExportSelectedBoardPng()"
+                >
+                  <div class="sync-export-item__text">
+                    <span class="sync-export-item__title">
+                      Export Selected as PNG ({{ projectsCanvasSelectionCount }})
+                    </span>
+                    <span class="sync-export-item__sub">
+                      Save only your highlighted selection as a 2x PNG image
+                    </span>
+                  </div>
+                </button>
+              </template>
               <button
                 type="button"
                 class="default-picker-item sync-export-item"
@@ -4372,6 +4442,7 @@ const selectedWordCount = computed(() =>
               ref="projectsCanvasBoardRef"
               :key="activeNotePath"
               :model-value="activeContent"
+              @selection-change="projectsCanvasSelectionCount = $event"
               :board-title="
                 activeNotePath
                   .split('/')
