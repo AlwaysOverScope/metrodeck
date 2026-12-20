@@ -876,6 +876,7 @@ const connectorDrag = reactive<{
 });
 const cursorWorld = reactive({ x: 0, y: 0 });
 const spacePressed = ref(false);
+const ctrlPressed = ref(false);
 const stageActive = ref(false);
 
 function onStageActivate(e?: PointerEvent) {
@@ -1108,7 +1109,7 @@ function showHotspotsForNode(nodeId: string): boolean {
   if (editingNodeId.value === nodeId) return false;
   if (activeTool.value === 'connector') return true;
   if (connectorDrag.active) return true;
-  return activeTool.value === 'select' && selectedNodeIds.value.size === 1 && selectedNodeIds.value.has(nodeId);
+  return activeTool.value === 'select' && ctrlPressed.value;
 }
 
 function isHotspotSnapped(nodeId: string, side: ConcreteAnchorSide): boolean {
@@ -1863,6 +1864,7 @@ const interaction = reactive<{
   startWorldX: number;
   startWorldY: number;
   dragMoved: boolean;
+  detachSectionMove: boolean;
   dragOrigins: Record<string, { x: number; y: number }>;
   clickedStickyId: string | null;
   pendingSingleSelectId: string | null;
@@ -1883,6 +1885,7 @@ const interaction = reactive<{
   startWorldX: 0,
   startWorldY: 0,
   dragMoved: false,
+  detachSectionMove: false,
   dragOrigins: {},
   clickedStickyId: null,
   pendingSingleSelectId: null,
@@ -2118,6 +2121,9 @@ function onStagePointerDown(e: PointerEvent) {
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
   pointerOnStage = true;
+  if (ctrlPressed.value !== Boolean(e.ctrlKey || e.metaKey)) {
+    ctrlPressed.value = Boolean(e.ctrlKey || e.metaKey);
+  }
   emitCanvasCollabPresence(false);
 
   if (activeTool.value === 'connector') {
@@ -2335,6 +2341,22 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
 
   finishInlineNodeEdit();
 
+  // Ctrl/Cmd + click on a regular (non-section) node in Select mode starts an arrow from the nearest edge point
+  if (activeTool.value === 'select' && (e.ctrlKey || e.metaKey) && node.type !== 'section') {
+    e.preventDefault();
+    ctrlPressed.value = true;
+    const world = clientToWorld(e.clientX, e.clientY);
+    const hp = findNearestHotspot([node], world.x, world.y, board.viewport.zoom);
+    startNewConnectorDrag(e, {
+      fromId: node.id,
+      fromAnchor: hp ? hp.side : null,
+      fromPoint: null,
+      cursorX: hp ? hp.x : world.x,
+      cursorY: hp ? hp.y : world.y,
+    });
+    return;
+  }
+
   if (activeTool.value === 'connector') {
     const world = clientToWorld(e.clientX, e.clientY);
     if (!pendingConnectorFromId.value) {
@@ -2391,9 +2413,17 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     selectSingleNode(node.id);
   }
 
-  // Begin drag move for all selected nodes and all recursively nested section children
+  // Begin drag move for all selected nodes.
+  // Holding Ctrl/Cmd while dragging a section moves ONLY the section itself, keeping its children
+  // in their global coordinates; otherwise section drags move all recursively nested children too.
   const origins: Record<string, { x: number; y: number }> = {};
-  const movingIds = collectSectionDescendants(board.nodes, selectedNodeIds.value);
+  const detachSectionMove = Boolean(
+    (e.ctrlKey || e.metaKey) &&
+      Array.from(selectedNodeIds.value).some((id) => nodeById(id)?.type === 'section')
+  );
+  const movingIds = detachSectionMove
+    ? new Set(selectedNodeIds.value)
+    : collectSectionDescendants(board.nodes, selectedNodeIds.value);
   for (const id of movingIds) {
     const n = nodeById(id);
     if (n) {
@@ -2410,6 +2440,7 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
   interaction.startWorldY = world.y;
   interaction.dragOrigins = origins;
   interaction.dragMoved = false;
+  interaction.detachSectionMove = detachSectionMove;
   interaction.pendingSingleSelectId = wasInMultiSelection ? node.id : null;
   // Touch-only tap-to-edit on already-selected text/sticky/shape; desktop mouse uses double-click or Enter!
   interaction.clickedStickyId =
@@ -2540,6 +2571,9 @@ function onStagePointerMove(e: PointerEvent) {
   cursorWorld.x = world.x;
   cursorWorld.y = world.y;
   pointerOnStage = true;
+  if (ctrlPressed.value !== Boolean(e.ctrlKey || e.metaKey)) {
+    ctrlPressed.value = Boolean(e.ctrlKey || e.metaKey);
+  }
   emitCanvasCollabPresence(false);
 
   if (activeTool.value === 'connector' && pendingConnectorFromId.value && !connectorDrag.active) {
@@ -2812,7 +2846,22 @@ function onStagePointerUp(e: PointerEvent) {
 
   if (interaction.mode === 'drag-nodes') {
     if (interaction.dragMoved) {
-      reparentAfterDrag(board.nodes, selectedNodeIds.value);
+      if (interaction.detachSectionMove) {
+        const nonSections: string[] = [];
+        for (const id of selectedNodeIds.value) {
+          const moved = nodeById(id);
+          if (moved?.type === 'section') {
+            reparentForSectionBounds(board.nodes, moved.id);
+          } else if (moved) {
+            nonSections.push(moved.id);
+          }
+        }
+        if (nonSections.length > 0) {
+          reparentAfterDrag(board.nodes, nonSections);
+        }
+      } else {
+        reparentAfterDrag(board.nodes, selectedNodeIds.value);
+      }
       emitBoardState();
     } else if (interaction.pendingSingleSelectId) {
       selectSingleNode(interaction.pendingSingleSelectId);
@@ -2821,6 +2870,7 @@ function onStagePointerUp(e: PointerEvent) {
       selectSingleNode(stickyId);
       focusNodeEditor(stickyId, false);
     }
+    interaction.detachSectionMove = false;
   } else if (interaction.mode === 'resize') {
     if (interaction.dragMoved) {
       if (interaction.resizeNodeId) {
@@ -3848,6 +3898,9 @@ function onKeyDown(e: KeyboardEvent) {
   if (typing) return;
 
   const isMod = e.metaKey || e.ctrlKey;
+  if (e.key === 'Control' || e.key === 'Meta' || isMod) {
+    ctrlPressed.value = true;
+  }
 
   if (isMod && !e.altKey && e.key.toLowerCase() === 'z') {
     e.preventDefault();
@@ -3968,6 +4021,9 @@ function onKeyUp(e: KeyboardEvent) {
   if (e.code === 'Space') {
     spacePressed.value = false;
   }
+  if (e.key === 'Control' || e.key === 'Meta' || (!e.ctrlKey && !e.metaKey)) {
+    ctrlPressed.value = false;
+  }
 }
 
 function onWindowPointerDown(e: PointerEvent) {
@@ -3975,6 +4031,7 @@ function onWindowPointerDown(e: PointerEvent) {
   if (props.embedded && stageActive.value && (!target || !stageRef.value?.contains(target))) {
     stageActive.value = false;
     spacePressed.value = false;
+    ctrlPressed.value = false;
   }
   if (!contextMenu.open) return;
   if (target && contextMenuRef.value?.contains(target)) return;
@@ -3993,6 +4050,7 @@ function onWindowFocusIn(e: FocusEvent) {
   if (props.embedded && stageActive.value && (!target || !stageRef.value?.contains(target))) {
     stageActive.value = false;
     spacePressed.value = false;
+    ctrlPressed.value = false;
   }
 }
 
@@ -4003,6 +4061,8 @@ function onWindowBlur() {
   externalDrop.depth = 0;
   stageActive.value = false;
   spacePressed.value = false;
+  ctrlPressed.value = false;
+  interaction.detachSectionMove = false;
   activePointers.clear();
   pinchState = null;
   clearTouchLongPress();
@@ -4206,7 +4266,10 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
           <template v-else>
             <span>{{ sec.text || 'Section' }}</span>
-            <span v-if="sectionChildCount(sec.id) > 0" class="section-pill-count mono">
+            <span
+              v-if="selectedNodeIds.has(sec.id) && sectionChildCount(sec.id) > 0"
+              class="section-pill-count mono"
+            >
               {{ sectionChildCount(sec.id) }}
             </span>
           </template>
@@ -4230,13 +4293,14 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
         </template>
 
-        <!-- Resize Handles when single selected -->
+        <!-- Resize Handles when single selected (hidden while holding Ctrl for arrow hotspots) -->
         <template
           v-if="
             selectedNodeIds.size === 1 &&
             selectedNodeIds.has(sec.id) &&
             activeTool === 'select' &&
-            editingNodeId !== sec.id
+            editingNodeId !== sec.id &&
+            !ctrlPressed
           "
         >
           <span
@@ -4704,13 +4768,14 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
         </template>
 
-        <!-- Selection Resize Handles -->
+        <!-- Selection Resize Handles (hidden while holding Ctrl for arrow hotspots) -->
         <template
           v-if="
             selectedNodeIds.size === 1 &&
             selectedNodeIds.has(node.id) &&
             activeTool === 'select' &&
-            editingNodeId !== node.id
+            editingNodeId !== node.id &&
+            !ctrlPressed
           "
         >
           <span

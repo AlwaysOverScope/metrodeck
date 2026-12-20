@@ -2486,7 +2486,9 @@ def test_28_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -
     assert outer_sec_id and outer_sec_id != inner_sec_id
     inner_sec_by_id = stage.locator(f".board-section[data-node-id='{inner_sec_id}']")
     expect(inner_sec_by_id).to_have_attribute("data-parent-id", outer_sec_id, timeout=5_000)
+    # Count badge shows ONLY on selected section (outer_sec is selected; inner_sec is unselected -> hidden!)
     expect(outer_sec.locator(".section-pill-count")).to_have_text("2", timeout=5_000)
+    expect(inner_sec_by_id.locator(".section-pill-count")).to_have_count(0, timeout=5_000)
 
     # 5. Drag Outer Section via its pill -> Inner Section AND Sticky A move together in lockstep
     before_inner = inner_sec_by_id.bounding_box()
@@ -2510,8 +2512,43 @@ def test_28_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -
         f"Expected Sticky A inside inner section to move with outer section: {before_a} -> {after_a}"
     )
 
-    # 6. Backspace deletes selected Sticky B cleanly
+    # 5b. Ctrl+Drag Outer Section -> moves ONLY Outer Section while keeping Inner Section & Sticky A at their global coords!
+    before_outer_ctrl = outer_sec.bounding_box()
+    before_inner_ctrl = inner_sec_by_id.bounding_box()
+    before_a_ctrl = sticky_a.bounding_box()
+    outer_pill_box2 = outer_sec.locator(".section-pill").first.bounding_box()
+    assert (
+        before_outer_ctrl is not None
+        and before_inner_ctrl is not None
+        and before_a_ctrl is not None
+        and outer_pill_box2 is not None
+    )
+    cpx = outer_pill_box2["x"] + outer_pill_box2["width"] * 0.5
+    cpy = outer_pill_box2["y"] + outer_pill_box2["height"] * 0.5
+    page.keyboard.down("Control")
+    page.mouse.move(cpx, cpy)
+    page.mouse.down()
+    page.mouse.move(cpx + 120, cpy + 20, steps=10)
+    page.mouse.up()
+    page.keyboard.up("Control")
+
+    after_outer_ctrl = outer_sec.bounding_box()
+    after_inner_ctrl = inner_sec_by_id.bounding_box()
+    after_a_ctrl = sticky_a.bounding_box()
+    assert after_outer_ctrl is not None and after_inner_ctrl is not None and after_a_ctrl is not None
+    assert after_outer_ctrl["x"] - before_outer_ctrl["x"] >= 90, (
+        f"Expected Ctrl-dragged outer section to move: {before_outer_ctrl} -> {after_outer_ctrl}"
+    )
+    assert abs(after_inner_ctrl["x"] - before_inner_ctrl["x"]) <= 2, (
+        f"Expected Inner Section to stay globally positioned on Ctrl-drag: {before_inner_ctrl} -> {after_inner_ctrl}"
+    )
+    assert abs(after_a_ctrl["x"] - before_a_ctrl["x"]) <= 2, (
+        f"Expected Sticky A to stay globally positioned on Ctrl-drag: {before_a_ctrl} -> {after_a_ctrl}"
+    )
+
+    # 6. Backspace deletes selected Sticky B cleanly (and deselecting Outer Section hides its count badge!)
     sticky_b.click()
+    expect(outer_sec.locator(".section-pill-count")).to_have_count(0, timeout=5_000)
     page.keyboard.press("Backspace")
     expect(stage.locator(".board-node--sticky")).to_have_count(1, timeout=5_000)
 
@@ -2802,16 +2839,23 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     page.mouse.up()
     expect(conn_group).to_have_attribute("data-to-anchor", "free", timeout=5_000)
 
-    # 9. Select Sticky in Select mode -> drag directly out from its bottom hotspot onto Shape's bottom hotspot
+    # 9. In Select mode without Ctrl, selecting Sticky shows resize handles with ZERO arrow hotspots
+    #    (no interference with resizing). Holding Ctrl reveals arrow drag hotspots so Ctrl+drag connects!
     sticky.click()
+    expect(sticky.locator(".resize-handle")).to_have_count(4, timeout=5_000)
+    expect(sticky.locator(".node-hotspot")).to_have_count(0, timeout=5_000)
+
+    page.keyboard.down("Control")
     sticky_bottom_hs = sticky.locator(".node-hotspot--bottom").first
     expect(sticky_bottom_hs).to_be_visible(timeout=5_000)
+    expect(sticky.locator(".resize-handle")).to_have_count(0, timeout=5_000)
     hs_box = sticky_bottom_hs.bounding_box()
     assert hs_box is not None
     page.mouse.move(hs_box["x"] + hs_box["width"] * 0.5, hs_box["y"] + hs_box["height"] * 0.5)
     page.mouse.down()
     page.mouse.move(shape_box["x"] + shape_box["width"] * 0.5, shape_box["y"] + shape_box["height"], steps=10)
     page.mouse.up()
+    page.keyboard.up("Control")
     expect(stage.locator(".connector-group")).to_have_count(2, timeout=5_000)
     second_conn = stage.locator(".connector-group").nth(1)
     expect(second_conn).to_have_attribute("data-from-anchor", "bottom", timeout=5_000)
