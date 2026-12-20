@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   mergeTailTranscriptPage,
   prependOlderTranscriptPage,
+  trimTranscriptWindowToTail,
   type PaginatedTranscriptMessage,
 } from '../src/utils/transcriptPagination.ts';
 
@@ -194,4 +195,99 @@ test('mergeTailTranscriptPage deduplicates live ACP acp-u-*/acp-a-* seam transit
   );
   assert.equal(mergedSplit.startIndex, 0);
   assert.equal(mergedSplit.hasMore, false);
+});
+
+test('trimTranscriptWindowToTail is a no-op below cap and trims oldest pages above cap', () => {
+  const small = {
+    messages: mkRange(100, 220),
+    totalCount: 220,
+    startIndex: 100,
+    hasMore: true,
+  };
+  assert.equal(trimTranscriptWindowToTail(small, 90, 240), small);
+  assert.equal(trimTranscriptWindowToTail(small, 0, 100), small);
+  assert.equal(trimTranscriptWindowToTail(small, 120, 100), small);
+
+  const expanded = {
+    messages: mkRange(100, 360), // 260 messages (> 240)
+    totalCount: 360,
+    startIndex: 100,
+    hasMore: true,
+  };
+  const trimmed = trimTranscriptWindowToTail(expanded, 90, 240);
+  assert.equal(trimmed.messages.length, 90);
+  assert.equal(trimmed.messages[0].id, 'm-270');
+  assert.equal(trimmed.messages[89].id, 'm-359');
+  assert.equal(trimmed.startIndex, 270);
+  assert.equal(trimmed.totalCount, 360);
+  assert.equal(trimmed.hasMore, true);
+
+  // Even when a session started at index 0 with hasMore: false, trimming sets hasMore: true
+  const fullLoaded = {
+    messages: mkRange(0, 250),
+    totalCount: 250,
+    startIndex: 0,
+    hasMore: false,
+  };
+  const trimmedFull = trimTranscriptWindowToTail(fullLoaded, 90, 240);
+  assert.equal(trimmedFull.messages.length, 90);
+  assert.equal(trimmedFull.startIndex, 160);
+  assert.equal(trimmedFull.totalCount, 250);
+  assert.equal(trimmedFull.hasMore, true);
+  assert.equal(trimmedFull.messages[0].id, 'm-160');
+});
+
+test('prependOlderTranscriptPage transitions cleanly from lazy partial tail to canonical hydrated history', () => {
+  // Initial lazy partial tail: startIndex=0, totalCount=75, hasMore=true, holding m-425..m-500
+  const lazyTail = {
+    messages: mkRange(425, 500),
+    totalCount: 75,
+    startIndex: 0,
+    hasMore: true,
+  };
+
+  // User scrolls up -> backend hydrates full transcript via before_id=m-425 and returns canonical page
+  const hydrated = prependOlderTranscriptPage(lazyTail, {
+    messages: mkRange(350, 425),
+    totalCount: 500,
+    startIndex: 350,
+    hasMore: true,
+  });
+
+  assert.equal(hydrated.startIndex, 350);
+  assert.equal(hydrated.totalCount, 500);
+  assert.equal(hydrated.hasMore, true);
+  assert.equal(hydrated.messages.length, 150);
+  assert.equal(hydrated.messages[0].id, 'm-350');
+  assert.equal(hydrated.messages[74].id, 'm-424');
+  assert.equal(hydrated.messages[75].id, 'm-425');
+  assert.equal(hydrated.messages[149].id, 'm-499');
+
+  // Also handles live message arriving during partial hydration without shrinking totalCount
+  const lazyTailWithLive = {
+    messages: mkRange(425, 501),
+    totalCount: 76,
+    startIndex: 0,
+    hasMore: true,
+  };
+  const hydratedWithLive = prependOlderTranscriptPage(lazyTailWithLive, {
+    messages: mkRange(350, 425),
+    totalCount: 500,
+    startIndex: 350,
+    hasMore: true,
+  });
+  assert.equal(hydratedWithLive.startIndex, 350);
+  assert.equal(hydratedWithLive.totalCount, 501);
+  assert.equal(hydratedWithLive.messages.length, 151);
+
+  // Deduplicates if older hydrated page overlaps boundary ID
+  const withOverlap = prependOlderTranscriptPage(lazyTail, {
+    messages: mkRange(350, 427),
+    totalCount: 500,
+    startIndex: 350,
+    hasMore: true,
+  });
+  assert.equal(withOverlap.messages.length, 150);
+  assert.equal(withOverlap.messages[74].id, 'm-424');
+  assert.equal(withOverlap.messages[75].id, 'm-425');
 });

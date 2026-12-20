@@ -980,6 +980,7 @@ export const useAppStore = defineStore('app', () => {
         totalCount?: number;
         startIndex?: number;
         hasMore?: boolean;
+        partial?: boolean;
         queued_prompts?: QueuedPromptItem[];
         status?: AgentSessionSpec['status'];
       }
@@ -2389,6 +2390,7 @@ export const useAppStore = defineStore('app', () => {
           totalCount: mergedSnap.totalCount ?? mergedSnap.messages.length,
           startIndex: mergedSnap.startIndex ?? 0,
           hasMore: Boolean(mergedSnap.hasMore),
+          partial: Boolean(data.partial) && (mergedSnap.startIndex ?? 0) === 0,
           queued_prompts: data.queued_prompts,
           status: data.status,
         },
@@ -2473,6 +2475,7 @@ export const useAppStore = defineStore('app', () => {
                   totalCount: mergedSnap.totalCount ?? mergedSnap.messages.length,
                   startIndex: mergedSnap.startIndex ?? 0,
                   hasMore: Boolean(mergedSnap.hasMore),
+                  partial: Boolean(data.partial) && (mergedSnap.startIndex ?? 0) === 0,
                   queued_prompts: data.queued_prompts,
                   status: data.status,
                 },
@@ -4764,7 +4767,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function getAgentTranscript(
     agentId: string,
-    opts?: { limit?: number; beforeIndex?: number; signal?: AbortSignal }
+    opts?: { limit?: number; beforeIndex?: number; beforeId?: string; signal?: AbortSignal }
   ) {
     return api.getAgentTranscript(agentId, opts);
   }

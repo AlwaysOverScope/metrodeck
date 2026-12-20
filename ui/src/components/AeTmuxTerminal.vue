@@ -15,6 +15,12 @@ import {
 } from '@/utils/terminalTheme';
 import { buildTmuxWsUrl, safeHttpUrl } from '@/utils/urlSafety';
 import { detectIsMac, isPasteShortcut, sanitizeTerminalPaste } from '@/utils/terminalPaste';
+import {
+  clearScheduledWrites,
+  enqueueScheduledWrite,
+  flushScheduledWritesNow,
+  isPaneForeground,
+} from '@/utils/tmuxWriteScheduler';
 
 /** Fixed for the lifetime of the page, so it is read once rather than per keystroke. */
 const isMacPlatform = detectIsMac(typeof navigator === 'undefined' ? undefined : navigator);
@@ -83,8 +89,8 @@ function adjustTermFontSize(delta: number) {
 }
 
 const MAX_WARM_PANES = isAndroid ? 3 : 8;
-const MOBILE_SCROLLBACK = 1500;
-const DESKTOP_SCROLLBACK = 5000;
+const MOBILE_SCROLLBACK = 600;
+const DESKTOP_SCROLLBACK = 2000;
 const ENSURE_TIMEOUT_MS = 6000;
 const WS_CONNECT_TIMEOUT_MS = 8000;
 const TMUX_HISTORY_SETTLE_MS = 240;
@@ -121,7 +127,9 @@ interface TerminalPane {
   lastUsedAt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   pendingWrites: Array<Uint8Array | string>;
+  pendingBytes: number;
   writeRafId: number | null;
+  bgWriteTimer: ReturnType<typeof setTimeout> | null;
   termDataSeq: number;
   cleanupFns: Array<() => void>;
   disposed: boolean;
@@ -443,6 +451,11 @@ function fitPaneIfNeeded(pane: TerminalPane, sendOverWs = true, immediateWs = fa
 
 function flushPaneWrites(pane: TerminalPane) {
   pane.writeRafId = null;
+  if (pane.bgWriteTimer !== null) {
+    clearTimeout(pane.bgWriteTimer);
+    pane.bgWriteTimer = null;
+  }
+  pane.pendingBytes = 0;
   if (pane.disposed || pane.pendingWrites.length === 0) {
     pane.pendingWrites.length = 0;
     return;
@@ -481,22 +494,21 @@ function flushPaneWrites(pane: TerminalPane) {
 
 function enqueuePaneWrite(pane: TerminalPane, data: Uint8Array | string) {
   if (pane.disposed) return;
-  pane.pendingWrites.push(data);
-  if (pane.writeRafId === null) {
-    if (typeof requestAnimationFrame === 'function') {
-      pane.writeRafId = requestAnimationFrame(() => flushPaneWrites(pane));
-    } else {
-      flushPaneWrites(pane);
-    }
-  }
+  const foreground = isPaneForeground({
+    isActivePane: pane.agentId === props.agentId,
+    componentVisible: props.visible,
+    documentHidden: typeof document !== 'undefined' && document.hidden,
+  });
+  enqueueScheduledWrite(pane, data, foreground, () => flushPaneWrites(pane));
+}
+
+function flushPaneWritesImmediately(pane: TerminalPane) {
+  if (pane.disposed) return;
+  flushScheduledWritesNow(pane, () => flushPaneWrites(pane));
 }
 
 function clearPanePendingWrites(pane: TerminalPane) {
-  pane.pendingWrites.length = 0;
-  if (pane.writeRafId !== null && typeof cancelAnimationFrame === 'function') {
-    cancelAnimationFrame(pane.writeRafId);
-    pane.writeRafId = null;
-  }
+  clearScheduledWrites(pane);
 }
 
 function closePaneSocket(pane: TerminalPane) {
@@ -1173,7 +1185,9 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     lastUsedAt: Date.now(),
     reconnectTimer: null,
     pendingWrites: [],
+    pendingBytes: 0,
     writeRafId: null,
+    bgWriteTimer: null,
     termDataSeq: 0,
     cleanupFns: [],
     disposed: false,
@@ -1287,6 +1301,7 @@ function activateSession(agentId: string) {
   }
 
   syncHeaderFromPane(pane);
+  flushPaneWritesImmediately(pane);
 
   const stuckConnecting =
     pane.connState === 'connecting' &&
@@ -1379,6 +1394,10 @@ function handleVisibilityChange() {
   if (document.visibilityState === 'visible') {
     clearMobileHideSuspendTimer();
     if (props.visible) {
+      const active = panes.get(props.agentId);
+      if (active && !active.disposed) {
+        flushPaneWritesImmediately(active);
+      }
       kickActiveIfStuck();
     }
   } else {
@@ -1499,6 +1518,7 @@ onActivated(() => {
   if (disposed || !props.visible || !props.agentId) return;
   const pane = panes.get(props.agentId);
   if (!pane || pane.disposed) return;
+  flushPaneWritesImmediately(pane);
   void nextTick(() => {
     requestAnimationFrame(() => {
       if (disposed || pane.disposed || !props.visible) return;
