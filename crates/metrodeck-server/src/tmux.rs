@@ -788,6 +788,311 @@ pub(crate) fn classify_prompt_delivery(
     PromptDelivery::Submitted
 }
 
+/// True when `line` starts with an input-box prompt sigil (`❯`, `›`, or optionally `>`)
+/// after optional box-drawing border (`│`) and leading whitespace.
+fn line_has_input_box_prompt_sigil(line: &str, include_ascii_gt: bool) -> bool {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix('│') {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_suffix('│') {
+        s = rest.trim_end();
+    }
+    let sigils: &[&str] = if include_ascii_gt {
+        &["❯", "›", ">"]
+    } else {
+        &["❯", "›"]
+    };
+    for sigil in sigils {
+        if let Some(rest) = s.strip_prefix(sigil) {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when the bottom of the pane contains a bordered TUI input box enclosed between two
+/// horizontal divider rules (`────` above and below the active prompt).
+fn pane_has_bordered_input_box(pane: &str) -> bool {
+    let non_empty: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let tail_start = non_empty.len().saturating_sub(14);
+    let tail = &non_empty[tail_start..];
+    let rule_indices: Vec<usize> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| if is_tui_rule_line(l) { Some(i) } else { None })
+        .collect();
+    if rule_indices.len() >= 2 {
+        let top = rule_indices[rule_indices.len() - 2];
+        let bottom = rule_indices[rule_indices.len() - 1];
+        return bottom > top + 1;
+    }
+    false
+}
+
+/// Strip leading box-drawing borders and prompt sigils (`❯`, `>`, `›`) from an input-box line.
+fn strip_input_box_prompt_prefix(line: &str) -> &str {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix('│') {
+        s = rest.trim_start();
+    }
+    if let Some(rest) = s.strip_suffix('│') {
+        s = rest.trim_end();
+    }
+    for sigil in ["❯", "›", ">"] {
+        if let Some(rest) = s.strip_prefix(sigil) {
+            // Only strip the sigil if followed by whitespace or end-of-line so `>>` or `>foo` isn't misread.
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                s = rest.trim_start();
+                break;
+            }
+        }
+    }
+    s.trim()
+}
+
+/// True when `content` (already stripped of `❯`/`>`/`›`) is a known dim TUI placeholder hint
+/// rather than real user-typed or Escape-restored draft text.
+fn is_tui_input_placeholder_line(content: &str) -> bool {
+    if content.is_empty() {
+        return true;
+    }
+    let lower = content.to_ascii_lowercase();
+    lower.starts_with("try \"")
+        || lower.starts_with("try '")
+        || lower.starts_with("try “")
+        || lower.starts_with("ask anything")
+        || lower.starts_with("ask claude")
+        || lower.starts_with("message claude")
+        || lower.starts_with("type your message")
+        || lower.starts_with("type a message")
+        || lower.starts_with("send a message")
+        || lower.starts_with("enter a prompt")
+        || lower.starts_with("what would you like")
+        || lower.starts_with("/help")
+        || lower.starts_with("? for shortcuts")
+        || lower.starts_with("press enter")
+        || lower.starts_with("press tab")
+        || is_tui_footer_chrome(content)
+}
+
+/// Extract non-empty, non-placeholder draft lines currently sitting inside the active TUI input box.
+///
+/// Anchors on an explicit prompt-sigil line (`❯`/`›`/`>`) so normal assistant output or spinners
+/// above the input box are never misclassified as user draft text, and ignores interactive
+/// permission dialogs (`❯ 1. Yes`).
+pub(crate) fn extract_non_empty_input_box_draft_lines(pane: &str) -> Vec<String> {
+    if !pane_has_agent_tui(pane) || detect_interactive_prompt_in_pane(pane).is_some() {
+        return Vec::new();
+    }
+    if pane_shows_active_turn(pane) && !pane_has_bordered_input_box(pane) {
+        return Vec::new();
+    }
+    let box_lines = extract_active_input_box_lines(pane);
+    let Some(prompt_start) = box_lines
+        .iter()
+        .rposition(|l| line_has_input_box_prompt_sigil(l, false))
+        .or_else(|| {
+            box_lines
+                .iter()
+                .rposition(|l| line_has_input_box_prompt_sigil(l, true))
+        })
+    else {
+        return Vec::new();
+    };
+    box_lines[prompt_start..]
+        .iter()
+        .copied()
+        .map(strip_input_box_prompt_prefix)
+        .filter(|c| !is_tui_input_placeholder_line(c))
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when the extracted input-box draft contains an opaque collapsed paste/image token whose
+/// underlying contents cannot be verified against a specific target prompt.
+fn draft_lines_contain_opaque_paste_token(draft_lines: &[String]) -> bool {
+    draft_lines.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("[pasted text #")
+            || lower.contains("[pasted content")
+            || lower.contains("[image #")
+    })
+}
+
+/// True when the literal text sitting in the TUI input box already matches `target_prompt`
+/// (e.g. from a `DraftUnsent` retry), so we should press Enter without pasting a second copy.
+///
+/// Returns `false` for opaque `[Pasted text #...]` / `[Image #...]` tokens because we cannot tell
+/// whether an opaque token belongs to an interrupted Prompt 1 or to `target_prompt`; treating
+/// opaque tokens as `StaleOtherDraft` clears them and pastes `target_prompt` cleanly.
+fn draft_matches_target_prompt(draft_lines: &[String], target_prompt: &str) -> bool {
+    if draft_lines.is_empty() || draft_lines_contain_opaque_paste_token(draft_lines) {
+        return false;
+    }
+    let target_norm = target_prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if target_norm.is_empty() {
+        return false;
+    }
+    let draft_norm = draft_lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if draft_norm == target_norm {
+        return true;
+    }
+    if target_norm.len() > 64 && draft_norm.len() <= target_norm.len() + 24 {
+        let first_needle: String = target_prompt
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(36)
+            .collect();
+        let last_needle: String = target_prompt
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(36)
+            .collect();
+        if !first_needle.is_empty()
+            && !last_needle.is_empty()
+            && draft_norm.starts_with(&first_needle)
+            && draft_norm.contains(&last_needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// State of the active TUI input box immediately before pasting a new prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrePasteInputState {
+    /// Input box is empty (or only shows a dim placeholder), or no agent TUI is expected.
+    Clean,
+    /// This exact prompt is already sitting in the input box (e.g. from a `DraftUnsent` retry):
+    /// skip pasting and press Enter only so the prompt is never duplicated (`<p><p>`).
+    TargetPromptAlreadyDrafted,
+    /// A different stale or Escape-restored draft (e.g. Prompt 1 restored when Claude Code was
+    /// interrupted by Force Send) is sitting in the input box: clear it before pasting Prompt 2
+    /// so the two prompts never concatenate (`<p1><p2>`).
+    StaleOtherDraft,
+}
+
+/// Classify what (if anything) is already sitting in the TUI input box right before pasting.
+pub(crate) fn classify_pre_paste_input_box(
+    pane: &str,
+    target_prompt: &str,
+    agent_tui_expected: bool,
+) -> PrePasteInputState {
+    if !agent_tui_expected
+        || !pane_has_agent_tui(pane)
+        || detect_interactive_prompt_in_pane(pane).is_some()
+    {
+        return PrePasteInputState::Clean;
+    }
+    let draft_lines = extract_non_empty_input_box_draft_lines(pane);
+    if draft_lines.is_empty() {
+        return PrePasteInputState::Clean;
+    }
+    if !pane_shows_active_turn(pane) && draft_matches_target_prompt(&draft_lines, target_prompt) {
+        return PrePasteInputState::TargetPromptAlreadyDrafted;
+    }
+    PrePasteInputState::StaleOtherDraft
+}
+
+/// True when the remaining input-box draft clearly contains multi-line content or pasted-block
+/// tokens (`[Pasted text #`, `[Image #`) where a single `Ctrl+U` cannot clear the whole buffer.
+fn draft_needs_multiline_clear(draft_lines: &[String]) -> bool {
+    draft_lines.len() >= 2 || draft_lines_contain_opaque_paste_token(draft_lines)
+}
+
+/// Safely clear any non-empty draft sitting in a Claude/AGY TUI input box so a force-sent or
+/// retried prompt never appends onto a previously restored prompt (`<p1><p2>`).
+///
+/// Uses `C-e` + `C-u` first (a harmless no-op if the prompt happens to be empty or only holds a
+/// dim ghost suggestion). Only if confirmed multi-line/pasted draft text STILL remains on an idle
+/// Claude Code prompt does it send a single `C-c` (which clears a non-empty multi-line draft in
+/// Claude Code without exiting; never sent on an empty prompt or while a turn is active).
+async fn clear_non_empty_tui_draft_for(
+    exact_target: &str,
+    runtime: &AgentRuntime,
+    exec_target: SessionExecutionTarget,
+    exec_distro: Option<&str>,
+) {
+    if !matches!(runtime, AgentRuntime::Claude | AgentRuntime::Agy) {
+        return;
+    }
+    // 1. Move to end of line and kill to start of line (`C-e`, `C-u`). Harmless on empty prompt.
+    let mut clear_cmd = tmux_command_for(exec_target, exec_distro);
+    clear_cmd.args(["send-keys", "-t", exact_target, "C-e", "C-u"]);
+    let _ = run_tmux_output_with_timeout(&mut clear_cmd, TMUX_READ_TIMEOUT).await;
+    tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+
+    let Ok(after_cu) = capture_pane_plain_for(exact_target, exec_target, exec_distro).await else {
+        return;
+    };
+    let mut remaining = extract_non_empty_input_box_draft_lines(&after_cu);
+    if remaining.is_empty() {
+        return;
+    }
+
+    if matches!(runtime, AgentRuntime::Claude)
+        && !pane_shows_active_turn(&after_cu)
+        && draft_needs_multiline_clear(&remaining)
+    {
+        // Claude Code clears a non-empty multi-line/pasted draft on a single Ctrl+C (it only
+        // prompts/exits on repeated Ctrl+C when the input box is already empty).
+        let mut cc_cmd = tmux_command_for(exec_target, exec_distro);
+        cc_cmd.args(["send-keys", "-t", exact_target, "C-c"]);
+        let _ = run_tmux_output_with_timeout(&mut cc_cmd, TMUX_READ_TIMEOUT).await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        return;
+    }
+
+    // For AGY (or remaining multi-line lines), step back across lines with `C-e`, `C-u`, `BSpace`
+    // while the draft shrinks, bounded to at most 4 iterations so we never hang.
+    for _ in 0..4 {
+        let prev_len = remaining.iter().map(|s| s.len()).sum::<usize>();
+        let mut step_cmd = tmux_command_for(exec_target, exec_distro);
+        step_cmd.args(["send-keys", "-t", exact_target, "C-e", "C-u", "BSpace"]);
+        let _ = run_tmux_output_with_timeout(&mut step_cmd, TMUX_READ_TIMEOUT).await;
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        let Ok(fresh) = capture_pane_plain_for(exact_target, exec_target, exec_distro).await else {
+            break;
+        };
+        remaining = extract_non_empty_input_box_draft_lines(&fresh);
+        let next_len = remaining.iter().map(|s| s.len()).sum::<usize>();
+        if remaining.is_empty() || next_len >= prev_len {
+            break;
+        }
+    }
+}
+
 /// Detect when a freshly pasted prompt is still sitting unsubmitted in the TUI input box
 /// (e.g. Claude Code's `[Pasted text #1 +22 lines]` or prompt text still after `❯`/`›`/`>`).
 fn pane_still_has_unsent_draft(pane: &str, prompt: &str) -> bool {
@@ -1320,8 +1625,56 @@ pub async fn send_prompt_to_tmux(
     }
     let (image_paths, raw_caption) = split_attached_images(prompt);
     let caption = effective_image_caption(&runtime, &raw_caption);
+    let check_prompt = if !image_paths.is_empty() {
+        caption.as_str()
+    } else {
+        prompt
+    };
+    let agent_tui_expected = !matches!(runtime, AgentRuntime::Custom(_));
 
-    let was_pasted = if !image_paths.is_empty()
+    // Pre-paste input-box guard:
+    // 1. If this exact prompt is ALREADY sitting unsubmitted in the input box (e.g. a retry after
+    //    `DraftUnsent`), do NOT paste a second copy onto the end of it — skip directly to Enter!
+    // 2. If a *different* stale/Escape-restored draft (e.g. Prompt 1 popped back into Claude Code's
+    //    `❯ ` box when Force Send sent `Escape`) is sitting in the input box, clear it first so
+    //    Prompt 2 can never concatenate onto Prompt 1 (`<prompt 1><prompt 2>`).
+    let pre_paste_state =
+        classify_pre_paste_input_box(&before, check_prompt, agent_tui_expected);
+    let skip_paste = match pre_paste_state {
+        PrePasteInputState::TargetPromptAlreadyDrafted => {
+            tracing::info!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "prompt is already drafted in tmux input box; skipping duplicate paste and pressing Enter"
+            );
+            true
+        }
+        PrePasteInputState::StaleOtherDraft => {
+            tracing::info!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "clearing stale/restored draft from tmux input box before pasting new prompt"
+            );
+            clear_non_empty_tui_draft_for(
+                &exact_target,
+                &runtime,
+                exec_target,
+                exec_distro.as_deref(),
+            )
+            .await;
+            if let Ok(cleaned) =
+                capture_pane_plain_for(&exact_target, exec_target, exec_distro.as_deref()).await
+            {
+                before = cleaned;
+            }
+            false
+        }
+        PrePasteInputState::Clean => false,
+    };
+
+    let was_pasted = if skip_paste {
+        false
+    } else if !image_paths.is_empty()
         && matches!(runtime, AgentRuntime::Agy | AgentRuntime::Claude)
     {
         // Runtime-aware native image paste:
@@ -1397,11 +1750,6 @@ pub async fn send_prompt_to_tmux(
 
     // Wait for Ink/TUI paste-debounce window & multi-chunk PTY drain to finish before pressing
     // Enter so mega prompts submit atomically as ONE message instead of splitting mid-paste!
-    let check_prompt = if !image_paths.is_empty() {
-        caption.as_str()
-    } else {
-        prompt
-    };
     if was_pasted {
         wait_for_paste_to_settle(
             &exact_target,
@@ -1410,7 +1758,7 @@ pub async fn send_prompt_to_tmux(
             exec_distro.as_deref(),
         )
         .await;
-    } else {
+    } else if !skip_paste {
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
 
@@ -1420,7 +1768,6 @@ pub async fn send_prompt_to_tmux(
     // cold-start Claude/AGY turns with large prompts), press Enter again cleanly.
     // Pass stripped `caption` when `image_paths` is non-empty so AGY doesn't fire extra duplicate Enters!
     // `Custom` is a plain shell session, where a shell prompt is the intended destination.
-    let agent_tui_expected = !matches!(runtime, AgentRuntime::Custom(_));
     let mut delivery = PromptDelivery::DraftUnsent;
     for (attempt_idx, delay_ms) in [250u64, 350, 450].into_iter().enumerate() {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -4064,7 +4411,39 @@ pub async fn interrupt_tmux_session(state: &AppState, agent_id: &str) -> Result<
     let out = run_tmux_output_with_timeout(&mut send_cmd, TMUX_READ_TIMEOUT)
         .await
         .map_err(|e| format!("tmux interrupt failed: {e}"))?;
-    Ok(out.status.success())
+    let ok = out.status.success();
+
+    // Claude Code (and AGY) abort the active turn asynchronously on `Escape` and — in Claude Code —
+    // restore the interrupted prompt right back into the `❯ ` input box. Wait briefly for busy
+    // chrome to clear and clear any restored draft so a follow-up Force Send never appends Prompt 2
+    // onto the end of Prompt 1 (`<prompt 1><prompt 2>`).
+    if ok && matches!(spec.runtime, AgentRuntime::Claude | AgentRuntime::Agy) {
+        let mut settled_pane: Option<String> = None;
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if let Ok(pane) = capture_pane_plain_for(&exact_target, exec_target, exec_distro).await
+            {
+                if !crate::engine::pane_looks_busy(&pane) {
+                    // Brief beat so Claude Code finishes re-rendering any restored draft in `❯ `.
+                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                    settled_pane = capture_pane_plain_for(&exact_target, exec_target, exec_distro)
+                        .await
+                        .ok()
+                        .or(Some(pane));
+                    break;
+                }
+                settled_pane = Some(pane);
+            }
+        }
+        if let Some(ref pane) = settled_pane {
+            if !extract_non_empty_input_box_draft_lines(pane).is_empty() {
+                clear_non_empty_tui_draft_for(&exact_target, &spec.runtime, exec_target, exec_distro)
+                    .await;
+            }
+        }
+    }
+
+    Ok(ok)
 }
 
 /// Update a running tmux session's environment in-place when its integration account changes
@@ -8158,5 +8537,172 @@ mod image_caption_tests {
                 "expected isolated metrodeck-test-* socket, got {sock}"
             );
         }
+    }
+
+    #[test]
+    fn classify_pre_paste_input_box_ignores_clean_placeholders_shells_and_dialogs() {
+        use super::{classify_pre_paste_input_box, PrePasteInputState};
+
+        let claude_empty = "\
+● Done!
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(
+            classify_pre_paste_input_box(claude_empty, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let claude_placeholder = "\
+● Done!
+────────────────────────────────────────
+❯ Try \"refactor auth.rs\"
+────────────────────────────────────────
+  ? for shortcuts";
+        assert_eq!(
+            classify_pre_paste_input_box(claude_placeholder, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let agy_placeholder = "\
+────────────────────────────────────────
+› Ask anything...
+────────────────────────────────────────
+  ? for shortcuts";
+        assert_eq!(
+            classify_pre_paste_input_box(agy_placeholder, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let claude_busy_empty_box = "\
+✳ Thinking… (esc to interrupt)
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(
+            classify_pre_paste_input_box(claude_busy_empty_box, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let borderless_with_prose = "\
+Here is the summary of your changes.
+❯
+  ? for shortcuts";
+        assert_eq!(
+            classify_pre_paste_input_box(borderless_with_prose, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        let permission_dialog = "\
+Bash(cargo test)
+Do you want to proceed?
+────────────────────────────────────────
+❯ 1. Yes
+  2. Yes, and don't ask again
+  3. No
+────────────────────────────────────────
+  Esc to cancel";
+        assert_eq!(
+            classify_pre_paste_input_box(permission_dialog, "Prompt 2", true),
+            PrePasteInputState::Clean
+        );
+
+        // Non-TUI (`Custom`) shell panes should never be modified by the TUI draft guard.
+        let shell_pane = "user@host:~/repo$ ls -la";
+        assert_eq!(
+            classify_pre_paste_input_box(shell_pane, "echo hi", false),
+            PrePasteInputState::Clean
+        );
+    }
+
+    #[test]
+    fn classify_pre_paste_input_box_detects_restored_stale_draft_and_retry_match() {
+        use super::{
+            classify_pre_paste_input_box, draft_needs_multiline_clear,
+            extract_non_empty_input_box_draft_lines, PrePasteInputState,
+        };
+
+        // Scenario 1: Claude Code interrupted Prompt 1 via Escape and restored Prompt 1 into `❯ `.
+        // Sending Prompt 2 must detect `StaleOtherDraft` so Prompt 1 is cleared instead of
+        // concatenating `<prompt 1><prompt 2>`.
+        let restored_prompt_1 = "\
+● Interrupted · What should Claude do instead?
+────────────────────────────────────────
+❯ Refactor the login handler in auth.rs
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(
+            classify_pre_paste_input_box(
+                restored_prompt_1,
+                "Actually just fix the CSS padding",
+                true
+            ),
+            PrePasteInputState::StaleOtherDraft
+        );
+        let single_draft = extract_non_empty_input_box_draft_lines(restored_prompt_1);
+        assert_eq!(single_draft, vec!["Refactor the login handler in auth.rs"]);
+        assert!(!draft_needs_multiline_clear(&single_draft));
+
+        // Scenario 2: Same prompt is already sitting in `❯ ` from a `DraftUnsent` retry.
+        // Must detect `TargetPromptAlreadyDrafted` so we press Enter without pasting a duplicate.
+        assert_eq!(
+            classify_pre_paste_input_box(
+                restored_prompt_1,
+                "Refactor the login handler in auth.rs",
+                true
+            ),
+            PrePasteInputState::TargetPromptAlreadyDrafted
+        );
+
+        // Scenario 3: Restored multi-line Prompt 1 sitting inside `❯ ` while sending Prompt 2.
+        let restored_multiline = "\
+● Interrupted · What should Claude do instead?
+────────────────────────────────────────
+❯ Refactor the login handler
+  and also update the unit tests
+────────────────────────────────────────
+  ? for shortcuts";
+        let multi_draft = extract_non_empty_input_box_draft_lines(restored_multiline);
+        assert_eq!(
+            multi_draft,
+            vec!["Refactor the login handler", "and also update the unit tests"]
+        );
+        assert!(draft_needs_multiline_clear(&multi_draft));
+        assert_eq!(
+            classify_pre_paste_input_box(restored_multiline, "Run cargo check", true),
+            PrePasteInputState::StaleOtherDraft
+        );
+
+        // Scenario 4: Opaque collapsed paste token `[Pasted text #1 +12 lines]` from an
+        // interrupted Prompt 1 MUST be classified as `StaleOtherDraft` (never falsely matched as
+        // `TargetPromptAlreadyDrafted` for Prompt 2!) and triggers multi-line clear.
+        let restored_pasted_token = "\
+● Interrupted · What should Claude do instead?
+────────────────────────────────────────
+❯ [Pasted text #1 +12 lines]
+────────────────────────────────────────
+  ? for shortcuts";
+        let token_draft = extract_non_empty_input_box_draft_lines(restored_pasted_token);
+        assert_eq!(token_draft, vec!["[Pasted text #1 +12 lines]"]);
+        assert!(draft_needs_multiline_clear(&token_draft));
+        assert_eq!(
+            classify_pre_paste_input_box(restored_pasted_token, "Prompt 2", true),
+            PrePasteInputState::StaleOtherDraft
+        );
+
+        // Scenario 5: Busy Claude Code pane that STILL has a restored draft inside its bordered
+        // input box should still classify as `StaleOtherDraft` so `C-e`+`C-u` clears it safely.
+        let busy_with_bordered_draft = "\
+✳ Thinking… (esc to interrupt)
+────────────────────────────────────────
+❯ Stale draft from prompt 1
+────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        assert_eq!(
+            classify_pre_paste_input_box(busy_with_bordered_draft, "Prompt 2", true),
+            PrePasteInputState::StaleOtherDraft
+        );
     }
 }
