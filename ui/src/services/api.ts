@@ -2837,4 +2837,264 @@ export class AeApiClient {
       10_000
     );
   }
+
+  // ==========================================================================
+  // Transferable Agent Capsules & Long-Lived Subagent Pool
+  // ==========================================================================
+
+  async createAgentCapsule(
+    agentId: string,
+    req: import('@/types/protocol').CreateAgentCapsuleRequest = {}
+  ): Promise<{
+    ok: boolean;
+    capsule: import('@/types/protocol').AgentCapsuleSummary;
+    compatibility: import('@/types/protocol').CapsuleCompatibilityReport;
+  }> {
+    return this.request(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/capsules`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      60_000
+    );
+  }
+
+  async listCapsules(params?: {
+    project_id?: string;
+    source_agent_id?: string;
+    pool_id?: string;
+    limit?: number;
+  }): Promise<{
+    ok: boolean;
+    capsules: import('@/types/protocol').AgentCapsuleSummary[];
+    active_replication_backend: string;
+    replication_config: import('@/types/protocol').CapsuleReplicationConfig;
+    harness_version: string;
+    capsule_schema_version: number;
+  }> {
+    const qs = new URLSearchParams();
+    if (params?.project_id) qs.set('project_id', params.project_id);
+    if (params?.source_agent_id) qs.set('source_agent_id', params.source_agent_id);
+    if (params?.pool_id) qs.set('pool_id', params.pool_id);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/v1/capsules${suffix}`);
+  }
+
+  async deleteCapsule(capsuleId: string): Promise<{ ok: boolean; deleted: boolean }> {
+    return this.request(`/api/v1/capsules/${encodeURIComponent(capsuleId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async exportCapsuleJson(capsuleId: string): Promise<{
+    ok: boolean;
+    capsule_id: string;
+    filename: string;
+    size_bytes: number;
+    mdk_agent_base64: string;
+  }> {
+    return this.request(
+      `/api/v1/capsules/${encodeURIComponent(capsuleId)}/export?format=json`,
+      undefined,
+      60_000
+    );
+  }
+
+  async importCapsule(
+    mdkAgentBase64: string,
+    replicate = false
+  ): Promise<{
+    ok: boolean;
+    capsule: import('@/types/protocol').AgentCapsuleSummary;
+    compatibility: import('@/types/protocol').CapsuleCompatibilityReport;
+  }> {
+    return this.request(
+      '/api/v1/capsules/import',
+      {
+        method: 'POST',
+        body: JSON.stringify({ mdk_agent_base64: mdkAgentBase64, replicate }),
+      },
+      90_000
+    );
+  }
+
+  async restoreCapsule(
+    capsuleId: string,
+    req: import('@/types/protocol').RestoreAgentCapsuleRequest = {}
+  ): Promise<{
+    ok: boolean;
+    agent: import('@/types/protocol').AgentSessionSpec;
+    compatibility: import('@/types/protocol').CapsuleCompatibilityReport;
+  }> {
+    return this.request(
+      `/api/v1/capsules/${encodeURIComponent(capsuleId)}/restore`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      60_000
+    );
+  }
+
+  async transferAgent(
+    agentId: string,
+    req: import('@/types/protocol').TransferAgentRequest
+  ): Promise<{
+    ok: boolean;
+    capsule: import('@/types/protocol').AgentCapsuleSummary;
+    agent: import('@/types/protocol').AgentSessionSpec;
+    compatibility: import('@/types/protocol').CapsuleCompatibilityReport;
+    target_infra_id: string;
+    paused_source: boolean;
+  }> {
+    return this.request(
+      `/api/v1/agents/${encodeURIComponent(agentId)}/transfer`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      90_000
+    );
+  }
+
+  async replicateCapsule(capsuleId: string): Promise<{
+    ok: boolean;
+    capsule: import('@/types/protocol').AgentCapsuleSummary;
+    replication: import('@/types/protocol').CapsuleReplicationState;
+  }> {
+    return this.request(
+      `/api/v1/capsules/${encodeURIComponent(capsuleId)}/replicate`,
+      { method: 'POST' },
+      60_000
+    );
+  }
+
+  async syncCapsules(): Promise<{
+    ok: boolean;
+    backend: string;
+    pushed: number;
+    pulled: number;
+    errors: string[];
+  }> {
+    return this.request('/api/v1/capsules/sync', { method: 'POST' }, 60_000);
+  }
+
+  async getCapsuleConfig(): Promise<{
+    ok: boolean;
+    config: import('@/types/protocol').CapsuleReplicationConfig;
+    has_external_token: boolean;
+    active_backend: string;
+  }> {
+    return this.request('/api/v1/capsules/config');
+  }
+
+  async updateCapsuleConfig(
+    req: import('@/types/protocol').CapsuleReplicationConfig & {
+      external_bearer_token?: string;
+    }
+  ): Promise<{
+    ok: boolean;
+    config: import('@/types/protocol').CapsuleReplicationConfig;
+    active_backend: string;
+  }> {
+    return this.request('/api/v1/capsules/config', {
+      method: 'PUT',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async listSubagentPool(projectId?: string): Promise<{
+    ok: boolean;
+    members: import('@/types/protocol').SubagentPoolMember[];
+  }> {
+    const suffix = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    return this.request(`/api/v1/subagent-pool${suffix}`);
+  }
+
+  async registerSubagentPool(
+    req: import('@/types/protocol').RegisterSubagentPoolRequest
+  ): Promise<{
+    ok: boolean;
+    member: import('@/types/protocol').SubagentPoolMember;
+  }> {
+    return this.request('/api/v1/subagent-pool', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  }
+
+  async deleteSubagentPool(poolId: string): Promise<{ ok: boolean; deleted: boolean }> {
+    return this.request(`/api/v1/subagent-pool/${encodeURIComponent(poolId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async dispatchSubagentPool(
+    poolId: string,
+    req: import('@/types/protocol').DispatchSubagentPoolRequest
+  ): Promise<{
+    ok: boolean;
+    pool_id: string;
+    dispatch_id: string;
+    agent_id: string;
+    reused_warm: boolean;
+    wake_mode_used: string;
+    cleared_scratch_entries: number;
+    member: import('@/types/protocol').SubagentPoolMember;
+  }> {
+    return this.request(
+      `/api/v1/subagent-pool/${encodeURIComponent(poolId)}/dispatch`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      60_000
+    );
+  }
+
+  async saveSubagentPoolNotes(
+    poolId: string,
+    req: import('@/types/protocol').SaveSubagentPoolNotesRequest
+  ): Promise<{
+    ok: boolean;
+    member: import('@/types/protocol').SubagentPoolMember;
+    capsule_id?: string | null;
+    hibernated: boolean;
+    cleared_scratch_entries: number;
+  }> {
+    return this.request(
+      `/api/v1/subagent-pool/${encodeURIComponent(poolId)}/notes`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req),
+      },
+      60_000
+    );
+  }
+
+  async hibernateSubagentPool(poolId: string): Promise<{
+    ok: boolean;
+    member: import('@/types/protocol').SubagentPoolMember;
+    capsule_id?: string | null;
+    hibernated: boolean;
+  }> {
+    return this.request(
+      `/api/v1/subagent-pool/${encodeURIComponent(poolId)}/hibernate`,
+      { method: 'POST' },
+      60_000
+    );
+  }
+
+  async clearSubagentPoolScratch(poolId: string): Promise<{
+    ok: boolean;
+    pool_id: string;
+    removed_entries: number;
+  }> {
+    return this.request(
+      `/api/v1/subagent-pool/${encodeURIComponent(poolId)}/clear-scratch`,
+      { method: 'POST' }
+    );
+  }
 }

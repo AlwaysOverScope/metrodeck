@@ -4,6 +4,7 @@
 //! `metrodeck-tools-bridge`, `metrodeck-cli`, `mdt-*` tool providers, and the Tauri/Vue UI.
 
 pub mod account_sync;
+pub mod capsules;
 pub mod clawtree;
 pub mod collab;
 pub mod compute;
@@ -24,6 +25,7 @@ pub mod usage;
 pub mod vm_terminal;
 
 pub use account_sync::*;
+pub use capsules::*;
 pub use clawtree::*;
 pub use collab::*;
 pub use compute::*;
