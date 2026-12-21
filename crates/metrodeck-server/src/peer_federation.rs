@@ -2016,6 +2016,41 @@ pub async fn proxy_peer_get(
     Ok(body)
 }
 
+pub async fn proxy_peer_get_bytes(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path_and_query: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    validate_peer_proxy_path(path_and_query)?;
+    let client = shared_peer_get_client()?;
+    let url = format!("{}{}", peer.base_url, path_and_query);
+    let resp = send_peer_request_with_timeout(
+        state,
+        peer,
+        &client,
+        reqwest::Method::GET,
+        &url,
+        None,
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(|e| format!("peer '{}' GET failed: {e}", peer.infra_name))?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if !status.is_success() {
+        return Err(format!("peer '{}' returned HTTP {status}", peer.infra_name));
+    }
+    let bytes = crate::net_security::read_bounded_response_bytes(resp, max_bytes)
+        .await
+        .map_err(|e| format!("peer '{}' response read failed: {e}", peer.infra_name))?;
+    Ok((bytes, content_type))
+}
+
 pub async fn proxy_peer_post(
     state: &AppState,
     peer: &PeerDaemon,

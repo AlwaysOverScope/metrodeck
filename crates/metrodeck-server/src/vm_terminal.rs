@@ -1465,15 +1465,25 @@ pub struct ListTerminalsQuery {
 
 const PEER_TERMINALS_FRESH_TTL: Duration = Duration::from_secs(3);
 const PEER_TERMINALS_STALE_TTL: Duration = Duration::from_secs(30);
-const PEER_TERMINALS_FETCH_TIMEOUT: Duration = Duration::from_millis(4000);
+const PEER_TERMINALS_PER_PEER_TIMEOUT: Duration = Duration::from_millis(2500);
+const PEER_TERMINALS_GRACE: Duration = Duration::from_secs(90);
 
 type PeerTerminalsCacheKey = (PathBuf, String);
+type PeerTerminalsLastKnownKey = (PathBuf, String, String);
 
 fn peer_terminals_cache(
 ) -> &'static Mutex<HashMap<PeerTerminalsCacheKey, (Instant, Vec<VmTerminalSession>)>> {
     static CACHE: OnceLock<Mutex<HashMap<PeerTerminalsCacheKey, (Instant, Vec<VmTerminalSession>)>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn peer_terminals_last_known(
+) -> &'static Mutex<HashMap<PeerTerminalsLastKnownKey, (Instant, Vec<VmTerminalSession>)>> {
+    static LAST_KNOWN: OnceLock<
+        Mutex<HashMap<PeerTerminalsLastKnownKey, (Instant, Vec<VmTerminalSession>)>>,
+    > = OnceLock::new();
+    LAST_KNOWN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn peer_terminals_in_flight() -> &'static Mutex<HashSet<PeerTerminalsCacheKey>> {
@@ -1495,51 +1505,130 @@ pub(crate) fn invalidate_peer_terminals_cache_for_db(db_path: &Path) {
     if let Ok(mut cache) = peer_terminals_cache().lock() {
         cache.retain(|(p, _), _| p != db_path);
     }
+    if let Ok(mut last) = peer_terminals_last_known().lock() {
+        last.retain(|(p, _, _), _| p != db_path);
+    }
 }
 
+fn merge_peer_terminals_with_last_known(
+    db_path: &Path,
+    project_key: &str,
+    fresh: HashMap<String, Vec<VmTerminalSession>>,
+    known_infras: &HashSet<String>,
+    now: Instant,
+) -> Vec<VmTerminalSession> {
+    let mut out = Vec::new();
+    let mut guard = peer_terminals_last_known()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    for (infra_id, list) in fresh {
+        guard.insert(
+            (db_path.to_path_buf(), project_key.to_string(), infra_id),
+            (now, list),
+        );
+    }
+
+    guard.retain(|(p, pk, infra_id), (seen_at, _)| {
+        if p != db_path || pk != project_key {
+            return true;
+        }
+        known_infras.contains(infra_id) && now.saturating_duration_since(*seen_at) <= PEER_TERMINALS_GRACE
+    });
+
+    for ((p, pk, _), (_, list)) in guard.iter() {
+        if p == db_path && pk == project_key {
+            out.extend(list.iter().cloned());
+        }
+    }
+    out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    out
+}
+
+/// Fetch live terminals from all reachable peer daemons with **per-peer** bounded timeouts
+/// (matching `peer_federation::fetch_federated_agents`) so one sleeping/unreachable peer NEVER
+/// cancels or wipes out healthy peers' terminals, and retain last-known terminals per peer for
+/// `PEER_TERMINALS_GRACE` across brief sleep/network blips.
 async fn fetch_peer_terminals_bounded(
     state: &AppState,
     project_id: Option<&str>,
 ) -> (Vec<VmTerminalSession>, bool) {
-    let query_path = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(pid) => format!("/api/v1/terminals?local_only=true&project_id={pid}"),
-        None => "/api/v1/terminals?local_only=true".to_string(),
-    };
-    let fetch_fut = async {
-        let peers = crate::peer_federation::discover_peer_daemons(state).await;
-        if peers.is_empty() {
-            return Vec::new();
-        }
-        let futs = peers.into_iter().map(|peer| {
-            let st = state.clone();
-            let path = query_path.clone();
-            async move {
-                let Ok(body) = crate::peer_federation::proxy_peer_get(&st, &peer, &path).await
-                else {
-                    return Vec::new();
-                };
-                let remote_terms: Vec<VmTerminalSession> = body
-                    .get("terminals")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                remote_terms
-                    .into_iter()
-                    .map(|t| rewrite_peer_terminal_meta(t, &peer.infra_id, &peer.infra_name))
-                    .collect::<Vec<_>>()
-            }
-        });
-        let mut out = Vec::new();
-        for remote_list in futures_util::future::join_all(futs).await {
-            out.extend(remote_list);
-        }
-        out
+    let project_key = project_id.map(str::trim).unwrap_or("").to_string();
+    let query_path = if project_key.is_empty() {
+        "/api/v1/terminals?local_only=true".to_string()
+    } else {
+        format!("/api/v1/terminals?local_only=true&project_id={project_key}")
     };
 
-    match tokio::time::timeout(PEER_TERMINALS_FETCH_TIMEOUT, fetch_fut).await {
-        Ok(list) => (list, false),
-        Err(_) => (Vec::new(), true),
+    let known_infras: HashSet<String> = state
+        .store
+        .list_managed_infras()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+
+    let peers = crate::peer_federation::discover_peer_daemons(state).await;
+    if peers.is_empty() {
+        let merged = merge_peer_terminals_with_last_known(
+            &state.config.db_path,
+            &project_key,
+            HashMap::new(),
+            &known_infras,
+            Instant::now(),
+        );
+        return (merged, false);
     }
+
+    let futs = peers.into_iter().map(|peer| {
+        let st = state.clone();
+        let path = query_path.clone();
+        async move {
+            let res = tokio::time::timeout(
+                PEER_TERMINALS_PER_PEER_TIMEOUT,
+                crate::peer_federation::proxy_peer_get(&st, &peer, &path),
+            )
+            .await;
+            match res {
+                Ok(Ok(body)) => {
+                    let remote_terms: Vec<VmTerminalSession> = body
+                        .get("terminals")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    let rewritten: Vec<VmTerminalSession> = remote_terms
+                        .into_iter()
+                        .map(|t| rewrite_peer_terminal_meta(t, &peer.infra_id, &peer.infra_name))
+                        .collect();
+                    (Some((peer.infra_id, rewritten)), false)
+                }
+                Ok(Err(_)) => (None, false),
+                Err(_) => (None, true),
+            }
+        }
+    });
+
+    let results = futures_util::future::join_all(futs).await;
+    let mut fresh = HashMap::new();
+    let mut any_timed_out = false;
+    for (entry, timed_out) in results {
+        if timed_out {
+            any_timed_out = true;
+        }
+        if let Some((infra_id, list)) = entry {
+            fresh.insert(infra_id, list);
+        }
+    }
+
+    let merged = merge_peer_terminals_with_last_known(
+        &state.config.db_path,
+        &project_key,
+        fresh,
+        &known_infras,
+        Instant::now(),
+    );
+    let timed_out_empty = any_timed_out && merged.is_empty();
+    (merged, timed_out_empty)
 }
 
 /// `GET /api/v1/terminals` — list active persistent VM terminal sessions (local + live peers).
@@ -2365,5 +2454,75 @@ mod tests {
         local_task.abort();
         peer_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_peer_terminals_retains_last_known_across_brief_blip_and_prunes_removed_peer() {
+        let db = PathBuf::from(format!(
+            "/tmp/mdt-term-grace-{}.db",
+            Uuid::now_v7().simple()
+        ));
+        let known: HashSet<String> = ["peer-desktop".to_string(), "peer-homelab".to_string()]
+            .into_iter()
+            .collect();
+        let t0 = Instant::now();
+        let mk = |id: &str, host: &str| VmTerminalSession {
+            id: id.into(),
+            label: host.into(),
+            project_id: Some("prj_1".into()),
+            host_id: host.into(),
+            host_name: host.into(),
+            provider: HostProviderKind::Local,
+            transport: VmTerminalTransport::LocalShell,
+            target_summary: host.into(),
+            sandbox_id: None,
+            cwd: None,
+            status: VmTerminalStatus::Running,
+            exit_code: None,
+            cols: 120,
+            rows: 36,
+            created_at: Utc::now(),
+        };
+
+        let mut fresh1 = HashMap::new();
+        fresh1.insert(
+            "peer-desktop".into(),
+            vec![mk("peer__peer-desktop__term_1", "peer-desktop")],
+        );
+        fresh1.insert(
+            "peer-homelab".into(),
+            vec![mk("peer__peer-homelab__term_2", "peer-homelab")],
+        );
+        let merged1 = merge_peer_terminals_with_last_known(&db, "", fresh1, &known, t0);
+        assert_eq!(merged1.len(), 2);
+
+        // Next poll: peer-desktop briefly misses/times out, only peer-homelab answers -> both retained!
+        let mut fresh2 = HashMap::new();
+        fresh2.insert(
+            "peer-homelab".into(),
+            vec![mk("peer__peer-homelab__term_2", "peer-homelab")],
+        );
+        let merged2 = merge_peer_terminals_with_last_known(
+            &db,
+            "",
+            fresh2,
+            &known,
+            t0 + Duration::from_secs(10),
+        );
+        assert_eq!(merged2.len(), 2);
+
+        // If peer-desktop is removed from known_infras, its cached terminals are pruned immediately.
+        let smaller: HashSet<String> = ["peer-homelab".to_string()].into_iter().collect();
+        let merged3 = merge_peer_terminals_with_last_known(
+            &db,
+            "",
+            HashMap::new(),
+            &smaller,
+            t0 + Duration::from_secs(15),
+        );
+        assert_eq!(merged3.len(), 1);
+        assert_eq!(merged3[0].host_id, "peer-homelab");
+
+        invalidate_peer_terminals_cache_for_db(&db);
     }
 }
