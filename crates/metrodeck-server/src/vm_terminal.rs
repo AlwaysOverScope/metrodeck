@@ -38,7 +38,7 @@ pub const WSL_HOST_PREFIX: &str = "wsl:";
 const PEER_TERMINAL_PREFIX: &str = "peer__";
 const MAX_SCROLLBACK_BYTES: usize = 128 * 1024;
 
-fn encode_peer_terminal_id(infra_id: &str, remote_term_id: &str) -> String {
+pub(crate) fn encode_peer_terminal_id(infra_id: &str, remote_term_id: &str) -> String {
     format!("{PEER_TERMINAL_PREFIX}{infra_id}__{remote_term_id}")
 }
 
@@ -58,7 +58,7 @@ fn parse_peer_terminal_id(id: &str) -> Option<(String, String)> {
     }
 }
 
-fn rewrite_peer_terminal_meta(
+pub(crate) fn rewrite_peer_terminal_meta(
     mut term: VmTerminalSession,
     peer_infra_id: &str,
     peer_infra_name: &str,
@@ -927,16 +927,18 @@ impl VmTerminalManager {
 
         // Background process waiter thread: marks terminal exited cleanly when shell/ssh exits.
         let live_wait = live.clone();
+        let store_wait = state.store.clone();
         std::thread::spawn(move || {
             let code = match child.wait() {
                 Ok(status) => Some(status.exit_code() as i32),
                 Err(_) => None,
             };
-            {
+            let exited_meta = {
                 let mut m = live_wait.meta.lock().unwrap();
                 m.status = VmTerminalStatus::Exited;
                 m.exit_code = code;
-            }
+                m.clone()
+            };
             if let Ok(mut k) = live_wait.killer.lock() {
                 *k = None;
             }
@@ -948,7 +950,20 @@ impl VmTerminalManager {
                 None => "\r\n\x1b[2m[session closed]\x1b[0m\r\n".to_string(),
             };
             live_wait.push_output(notice.as_bytes());
+            let _ = store_wait.append_event(
+                "terminal.updated",
+                Some(exited_meta.id.clone()),
+                exited_meta.project_id.clone(),
+                json!({ "terminal": exited_meta }),
+            );
         });
+
+        let _ = state.store.append_event(
+            "terminal.created",
+            Some(session_meta.id.clone()),
+            session_meta.project_id.clone(),
+            json!({ "terminal": session_meta }),
+        );
 
         Ok(session_meta)
     }
@@ -1450,7 +1465,7 @@ pub struct ListTerminalsQuery {
 
 const PEER_TERMINALS_FRESH_TTL: Duration = Duration::from_secs(3);
 const PEER_TERMINALS_STALE_TTL: Duration = Duration::from_secs(30);
-const PEER_TERMINALS_FETCH_TIMEOUT: Duration = Duration::from_millis(1500);
+const PEER_TERMINALS_FETCH_TIMEOUT: Duration = Duration::from_millis(4000);
 
 type PeerTerminalsCacheKey = (PathBuf, String);
 
@@ -1476,7 +1491,7 @@ impl Drop for PeerTerminalsInFlightGuard {
     }
 }
 
-fn invalidate_peer_terminals_cache_for_db(db_path: &Path) {
+pub(crate) fn invalidate_peer_terminals_cache_for_db(db_path: &Path) {
     if let Ok(mut cache) = peer_terminals_cache().lock() {
         cache.retain(|(p, _), _| p != db_path);
     }
@@ -1485,7 +1500,7 @@ fn invalidate_peer_terminals_cache_for_db(db_path: &Path) {
 async fn fetch_peer_terminals_bounded(
     state: &AppState,
     project_id: Option<&str>,
-) -> Vec<VmTerminalSession> {
+) -> (Vec<VmTerminalSession>, bool) {
     let query_path = match project_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pid) => format!("/api/v1/terminals?local_only=true&project_id={pid}"),
         None => "/api/v1/terminals?local_only=true".to_string(),
@@ -1521,9 +1536,10 @@ async fn fetch_peer_terminals_bounded(
         out
     };
 
-    tokio::time::timeout(PEER_TERMINALS_FETCH_TIMEOUT, fetch_fut)
-        .await
-        .unwrap_or_default()
+    match tokio::time::timeout(PEER_TERMINALS_FETCH_TIMEOUT, fetch_fut).await {
+        Ok(list) => (list, false),
+        Err(_) => (Vec::new(), true),
+    }
 }
 
 /// `GET /api/v1/terminals` — list active persistent VM terminal sessions (local + live peers).
@@ -1561,24 +1577,30 @@ pub async fn api_list_terminals(
                     let key_bg = cache_key.clone();
                     tokio::spawn(async move {
                         let _guard = PeerTerminalsInFlightGuard(key_bg.clone());
-                        let fresh = fetch_peer_terminals_bounded(&st_bg, pid_bg.as_deref()).await;
-                        if let Ok(mut map) = peer_terminals_cache().lock() {
-                            if map.len() > 64 {
-                                map.retain(|_, (at, _)| at.elapsed() < PEER_TERMINALS_STALE_TTL);
+                        let (fresh, timed_out) =
+                            fetch_peer_terminals_bounded(&st_bg, pid_bg.as_deref()).await;
+                        if !timed_out {
+                            if let Ok(mut map) = peer_terminals_cache().lock() {
+                                if map.len() > 64 {
+                                    map.retain(|_, (at, _)| at.elapsed() < PEER_TERMINALS_STALE_TTL);
+                                }
+                                map.insert(key_bg, (Instant::now(), fresh));
                             }
-                            map.insert(key_bg, (Instant::now(), fresh));
                         }
                     });
                 }
                 list
             }
             _ => {
-                let fresh = fetch_peer_terminals_bounded(&state, q.project_id.as_deref()).await;
-                if let Ok(mut map) = peer_terminals_cache().lock() {
-                    if map.len() > 64 {
-                        map.retain(|_, (at, _)| at.elapsed() < PEER_TERMINALS_STALE_TTL);
+                let (fresh, timed_out) =
+                    fetch_peer_terminals_bounded(&state, q.project_id.as_deref()).await;
+                if !timed_out {
+                    if let Ok(mut map) = peer_terminals_cache().lock() {
+                        if map.len() > 64 {
+                            map.retain(|_, (at, _)| at.elapsed() < PEER_TERMINALS_STALE_TTL);
+                        }
+                        map.insert(cache_key, (Instant::now(), fresh.clone()));
                     }
-                    map.insert(cache_key, (Instant::now(), fresh.clone()));
                 }
                 fresh
             }
@@ -1660,6 +1682,15 @@ pub async fn api_create_terminal(
                                     &peer.infra_name,
                                 );
                                 invalidate_peer_terminals_cache_for_db(&state.config.db_path);
+                                let _ = state.store.append_event(
+                                    "terminal.created",
+                                    Some(rewritten.id.clone()),
+                                    rewritten.project_id.clone(),
+                                    json!({
+                                        "terminal": rewritten,
+                                        "_relayed_from_infra_id": peer.infra_id,
+                                    }),
+                                );
                                 return Ok(Json(json!({
                                     "ok": true,
                                     "terminal": rewritten,
@@ -1725,13 +1756,40 @@ pub async fn api_close_terminal(
             false
         };
         invalidate_peer_terminals_cache_for_db(&state.config.db_path);
+        if closed {
+            let _ = state.store.append_event(
+                "terminal.closed",
+                Some(id.clone()),
+                None,
+                json!({
+                    "id": id,
+                    "closed": true,
+                    "_relayed_from_infra_id": infra_id,
+                }),
+            );
+        }
         return Json(json!({
             "ok": true,
             "id": id,
             "closed": closed,
         }));
     }
+    let existing_project_id = state
+        .vm_terminals
+        .get(&id)
+        .and_then(|t| t.snapshot_meta().project_id);
     let closed = state.vm_terminals.close(&id);
+    if closed {
+        let _ = state.store.append_event(
+            "terminal.closed",
+            Some(id.clone()),
+            existing_project_id,
+            json!({
+                "id": id,
+                "closed": true,
+            }),
+        );
+    }
     Json(json!({
         "ok": true,
         "id": id,
