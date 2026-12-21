@@ -204,6 +204,8 @@ import {
 import { mergeTranscriptSnapshotForPersistence } from '@/utils/notesReconcile';
 import { safeHttpUrl } from '@/utils/urlSafety';
 import {
+  isNativeDaemonTerminal,
+  resolveActiveProjectTerminal,
   resolveConnectedRemoteInfra,
   resolveFallbackVmFolderId,
 } from '@/utils/sessionGrouping';
@@ -9925,8 +9927,12 @@ const LOCAL_SESSION_HOST_IDS = new Set([
   'windows-host',
 ]);
 
-// Unified Workspace VM Terminals (live SSH / local shells shown directly inside VM folders & focus stage)
-const wsTerminals = ref<VmTerminalSession[]>([]);
+// Unified Workspace VM Terminals (live SSH / local / federated peer shells synced via app.vmTerminals + SSE)
+const nativeWsTerminals = ref<VmTerminalSession[]>([]);
+const wsTerminals = computed<VmTerminalSession[]>(() => [
+  ...app.vmTerminals,
+  ...nativeWsTerminals.value,
+]);
 const spawningWsTerminalHostId = ref<string | null>(null);
 
 const activeProjectWsTerminals = computed<VmTerminalSession[]>(() => {
@@ -9935,14 +9941,13 @@ const activeProjectWsTerminals = computed<VmTerminalSession[]>(() => {
   return wsTerminals.value.filter((t) => !t.project_id || t.project_id === pid);
 });
 
-const activeVmTerminal = computed<VmTerminalSession | null>(() => {
-  if (!selectedTerminalId.value) return null;
-  return (
-    activeProjectWsTerminals.value.find((t) => t.id === selectedTerminalId.value) ??
-    wsTerminals.value.find((t) => t.id === selectedTerminalId.value) ??
-    null
-  );
-});
+const activeVmTerminal = computed<VmTerminalSession | null>(() =>
+  resolveActiveProjectTerminal(
+    selectedTerminalId.value,
+    activeProjectWsTerminals.value,
+    activeProject.value?.id ?? null
+  )
+);
 
 function toWsNativeTerminal(s: NativeSshSessionInfo): VmTerminalSession {
   return {
@@ -9965,28 +9970,31 @@ async function refreshWorkspaceTerminals() {
   const nativeSessions = isTauriRuntime()
     ? (await sshNativeList().catch(() => [])).map(toWsNativeTerminal)
     : [];
+  nativeWsTerminals.value = nativeSessions;
   if (app.syncState === 'offline' || app.isCloudSyncMode) {
-    wsTerminals.value = nativeSessions;
     return;
   }
   try {
     const pid = activeProject.value?.id ?? null;
-    const [termList, vmList] = await Promise.all([
+    const [, vmList] = await Promise.all([
       app.listVmTerminals(null).catch(() => []),
       pid && !pid.startsWith('offline_') ? app.listProjectVms(pid).catch(() => []) : Promise.resolve([]),
     ]);
-    wsTerminals.value = [...termList, ...nativeSessions];
     if (vmList.length > 0 && activeProject.value?.id === pid) {
       spawnProjectVms.value = vmList;
     }
   } catch {
-    wsTerminals.value = nativeSessions;
+    // keep latest synced terminals
   }
 }
 
 watch(
   () => [activeProject.value?.id, app.syncState] as const,
-  () => {
+  ([newPid], oldVal) => {
+    const oldPid = oldVal?.[0];
+    if (oldPid !== undefined && newPid !== oldPid) {
+      selectedTerminalId.value = null;
+    }
     void refreshWorkspaceTerminals();
   },
   { immediate: true }
@@ -10032,11 +10040,13 @@ async function openWorkspaceTerminalForHostId(hostId: string, preferredName?: st
       label,
       ssh_target: vmTarget?.ssh_target ?? null,
     });
-    wsTerminals.value = [...wsTerminals.value, created];
     selectedBrowserTabId.value = null;
     selectedTerminalId.value = created.id;
     // Ensure folder is expanded
-    const folderId = sessionVmFolders.value.find((f) => f.hostId === hostId)?.id;
+    const resolvedFolderHostId = created.host_id || hostId;
+    const folderId = sessionVmFolders.value.find(
+      (f) => f.hostId === resolvedFolderHostId || f.hostId === hostId
+    )?.id;
     if (folderId && collapsedSessionFolders.value.has(folderId)) {
       toggleSessionFolder(folderId);
     }
@@ -10059,13 +10069,17 @@ async function closeWorkspaceVmTerminal(id: string) {
   try {
     if (id.startsWith('native-ssh-')) {
       await sshNativeClose(id);
+      nativeWsTerminals.value = nativeWsTerminals.value.filter((t) => t.id !== id);
     } else {
       await app.closeVmTerminal(id);
     }
   } catch {
-    // ignore if already gone
+    if (id.startsWith('native-ssh-')) {
+      nativeWsTerminals.value = nativeWsTerminals.value.filter((t) => t.id !== id);
+    } else {
+      app.removeVmTerminalLocal(id);
+    }
   }
-  wsTerminals.value = wsTerminals.value.filter((t) => t.id !== id);
   if (selectedTerminalId.value === id) {
     const remaining = activeProjectWsTerminals.value;
     selectedTerminalId.value = remaining.length > 0 ? remaining[remaining.length - 1].id : null;
@@ -10073,7 +10087,16 @@ async function closeWorkspaceVmTerminal(id: string) {
 }
 
 function handleWorkspaceTerminalStatus(id: string, status: 'running' | 'exited') {
-  wsTerminals.value = wsTerminals.value.map((t) => (t.id === id ? { ...t, status } : t));
+  if (id.startsWith('native-ssh-')) {
+    nativeWsTerminals.value = nativeWsTerminals.value.map((t) =>
+      t.id === id ? { ...t, status } : t
+    );
+    return;
+  }
+  const existing = app.vmTerminals.find((t) => t.id === id);
+  if (existing && existing.status !== status) {
+    app.upsertVmTerminalLocal({ ...existing, status });
+  }
 }
 
 // Built-in Desktop Browser Preview Tabs (core.browser MCP extension + manual preview)
@@ -10622,13 +10645,10 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
     }
   }
 
-  // 3. Group all active project VM SSH terminals into their matching VM folder
+  // 3. Group all active project VM & peer terminals into their matching machine folder
+  const localMachineInfraId = app.localInfra?.machine_infra_id ?? null;
   for (const term of activeProjectWsTerminals.value) {
-    const isLocalTerm =
-      LOCAL_SESSION_HOST_IDS.has(term.host_id) ||
-      term.transport === 'local_shell' ||
-      term.transport === 'windows_host' ||
-      term.transport === 'wsl_distro';
+    const isLocalTerm = isNativeDaemonTerminal(term, localMachineInfraId);
     if (isLocalTerm) {
       const nativeFolder = ensureNativeDaemonFolder();
       nativeFolder.terminals.push(term);

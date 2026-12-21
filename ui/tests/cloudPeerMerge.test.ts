@@ -374,5 +374,14 @@ describe('cloudPeerMerge — Mac & PC Direct Machines and collab discovery', () 
       }),
       false
     );
+    // Peer-federated remote infra (connects via peer daemon without SSH) uses transport='local_shell'
+    assert.equal(
+      isLocalSubEnvironmentHost({
+        host_id: 'homelab-5ee2ef81',
+        transport: 'local_shell',
+        relation: 'linked_resource',
+      }),
+      false
+    );
   });
 });

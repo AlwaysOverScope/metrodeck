@@ -2135,6 +2135,7 @@ pub async fn proxy_peer_delete(
 fn should_relay_peer_event(event_type: &str) -> bool {
     event_type.starts_with("agent.")
         || event_type.starts_with("approval.")
+        || event_type.starts_with("terminal.")
         || event_type == "entity.status_changed"
         || event_type == "usage.recorded"
 }
@@ -2543,6 +2544,46 @@ async fn run_single_peer_sse_relay(
                     }
 
                     let mut payload = ev.payload;
+                    let mut entity_id = ev.entity_id;
+                    if ev.event_type.starts_with("terminal.") {
+                        crate::vm_terminal::invalidate_peer_terminals_cache_for_db(
+                            &state.config.db_path,
+                        );
+                        if let Some(obj) = payload.as_object_mut() {
+                            if let Some(term_val) = obj.get("terminal").cloned() {
+                                if let Ok(remote_term) =
+                                    serde_json::from_value::<metrodeck_protocol::VmTerminalSession>(
+                                        term_val,
+                                    )
+                                {
+                                    let rewritten = crate::vm_terminal::rewrite_peer_terminal_meta(
+                                        remote_term,
+                                        &peer.infra_id,
+                                        &peer.infra_name,
+                                    );
+                                    entity_id = Some(rewritten.id.clone());
+                                    if let Ok(v) = serde_json::to_value(&rewritten) {
+                                        obj.insert("terminal".to_string(), v);
+                                    }
+                                }
+                            } else if ev.event_type == "terminal.closed" {
+                                if let Some(remote_id) = obj
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .or(entity_id.as_deref())
+                                    .map(String::from)
+                                {
+                                    let peer_term_id =
+                                        crate::vm_terminal::encode_peer_terminal_id(
+                                            &peer.infra_id,
+                                            &remote_id,
+                                        );
+                                    entity_id = Some(peer_term_id.clone());
+                                    obj.insert("id".to_string(), Value::String(peer_term_id));
+                                }
+                            }
+                        }
+                    }
                     if let Some(obj) = payload.as_object_mut() {
                         obj.entry("infra_id".to_string())
                             .or_insert_with(|| Value::String(peer.infra_id.clone()));
@@ -2555,7 +2596,7 @@ async fn run_single_peer_sse_relay(
                     }
                     let _ = state.store.append_event(
                         ev.event_type,
-                        ev.entity_id,
+                        entity_id,
                         ev.project_id,
                         payload,
                     );

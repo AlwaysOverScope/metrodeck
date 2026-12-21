@@ -280,18 +280,33 @@ export function isLocalSubEnvironmentHost(target: {
     id === 'local-workspace' ||
     id === 'local-pc' ||
     id === 'windows-host' ||
+    id.startsWith('wsl:') ||
     id.startsWith('wsl-')
   ) {
-    return true;
-  }
-  const transport = (target.transport ?? '').trim().toLowerCase();
-  if (transport === 'local_shell' || transport === 'windows_host' || transport === 'wsl_distro') {
     return true;
   }
   const relation = (target.relation ?? '').trim().toLowerCase();
   if (relation === 'local_workspace') return true;
   const driver = (target.default_driver ?? '').trim().toLowerCase();
   if (driver === 'wsl' || driver === 'windows-interop') return true;
+  const transport = (target.transport ?? '').trim().toLowerCase();
+  if (transport === 'windows_host' || transport === 'wsl_distro') {
+    return true;
+  }
+  if (transport === 'local_shell') {
+    // Peer-federated remote infras (e.g. `homelab-*`) also advertise `transport: 'local_shell'`
+    // when connecting over peer federation instead of SSH; only treat `local_shell` as a local
+    // sub-environment when no remote machine ID/relation is present.
+    const isRemoteRelation =
+      relation === 'default_host' ||
+      relation === 'linked_resource' ||
+      relation === 'active_agent' ||
+      relation === 'registered_host' ||
+      relation === 'remote';
+    if (!id && !isRemoteRelation) {
+      return true;
+    }
+  }
   return false;
 }
 
