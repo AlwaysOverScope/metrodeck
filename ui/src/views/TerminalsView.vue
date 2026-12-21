@@ -52,7 +52,12 @@ const selectedMobileVmId = ref<string | null>(null);
 const mobilePaneRef = ref<InstanceType<typeof AeVmTerminalPane> | null>(null);
 
 const vms = ref<ProjectVmTarget[]>([]);
-const terminals = ref<VmTerminalSession[]>([]);
+const nativeTerminals = ref<VmTerminalSession[]>([]);
+const terminals = computed<VmTerminalSession[]>(() =>
+  isDirectSshMode.value
+    ? nativeTerminals.value
+    : [...app.vmTerminals, ...nativeTerminals.value]
+);
 const activeTerminalId = ref<string | null>(null);
 const loadingVms = ref(false);
 const daemonUnavailable = ref(false);
@@ -788,7 +793,7 @@ async function refreshData(forceProbe = false) {
     // Sync any live on-device native SSH sessions without blocking project switching
     if (canUseNativeSsh.value) {
       const nativeSessions = (await sshNativeList()).map(toVmTerminalSession);
-      terminals.value = nativeSessions;
+      nativeTerminals.value = nativeSessions;
       vms.value = buildDirectInfraVmTargets(app.managedInfras ?? [], nativeSessions);
       const pool = visibleTabs.value;
       if (pool.length > 0 && !pool.some((t) => t.id === activeTerminalId.value)) {
@@ -824,7 +829,8 @@ async function refreshData(forceProbe = false) {
     const nativeSessions = canUseNativeSsh.value
       ? (await sshNativeList()).map(toVmTerminalSession)
       : [];
-    const [vmList, termList] = await Promise.all([
+    nativeTerminals.value = nativeSessions;
+    const [vmList] = await Promise.all([
       pid && !pid.startsWith('offline_') ? app.listProjectVms(pid) : Promise.resolve([]),
       app.listVmTerminals(null),
     ]);
@@ -832,7 +838,6 @@ async function refreshData(forceProbe = false) {
     if (activeProject.value?.id === pid) {
       vms.value = vmList;
     }
-    terminals.value = [...termList, ...nativeSessions];
     const pool = visibleTabs.value;
     if (pool.length > 0 && !pool.some((t) => t.id === activeTerminalId.value)) {
       activeTerminalId.value = pool[pool.length - 1].id;
@@ -842,7 +847,7 @@ async function refreshData(forceProbe = false) {
   } catch (err) {
     if (canUseNativeSsh.value) {
       const nativeSessions = (await sshNativeList()).map(toVmTerminalSession);
-      terminals.value = nativeSessions;
+      nativeTerminals.value = nativeSessions;
       vms.value = buildDirectInfraVmTargets(app.managedInfras ?? [], nativeSessions);
       void probeSyncedInfras(false).then(() => {
         vms.value = buildDirectInfraVmTargets(app.managedInfras ?? [], terminals.value);
@@ -891,7 +896,7 @@ async function openTerminalForVm(vm: ProjectVmTarget, sandboxId?: string) {
         project_id: activeProject.value?.id ?? null,
       });
       const session = toVmTerminalSession(opened);
-      terminals.value = [...terminals.value, session];
+      nativeTerminals.value = [...nativeTerminals.value, session];
       activeTerminalId.value = session.id;
       vms.value = buildDirectInfraVmTargets(app.managedInfras ?? [], terminals.value);
       if (isMobile.value) {
@@ -926,7 +931,6 @@ async function openTerminalForVm(vm: ProjectVmTarget, sandboxId?: string) {
       label,
       ssh_target: vm.ssh_target ?? null,
     });
-    terminals.value = [...terminals.value, created];
     activeTerminalId.value = created.id;
     if (isMobile.value) {
       railOpen.value = false;
@@ -972,13 +976,17 @@ async function closeTerminal(id: string) {
   try {
     if (id.startsWith('native-ssh-')) {
       await sshNativeClose(id);
+      nativeTerminals.value = nativeTerminals.value.filter((t) => t.id !== id);
     } else {
       await app.closeVmTerminal(id);
     }
   } catch {
-    // ignore if already gone
+    if (id.startsWith('native-ssh-')) {
+      nativeTerminals.value = nativeTerminals.value.filter((t) => t.id !== id);
+    } else {
+      app.removeVmTerminalLocal(id);
+    }
   }
-  terminals.value = terminals.value.filter((t) => t.id !== id);
   if (activeTerminalId.value === id) {
     const sameHostRemaining = closingTerm
       ? terminals.value.filter((t) => t.host_id === closingTerm.host_id)
@@ -1007,7 +1015,16 @@ async function closeTerminal(id: string) {
 }
 
 function handleTerminalStatus(id: string, status: 'running' | 'exited') {
-  terminals.value = terminals.value.map((t) => (t.id === id ? { ...t, status } : t));
+  if (id.startsWith('native-ssh-')) {
+    nativeTerminals.value = nativeTerminals.value.map((t) =>
+      t.id === id ? { ...t, status } : t
+    );
+    return;
+  }
+  const existing = app.vmTerminals.find((t) => t.id === id);
+  if (existing && existing.status !== status) {
+    app.upsertVmTerminalLocal({ ...existing, status });
+  }
 }
 
 function openSshModal(vm: ProjectVmTarget | null, errMsg?: string) {
@@ -1045,7 +1062,7 @@ async function submitSshConnect() {
         project_id: activeProject.value?.id ?? null,
       });
       const session = toVmTerminalSession(opened);
-      terminals.value = [...terminals.value, session];
+      nativeTerminals.value = [...nativeTerminals.value, session];
       activeTerminalId.value = session.id;
       showSshModal.value = false;
       sshForm.password = '';
@@ -1072,7 +1089,6 @@ async function submitSshConnect() {
       ssh_target: target,
       save_ssh_target: Boolean(sshModalVm.value && sshForm.save_ssh_target),
     });
-    terminals.value = [...terminals.value, created];
     activeTerminalId.value = created.id;
     showSshModal.value = false;
     if (isMobile.value) {
@@ -1192,7 +1208,6 @@ async function handleQueryAutoOpen() {
           host_id: host.id,
           label: host.name,
         });
-        terminals.value = [...terminals.value, created];
         activeTerminalId.value = created.id;
       } catch (err) {
         app.addToast('danger', `Could not open terminal on ${host.name}`, String(err));

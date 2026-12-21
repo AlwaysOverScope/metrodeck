@@ -2813,14 +2813,37 @@ pub fn uploads_root_dir(state: &AppState) -> std::path::PathBuf {
 
 /// `POST /api/v1/agents/{id}/attachments` — Save a pasted/dropped image to disk so both
 /// Chat previews and live AGY/Claude/Codex CLI agents can inspect it directly.
+/// When `{id}` lives on a federated peer machine (e.g. Homelab), forwards the upload directly
+/// to that peer daemon so the screenshot lands inside the peer's own `uploads/` directory.
 pub async fn upload_agent_attachment(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<LocalOnlyQuery>,
     Json(body): Json<UploadAttachmentBody>,
 ) -> ApiResult<Value> {
     let safe_agent = sanitize_path_segment(&id);
     if safe_agent.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "invalid agent id"));
+    }
+
+    if !q.is_local_only() {
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+            let payload = json!({
+                "filename": body.filename,
+                "mime_type": body.mime_type,
+                "data_base64": body.data_base64,
+            });
+            let res = crate::peer_federation::proxy_peer_post_with_timeout(
+                &state,
+                &peer,
+                &format!("/api/v1/agents/{safe_agent}/attachments?local_only=true"),
+                Some(&payload),
+                std::time::Duration::from_secs(45),
+            )
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("failed forwarding attachment to peer '{}': {e}", peer.infra_name)))?;
+            return Ok(Json(res));
+        }
     }
 
     let bytes = decode_base64_bytes(&body.data_base64)
@@ -3141,6 +3164,7 @@ fn build_attachment_response(
 pub async fn get_agent_attachment(
     State(state): State<AppState>,
     Path((agent_id, filename)): Path<(String, String)>,
+    Query(q): Query<LocalOnlyQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
     let safe_agent = sanitize_path_segment(&agent_id);
     let safe_file = sanitize_path_segment(&filename);
@@ -3156,6 +3180,33 @@ pub async fn get_agent_attachment(
     let uploads_root = uploads_root_dir(&state);
     let agent_dir = uploads_root.join(&safe_agent);
     let path = agent_dir.join(&safe_file);
+
+    if !q.is_local_only() && !path.is_file() {
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &agent_id).await {
+            let (bytes, content_type) = crate::peer_federation::proxy_peer_get_bytes(
+                &state,
+                &peer,
+                &format!("/api/v1/attachments/{safe_agent}/{safe_file}?local_only=true"),
+                25 * 1024 * 1024,
+            )
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+            let mime = match content_type
+                .as_deref()
+                .and_then(|ct| ct.split(';').next())
+                .map(str::trim)
+            {
+                Some("image/png") => "image/png",
+                Some("image/jpeg") => "image/jpeg",
+                Some("image/webp") => "image/webp",
+                Some("image/gif") => "image/gif",
+                Some("image/bmp") => "image/bmp",
+                Some("image/svg+xml") => "image/svg+xml",
+                _ => mime_for_ext(&safe_file),
+            };
+            return Ok(build_attachment_response(mime, &safe_file, bytes));
+        }
+    }
 
     // Security (SRV-R3-H7): Reject symlinks at any segment and verify canonical containment
     // inside `uploads_root_dir` before reading.
@@ -3185,6 +3236,8 @@ pub async fn get_agent_attachment(
 #[derive(Debug, Deserialize)]
 pub struct MediaFileQuery {
     pub path: String,
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 /// `GET /api/v1/agents/{id}/media?path=...` — Safely serve image files attached natively by
@@ -3197,6 +3250,48 @@ pub async fn get_agent_media(
     let safe_id = sanitize_path_segment(&id);
     if safe_id.is_empty() || safe_id != id || id.contains("..") {
         return Err(err(StatusCode::BAD_REQUEST, "invalid agent id"));
+    }
+
+    if !q.local_only {
+        if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+            let encoded_path: String = q
+                .path
+                .trim()
+                .bytes()
+                .flat_map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        vec![b as char]
+                    }
+                    other => format!("%{other:02X}").chars().collect(),
+                })
+                .collect();
+            let (bytes, content_type) = crate::peer_federation::proxy_peer_get_bytes(
+                &state,
+                &peer,
+                &format!("/api/v1/agents/{safe_id}/media?path={encoded_path}&local_only=true"),
+                16 * 1024 * 1024,
+            )
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+            let fname = std::path::Path::new(q.path.trim())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(sanitize_path_segment)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "media.png".to_string());
+            let mime = match content_type
+                .as_deref()
+                .and_then(|ct| ct.split(';').next())
+                .map(str::trim)
+            {
+                Some("image/png") => "image/png",
+                Some("image/jpeg") => "image/jpeg",
+                Some("image/webp") => "image/webp",
+                Some("image/gif") => "image/gif",
+                _ => mime_for_ext(&fname),
+            };
+            return Ok(build_attachment_response(mime, &fname, bytes));
+        }
     }
 
     let requested = std::path::PathBuf::from(q.path.trim());
@@ -4551,6 +4646,7 @@ mod security_tests {
             Path("agt-media".into()),
             Query(MediaFileQuery {
                 path: valid_png.to_string_lossy().into_owned(),
+                local_only: false,
             }),
         )
         .await;
@@ -4564,6 +4660,7 @@ mod security_tests {
             Path("agt-media".into()),
             Query(MediaFileQuery {
                 path: txt_file.to_string_lossy().into_owned(),
+                local_only: false,
             }),
         )
         .await
@@ -4578,6 +4675,7 @@ mod security_tests {
             Path("agt-media".into()),
             Query(MediaFileQuery {
                 path: fake_png.to_string_lossy().into_owned(),
+                local_only: false,
             }),
         )
         .await
@@ -4595,6 +4693,7 @@ mod security_tests {
             Path("agt-media".into()),
             Query(MediaFileQuery {
                 path: huge_png.to_string_lossy().into_owned(),
+                local_only: false,
             }),
         )
         .await
@@ -4842,6 +4941,118 @@ mod security_tests {
             .expect("second check should succeed");
         assert!(!repaired_again, "healthy DB must fast-path without rewriting");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn upload_and_get_agent_attachment_forwards_to_federated_peer() {
+        use axum::routing::{get, post};
+        use axum::Router;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-peer-attach-test-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let local_ws = tmp.join("local").join("workspaces");
+        let peer_ws = tmp.join("peer").join("workspaces");
+        std::fs::create_dir_all(&local_ws).unwrap();
+        std::fs::create_dir_all(&peer_ws).unwrap();
+
+        let peer_state = AppState::new(
+            crate::state::AppConfig {
+                credentials_dir: tmp.join("peer").join("creds"),
+                workspaces_dir: peer_ws.clone(),
+                db_path: tmp.join("peer").join("peer.db"),
+                ..Default::default()
+            },
+            metrodeck_store::Store::open_in_memory().unwrap(),
+        );
+
+        let peer_router = Router::new()
+            .route("/api/v1/agents/{id}/attachments", post(upload_agent_attachment))
+            .route(
+                "/api/v1/attachments/{agent_id}/{filename}",
+                get(get_agent_attachment),
+            )
+            .with_state(peer_state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, peer_router).await;
+        });
+
+        let local_state = AppState::new(
+            crate::state::AppConfig {
+                credentials_dir: tmp.join("local").join("creds"),
+                workspaces_dir: local_ws.clone(),
+                db_path: tmp.join("local").join("local.db"),
+                ..Default::default()
+            },
+            metrodeck_store::Store::open_in_memory().unwrap(),
+        );
+
+        let remote_agent_id = format!("agt-peer-shot-{}", &uuid::Uuid::now_v7().simple().to_string()[..8]);
+        let peer_daemon = crate::peer_federation::PeerDaemon {
+            infra_id: "homelab-peer-test".into(),
+            infra_name: "homelab".into(),
+            base_url: format!("http://{peer_addr}"),
+            hosts: vec![],
+            auth_mode: metrodeck_protocol::InfraAuthMode::default(),
+            configured_auth_mode: metrodeck_protocol::InfraAuthMode::default(),
+        };
+        crate::peer_federation::record_remote_session_route(&remote_agent_id, &peer_daemon);
+
+        // Minimal valid 1x1 PNG header bytes encoded as base64
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nFAKEPNGDATA";
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+
+        let uploaded = upload_agent_attachment(
+            State(local_state.clone()),
+            Path(remote_agent_id.clone()),
+            Query(LocalOnlyQuery { local_only: None }),
+            Json(UploadAttachmentBody {
+                filename: Some("screenshot.png".into()),
+                mime_type: "image/png".into(),
+                data_base64: b64,
+            }),
+        )
+        .await
+        .expect("peer upload must succeed")
+        .0;
+
+        let saved_path = uploaded["path"].as_str().unwrap();
+        let saved_fname = uploaded["filename"].as_str().unwrap().to_string();
+        assert!(
+            saved_path.contains("/peer/uploads/"),
+            "screenshot must land on the PEER machine uploads dir, got: {saved_path}"
+        );
+        assert!(
+            std::path::Path::new(saved_path).is_file(),
+            "peer file must exist on peer disk"
+        );
+        assert!(
+            !uploads_root_dir(&local_state).join(&remote_agent_id).exists(),
+            "local daemon must NOT hoard remote agent screenshots locally"
+        );
+
+        // Fetching preview via local daemon proxies the image bytes back from the peer!
+        let resp = get_agent_attachment(
+            State(local_state.clone()),
+            Path((remote_agent_id.clone(), saved_fname)),
+            Query(LocalOnlyQuery { local_only: None }),
+        )
+        .await
+        .expect("peer preview fetch must succeed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body_bytes.as_ref(), png_bytes);
+
+        crate::peer_federation::forget_remote_session_route(&remote_agent_id);
+        peer_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
