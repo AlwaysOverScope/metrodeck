@@ -99,6 +99,9 @@ function applyVmTerminalTheme() {
 }
 
 const transportBadge = computed(() => {
+  if (props.terminal.id.startsWith('peer__')) {
+    return 'Peer';
+  }
   switch (props.terminal.transport) {
     case 'ssh':
       return 'SSH';

@@ -204,6 +204,8 @@ import {
 import { mergeTranscriptSnapshotForPersistence } from '@/utils/notesReconcile';
 import { safeHttpUrl } from '@/utils/urlSafety';
 import {
+  isNativeDaemonTerminal,
+  resolveActiveProjectTerminal,
   resolveConnectedRemoteInfra,
   resolveFallbackVmFolderId,
 } from '@/utils/sessionGrouping';
@@ -9935,14 +9937,13 @@ const activeProjectWsTerminals = computed<VmTerminalSession[]>(() => {
   return wsTerminals.value.filter((t) => !t.project_id || t.project_id === pid);
 });
 
-const activeVmTerminal = computed<VmTerminalSession | null>(() => {
-  if (!selectedTerminalId.value) return null;
-  return (
-    activeProjectWsTerminals.value.find((t) => t.id === selectedTerminalId.value) ??
-    wsTerminals.value.find((t) => t.id === selectedTerminalId.value) ??
-    null
-  );
-});
+const activeVmTerminal = computed<VmTerminalSession | null>(() =>
+  resolveActiveProjectTerminal(
+    selectedTerminalId.value,
+    activeProjectWsTerminals.value,
+    activeProject.value?.id ?? null
+  )
+);
 
 function toWsNativeTerminal(s: NativeSshSessionInfo): VmTerminalSession {
   return {
@@ -9986,7 +9987,11 @@ async function refreshWorkspaceTerminals() {
 
 watch(
   () => [activeProject.value?.id, app.syncState] as const,
-  () => {
+  ([newPid], oldVal) => {
+    const oldPid = oldVal?.[0];
+    if (oldPid !== undefined && newPid !== oldPid) {
+      selectedTerminalId.value = null;
+    }
     void refreshWorkspaceTerminals();
   },
   { immediate: true }
@@ -10036,7 +10041,10 @@ async function openWorkspaceTerminalForHostId(hostId: string, preferredName?: st
     selectedBrowserTabId.value = null;
     selectedTerminalId.value = created.id;
     // Ensure folder is expanded
-    const folderId = sessionVmFolders.value.find((f) => f.hostId === hostId)?.id;
+    const resolvedFolderHostId = created.host_id || hostId;
+    const folderId = sessionVmFolders.value.find(
+      (f) => f.hostId === resolvedFolderHostId || f.hostId === hostId
+    )?.id;
     if (folderId && collapsedSessionFolders.value.has(folderId)) {
       toggleSessionFolder(folderId);
     }
@@ -10622,13 +10630,10 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
     }
   }
 
-  // 3. Group all active project VM SSH terminals into their matching VM folder
+  // 3. Group all active project VM & peer terminals into their matching machine folder
+  const localMachineInfraId = app.localInfra?.machine_infra_id ?? null;
   for (const term of activeProjectWsTerminals.value) {
-    const isLocalTerm =
-      LOCAL_SESSION_HOST_IDS.has(term.host_id) ||
-      term.transport === 'local_shell' ||
-      term.transport === 'windows_host' ||
-      term.transport === 'wsl_distro';
+    const isLocalTerm = isNativeDaemonTerminal(term, localMachineInfraId);
     if (isLocalTerm) {
       const nativeFolder = ensureNativeDaemonFolder();
       nativeFolder.terminals.push(term);

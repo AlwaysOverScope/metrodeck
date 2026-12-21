@@ -856,7 +856,13 @@ impl VmTerminalManager {
                     host_name.clone()
                 }
             });
-        let project_id_opt = project.map(|p| p.id);
+        let project_id_opt = project.map(|p| p.id).or_else(|| {
+            req.project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
         let existing_labels: Vec<String> = {
             let guard = self.sessions.lock().unwrap();
             guard

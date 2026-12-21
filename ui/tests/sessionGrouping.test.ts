@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  isNativeDaemonTerminal,
+  resolveActiveProjectTerminal,
   resolveConnectedRemoteInfra,
   resolveFallbackVmFolderId,
 } from '../src/utils/sessionGrouping.ts';
@@ -193,4 +195,88 @@ test('resolveConnectedRemoteInfra prefers explicit Homelab over duplicate auto_h
   });
   assert.equal(matchedOffline?.id, 'homelab-5ee2ef81');
   assert.equal(matchedOffline?.name, 'Homelab');
+});
+
+test('isNativeDaemonTerminal keeps federated peer terminals (e.g. homelab local_shell) in their peer machine folder', () => {
+  // Homelab peer terminal runs a local_shell/tmux on homelab, NOT on the local desktop machine!
+  assert.equal(
+    isNativeDaemonTerminal(
+      {
+        id: 'peer__homelab-5ee2ef81__term_01a291abc',
+        host_id: 'homelab-5ee2ef81',
+        transport: 'local_shell',
+      },
+      'macbook-local-1234'
+    ),
+    false
+  );
+  // Even without peer__ prefix, a non-local host_id with local_shell belongs to that machine
+  assert.equal(
+    isNativeDaemonTerminal(
+      {
+        id: 'term_01a291def',
+        host_id: 'homelab-5ee2ef81',
+        transport: 'local_shell',
+      },
+      'macbook-local-1234'
+    ),
+    false
+  );
+  // Genuine local terminals stay in the native daemon machine folder
+  assert.equal(
+    isNativeDaemonTerminal(
+      {
+        id: 'term_local_1',
+        host_id: 'local-workspace',
+        transport: 'local_shell',
+      },
+      'macbook-local-1234'
+    ),
+    true
+  );
+  assert.equal(
+    isNativeDaemonTerminal(
+      {
+        id: 'term_local_2',
+        host_id: 'macbook-local-1234',
+        transport: 'local_shell',
+      },
+      'macbook-local-1234'
+    ),
+    true
+  );
+  assert.equal(
+    isNativeDaemonTerminal(
+      {
+        id: 'term_wsl_1',
+        host_id: 'wsl:Ubuntu',
+        transport: 'wsl_distro',
+      },
+      'win-pc-1234'
+    ),
+    true
+  );
+});
+
+test('resolveActiveProjectTerminal never leaks a terminal from another project into the active project stage', () => {
+  const projATerm = { id: 'peer__homelab__term_1', project_id: 'proj-a' };
+  const projBTerm = { id: 'peer__homelab__term_2', project_id: 'proj-b' };
+
+  // Selected terminal belongs to Project A while viewing Project A -> resolved
+  assert.equal(
+    resolveActiveProjectTerminal(projATerm.id, [projATerm], 'proj-a'),
+    projATerm
+  );
+
+  // Switched to Project B while selectedTerminalId still holds Project A's ID -> null (must not stick!)
+  assert.equal(
+    resolveActiveProjectTerminal(projATerm.id, [projBTerm], 'proj-b'),
+    null
+  );
+
+  // Even if an un-filtered list accidentally contained Project A's terminal, activeProjectId guard rejects it
+  assert.equal(
+    resolveActiveProjectTerminal(projATerm.id, [projATerm, projBTerm], 'proj-b'),
+    null
+  );
 });
