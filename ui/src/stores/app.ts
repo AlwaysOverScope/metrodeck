@@ -9318,5 +9318,6 @@ export const useAppStore = defineStore('app', () => {
     listSpecFlowTasks,
     launchSpecFlowTask,
     specFlowTaskAction,
+    api,
   };
 });

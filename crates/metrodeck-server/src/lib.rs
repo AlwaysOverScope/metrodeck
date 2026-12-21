@@ -17,6 +17,7 @@ pub mod updater;
 // Agent execution, ACP/tmux/PTY lifecycle, session recovery, transcripts, usage quotas, and MCP
 pub mod acp;
 pub mod activity;
+pub mod capsules;
 pub mod engine;
 pub mod mcp;
 pub mod orchestrator;
@@ -24,6 +25,7 @@ pub mod privacy;
 pub mod queue_supervisor;
 pub mod recovery;
 pub mod resource_guard;
+pub mod subagent_pool;
 pub mod tmux;
 pub mod transcript;
 pub mod usage;

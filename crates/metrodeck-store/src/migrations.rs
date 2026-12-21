@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{StoreError, StoreResult};
 
 /// Current SQLite schema version supported by this binary.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Single applied migration record stored in `schema_migrations`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,6 +46,11 @@ const MIGRATIONS: &[MigrationStep] = &[
         version: 2,
         name: "schema_ledger_and_json_normalization",
         run: migrate_v2_normalize_payloads,
+    },
+    MigrationStep {
+        version: 3,
+        name: "agent_capsules_and_subagent_pool",
+        run: migrate_v3_agent_capsules_and_subagent_pool,
     },
 ];
 
@@ -568,5 +573,58 @@ fn migrate_v2_normalize_payloads(conn: &Connection) -> StoreResult<()> {
             params![encoded, now, id],
         )?;
     }
+    Ok(())
+}
+
+/// v3: Durable tables for Transferable Agent Capsules (`agent_capsules`) and the Long-Lived
+/// Subagent Pool (`subagent_pool`).
+fn migrate_v3_agent_capsules_and_subagent_pool(conn: &Connection) -> StoreResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS agent_capsules (
+            capsule_id       TEXT PRIMARY KEY,
+            kind             TEXT NOT NULL DEFAULT 'agent',
+            pool_id          TEXT,
+            source_agent_id  TEXT,
+            project_id       TEXT,
+            label            TEXT NOT NULL,
+            runtime          TEXT NOT NULL,
+            security_profile TEXT NOT NULL DEFAULT 'guarded',
+            harness_version  TEXT NOT NULL,
+            adapter_id       TEXT NOT NULL,
+            adapter_version  INTEGER NOT NULL DEFAULT 1,
+            payload_sha256   TEXT NOT NULL,
+            size_bytes       INTEGER NOT NULL DEFAULT 0,
+            manifest_json    TEXT NOT NULL,
+            payload_blob     BLOB NOT NULL,
+            replication_json TEXT NOT NULL DEFAULT '{}',
+            created_at       TEXT NOT NULL,
+            updated_at       TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_capsules_project
+            ON agent_capsules(project_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_agent_capsules_source_agent
+            ON agent_capsules(source_agent_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_agent_capsules_pool
+            ON agent_capsules(pool_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS subagent_pool (
+            pool_id           TEXT PRIMARY KEY,
+            name              TEXT NOT NULL,
+            role              TEXT NOT NULL,
+            project_id        TEXT,
+            runtime           TEXT NOT NULL,
+            state             TEXT NOT NULL DEFAULT 'dormant_capsule',
+            active_agent_id   TEXT,
+            latest_capsule_id TEXT,
+            payload_json      TEXT NOT NULL,
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_subagent_pool_project
+            ON subagent_pool(project_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_subagent_pool_active_agent
+            ON subagent_pool(active_agent_id);
+        ",
+    )?;
     Ok(())
 }
