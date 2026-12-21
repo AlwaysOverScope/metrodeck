@@ -193,3 +193,71 @@ export function resolveFallbackVmFolderId(opts: {
   }
   return null;
 }
+
+const NATIVE_LOCAL_TERMINAL_HOST_IDS = new Set([
+  'local-default',
+  'local-workspace',
+  'local-pc',
+  'windows-host',
+]);
+
+/**
+ * Returns `true` only when a workspace/VM terminal actually executes on the connected daemon's
+ * own host (local shell, Windows host interop, or WSL distro) rather than on a remote peer daemon
+ * or SSH host.
+ *
+ * Federated peer terminals (e.g. `id: "peer__homelab-5ee2ef81__term_..."`, `host_id: "homelab-5ee2ef81"`)
+ * run a native shell (`transport: "local_shell"`) on that remote peer, so `transport === 'local_shell'`
+ * MUST NOT pull them into the local machine's session folder.
+ */
+export function isNativeDaemonTerminal(
+  term: { id?: string | null; host_id?: string | null; transport?: string | null },
+  localMachineInfraId?: string | null
+): boolean {
+  const id = (term.id ?? '').trim();
+  if (id.startsWith('peer__')) {
+    return false;
+  }
+
+  const hostId = (term.host_id ?? '').trim();
+  if (!hostId) {
+    return true;
+  }
+
+  const hostLower = hostId.toLowerCase();
+  if (
+    NATIVE_LOCAL_TERMINAL_HOST_IDS.has(hostLower) ||
+    hostLower.startsWith('wsl:') ||
+    hostLower.startsWith('wsl-')
+  ) {
+    return true;
+  }
+
+  const localId = (localMachineInfraId ?? '').trim();
+  if (localId && hostId === localId) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Resolves the currently selected terminal strictly within the active project's terminal list.
+ * Never falls back to terminals belonging to another project, preventing a terminal from
+ * Project A from sticking in Project B's content panel after switching projects.
+ */
+export function resolveActiveProjectTerminal<
+  T extends { id: string; project_id?: string | null },
+>(
+  selectedTerminalId: string | null | undefined,
+  activeProjectTerminals: ReadonlyArray<T>,
+  activeProjectId?: string | null
+): T | null {
+  if (!selectedTerminalId) return null;
+  const match = activeProjectTerminals.find((t) => t.id === selectedTerminalId) ?? null;
+  if (!match) return null;
+  if (activeProjectId && match.project_id && match.project_id !== activeProjectId) {
+    return null;
+  }
+  return match;
+}

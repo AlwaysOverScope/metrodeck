@@ -680,6 +680,23 @@ export const useAppStore = defineStore('app', () => {
   const daemonSupportedApis = ref<string[]>([]);
   const browserTabs = ref<BrowserPreviewTab[]>([]);
   const pendingFocusBrowserTabId = ref<string | null>(null);
+  const vmTerminals = ref<VmTerminalSession[]>([]);
+
+  function upsertVmTerminalLocal(term: VmTerminalSession) {
+    const idx = vmTerminals.value.findIndex((t) => t.id === term.id);
+    if (idx >= 0) {
+      const next = vmTerminals.value.slice();
+      next[idx] = term;
+      vmTerminals.value = next;
+    } else {
+      vmTerminals.value = [...vmTerminals.value, term];
+    }
+  }
+
+  function removeVmTerminalLocal(id: string) {
+    if (!vmTerminals.value.some((t) => t.id === id)) return;
+    vmTerminals.value = vmTerminals.value.filter((t) => t.id !== id);
+  }
 
   function upsertBrowserTabLocal(tab: BrowserPreviewTab) {
     const idx = browserTabs.value.findIndex((t) => t.id === tab.id);
@@ -1750,6 +1767,28 @@ export const useAppStore = defineStore('app', () => {
           setAgentActivity(deadId, null);
           acknowledgeSessionNotification(deadId);
           needsFullRefresh = true;
+          continue;
+        }
+        if (
+          (ev.event_type === 'terminal.created' || ev.event_type === 'terminal.updated') &&
+          ev.payload &&
+          typeof ev.payload === 'object'
+        ) {
+          const term = (ev.payload as { terminal?: VmTerminalSession }).terminal;
+          if (term && term.id) {
+            upsertVmTerminalLocal(term);
+          }
+          continue;
+        }
+        if (ev.event_type === 'terminal.closed') {
+          const payloadId =
+            ev.payload && typeof ev.payload === 'object'
+              ? (ev.payload as { id?: string }).id
+              : undefined;
+          const closedId = payloadId || ev.entity_id;
+          if (closedId) {
+            removeVmTerminalLocal(closedId);
+          }
           continue;
         }
         if (
@@ -3098,6 +3137,7 @@ export const useAppStore = defineStore('app', () => {
         let acctRes: AccountProfileResponse | null = null;
         let storageRes: StorageStatusResponse | null = null;
         let taskList: TaskItem[] | null = null;
+        let termList: VmTerminalSession[] | null = null;
 
         await runWithConcurrency(
           [
@@ -3116,11 +3156,17 @@ export const useAppStore = defineStore('app', () => {
             async () => {
               taskList = await api.listTasks().catch(() => null);
             },
+            async () => {
+              termList = await api.listVmTerminals(null).catch(() => null);
+            },
           ],
           2
         );
 
         if (myEpoch !== refreshEpoch) return;
+        if (termList) {
+          vmTerminals.value = termList;
+        }
 
         const resolvedStorage = storageRes as StorageStatusResponse | null;
         const daemonCloudSynced = Boolean(
@@ -5993,15 +6039,25 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function listVmTerminals(projectId?: string | null): Promise<VmTerminalSession[]> {
-    return api.listVmTerminals(projectId);
+    const list = await api.listVmTerminals(projectId);
+    if (!projectId) {
+      vmTerminals.value = list;
+    } else {
+      for (const t of list) upsertVmTerminalLocal(t);
+    }
+    return list;
   }
 
   async function createVmTerminal(req: CreateVmTerminalRequest): Promise<VmTerminalSession> {
-    return api.createVmTerminal(req);
+    const created = await api.createVmTerminal(req);
+    upsertVmTerminalLocal(created);
+    return created;
   }
 
   async function closeVmTerminal(id: string): Promise<{ ok: boolean; closed: boolean }> {
-    return api.closeVmTerminal(id);
+    const res = await api.closeVmTerminal(id);
+    removeVmTerminalLocal(id);
+    return res;
   }
 
   // --------------------------------------------------------------------------
@@ -9062,6 +9118,9 @@ export const useAppStore = defineStore('app', () => {
     orchestratorSend,
     listProjectVms,
     listInfraEnvironments,
+    vmTerminals,
+    upsertVmTerminalLocal,
+    removeVmTerminalLocal,
     listVmTerminals,
     createVmTerminal,
     closeVmTerminal,
