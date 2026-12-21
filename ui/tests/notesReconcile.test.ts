@@ -80,6 +80,63 @@ test('mergeTranscriptSnapshotForPersistence never shrinks a richer cached transc
   assert.equal(merged.hasMore, true);
 });
 
+test('mergeTranscriptSnapshotForPersistence strips synthetic pending-ev-*/queued overlays and rejects disjoint gaps', () => {
+  const existing: TranscriptSnapshotShape = {
+    source: 'claude_jsonl',
+    messages: [
+      { id: 'm-10', role: 'user', text: 'hello' },
+      { id: 'm-11', role: 'assistant', text: 'world' },
+      { id: 'pending-ev-1', role: 'user', text: 'ghost overlay' },
+      { id: 'q-1', role: 'user', text: 'queued overlay', queued: true },
+    ],
+    fingerprint: 'fp-1',
+    updatedAt: 1000,
+    totalCount: 12,
+    startIndex: 10,
+    hasMore: true,
+  };
+  const incomingContiguous: TranscriptSnapshotShape = {
+    source: 'claude_jsonl',
+    messages: [
+      { id: 'm-11', role: 'assistant', text: 'world' },
+      { id: 'm-12', role: 'user', text: 'next' },
+      { id: 'pending-ev-2', role: 'user', text: 'new ghost' },
+    ],
+    fingerprint: 'fp-2',
+    updatedAt: 2000,
+    totalCount: 13,
+    startIndex: 11,
+    hasMore: true,
+  };
+
+  const merged = mergeTranscriptSnapshotForPersistence(existing, incomingContiguous);
+  assert.deepEqual(
+    (merged.messages as Array<{ id: string }>).map((m) => m.id),
+    ['m-10', 'm-11', 'm-12']
+  );
+  assert.equal(merged.startIndex, 10);
+
+  // Disjoint gap (startIndex 50 > prevEnd 12, no shared ID) replaces cleanly instead of stitching across gap
+  const incomingDisjoint: TranscriptSnapshotShape = {
+    source: 'claude_jsonl',
+    messages: [
+      { id: 'm-50', role: 'user', text: 'far later' },
+      { id: 'm-51', role: 'assistant', text: 'reply' },
+    ],
+    fingerprint: 'fp-3',
+    updatedAt: 3000,
+    totalCount: 52,
+    startIndex: 50,
+    hasMore: true,
+  };
+  const disjoint = mergeTranscriptSnapshotForPersistence(existing, incomingDisjoint);
+  assert.deepEqual(
+    (disjoint.messages as Array<{ id: string }>).map((m) => m.id),
+    ['m-50', 'm-51']
+  );
+  assert.equal(disjoint.startIndex, 50);
+});
+
 test('threeWayMergeText auto-merges disjoint edits and flags overlapping edits with conflict markers', () => {
   const base = ['# Spec', '- [ ] Step 1', '- [ ] Step 2', '- [ ] Step 3'].join('\n');
   const ours = ['# Spec', '- [x] Step 1', '- [ ] Step 2', '- [ ] Step 3'].join('\n');

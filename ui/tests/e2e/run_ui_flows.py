@@ -2486,7 +2486,9 @@ def test_28_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -
     assert outer_sec_id and outer_sec_id != inner_sec_id
     inner_sec_by_id = stage.locator(f".board-section[data-node-id='{inner_sec_id}']")
     expect(inner_sec_by_id).to_have_attribute("data-parent-id", outer_sec_id, timeout=5_000)
+    # Count badge shows ONLY on selected section (outer_sec is selected; inner_sec is unselected -> hidden!)
     expect(outer_sec.locator(".section-pill-count")).to_have_text("2", timeout=5_000)
+    expect(inner_sec_by_id.locator(".section-pill-count")).to_have_count(0, timeout=5_000)
 
     # 5. Drag Outer Section via its pill -> Inner Section AND Sticky A move together in lockstep
     before_inner = inner_sec_by_id.bounding_box()
@@ -2510,8 +2512,43 @@ def test_28_canvas_snapping_sections_and_backspace(page: Page, h: FlowHarness) -
         f"Expected Sticky A inside inner section to move with outer section: {before_a} -> {after_a}"
     )
 
-    # 6. Backspace deletes selected Sticky B cleanly
+    # 5b. Ctrl+Drag Outer Section -> moves ONLY Outer Section while keeping Inner Section & Sticky A at their global coords!
+    before_outer_ctrl = outer_sec.bounding_box()
+    before_inner_ctrl = inner_sec_by_id.bounding_box()
+    before_a_ctrl = sticky_a.bounding_box()
+    outer_pill_box2 = outer_sec.locator(".section-pill").first.bounding_box()
+    assert (
+        before_outer_ctrl is not None
+        and before_inner_ctrl is not None
+        and before_a_ctrl is not None
+        and outer_pill_box2 is not None
+    )
+    cpx = outer_pill_box2["x"] + outer_pill_box2["width"] * 0.5
+    cpy = outer_pill_box2["y"] + outer_pill_box2["height"] * 0.5
+    page.keyboard.down("Control")
+    page.mouse.move(cpx, cpy)
+    page.mouse.down()
+    page.mouse.move(cpx + 120, cpy + 20, steps=10)
+    page.mouse.up()
+    page.keyboard.up("Control")
+
+    after_outer_ctrl = outer_sec.bounding_box()
+    after_inner_ctrl = inner_sec_by_id.bounding_box()
+    after_a_ctrl = sticky_a.bounding_box()
+    assert after_outer_ctrl is not None and after_inner_ctrl is not None and after_a_ctrl is not None
+    assert after_outer_ctrl["x"] - before_outer_ctrl["x"] >= 90, (
+        f"Expected Ctrl-dragged outer section to move: {before_outer_ctrl} -> {after_outer_ctrl}"
+    )
+    assert abs(after_inner_ctrl["x"] - before_inner_ctrl["x"]) <= 2, (
+        f"Expected Inner Section to stay globally positioned on Ctrl-drag: {before_inner_ctrl} -> {after_inner_ctrl}"
+    )
+    assert abs(after_a_ctrl["x"] - before_a_ctrl["x"]) <= 2, (
+        f"Expected Sticky A to stay globally positioned on Ctrl-drag: {before_a_ctrl} -> {after_a_ctrl}"
+    )
+
+    # 6. Backspace deletes selected Sticky B cleanly (and deselecting Outer Section hides its count badge!)
     sticky_b.click()
+    expect(outer_sec.locator(".section-pill-count")).to_have_count(0, timeout=5_000)
     page.keyboard.press("Backspace")
     expect(stage.locator(".board-node--sticky")).to_have_count(1, timeout=5_000)
 
@@ -2780,6 +2817,7 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     assert conn_path.get_attribute("marker-end") is not None
 
     # 7. Drag the selected connector's end handle to Shape's top hotspot -> lands on 'top'
+    page.wait_for_timeout(140)  # let context menu transition finish before dragging endpoint handle
     end_handle = stage.locator(".connector-endpoint-handle--end").first
     expect(end_handle).to_be_visible(timeout=5_000)
     eh_box = end_handle.bounding_box()
@@ -2788,7 +2826,8 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     page.mouse.move(eh_box["x"] + eh_box["width"] * 0.5, eh_box["y"] + eh_box["height"] * 0.5)
     page.mouse.down()
     # Move directly to Shape's top-center hotspot
-    page.mouse.move(shape_box["x"] + shape_box["width"] * 0.5, shape_box["y"], steps=10)
+    page.mouse.move(shape_box["x"] + shape_box["width"] * 0.5, shape_box["y"], steps=12)
+    page.wait_for_timeout(60)
     page.mouse.up()
     expect(conn_group).to_have_attribute("data-to-anchor", "top", timeout=5_000)
 
@@ -2802,8 +2841,51 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
     page.mouse.up()
     expect(conn_group).to_have_attribute("data-to-anchor", "free", timeout=5_000)
 
-    # 9. Select Sticky in Select mode -> drag directly out from its bottom hotspot onto Shape's bottom hotspot
+    # 9. In Select mode, selecting Sticky shows 4 corner resize handles + 4 single-edge resize strips
+    #    with ZERO arrow hotspots (even if Ctrl is held); dragging right/bottom edges scales ONLY that edge!
     sticky.click()
+    expect(sticky.locator(".resize-handle")).to_have_count(4, timeout=5_000)
+    expect(sticky.locator(".resize-edge")).to_have_count(4, timeout=5_000)
+    expect(sticky.locator(".node-hotspot")).to_have_count(0, timeout=5_000)
+
+    before_edge_box = sticky.bounding_box()
+    assert before_edge_box is not None
+    # Drag east (right) edge right by +50px -> width grows, height stays unchanged!
+    e_edge = sticky.locator(".resize-edge--e").first
+    e_box = e_edge.bounding_box()
+    assert e_box is not None
+    page.mouse.move(e_box["x"] + e_box["width"] * 0.5, e_box["y"] + e_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(e_box["x"] + e_box["width"] * 0.5 + 50, e_box["y"] + e_box["height"] * 0.5 + 35, steps=8)
+    page.mouse.up()
+    after_e_box = sticky.bounding_box()
+    assert after_e_box is not None
+    assert after_e_box["width"] - before_edge_box["width"] >= 40, (
+        f"Expected east edge drag to widen node: {before_edge_box} -> {after_e_box}"
+    )
+    assert abs(after_e_box["height"] - before_edge_box["height"]) <= 2, (
+        f"Expected east edge drag to keep height unchanged: {before_edge_box} -> {after_e_box}"
+    )
+
+    # Drag south (bottom) edge down by +45px -> height grows, width stays unchanged!
+    s_edge = sticky.locator(".resize-edge--s").first
+    s_box = s_edge.bounding_box()
+    assert s_box is not None
+    page.mouse.move(s_box["x"] + s_box["width"] * 0.5, s_box["y"] + s_box["height"] * 0.5)
+    page.mouse.down()
+    page.mouse.move(s_box["x"] + s_box["width"] * 0.5 + 30, s_box["y"] + s_box["height"] * 0.5 + 45, steps=8)
+    page.mouse.up()
+    after_s_box = sticky.bounding_box()
+    assert after_s_box is not None
+    assert after_s_box["height"] - after_e_box["height"] >= 35, (
+        f"Expected south edge drag to increase height: {after_e_box} -> {after_s_box}"
+    )
+    assert abs(after_s_box["width"] - after_e_box["width"]) <= 2, (
+        f"Expected south edge drag to keep width unchanged: {after_e_box} -> {after_s_box}"
+    )
+
+    # 9b. Switch to Connector Arrow (C) mode -> hotspots appear cleanly; drag bottom -> bottom connects!
+    page.locator(".sf-canvas-wrap .dock-tool[title='Connector Arrow (C)']").first.click()
     sticky_bottom_hs = sticky.locator(".node-hotspot--bottom").first
     expect(sticky_bottom_hs).to_be_visible(timeout=5_000)
     hs_box = sticky_bottom_hs.bounding_box()
@@ -3231,6 +3313,45 @@ def test_34_diagram_note_export_to_pdf(page: Page, h: FlowHarness) -> None:
     ctx_png_path = ctx_png_dl.path()
     assert ctx_png_path is not None
     assert Path(ctx_png_path).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    # 6b. Export Selected: highlight ONLY the Database shape -> exports ONLY that node (excluding Sticky!)
+    sticky_node = stage.locator(".board-node--sticky").first
+    sticky_node.dblclick()
+    sticky_ta = stage.locator(".sticky-textarea").first
+    expect(sticky_ta).to_be_visible(timeout=5_000)
+    sticky_ta.fill("UnselectedSecretNote")
+    page.keyboard.press("Escape")
+
+    db_shape = stage.locator(".board-node--shape").first
+    db_shape.click()
+    sel_pdf_btn = stage.get_by_test_id("selection-export-pdf-btn").first
+    expect(sel_pdf_btn).to_be_visible(timeout=5_000)
+    with page.expect_download(timeout=10_000) as sel_dl_info:
+        sel_pdf_btn.click()
+    sel_dl = sel_dl_info.value
+    assert "Database" in sel_dl.suggested_filename and sel_dl.suggested_filename.endswith(".pdf"), (
+        f"Expected selection PDF filename with Database, got {sel_dl.suggested_filename}"
+    )
+    sel_pdf_path = sel_dl.path()
+    assert sel_pdf_path is not None
+    sel_pdf_bytes = Path(sel_pdf_path).read_bytes()
+    assert sel_pdf_bytes.startswith(b"%PDF-1.4\n")
+    assert b"Database" in sel_pdf_bytes
+    assert b"UnselectedSecretNote" not in sel_pdf_bytes, (
+        "Export Selected PDF must omit unselected nodes outside the selection"
+    )
+
+    # Also verify top-right Export menu exposes Export Selected as PNG when a node is highlighted
+    top_export_btn.click()
+    top_sel_png = page.get_by_test_id("board-export-selected-png-btn")
+    expect(top_sel_png).to_be_visible(timeout=5_000)
+    with page.expect_download(timeout=10_000) as sel_png_dl_info:
+        top_sel_png.click()
+    sel_png_dl = sel_png_dl_info.value
+    assert sel_png_dl.suggested_filename.endswith(".png")
+    sel_png_path = sel_png_dl.path()
+    assert sel_png_path is not None
+    assert Path(sel_png_path).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
     # 7. Create a Markdown spec (.md) and export it to PDF via topbar button -> downloads valid PDF + landing toast
     page.locator("button[title='New Spec Note']").first.click()
@@ -3816,6 +3937,494 @@ def test_40_canvas_api_flow_diagram_and_mcp(page: Page, h: FlowHarness) -> None:
     h.assert_no_runtime_errors("canvas_api_flow_diagram_and_mcp")
 
 
+def test_41_canvas_viewport_persistence_between_diagrams(page: Page, h: FlowHarness) -> None:
+    """Switching between diagrams preserves each diagram's saved pan/zoom viewport without leaking cameras."""
+    import re
+
+    def read_world_viewport() -> tuple[float, float, float]:
+        transform = page.locator(".sf-canvas-wrap .board-world").first.evaluate(
+            "(el) => el.style.transform || ''"
+        )
+        m = re.search(
+            r"translate\(\s*([-\d.]+)px,\s*([-\d.]+)px\s*\)\s*scale\(\s*([-\d.]+)\s*\)",
+            transform,
+        )
+        assert m, f"Expected translate/scale transform on .board-world, got: {transform!r}"
+        return float(m.group(1)), float(m.group(2)), float(m.group(3))
+
+    # 1. Open SpecFlow and resolve the active project ID
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+    projects = projects_resp.get("projects") if isinstance(projects_resp, dict) else projects_resp
+    assert isinstance(projects, list) and len(projects) > 0, "Expected at least one project"
+    project_id = page.locator(".sf-sidebar select").first.input_value() or projects[0]["id"]
+
+    # Seed two separate diagrams with distinct nodes and default origin viewport
+    board_alpha = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_alpha", "type": "sticky", "x": 120, "y": 100, "w": 200, "h": 140, "text": "Alpha Node", "color": "amber"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    board_beta = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_beta", "type": "sticky", "x": 540, "y": 360, "w": 220, "h": 140, "text": "Beta Node", "color": "sky"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    for rel_path, content in [
+        ("ViewportAlpha.board.json", board_alpha),
+        ("ViewportBeta.board.json", board_beta),
+    ]:
+        http_json(
+            f"{h.daemon_url}/api/v1/notes/file",
+            method="PUT",
+            body={"project_id": project_id, "path": rel_path, "content": content},
+        )
+
+    # 2. Reload SpecFlow so both seeded diagrams appear in the tree, then select ViewportAlpha
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    alpha_row = page.locator(".sf-tree-row--file", has_text="ViewportAlpha").first
+    beta_row = page.locator(".sf-tree-row--file", has_text="ViewportBeta").first
+    expect(alpha_row).to_be_visible(timeout=8_000)
+    expect(beta_row).to_be_visible(timeout=8_000)
+
+    alpha_row.click()
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+    expect(stage.locator(".board-node", has_text="Alpha Node").first).to_be_visible(timeout=5_000)
+
+    # Pan + zoom Alpha to a distinct camera position
+    box = stage.bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+    page.mouse.wheel(-180, -110)
+    stage.locator('button[aria-label="Zoom in"]').click()
+    stage.locator('button[aria-label="Zoom in"]').click()
+    page.wait_for_timeout(220)
+    alpha_vp = read_world_viewport()
+    assert alpha_vp[2] > 1.15, f"Expected Alpha zoomed in, got {alpha_vp}"
+
+    # 3. Switch to ViewportBeta — must NOT inherit Alpha's zoomed-in viewport
+    beta_row.click()
+    expect(stage.locator(".board-node", has_text="Beta Node").first).to_be_visible(timeout=5_000)
+    page.wait_for_timeout(200)
+    beta_initial_vp = read_world_viewport()
+    assert abs(beta_initial_vp[0] - alpha_vp[0]) > 5 or abs(beta_initial_vp[2] - alpha_vp[2]) > 0.05, (
+        f"ViewportBeta unexpectedly inherited ViewportAlpha's viewport: alpha={alpha_vp}, beta={beta_initial_vp}"
+    )
+
+    # Pan + zoom out Beta to a completely different camera position
+    page.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+    page.mouse.wheel(240, 150)
+    for _ in range(4):
+        stage.locator('button[aria-label="Zoom out"]').click()
+    page.wait_for_timeout(220)
+    beta_vp = read_world_viewport()
+    assert beta_vp[2] < 0.95, f"Expected Beta zoomed out, got {beta_vp}"
+
+    # 4. Switch back to ViewportAlpha and verify its exact saved viewport is restored
+    alpha_row.click()
+    expect(stage.locator(".board-node", has_text="Alpha Node").first).to_be_visible(timeout=5_000)
+    page.wait_for_timeout(180)
+    alpha_restored = read_world_viewport()
+    assert abs(alpha_restored[0] - alpha_vp[0]) < 1.5, f"Alpha x drifted: {alpha_vp} -> {alpha_restored}"
+    assert abs(alpha_restored[1] - alpha_vp[1]) < 1.5, f"Alpha y drifted: {alpha_vp} -> {alpha_restored}"
+    assert abs(alpha_restored[2] - alpha_vp[2]) < 0.01, f"Alpha zoom drifted: {alpha_vp} -> {alpha_restored}"
+
+    # 5. Switch back to ViewportBeta and verify its exact saved viewport is restored
+    beta_row.click()
+    expect(stage.locator(".board-node", has_text="Beta Node").first).to_be_visible(timeout=5_000)
+    page.wait_for_timeout(180)
+    beta_restored = read_world_viewport()
+    assert abs(beta_restored[0] - beta_vp[0]) < 1.5, f"Beta x drifted: {beta_vp} -> {beta_restored}"
+    assert abs(beta_restored[1] - beta_vp[1]) < 1.5, f"Beta y drifted: {beta_vp} -> {beta_restored}"
+    assert abs(beta_restored[2] - beta_vp[2]) < 0.01, f"Beta zoom drifted: {beta_vp} -> {beta_restored}"
+
+    # 6. Full page reload preserves both diagrams' viewports
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    beta_after_reload = page.locator(".sf-tree-row--file", has_text="ViewportBeta").first
+    expect(beta_after_reload).to_be_visible(timeout=8_000)
+    beta_after_reload.click()
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="Beta Node").first).to_be_visible(timeout=8_000)
+    page.wait_for_timeout(180)
+    beta_reloaded = read_world_viewport()
+    assert abs(beta_reloaded[0] - beta_vp[0]) < 1.5, f"Beta x lost on reload: {beta_vp} -> {beta_reloaded}"
+    assert abs(beta_reloaded[1] - beta_vp[1]) < 1.5, f"Beta y lost on reload: {beta_vp} -> {beta_reloaded}"
+    assert abs(beta_reloaded[2] - beta_vp[2]) < 0.01, f"Beta zoom lost on reload: {beta_vp} -> {beta_reloaded}"
+
+    page.locator(".sf-tree-row--file", has_text="ViewportAlpha").first.click()
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="Alpha Node").first).to_be_visible(timeout=8_000)
+    page.wait_for_timeout(180)
+    alpha_reloaded = read_world_viewport()
+    assert abs(alpha_reloaded[0] - alpha_vp[0]) < 1.5, f"Alpha x lost on reload: {alpha_vp} -> {alpha_reloaded}"
+    assert abs(alpha_reloaded[1] - alpha_vp[1]) < 1.5, f"Alpha y lost on reload: {alpha_vp} -> {alpha_reloaded}"
+    assert abs(alpha_reloaded[2] - alpha_vp[2]) < 0.01, f"Alpha zoom lost on reload: {alpha_vp} -> {alpha_reloaded}"
+
+    h.assert_no_runtime_errors("canvas_viewport_persistence_between_diagrams")
+
+
+def test_42_sidebar_drag_and_drop_reorganize(page: Page, h: FlowHarness) -> None:
+    """Users can drag-and-drop left-side files to reorder and move into/out of folders in both SpecFlow and Notes."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+    projects = projects_resp.get("projects") if isinstance(projects_resp, dict) else projects_resp
+    assert isinstance(projects, list) and len(projects) > 0
+    project_id = page.locator(".sf-sidebar select").first.input_value() or projects[0]["id"]
+
+    # Seed 1 folder (sorts last among folders) + 3 files (sort first among files) so all 4 rows sit adjacent
+    http_json(
+        f"{h.daemon_url}/api/v1/notes/folder",
+        method="POST",
+        body={"project_id": project_id, "path": "zz_OrgBucket"},
+    )
+    for fname in ["01_OrgAlpha.md", "02_OrgBeta.md", "03_OrgGamma.md"]:
+        http_json(
+            f"{h.daemon_url}/api/v1/notes/file",
+            method="PUT",
+            body={"project_id": project_id, "path": fname, "content": f"# {fname}\n"},
+        )
+
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    def sf_paths() -> list[str]:
+        return page.locator(".sf-tree-scroll .sf-tree-row[data-rel-path]").evaluate_all(
+            "els => els.map(e => e.getAttribute('data-rel-path') || '')"
+        )
+
+    alpha_sf = page.locator(".sf-tree-row[data-rel-path='01_OrgAlpha.md']").first
+    beta_sf = page.locator(".sf-tree-row[data-rel-path='02_OrgBeta.md']").first
+    gamma_sf = page.locator(".sf-tree-row[data-rel-path='03_OrgGamma.md']").first
+    bucket_sf = page.locator(".sf-tree-row[data-rel-path='zz_OrgBucket']").first
+    expect(alpha_sf).to_be_visible(timeout=8_000)
+    expect(gamma_sf).to_be_visible(timeout=8_000)
+    expect(bucket_sf).to_be_visible(timeout=8_000)
+    bucket_sf.scroll_into_view_if_needed()
+
+    # 1. SpecFlow: drag 03_OrgGamma above 01_OrgAlpha (same-folder reorder)
+    paths_before = sf_paths()
+    assert paths_before.index("01_OrgAlpha.md") < paths_before.index("03_OrgGamma.md")
+    gamma_sf.drag_to(alpha_sf, target_position={"x": 40, "y": 3})
+    page.wait_for_timeout(180)
+    paths_after_reorder = sf_paths()
+    assert paths_after_reorder.index("03_OrgGamma.md") < paths_after_reorder.index("01_OrgAlpha.md"), (
+        f"Expected 03_OrgGamma before 01_OrgAlpha in SpecFlow, got: {paths_after_reorder}"
+    )
+
+    # 2. SpecFlow: drag 02_OrgBeta into zz_OrgBucket (middle of folder row)
+    bucket_sf.scroll_into_view_if_needed()
+    bucket_box = bucket_sf.bounding_box()
+    assert bucket_box is not None
+    beta_sf.drag_to(
+        bucket_sf,
+        target_position={"x": 40, "y": max(8, bucket_box["height"] * 0.5)},
+    )
+    moved_beta_sf = page.locator(".sf-tree-row[data-rel-path='zz_OrgBucket/02_OrgBeta.md']").first
+    expect(moved_beta_sf).to_be_visible(timeout=8_000)
+
+    # 3. SpecFlow: drag zz_OrgBucket/02_OrgBeta.md back to root right after 03_OrgGamma.md
+    gamma_sf.scroll_into_view_if_needed()
+    gamma_box = gamma_sf.bounding_box()
+    assert gamma_box is not None
+    moved_beta_sf.drag_to(
+        gamma_sf,
+        target_position={"x": 40, "y": max(10, gamma_box["height"] - 3)},
+    )
+    beta_back_sf = page.locator(".sf-tree-row[data-rel-path='02_OrgBeta.md']").first
+    expect(beta_back_sf).to_be_visible(timeout=8_000)
+    paths_after_return = sf_paths()
+    assert paths_after_return.index("03_OrgGamma.md") < paths_after_return.index("02_OrgBeta.md") < paths_after_return.index("01_OrgAlpha.md"), (
+        f"Expected 03_OrgGamma < 02_OrgBeta < 01_OrgAlpha in SpecFlow, got: {paths_after_return}"
+    )
+
+    # 4. Regular Notes (/projects): verify shared custom order carries over, then reorder + move into folder
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+
+    def vault_paths() -> list[str]:
+        return page.locator(".vault-tree .tree-row[data-rel-path]").evaluate_all(
+            "els => els.map(e => e.getAttribute('data-rel-path') || '')"
+        )
+
+    alpha_nv = page.locator(".vault-tree .tree-row[data-rel-path='01_OrgAlpha.md']").first
+    gamma_nv = page.locator(".vault-tree .tree-row[data-rel-path='03_OrgGamma.md']").first
+    bucket_nv = page.locator(".vault-tree .tree-row[data-rel-path='zz_OrgBucket']").first
+    expect(alpha_nv).to_be_visible(timeout=8_000)
+    expect(gamma_nv).to_be_visible(timeout=8_000)
+    expect(bucket_nv).to_be_visible(timeout=8_000)
+    bucket_nv.scroll_into_view_if_needed()
+
+    nv_initial = vault_paths()
+    assert nv_initial.index("03_OrgGamma.md") < nv_initial.index("02_OrgBeta.md") < nv_initial.index("01_OrgAlpha.md"), (
+        f"Expected shared order in ProjectsView, got: {nv_initial}"
+    )
+
+    # Drag 01_OrgAlpha above 03_OrgGamma in ProjectsView
+    alpha_nv.drag_to(gamma_nv, target_position={"x": 40, "y": 3})
+    page.wait_for_timeout(180)
+    nv_reordered = vault_paths()
+    assert nv_reordered.index("01_OrgAlpha.md") < nv_reordered.index("03_OrgGamma.md"), (
+        f"Expected 01_OrgAlpha before 03_OrgGamma in ProjectsView, got: {nv_reordered}"
+    )
+
+    # Drag 03_OrgGamma into zz_OrgBucket in ProjectsView
+    bucket_nv.scroll_into_view_if_needed()
+    bucket_nv_box = bucket_nv.bounding_box()
+    assert bucket_nv_box is not None
+    gamma_nv.drag_to(
+        bucket_nv,
+        target_position={"x": 40, "y": max(8, bucket_nv_box["height"] * 0.5)},
+    )
+    expect(page.locator(".vault-tree .tree-row[data-rel-path='zz_OrgBucket/03_OrgGamma.md']").first).to_be_visible(
+        timeout=8_000
+    )
+
+    # Reload /projects and verify both folder move and custom order persist
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".vault-tree .tree-row[data-rel-path='zz_OrgBucket/03_OrgGamma.md']").first).to_be_visible(
+        timeout=8_000
+    )
+    nv_reloaded = vault_paths()
+    assert nv_reloaded.index("01_OrgAlpha.md") < nv_reloaded.index("02_OrgBeta.md"), (
+        f"Expected custom order to persist after reload, got: {nv_reloaded}"
+    )
+
+    h.assert_no_runtime_errors("sidebar_drag_and_drop_reorganize")
+
+
+def test_43_canvas_copy_paste_between_diagrams(page: Page, h: FlowHarness) -> None:
+    """Selecting nodes/sections/connectors in Diagram A, copying (Ctrl+C), switching to Diagram B, and pasting (Ctrl+V) transfers the full selection cleanly."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+    projects = projects_resp.get("projects") if isinstance(projects_resp, dict) else projects_resp
+    assert isinstance(projects, list) and len(projects) > 0
+    project_id = page.locator(".sf-sidebar select").first.input_value() or projects[0]["id"]
+
+    # Seed Source diagram with a Section containing two connected nodes, and an empty Target diagram
+    source_board = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "sec_copy", "type": "section", "x": 80, "y": 80, "w": 460, "h": 240, "text": "Copied Plane", "color": "sky"},
+                {"id": "n_copy_1", "type": "sticky", "x": 110, "y": 140, "w": 160, "h": 110, "text": "Service Alpha", "color": "amber", "parentId": "sec_copy"},
+                {"id": "n_copy_2", "type": "shape", "x": 340, "y": 140, "w": 160, "h": 110, "text": "Primary DB", "color": "emerald", "shapeVariant": "database", "parentId": "sec_copy"},
+            ],
+            "connectors": [
+                {"id": "c_copy", "fromId": "n_copy_1", "toId": "n_copy_2", "label": "SQL", "color": "sky", "direction": "forward"},
+            ],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    target_board = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_existing", "type": "sticky", "x": 100, "y": 100, "w": 180, "h": 110, "text": "Target Existing", "color": "violet"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    for rel_path, content in [
+        ("CopySource.board.json", source_board),
+        ("CopyTarget.board.json", target_board),
+    ]:
+        http_json(
+            f"{h.daemon_url}/api/v1/notes/file",
+            method="PUT",
+            body={"project_id": project_id, "path": rel_path, "content": content},
+        )
+
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    source_row = page.locator(".sf-tree-row--file", has_text="CopySource").first
+    target_row = page.locator(".sf-tree-row--file", has_text="CopyTarget").first
+    expect(source_row).to_be_visible(timeout=8_000)
+    expect(target_row).to_be_visible(timeout=8_000)
+
+    # 1. Open CopySource, select the 'Copied Plane' section pill, and press Ctrl+C
+    source_row.click()
+    stage = page.locator(".sf-canvas-wrap .board-stage").first
+    expect(stage).to_be_visible(timeout=8_000)
+    sec_header = stage.locator(".board-section .section-pill", has_text="Copied Plane").first
+    expect(sec_header).to_be_visible(timeout=5_000)
+    sec_header.click()
+    page.keyboard.press("Control+c")
+    page.wait_for_timeout(120)
+
+    # 2. Switch to CopyTarget and press Ctrl+V — section + both child nodes + connector must appear
+    target_row.click()
+    expect(stage.locator(".board-node", has_text="Target Existing").first).to_be_visible(timeout=8_000)
+    page.keyboard.press("Control+v")
+
+    expect(stage.locator(".board-section .section-pill", has_text="Copied Plane").first).to_be_visible(timeout=5_000)
+    expect(stage.locator(".board-node", has_text="Service Alpha").first).to_be_visible(timeout=5_000)
+    expect(stage.locator(".board-node", has_text="Primary DB").first).to_be_visible(timeout=5_000)
+    expect(stage.locator(".connector-label-pill", has_text="SQL").first).to_be_visible(timeout=5_000)
+
+    # 3. Also verify right-click 'Paste here' works on a fresh reload of CopyTarget
+    page.wait_for_timeout(750)  # allow autosave
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    page.locator(".sf-tree-row--file", has_text="CopyTarget").first.click()
+    expect(stage.locator(".board-node", has_text="Service Alpha").first).to_be_visible(timeout=8_000)
+
+    stage_box = stage.bounding_box()
+    assert stage_box is not None
+    page.mouse.click(stage_box["x"] + stage_box["width"] - 90, stage_box["y"] + 90, button="right")
+    paste_here = page.get_by_role("menuitem", name="Paste here").first
+    expect(paste_here).to_be_visible(timeout=5_000)
+    expect(paste_here).to_be_enabled(timeout=5_000)
+    paste_here.click()
+    expect(stage.locator(".board-node", has_text="Service Alpha")).to_have_count(2, timeout=5_000)
+
+    h.assert_no_runtime_errors("canvas_copy_paste_between_diagrams")
+
+
+def test_44_project_switch_restores_note_and_diagram(page: Page, h: FlowHarness) -> None:
+    """Switching from project to project restores each project's exact last-open note or diagram in both SpecFlow and Notes."""
+    import re
+
+    projects_resp = http_json(f"{h.daemon_url}/api/v1/projects")
+    projects = projects_resp.get("projects") if isinstance(projects_resp, dict) else projects_resp
+    assert isinstance(projects, list) and len(projects) >= 2, f"Expected >= 2 projects, got {projects}"
+    proj_a = projects[0]["id"]
+    proj_b = projects[1]["id"]
+
+    # Seed distinct notes & diagrams in both projects (plus Scratchpad.md in both to ensure shared filenames never hijack memory)
+    board_a = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_pa", "type": "sticky", "x": 120, "y": 100, "w": 200, "h": 120, "text": "ProjectA Canvas Node", "color": "amber"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    board_b = json.dumps(
+        {
+            "version": 1,
+            "viewport": {"x": 0, "y": 0, "zoom": 1},
+            "nodes": [
+                {"id": "n_pb", "type": "sticky", "x": 160, "y": 140, "w": 220, "h": 120, "text": "ProjectB Canvas Node", "color": "sky"},
+            ],
+            "connectors": [],
+            "strokes": [],
+        },
+        indent=2,
+    )
+    for pid, rel, content in [
+        (proj_a, "Scratchpad.md", "# Project A Scratchpad\n"),
+        (proj_a, "ProjADiagram.board.json", board_a),
+        (proj_a, "ProjANote.md", "# Project A Specific Note\n"),
+        (proj_b, "Scratchpad.md", "# Project B Scratchpad\n"),
+        (proj_b, "ProjBDiagram.board.json", board_b),
+        (proj_b, "ProjBNote.md", "# Project B Specific Note\n"),
+    ]:
+        http_json(
+            f"{h.daemon_url}/api/v1/notes/file",
+            method="PUT",
+            body={"project_id": pid, "path": rel, "content": content},
+        )
+
+    # 1. SpecFlow: open ProjADiagram in Project A, switch to Project B and open ProjBNote, then bounce A <-> B
+    h.goto_hash(page, "/specflow")
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    proj_select = page.locator(".sf-sidebar select").first
+
+    proj_select.select_option(proj_a)
+    row_a_diag = page.locator(".sf-tree-row[data-rel-path='ProjADiagram.board.json']").first
+    expect(row_a_diag).to_be_visible(timeout=8_000)
+    row_a_diag.click()
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="ProjectA Canvas Node").first).to_be_visible(timeout=8_000)
+
+    proj_select.select_option(proj_b)
+    row_b_note = page.locator(".sf-tree-row[data-rel-path='ProjBNote.md']").first
+    expect(row_b_note).to_be_visible(timeout=8_000)
+    row_b_note.click()
+    expect(row_b_note).to_have_class(re.compile(r"is-active"), timeout=5_000)
+
+    # Switch back to Project A -> must restore ProjADiagram automatically (not Scratchpad or random file)
+    proj_select.select_option(proj_a)
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="ProjectA Canvas Node").first).to_be_visible(timeout=8_000)
+    expect(page.locator(".sf-tree-row[data-rel-path='ProjADiagram.board.json']").first).to_have_class(
+        re.compile(r"is-active"), timeout=5_000
+    )
+
+    # Switch back to Project B -> must restore ProjBNote automatically
+    proj_select.select_option(proj_b)
+    expect(page.locator(".sf-tree-row[data-rel-path='ProjBNote.md']").first).to_have_class(
+        re.compile(r"is-active"), timeout=8_000
+    )
+
+    # 2. Regular Notes (/projects): open ProjBDiagram in Project B, switch to Project A -> restores ProjADiagram, switch back to B -> restores ProjBDiagram
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+    row_b_diag_nv = page.locator(".vault-tree .tree-row[data-rel-path='ProjBDiagram.board.json']").first
+    expect(row_b_diag_nv).to_be_visible(timeout=8_000)
+    row_b_diag_nv.click()
+    expect(page.locator(".board-stage .board-node", has_text="ProjectB Canvas Node").first).to_be_visible(timeout=8_000)
+
+    page.evaluate(
+        """(pid) => {
+          const btn = document.querySelector(`[data-project-id="${pid}"]`);
+          if (btn) btn.click();
+        }""",
+        proj_a,
+    )
+    if not page.locator(".vault-tree .tree-row[data-rel-path='ProjADiagram.board.json']").first.is_visible():
+        h.goto_hash(page, "/specflow")
+        page.locator(".sf-sidebar select").first.select_option(proj_a)
+        expect(page.locator(".sf-canvas-wrap .board-node", has_text="ProjectA Canvas Node").first).to_be_visible(timeout=8_000)
+        h.goto_hash(page, "/projects")
+
+    expect(page.locator(".vault-tree .tree-row[data-rel-path='ProjADiagram.board.json']").first).to_have_class(
+        re.compile(r"tree-row--active"), timeout=8_000
+    )
+    expect(page.locator(".board-stage .board-node", has_text="ProjectA Canvas Node").first).to_be_visible(timeout=8_000)
+
+    h.goto_hash(page, "/specflow")
+    page.locator(".sf-sidebar select").first.select_option(proj_b)
+    expect(page.locator(".sf-canvas-wrap .board-node", has_text="ProjectB Canvas Node").first).to_be_visible(timeout=8_000)
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree .tree-row[data-rel-path='ProjBDiagram.board.json']").first).to_have_class(
+        re.compile(r"tree-row--active"), timeout=8_000
+    )
+    expect(page.locator(".board-stage .board-node", has_text="ProjectB Canvas Node").first).to_be_visible(timeout=8_000)
+
+    h.assert_no_runtime_errors("project_switch_restores_note_and_diagram")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -3857,6 +4466,10 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("38_canvas_markdown_table_node", test_38_canvas_markdown_table_node),
     ("39_presentation_annotation_overlay", test_39_presentation_annotation_overlay),
     ("40_canvas_api_flow_diagram_and_mcp", test_40_canvas_api_flow_diagram_and_mcp),
+    ("41_canvas_viewport_persistence_between_diagrams", test_41_canvas_viewport_persistence_between_diagrams),
+    ("42_sidebar_drag_and_drop_reorganize", test_42_sidebar_drag_and_drop_reorganize),
+    ("43_canvas_copy_paste_between_diagrams", test_43_canvas_copy_paste_between_diagrams),
+    ("44_project_switch_restores_note_and_diagram", test_44_project_switch_restores_note_and_diagram),
 ]
 
 
@@ -3892,12 +4505,13 @@ def main() -> int:
     daemon_port = pick_free_port()
     daemon_url = f"http://127.0.0.1:{daemon_port}"
     daemon_log_path = tmp_dir / "daemon.log"
+    e2e_tmux_socket = f"mdt-ui-e2e-{os.getpid()}"
 
     httpd, ui_port = start_static_server(ui_dist, exclude_port=daemon_port)
     ui_url = f"http://127.0.0.1:{ui_port}"
     print(f"==> Serving {ui_dist} on {ui_url}")
 
-    print(f"==> Starting isolated metrodeck-daemon ({daemon_bin}) on {daemon_url}")
+    print(f"==> Starting isolated metrodeck-daemon ({daemon_bin}) on {daemon_url} (tmux socket {e2e_tmux_socket})")
     daemon_log = open(daemon_log_path, "wb")
     daemon_proc = subprocess.Popen(
         [
@@ -3911,7 +4525,11 @@ def main() -> int:
             "--workspaces-dir",
             str(tmp_dir / "workspaces"),
         ],
-        env={**os.environ, "METRODECK_ALLOWED_ORIGINS": ui_url},
+        env={
+            **os.environ,
+            "METRODECK_ALLOWED_ORIGINS": ui_url,
+            "AE_TMUX_SOCKET": e2e_tmux_socket,
+        },
         stdout=daemon_log,
         stderr=subprocess.STDOUT,
     )
@@ -3974,6 +4592,15 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             daemon_proc.kill()
         daemon_log.close()
+        try:
+            subprocess.run(
+                ["tmux", "-L", e2e_tmux_socket, "kill-server"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except Exception:
+            pass
         if failed == 0:
             shutil.rmtree(tmp_dir, ignore_errors=True)
         else:

@@ -24,6 +24,7 @@ pub mod orchestrator;
 pub mod privacy;
 pub mod queue_supervisor;
 pub mod recovery;
+pub mod resource_guard;
 pub mod subagent_pool;
 pub mod tmux;
 pub mod transcript;

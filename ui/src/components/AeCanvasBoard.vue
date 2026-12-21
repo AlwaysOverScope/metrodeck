@@ -7,6 +7,21 @@ import AeCanvasApiFlowBody from '@/components/AeCanvasApiFlowBody.vue';
 import { useSettingsStore } from '@/stores/settings';
 import { canvasGridStyle } from '@/utils/canvasGrid';
 import {
+  loadSavedCanvasViewport,
+  resolveBoardLoadViewport,
+  saveCanvasViewport,
+} from '@/utils/canvasViewport';
+import {
+  buildCanvasClipboardSelection,
+  bumpCanvasClipboardPasteCount,
+  CANVAS_CLIPBOARD_CHANGED_EVENT,
+  CANVAS_CLIPBOARD_STORAGE_KEY,
+  materializeClipboardPaste,
+  readCanvasClipboard,
+  writeCanvasClipboard,
+  type CanvasClipboardPayload,
+} from '@/utils/canvasClipboard';
+import {
   DEFAULT_MERMAID_TEMPLATE,
   detectMermaidDiagramKind,
 } from '@/utils/mermaidRenderer';
@@ -75,6 +90,8 @@ import {
 import {
   exportBoardToPdf,
   exportBoardToPng,
+  filterBoardToSelection,
+  resolveSelectionExportTitle,
   type BoardPdfExportResult,
   type BoardPngExportResult,
 } from '@/utils/canvasPdfExport';
@@ -146,6 +163,7 @@ const props = withDefaults(
     canRedo?: boolean;
     embedded?: boolean;
     boardTitle?: string;
+    viewportKey?: string;
     remotePeers?: CollabPresenceEntry[];
     selfUserId?: string | null;
   }>(),
@@ -155,6 +173,7 @@ const props = withDefaults(
     canRedo: false,
     embedded: false,
     boardTitle: 'Diagram Note',
+    viewportKey: '',
     remotePeers: () => [],
     selfUserId: null,
   }
@@ -166,6 +185,7 @@ const emit = defineEmits<{
   (e: 'redo'): void;
   (e: 'exported-pdf', payload: BoardPdfExportResult): void;
   (e: 'exported-png', payload: BoardPngExportResult): void;
+  (e: 'selection-change', count: number): void;
   (
     e: 'collab-presence',
     payload: {
@@ -445,9 +465,67 @@ function parseBoardJson(raw: string): BoardState {
 
 // ---- Core Reactive Board State ----
 const settings = useSettingsStore();
-const board = reactive<BoardState>(parseBoardJson(props.modelValue));
+const initialParsedBoard = parseBoardJson(props.modelValue);
+const initialSavedViewport = loadSavedCanvasViewport(props.viewportKey);
+let hasLoadedInitialContent = Boolean(props.modelValue && props.modelValue.trim());
+let userInteractedViewport = false;
+let viewportDirty = false;
+let viewportSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+const initialViewportDecision = resolveBoardLoadViewport({
+  savedLocal: initialSavedViewport,
+  jsonViewport: initialParsedBoard.viewport,
+  hasContent: initialParsedBoard.nodes.length > 0 || initialParsedBoard.strokes.length > 0,
+  wasEmpty: true,
+  hasLoadedInitialContent: false,
+  userInteractedViewport: false,
+});
+if (initialViewportDecision.action === 'apply') {
+  initialParsedBoard.viewport = { ...initialViewportDecision.viewport };
+}
+const board = reactive<BoardState>(initialParsedBoard);
+let pendingInitialAutoFit = initialViewportDecision.action === 'fit-to-view';
 let lastEmittedJson = props.modelValue;
 const localHistory = ref<HistoryStackState>(createHistoryStack(props.modelValue));
+
+function flushSavedViewport() {
+  if (viewportSaveTimer) {
+    clearTimeout(viewportSaveTimer);
+    viewportSaveTimer = null;
+  }
+  if (!viewportDirty || !props.viewportKey) return;
+  saveCanvasViewport(props.viewportKey, board.viewport);
+  viewportDirty = false;
+}
+
+function markViewportChanged(opts?: { immediate?: boolean; userInitiated?: boolean }) {
+  if (opts?.userInitiated !== false) {
+    userInteractedViewport = true;
+    pendingInitialAutoFit = false;
+  }
+  if (!props.viewportKey) return;
+  viewportDirty = true;
+  if (opts?.immediate) {
+    flushSavedViewport();
+    return;
+  }
+  if (viewportSaveTimer) clearTimeout(viewportSaveTimer);
+  viewportSaveTimer = setTimeout(() => {
+    viewportSaveTimer = null;
+    flushSavedViewport();
+  }, 120);
+}
+
+function scheduleInitialAutoFit(attempt = 0) {
+  void nextTick(() => {
+    if (!pendingInitialAutoFit || userInteractedViewport) return;
+    if (fitToView({ userInitiated: false })) {
+      pendingInitialAutoFit = false;
+    } else if (attempt < 4 && typeof requestAnimationFrame !== 'undefined') {
+      requestAnimationFrame(() => scheduleInitialAutoFit(attempt + 1));
+    }
+  });
+}
 
 const effectiveCanUndo = computed(() =>
   props.controlledHistory ? props.canUndo : localHistory.value.past.length > 0
@@ -675,6 +753,30 @@ function finishInlineNodeEdit() {
 }
 
 watch(
+  () => props.viewportKey,
+  (nextKey, prevKey) => {
+    if (nextKey === prevKey) return;
+    if (prevKey && viewportDirty) {
+      if (viewportSaveTimer) {
+        clearTimeout(viewportSaveTimer);
+        viewportSaveTimer = null;
+      }
+      saveCanvasViewport(prevKey, board.viewport);
+      viewportDirty = false;
+    }
+    if (nextKey && !userInteractedViewport) {
+      const saved = loadSavedCanvasViewport(nextKey);
+      if (saved) {
+        board.viewport.x = saved.x;
+        board.viewport.y = saved.y;
+        board.viewport.zoom = saved.zoom;
+        pendingInitialAutoFit = false;
+      }
+    }
+  }
+);
+
+watch(
   () => props.modelValue,
   (nextVal) => {
     if (nextVal === lastEmittedJson) return;
@@ -691,13 +793,35 @@ watch(
       return;
     }
     const wasEmpty = board.nodes.length === 0 && board.strokes.length === 0;
+    const parsed = parseBoardJson(nextVal);
+    const decision = resolveBoardLoadViewport({
+      savedLocal: loadSavedCanvasViewport(props.viewportKey),
+      jsonViewport: parsed.viewport,
+      hasContent: parsed.nodes.length > 0 || parsed.strokes.length > 0,
+      wasEmpty,
+      hasLoadedInitialContent,
+      userInteractedViewport,
+    });
     lastEmittedJson = nextVal;
     if (!props.controlledHistory) {
       localHistory.value = createHistoryStack(nextVal);
     }
-    applySerializedBoard(nextVal, !wasEmpty, !wasEmpty);
-    if (wasEmpty && board.nodes.length > 0 && board.viewport.x === 0 && board.viewport.y === 0) {
-      void nextTick(() => fitToView());
+    applySerializedBoard(
+      nextVal,
+      decision.action === 'keep-current',
+      hasLoadedInitialContent && !wasEmpty
+    );
+    if (nextVal && nextVal.trim()) {
+      hasLoadedInitialContent = true;
+    }
+    if (decision.action === 'apply') {
+      board.viewport.x = decision.viewport.x;
+      board.viewport.y = decision.viewport.y;
+      board.viewport.zoom = decision.viewport.zoom;
+      pendingInitialAutoFit = false;
+    } else if (decision.action === 'fit-to-view') {
+      pendingInitialAutoFit = true;
+      scheduleInitialAutoFit();
     }
   }
 );
@@ -908,17 +1032,26 @@ const contextMenu = reactive<{
   connectorId: null,
 });
 
-const clipboard = reactive<{
-  nodes: BoardNode[];
-  connectors: BoardConnector[];
-  pasteCount: number;
-}>({
-  nodes: [],
-  connectors: [],
-  pasteCount: 0,
-});
+const sharedClipboard = ref<CanvasClipboardPayload<BoardNode, BoardConnector, BoardStroke> | null>(
+  readCanvasClipboard<BoardNode, BoardConnector, BoardStroke>()
+);
 
-const hasClipboard = computed(() => clipboard.nodes.length > 0);
+function syncSharedClipboard() {
+  sharedClipboard.value = readCanvasClipboard<BoardNode, BoardConnector, BoardStroke>();
+}
+
+function onClipboardStorageEvent(ev: StorageEvent) {
+  if (ev.key === null || ev.key === CANVAS_CLIPBOARD_STORAGE_KEY) {
+    syncSharedClipboard();
+  }
+}
+
+const hasClipboard = computed(() => {
+  const clip = sharedClipboard.value;
+  return Boolean(
+    clip && (clip.nodes.length > 0 || clip.connectors.length > 0 || clip.strokes.length > 0)
+  );
+});
 
 const activeContextNodeColor = computed<BoardColor | null>(() => {
   if (selectedNodeIds.value.size === 0) return null;
@@ -1108,7 +1241,7 @@ function showHotspotsForNode(nodeId: string): boolean {
   if (editingNodeId.value === nodeId) return false;
   if (activeTool.value === 'connector') return true;
   if (connectorDrag.active) return true;
-  return activeTool.value === 'select' && selectedNodeIds.value.size === 1 && selectedNodeIds.value.has(nodeId);
+  return false;
 }
 
 function isHotspotSnapped(nodeId: string, side: ConcreteAnchorSide): boolean {
@@ -1851,7 +1984,7 @@ function nodeById(id: string): BoardNode | undefined {
 }
 
 // ---- Pointer Interaction State ----
-type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se';
+type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 'e' | 's' | 'w';
 
 const interaction = reactive<{
   mode: 'none' | 'pan' | 'drag-nodes' | 'marquee' | 'resize' | 'draw' | 'create-drag';
@@ -1863,6 +1996,7 @@ const interaction = reactive<{
   startWorldX: number;
   startWorldY: number;
   dragMoved: boolean;
+  detachSectionMove: boolean;
   dragOrigins: Record<string, { x: number; y: number }>;
   clickedStickyId: string | null;
   pendingSingleSelectId: string | null;
@@ -1883,6 +2017,7 @@ const interaction = reactive<{
   startWorldX: 0,
   startWorldY: 0,
   dragMoved: false,
+  detachSectionMove: false,
   dragOrigins: {},
   clickedStickyId: null,
   pendingSingleSelectId: null,
@@ -2391,9 +2526,17 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
     selectSingleNode(node.id);
   }
 
-  // Begin drag move for all selected nodes and all recursively nested section children
+  // Begin drag move for all selected nodes.
+  // Holding Ctrl/Cmd while dragging a section moves ONLY the section itself, keeping its children
+  // in their global coordinates; otherwise section drags move all recursively nested children too.
   const origins: Record<string, { x: number; y: number }> = {};
-  const movingIds = collectSectionDescendants(board.nodes, selectedNodeIds.value);
+  const detachSectionMove = Boolean(
+    (e.ctrlKey || e.metaKey) &&
+      Array.from(selectedNodeIds.value).some((id) => nodeById(id)?.type === 'section')
+  );
+  const movingIds = detachSectionMove
+    ? new Set(selectedNodeIds.value)
+    : collectSectionDescendants(board.nodes, selectedNodeIds.value);
   for (const id of movingIds) {
     const n = nodeById(id);
     if (n) {
@@ -2410,6 +2553,7 @@ function onNodePointerDown(node: BoardNode, e: PointerEvent) {
   interaction.startWorldY = world.y;
   interaction.dragOrigins = origins;
   interaction.dragMoved = false;
+  interaction.detachSectionMove = detachSectionMove;
   interaction.pendingSingleSelectId = wasInMultiSelection ? node.id : null;
   // Touch-only tap-to-edit on already-selected text/sticky/shape; desktop mouse uses double-click or Enter!
   interaction.clickedStickyId =
@@ -2531,6 +2675,7 @@ function onStagePointerMove(e: PointerEvent) {
       board.viewport.y =
         localMidY - (localMidY - board.viewport.y) * ratio + (midY - pinchState.prevMidY);
       board.viewport.zoom = nextZoom;
+      markViewportChanged();
     }
     pinchState = { prevDist: dist, prevMidX: midX, prevMidY: midY };
     return;
@@ -2552,6 +2697,7 @@ function onStagePointerMove(e: PointerEvent) {
   if (interaction.mode === 'pan') {
     board.viewport.x = interaction.startVpX + (e.clientX - interaction.startClientX);
     board.viewport.y = interaction.startVpY + (e.clientY - interaction.startClientY);
+    markViewportChanged();
     return;
   }
 
@@ -2799,8 +2945,9 @@ function onStagePointerMove(e: PointerEvent) {
 
 function onStagePointerUp(e: PointerEvent) {
   activePointers.delete(e.pointerId);
-  if (activePointers.size < 2) {
+  if (activePointers.size < 2 && pinchState) {
     pinchState = null;
+    flushSavedViewport();
   }
   clearTouchLongPress();
   if (interaction.mode === 'none') return;
@@ -2810,9 +2957,26 @@ function onStagePointerUp(e: PointerEvent) {
     // ignore
   }
 
-  if (interaction.mode === 'drag-nodes') {
+  if (interaction.mode === 'pan') {
+    flushSavedViewport();
+  } else if (interaction.mode === 'drag-nodes') {
     if (interaction.dragMoved) {
-      reparentAfterDrag(board.nodes, selectedNodeIds.value);
+      if (interaction.detachSectionMove) {
+        const nonSections: string[] = [];
+        for (const id of selectedNodeIds.value) {
+          const moved = nodeById(id);
+          if (moved?.type === 'section') {
+            reparentForSectionBounds(board.nodes, moved.id);
+          } else if (moved) {
+            nonSections.push(moved.id);
+          }
+        }
+        if (nonSections.length > 0) {
+          reparentAfterDrag(board.nodes, nonSections);
+        }
+      } else {
+        reparentAfterDrag(board.nodes, selectedNodeIds.value);
+      }
       emitBoardState();
     } else if (interaction.pendingSingleSelectId) {
       selectSingleNode(interaction.pendingSingleSelectId);
@@ -2821,6 +2985,7 @@ function onStagePointerUp(e: PointerEvent) {
       selectSingleNode(stickyId);
       focusNodeEditor(stickyId, false);
     }
+    interaction.detachSectionMove = false;
   } else if (interaction.mode === 'resize') {
     if (interaction.dragMoved) {
       if (interaction.resizeNodeId) {
@@ -2926,6 +3091,7 @@ function onWheel(e: WheelEvent) {
     board.viewport.x -= dx;
     board.viewport.y -= dy;
   }
+  markViewportChanged();
 }
 
 function zoomBy(factor: number) {
@@ -2938,6 +3104,7 @@ function zoomBy(factor: number) {
   board.viewport.x = cx - (cx - board.viewport.x) * ratio;
   board.viewport.y = cy - (cy - board.viewport.y) * ratio;
   board.viewport.zoom = nextZoom;
+  markViewportChanged({ immediate: true });
 }
 
 function resetZoom() {
@@ -2945,6 +3112,7 @@ function resetZoom() {
   const rect = stageRef.value?.getBoundingClientRect();
   if (!rect) {
     board.viewport.zoom = 1;
+    markViewportChanged({ immediate: true });
     return;
   }
   const cx = rect.width / 2;
@@ -2953,17 +3121,23 @@ function resetZoom() {
   board.viewport.x = cx - (cx - board.viewport.x) * ratio;
   board.viewport.y = cy - (cy - board.viewport.y) * ratio;
   board.viewport.zoom = 1;
+  markViewportChanged({ immediate: true });
 }
 
-function fitToView() {
+function fitToView(opts?: { userInitiated?: boolean } | Event): boolean {
   closeContextMenu();
+  const userInitiated =
+    opts && typeof opts === 'object' && 'userInitiated' in opts
+      ? opts.userInitiated !== false
+      : true;
   const rect = stageRef.value?.getBoundingClientRect();
-  if (!rect) return;
+  if (!rect || rect.width < 40 || rect.height < 40) return false;
   if (board.nodes.length === 0 && board.strokes.length === 0) {
     board.viewport.x = 0;
     board.viewport.y = 0;
     board.viewport.zoom = 1;
-    return;
+    markViewportChanged({ immediate: true, userInitiated });
+    return true;
   }
 
   let minX = Infinity;
@@ -2998,6 +3172,8 @@ function fitToView() {
   board.viewport.zoom = zoom;
   board.viewport.x = rect.width / 2 - contentCx * zoom;
   board.viewport.y = (rect.height - 40) / 2 - contentCy * zoom;
+  markViewportChanged({ immediate: true, userInitiated });
+  return true;
 }
 
 // ---- Actions: Color, Duplicate, Delete ----
@@ -3116,78 +3292,63 @@ function selectAll() {
   selectedStrokeIds.value = new Set(board.strokes.map((s) => s.id));
 }
 
-function copySelected() {
-  if (selectedNodeIds.value.size === 0) return;
-  const sel = selectedNodeIds.value;
-  const copiedNodes = board.nodes
-    .filter((n) => sel.has(n.id))
-    .map((n) => ({ ...n }));
-  if (copiedNodes.length === 0) return;
-  const copiedConnectors = board.connectors
-    .filter((c) => sel.has(c.fromId) && sel.has(c.toId))
-    .map((c) => ({ ...c }));
-  clipboard.nodes = copiedNodes;
-  clipboard.connectors = copiedConnectors;
-  clipboard.pasteCount = 0;
+function copySelected(): boolean {
+  if (totalSelectedCount.value === 0) return false;
+  const payload = buildCanvasClipboardSelection(
+    board,
+    {
+      nodeIds: selectedNodeIds.value,
+      connectorIds: selectedConnectorIds.value,
+      strokeIds: selectedStrokeIds.value,
+    },
+    props.viewportKey || ''
+  );
+  if (!payload) return false;
+  writeCanvasClipboard(payload);
+  sharedClipboard.value = payload;
+  return true;
+}
+
+function cutSelected() {
+  if (copySelected()) {
+    deleteSelected();
+  }
 }
 
 function pasteClipboard(targetWorld?: { x: number; y: number }) {
-  if (clipboard.nodes.length === 0) return;
-  let dx = 24;
-  let dy = 24;
+  const payload = readCanvasClipboard<BoardNode, BoardConnector, BoardStroke>();
+  if (!payload) return;
+  const pasteIndex = bumpCanvasClipboardPasteCount();
+  syncSharedClipboard();
 
-  if (targetWorld) {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const n of clipboard.nodes) {
-      minX = Math.min(minX, n.x);
-      minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + n.w);
-      maxY = Math.max(maxY, n.y + n.h);
-    }
-    const cx = (minX + maxX) / 2;
-    const cy = (minY + maxY) / 2;
-    dx = targetWorld.x - cx;
-    dy = targetWorld.y - cy;
-  } else {
-    clipboard.pasteCount += 1;
-    dx = 24 * clipboard.pasteCount;
-    dy = 24 * clipboard.pasteCount;
+  let viewportCenterWorld: { x: number; y: number } | null = null;
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (rect && rect.width > 0 && rect.height > 0) {
+    viewportCenterWorld = clientToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
   }
 
-  const idMap = new Map<string, string>();
-  const newSelectedNodes = new Set<string>();
-  for (const orig of clipboard.nodes) {
-    const copy: BoardNode = {
-      ...orig,
-      id: makeId(orig.type),
-      x: Math.round(orig.x + dx),
-      y: Math.round(orig.y + dy),
-    };
-    board.nodes.push(copy);
-    idMap.set(orig.id, copy.id);
-    newSelectedNodes.add(copy.id);
+  const materialized = materializeClipboardPaste(payload, {
+    targetWorld: targetWorld ?? null,
+    viewportCenterWorld,
+    targetBoardKey: props.viewportKey || '',
+    pasteIndex,
+    makeId,
+  });
+
+  if (
+    materialized.nodes.length === 0 &&
+    materialized.connectors.length === 0 &&
+    materialized.strokes.length === 0
+  ) {
+    return;
   }
 
-  const newConns: BoardConnector[] = [];
-  for (const c of clipboard.connectors) {
-    const nf = idMap.get(c.fromId);
-    const nt = idMap.get(c.toId);
-    if (nf && nt) {
-      newConns.push({
-        ...c,
-        id: makeId('conn'),
-        fromId: nf,
-        toId: nt,
-      });
-    }
-  }
-  board.connectors.push(...newConns);
-  selectedNodeIds.value = newSelectedNodes;
-  selectedConnectorIds.value = new Set(newConns.map((c) => c.id));
-  selectedStrokeIds.value = new Set();
+  board.nodes.push(...materialized.nodes);
+  board.connectors.push(...materialized.connectors);
+  board.strokes.push(...materialized.strokes);
+  selectedNodeIds.value = new Set(materialized.nodes.map((n) => n.id));
+  selectedConnectorIds.value = new Set(materialized.connectors.map((c) => c.id));
+  selectedStrokeIds.value = new Set(materialized.strokes.map((s) => s.id));
   emitBoardState();
 }
 
@@ -3879,17 +4040,33 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
 
-  if (isMod && e.key.toLowerCase() === 'c' && selectedNodeIds.value.size > 0) {
-    e.preventDefault();
-    copySelected();
-    return;
+  if (isMod && e.key.toLowerCase() === 'c' && totalSelectedCount.value > 0) {
+    const domSel = typeof window !== 'undefined' ? window.getSelection()?.toString()?.trim() : '';
+    if (!domSel) {
+      e.preventDefault();
+      copySelected();
+      return;
+    }
   }
 
-  if (isMod && e.key.toLowerCase() === 'v' && hasClipboard.value) {
-    e.preventDefault();
-    closeContextMenu();
-    pasteClipboard();
-    return;
+  if (isMod && e.key.toLowerCase() === 'x' && totalSelectedCount.value > 0) {
+    const domSel = typeof window !== 'undefined' ? window.getSelection()?.toString()?.trim() : '';
+    if (!domSel) {
+      e.preventDefault();
+      closeContextMenu();
+      cutSelected();
+      return;
+    }
+  }
+
+  if (isMod && e.key.toLowerCase() === 'v') {
+    syncSharedClipboard();
+    if (hasClipboard.value) {
+      e.preventDefault();
+      closeContextMenu();
+      pasteClipboard();
+      return;
+    }
   }
 
   if (isMod && e.key.toLowerCase() === 'a') {
@@ -4003,6 +4180,7 @@ function onWindowBlur() {
   externalDrop.depth = 0;
   stageActive.value = false;
   spacePressed.value = false;
+  interaction.detachSectionMove = false;
   activePointers.clear();
   pinchState = null;
   clearTouchLongPress();
@@ -4030,12 +4208,17 @@ onMounted(() => {
   window.addEventListener('focusin', onWindowFocusIn, true);
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('resize', onWindowResize);
-  if (board.nodes.length > 0 && board.viewport.x === 0 && board.viewport.y === 0) {
-    void nextTick(() => fitToView());
+  window.addEventListener('beforeunload', flushSavedViewport);
+  window.addEventListener('pagehide', flushSavedViewport);
+  window.addEventListener(CANVAS_CLIPBOARD_CHANGED_EVENT, syncSharedClipboard);
+  window.addEventListener('storage', onClipboardStorageEvent);
+  if (pendingInitialAutoFit) {
+    scheduleInitialAutoFit();
   }
 });
 
 onUnmounted(() => {
+  flushSavedViewport();
   cancelDockDrag();
   cancelConnectorDrag();
   clearTouchLongPress();
@@ -4060,6 +4243,10 @@ onUnmounted(() => {
   window.removeEventListener('focusin', onWindowFocusIn, true);
   window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('resize', onWindowResize);
+  window.removeEventListener('beforeunload', flushSavedViewport);
+  window.removeEventListener('pagehide', flushSavedViewport);
+  window.removeEventListener(CANVAS_CLIPBOARD_CHANGED_EVENT, syncSharedClipboard);
+  window.removeEventListener('storage', onClipboardStorageEvent);
 });
 
 const stageCursorClass = computed(() => {
@@ -4122,9 +4309,73 @@ async function handleExportPng(): Promise<BoardPngExportResult | null> {
   }
 }
 
+async function handleExportSelectedPdf(): Promise<BoardPdfExportResult | null> {
+  if (exportingPdf.value || totalSelectedCount.value === 0) return null;
+  exportingPdf.value = true;
+  try {
+    const selection = {
+      nodeIds: selectedNodeIds.value,
+      connectorIds: selectedConnectorIds.value,
+      strokeIds: selectedStrokeIds.value,
+    };
+    const selectedBoard = filterBoardToSelection(board, selection);
+    const title = resolveSelectionExportTitle(props.boardTitle, board, selection);
+    const result = await exportBoardToPdf(selectedBoard, {
+      title,
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
+      boardStageEl: stageRef.value,
+    });
+    if (result.saved && !result.cancelled) {
+      emit('exported-pdf', result);
+    }
+    return result;
+  } finally {
+    exportingPdf.value = false;
+  }
+}
+
+async function handleExportSelectedPng(): Promise<BoardPngExportResult | null> {
+  if (exportingPng.value || totalSelectedCount.value === 0) return null;
+  exportingPng.value = true;
+  try {
+    const selection = {
+      nodeIds: selectedNodeIds.value,
+      connectorIds: selectedConnectorIds.value,
+      strokeIds: selectedStrokeIds.value,
+    };
+    const selectedBoard = filterBoardToSelection(board, selection);
+    const title = resolveSelectionExportTitle(props.boardTitle, board, selection);
+    const result = await exportBoardToPng(selectedBoard, {
+      title,
+      theme: settings.resolvedExportThemeMode,
+      preset: settings.exportThemePreset,
+      pixelRatio: 2,
+      boardStageEl: stageRef.value,
+    });
+    if (result.saved && !result.cancelled) {
+      emit('exported-png', result);
+    }
+    return result;
+  } finally {
+    exportingPng.value = false;
+  }
+}
+
+watch(
+  totalSelectedCount,
+  (count) => {
+    emit('selection-change', count);
+  },
+  { immediate: true }
+);
+
 defineExpose({
   exportToPdf: handleExportPdf,
   exportToPng: handleExportPng,
+  exportSelectedToPdf: handleExportSelectedPdf,
+  exportSelectedToPng: handleExportSelectedPng,
+  selectionCount: totalSelectedCount,
 });
 
 const uid = Math.random().toString(36).slice(2, 7);
@@ -4206,7 +4457,10 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
           <template v-else>
             <span>{{ sec.text || 'Section' }}</span>
-            <span v-if="sectionChildCount(sec.id) > 0" class="section-pill-count mono">
+            <span
+              v-if="selectedNodeIds.has(sec.id) && sectionChildCount(sec.id) > 0"
+              class="section-pill-count mono"
+            >
               {{ sectionChildCount(sec.id) }}
             </span>
           </template>
@@ -4230,7 +4484,7 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
         </template>
 
-        <!-- Resize Handles when single selected -->
+        <!-- Edge & Corner Resize Handles when single selected -->
         <template
           v-if="
             selectedNodeIds.size === 1 &&
@@ -4239,6 +4493,15 @@ const uid = Math.random().toString(36).slice(2, 7);
             editingNodeId !== sec.id
           "
         >
+          <span
+            v-for="edge in (['n', 'e', 's', 'w'] as const)"
+            :key="`edge-${edge}`"
+            class="resize-edge"
+            :class="`resize-edge--${edge}`"
+            :data-resize-edge="edge"
+            @pointerdown="onResizePointerDown(sec, edge, $event)"
+            @dblclick.stop
+          />
           <span
             v-for="h in (['nw', 'ne', 'sw', 'se'] as const)"
             :key="h"
@@ -4704,7 +4967,7 @@ const uid = Math.random().toString(36).slice(2, 7);
           />
         </template>
 
-        <!-- Selection Resize Handles -->
+        <!-- Selection Edge & Corner Resize Handles -->
         <template
           v-if="
             selectedNodeIds.size === 1 &&
@@ -4713,6 +4976,15 @@ const uid = Math.random().toString(36).slice(2, 7);
             editingNodeId !== node.id
           "
         >
+          <span
+            v-for="edge in (['n', 'e', 's', 'w'] as const)"
+            :key="`edge-${edge}`"
+            class="resize-edge"
+            :class="`resize-edge--${edge}`"
+            :data-resize-edge="edge"
+            @pointerdown="onResizePointerDown(node, edge, $event)"
+            @dblclick.stop
+          />
           <span
             v-for="h in (['nw', 'ne', 'sw', 'se'] as const)"
             :key="h"
@@ -5202,6 +5474,50 @@ const uid = Math.random().toString(36).slice(2, 7);
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
             <path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.2a1 1 0 0 0 1 .9h2.8a1 1 0 0 0 1-.9L11 4.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
+        </button>
+
+        <span class="sel-divider" />
+
+        <button
+          type="button"
+          class="sel-secondary-btn"
+          data-testid="selection-export-pdf-btn"
+          :disabled="exportingPdf"
+          title="Export highlighted selection as PDF"
+          @click="void handleExportSelectedPdf()"
+        >
+          <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+            <path
+              d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+              stroke="currentColor"
+              stroke-width="1.3"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>PDF</span>
+        </button>
+
+        <button
+          type="button"
+          class="sel-secondary-btn"
+          data-testid="selection-export-png-btn"
+          :disabled="exportingPng"
+          title="Export highlighted selection as PNG (2x)"
+          @click="void handleExportSelectedPng()"
+        >
+          <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true">
+            <rect x="2.2" y="2.6" width="11.6" height="10.8" rx="1.6" stroke="currentColor" stroke-width="1.35" />
+            <circle cx="5.7" cy="6" r="1.15" stroke="currentColor" stroke-width="1.2" />
+            <path d="M3.2 11.8 6.4 8.7l2.2 2.1 2-2.2 2.2 3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>PNG</span>
         </button>
 
         <span class="sel-divider" />
@@ -5791,6 +6107,21 @@ const uid = Math.random().toString(36).slice(2, 7);
             type="button"
             role="menuitem"
             class="ctx-item"
+            @click="runCtxAction(cutSelected)"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="4.5" cy="11.5" r="2" stroke="currentColor" stroke-width="1.3" />
+              <circle cx="11.5" cy="11.5" r="2" stroke="currentColor" stroke-width="1.3" />
+              <path d="M5.9 10L11 3M10.1 10L5 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+            <span class="ctx-label">Cut</span>
+            <span class="ctx-kbd mono">⌘X</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
             :disabled="!hasClipboard"
             @click="runCtxAction(() => pasteClipboard())"
           >
@@ -5873,6 +6204,50 @@ const uid = Math.random().toString(36).slice(2, 7);
               <span class="ctx-label">Start connector from here</span>
             </button>
           </template>
+
+          <div class="ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            data-testid="board-ctx-export-selected-pdf"
+            :disabled="exportingPdf"
+            @click="runCtxAction(() => void handleExportSelectedPdf())"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M4 2.2h5.2L12.5 5.5v8.3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"
+                stroke="currentColor"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+              />
+              <path
+                d="M9 2.4V5.7h3.3M8 7.5v4.3m0 0-1.7-1.7M8 11.8l1.7-1.7"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="ctx-label">Export selected as PDF</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            data-testid="board-ctx-export-selected-png"
+            :disabled="exportingPng"
+            @click="runCtxAction(() => void handleExportSelectedPng())"
+          >
+            <svg class="ctx-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2.2" y="2.6" width="11.6" height="10.8" rx="1.6" stroke="currentColor" stroke-width="1.35" />
+              <circle cx="5.7" cy="6" r="1.15" stroke="currentColor" stroke-width="1.2" />
+              <path d="M3.2 11.8 6.4 8.7l2.2 2.1 2-2.2 2.2 3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="ctx-label">Export selected as PNG</span>
+          </button>
 
           <div class="ctx-sep" role="separator" />
 
@@ -6462,6 +6837,7 @@ const uid = Math.random().toString(36).slice(2, 7);
   position: absolute;
   top: -13px;
   left: 14px;
+  z-index: 16;
   padding: 2px 10px;
   border-radius: 999px;
   color: #0b0f17;
@@ -6828,6 +7204,86 @@ const uid = Math.random().toString(36).slice(2, 7);
   outline: none;
   width: 96px;
   text-align: center;
+}
+
+/* Full-Length Edge Resize Strips (single-axis scale) */
+.resize-edge {
+  position: absolute;
+  z-index: 13;
+  background: transparent;
+}
+
+.resize-edge::after {
+  content: '';
+  position: absolute;
+  border-radius: 999px;
+  background: var(--ae-accent-primary);
+  opacity: 0;
+  transition: opacity 110ms ease;
+}
+
+.resize-edge:hover::after {
+  opacity: 0.72;
+}
+
+.resize-edge--n {
+  top: -5px;
+  left: 8px;
+  right: 8px;
+  height: 10px;
+  cursor: ns-resize;
+}
+
+.resize-edge--n::after {
+  left: 0;
+  right: 0;
+  top: 4px;
+  height: 2px;
+}
+
+.resize-edge--s {
+  bottom: -5px;
+  left: 8px;
+  right: 8px;
+  height: 10px;
+  cursor: ns-resize;
+}
+
+.resize-edge--s::after {
+  left: 0;
+  right: 0;
+  bottom: 4px;
+  height: 2px;
+}
+
+.resize-edge--w {
+  left: -5px;
+  top: 8px;
+  bottom: 8px;
+  width: 10px;
+  cursor: ew-resize;
+}
+
+.resize-edge--w::after {
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 2px;
+}
+
+.resize-edge--e {
+  right: -5px;
+  top: 8px;
+  bottom: 8px;
+  width: 10px;
+  cursor: ew-resize;
+}
+
+.resize-edge--e::after {
+  top: 0;
+  bottom: 0;
+  right: 4px;
+  width: 2px;
 }
 
 /* Corner Resize Handles */

@@ -4,7 +4,7 @@
 //! live notifications to active SSE subscribers, enabling subway-proof offline sync.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use metrodeck_protocol::{
@@ -17,7 +17,7 @@ use metrodeck_protocol::{
     ToolDefinition, UpdateTaskRequest, UpsertEntityRequest, UsageRecord,
 };
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -51,10 +51,18 @@ pub type StoreResult<T> = Result<T, StoreError>;
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Dedicated read-only SQLite WAL connection for file-backed stores so concurrent HTTP reads
+    /// (`/api/v1/agents`, `/transcript`, SSE catch-up, settings) never block behind SQLite write
+    /// transactions or WAL checkpoints. Falls back to `conn` for `:memory:` test stores.
+    read_conn: Option<Arc<Mutex<Connection>>>,
     event_tx: broadcast::Sender<ServerEvent>,
     /// Monotonic cached `MAX(seq)` updated on every `append_event` so `/healthz` and lightweight
     /// cursor checks never stall behind the SQLite write mutex during WAL checkpoints or disk I/O.
     latest_seq_cache: Arc<AtomicI64>,
+    /// Monotonic generation bumped on every `system_settings` write so hot-path caches
+    /// (such as OIDC audience resolution in `/health` and `daemon_auth_middleware`) stay exact
+    /// with zero SQLite locking or disk I/O.
+    system_settings_version: Arc<AtomicU64>,
 }
 
 impl Store {
@@ -140,11 +148,22 @@ impl Store {
         let initial_seq: i64 = conn
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
             .unwrap_or(0);
+        let read_conn = db_path.and_then(|p| {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let rc = Connection::open_with_flags(p, flags).ok()?;
+            let _ = rc.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA busy_timeout = 5000;",
+            );
+            Some(Arc::new(Mutex::new(rc)))
+        });
         let (event_tx, _) = broadcast::channel(2048);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            read_conn,
             event_tx,
             latest_seq_cache: Arc::new(AtomicI64::new(initial_seq)),
+            system_settings_version: Arc::new(AtomicU64::new(1)),
         })
     }
 
@@ -161,6 +180,18 @@ impl Store {
 
     fn lock(&self) -> StoreResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| StoreError::LockPoisoned)
+    }
+
+    fn read_lock(&self) -> StoreResult<std::sync::MutexGuard<'_, Connection>> {
+        match &self.read_conn {
+            Some(rc) => rc.lock().map_err(|_| StoreError::LockPoisoned),
+            None => self.lock(),
+        }
+    }
+
+    /// Lock-free monotonic generation counter incremented whenever `system_settings` changes.
+    pub fn system_settings_version(&self) -> u64 {
+        self.system_settings_version.load(Ordering::Acquire)
     }
 
     // -------------------------------------------------------------------------
@@ -218,7 +249,7 @@ impl Store {
         limit: usize,
     ) -> StoreResult<(Vec<ServerEvent>, i64, bool)> {
         let capped = limit.clamp(1, 1000) as i64;
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
 
         let latest_seq: i64 = conn
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
@@ -296,7 +327,7 @@ impl Store {
         limit: usize,
     ) -> StoreResult<Vec<ServerEvent>> {
         let capped = limit.clamp(1, 2000) as i64;
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT seq, event_id, event_type, entity_id, project_id, payload_json, created_at
              FROM events
@@ -336,9 +367,75 @@ impl Store {
         Ok(events)
     }
 
+    /// Fetch the most recent `limit` events targeting `entity_id` restricted to `event_types`
+    /// (returned in ascending `seq` order). Filtering by `event_type` in SQL prevents high-volume
+    /// events (such as `agent.transcript_updated`) from pushing older lifecycle/prompt events out
+    /// of the `LIMIT` window.
+    pub fn list_events_for_entity_by_types(
+        &self,
+        entity_id: &str,
+        event_types: &[&str],
+        limit: usize,
+    ) -> StoreResult<Vec<ServerEvent>> {
+        if event_types.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = limit.clamp(1, 2000) as i64;
+        let placeholders = (0..event_types.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let limit_param = event_types.len() + 2;
+        let sql = format!(
+            "SELECT seq, event_id, event_type, entity_id, project_id, payload_json, created_at
+             FROM events
+             WHERE entity_id = ?1 AND event_type IN ({placeholders})
+             ORDER BY seq DESC
+             LIMIT ?{limit_param}"
+        );
+        let conn = self.read_lock()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(event_types.len() + 2);
+        bound.push(&entity_id);
+        for et in event_types {
+            bound.push(et);
+        }
+        bound.push(&capped);
+        let rows = stmt.query_map(bound.as_slice(), |row| {
+            let payload_str: String = row.get(5)?;
+            let created_str: String = row.get(6)?;
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                payload_str,
+                created_str,
+            ))
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (seq, event_id, event_type, eid, project_id, payload_str, created_str) = row?;
+            let payload = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+            let created_at = parse_dt(&created_str);
+            events.push(ServerEvent {
+                seq,
+                event_id,
+                event_type,
+                entity_id: eid,
+                project_id,
+                payload,
+                created_at,
+            });
+        }
+        events.reverse();
+        Ok(events)
+    }
+
     /// Durable per-agent prompt queue persistence (survives daemon restarts & reconnects).
     pub fn list_agent_prompt_queue(&self, agent_id: &str) -> StoreResult<Vec<Value>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT payload_json FROM agent_prompt_queue
              WHERE agent_id = ?1
@@ -423,7 +520,7 @@ impl Store {
         &self,
         agent_id: &str,
     ) -> StoreResult<Vec<(String, String, String, Option<i64>)>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT command_id, prompt_norm, delivered_at, event_seq FROM agent_prompt_receipts
              WHERE agent_id = ?1 ORDER BY delivered_at ASC, rowid ASC",
@@ -1168,7 +1265,7 @@ impl Store {
     }
 
     pub fn get_project(&self, id: &str) -> StoreResult<Project> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let row = conn
             .query_row(
                 "SELECT id, name, description, category, status, workspace_seed, default_host_id, allowed_capabilities_json, resources_json, metadata_json, created_at, updated_at, default_infra_id, infra_bindings_json
@@ -1181,7 +1278,7 @@ impl Store {
     }
 
     pub fn list_projects(&self) -> StoreResult<Vec<Project>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, description, category, status, workspace_seed, default_host_id, allowed_capabilities_json, resources_json, metadata_json, created_at, updated_at, default_infra_id, infra_bindings_json
              FROM projects ORDER BY updated_at DESC",
@@ -1280,7 +1377,7 @@ impl Store {
     }
 
     pub fn get_managed_infra(&self, id: &str) -> StoreResult<ManagedInfraSpec> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM managed_infras WHERE id = ?1",
@@ -1295,7 +1392,7 @@ impl Store {
     }
 
     pub fn list_managed_infras(&self) -> StoreResult<Vec<ManagedInfraSpec>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT payload_json FROM managed_infras ORDER BY updated_at DESC",
         )?;
@@ -1379,7 +1476,7 @@ impl Store {
     }
 
     pub fn get_system_setting<T: serde::de::DeserializeOwned>(&self, key: &str) -> StoreResult<Option<T>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let raw: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM system_settings WHERE key = ?1",
@@ -1401,6 +1498,7 @@ impl Store {
              ON CONFLICT(key) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
             params![key, serde_json::to_string(value)?, Utc::now().to_rfc3339()],
         )?;
+        self.system_settings_version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -2078,7 +2176,7 @@ impl Store {
     }
 
     pub fn list_infra_snapshots(&self) -> StoreResult<Vec<InfraSnapshot>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT payload_json FROM infra_snapshots ORDER BY observed_at DESC",
         )?;
@@ -2183,7 +2281,7 @@ impl Store {
     }
 
     pub fn get_agent_session(&self, entity_id: &str) -> StoreResult<AgentSessionSpec> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let json: Option<String> = conn
             .query_row(
                 "SELECT payload_json FROM agent_sessions WHERE entity_id = ?1",
@@ -2198,7 +2296,7 @@ impl Store {
     }
 
     pub fn list_agent_sessions(&self) -> StoreResult<Vec<AgentSessionSpec>> {
-        let conn = self.lock()?;
+        let conn = self.read_lock()?;
         let mut stmt = conn.prepare(
             "SELECT payload_json FROM agent_sessions ORDER BY updated_at DESC",
         )?;
@@ -4716,5 +4814,129 @@ mod tests {
         assert_eq!(store.list_subagent_pool_members(Some("prj_1")).unwrap().len(), 1);
         assert!(store.delete_subagent_pool_member("pool-test").unwrap());
         assert!(store.delete_agent_capsule("cap_store_test_1").unwrap());
+    }
+
+    #[test]
+    fn wal_read_connection_never_blocks_behind_held_write_mutex_and_tracks_settings_version() {
+        let dir = std::env::temp_dir().join(format!("mdt-store-wal-read-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("wal.db");
+        let store = Store::open(&db_path).unwrap();
+
+        let v0 = store.system_settings_version();
+        store
+            .set_system_setting("probe_key", &serde_json::json!({ "ok": true }))
+            .unwrap();
+        let v1 = store.system_settings_version();
+        assert!(v1 > v0, "set_system_setting must advance system_settings_version");
+
+        store
+            .append_event("test.ping", Some("e1".into()), None, serde_json::json!({}))
+            .unwrap();
+
+        // Hold the primary write mutex on this thread and verify read_conn queries complete
+        // concurrently without deadlocking or waiting on the write lock.
+        let store_reader = store.clone();
+        store
+            .with_connection_lock_for_test(|| {
+                let handle = std::thread::spawn(move || {
+                    let setting: Option<serde_json::Value> =
+                        store_reader.get_system_setting("probe_key").unwrap();
+                    assert_eq!(setting.unwrap()["ok"], serde_json::json!(true));
+                    let (evs, latest, _) = store_reader.list_events_after(0, 10).unwrap();
+                    assert_eq!(evs.len(), 1);
+                    assert!(latest >= 1);
+                    let ent_evs = store_reader.list_events_for_entity("e1", 10).unwrap();
+                    assert_eq!(ent_evs.len(), 1);
+                });
+                handle.join().expect("read_conn must not block on write mutex");
+            })
+            .unwrap();
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_events_for_entity_by_types_survives_noisy_transcript_updates() {
+        let store = Store::open_in_memory().unwrap();
+
+        let prompted = store
+            .append_event(
+                "agent.prompted",
+                Some("agt-noisy".into()),
+                None,
+                serde_json::json!({ "prompt": "ship it" }),
+            )
+            .unwrap();
+        let retracted = store
+            .append_event(
+                "agent.prompt_retracted",
+                Some("agt-noisy".into()),
+                None,
+                serde_json::json!({ "retracted_seq": prompted.seq }),
+            )
+            .unwrap();
+        let other_entity = store
+            .append_event(
+                "agent.prompted",
+                Some("agt-other".into()),
+                None,
+                serde_json::json!({ "prompt": "different agent" }),
+            )
+            .unwrap();
+
+        for i in 0..650 {
+            store
+                .append_event(
+                    "agent.transcript_updated",
+                    Some("agt-noisy".into()),
+                    None,
+                    serde_json::json!({ "tick": i }),
+                )
+                .unwrap();
+        }
+
+        let status = store
+            .append_event(
+                "agent.status_changed",
+                Some("agt-noisy".into()),
+                None,
+                serde_json::json!({ "status": "idle" }),
+            )
+            .unwrap();
+
+        // Unfiltered query capped at 500 loses the early prompted/retracted events behind noise.
+        let unfiltered = store.list_events_for_entity("agt-noisy", 500).unwrap();
+        assert!(!unfiltered.iter().any(|e| e.seq == prompted.seq));
+
+        // Filtered query retains all matching lifecycle events in strictly ascending seq order.
+        let filtered = store
+            .list_events_for_entity_by_types(
+                "agt-noisy",
+                &[
+                    "agent.prompted",
+                    "agent.prompt_retracted",
+                    "agent.status_changed",
+                ],
+                500,
+            )
+            .unwrap();
+        let seqs: Vec<i64> = filtered.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![prompted.seq, retracted.seq, status.seq]);
+        assert!(!seqs.contains(&other_entity.seq));
+        assert_eq!(filtered[0].event_type, "agent.prompted");
+        assert_eq!(filtered[1].event_type, "agent.prompt_retracted");
+        assert_eq!(filtered[2].event_type, "agent.status_changed");
+
+        // Edge cases: empty filter list or zero limit return empty without error.
+        assert!(store
+            .list_events_for_entity_by_types("agt-noisy", &[], 100)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .list_events_for_entity_by_types("agt-noisy", &["agent.prompted"], 0)
+            .unwrap()
+            .is_empty());
     }
 }

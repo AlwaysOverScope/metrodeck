@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 
 import {
+  createCollabDraftClearQueue,
   effectiveDraftTextForFlush,
   resolveInitialSelectedSessionKey,
   shouldFlushDraftValue,
@@ -227,4 +230,57 @@ test('effectiveDraftTextForFlush protects stashed draft while recalling a queued
     }),
     'typing normally'
   );
+});
+
+test('createCollabDraftClearQueue flushes offline clears on reconnect and blocks stale snapshot resurrection', () => {
+  const q = createCollabDraftClearQueue();
+  const payload = {
+    roomId: 'draft:proj1:specflow:ag-1',
+    projectId: 'proj1',
+    sessionKey: 'specflow:ag-1',
+    version: 3,
+  };
+
+  // Clear happens while collab WS is offline
+  q.recordOfflineClear(payload);
+  assert.equal(q.pendingDraftClears.has('specflow:ag-1'), true);
+  // Any incoming remote draft/snapshot before flush is ignored
+  assert.equal(q.shouldIgnoreIncomingDraft('specflow:ag-1', true), true);
+  assert.equal(q.shouldIgnoreIncomingDraft('specflow:ag-1', false), true);
+
+  // Collab reconnects -> flush publishDraftClear BEFORE applying snapshots
+  const published: typeof payload[] = [];
+  q.flushOnReconnect((p) => published.push(p));
+  assert.deepEqual(published, [payload]);
+  assert.equal(q.pendingDraftClears.size, 0);
+
+  // Stale room_snapshot arriving right after reconnect is STILL ignored so sent text never resurrects
+  assert.equal(q.shouldIgnoreIncomingDraft('specflow:ag-1', true), true);
+  // A genuinely new live remote edit after reconnect lifts the guard and is allowed
+  assert.equal(q.shouldIgnoreIncomingDraft('specflow:ag-1', false), false);
+  assert.equal(q.shouldIgnoreIncomingDraft('specflow:ag-1', true), false);
+
+  // If the user types a brand-new local draft before reconnect, the offline clear is cancelled
+  q.recordOfflineClear(payload);
+  q.markLocalDraftEdited('specflow:ag-1');
+  const publishedAfterEdit: typeof payload[] = [];
+  q.flushOnReconnect((p) => publishedAfterEdit.push(p));
+  assert.deepEqual(publishedAfterEdit, []);
+  assert.equal(q.shouldIgnoreIncomingDraft('specflow:ag-1', true), false);
+});
+
+test('useChatDraft cancels collabTimer in clear() and flushes offline pendingDraftClears on reconnect', () => {
+  const src = fs.readFileSync(
+    path.resolve(import.meta.dirname, '../src/composables/useChatDraft.ts'),
+    'utf8'
+  );
+  // Verify clear() cancels the pending 80ms collabTimer immediately
+  const clearBody = src.slice(src.indexOf('function clear()'), src.indexOf('function readSync('));
+  assert.match(clearBody, /if\s*\(\s*collabTimer\s*\)\s*\{\s*clearTimeout\(collabTimer\);\s*collabTimer\s*=\s*null;\s*\}/);
+  assert.match(clearBody, /recordOfflineClear/);
+  // Verify reconnect watcher flushes pending clears before stale snapshots apply
+  assert.match(src, /pendingDraftClears/);
+  assert.match(src, /collab\.connectionState/);
+  assert.match(src, /flushPendingDraftClears\(\)/);
+  assert.match(src, /shouldIgnoreIncomingDraft/);
 });

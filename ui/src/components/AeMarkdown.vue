@@ -17,6 +17,7 @@ import {
   getFileOpenEditorMeta,
   resolveRemoteSshTargetForServer,
 } from '@/utils/editorLinks';
+import { splitAutolinkUrl } from '@/utils/markdownLink';
 import { splitMarkdownWithMermaidSegments } from '@/utils/mermaidRenderer';
 
 const props = defineProps<{
@@ -257,30 +258,10 @@ function renderInline(line: string): string {
     }
   );
 
-  // Autolink bare http(s):// URLs while trimming trailing punctuation & excluding NUL sentinels
+  // Autolink bare http(s):// URLs while trimming trailing punctuation, markdown emphasis delimiters,
+  // and HTML entities & excluding NUL sentinels
   out = out.replace(/https?:\/\/[^\s<>"'`)\]\u0000]+/g, (rawMatch) => {
-    let url = rawMatch;
-    let trailing = '';
-    while (url.length > 0) {
-      const entityMatch = url.match(/(&quot;|&lt;|&gt;)$/);
-      if (entityMatch) {
-        trailing = entityMatch[1] + trailing;
-        url = url.slice(0, -entityMatch[1].length);
-        continue;
-      }
-      const lastCh = url[url.length - 1];
-      if (/[.,;:!?)]/.test(lastCh)) {
-        if (lastCh === ')') {
-          const opens = (url.match(/\(/g) || []).length;
-          const closes = (url.match(/\)/g) || []).length;
-          if (opens >= closes) break;
-        }
-        trailing = lastCh + trailing;
-        url = url.slice(0, -1);
-        continue;
-      }
-      break;
-    }
+    const { url, trailing } = splitAutolinkUrl(rawMatch);
     if (!/^https?:\/\/\S/i.test(url)) return rawMatch;
     const idx =
       protectedLinks.push(

@@ -137,27 +137,9 @@ pub async fn execute_idempotent_command(state: &AppState, cmd: ClientCommand) ->
             .map(|(s, seq)| (serde_json::to_value(s).unwrap_or(Value::Null), Some(seq))),
 
         CommandAction::PromptAgent { agent_id, request } => {
-            // Remember which command carried this text before handing the request over. The
-            // client holds an optimistic copy of the prompt until a durable one appears, and this
-            // receipt is what lets the transcript tell it which message is its own — rather than
-            // leaving it to match on prompt text inside a sliding window, which is how a sent
-            // message ended up rendered twice, or reported as never acknowledged.
-            let prompt_for_receipt = request.prompt.clone();
-            let res =
-                prompt_agent_with_command_id(state, &agent_id, request, Some(command_id.clone()))
-                    .await;
-            if let Ok((_, event_seq)) = &res {
-                // The seq is the `agent.prompted` event this prompt produced, which is what lets
-                // the transcript overlay tell "already echoed" from "still pending" by identity.
-                crate::transcript::record_prompt_receipt(
-                    &state.store,
-                    &agent_id,
-                    &command_id,
-                    &prompt_for_receipt,
-                    Some(*event_seq),
-                );
-            }
-            res.map(|(v, seq)| (v, Some(seq)))
+            prompt_agent_with_command_id(state, &agent_id, request, Some(command_id))
+                .await
+                .map(|(v, seq)| (v, Some(seq)))
         }
 
         CommandAction::DecideApproval {
@@ -1194,10 +1176,42 @@ fn current_prompt_queue_store() -> Option<metrodeck_store::Store> {
         .clone()
 }
 
+fn maybe_record_prompt_receipt(
+    state: &AppState,
+    agent_id: &str,
+    command_id: Option<&str>,
+    prompt: &str,
+    event_seq: Option<i64>,
+) {
+    if let Some(cid) = command_id.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::transcript::record_prompt_receipt(&state.store, agent_id, cid, prompt, event_seq);
+    }
+}
+
+fn emit_prompt_retracted(
+    state: &AppState,
+    agent_id: &str,
+    project_id: Option<String>,
+    retracted_seq: Option<i64>,
+) {
+    let Some(seq) = retracted_seq.filter(|&s| s > 0) else {
+        return;
+    };
+    let _ = state.store.append_event(
+        "agent.prompt_retracted",
+        Some(agent_id.to_string()),
+        project_id,
+        json!({
+            "agent_id": agent_id,
+            "retracted_seq": seq,
+        }),
+    );
+}
+
 fn hydrate_agent_queue_from_store_if_missing(store: &metrodeck_store::Store, agent_id: &str) {
     let needs_hydrate = {
         let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(agent_id).map(|v| v.is_empty()).unwrap_or(true)
+        !guard.contains_key(agent_id)
     };
     if !needs_hydrate {
         return;
@@ -1207,13 +1221,8 @@ fn hydrate_agent_queue_from_store_if_missing(store: &metrodeck_store::Store, age
             .into_iter()
             .filter_map(|v| serde_json::from_value::<QueuedPromptItem>(v).ok())
             .collect();
-        if !items.is_empty() {
-            let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.entry(agent_id.to_string()).or_default();
-            if entry.is_empty() {
-                *entry = items;
-            }
-        }
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(agent_id.to_string()).or_insert(items);
     }
 }
 
@@ -1270,9 +1279,7 @@ pub fn list_queued_prompts(agent_id: &str) -> Vec<QueuedPromptItem> {
     {
         let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(items) = guard.get(agent_id) {
-            if !items.is_empty() {
-                return items.clone();
-            }
+            return items.clone();
         }
     }
     if let Some(store) = current_prompt_queue_store() {
@@ -1286,7 +1293,7 @@ pub fn list_queued_prompts(agent_id: &str) -> Vec<QueuedPromptItem> {
 pub fn clear_prompt_queue(agent_id: &str) {
     {
         let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(agent_id);
+        guard.insert(agent_id.to_string(), Vec::new());
     }
     if let Some(store) = current_prompt_queue_store() {
         let _ = store.clear_agent_prompt_queue(agent_id);
@@ -1387,9 +1394,6 @@ fn remove_matching_recent_queued_prompt(
         })?;
         let removed = list.remove(pos);
         let remaining = list.clone();
-        if remaining.is_empty() {
-            guard.remove(agent_id);
-        }
         (removed.id, remaining)
     };
     let _ = state.store.delete_agent_prompt_queue_item(&removed_id);
@@ -1474,22 +1478,45 @@ fn push_queued_prompt_with_command_id(
 /// Re-insert a prompt at the FRONT (position 0) of an agent's queue so a prompt deferred because
 /// AGY's executor was still finishing the previous input keeps strict FIFO ordering ahead of any
 /// later queued follow-ups. Persists updated queue positions to SQLite.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn push_front_queued_prompt(
     state: &AppState,
     agent_id: &str,
     prompt: String,
     source: String,
 ) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
+    push_front_queued_prompt_with_command_id(state, agent_id, prompt, source, None)
+}
+
+pub(crate) fn push_front_queued_prompt_with_command_id(
+    state: &AppState,
+    agent_id: &str,
+    prompt: String,
+    source: String,
+    command_id: Option<String>,
+) -> (QueuedPromptItem, Vec<QueuedPromptItem>) {
     bind_prompt_queue_store(&state.store);
     hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
     let norm = normalize_prompt_for_dedup(&prompt);
+    let clean_cmd_id = command_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let now = Utc::now();
     {
-        let guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(list) = guard.get(agent_id) {
-            if let Some(first) = list.first() {
-                if !norm.is_empty() && normalize_prompt_for_dedup(&first.prompt) == norm {
-                    return (first.clone(), list.clone());
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = guard.get_mut(agent_id) {
+            if let Some(first) = list.first_mut() {
+                let same_cmd = clean_cmd_id.is_some() && first.command_id == clean_cmd_id;
+                let same_text = !norm.is_empty() && normalize_prompt_for_dedup(&first.prompt) == norm;
+                if same_cmd || same_text {
+                    if first.command_id.is_none() && clean_cmd_id.is_some() {
+                        first.command_id = clean_cmd_id;
+                    }
+                    let first_clone = first.clone();
+                    let snapshot = list.clone();
+                    drop(guard);
+                    persist_queue_positions_to_store(&state.store, agent_id, &snapshot);
+                    return (first_clone, snapshot);
                 }
             }
         }
@@ -1500,7 +1527,7 @@ pub(crate) fn push_front_queued_prompt(
         prompt,
         source,
         waiting_for_infra: None,
-        command_id: None,
+        command_id: clean_cmd_id,
         created_at: now,
     };
     let snapshot = {
@@ -1528,6 +1555,71 @@ fn agent_prompt_dispatch_lock(agent_id: &str) -> std::sync::Arc<tokio::sync::Mut
         .clone()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeerPromptForwardError {
+    /// Peer unreachable, timed out, or returned 5xx/408/429 — safe to hold in `waiting_for_infra`.
+    Transient(String),
+    /// Peer explicitly rejected the prompt (`CommandAck { ok: false }` or permanent 4xx) —
+    /// MUST NOT be re-queued into `waiting_for_infra` or it causes an infinite poison loop.
+    Permanent(String),
+}
+
+fn classify_peer_proxy_error(err: &str) -> PeerPromptForwardError {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains(" post failed:")
+        || lower.contains(" get failed:")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unreachable")
+        || lower.contains("dns error")
+        || lower.contains("http 5")
+        || lower.contains("http 408")
+        || lower.contains("http 429")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("service unavailable")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("restarting")
+    {
+        return PeerPromptForwardError::Transient(err.to_string());
+    }
+    let is_permanent_4xx = [
+        "http 400",
+        "http 401",
+        "http 403",
+        "http 404",
+        "http 405",
+        "http 409",
+        "http 410",
+        "http 413",
+        "http 415",
+        "http 422",
+        "not found",
+        "does not exist",
+        "unauthorized",
+        "forbidden",
+        "invalid token",
+        "bad request",
+        "invalid request",
+        "cannot be empty",
+        "unprocessable",
+        "payload too large",
+        "permission denied",
+        "access denied",
+        "no paused /goal",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if is_permanent_4xx {
+        PeerPromptForwardError::Permanent(err.to_string())
+    } else {
+        PeerPromptForwardError::Transient(err.to_string())
+    }
+}
+
 /// Forward a prompt to a remote peer daemon idempotently via `POST /api/v1/sync` carrying the
 /// client's `command_id` so retries across reconnects/timeouts can never double-queue or
 /// double-send on the remote machine, and the remote machine records the exact prompt receipt.
@@ -1537,7 +1629,7 @@ async fn forward_prompt_to_peer_idempotent(
     agent_id: &str,
     req: &PromptAgentRequest,
     command_id: &str,
-) -> Result<Value, String> {
+) -> Result<Value, PeerPromptForwardError> {
     let sync_req = metrodeck_protocol::SyncRequest {
         client_id: format!("peer-fwd-{}", state.instance_id),
         after_seq: i64::MAX,
@@ -1566,9 +1658,12 @@ async fn forward_prompt_to_peer_idempotent(
                     if ack.ok {
                         return Ok(ack.result.unwrap_or_else(|| json!({ "ok": true })));
                     }
-                    return Err(ack
-                        .error
-                        .unwrap_or_else(|| "peer rejected prompt command".to_string()));
+                    // A `CommandAck { ok: false }` is cached by `command_id` on the peer; retrying
+                    // it forever would only replay the same rejection.
+                    return Err(PeerPromptForwardError::Permanent(
+                        ack.error
+                            .unwrap_or_else(|| "peer rejected prompt command".to_string()),
+                    ));
                 }
             }
             Ok(res)
@@ -1583,10 +1678,11 @@ async fn forward_prompt_to_peer_idempotent(
                     &format!("/api/v1/agents/{agent_id}/prompt"),
                     Some(&payload),
                 )
-                .await?;
+                .await
+                .map_err(|e| classify_peer_proxy_error(&e))?;
                 return Ok(res.get("result").cloned().unwrap_or(res));
             }
-            Err(sync_err)
+            Err(classify_peer_proxy_error(&sync_err))
         }
     }
 }
@@ -1643,23 +1739,50 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
                         }
                         drained += 1;
                     }
-                    Err(e) => {
+                    Err(PeerPromptForwardError::Transient(e)) => {
                         tracing::warn!(
                             agent_id = %aid,
                             infra_id = %infra_id,
                             queue_id = %item.id,
                             error = %e,
-                            "remote peer failed to confirm queued prompt during reconnect drain; keeping local copy in FIFO order"
+                            "remote peer transiently failed to confirm queued prompt during reconnect drain; keeping local copy in FIFO order"
                         );
                         break;
+                    }
+                    Err(PeerPromptForwardError::Permanent(e)) => {
+                        tracing::error!(
+                            agent_id = %aid,
+                            infra_id = %infra_id,
+                            queue_id = %item.id,
+                            error = %e,
+                            "remote peer permanently rejected queued prompt during reconnect drain; evicting item to prevent poison loop"
+                        );
+                        if let Some((_, remaining)) = take_queued_prompt_by_id(state, &aid, &item.id)
+                        {
+                            let _ = emit_queue_updated(state, &aid, None, &remaining);
+                        }
+                        let _ = state.store.append_event(
+                            "agent.output",
+                            Some(aid.clone()),
+                            None,
+                            json!({
+                                "agent_id": aid,
+                                "output": format!("Remote peer rejected queued prompt: {e}"),
+                                "ok": false,
+                                "mode": "federated",
+                                "queue_id": item.id,
+                            }),
+                        );
+                        continue;
                     }
                 }
             }
             continue;
         }
 
-        // Local agent waiting on an external infra: clear `waiting_for_infra`, persist, and
-        // trigger the first runnable prompt (remaining items drain via turn completion).
+        // Local agent waiting on an external infra: clear `waiting_for_infra` in place to preserve
+        // strict FIFO order `[Q1, Q2]` (never pop Q1 and re-push it behind Q2), persist, and kick
+        // `dispatch_next_queued_prompt` cleanly when the agent is ready.
         let updated_snapshot = {
             let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(items) = guard.get_mut(&aid) {
@@ -1675,26 +1798,21 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
         };
         if let Some(items) = updated_snapshot {
             persist_queue_positions_to_store(&state.store, &aid, &items);
-        }
-        if let Some((next, remaining)) = pop_next_queued_prompt(state, &aid) {
-            let pid = state
-                .store
-                .get_agent_session(&aid)
-                .ok()
-                .and_then(|s| s.project_id);
-            let _ = emit_queue_updated(state, &aid, pid, &remaining);
-            let _ = prompt_agent_with_command_id(
-                state,
-                &aid,
-                PromptAgentRequest {
-                    prompt: next.prompt,
-                    source: Some(format!("{}:infra_reconnected", next.source)),
-                    metadata: Default::default(),
-                },
-                next.command_id,
-            )
-            .await;
-            drained += 1;
+            let spec_opt = state.store.get_agent_session(&aid).ok();
+            let pid = spec_opt.as_ref().and_then(|s| s.project_id.clone());
+            let _ = emit_queue_updated(state, &aid, pid, &items);
+            if let Some(spec) = spec_opt {
+                if state.config.enable_local_agent_exec {
+                    if !spec.status.is_busy()
+                        && spec.status != EntityStatus::NeedsInput
+                        && dispatch_next_queued_prompt(state, &spec)
+                    {
+                        drained += 1;
+                    } else if !is_turn_watcher_active(&aid) {
+                        spawn_orphan_queue_drain_watcher(state.clone(), aid.clone());
+                    }
+                }
+            }
         }
     }
     drained
@@ -1712,9 +1830,6 @@ fn pop_next_runnable_queued_prompt(
         let pos = list.iter().position(|it| it.waiting_for_infra.is_none())?;
         let next = list.remove(pos);
         let remaining = list.clone();
-        if remaining.is_empty() {
-            guard.remove(agent_id);
-        }
         (next, remaining)
     };
     let _ = state.store.delete_agent_prompt_queue_item(&next.id);
@@ -1731,6 +1846,10 @@ fn pop_next_runnable_queued_prompt(
 /// nothing running it, which is the disappearing-message failure this whole area exists to fix —
 /// only worse, because the queue would look correctly empty.
 pub(crate) fn dispatch_next_queued_prompt(state: &AppState, spec: &AgentSessionSpec) -> bool {
+    let dispatch_lock = agent_prompt_dispatch_lock(&spec.entity_id);
+    let Ok(_dispatch_guard) = dispatch_lock.try_lock() else {
+        return false;
+    };
     let Some(turn_claim) = ActiveWatcherGuard::try_enter_exclusive(&spec.entity_id) else {
         return false;
     };
@@ -1743,55 +1862,52 @@ pub(crate) fn dispatch_next_queued_prompt(state: &AppState, spec: &AgentSessionS
     let _ = state
         .store
         .update_agent_session_status(&spec.entity_id, EntityStatus::Working);
+    let _ = state
+        .store
+        .update_entity_status(&spec.entity_id, EntityStatus::Working);
     let _ = state.store.append_event(
-        "agent.prompted",
+        "agent.status_changed",
         Some(spec.entity_id.clone()),
         spec.project_id.clone(),
-        json!({
-            "agent_id": spec.entity_id,
-            "sandbox_id": spec.sandbox_id,
-            "prompt": next_item.prompt,
-            "source": next_item.source,
-            "forwarded_to_lockai": false,
-            "local_exec_spawned": true,
-            "dequeued_id": next_item.id,
-        }),
+        json!({ "agent_id": spec.entity_id, "status": EntityStatus::Working }),
+    );
+    let ev_seq = state
+        .store
+        .append_event(
+            "agent.prompted",
+            Some(spec.entity_id.clone()),
+            spec.project_id.clone(),
+            json!({
+                "agent_id": spec.entity_id,
+                "sandbox_id": spec.sandbox_id,
+                "prompt": next_item.prompt,
+                "source": next_item.source,
+                "forwarded_to_lockai": false,
+                "local_exec_spawned": true,
+                "dequeued_id": next_item.id,
+            }),
+        )
+        .ok()
+        .map(|ev| ev.seq);
+    maybe_record_prompt_receipt(
+        state,
+        &spec.entity_id,
+        next_item.command_id.as_deref(),
+        &next_item.prompt,
+        ev_seq,
     );
     let state_bg = state.clone();
     let aid_bg = spec.entity_id.clone();
     let next_prompt = next_item.prompt;
+    let next_cmd_id = next_item.command_id;
     tokio::spawn(async move {
         // Held for the whole turn, so no other driver can claim this agent until it finishes.
         // `run_unified_agent_turn` takes its own guard on top; the count simply reads 2 for the
         // duration and unwinds to 0 when both drop.
         let _turn_claim = turn_claim;
-        run_unified_agent_turn(state_bg, aid_bg, next_prompt).await;
+        run_unified_agent_turn(state_bg, aid_bg, next_prompt, next_cmd_id, ev_seq).await;
     });
     true
-}
-
-fn pop_next_queued_prompt(
-    state: &AppState,
-    agent_id: &str,
-) -> Option<(QueuedPromptItem, Vec<QueuedPromptItem>)> {
-    bind_prompt_queue_store(&state.store);
-    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
-    let (next, remaining) = {
-        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
-        let list = guard.get_mut(agent_id)?;
-        if list.is_empty() {
-            return None;
-        }
-        let next = list.remove(0);
-        let remaining = list.clone();
-        if remaining.is_empty() {
-            guard.remove(agent_id);
-        }
-        (next, remaining)
-    };
-    let _ = state.store.delete_agent_prompt_queue_item(&next.id);
-    persist_queue_positions_to_store(&state.store, agent_id, &remaining);
-    Some((next, remaining))
 }
 
 fn take_queued_prompt_by_id(
@@ -1807,9 +1923,6 @@ fn take_queued_prompt_by_id(
         let pos = list.iter().position(|item| item.id == queue_id)?;
         let taken = list.remove(pos);
         let remaining = list.clone();
-        if remaining.is_empty() {
-            guard.remove(agent_id);
-        }
         (taken, remaining)
     };
     let _ = state.store.delete_agent_prompt_queue_item(&taken.id);
@@ -1921,7 +2034,7 @@ pub async fn send_queued_prompt_now(
     meta.insert("immediate".into(), "true".into());
     meta.insert("from_queue_id".into(), item.id.clone());
 
-    let (_, seq) = prompt_agent(
+    let (_, seq) = prompt_agent_with_command_id(
         state,
         agent_id,
         PromptAgentRequest {
@@ -1929,6 +2042,7 @@ pub async fn send_queued_prompt_now(
             source: Some(item.source.clone()),
             metadata: meta,
         },
+        item.command_id.clone(),
     )
     .await?;
 
@@ -2150,7 +2264,16 @@ pub async fn prompt_agent_with_command_id(
                     let seq = state.store.latest_seq().unwrap_or(0);
                     return Ok((res, seq));
                 }
-                Err(peer_err) => {
+                Err(PeerPromptForwardError::Permanent(peer_err)) => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        infra_id = %peer.infra_id,
+                        error = %peer_err,
+                        "remote peer permanently rejected prompt; returning error without queueing into waiting_for_infra"
+                    );
+                    return Err(peer_err);
+                }
+                Err(PeerPromptForwardError::Transient(peer_err)) => {
                     // Peer daemon temporarily unreachable: persist locally with the exact
                     // `command_id` so reconnect drain delivers it idempotently once and only
                     // removes the local copy after the remote machine confirms receipt.
@@ -2290,6 +2413,7 @@ pub async fn prompt_agent_with_command_id(
         if infra_id != "local-pc" {
             if let Ok(infra) = state.store.get_managed_infra(infra_id) {
                 if infra.mode != metrodeck_protocol::ManagedInfraMode::LocalHosted
+                    && !crate::infra_registry::is_self_machine_infra(state, &infra)
                     && infra.health == metrodeck_protocol::HealthState::Offline
                 {
                     let trimmed = req.prompt.trim();
@@ -2331,7 +2455,7 @@ pub async fn prompt_agent_with_command_id(
     // instead and let the drain watcher deliver it once the pane is genuinely ready. A session
     // left *stale* in this status does not deadlock: the idle re-check below clears `is_busy`
     // when the pane actually looks idle.
-    let mut is_busy = spec.status.is_busy();
+    let mut is_busy = spec.status.is_busy() || is_turn_watcher_active(agent_id);
     // In explicit `queue` mode (e.g. inter-agent `send_message(..., mode="queue")`), also wait
     // rather than typing over an open input/permission dialog (`NeedsInput`) or jumping ahead of
     // any already-queued prompts. For ordinary non-immediate prompts, still never jump ahead of
@@ -2472,6 +2596,48 @@ pub async fn prompt_agent_with_command_id(
         }
     }
 
+    // Atomically claim the exclusive turn slot BEFORE emitting `agent.prompted` or spawning so a
+    // concurrent queue drain cannot race a direct send. If a non-immediate send loses the claim to
+    // a concurrent drain, queue cleanly instead of double-dispatching.
+    let turn_claim = if !forwarded && state.config.enable_local_agent_exec {
+        if immediate {
+            Some(
+                ActiveWatcherGuard::try_enter_exclusive(agent_id)
+                    .unwrap_or_else(|| ActiveWatcherGuard::enter(agent_id)),
+            )
+        } else {
+            match ActiveWatcherGuard::try_enter_exclusive(agent_id) {
+                Some(guard) => Some(guard),
+                None => {
+                    let trimmed = req.prompt.trim();
+                    let (item, items) = push_queued_prompt_with_command_id(
+                        state,
+                        agent_id,
+                        trimmed.to_string(),
+                        source,
+                        None,
+                        command_id.clone(),
+                    );
+                    let seq = emit_queue_updated(state, agent_id, spec.project_id.clone(), &items);
+                    return Ok((
+                        json!({
+                            "agent_id": agent_id,
+                            "queued": true,
+                            "delivery_mode": "queue",
+                            "queue_reason": "agent_busy",
+                            "queue_item": item,
+                            "items": items,
+                            "count": items.len(),
+                        }),
+                        seq,
+                    ));
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     record_recent_dispatched_prompt(agent_id, &req.prompt);
 
     let _ = state
@@ -2516,20 +2682,27 @@ pub async fn prompt_agent_with_command_id(
         )
         .map_err(|e| e.to_string())?;
 
-    if !forwarded && state.config.enable_local_agent_exec {
-        // Claim `ActiveWatcherGuard` synchronously BEFORE spawning so any prompt arriving 1ms
-        // later sees `is_turn_watcher_active(agent_id) == true` and queues cleanly instead of
-        // racing into the tmux pane while the spawned task is still starting up.
-        let turn_claim = ActiveWatcherGuard::enter(agent_id);
+    maybe_record_prompt_receipt(
+        state,
+        agent_id,
+        command_id.as_deref(),
+        &prompt_text,
+        Some(ev.seq),
+    );
+
+    if let Some(turn_claim) = turn_claim {
         let state_bg = state.clone();
         let agent_id_bg = agent_id.to_string();
         let spec_for_interrupt = spec.clone();
+        let cmd_id_bg = command_id;
+        let prompted_seq = Some(ev.seq);
         tokio::spawn(async move {
             let _turn_claim = turn_claim;
             if interrupt_first {
                 wait_after_interrupt_before_paste(&spec_for_interrupt).await;
             }
-            run_unified_agent_turn(state_bg, agent_id_bg, prompt_text).await;
+            run_unified_agent_turn(state_bg, agent_id_bg, prompt_text, cmd_id_bg, prompted_seq)
+                .await;
         });
     }
 
@@ -2622,6 +2795,10 @@ pub async fn set_agent_integration(
             attributes: attrs,
         });
     }
+
+    // Close any live ACP child so switching provider accounts never reuses a child process
+    // running under the previous account's credentials/conversation.
+    state.acp.close_session(agent_id).await;
 
     let tmux_restarted = if req.restart_tmux {
         crate::tmux::restart_tmux_session_if_running(state, agent_id).await
@@ -3933,36 +4110,75 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
                 if jsonl_quiet {
                     idle_ticks += 1;
                     if idle_ticks >= 2 {
-                        if let Some((next_item, remaining)) =
-                            pop_next_runnable_queued_prompt(&state, &agent_id)
-                        {
-                            let _ = emit_queue_updated(
-                                &state,
-                                &agent_id,
-                                spec.project_id.clone(),
-                                &remaining,
-                            );
-                            record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
-                            let _ = state
-                                .store
-                                .update_agent_session_status(&agent_id, EntityStatus::Working);
-                            let _ = state.store.append_event(
-                                "agent.prompted",
-                                Some(agent_id.clone()),
-                                spec.project_id.clone(),
-                                json!({
-                                    "agent_id": agent_id,
-                                    "sandbox_id": spec.sandbox_id,
-                                    "prompt": next_item.prompt,
-                                    "source": next_item.source,
-                                    "forwarded_to_lockai": false,
-                                    "local_exec_spawned": true,
-                                    "dequeued_id": next_item.id,
-                                }),
-                            );
+                        let next_dispatch = {
+                            let dispatch_lock = agent_prompt_dispatch_lock(&agent_id);
+                            let _dispatch_guard = dispatch_lock.lock().await;
+                            if current_watcher_gen(&agent_id) != gen_id {
+                                return;
+                            }
+                            if let Some((next_item, remaining)) =
+                                pop_next_runnable_queued_prompt(&state, &agent_id)
+                            {
+                                let _ = emit_queue_updated(
+                                    &state,
+                                    &agent_id,
+                                    spec.project_id.clone(),
+                                    &remaining,
+                                );
+                                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
+                                let _ = state
+                                    .store
+                                    .update_agent_session_status(&agent_id, EntityStatus::Working);
+                                let _ = state
+                                    .store
+                                    .update_entity_status(&agent_id, EntityStatus::Working);
+                                let _ = state.store.append_event(
+                                    "agent.status_changed",
+                                    Some(agent_id.clone()),
+                                    spec.project_id.clone(),
+                                    json!({ "agent_id": agent_id, "status": EntityStatus::Working }),
+                                );
+                                let ev_seq = state
+                                    .store
+                                    .append_event(
+                                        "agent.prompted",
+                                        Some(agent_id.clone()),
+                                        spec.project_id.clone(),
+                                        json!({
+                                            "agent_id": agent_id,
+                                            "sandbox_id": spec.sandbox_id,
+                                            "prompt": next_item.prompt,
+                                            "source": next_item.source,
+                                            "forwarded_to_lockai": false,
+                                            "local_exec_spawned": true,
+                                            "dequeued_id": next_item.id,
+                                        }),
+                                    )
+                                    .ok()
+                                    .map(|ev| ev.seq);
+                                maybe_record_prompt_receipt(
+                                    &state,
+                                    &agent_id,
+                                    next_item.command_id.as_deref(),
+                                    &next_item.prompt,
+                                    ev_seq,
+                                );
+                                Some((next_item, ev_seq))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((next_item, ev_seq)) = next_dispatch {
                             // Keep `_guard` held across the handoff into `run_unified_agent_turn`
                             // so there is zero gap where `is_turn_watcher_active` drops to 0.
-                            run_unified_agent_turn(state, agent_id, next_item.prompt).await;
+                            run_unified_agent_turn(
+                                state,
+                                agent_id,
+                                next_item.prompt,
+                                next_item.command_id,
+                                ev_seq,
+                            )
+                            .await;
                         }
                         return;
                     }
@@ -4259,7 +4475,16 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
             let orig = cp.prompt.clone();
             tokio::spawn(async move {
                 let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
-                run_acp_agent_turn_inner(bg_state, aid, resume_prompt, orig, next_attempts).await;
+                run_acp_agent_turn_inner(
+                    bg_state,
+                    aid,
+                    resume_prompt,
+                    orig,
+                    next_attempts,
+                    None,
+                    None,
+                )
+                .await;
             });
         }
     }
@@ -4282,19 +4507,52 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
                     spec.project_id.clone(),
                     &remaining,
                 );
+                record_recent_dispatched_prompt(&spec.entity_id, &next_item.prompt);
                 let _ = state
                     .store
                     .update_agent_session_status(&spec.entity_id, EntityStatus::Working);
                 let _ = state
                     .store
                     .update_entity_status(&spec.entity_id, EntityStatus::Working);
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(spec.entity_id.clone()),
+                    spec.project_id.clone(),
+                    json!({ "agent_id": spec.entity_id, "status": EntityStatus::Working, "transport": "acp" }),
+                );
+                let ev_seq = state
+                    .store
+                    .append_event(
+                        "agent.prompted",
+                        Some(spec.entity_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": spec.entity_id,
+                            "sandbox_id": spec.sandbox_id,
+                            "prompt": next_item.prompt,
+                            "source": next_item.source,
+                            "forwarded_to_lockai": false,
+                            "local_exec_spawned": true,
+                            "dequeued_id": next_item.id,
+                        }),
+                    )
+                    .ok()
+                    .map(|ev| ev.seq);
+                maybe_record_prompt_receipt(
+                    &state,
+                    &spec.entity_id,
+                    next_item.command_id.as_deref(),
+                    &next_item.prompt,
+                    ev_seq,
+                );
                 resumed_agents.insert(spec.entity_id.clone());
                 let bg_state = state.clone();
                 let aid = spec.entity_id.clone();
                 let p = next_item.prompt;
+                let cmd_id = next_item.command_id;
                 tokio::spawn(async move {
                     let _active_watcher_guard = ActiveWatcherGuard::enter(&aid);
-                    run_acp_agent_turn_inner(bg_state, aid, p.clone(), p, 0).await;
+                    run_acp_agent_turn_inner(bg_state, aid, p.clone(), p, 0, cmd_id, ev_seq).await;
                 });
             }
         }
@@ -4303,8 +4561,23 @@ pub fn resume_interrupted_acp_turns(state: AppState) -> usize {
     resumed_agents.len()
 }
 
-async fn run_acp_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
-    run_acp_agent_turn_inner(state, agent_id, initial_prompt.clone(), initial_prompt, 0).await;
+async fn run_acp_agent_turn(
+    state: AppState,
+    agent_id: String,
+    initial_prompt: String,
+    initial_command_id: Option<String>,
+    initial_prompted_seq: Option<i64>,
+) {
+    run_acp_agent_turn_inner(
+        state,
+        agent_id,
+        initial_prompt.clone(),
+        initial_prompt,
+        0,
+        initial_command_id,
+        initial_prompted_seq,
+    )
+    .await;
 }
 
 async fn run_acp_agent_turn_inner(
@@ -4313,10 +4586,14 @@ async fn run_acp_agent_turn_inner(
     initial_prompt: String,
     initial_original_prompt: String,
     initial_resume_attempts: u32,
+    initial_command_id: Option<String>,
+    initial_prompted_seq: Option<i64>,
 ) {
     let mut prompt = initial_prompt;
     let mut original_prompt = initial_original_prompt;
     let mut resume_attempts = initial_resume_attempts;
+    let mut command_id = initial_command_id;
+    let mut _prompted_seq = initial_prompted_seq;
 
     loop {
         let Ok(mut spec) = state.store.get_agent_session(&agent_id) else {
@@ -4341,7 +4618,10 @@ async fn run_acp_agent_turn_inner(
         };
 
         let started = std::time::Instant::now();
-        let acp_res = state.acp.run_prompt(&state, &agent_id, &effective_prompt).await;
+        let acp_res = state
+            .acp
+            .run_prompt_with_command_id(&state, &agent_id, &effective_prompt, command_id.as_deref())
+            .await;
         let duration_seconds = started.elapsed().as_secs_f64();
 
         if current_watcher_gen(&agent_id) != gen_id {
@@ -4433,6 +4713,80 @@ async fn run_acp_agent_turn_inner(
         } else {
             EntityStatus::Error
         };
+
+        // BEFORE flipping SQLite/entity/live status to `Idle`, pop any next runnable queued
+        // prompt. If one exists, keep status `Working` continuously instead of flashing `Idle`
+        // and then running the follow-up turn while SQLite/entity/live stay stuck on `Idle`.
+        if ok && stop_reason != "cancelled" && next_status == EntityStatus::Idle {
+            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id)
+            {
+                let _ = state.store.append_event(
+                    "agent.transcript_updated",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "streaming": false,
+                        "transport": "acp",
+                        "duration_seconds": duration_seconds,
+                    }),
+                );
+                let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
+                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
+                let _ = state
+                    .store
+                    .update_agent_session_status(&agent_id, EntityStatus::Working);
+                let _ = state
+                    .store
+                    .update_entity_status(&agent_id, EntityStatus::Working);
+                state
+                    .acp
+                    .set_live_status(&agent_id, EntityStatus::Working)
+                    .await;
+                let _ = state.store.append_event(
+                    "agent.status_changed",
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": agent_id,
+                        "status": EntityStatus::Working,
+                        "transport": "acp",
+                    }),
+                );
+                let ev_seq = state
+                    .store
+                    .append_event(
+                        "agent.prompted",
+                        Some(agent_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": agent_id,
+                            "sandbox_id": spec.sandbox_id,
+                            "prompt": next_item.prompt,
+                            "source": next_item.source,
+                            "forwarded_to_lockai": false,
+                            "local_exec_spawned": true,
+                            "dequeued_id": next_item.id,
+                        }),
+                    )
+                    .ok()
+                    .map(|ev| ev.seq);
+                maybe_record_prompt_receipt(
+                    &state,
+                    &agent_id,
+                    next_item.command_id.as_deref(),
+                    &next_item.prompt,
+                    ev_seq,
+                );
+                prompt = next_item.prompt.clone();
+                original_prompt = next_item.prompt;
+                command_id = next_item.command_id;
+                _prompted_seq = ev_seq;
+                resume_attempts = 0;
+                continue;
+            }
+        }
+
         let _ = state
             .store
             .update_agent_session_status(&agent_id, next_status);
@@ -4470,30 +4824,6 @@ async fn run_acp_agent_turn_inner(
                 "duration_seconds": duration_seconds,
             }),
         );
-
-        if ok && stop_reason != "cancelled" {
-            if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
-                let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
-                let _ = state.store.append_event(
-                    "agent.prompted",
-                    Some(agent_id.clone()),
-                    spec.project_id.clone(),
-                    json!({
-                        "agent_id": agent_id,
-                        "sandbox_id": spec.sandbox_id,
-                        "prompt": next_item.prompt,
-                        "source": next_item.source,
-                        "forwarded_to_lockai": false,
-                        "local_exec_spawned": true,
-                        "dequeued_id": next_item.id,
-                    }),
-                );
-                prompt = next_item.prompt.clone();
-                original_prompt = next_item.prompt;
-                resume_attempts = 0;
-                continue;
-            }
-        }
         return;
     }
 }
@@ -4715,7 +5045,13 @@ async fn wait_for_executor_ready_for_retry(
 /// is delivered directly into the agent's single persistent `tmux` session so Chat and Tmux are
 /// always two views of the exact same live session. Automatically drains queued follow-up prompts
 /// in FIFO order when each turn completes normally and drives `/goal` autonomous continuation loops.
-async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_prompt: String) {
+async fn run_unified_agent_turn(
+    state: AppState,
+    agent_id: String,
+    initial_prompt: String,
+    initial_command_id: Option<String>,
+    initial_prompted_seq: Option<i64>,
+) {
     const MAX_EXECUTOR_BUSY_RETRIES: u32 = 4;
 
     let _active_watcher_guard = ActiveWatcherGuard::enter(&agent_id);
@@ -4725,7 +5061,14 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         .map(|s| s.transport == metrodeck_protocol::AgentTransport::Acp)
         .unwrap_or(false)
     {
-        run_acp_agent_turn(state, agent_id, initial_prompt).await;
+        run_acp_agent_turn(
+            state,
+            agent_id,
+            initial_prompt,
+            initial_command_id,
+            initial_prompted_seq,
+        )
+        .await;
         return;
     }
     let (init_target, init_distro) = init_spec
@@ -4737,6 +5080,8 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
     }
 
     let mut prompt = initial_prompt;
+    let mut command_id = initial_command_id;
+    let mut prompted_seq = initial_prompted_seq;
     let mut pending_effective_prompt: Option<String> = None;
     let mut executor_busy_retries: u32 = 0;
 
@@ -4814,13 +5159,28 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                             pending_effective_prompt = Some(effective_prompt);
                             continue;
                         }
-                        ExecutorRetryWaitOutcome::Superseded => return,
+                        ExecutorRetryWaitOutcome::Superseded => {
+                            emit_prompt_retracted(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                prompted_seq,
+                            );
+                            return;
+                        }
                         ExecutorRetryWaitOutcome::InteractivePrompt(prompt_info) => {
-                            let (_, items) = push_front_queued_prompt(
+                            emit_prompt_retracted(
+                                &state,
+                                &agent_id,
+                                spec.project_id.clone(),
+                                prompted_seq,
+                            );
+                            let (_, items) = push_front_queued_prompt_with_command_id(
                                 &state,
                                 &agent_id,
                                 prompt,
                                 "retry_deferred".into(),
+                                command_id,
                             );
                             let _ = emit_queue_updated(
                                 &state,
@@ -4864,11 +5224,18 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     error = %err_msg,
                     "AGY executor remained busy after retries; preserving prompt at front of queue"
                 );
-                let (_, items) = push_front_queued_prompt(
+                emit_prompt_retracted(
+                    &state,
+                    &agent_id,
+                    spec.project_id.clone(),
+                    prompted_seq,
+                );
+                let (_, items) = push_front_queued_prompt_with_command_id(
                     &state,
                     &agent_id,
                     prompt,
                     "retry_deferred".into(),
+                    command_id,
                 );
                 let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &items);
                 let _ = state
@@ -4890,6 +5257,12 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                     agent_id = %agent_id,
                     error = %err_msg,
                     "tmux prompt delivery failed after retry"
+                );
+                emit_prompt_retracted(
+                    &state,
+                    &agent_id,
+                    spec.project_id.clone(),
+                    prompted_seq,
                 );
                 let _ = state
                     .store
@@ -5160,13 +5533,28 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                         pending_effective_prompt = Some(effective_prompt);
                         continue;
                     }
-                    ExecutorRetryWaitOutcome::Superseded => return,
+                    ExecutorRetryWaitOutcome::Superseded => {
+                        emit_prompt_retracted(
+                            &state,
+                            &agent_id,
+                            spec.project_id.clone(),
+                            prompted_seq,
+                        );
+                        return;
+                    }
                     ExecutorRetryWaitOutcome::InteractivePrompt(prompt_info) => {
-                        let (_, items) = push_front_queued_prompt(
+                        emit_prompt_retracted(
+                            &state,
+                            &agent_id,
+                            spec.project_id.clone(),
+                            prompted_seq,
+                        );
+                        let (_, items) = push_front_queued_prompt_with_command_id(
                             &state,
                             &agent_id,
                             prompt,
                             "retry_deferred".into(),
+                            command_id,
                         );
                         let _ = emit_queue_updated(
                             &state,
@@ -5209,8 +5597,19 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                 attempts = executor_busy_retries,
                 "AGY executor kept rejecting prompt after retries; preserving prompt at front of queue"
             );
-            let (_, items) =
-                push_front_queued_prompt(&state, &agent_id, prompt, "retry_deferred".into());
+            emit_prompt_retracted(
+                &state,
+                &agent_id,
+                spec.project_id.clone(),
+                prompted_seq,
+            );
+            let (_, items) = push_front_queued_prompt_with_command_id(
+                &state,
+                &agent_id,
+                prompt,
+                "retry_deferred".into(),
+                command_id,
+            );
             let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &items);
             let _ = state
                 .store
@@ -5343,32 +5742,18 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
         if !needs_input {
             if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id) {
                 let _ = emit_queue_updated(&state, &agent_id, spec.project_id.clone(), &remaining);
-                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
-                let _ = state.store.append_event(
-                    "agent.prompted",
-                    Some(agent_id.clone()),
-                    spec.project_id.clone(),
-                    json!({
-                        "agent_id": agent_id,
-                        "sandbox_id": spec.sandbox_id,
-                        "prompt": next_item.prompt,
-                        "source": next_item.source,
-                        "forwarded_to_lockai": false,
-                        "local_exec_spawned": true,
-                        "dequeued_id": next_item.id,
-                    }),
-                );
                 // Give AGY's executor a brief inter-turn cooldown after finishing the previous
-                // turn before pasting the next queued prompt so it never rejects with
-                // `executor has not processed the previous input yet`.
+                // turn BEFORE emitting `agent.prompted` or pasting, so a supersede during the
+                // cooldown never leaves a phantom `agent.prompted` event behind.
                 if matches!(spec.runtime, AgentRuntime::Agy) {
                     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
                     if current_watcher_gen(&agent_id) != gen_id {
-                        let (_, restored) = push_front_queued_prompt(
+                        let (_, restored) = push_front_queued_prompt_with_command_id(
                             &state,
                             &agent_id,
                             next_item.prompt,
                             next_item.source,
+                            next_item.command_id,
                         );
                         let _ = emit_queue_updated(
                             &state,
@@ -5379,7 +5764,35 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                         return;
                     }
                 }
+                record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
+                let ev_seq = state
+                    .store
+                    .append_event(
+                        "agent.prompted",
+                        Some(agent_id.clone()),
+                        spec.project_id.clone(),
+                        json!({
+                            "agent_id": agent_id,
+                            "sandbox_id": spec.sandbox_id,
+                            "prompt": next_item.prompt,
+                            "source": next_item.source,
+                            "forwarded_to_lockai": false,
+                            "local_exec_spawned": true,
+                            "dequeued_id": next_item.id,
+                        }),
+                    )
+                    .ok()
+                    .map(|ev| ev.seq);
+                maybe_record_prompt_receipt(
+                    &state,
+                    &agent_id,
+                    next_item.command_id.as_deref(),
+                    &next_item.prompt,
+                    ev_seq,
+                );
                 prompt = next_item.prompt;
+                command_id = next_item.command_id;
+                prompted_seq = ev_seq;
                 pending_effective_prompt = None;
                 executor_busy_retries = 0;
                 continue;
@@ -5433,7 +5846,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                         let delay_ms = goal.delay_secs.max(1) * 1000;
                         let slices = (delay_ms / 250).max(1);
                         let mut goal_aborted = false;
-                        let mut dequeued_user_prompt: Option<String> = None;
+                        let mut dequeued_user_item: Option<QueuedPromptItem> = None;
                         for _ in 0..slices {
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                             if current_watcher_gen(&agent_id) != gen_id {
@@ -5449,7 +5862,7 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                                     &remaining,
                                 );
                                 record_recent_dispatched_prompt(&agent_id, &next_item.prompt);
-                                dequeued_user_prompt = Some(next_item.prompt);
+                                dequeued_user_item = Some(next_item);
                                 break;
                             }
                             if let Ok(latest_spec) = state.store.get_agent_session(&agent_id) {
@@ -5466,21 +5879,35 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
                             }
                         }
 
-                        if let Some(user_prompt) = dequeued_user_prompt {
-                            let _ = state.store.append_event(
-                                "agent.prompted",
-                                Some(agent_id.clone()),
-                                spec.project_id.clone(),
-                                json!({
-                                    "agent_id": agent_id,
-                                    "sandbox_id": spec.sandbox_id,
-                                    "prompt": user_prompt,
-                                    "source": "queue_during_goal",
-                                    "forwarded_to_lockai": false,
-                                    "local_exec_spawned": true,
-                                }),
+                        if let Some(user_item) = dequeued_user_item {
+                            let ev_seq = state
+                                .store
+                                .append_event(
+                                    "agent.prompted",
+                                    Some(agent_id.clone()),
+                                    spec.project_id.clone(),
+                                    json!({
+                                        "agent_id": agent_id,
+                                        "sandbox_id": spec.sandbox_id,
+                                        "prompt": user_item.prompt,
+                                        "source": "queue_during_goal",
+                                        "forwarded_to_lockai": false,
+                                        "local_exec_spawned": true,
+                                        "dequeued_id": user_item.id,
+                                    }),
+                                )
+                                .ok()
+                                .map(|ev| ev.seq);
+                            maybe_record_prompt_receipt(
+                                &state,
+                                &agent_id,
+                                user_item.command_id.as_deref(),
+                                &user_item.prompt,
+                                ev_seq,
                             );
-                            prompt = user_prompt;
+                            prompt = user_item.prompt;
+                            command_id = user_item.command_id;
+                            prompted_seq = ev_seq;
                             pending_effective_prompt = None;
                             executor_busy_retries = 0;
                             continue;
@@ -5488,22 +5915,28 @@ async fn run_unified_agent_turn(state: AppState, agent_id: String, initial_promp
 
                         if !goal_aborted {
                             let next_prompt = build_goal_continuation_prompt(&goal);
-                            let _ = state.store.append_event(
-                                "agent.prompted",
-                                Some(agent_id.clone()),
-                                spec.project_id.clone(),
-                                json!({
-                                    "agent_id": agent_id,
-                                    "sandbox_id": spec.sandbox_id,
-                                    "prompt": next_prompt,
-                                    "source": "goal_loop",
-                                    "goal_id": goal.id,
-                                    "goal_iteration": goal.iteration,
-                                    "forwarded_to_lockai": false,
-                                    "local_exec_spawned": true,
-                                }),
-                            );
+                            let ev_seq = state
+                                .store
+                                .append_event(
+                                    "agent.prompted",
+                                    Some(agent_id.clone()),
+                                    spec.project_id.clone(),
+                                    json!({
+                                        "agent_id": agent_id,
+                                        "sandbox_id": spec.sandbox_id,
+                                        "prompt": next_prompt,
+                                        "source": "goal_loop",
+                                        "goal_id": goal.id,
+                                        "goal_iteration": goal.iteration,
+                                        "forwarded_to_lockai": false,
+                                        "local_exec_spawned": true,
+                                    }),
+                                )
+                                .ok()
+                                .map(|ev| ev.seq);
                             prompt = next_prompt;
+                            command_id = None;
+                            prompted_seq = ev_seq;
                             pending_effective_prompt = None;
                             executor_busy_retries = 0;
                             continue;
@@ -8111,14 +8544,21 @@ All steps complete.
             "an explicit immediate send must still bypass the queue"
         );
 
-        // And an idle session is unaffected — it still sends straight through.
+        // And a genuinely idle session (with no active turn watcher) is unaffected — it still
+        // sends straight through. Use a fresh idle session so the `immediate` turn spawned above
+        // does not race with this assertion.
+        drop(_watcher);
+        cancel_watcher(&agent_id);
         clear_prompt_queue(&agent_id);
+        let idle_agent_id = format!("agt_qidle_{}", uuid::Uuid::now_v7().simple());
+        spec.entity_id = idle_agent_id.clone();
+        spec.clawtree_session = Some(idle_agent_id.clone());
         spec.status = EntityStatus::Idle;
         spec.updated_at = Utc::now();
         state.store.upsert_agent_session(spec).unwrap();
         let (idle_res, _) = prompt_agent(
             &state,
-            &agent_id,
+            &idle_agent_id,
             PromptAgentRequest {
                 prompt: "a fresh question".into(),
                 source: Some("workspace".into()),
@@ -8132,6 +8572,7 @@ All steps complete.
             Some(true),
             "an idle session must still receive prompts directly"
         );
+        cancel_watcher(&idle_agent_id);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -10100,6 +10541,432 @@ mod queue_drain_integration_tests {
 
         cancel_watcher(&agent_id);
         clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prompt_queue_pop_last_does_not_rehydrate_deleted_item_from_sqlite() {
+        let (state, tmp) = test_state("queue-pop-no-rehydrate");
+        let agent_id = format!("agt_pop_gap_{}", uuid::Uuid::now_v7().simple());
+
+        let (item, _) = push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "only queued prompt".into(),
+            "workspace".into(),
+            None,
+            Some("cmd-only-1".into()),
+        );
+        assert_eq!(list_queued_prompts(&agent_id).len(), 1);
+
+        let (popped, remaining) =
+            pop_next_runnable_queued_prompt(&state, &agent_id).expect("pop last item");
+        assert_eq!(popped.id, item.id);
+        assert!(remaining.is_empty());
+
+        // Simulate a concurrent reader arriving in the window BEFORE SQLite DELETE finishes by
+        // re-inserting the popped row directly into SQLite while RAM holds the hydrated empty key.
+        let payload = serde_json::to_value(&popped).unwrap();
+        state
+            .store
+            .upsert_agent_prompt_queue_item(
+                &popped.id,
+                &agent_id,
+                0,
+                &payload,
+                &popped.created_at.to_rfc3339(),
+            )
+            .unwrap();
+
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "popping the last item must keep the agent key hydrated as empty so concurrent readers never resurrect the popped row from SQLite"
+        );
+        assert!(
+            pop_next_runnable_queued_prompt(&state, &agent_id).is_none(),
+            "second pop must NOT re-hydrate the just-popped SQLite row"
+        );
+
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn local_drain_prompts_waiting_for_infra_preserves_fifo_order() {
+        let (state, tmp) = test_state("local-infra-fifo");
+        let agent_id = format!("agt_fifo_{}", uuid::Uuid::now_v7().simple());
+        let infra_id = "infra-ext-fifo";
+        let now = Utc::now();
+
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "fifo-agent".into(),
+                runtime: AgentRuntime::Agy,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: Some(infra_id.into()),
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Working,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Hold an active watcher so drain clears `waiting_for_infra` without racing a background turn.
+        let _watcher = ActiveWatcherGuard::enter(&agent_id);
+
+        push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "Q1 first".into(),
+            "workspace".into(),
+            Some(infra_id.into()),
+            Some("cmd-q1".into()),
+        );
+        push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "Q2 second".into(),
+            "workspace".into(),
+            Some(infra_id.into()),
+            Some("cmd-q2".into()),
+        );
+
+        let _ = drain_prompts_waiting_for_infra(&state, infra_id).await;
+
+        let after = list_queued_prompts(&agent_id);
+        assert_eq!(
+            after.iter().map(|i| i.prompt.as_str()).collect::<Vec<_>>(),
+            vec!["Q1 first", "Q2 second"],
+            "drain_prompts_waiting_for_infra must preserve strict FIFO [Q1, Q2] order (never invert to [Q2, Q1])"
+        );
+        assert!(
+            after.iter().all(|i| i.waiting_for_infra.is_none()),
+            "all matching items must have waiting_for_infra cleared"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .map(|i| i.command_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("cmd-q1"), Some("cmd-q2")]
+        );
+
+        drop(_watcher);
+        cancel_watcher(&agent_id);
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn permanent_peer_rejection_does_not_requeue_into_waiting_for_infra_poison_loop() {
+        use axum::{routing::post, Json, Router};
+
+        assert!(matches!(
+            classify_peer_proxy_error("HTTP 404 Not Found"),
+            PeerPromptForwardError::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("HTTP 400 Bad Request"),
+            PeerPromptForwardError::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("agent session not found"),
+            PeerPromptForwardError::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("peer 'Homelab' POST failed: connection refused"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("HTTP 503 Service Unavailable"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("peer restarting"),
+            PeerPromptForwardError::Transient(_)
+        ));
+
+        let (state, tmp) = test_state("peer-permanent-no-poison");
+        let agent_id = format!("agt-perm-{}", uuid::Uuid::now_v7().simple());
+        let infra_id = "host-perm-test";
+
+        // Mock peer returning HTTP 200 with CommandAck { ok: false }
+        let mock_app = Router::new().route(
+            "/api/v1/sync",
+            post(|Json(req): Json<metrodeck_protocol::SyncRequest>| async move {
+                let acks: Vec<CommandAck> = req
+                    .commands
+                    .into_iter()
+                    .map(|cmd| CommandAck {
+                        command_id: cmd.command_id,
+                        ok: false,
+                        deduplicated: false,
+                        result: None,
+                        error: Some("agent session not found on remote peer".into()),
+                        event_seq: None,
+                        processed_at: Utc::now(),
+                    })
+                    .collect();
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "server_time": Utc::now(),
+                        "acks": acks,
+                        "events": [],
+                        "latest_seq": 1,
+                        "has_more": false,
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        crate::peer_federation::record_remote_session_route(
+            &agent_id,
+            &crate::peer_federation::PeerDaemon {
+                infra_id: infra_id.into(),
+                infra_name: "RejectPeer".into(),
+                base_url: format!("http://[::1]:{}", addr.port()),
+                hosts: vec!["::1".into()],
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            },
+        );
+
+        // 1. Direct send against permanently rejecting peer must return Err and NOT enqueue!
+        let err = prompt_agent_with_command_id(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "hello missing remote".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+            Some("cmd-perm-1".into()),
+        )
+        .await
+        .expect_err("permanent CommandAck { ok: false } must return Err");
+        assert!(err.contains("agent session not found"), "got: {err}");
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "permanent rejection must NOT be re-queued into waiting_for_infra"
+        );
+
+        // 2. Previously parked item encountering permanent rejection during reconnect drain must be evicted.
+        push_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "parked before agent deletion".into(),
+            "workspace".into(),
+            Some(infra_id.into()),
+            Some("cmd-perm-2".into()),
+        );
+        let drained = drain_prompts_waiting_for_infra(&state, infra_id).await;
+        assert_eq!(drained, 0);
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "permanently rejected parked item must be evicted instead of poisoning the queue head forever"
+        );
+
+        crate::peer_federation::forget_remote_session_route(&agent_id);
+        srv.abort();
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn command_id_survives_push_front_and_receipts_only_recorded_on_actual_dispatch() {
+        let (state, tmp) = test_state("cmd-id-receipt-timing");
+        let agent_id = format!("agt_rcpt_{}", uuid::Uuid::now_v7().simple());
+        let now = Utc::now();
+
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: agent_id.clone(),
+                name: "rcpt-agent".into(),
+                runtime: AgentRuntime::Claude,
+                transport: Default::default(),
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::Working,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let _watcher = ActiveWatcherGuard::enter(&agent_id);
+
+        // 1. Queued prompt via execute_idempotent_command must NOT record a receipt prematurely!
+        let ack = execute_idempotent_command(
+            &state,
+            ClientCommand {
+                command_id: "cmd-queued-1".into(),
+                client_id: "cli-test".into(),
+                action: CommandAction::PromptAgent {
+                    agent_id: agent_id.clone(),
+                    request: PromptAgentRequest {
+                        prompt: "follow up while busy".into(),
+                        source: Some("workspace".into()),
+                        metadata: Default::default(),
+                    },
+                },
+                queued_at: now,
+            },
+        )
+        .await;
+        assert!(ack.ok);
+        assert_eq!(
+            ack.result
+                .as_ref()
+                .and_then(|v| v.get("queued"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let receipts_while_queued = crate::transcript::receipts_for_agent(&state.store, &agent_id);
+        assert!(
+            !receipts_while_queued
+                .iter()
+                .any(|r| r.command_id == "cmd-queued-1"),
+            "queued prompt must NOT record a prompt receipt before it is actually dispatched; got {:?}",
+            receipts_while_queued
+        );
+
+        // 2. push_front_queued_prompt_with_command_id must preserve command_id at position 0.
+        let (front_item, queue_after_front) = push_front_queued_prompt_with_command_id(
+            &state,
+            &agent_id,
+            "deferred front prompt".into(),
+            "retry_deferred".into(),
+            Some("cmd-front-1".into()),
+        );
+        assert_eq!(front_item.command_id.as_deref(), Some("cmd-front-1"));
+        assert_eq!(queue_after_front.len(), 2);
+        assert_eq!(
+            queue_after_front[0].command_id.as_deref(),
+            Some("cmd-front-1")
+        );
+        assert_eq!(
+            queue_after_front[1].command_id.as_deref(),
+            Some("cmd-queued-1")
+        );
+
+        // 3. Once the watcher clears and dispatch_next_queued_prompt drains the front item,
+        //    the receipt MUST be recorded with the actual `agent.prompted` event_seq.
+        drop(_watcher);
+        let mut spec = state.store.get_agent_session(&agent_id).unwrap();
+        spec.status = EntityStatus::Idle;
+        state.store.upsert_agent_session(spec.clone()).unwrap();
+
+        assert!(dispatch_next_queued_prompt(&state, &spec));
+        let (events, _, _) = state.store.list_events_after(0, 100).unwrap();
+        let prompted_ev = events
+            .iter()
+            .find(|e| {
+                e.event_type == "agent.prompted"
+                    && e.entity_id.as_deref() == Some(agent_id.as_str())
+                    && e.payload.get("prompt").and_then(|v| v.as_str())
+                        == Some("deferred front prompt")
+            })
+            .expect("dispatch_next_queued_prompt must emit agent.prompted");
+        let receipts_after_dispatch =
+            crate::transcript::receipts_for_agent(&state.store, &agent_id);
+        let front_rcpt = receipts_after_dispatch
+            .iter()
+            .find(|r| r.command_id == "cmd-front-1")
+            .expect("dispatched queued prompt must record its command_id receipt");
+        assert_eq!(front_rcpt.event_seq, Some(prompted_ev.seq));
+        assert!(
+            !receipts_after_dispatch
+                .iter()
+                .any(|r| r.command_id == "cmd-queued-1"),
+            "still-queued second prompt must still have no receipt yet"
+        );
+
+        cancel_watcher(&agent_id);
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn emit_prompt_retracted_records_event_with_retracted_seq() {
+        let (state, tmp) = test_state("prompt-retracted-ev");
+        let agent_id = format!("agt_retract_{}", uuid::Uuid::now_v7().simple());
+
+        let prompted = state
+            .store
+            .append_event(
+                "agent.prompted",
+                Some(agent_id.clone()),
+                None,
+                json!({
+                    "agent_id": agent_id,
+                    "prompt": "failed delivery prompt",
+                }),
+            )
+            .unwrap();
+
+        emit_prompt_retracted(&state, &agent_id, None, Some(prompted.seq));
+
+        let (events, _, _) = state.store.list_events_after(0, 50).unwrap();
+        let retracted = events
+            .iter()
+            .find(|e| {
+                e.event_type == "agent.prompt_retracted"
+                    && e.entity_id.as_deref() == Some(agent_id.as_str())
+            })
+            .expect("agent.prompt_retracted event must be appended");
+        assert_eq!(
+            retracted.payload.get("retracted_seq").and_then(|v| v.as_i64()),
+            Some(prompted.seq)
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

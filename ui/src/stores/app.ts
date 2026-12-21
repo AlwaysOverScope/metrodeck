@@ -27,6 +27,10 @@ import {
   mergeSyncedManagedInfrasList,
   needsCloudMachinePublish,
 } from '@/utils/cloudPeerMerge';
+import {
+  normalizeQueuedPromptText,
+  retainInFlightOptimisticQueueItems,
+} from '@/utils/chatQueueDedup';
 import { reconcileUsageSummary } from '@/utils/usageLimits';
 import {
   isRemoteUpdateInProgressStatus,
@@ -306,6 +310,8 @@ export interface QueuedPromptItem {
   source: string;
   waiting_for_infra?: string | null;
   created_at: string;
+  /** Optional originating outbox command ID for optimistic / tracked queue items. */
+  command_id?: string;
 }
 
 export interface PendingQuickSpawnIntent {
@@ -974,6 +980,7 @@ export const useAppStore = defineStore('app', () => {
         totalCount?: number;
         startIndex?: number;
         hasMore?: boolean;
+        partial?: boolean;
         queued_prompts?: QueuedPromptItem[];
         status?: AgentSessionSpec['status'];
       }
@@ -2383,6 +2390,7 @@ export const useAppStore = defineStore('app', () => {
           totalCount: mergedSnap.totalCount ?? mergedSnap.messages.length,
           startIndex: mergedSnap.startIndex ?? 0,
           hasMore: Boolean(mergedSnap.hasMore),
+          partial: Boolean(data.partial) && (mergedSnap.startIndex ?? 0) === 0,
           queued_prompts: data.queued_prompts,
           status: data.status,
         },
@@ -2467,6 +2475,7 @@ export const useAppStore = defineStore('app', () => {
                   totalCount: mergedSnap.totalCount ?? mergedSnap.messages.length,
                   startIndex: mergedSnap.startIndex ?? 0,
                   hasMore: Boolean(mergedSnap.hasMore),
+                  partial: Boolean(data.partial) && (mergedSnap.startIndex ?? 0) === 0,
                   queued_prompts: data.queued_prompts,
                   status: data.status,
                 },
@@ -4550,7 +4559,7 @@ export const useAppStore = defineStore('app', () => {
   function setAgentQueue(
     agentId: string,
     items: QueuedPromptItem[],
-    opts?: { serverSeq?: number }
+    opts?: { serverSeq?: number; replaceOptimistic?: boolean }
   ): boolean {
     const incomingSeq = opts?.serverSeq;
     const lastSeq = lastQueueServerSeqByAgent.get(agentId);
@@ -4563,15 +4572,41 @@ export const useAppStore = defineStore('app', () => {
         lastSeq === undefined ? incomingSeq : Math.max(lastSeq, incomingSeq)
       );
     }
-    const filtered = filterDismissedQueueItems(
-      items,
-      dismissedQueueIdsByAgent.get(agentId),
-      Date.now()
-    );
+    const nowMs = Date.now();
+    const dismissedMap = dismissedQueueIdsByAgent.get(agentId);
+    const filtered = filterDismissedQueueItems(items, dismissedMap, nowMs);
+    let nextItems = filtered;
+    if (!opts?.replaceOptimistic) {
+      const prevItems = agentQueues.value[agentId] ?? [];
+      if (prevItems.some((q) => q.id.startsWith('opt-q-'))) {
+        const inFlightOutboxCommandIds = new Set<string>();
+        const inFlightOutboxNorms = new Set<string>();
+        for (const e of outbox.value) {
+          if (
+            e.command.action.type === 'prompt_agent' &&
+            e.command.action.agent_id === agentId &&
+            (e.status === 'queued' || e.status === 'in_flight' || e.status === 'ambiguous_retry')
+          ) {
+            inFlightOutboxCommandIds.add(e.command.command_id);
+            const norm = normalizeQueuedPromptText(e.command.action.request.prompt);
+            if (norm) inFlightOutboxNorms.add(norm);
+          }
+        }
+        nextItems = retainInFlightOptimisticQueueItems({
+          previousItems: prevItems,
+          incomingItems: filtered,
+          nowMs,
+          ackedCommandIds: ackedCommandIds.value,
+          inFlightOutboxCommandIds,
+          inFlightOutboxNorms,
+          dismissedIds: dismissedMap,
+        });
+      }
+    }
     queueMutationSeqByAgent.set(agentId, (queueMutationSeqByAgent.get(agentId) ?? 0) + 1);
     agentQueues.value = {
       ...agentQueues.value,
-      [agentId]: filtered,
+      [agentId]: nextItems,
     };
     scheduleOfflineSnapshotSave();
     return true;
@@ -4732,7 +4767,7 @@ export const useAppStore = defineStore('app', () => {
 
   async function getAgentTranscript(
     agentId: string,
-    opts?: { limit?: number; beforeIndex?: number; signal?: AbortSignal }
+    opts?: { limit?: number; beforeIndex?: number; beforeId?: string; signal?: AbortSignal }
   ) {
     return api.getAgentTranscript(agentId, opts);
   }

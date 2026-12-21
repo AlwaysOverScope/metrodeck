@@ -53,14 +53,55 @@ pub fn tmux_session_name(agent_id: &str, _label: Option<&str>) -> String {
     }
 }
 
+#[cfg(test)]
+fn default_isolated_test_tmux_socket() -> String {
+    static TEST_SOCK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEST_SOCK
+        .get_or_init(|| {
+            let sock = format!("metrodeck-test-{}", std::process::id());
+            #[cfg(unix)]
+            {
+                extern "C" fn cleanup_test_tmux_server() {
+                    let sock = format!("metrodeck-test-{}", std::process::id());
+                    let _ = std::process::Command::new("tmux")
+                        .args(["-L", &sock, "kill-server"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                unsafe {
+                    libc::atexit(cleanup_test_tmux_server);
+                }
+            }
+            sock
+        })
+        .clone()
+}
+
 /// Optional private tmux server socket (`AE_TMUX_SOCKET`, matching Clawtree's
 /// `CLAWTREE_TMUX_SOCKET` pattern) so integration tests & crash simulations run completely
 /// isolated from user tmux sessions.
+///
+/// Under `#[cfg(test)]`, defaults to a per-process isolated socket (`metrodeck-test-<pid>`) with
+/// automatic `kill-server` cleanup on exit so `cargo test` can never leak sessions into the host's
+/// default live tmux server.
 pub fn tmux_socket_name() -> Option<String> {
-    std::env::var("AE_TMUX_SOCKET")
+    if let Some(explicit) = std::env::var("AE_TMUX_SOCKET")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+    {
+        return Some(explicit);
+    }
+    #[cfg(test)]
+    {
+        return Some(default_isolated_test_tmux_socket());
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
 }
 
 /// Shorthand for a native `tmux` subprocess command honoring `AE_TMUX_SOCKET`.
@@ -233,7 +274,7 @@ pub(crate) fn mark_tmux_session_unconfigured(session_name: &str) {
 }
 
 /// Apply embedded MetroDeck tmux options (`mouse on`, `status off`, `window-size latest`,
-/// `aggressive-resize on`, `history-limit 10000`) to a session in a **single** batched `tmux`
+/// `aggressive-resize on`, `history-limit 2500`) to a session in a **single** batched `tmux`
 /// invocation (instead of 7 sequential subprocess spawns!). Uses the `=session:` target form so
 /// tmux 3.2a (Ubuntu 22.04) and newer accept it reliably, and caches already-configured live
 /// sessions in memory so subsequent WebSocket attaches skip the subprocess completely.
@@ -255,7 +296,7 @@ async fn configure_tmux_session_options(
     batch_cmd.args([
         "set-option", "-t", opt_target.as_str(), "status", "off", ";",
         "set-option", "-t", opt_target.as_str(), "mouse", "on", ";",
-        "set-option", "-t", opt_target.as_str(), "history-limit", "10000", ";",
+        "set-option", "-t", opt_target.as_str(), "history-limit", "2500", ";",
         "set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color", ";",
         "set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off", ";",
         "set-window-option", "-t", opt_target.as_str(), "window-size", "latest", ";",
@@ -278,7 +319,7 @@ async fn configure_tmux_session_options(
     for opt in [
         ["set-option", "-t", opt_target.as_str(), "status", "off"],
         ["set-option", "-t", opt_target.as_str(), "mouse", "on"],
-        ["set-option", "-t", opt_target.as_str(), "history-limit", "10000"],
+        ["set-option", "-t", opt_target.as_str(), "history-limit", "2500"],
         ["set-option", "-t", opt_target.as_str(), "default-terminal", "tmux-256color"],
         ["set-window-option", "-t", opt_target.as_str(), "pane-border-status", "off"],
         ["set-window-option", "-t", opt_target.as_str(), "window-size", "latest"],
@@ -1422,32 +1463,60 @@ pub async fn send_prompt_to_tmux(
         let _ = send_enter_key_for(&exact_target, exec_target, exec_distro.as_deref()).await;
     }
 
-    if delivery == PromptDelivery::RejectedBusy {
-        tracing::warn!(
-            agent_id = %agent_id,
-            tmux_session = %session_name,
-            "AGY rejected prompt because executor has not processed the previous input yet"
-        );
-        return Err(format!(
-            "{TMUX_EXECUTOR_BUSY_PREFIX} executor has not processed the previous input yet in tmux session `{session_name}`"
-        ));
+    match delivery {
+        PromptDelivery::RejectedBusy => {
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "AGY rejected prompt because executor has not processed the previous input yet"
+            );
+        }
+        PromptDelivery::NeverArrived => {
+            // Nothing in this pane took the prompt — the agent CLI is gone and a bare shell ate it.
+            // Returning `Err` routes into the caller's retry-then-surface path, which recreates the
+            // session and shows the failure, instead of acking a prompt that does not exist anywhere.
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "prompt left no trace in the pane; agent CLI is not running"
+            );
+        }
+        PromptDelivery::DraftUnsent => {
+            tracing::warn!(
+                agent_id = %agent_id,
+                tmux_session = %session_name,
+                "prompt remained unsent in the tmux draft buffer after all Enter retries"
+            );
+        }
+        PromptDelivery::Submitted => {}
     }
 
-    if delivery == PromptDelivery::NeverArrived {
-        // Nothing in this pane took the prompt — the agent CLI is gone and a bare shell ate it.
-        // Returning `Err` routes into the caller's retry-then-surface path, which recreates the
-        // session and shows the failure, instead of acking a prompt that does not exist anywhere.
-        tracing::warn!(
-            agent_id = %agent_id,
-            tmux_session = %session_name,
-            "prompt left no trace in the pane; agent CLI is not running"
-        );
-        return Err(format!(
-            "prompt was not delivered: no agent CLI is running in tmux session `{session_name}`"
-        ));
-    }
+    finalize_prompt_delivery(delivery, &session_name)?;
 
     Ok((session_name, before, created))
+}
+
+/// Convert the final post-retry [`PromptDelivery`] verdict into an explicit `Result`.
+///
+/// Only [`PromptDelivery::Submitted`] succeeds; `DraftUnsent` after all Enter retries MUST return
+/// `Err` so the caller retracts `agent.prompted` / surfaces the failure instead of reporting a
+/// stuck draft as delivered.
+pub(crate) fn finalize_prompt_delivery(
+    delivery: PromptDelivery,
+    session_name: &str,
+) -> Result<(), String> {
+    match delivery {
+        PromptDelivery::Submitted => Ok(()),
+        PromptDelivery::RejectedBusy => Err(format!(
+            "{TMUX_EXECUTOR_BUSY_PREFIX} executor has not processed the previous input yet in tmux session `{session_name}`"
+        )),
+        PromptDelivery::NeverArrived => Err(format!(
+            "prompt was not delivered: no agent CLI is running in tmux session `{session_name}`"
+        )),
+        PromptDelivery::DraftUnsent => Err(format!(
+            "prompt was not delivered: text remained unsent in the tmux draft buffer after Enter retries in tmux session `{session_name}`"
+        )),
+    }
 }
 
 fn is_tui_rule_line(line: &str) -> bool {
@@ -3073,14 +3142,20 @@ fn apply_isolated_tmux_env_for(
     unset_keys
 }
 
-/// Prepend `-- env -u KEY1 -u KEY2 ...` to `tmux new-session`'s command argv so ambient host
-/// API keys are truly unset (not empty-string) inside OAuth sessions.
-fn push_unset_env_prefix(create: &mut Command, unset_keys: &[&str]) {
-    if !unset_keys.is_empty() {
+/// Prepend `-- [systemd-run/ionice/nice] env -u KEY1 -u KEY2 ...` to `tmux new-session`'s
+/// command argv so agent workloads stay bounded below daemon priority and ambient host API keys
+/// are truly unset (not empty-string) inside OAuth sessions.
+fn push_unset_env_prefix(create: &mut Command, unset_keys: &[&str], resource_prefix: &[String]) {
+    if !unset_keys.is_empty() || !resource_prefix.is_empty() {
         create.arg("--");
-        create.arg("env");
-        for k in unset_keys {
-            create.args(["-u", k]);
+        for arg in resource_prefix {
+            create.arg(arg);
+        }
+        if !unset_keys.is_empty() {
+            create.arg("env");
+            for k in unset_keys {
+                create.args(["-u", k]);
+            }
         }
     }
 }
@@ -3427,6 +3502,11 @@ pub async fn ensure_tmux_session_detailed(
     };
 
     let daemon_url = local_daemon_http_url(state);
+    let agent_resource_prefix: Vec<String> = if !cross_to_windows && !cross_to_wsl {
+        crate::resource_guard::tmux_agent_prefix_args(state)
+    } else {
+        Vec::new()
+    };
     let pipeline_mode = linked_project
         .as_ref()
         .map(crate::code_review::project_git_pipeline_mode)
@@ -3562,7 +3642,7 @@ pub async fn ensure_tmux_session_detailed(
                     .unwrap_or_else(|| "agy".to_string());
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 let mut explicit_agy_mode_set = false;
                 if yolo_enabled {
                     create.args([
@@ -3663,7 +3743,7 @@ pub async fn ensure_tmux_session_detailed(
                     .unwrap_or_else(|| "claude".to_string());
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.args([claude_bin.as_str(), "--add-dir", &uploads_arg]);
                 if let Some(ref mcp_path) = mcp_cfg_path {
                     let mcp_arg = translate_arg_path(mcp_path);
@@ -3745,7 +3825,7 @@ pub async fn ensure_tmux_session_detailed(
                     .unwrap_or_else(|| "codex".to_string());
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.arg(codex_bin);
                 if yolo_enabled {
                     create.arg("--dangerously-bypass-approvals-and-sandbox");
@@ -3762,7 +3842,7 @@ pub async fn ensure_tmux_session_detailed(
                         exec_target,
                         git_helper_path,
                     );
-                    push_unset_env_prefix(&mut create, &unset_keys);
+                    push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                     create.arg(exe.to_string_lossy().as_ref());
                 } else {
                     configure_windows_powershell_fallback(
@@ -3778,7 +3858,7 @@ pub async fn ensure_tmux_session_detailed(
             } else {
                 let unset_keys =
                     apply_isolated_tmux_env_for(&mut create, &merged_env, exec_target, git_helper_path);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.arg(bin);
             }
         }
@@ -3791,7 +3871,7 @@ pub async fn ensure_tmux_session_detailed(
                     } else {
                         CONFLICTING_PROVIDER_ENV_KEYS.to_vec()
                     };
-                    push_unset_env_prefix(&mut create, &unset_keys);
+                    push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                     create.arg(exe.to_string_lossy().as_ref());
                 } else {
                     configure_windows_powershell_fallback(
@@ -3810,7 +3890,7 @@ pub async fn ensure_tmux_session_detailed(
                 } else {
                     CONFLICTING_PROVIDER_ENV_KEYS.to_vec()
                 };
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.arg(bin);
             }
         }
@@ -3837,7 +3917,7 @@ pub async fn ensure_tmux_session_detailed(
                 create.args(["-e", "AE_TMUX_UNAUTH=1"]);
                 create.args(["-e", &format!("AE_TMUX_NOTICE={notice}")]);
                 create.args(["-e", &format!("AE_TMUX_RT={}", rt.default_command())]);
-                push_unset_env_prefix(&mut create, &unset_keys);
+                push_unset_env_prefix(&mut create, &unset_keys, &agent_resource_prefix);
                 create.args([
                     "bash",
                     "-lc",
@@ -6499,7 +6579,9 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
     };
     let master = pair.master;
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // Bounded channel (64 × 16 KiB = 1 MiB max queued per pane) applies kernel PTY backpressure
+    // so runaway build output or slow Tailscale/mobile clients cannot grow daemon RAM unboundedly.
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
 
     // Blocking reader thread streaming PTY bytes -> async WebSocket
     std::thread::spawn(move || {
@@ -6508,7 +6590,7 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if out_tx.send(buf[..n].to_vec()).is_err() {
+                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
                         break;
                     }
                 }
@@ -8035,5 +8117,46 @@ mod image_caption_tests {
         assert!(shells_stale.is_empty(), "stale AGY background task must expire");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finalize_prompt_delivery_returns_err_when_draft_remains_unsent() {
+        use super::{finalize_prompt_delivery, is_tmux_executor_busy_error, PromptDelivery};
+
+        assert!(finalize_prompt_delivery(PromptDelivery::Submitted, "mdt-test").is_ok());
+
+        let draft_err = finalize_prompt_delivery(PromptDelivery::DraftUnsent, "mdt-test")
+            .expect_err("DraftUnsent after all Enter retries must fail delivery");
+        assert!(
+            draft_err.contains("draft buffer") && draft_err.contains("mdt-test"),
+            "unexpected DraftUnsent error: {draft_err}"
+        );
+        assert!(
+            !is_tmux_executor_busy_error(&draft_err),
+            "DraftUnsent must not be misclassified as executor_busy"
+        );
+
+        let busy_err = finalize_prompt_delivery(PromptDelivery::RejectedBusy, "mdt-test")
+            .expect_err("RejectedBusy must fail delivery");
+        assert!(is_tmux_executor_busy_error(&busy_err));
+
+        let never_err = finalize_prompt_delivery(PromptDelivery::NeverArrived, "mdt-test")
+            .expect_err("NeverArrived must fail delivery");
+        assert!(never_err.contains("no agent CLI is running"));
+    }
+
+    #[test]
+    fn unit_tests_default_to_isolated_tmux_socket() {
+        if std::env::var("AE_TMUX_SOCKET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            let sock = super::tmux_socket_name().expect("unit tests must isolate tmux socket");
+            assert!(
+                sock.starts_with("metrodeck-test-"),
+                "expected isolated metrodeck-test-* socket, got {sock}"
+            );
+        }
     }
 }

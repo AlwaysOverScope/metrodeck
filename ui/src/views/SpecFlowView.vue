@@ -16,6 +16,7 @@ import {
   type BoardPdfExportResult,
   type BoardPngExportResult,
 } from '@/utils/canvasPdfExport';
+import { buildCanvasViewportKey } from '@/utils/canvasViewport';
 import { exportMarkdownToPdf } from '@/utils/markdownPdfExport';
 import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeApprovalCard from '@/components/AeApprovalCard.vue';
@@ -253,6 +254,44 @@ async function handleExportActiveMarkdownPdf() {
     );
   } finally {
     exportingMdPdf.value = false;
+  }
+}
+
+const canvasSelectionCount = ref(0);
+const activeBoardViewportKey = computed(() =>
+  buildCanvasViewportKey(sf.projectId, sf.activeSpecPath)
+);
+const activeBoardModelValue = computed(() =>
+  sf.activeContentLoadedPath === sf.activeSpecPath ? sf.activeContent : ''
+);
+
+async function handleExportActiveBoardSelectedPdf() {
+  overflowOpen.value = false;
+  exportMenuOpen.value = false;
+  if (!activeSpecPath.value || !activeIsBoard.value || !canvasBoardRef.value) return;
+  try {
+    await canvasBoardRef.value.exportSelectedToPdf();
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PDF export failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+async function handleExportActiveBoardSelectedPng() {
+  overflowOpen.value = false;
+  exportMenuOpen.value = false;
+  if (!activeSpecPath.value || !activeIsBoard.value || !canvasBoardRef.value) return;
+  try {
+    await canvasBoardRef.value.exportSelectedToPng();
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'PNG export failed',
+      err instanceof Error ? err.message : String(err)
+    );
   }
 }
 
@@ -1008,10 +1047,30 @@ onMounted(async () => {
   }
 });
 
+watch(
+  () => sf.projectId,
+  (nextPid, prevPid) => {
+    if (nextPid !== prevPid) {
+      activeSubView.value = 'doc';
+    }
+  }
+);
+
 onActivated(() => {
   isSpecFlowActive.value = true;
   sf.startBackgroundSync();
-  void sf.refreshNotesTree();
+  const remembered = settings.getRememberedProjectNote(sf.projectId);
+  if (sf.notesTree.length === 0 || !sf.activeSpecPath) {
+    void sf.loadProject();
+  } else if (
+    remembered &&
+    remembered !== sf.activeSpecPath &&
+    sf.notesTree.some((e) => e.kind === 'file' && e.rel_path === remembered)
+  ) {
+    void sf.openSpec(remembered);
+  } else {
+    void sf.refreshNotesTree();
+  }
   if (selectedAgent.value) {
     void sf.refreshAgentTranscript(selectedAgent.value.entity_id);
   }
@@ -2053,6 +2112,36 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
                   </svg>
                 </button>
                 <div v-if="exportMenuOpen" class="sf-pop-menu" role="menu">
+                  <template v-if="canvasSelectionCount > 0">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="sf-pop-item"
+                      data-testid="board-export-selected-pdf-btn"
+                      @click="void handleExportActiveBoardSelectedPdf()"
+                    >
+                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                        <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="1.6" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.4 1.8" />
+                        <path d="M8 5.2v5.4m0 0-2-2m2 2 2-2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <span>Export Selected as PDF ({{ canvasSelectionCount }})</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="sf-pop-item"
+                      data-testid="board-export-selected-png-btn"
+                      @click="void handleExportActiveBoardSelectedPng()"
+                    >
+                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                        <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="1.6" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.4 1.8" />
+                        <circle cx="5.8" cy="6" r="1.05" stroke="currentColor" stroke-width="1.15" />
+                        <path d="M3.4 11.4 6.4 8.6l2 1.9 1.8-2 2.2 2.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <span>Export Selected as PNG ({{ canvasSelectionCount }})</span>
+                    </button>
+                    <div class="sf-pop-divider" role="separator" />
+                  </template>
                   <button
                     type="button"
                     role="menuitem"
@@ -2449,13 +2538,15 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
             <div v-else-if="activeIsBoard" class="sf-canvas-wrap">
               <AeCanvasBoard
                 ref="canvasBoardRef"
-                :key="sf.activeSpecPath || 'empty'"
-                :model-value="sf.activeContent"
+                :key="activeBoardViewportKey || sf.activeSpecPath || 'empty'"
+                :viewport-key="activeBoardViewportKey"
+                :model-value="activeBoardModelValue"
                 :board-title="activeBreadcrumb.title"
                 :controlled-history="true"
                 :can-undo="sf.canUndoPath(activeSpecPath)"
                 :can-redo="sf.canRedoPath(activeSpecPath)"
                 @update:model-value="sf.updateActiveContent"
+                @selection-change="canvasSelectionCount = $event"
                 @undo="handleUndoActive"
                 @redo="handleRedoActive"
                 @dispatch-selection="handleCanvasDispatch"

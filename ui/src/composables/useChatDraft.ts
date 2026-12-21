@@ -3,7 +3,11 @@ import { ref, unref, watch, onActivated, onDeactivated, onUnmounted, type MaybeR
 import { durableStorage } from '@/services/storage';
 import { useCollabStore } from '@/stores/collab';
 import { useSettingsStore } from '@/stores/settings';
-import { shouldFlushDraftValue, shouldPersistDraft } from '@/utils/chatDraftGate';
+import {
+  createCollabDraftClearQueue,
+  shouldFlushDraftValue,
+  shouldPersistDraft,
+} from '@/utils/chatDraftGate';
 import {
   makeDraftRoomId,
   reconcileIncomingDraft,
@@ -79,6 +83,27 @@ export function useChatDraft(
   let activeCollabRoomId: string | null = null;
   let isActiveView = true;
   const draftVersions: Record<string, number> = {};
+  const clearQueue = createCollabDraftClearQueue();
+  const pendingDraftClears = clearQueue.pendingDraftClears;
+
+  function flushPendingDraftClears() {
+    if (!collab || collab.connectionState !== 'connected' || pendingDraftClears.size === 0) return;
+    clearQueue.flushOnReconnect((payload) => {
+      collab.publishDraftClear(payload);
+    });
+  }
+
+  if (collab) {
+    watch(
+      () => collab.connectionState,
+      (state) => {
+        if (state === 'connected') {
+          flushPendingDraftClears();
+        }
+      },
+      { flush: 'sync' }
+    );
+  }
 
   // Authoritative, synchronous, and never waits on storage.
   const cache: Record<string, string> = {};
@@ -138,12 +163,22 @@ export function useChatDraft(
   function attachCollabRoom(key: string | null | undefined) {
     detachCollabRoom();
     if (!isActiveView || !collab || !settings || !key) return;
+    if (collab.connectionState === 'connected') {
+      flushPendingDraftClears();
+    }
     const pid = resolveCollabProjectId() || 'global';
-    const roomId = makeDraftRoomId(pid, `${opts.storagePrefix}:${key}`);
+    const sessionKey = `${opts.storagePrefix}:${key}`;
+    const roomId = makeDraftRoomId(pid, sessionKey);
     activeCollabRoomId = roomId;
     leaveCollabRoom = collab.joinRoom(roomId);
-    unsubDraftUpdate = collab.onDraftUpdate(roomId, (incoming) => {
+    unsubDraftUpdate = collab.onDraftUpdate(roomId, (incoming, meta) => {
       if (conversationKey.value !== key || isPaused()) return;
+      if (pendingDraftClears.has(sessionKey) && collab.connectionState === 'connected') {
+        flushPendingDraftClears();
+      }
+      if (clearQueue.shouldIgnoreIncomingDraft(sessionKey, Boolean(meta?.fromSnapshot))) {
+        return;
+      }
       if (incoming.updated_by.client_id === collab.effectiveClientId) {
         draftVersions[key] = Math.max(draftVersions[key] ?? 0, incoming.version);
         return;
@@ -186,6 +221,10 @@ export function useChatDraft(
   }
 
   function clear() {
+    if (collabTimer) {
+      clearTimeout(collabTimer);
+      collabTimer = null;
+    }
     const key = conversationKey.value;
     if (!key) {
       text.value = '';
@@ -195,15 +234,24 @@ export function useChatDraft(
     text.value = '';
     loading = false;
     flushKey(key, '', true);
-    if (collab && activeCollabRoomId) {
+    if (collab) {
+      const pid = resolveCollabProjectId() || 'global';
+      const sessionKey = `${opts.storagePrefix}:${key}`;
+      const roomId = activeCollabRoomId || makeDraftRoomId(pid, sessionKey);
       const nextVer = (draftVersions[key] ?? 0) + 1;
       draftVersions[key] = nextVer;
-      collab.publishDraftClear({
-        roomId: activeCollabRoomId,
-        projectId: resolveCollabProjectId() || 'global',
-        sessionKey: `${opts.storagePrefix}:${key}`,
+      const clearPayload = {
+        roomId,
+        projectId: pid,
+        sessionKey,
         version: nextVer,
-      });
+      };
+      if (collab.connectionState === 'connected') {
+        clearQueue.markLocalDraftEdited(sessionKey);
+        collab.publishDraftClear(clearPayload);
+      } else {
+        clearQueue.recordOfflineClear(clearPayload);
+      }
     }
   }
 
@@ -254,6 +302,9 @@ export function useChatDraft(
   watch(text, (value) => {
     const key = conversationKey.value;
     if (!shouldPersistDraft({ loading, paused: isPaused(), hasKey: Boolean(key) }) || !key) return;
+    if (value.length > 0) {
+      clearQueue.markLocalDraftEdited(`${opts.storagePrefix}:${key}`);
+    }
     cache[key] = value;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
