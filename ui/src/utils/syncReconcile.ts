@@ -1,4 +1,5 @@
 import { infraMatchesServerUrl, type FailoverInfraLike } from './endpointFailover.ts';
+import { isActiveUpdateJobState } from './machineUpdateState.ts';
 
 export const TERMINAL_APPROVAL_CACHE_TTL_MS = 30_000;
 export const LIVE_PROMPT_STATUS_GRACE_MS = 6_000;
@@ -394,7 +395,7 @@ export function reconcileFederatedPeerAgents<T extends PeerAgentLike>(opts: {
   for (const inf of opts.managedInfras) {
     if (!inf.id) continue;
     healthByInfra.set(inf.id, inf.health ?? 'unknown');
-    if (inf.metadata?.update_state === 'updating') {
+    if (isActiveUpdateJobState(inf.metadata?.update_state)) {
       updatingInfraIds.add(inf.id);
     }
   }
