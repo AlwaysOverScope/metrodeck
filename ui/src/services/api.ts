@@ -651,10 +651,14 @@ export class AeApiClient {
     mime_type: string;
     size_bytes: number;
   }> {
-    return this.request(`/api/v1/agents/${encodeURIComponent(id)}/attachments`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    return this.request(
+      `/api/v1/agents/${encodeURIComponent(id)}/attachments`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      45_000
+    );
   }
 
   async getAgentTranscript(

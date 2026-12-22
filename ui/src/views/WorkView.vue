@@ -65,6 +65,13 @@ import {
 import { backgroundPillLabel, splitBackgroundActivity } from '@/utils/backgroundActivity';
 import { sendProgress } from '@/utils/sendProgress';
 import {
+  computeProgressRingMetrics,
+  nextSimulatedUploadProgress,
+  resolveAttachmentsForSend,
+  type AttachmentUploadResult,
+  type AttachmentUploadStatus,
+} from '@/utils/attachmentUpload';
+import {
   buildChatFeedQueueNorms,
   findOrphanedOutboxPrompts,
   loadPersistedLocalPending,
@@ -1399,13 +1406,99 @@ interface PastedImageItem {
   mimeType: string;
   sizeBytes: number;
   dataUrl: string;
+  status: AttachmentUploadStatus;
+  progress: number;
+  uploadedPath?: string | null;
+  uploadedUrl?: string | null;
+  uploadedForAgentId?: string | null;
+  uploadError?: string | null;
+  uploadPromise?: Promise<AttachmentUploadResult> | null;
 }
 
 const pastedImages = ref<PastedImageItem[]>([]);
+const attachmentProgressTimers = new Map<string, ReturnType<typeof setInterval>>();
 const uploadingImages = ref(false);
 const dragOverComposer = ref(false);
 const imageInputEl = ref<HTMLInputElement | null>(null);
 const lightboxImageUrl = ref<string | null>(null);
+
+function stopAttachmentProgressTimer(id: string) {
+  const timer = attachmentProgressTimers.get(id);
+  if (timer) {
+    clearInterval(timer);
+    attachmentProgressTimers.delete(id);
+  }
+}
+
+function updatePastedImage(id: string, patch: Partial<PastedImageItem>) {
+  const idx = pastedImages.value.findIndex((item) => item.id === id);
+  if (idx < 0) return;
+  const next = pastedImages.value.slice();
+  next[idx] = { ...next[idx], ...patch };
+  pastedImages.value = next;
+}
+
+function startAttachmentUpload(item: PastedImageItem, entityId: string): Promise<AttachmentUploadResult> {
+  stopAttachmentProgressTimer(item.id);
+  updatePastedImage(item.id, {
+    status: 'uploading',
+    progress: 12,
+    uploadedForAgentId: entityId,
+    uploadError: null,
+  });
+
+  const timer = setInterval(() => {
+    const current = pastedImages.value.find((p) => p.id === item.id);
+    if (!current || current.status !== 'uploading') {
+      stopAttachmentProgressTimer(item.id);
+      return;
+    }
+    updatePastedImage(item.id, {
+      progress: nextSimulatedUploadProgress(current.progress),
+    });
+  }, 180);
+  attachmentProgressTimers.set(item.id, timer);
+
+  const uploadPromise: Promise<AttachmentUploadResult> = app
+    .uploadAgentAttachment(entityId, {
+      filename: item.name,
+      mime_type: item.mimeType,
+      data_base64: item.dataUrl,
+    })
+    .then((res) => {
+      stopAttachmentProgressTimer(item.id);
+      updatePastedImage(item.id, {
+        status: 'uploaded',
+        progress: 100,
+        uploadedPath: res.path,
+        uploadedUrl: res.url,
+        uploadedForAgentId: entityId,
+        uploadError: null,
+        uploadPromise: null,
+      });
+      return { path: res.path, url: res.url };
+    })
+    .catch((err) => {
+      stopAttachmentProgressTimer(item.id);
+      const msg = err instanceof Error ? err.message : String(err);
+      updatePastedImage(item.id, {
+        status: 'error',
+        progress: 0,
+        uploadError: msg,
+        uploadPromise: null,
+      });
+      throw err;
+    });
+
+  updatePastedImage(item.id, { uploadPromise });
+  return uploadPromise;
+}
+
+function retryPastedImageUpload(item: PastedImageItem) {
+  const entityId = activeSession.value?.entityId;
+  if (!entityId) return;
+  void startAttachmentUpload(item, entityId).catch(() => {});
+}
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -1419,6 +1512,13 @@ function readFileAsDataUrl(file: File): Promise<string> {
 async function addImageFiles(files: FileList | File[]) {
   const arr = Array.from(files).filter((f) => f.type.startsWith('image/'));
   if (arr.length === 0) return;
+  const liveEntityId =
+    activeSession.value && !activeSession.value.pending && activeSession.value.entityId
+      ? activeSession.value.entityId
+      : null;
+  const canEagerUpload = Boolean(
+    liveEntityId && !app.hasNoDaemonBackend && app.syncState !== 'offline'
+  );
   for (const file of arr) {
     if (file.size > 20 * 1024 * 1024) {
       app.addToast('warning', 'Image too large', `${file.name || 'Image'} exceeds 20 MB limit`);
@@ -1427,13 +1527,22 @@ async function addImageFiles(files: FileList | File[]) {
     try {
       const dataUrl = await readFileAsDataUrl(file);
       if (!dataUrl) continue;
-      pastedImages.value.push({
+      const item: PastedImageItem = {
         id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         name: file.name || `pasted-image.${(file.type.split('/')[1] || 'png').replace('jpeg', 'jpg')}`,
         mimeType: file.type || 'image/png',
         sizeBytes: file.size,
         dataUrl,
-      });
+        status: canEagerUpload ? 'uploading' : 'pending',
+        progress: canEagerUpload ? 12 : 0,
+        uploadedForAgentId: liveEntityId,
+      };
+      pastedImages.value = [...pastedImages.value, item];
+      if (canEagerUpload && liveEntityId) {
+        void startAttachmentUpload(item, liveEntityId).catch(() => {
+          // Error badge is rendered directly on the thumbnail; retryable via click or Send.
+        });
+      }
     } catch {
       app.addToast('danger', 'Failed to read pasted image');
     }
@@ -1441,6 +1550,7 @@ async function addImageFiles(files: FileList | File[]) {
 }
 
 function removePastedImage(id: string) {
+  stopAttachmentProgressTimer(id);
   pastedImages.value = pastedImages.value.filter((img) => img.id !== id);
 }
 
@@ -9070,16 +9180,21 @@ async function sendPrompt(immediate = false) {
 
   let text = rawText;
   if (imagesToUpload.length > 0 && s.entityId) {
-    uploadingImages.value = true;
+    const targetEntityId = s.entityId;
+    const needsWait = imagesToUpload.some(
+      (img) =>
+        img.status !== 'uploaded' ||
+        !img.uploadedPath ||
+        img.uploadedForAgentId !== targetEntityId
+    );
+    if (needsWait) {
+      uploadingImages.value = true;
+    }
     try {
-      const uploaded = await Promise.all(
-        imagesToUpload.map((img) =>
-          app.uploadAgentAttachment(s.entityId!, {
-            filename: img.name,
-            mime_type: img.mimeType,
-            data_base64: img.dataUrl,
-          })
-        )
+      const uploaded = await resolveAttachmentsForSend(
+        imagesToUpload,
+        targetEntityId,
+        (img, entityId) => startAttachmentUpload(img, entityId)
       );
       const attachLines = uploaded.map((u) => `[Attached image: ${u.path}]`).join('\n');
       text = text ? `${text}\n\n${attachLines}` : attachLines;
@@ -9093,6 +9208,10 @@ async function sendPrompt(immediate = false) {
     } finally {
       uploadingImages.value = false;
     }
+  }
+
+  for (const img of imagesToUpload) {
+    stopAttachmentProgressTimer(img.id);
   }
 
   suppressDraftWatch = true;
@@ -14638,13 +14757,56 @@ async function quickApproveSessionReview(approvalId: string) {
             </div>
             <!-- Pasted / Attached Image Thumbnails -->
             <div v-if="pastedImages.length > 0" class="t3-attach-strip">
-              <div v-for="img in pastedImages" :key="img.id" class="t3-attach-thumb">
+              <div
+                v-for="img in pastedImages"
+                :key="img.id"
+                class="t3-attach-thumb"
+                :class="{
+                  't3-attach-thumb--uploading': img.status === 'uploading',
+                  't3-attach-thumb--error': img.status === 'error',
+                }"
+              >
                 <img
                   :src="img.dataUrl"
                   :alt="img.name"
                   class="t3-attach-thumb__img"
                   @click="lightboxImageUrl = img.dataUrl"
                 />
+                <div
+                  v-if="img.status === 'uploading'"
+                  class="t3-attach-thumb__overlay"
+                  role="progressbar"
+                  :aria-valuenow="Math.round(img.progress)"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-label="Uploading screenshot"
+                  title="Uploading to session host (you can still send)"
+                >
+                  <svg class="t3-attach-ring" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
+                    <circle class="t3-attach-ring__track" cx="16" cy="16" r="12" />
+                    <circle
+                      class="t3-attach-ring__fill"
+                      cx="16"
+                      cy="16"
+                      r="12"
+                      :stroke-dasharray="computeProgressRingMetrics(img.progress, 12).circumference"
+                      :stroke-dashoffset="computeProgressRingMetrics(img.progress, 12).dashoffset"
+                    />
+                  </svg>
+                </div>
+                <button
+                  v-else-if="img.status === 'error'"
+                  type="button"
+                  class="t3-attach-thumb__overlay t3-attach-thumb__overlay--error"
+                  :title="`Upload failed: ${img.uploadError || 'Click to retry'}`"
+                  aria-label="Retry screenshot upload"
+                  @click.stop="retryPastedImageUpload(img)"
+                >
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                    <polyline points="21 3 21 9 15 9" />
+                  </svg>
+                </button>
                 <button
                   type="button"
                   class="t3-attach-thumb__remove"
@@ -19486,6 +19648,64 @@ async function quickApproveSessionReview(approvalId: string) {
   background: var(--ae-rose-solid);
   border-color: var(--ae-rose-solid);
   color: #ffffff;
+}
+
+.t3-attach-thumb--error {
+  border-color: var(--ae-rose-solid);
+}
+
+.t3-attach-thumb__overlay {
+  position: absolute;
+  inset: 0;
+  border-radius: 7px;
+  background: rgba(8, 12, 20, 0.52);
+  backdrop-filter: blur(1.5px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.t3-attach-thumb__overlay--error {
+  border: none;
+  padding: 0;
+  background: rgba(127, 29, 29, 0.62);
+  color: #fecaca;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.t3-attach-thumb__overlay--error:hover {
+  background: rgba(153, 27, 27, 0.78);
+  color: #ffffff;
+}
+
+.t3-attach-ring {
+  transform: rotate(-90deg);
+  animation: t3-attach-ring-spin 1.8s linear infinite;
+}
+
+.t3-attach-ring__track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.24);
+  stroke-width: 2.5;
+}
+
+.t3-attach-ring__fill {
+  fill: none;
+  stroke: var(--ae-accent-primary, #38bdf8);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 160ms ease-out;
+}
+
+@keyframes t3-attach-ring-spin {
+  from {
+    transform: rotate(-90deg);
+  }
+  to {
+    transform: rotate(270deg);
+  }
 }
 
 .t3-bubble-images {
