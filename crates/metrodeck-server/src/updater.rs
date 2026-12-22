@@ -2138,7 +2138,17 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
                 compat_res.summary.auto_disabled_count,
             ));
 
-            if let Ok(mut guard) = runtime_state().lock() {
+            if req.auto_restart {
+                if let Ok(mut guard) = runtime_state().lock() {
+                    guard.job.state = "restarting".into();
+                    guard.job.finished_at = None;
+                    guard.job.message = Some(msg.clone());
+                    guard.job.error = None;
+                    guard.job.restart_required = true;
+                    guard.job.compatibility_summary = Some(compat_res.summary.clone());
+                    guard.job.logs.push(format!("[restarting] {msg}"));
+                }
+            } else if let Ok(mut guard) = runtime_state().lock() {
                 guard.job.state = "completed".into();
                 guard.job.finished_at = Some(Utc::now());
                 guard.job.message = Some(msg.clone());
@@ -2157,6 +2167,7 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
                     "compatibility_summary": compat_res.summary,
                 }),
             );
+            emit_update_state_changed(&state);
             if req.auto_restart {
                 let _ = schedule_self_restart();
             }
@@ -2168,6 +2179,7 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
                 guard.job.error = Some(err.clone());
                 guard.job.logs.push(format!("[failed] {err}"));
             }
+            emit_update_state_changed(&state);
         }
     }
 }
@@ -3023,22 +3035,80 @@ pub async fn api_system_version(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-/// Return the active update job phase (`checking`, `downloading`, `pulling`, `building`,
-/// `installing`, `restarting`) when this daemon is currently executing an update, or `None`
-/// when idle/completed/failed. Exposed in `/infra/v1/info` so peer machine lists show `Updating`.
-pub(crate) fn current_update_job_state() -> Option<String> {
-    let state = runtime_state()
-        .lock()
-        .ok()
-        .map(|g| g.job.state.trim().to_ascii_lowercase())?;
-    if matches!(
-        state.as_str(),
-        "checking" | "downloading" | "pulling" | "building" | "installing" | "restarting" | "updating"
-    ) {
-        Some(state)
-    } else {
-        None
+/// True when `state` names an active daemon update/restart phase rather than idle/completed/failed.
+pub(crate) fn is_active_update_state(state: Option<&str>) -> bool {
+    let Some(raw) = state else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "checking"
+            | "downloading"
+            | "pulling"
+            | "building"
+            | "installing"
+            | "restarting"
+            | "updating"
+            | "requesting"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveUpdateSignal {
+    pub state: String,
+    pub message: Option<String>,
+    pub target_version: Option<String>,
+    pub started_at: Option<String>,
+}
+
+/// Snapshot of the daemon's active self-update signal, exposed only on auth-guarded endpoints
+/// (`/infra/v1/telemetry`, `/api/v1/local-infra`, `/api/v1/system/update/status`, and SSE).
+pub(crate) fn current_update_signal() -> Option<ActiveUpdateSignal> {
+    let guard = runtime_state().lock().ok()?;
+    let state = guard.job.state.trim().to_ascii_lowercase();
+    if !is_active_update_state(Some(&state)) {
+        return None;
     }
+    let message = guard
+        .job
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let target_version = guard
+        .last_check
+        .as_ref()
+        .and_then(|lc| lc.available_version.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let started_at = guard.job.started_at.map(|dt| dt.to_rfc3339());
+    Some(ActiveUpdateSignal {
+        state,
+        message,
+        target_version,
+        started_at,
+    })
+}
+
+/// Publish an authenticated SSE event whenever this daemon's update signal changes so connected
+/// Work/Infra views immediately display or clear "Machine is updating".
+pub(crate) fn emit_update_state_changed(state: &AppState) {
+    let sig = current_update_signal();
+    let _ = state.store.append_event(
+        "system.update_state_changed",
+        None,
+        None,
+        json!({
+            "updating": sig.is_some(),
+            "update_state": sig.as_ref().map(|s| s.state.as_str()),
+            "update_message": sig.as_ref().and_then(|s| s.message.as_deref()),
+            "update_target_version": sig.as_ref().and_then(|s| s.target_version.as_deref()),
+            "update_started_at": sig.as_ref().and_then(|s| s.started_at.as_deref()),
+            "version": DAEMON_VERSION,
+        }),
+    );
 }
 
 /// `GET /api/v1/system/update/status`
@@ -3276,6 +3346,7 @@ pub async fn api_update_apply(
             compatibility_summary: None,
         };
     }
+    emit_update_state_changed(&state);
 
     let state_clone = state.clone();
     tokio::spawn(async move {
@@ -3640,6 +3711,14 @@ pub async fn trigger_self_update_for_infra_target(
 
     if !check.update_available && check.restart_required {
         if auto_restart {
+            if let Ok(mut guard) = runtime_state().lock() {
+                guard.job.state = "restarting".into();
+                guard.job.started_at = Some(Utc::now());
+                guard.job.finished_at = None;
+                guard.job.message = Some("Restarting daemon to activate installed update…".into());
+                guard.job.restart_required = true;
+            }
+            emit_update_state_changed(state);
             schedule_self_restart().map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3736,17 +3815,34 @@ pub async fn api_update_rollback() -> Result<Json<Value>, (StatusCode, Json<Valu
 }
 
 /// `POST /api/v1/system/restart`
-pub async fn api_system_restart() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+pub async fn api_system_restart(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Ok(mut guard) = runtime_state().lock() {
+        guard.job.state = "restarting".into();
+        guard.job.started_at = Some(Utc::now());
+        guard.job.finished_at = None;
+        guard.job.message = Some("Restarting metrodeck-daemon…".into());
+    }
+    emit_update_state_changed(&state);
     match schedule_self_restart() {
         Ok(()) => Ok(Json(json!({
             "ok": true,
             "restarting": true,
             "message": "metrodeck-daemon is restarting and will reconnect automatically.",
         }))),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e })),
-        )),
+        Err(e) => {
+            if let Ok(mut guard) = runtime_state().lock() {
+                guard.job.state = "failed".into();
+                guard.job.finished_at = Some(Utc::now());
+                guard.job.error = Some(e.clone());
+            }
+            emit_update_state_changed(&state);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            ))
+        }
     }
 }
 

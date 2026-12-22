@@ -170,21 +170,28 @@ fn sync_peer_probe_result_to_store(
     if now_online {
         let version_changed = clean_ver.is_some() && spec.version.as_deref() != clean_ver;
         let was_not_healthy = spec.health != HealthState::Healthy;
+        let reconnected = prev_online != Some(true);
         let mut cleared_updating = false;
-        if spec.metadata.get("update_state").map(String::as_str) == Some("updating") {
-            let started_old_enough = spec
+        if crate::updater::is_active_update_state(
+            spec.metadata.get("update_state").map(String::as_str),
+        ) {
+            let elapsed_secs = spec
                 .metadata
                 .get("update_started_at")
                 .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_seconds() >= 15)
-                .unwrap_or(true);
-            if version_changed || started_old_enough {
+                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_seconds())
+                .unwrap_or(999);
+            // Do not prematurely wipe `update_state` while the peer is still continuously online
+            // on its old version (e.g. downloading/verifying a release tarball). Clear once it
+            // comes back on a new version, reconnects after a restart drop, or passes the 180s TTL.
+            if version_changed || prev_online == Some(false) || elapsed_secs >= 180 {
                 spec.metadata.remove("update_state");
                 spec.metadata.remove("update_started_at");
+                spec.metadata.remove("update_message");
+                spec.metadata.remove("update_target_version");
                 cleared_updating = true;
             }
         }
-        let reconnected = prev_online != Some(true);
         if version_changed || was_not_healthy || cleared_updating || reconnected {
             if let Some(v) = clean_ver {
                 spec.version = Some(v.to_string());
@@ -194,7 +201,7 @@ fn sync_peer_probe_result_to_store(
             spec.updated_at = now;
             let _ = state.store.update_managed_infra_if_exists(spec.clone());
         }
-        if reconnected || version_changed || was_not_healthy {
+        if reconnected || version_changed || was_not_healthy || cleared_updating {
             let _ = state.store.append_event(
                 "infra.health_changed",
                 Some(spec.id.clone()),
@@ -205,11 +212,32 @@ fn sync_peer_probe_result_to_store(
                     "health": "healthy",
                     "version": spec.version,
                     "peer_reconnected": reconnected,
+                    "update_state": spec.metadata.get("update_state"),
+                    "update_started_at": spec.metadata.get("update_started_at"),
                 }),
             );
         }
     } else if prev_online == Some(true) || spec.health == HealthState::Healthy {
         spec.health = HealthState::Offline;
+        if crate::updater::is_active_update_state(
+            spec.metadata.get("update_state").map(String::as_str),
+        ) {
+            let elapsed_secs = spec
+                .metadata
+                .get("update_started_at")
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_seconds())
+                .unwrap_or(999);
+            if elapsed_secs >= 180 {
+                spec.metadata.remove("update_state");
+                spec.metadata.remove("update_started_at");
+                spec.metadata.remove("update_message");
+                spec.metadata.remove("update_target_version");
+            } else {
+                spec.metadata
+                    .insert("update_state".into(), "restarting".into());
+            }
+        }
         spec.updated_at = now;
         let _ = state.store.update_managed_infra_if_exists(spec.clone());
         let _ = state.store.append_event(
@@ -222,6 +250,8 @@ fn sync_peer_probe_result_to_store(
                 "health": "offline",
                 "version": spec.version,
                 "peer_reconnected": false,
+                "update_state": spec.metadata.get("update_state"),
+                "update_started_at": spec.metadata.get("update_started_at"),
             }),
         );
     }
@@ -973,7 +1003,9 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
                 }
                 let ttl = if was_online {
                     PEER_PROBE_POSITIVE_TTL
-                } else if inf.metadata.get("update_state").map(String::as_str) == Some("updating") {
+                } else if crate::updater::is_active_update_state(
+                    inf.metadata.get("update_state").map(String::as_str),
+                ) {
                     offline_peer_backoff(entry.consecutive_failures).min(Duration::from_secs(3))
                 } else {
                     offline_peer_backoff(entry.consecutive_failures)
@@ -4359,6 +4391,86 @@ mod tests {
             .unwrap();
         assert_eq!(listed["version"].as_str(), Some("0.3.14"));
         assert_eq!(listed["health"].as_str(), Some("offline"));
+
+        invalidate_peer_cache_for_infra(&infra_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sync_peer_probe_preserves_active_download_phase_and_upgrades_to_restarting_across_restart() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-peer-upd-phase-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            db_path: tmp.join("ae.db"),
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        let started = chrono::Utc::now() - chrono::Duration::seconds(35);
+        let infra_id = format!("homelab-upd-{}", uuid::Uuid::now_v7().simple());
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("update_state".into(), "downloading".into());
+        metadata.insert("update_started_at".into(), started.to_rfc3339());
+        let spec = ManagedInfraSpec {
+            id: infra_id.clone(),
+            name: "homelab".into(),
+            mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
+            endpoint: "http://100.70.189.55:8420".into(),
+            endpoints: vec![],
+            connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::Oidc,
+            oidc: None,
+            allocation_mode: metrodeck_protocol::SessionAllocationMode::SharedHost,
+            drivers: vec!["tmux".into()],
+            has_credentials: false,
+            health: HealthState::Healthy,
+            version: Some("0.3.17".into()),
+            last_seen_at: Some(started),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata,
+            created_at: started,
+            updated_at: started,
+        };
+        state.store.upsert_managed_infra(spec).unwrap();
+
+        // 1. Still continuously online on old version 35s into download -> must NOT prematurely wipe `downloading`.
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(true), true, Some("0.3.17"));
+        let during_dl = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(
+            during_dl.metadata.get("update_state").map(String::as_str),
+            Some("downloading")
+        );
+
+        // 2. Peer drops offline to restart -> preserves active update signal as `restarting`.
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(true), false, None);
+        let during_restart = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(during_restart.health, HealthState::Offline);
+        assert_eq!(
+            during_restart.metadata.get("update_state").map(String::as_str),
+            Some("restarting")
+        );
+
+        // 3. Peer reconnects on new version -> clears `update_state` cleanly.
+        sync_peer_probe_result_to_store(&state, &infra_id, Some(false), true, Some("0.3.18"));
+        let after_restart = state.store.get_managed_infra(&infra_id).unwrap();
+        assert_eq!(after_restart.health, HealthState::Healthy);
+        assert_eq!(after_restart.version.as_deref(), Some("0.3.18"));
+        assert!(!after_restart.metadata.contains_key("update_state"));
 
         invalidate_peer_cache_for_infra(&infra_id);
         let _ = std::fs::remove_dir_all(&tmp);

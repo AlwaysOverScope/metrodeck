@@ -309,24 +309,27 @@ test('reconcileFederatedPeerAgents retains offline/wake peer sessions without re
     ['local-1', 'peer-homelab-1', 'peer-healthy-old']
   );
 
-  // While a remote peer is restarting for an auto-update (`metadata.update_state === 'updating'`),
+  // While a remote peer is updating/restarting (any active update phase, not only 'updating'),
   // retain its sessions even if its stored health still says 'healthy'
-  const updatingReconciled = reconcileFederatedPeerAgents({
-    incoming,
-    existing,
-    managedInfras: [
-      { id: 'homelab', health: 'healthy', metadata: { update_state: 'updating' } },
-      { id: 'macbook', health: 'healthy' },
-    ],
-    explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
-    explicitlyDeletedProjectIds: new Set(['p-deleted']),
-    inWakeGraceWindow: false,
-    inBootGraceWindow: false,
-  });
-  assert.deepEqual(
-    updatingReconciled.map((a) => a.entity_id),
-    ['local-1', 'peer-homelab-1']
-  );
+  for (const phase of ['updating', 'downloading', 'installing', 'restarting']) {
+    const updatingReconciled = reconcileFederatedPeerAgents({
+      incoming,
+      existing,
+      managedInfras: [
+        { id: 'homelab', health: 'healthy', metadata: { update_state: phase } },
+        { id: 'macbook', health: 'healthy' },
+      ],
+      explicitlyRemovedAgentIds: new Set(['peer-homelab-shut']),
+      explicitlyDeletedProjectIds: new Set(['p-deleted']),
+      inWakeGraceWindow: false,
+      inBootGraceWindow: false,
+    });
+    assert.deepEqual(
+      updatingReconciled.map((a) => a.entity_id),
+      ['local-1', 'peer-homelab-1'],
+      `expected sessions retained during update_state=${phase}`
+    );
+  }
 
   // Within the initial boot grace window, retain cached peer sessions while cold peer discovery runs
   const bootReconciled = reconcileFederatedPeerAgents({

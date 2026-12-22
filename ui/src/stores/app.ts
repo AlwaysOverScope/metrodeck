@@ -33,7 +33,9 @@ import {
 } from '@/utils/chatQueueDedup';
 import { reconcileUsageSummary } from '@/utils/usageLimits';
 import {
+  isActiveUpdateJobState,
   isRemoteUpdateInProgressStatus,
+  REMOTE_UPDATE_STATE_TTL_MS,
   type InfraUpdateTrackerEntry,
 } from '@/utils/machineUpdateState';
 import type {
@@ -2047,6 +2049,9 @@ export const useAppStore = defineStore('app', () => {
             health: ManagedInfraSpec['health'];
             version?: string | null;
             peer_reconnected?: boolean;
+            update_state?: string | null;
+            update_message?: string | null;
+            update_started_at?: string | null;
           };
           const inf = managedInfras.value.find((m) => m.id === p.infra_id);
           const wasNotHealthy = Boolean(inf && inf.health !== 'healthy');
@@ -2057,16 +2062,81 @@ export const useAppStore = defineStore('app', () => {
             if (nextVer) {
               inf.version = nextVer;
             }
-            if (p.health === 'healthy' && inf.metadata?.update_state === 'updating') {
+            if (isActiveUpdateJobState(p.update_state)) {
+              const nextMeta: Record<string, string> = {
+                ...(inf.metadata ?? {}),
+                update_state: String(p.update_state),
+                update_started_at: p.update_started_at || inf.metadata?.update_started_at || new Date().toISOString(),
+              };
+              if (p.update_message) nextMeta.update_message = p.update_message;
+              inf.metadata = nextMeta;
+            } else if (
+              p.health === 'healthy' &&
+              isActiveUpdateJobState(inf.metadata?.update_state) &&
+              (versionChanged || p.peer_reconnected || p.update_state === null)
+            ) {
               const nextMeta = { ...inf.metadata };
               delete nextMeta.update_state;
               delete nextMeta.update_started_at;
+              delete nextMeta.update_message;
+              delete nextMeta.update_target_version;
               inf.metadata = nextMeta;
             }
           }
           if (p.health === 'healthy' && (wasNotHealthy || p.peer_reconnected || versionChanged)) {
             scheduleRefresh();
           }
+        }
+        if (
+          ev.event_type === 'infra.update_state_changed' &&
+          ev.payload &&
+          typeof ev.payload === 'object' &&
+          'infra_id' in ev.payload
+        ) {
+          const p = ev.payload as {
+            infra_id: string;
+            health?: ManagedInfraSpec['health'];
+            version?: string | null;
+            updating?: boolean;
+            update_state?: string | null;
+            update_message?: string | null;
+            update_target_version?: string | null;
+            update_started_at?: string | null;
+          };
+          const inf = managedInfras.value.find((m) => m.id === p.infra_id);
+          if (inf && !isInfraReachableLocally(inf)) {
+            if (p.health) inf.health = p.health;
+            if (typeof p.version === 'string' && p.version.trim()) inf.version = p.version.trim();
+            const nextMeta: Record<string, string> = { ...(inf.metadata ?? {}) };
+            if (p.updating && isActiveUpdateJobState(p.update_state)) {
+              nextMeta.update_state = String(p.update_state);
+              nextMeta.update_started_at = p.update_started_at || new Date().toISOString();
+              if (p.update_message) nextMeta.update_message = p.update_message;
+              else delete nextMeta.update_message;
+              if (p.update_target_version) nextMeta.update_target_version = p.update_target_version;
+              else delete nextMeta.update_target_version;
+            } else {
+              delete nextMeta.update_state;
+              delete nextMeta.update_started_at;
+              delete nextMeta.update_message;
+              delete nextMeta.update_target_version;
+            }
+            inf.metadata = nextMeta;
+          }
+        }
+        if (
+          ev.event_type === 'system.update_state_changed' &&
+          ev.payload &&
+          typeof ev.payload === 'object'
+        ) {
+          const p = ev.payload as {
+            updating?: boolean;
+            update_state?: string | null;
+            update_message?: string | null;
+            update_target_version?: string | null;
+            update_started_at?: string | null;
+          };
+          applyLocalDaemonUpdateSignal(p);
         }
         if (
           ev.event_type === 'infra.auto_update_triggered' &&
@@ -2077,7 +2147,11 @@ export const useAppStore = defineStore('app', () => {
           const p = ev.payload as { infra_id: string };
           const inf = managedInfras.value.find((m) => m.id === p.infra_id);
           if (inf && !isInfraReachableLocally(inf)) {
-            inf.metadata = { ...(inf.metadata ?? {}), update_state: 'updating' };
+            inf.metadata = {
+              ...(inf.metadata ?? {}),
+              update_state: 'updating',
+              update_started_at: new Date().toISOString(),
+            };
           }
         }
         if (
@@ -3204,7 +3278,10 @@ export const useAppStore = defineStore('app', () => {
           }
           activeLogins.value = loginMap;
         }
-        if (localInfraRes) localInfra.value = localInfraRes;
+        if (localInfraRes) {
+          localInfra.value = localInfraRes;
+          applyLocalDaemonUpdateSignal(localInfraRes);
+        }
         if (resolvedStorage) storageStatus.value = resolvedStorage;
         const resolvedAcct = acctRes as AccountProfileResponse | null;
         if (resolvedAcct) {
@@ -6177,6 +6254,7 @@ export const useAppStore = defineStore('app', () => {
     try {
       const res = await api.getLocalInfra();
       localInfra.value = res;
+      applyLocalDaemonUpdateSignal(res);
       return res;
     } catch {
       return null;
@@ -6451,6 +6529,44 @@ export const useAppStore = defineStore('app', () => {
     await refreshAll(true);
     return res;
   }
+
+  const localDaemonUpdateState = ref<{
+    state: string;
+    message?: string | null;
+    targetVersion?: string | null;
+    startedAt: number;
+  } | null>(null);
+
+  function applyLocalDaemonUpdateSignal(payload: {
+    updating?: boolean;
+    update_state?: string | null;
+    update_message?: string | null;
+    update_target_version?: string | null;
+    update_started_at?: string | null;
+  }) {
+    if (payload.updating && isActiveUpdateJobState(payload.update_state)) {
+      const parsedStart = payload.update_started_at ? Date.parse(payload.update_started_at) : NaN;
+      localDaemonUpdateState.value = {
+        state: String(payload.update_state),
+        message: payload.update_message ?? null,
+        targetVersion: payload.update_target_version ?? null,
+        startedAt: Number.isFinite(parsedStart) ? parsedStart : Date.now(),
+      };
+      return;
+    }
+    // Keep the updating signal sticky if the daemon is currently disconnected/restarting;
+    // clear it once we have a live response confirming no update is running.
+    if (syncState.value === 'live_sse' || payload.updating === false) {
+      localDaemonUpdateState.value = null;
+    }
+  }
+
+  const isLocalDaemonUpdating = computed(() => {
+    if (desktopUpdateInFlight.value) return true;
+    const cur = localDaemonUpdateState.value;
+    if (!cur) return false;
+    return isActiveUpdateJobState(cur.state) && Date.now() - cur.startedAt < REMOTE_UPDATE_STATE_TTL_MS;
+  });
 
   const updatingInfras = ref<Record<string, InfraUpdateTrackerEntry>>({});
   const infraUpdatePollTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
@@ -9162,6 +9278,8 @@ export const useAppStore = defineStore('app', () => {
     probeManagedInfra,
     triggerInfraUpdate,
     updatingInfras,
+    localDaemonUpdateState,
+    isLocalDaemonUpdating,
     desktopUpdateInFlight,
     infraPowerAction,
     getInfraRemoteConfig,
