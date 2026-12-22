@@ -7963,7 +7963,9 @@ function isKnownChildSession(subagentId: string): boolean {
 function openSubagentSession(subagentId: string) {
   const target = app.agents.find((a) => a.entity_id === subagentId);
   if (!target) {
-    workMode.value = 'tmux';
+    if (activeSessionTransport.value !== 'acp') {
+      workMode.value = 'tmux';
+    }
     return;
   }
   if (target.project_id && target.project_id !== app.activeProject?.id) {
@@ -13739,7 +13741,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 <span class="bg-item__meta mono">
                   {{ sh.pid > 0 ? `pid ${sh.pid} · ${sh.status || 'running'}` : (sh.status || 'running') }}
                 </span>
-                <div class="bg-item__btns">
+                <div v-if="activeSessionTransport !== 'acp'" class="bg-item__btns">
                   <button
                     type="button"
                     class="ae-btn ae-btn--ghost ae-btn--xs"
@@ -13758,7 +13760,7 @@ async function quickApproveSessionReview(approvalId: string) {
               </div>
               <pre v-if="sh.output_preview" class="bg-item__preview mono">{{ sh.output_preview }}</pre>
               <form
-                v-if="bgInputTargetId === sh.id"
+                v-if="activeSessionTransport !== 'acp' && bgInputTargetId === sh.id"
                 class="bg-input-row"
                 @submit.prevent="sendBgShellInput"
               >
@@ -13799,7 +13801,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   Open
                 </button>
                 <button
-                  v-else
+                  v-else-if="activeSessionTransport !== 'acp'"
                   type="button"
                   class="ae-btn ae-btn--ghost ae-btn--xs"
                   @click="workMode = 'tmux'"

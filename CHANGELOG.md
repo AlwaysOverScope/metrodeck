@@ -7,6 +7,13 @@
 - **work, updates, security**: Show live **"Machine is updating"** status in Work's sessions list (both inline inside each machine folder and as a compact `Updating` badge in the folder header) whenever a local or remote daemon is downloading, installing, or restarting for an update.
 - **daemon, auth, telemetry**: Moved the live daemon updating signal (`updating`, `update_state`, `update_message`, `update_target_version`, `update_started_at`) strictly behind auth-guarded endpoints (`GET /infra/v1/telemetry`, `GET /api/v1/local-infra`, `GET /api/v1/system/update/status`, and authenticated SSE `system.update_state_changed` / `infra.update_state_changed`) instead of public `/infra/v1/info`, kept `restarting` active right through self-restart shutdown, and prevented peer health probes from prematurely clearing active update phases while downloading or restarting.
 
+### Fixes
+
+- **acp, subagents, background-tasks**: Fixed subagents and background tasks disappearing or failing to appear in ACP sessions:
+  - Tracked AGY `send_message` subagent revivals while preserving original role names, handled targeted `manage_subagents`/`manage_task` `kill` calls, extracted `Task Description:` command labels, stripped `Created At:`/`Completed At:` headers to avoid false-positive matches in command/file output, and raised the cached AGY transcript scan tail to `4 MiB`.
+  - Checked each AGY background task's own `.system_generated/tasks/<id>.log` mtime and extended the silence bound to `15m` while the parent ACP child process is live so long tool calls and quiet background commands no longer vanish at 3 minutes.
+  - Added a live `AcpManager::session_id` fallback before SQLite `conversation_id` syncs, included `<HOME>/.claude` fallback for non-`host-native` Claude integrations, and hid tmux-only actions in the Work Background Activity panel for ACP sessions.
+
 ## [v0.3.18] - 2026-12-22
 
 ### Features

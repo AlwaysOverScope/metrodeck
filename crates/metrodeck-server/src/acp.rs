@@ -518,6 +518,31 @@ impl AcpManager {
         handle.child.lock().await.id()
     }
 
+    /// Current live (or retained) ACP conversation/session ID for this agent,
+    /// without cloning the full in-memory transcript.
+    pub async fn session_id(&self, agent_id: &str) -> Option<String> {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        if let Some(handle) = handle {
+            if !handle.closed.load(Ordering::Relaxed) {
+                let sid = handle.session_id.read().await.clone();
+                if !sid.trim().is_empty() {
+                    return Some(sid);
+                }
+                if let Some(sid) = handle.live.lock().await.acp_session_id.clone() {
+                    if !sid.trim().is_empty() {
+                        return Some(sid);
+                    }
+                }
+            }
+        }
+        self.retained
+            .read()
+            .await
+            .get(agent_id)
+            .and_then(|r| r.session_id.clone())
+            .filter(|s| !s.trim().is_empty())
+    }
+
     /// Align the live ACP status with an authoritative decision made by the turn runner, so the
     /// in-memory stream and SQLite can never report different states for the same agent.
     pub async fn set_live_status(&self, agent_id: &str, status: EntityStatus) {

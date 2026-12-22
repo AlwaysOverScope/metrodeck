@@ -5587,6 +5587,10 @@ pub fn inspect_claude_subagent_jsonl(path: &Path) -> Option<AgentSubagentInfo> {
 /// Subagents write as they go, so silence is the only evidence available that one has stopped
 /// without saying so. Generous because a subagent can legitimately sit inside one slow tool call.
 const SUBAGENT_SILENCE_LIMIT_SECS: i64 = 180;
+/// Extended silence bound while the parent ACP child process is actively alive,
+/// so long-running tool calls or quiet background tasks do not prematurely vanish
+/// after 3 minutes while still expiring abandoned work.
+const LIVE_ACP_BACKGROUND_SILENCE_LIMIT_SECS: i64 = 900;
 
 /// The one subagent kind whose liveness is inferred from a file rather than observed.
 const KIND_CLAUDE_SUBAGENT: &str = "claude_subagent";
@@ -5945,7 +5949,7 @@ pub fn parse_agy_subagents_from_pane(pane_text: &str) -> (Vec<AgentSubagentInfo>
 struct CachedAgyTranscriptBg {
     len: u64,
     mtime: SystemTime,
-    shells: Vec<AgentBackgroundShell>,
+    shells: Vec<(AgentBackgroundShell, Option<String>)>,
     subagents: Vec<AgentSubagentInfo>,
 }
 
@@ -5961,6 +5965,92 @@ fn strip_outer_quotes(raw: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Strip leading `Created At:` / `Completed At:` metadata lines emitted on AGY `GENERIC` tool
+/// result entries so pattern matching checks the actual tool output body rather than arbitrary
+/// text inside a `read_file` or `run_command` output.
+fn strip_agy_generic_headers(content: &str) -> &str {
+    let mut rest = content;
+    loop {
+        let trimmed = rest.trim_start_matches(['\r', '\n']);
+        if trimmed.starts_with("Created At:") || trimmed.starts_with("Completed At:") {
+            match trimmed.find('\n') {
+                Some(pos) => rest = &trimmed[pos + 1..],
+                None => return "",
+            }
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn extract_send_message_recipient(body: &str) -> Option<String> {
+    let rest = body
+        .strip_prefix("Message sent to \"")
+        .or_else(|| body.strip_prefix("Message sent to '"))?;
+    let end = rest.find(['"', '\''])?;
+    let id = rest[..end].trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn extract_task_description(body: &str) -> Option<String> {
+    for line in body.lines() {
+        if let Some(after) = line.trim_start().strip_prefix("Task Description:") {
+            let desc = after.trim();
+            if !desc.is_empty() {
+                let mut out = String::new();
+                for (i, ch) in desc.chars().enumerate() {
+                    if i >= 120 {
+                        out.push_str("...");
+                        break;
+                    }
+                    out.push(ch);
+                }
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+fn extract_string_list_arg(val: &Value) -> Vec<String> {
+    if let Some(arr) = val.as_array() {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(strip_outer_quotes)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(arr) = parsed.as_array() {
+                return arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(strip_outer_quotes)
+                    .filter(|x| !x.is_empty())
+                    .collect();
+            }
+            if let Some(inner) = parsed.as_str() {
+                let cleaned = inner.trim();
+                if !cleaned.is_empty() {
+                    return vec![cleaned.to_string()];
+                }
+            }
+        }
+        let cleaned = strip_outer_quotes(trimmed);
+        if !cleaned.is_empty() {
+            return vec![cleaned];
+        }
+    }
+    Vec::new()
 }
 
 fn extract_json_string_field(text: &str, key: &str) -> Option<String> {
@@ -5997,17 +6087,38 @@ fn extract_sender_ids(content: &str) -> Vec<String> {
 }
 
 /// Inspect an AGY (`antigravity-cli`) `transcript.jsonl` to find active subagents launched via
-/// `invoke_subagent` and background tasks launched via `run_command`/`run_workflow`/`schedule`
-/// that have not yet reported back via `<SYSTEM_MESSAGE>` or been stopped by a server restart.
+/// `invoke_subagent` (or revived via `send_message`) and background tasks launched via
+/// `run_command`/`run_workflow`/`schedule` that have not yet reported back via `<SYSTEM_MESSAGE>`
+/// or been stopped by a kill/server restart.
 pub fn inspect_agy_transcript_background_work(
     path: &Path,
     now: chrono::DateTime<chrono::Utc>,
+) -> (Vec<AgentBackgroundShell>, Vec<AgentSubagentInfo>) {
+    inspect_agy_transcript_background_work_with_liveness(path, now, false)
+}
+
+/// Same as [`inspect_agy_transcript_background_work`], with an optional flag indicating whether
+/// the parent ACP process is actively running (which extends the silence bound for long tool calls
+/// and quiet background tasks).
+pub fn inspect_agy_transcript_background_work_with_liveness(
+    path: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+    live_process_active: bool,
 ) -> (Vec<AgentBackgroundShell>, Vec<AgentSubagentInfo>) {
     let Ok(meta) = std::fs::metadata(path) else {
         return (Vec::new(), Vec::new());
     };
     let len = meta.len();
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+    let sys_gen_dir = path
+        .parent() // logs
+        .and_then(|p| p.parent()); // .system_generated
+    let parent_cid_dir = sys_gen_dir.and_then(|p| p.parent()); // <cid>
+    let parent_cid = parent_cid_dir
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str());
+    let brain_dir = parent_cid_dir.and_then(|p| p.parent()); // brain
 
     let (raw_shells, raw_subs) = if let Some(hit) = agy_transcript_bg_cache()
         .lock()
@@ -6019,7 +6130,7 @@ pub fn inspect_agy_transcript_background_work(
         let Ok(mut f) = std::fs::File::open(path) else {
             return (Vec::new(), Vec::new());
         };
-        const TAIL_BYTES: u64 = 256 * 1024;
+        const TAIL_BYTES: u64 = 4 * 1024 * 1024;
         let tail_text = if len > TAIL_BYTES {
             let _ = f.seek(SeekFrom::Start(len - TAIL_BYTES));
             let mut buf = Vec::new();
@@ -6036,6 +6147,7 @@ pub fn inspect_agy_transcript_background_work(
         };
 
         let mut pending_roles: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut known_roles: HashMap<String, String> = HashMap::new();
         let mut active_subs: Vec<AgentSubagentInfo> = Vec::new();
         let mut active_tasks: Vec<(AgentBackgroundShell, Option<String>)> = Vec::new();
 
@@ -6073,12 +6185,43 @@ pub fn inspect_agy_transcript_background_work(
                         } else if name == "manage_subagents" {
                             let action = tc
                                 .get("args")
-                                .and_then(|a| a.get("Action"))
+                                .and_then(|a| a.get("Action").or_else(|| a.get("action")))
                                 .and_then(|x| x.as_str())
                                 .map(strip_outer_quotes)
                                 .unwrap_or_default();
                             if action == "kill_all" {
                                 active_subs.clear();
+                            } else if action == "kill" {
+                                if let Some(ids_val) = tc.get("args").and_then(|a| {
+                                    a.get("ConversationIds")
+                                        .or_else(|| a.get("conversation_ids"))
+                                }) {
+                                    let killed = extract_string_list_arg(ids_val);
+                                    if !killed.is_empty() {
+                                        active_subs.retain(|s| !killed.contains(&s.id));
+                                    }
+                                }
+                            }
+                        } else if name == "manage_task" {
+                            let action = tc
+                                .get("args")
+                                .and_then(|a| a.get("Action").or_else(|| a.get("action")))
+                                .and_then(|x| x.as_str())
+                                .map(strip_outer_quotes)
+                                .unwrap_or_default();
+                            if action == "kill" {
+                                if let Some(tid) = tc
+                                    .get("args")
+                                    .and_then(|a| a.get("TaskId").or_else(|| a.get("task_id")))
+                                    .and_then(|x| x.as_str())
+                                    .map(strip_outer_quotes)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let tid_short = tid.rsplit('/').next().unwrap_or(&tid);
+                                    active_tasks.retain(|(t, _)| {
+                                        t.id != tid && t.id.rsplit('/').next() != Some(tid_short)
+                                    });
+                                }
                             }
                         }
                     }
@@ -6092,12 +6235,18 @@ pub fn inspect_agy_transcript_background_work(
             }
 
             if entry_type == "GENERIC" {
-                if content.contains("Created the following subagent:") {
-                    if let Some(sub_cid) = extract_json_string_field(content, "conversationId") {
+                let body = strip_agy_generic_headers(content);
+                if body.starts_with("Created the following subagent:") {
+                    if let Some(sub_cid) = extract_json_string_field(body, "conversationId") {
                         let role = pending_roles
                             .pop_front()
+                            .or_else(|| known_roles.get(&sub_cid).cloned())
                             .unwrap_or_else(|| "Subagent".to_string());
-                        if !active_subs.iter().any(|s| s.id == sub_cid) {
+                        known_roles.insert(sub_cid.clone(), role.clone());
+                        if let Some(existing) = active_subs.iter_mut().find(|s| s.id == sub_cid) {
+                            existing.name = role;
+                            existing.updated_at = created_at.clone();
+                        } else {
                             active_subs.push(AgentSubagentInfo {
                                 id: sub_cid,
                                 name: role,
@@ -6110,19 +6259,45 @@ pub fn inspect_agy_transcript_background_work(
                             });
                         }
                     }
-                } else if let Some(idx) = content.find("Tool is running as a background task with task id:") {
-                    let after = content[idx + "Tool is running as a background task with task id:".len()..].trim_start();
+                } else if let Some(sub_cid) = extract_send_message_recipient(body) {
+                    if parent_cid != Some(sub_cid.as_str()) {
+                        if let Some(existing) = active_subs.iter_mut().find(|s| s.id == sub_cid) {
+                            existing.updated_at = created_at.clone();
+                        } else {
+                            let role = known_roles
+                                .get(&sub_cid)
+                                .cloned()
+                                .unwrap_or_else(|| "Subagent".to_string());
+                            active_subs.push(AgentSubagentInfo {
+                                id: sub_cid,
+                                name: role,
+                                kind: "agy:subagent".to_string(),
+                                status: "running".to_string(),
+                                summary: Some("Running in background".to_string()),
+                                updated_at: created_at.clone(),
+                                last_stop_reason: None,
+                                outstanding: false,
+                            });
+                        }
+                    }
+                } else if let Some(after) =
+                    body.strip_prefix("Tool is running as a background task with task id:")
+                {
                     let tid = after
+                        .trim_start()
                         .split_whitespace()
                         .next()
                         .unwrap_or("")
                         .trim_matches(|c: char| matches!(c, '"' | '\'' | '.' | ','));
                     if !tid.is_empty() && !active_tasks.iter().any(|(t, _)| t.id == tid) {
+                        let short_id = tid.rsplit('/').next().unwrap_or(tid);
+                        let command = extract_task_description(body)
+                            .unwrap_or_else(|| format!("Background task ({short_id})"));
                         active_tasks.push((
                             AgentBackgroundShell {
                                 id: tid.to_string(),
                                 pid: 0,
-                                command: format!("Background task ({})", tid.rsplit('/').next().unwrap_or(tid)),
+                                command,
                                 status: "running".to_string(),
                                 tmux_window: Some("agy-task".to_string()),
                                 output_preview: None,
@@ -6137,16 +6312,15 @@ pub fn inspect_agy_transcript_background_work(
                     active_tasks.clear();
                 } else {
                     for sender in extract_sender_ids(content) {
+                        let sender_short = sender.rsplit('/').next().unwrap_or(&sender);
                         active_subs.retain(|s| s.id != sender);
-                        active_tasks.retain(|(t, _)| t.id != sender);
+                        active_tasks.retain(|(t, _)| {
+                            t.id != sender && t.id.rsplit('/').next() != Some(sender_short)
+                        });
                     }
                 }
             }
         }
-
-        // Convert tasks (storing launch timestamp in output_preview=None; filter stale below via updated_at or file mtime)
-        let shells_only: Vec<AgentBackgroundShell> =
-            active_tasks.into_iter().map(|(s, _)| s).collect();
 
         if let Ok(mut guard) = agy_transcript_bg_cache().lock() {
             if guard.len() > 256 {
@@ -6157,23 +6331,23 @@ pub fn inspect_agy_transcript_background_work(
                 CachedAgyTranscriptBg {
                     len,
                     mtime,
-                    shells: shells_only.clone(),
+                    shells: active_tasks.clone(),
                     subagents: active_subs.clone(),
                 },
             );
         }
-        (shells_only, active_subs)
+        (active_tasks, active_subs)
+    };
+
+    let silence_limit_secs = if live_process_active {
+        LIVE_ACP_BACKGROUND_SILENCE_LIMIT_SECS
+    } else {
+        SUBAGENT_SILENCE_LIMIT_SECS
     };
 
     // Enforce liveness/staleness bounds on cached active entries using sibling subagent transcript
     // mtime (when present) or launch timestamp, so an abandoned subagent/task never pins a session
     // in `WaitingOnSubagents` forever.
-    let brain_dir = path
-        .parent() // logs
-        .and_then(|p| p.parent()) // .system_generated
-        .and_then(|p| p.parent()) // <cid>
-        .and_then(|p| p.parent()); // brain
-
     let mut live_subs = Vec::new();
     for mut sa in raw_subs {
         let mut last_ts = sa
@@ -6198,19 +6372,52 @@ pub fn inspect_agy_transcript_background_work(
             }
         }
         let fresh = last_ts
-            .map(|ts| (now - ts).num_seconds() <= SUBAGENT_SILENCE_LIMIT_SECS)
+            .map(|ts| (now - ts).num_seconds() <= silence_limit_secs)
             .unwrap_or(false);
         if fresh {
             live_subs.push(sa);
         }
     }
 
-    let parent_age_secs = (now - chrono::DateTime::<chrono::Utc>::from(mtime)).num_seconds();
-    let live_shells = if parent_age_secs <= SUBAGENT_SILENCE_LIMIT_SECS {
-        raw_shells
-    } else {
-        Vec::new()
-    };
+    let parent_mtime_dt = chrono::DateTime::<chrono::Utc>::from(mtime);
+    let mut live_shells = Vec::new();
+    for (sh, launched_at) in raw_shells {
+        let mut last_ts = launched_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        let short_id = sh.id.rsplit('/').next().unwrap_or(&sh.id);
+        let mut task_log_candidates: Vec<PathBuf> = Vec::new();
+        if let Some(sg) = sys_gen_dir {
+            task_log_candidates.push(sg.join("tasks").join(format!("{short_id}.log")));
+        }
+        if let (Some(bd), Some((task_cid, _))) = (brain_dir, sh.id.split_once('/')) {
+            if !task_cid.is_empty() {
+                let alt = bd
+                    .join(task_cid)
+                    .join(".system_generated")
+                    .join("tasks")
+                    .join(format!("{short_id}.log"));
+                if !task_log_candidates.contains(&alt) {
+                    task_log_candidates.push(alt);
+                }
+            }
+        }
+        for log_path in task_log_candidates {
+            if let Ok(log_meta) = std::fs::metadata(&log_path) {
+                if let Ok(log_mtime) = log_meta.modified() {
+                    let dt = chrono::DateTime::<chrono::Utc>::from(log_mtime);
+                    if last_ts.map(|prev| dt > prev).unwrap_or(true) {
+                        last_ts = Some(dt);
+                    }
+                }
+            }
+        }
+        let effective_ts = last_ts.unwrap_or(parent_mtime_dt);
+        if (now - effective_ts).num_seconds() <= silence_limit_secs {
+            live_shells.push(sh);
+        }
+    }
 
     (live_shells, live_subs)
 }
@@ -6347,7 +6554,8 @@ pub async fn collect_agent_background_activity(
     //
     // The same `is_primary_agent_or_mcp_process` filter applies, or the agent itself and its MCP
     // servers would each count as background work the session is waiting on.
-    if let Some(child_pid) = state.acp.child_pid(agent_id).await {
+    let acp_child_pid = state.acp.child_pid(agent_id).await;
+    if let Some(child_pid) = acp_child_pid {
         let mut descendants = Vec::new();
         let mut visited = HashSet::new();
         crate::recovery::collect_descendant_pids(child_pid, 6, &mut visited, &mut descendants);
@@ -6383,18 +6591,25 @@ pub async fn collect_agent_background_activity(
         }
     }
 
+    // Resolve conversation ID from persisted spec, falling back to the live ACP handle so
+    // turn-1 subagents/tasks are detected even before `conversation_id` syncs to SQLite.
+    let effective_cid = match spec
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    {
+        Some(cid) => Some(cid),
+        None => state.acp.session_id(agent_id).await,
+    };
+
     // 2. Scan Claude `<CLAUDE_CONFIG_DIR>/projects/<slug>/<cid>/subagents/*.jsonl` on the blocking
     //    pool (with per-file `(len, mtime)` caching inside `inspect_claude_subagent_jsonl`) so
-    //    large subagent histories never stall Tokio async workers. Includes host-native `~/.claude`
-    //    fallback when the session uses host CLI auth rather than an isolated MetroDeck profile.
+    //    large subagent histories never stall Tokio async workers. Includes `<HOME>/.claude`
+    //    fallback when the integration sets `HOME` rather than `CLAUDE_CONFIG_DIR`.
     if spec.runtime == AgentRuntime::Claude {
-        if let Some(cid) = spec
-            .conversation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-        {
+        if let Some(cid) = effective_cid.clone() {
             let mut claude_dirs: Vec<PathBuf> = Vec::new();
             let resolved_env = state.integrations.resolve_local_exec_env_for_target(
                 &spec.runtime,
@@ -6410,20 +6625,23 @@ pub async fn collect_agent_background_activity(
                 Ok((int_id, env_map)) => {
                     if let Some(dir) = env_map.get("CLAUDE_CONFIG_DIR").filter(|s| !s.trim().is_empty()) {
                         push_unique(PathBuf::from(dir.trim()));
-                    } else if int_id == "host-native" {
-                        if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
-                            if !dir.trim().is_empty() {
-                                push_unique(PathBuf::from(dir.trim()));
-                            }
+                    } else {
+                        if let Some(home) = env_map.get("HOME").filter(|s| !s.trim().is_empty()) {
+                            push_unique(PathBuf::from(home.trim()).join(".claude"));
                         }
-                        if let Some(home) = env_map
-                            .get("HOME")
-                            .cloned()
-                            .or_else(|| std::env::var("HOME").ok())
-                            .or_else(|| std::env::var("USERPROFILE").ok())
-                        {
-                            if !home.trim().is_empty() {
-                                push_unique(PathBuf::from(home.trim()).join(".claude"));
+                        if int_id == "host-native" {
+                            if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+                                if !dir.trim().is_empty() {
+                                    push_unique(PathBuf::from(dir.trim()));
+                                }
+                            }
+                            if let Some(home) = std::env::var("HOME")
+                                .ok()
+                                .or_else(|| std::env::var("USERPROFILE").ok())
+                            {
+                                if !home.trim().is_empty() {
+                                    push_unique(PathBuf::from(home.trim()).join(".claude"));
+                                }
                             }
                         }
                     }
@@ -6484,16 +6702,11 @@ pub async fn collect_agent_background_activity(
     }
 
     // 2a. Scan AGY (`antigravity-cli`) `brain/<cid>/.system_generated/logs/transcript.jsonl` for
-    //     active subagents (`invoke_subagent`) and background tasks (`run_command`/`run_workflow`)
-    //     that have not yet reported back — essential for ACP sessions which have no tmux dock.
+    //     active subagents (`invoke_subagent` / `send_message`) and background tasks
+    //     (`run_command`/`run_workflow`/`schedule`) that have not yet reported back — essential
+    //     for ACP sessions which have no tmux dock.
     if spec.runtime == AgentRuntime::Agy {
-        if let Some(cid) = spec
-            .conversation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-        {
+        if let Some(cid) = effective_cid {
             let mut agy_homes: Vec<PathBuf> = Vec::new();
             let mut push_home = |p: PathBuf| {
                 if !agy_homes.contains(&p) {
@@ -6518,6 +6731,7 @@ pub async fn collect_agent_background_activity(
             }
             if !agy_homes.is_empty() {
                 let now = chrono::Utc::now();
+                let live_process_active = acp_child_pid.is_some();
                 let (agy_shells, agy_subs) = tokio::task::spawn_blocking(move || {
                     for home in agy_homes {
                         let tpath = home
@@ -6529,7 +6743,11 @@ pub async fn collect_agent_background_activity(
                             .join("logs")
                             .join("transcript.jsonl");
                         if tpath.is_file() {
-                            return inspect_agy_transcript_background_work(&tpath, now);
+                            return inspect_agy_transcript_background_work_with_liveness(
+                                &tpath,
+                                now,
+                                live_process_active,
+                            );
                         }
                     }
                     (Vec::new(), Vec::new())
@@ -8494,6 +8712,145 @@ mod image_caption_tests {
         let (shells_stale, subs_stale) = super::inspect_agy_transcript_background_work(&tpath, future);
         assert!(subs_stale.is_empty(), "stale AGY subagent must expire");
         assert!(shells_stale.is_empty(), "stale AGY background task must expire");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_agy_transcript_handles_send_message_revival_kills_descriptions_and_task_logs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-agy-bg-revival-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let parent_cid = "parent-revival-1111";
+        let sub_a = "sub-alpha-2222";
+        let sub_b = "sub-beta-3333";
+        let sys_gen = tmp.join("brain").join(parent_cid).join(".system_generated");
+        let logs_dir = sys_gen.join("logs");
+        let tasks_dir = sys_gen.join("tasks");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+        let tpath = logs_dir.join("transcript.jsonl");
+
+        let now = chrono::Utc::now();
+        let ts = now.to_rfc3339();
+        let old_ts = (now - chrono::Duration::seconds(super::SUBAGENT_SILENCE_LIMIT_SECS + 120))
+            .to_rfc3339();
+
+        let lines = vec![
+            // Spawn two subagents
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": old_ts,
+                "tool_calls": [
+                    { "name": "invoke_subagent", "args": { "Role": "\"Data Auditor\"", "TypeName": "\"research\"" } },
+                    { "name": "invoke_subagent", "args": { "Role": "\"Patch Engineer\"", "TypeName": "\"self\"" } }
+                ]
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": old_ts,
+                "content": format!("Created At: {old_ts}\nCompleted At: {old_ts}\nCreated the following subagent:\n{{\n  \"conversationId\": \"{sub_a}\"\n}}")
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": old_ts,
+                "content": format!("Created At: {old_ts}\nCompleted At: {old_ts}\nCreated the following subagent:\n{{\n  \"conversationId\": \"{sub_b}\"\n}}")
+            })
+            .to_string(),
+            // Both subagents report back (done with turn 1)
+            serde_json::json!({
+                "type": "SYSTEM_MESSAGE",
+                "created_at": old_ts,
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={sub_a} content=Done 1\n</SYSTEM_MESSAGE>")
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "SYSTEM_MESSAGE",
+                "created_at": old_ts,
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={sub_b} content=Done 1\n</SYSTEM_MESSAGE>")
+            })
+            .to_string(),
+            // Parent revives BOTH via send_message
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Created At: {ts}\nCompleted At: {ts}\nMessage sent to \"{sub_a}\".")
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Created At: {ts}\nCompleted At: {ts}\nMessage sent to \"{sub_b}\".")
+            })
+            .to_string(),
+            // Launch two background tasks with Task Description
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": old_ts,
+                "content": format!("Created At: {old_ts}\nTool is running as a background task with task id: {parent_cid}/task-900\nTask Description: cargo test --workspace")
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Created At: {ts}\nTool is running as a background task with task id: {parent_cid}/task-901\nTask Description: npm run build")
+            })
+            .to_string(),
+            // Noise: a command output quoting subagent/task strings must NOT create phantom rows
+            serde_json::json!({
+                "type": "GENERIC",
+                "created_at": ts,
+                "content": format!("Created At: {ts}\nCompleted At: {ts}\nCommand exited with code 0.\n\nCommand output:\nCreated the following subagent:\n{{\"conversationId\": \"phantom-999\"}}\nTool is running as a background task with task id: {parent_cid}/task-phantom\n")
+            })
+            .to_string(),
+            // Targeted kills: kill sub_b and task-901, leaving sub_a and task-900
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": ts,
+                "tool_calls": [
+                    { "name": "manage_subagents", "args": { "Action": "\"kill\"", "ConversationIds": format!("[\"{sub_b}\"]") } },
+                    { "name": "manage_task", "args": { "Action": "\"kill\"", "TaskId": format!("\"{parent_cid}/task-901\"") } }
+                ]
+            })
+            .to_string(),
+        ];
+        std::fs::write(&tpath, format!("{}\n", lines.join("\n"))).unwrap();
+
+        // Touch task-900's log right now so it stays live despite launching >180s ago
+        std::fs::write(tasks_dir.join("task-900.log"), "running test suite...\n").unwrap();
+
+        let (shells, subs) = super::inspect_agy_transcript_background_work(&tpath, now);
+        assert_eq!(subs.len(), 1, "only revived sub_a should remain active: {subs:?}");
+        assert_eq!(subs[0].id, sub_a);
+        assert_eq!(
+            subs[0].name, "Data Auditor",
+            "send_message revival must preserve the original subagent role name"
+        );
+
+        assert_eq!(shells.len(), 1, "only task-900 should remain active: {shells:?}");
+        assert_eq!(shells[0].id, format!("{parent_cid}/task-900"));
+        assert_eq!(shells[0].command, "cargo test --workspace");
+
+        // With live_process_active = true, a subagent quiet for 240s (>180s, <900s) stays visible,
+        // while past LIVE_ACP_BACKGROUND_SILENCE_LIMIT_SECS it expires.
+        let plus_240 = now + chrono::Duration::seconds(super::SUBAGENT_SILENCE_LIMIT_SECS + 60);
+        let (_, subs_live) =
+            super::inspect_agy_transcript_background_work_with_liveness(&tpath, plus_240, true);
+        assert_eq!(
+            subs_live.len(),
+            1,
+            "live ACP process must keep quiet subagent visible past 180s"
+        );
+
+        let plus_1000 = now
+            + chrono::Duration::seconds(super::LIVE_ACP_BACKGROUND_SILENCE_LIMIT_SECS + 100);
+        let (shells_expired, subs_expired) =
+            super::inspect_agy_transcript_background_work_with_liveness(&tpath, plus_1000, true);
+        assert!(subs_expired.is_empty(), "abandoned subagent must eventually expire");
+        assert!(shells_expired.is_empty(), "abandoned task must eventually expire");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
