@@ -125,6 +125,19 @@ function userParts(item: FeedItem) {
   return userPartsCache.value.get(item.id) ?? EMPTY_PARTS;
 }
 
+const activitySummaryCache = computed(() => {
+  const map = new Map<string, string>();
+  for (const item of props.items) {
+    if (item.calls.length === 0 && item.thoughts.length === 0) continue;
+    map.set(item.id, summarizeActivityCalls(item.calls, item.thoughts.length > 0));
+  }
+  return map;
+});
+
+function activitySummary(item: FeedItem): string {
+  return activitySummaryCache.value.get(item.id) ?? 'Thought process';
+}
+
 function toggleActivityGroup(id: string) {
   const next = new Set(expandedActivityIds.value);
   if (next.has(id)) next.delete(id);
@@ -157,6 +170,27 @@ defineExpose({
     <div
       v-for="(item, itemIdx) in items"
       :key="item.id"
+      v-memo="[
+        item,
+        item.text,
+        item.calls.length,
+        item.thoughts.length,
+        item.notes.length,
+        item.queued,
+        item.sendStatus,
+        item.sendError,
+        item.unconfirmed,
+        item.interruptedKind,
+        item.systemNotice,
+        item.created_at,
+        isLastAndWorking(itemIdx),
+        expandedActivityIds.has(item.id),
+        expandedActivityIds.has(item.id) ? expandedToolKey : null,
+        copiedMsgId === item.id,
+        agentLabel,
+        item.queued ? Boolean(canManageQueued?.(item.text)) : false,
+        attachmentBaseUrl,
+      ]"
       :data-turn-id="item.id"
       class="t3-turn"
       :class="
@@ -393,9 +427,9 @@ defineExpose({
             >
               {{
                 isLastAndWorking(itemIdx)
-                  ? `Working · ${summarizeActivityCalls(item.calls, item.thoughts.length > 0)}`
+                  ? `Working · ${activitySummary(item)}`
                   : item.calls.length > 0
-                    ? `Worked · ${summarizeActivityCalls(item.calls, item.thoughts.length > 0)}`
+                    ? `Worked · ${activitySummary(item)}`
                     : 'Thought process'
               }}
             </span>

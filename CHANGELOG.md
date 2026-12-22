@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Improvements
+
+- **ui, performance, scroll**: Eliminated chat, SpecFlow, and terminal scroll lag across desktop and mobile:
+  - Fixed `AeMarkdown` mounting a per-message `ResizeObserver` and global `window.resize` listener that fired forced-layout table checks on every `content-visibility: auto` turn revealed during scrolling (now lazily attached only for table-containing messages on narrow/Android viewports via a single shared rAF-coalesced `window.resize` listener with two-pass read/write batching and non-zero width deduplication).
+  - Eliminated `AeMarkdown`'s O(messages × agents) reactive watcher storm on every SSE fleet status tick by short-circuiting before reading `app.agents` when a message contains no agent-id markers and using an O(1) lookup map with diff-checked DOM updates.
+  - Made `WorkView`'s `.stage-stream` `@scroll` listener `.passive`, hoisted a shared `Intl.DateTimeFormat` + bounded cache in `formatChatTime`, memoized `AeChatFeed` turn rows (`v-memo`) and `activitySummaryCache`, stabilized `<AeChatFeed>` event handlers, switched `transcriptCache` to `shallowReactive` (and removed `{ deep: true }` on `app.prefetchedTranscripts`), and avoided synchronous main-thread `JSON.parse(JSON.stringify(...))` during plain IndexedDB transcript saves.
+  - Changed global `text-rendering` from `optimizeLegibility` to `auto`, paused `cursorBlink` + added `contain: strict` on hidden warm tmux panes, and replaced per-card `backdrop-filter: blur(20px)` on `.thread-bubble` with opaque elevated surfaces.
+
 ### Fixes
 
 - **tmux, force-send, claude**: Prevented Force Send (`immediate: true`) and `DraftUnsent` retries from concatenating Prompt 2 onto an Escape-restored Prompt 1 (`<prompt 1><prompt 2>`) or duplicating an unsent prompt (`<prompt><prompt>`): `interrupt_tmux_session` now waits for Claude/AGY busy chrome to settle after `Escape` and clears any restored draft left in the input box, and `send_prompt_to_tmux` inspects the active input box before pasting (`classify_pre_paste_input_box`) to clear stale/restored/opaque drafts (`C-e`+`C-u`, with guarded `C-c` only for confirmed idle Claude multi-line/pasted drafts) or press `Enter` directly when the exact target prompt is already drafted (#273).
