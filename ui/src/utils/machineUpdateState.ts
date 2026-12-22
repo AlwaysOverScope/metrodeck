@@ -25,10 +25,11 @@ const ACTIVE_UPDATE_STATES = new Set([
   'updating',
   'updating_restarting',
   'restarting',
+  'requesting',
 ]);
 
 /** Safety ceiling so a crashed/aborted remote update can never remain stuck as Updating forever. */
-export const REMOTE_UPDATE_STATE_TTL_MS = 2 * 60 * 1000;
+export const REMOTE_UPDATE_STATE_TTL_MS = 3 * 60 * 1000;
 
 export function isActiveUpdateJobState(state: string | null | undefined): boolean {
   const norm = (state ?? '').trim().toLowerCase();
@@ -52,6 +53,7 @@ export function resolveInfraRowUpdateState(opts: {
   updatingEntry?: InfraUpdateTrackerEntry | null;
   metadataUpdateState?: string | null;
   metadataUpdateStartedAt?: string | null;
+  metadataUpdateMessage?: string | null;
   nowMs?: number;
 }): MachineUpdateDisplay {
   const now = opts.nowMs ?? Date.now();
@@ -75,10 +77,15 @@ export function resolveInfraRowUpdateState(opts: {
     const isFresh =
       !Number.isFinite(parsedStarted) || now - parsedStarted < REMOTE_UPDATE_STATE_TTL_MS;
     if (isFresh) {
+      const stateNorm = (opts.metadataUpdateState ?? '').trim().toLowerCase();
+      const fallbackNote =
+        stateNorm === 'restarting' || stateNorm === 'updating_restarting'
+          ? 'Restarting machine to activate update…'
+          : 'Applying update…';
       return {
         updating: true,
         label: 'Updating',
-        note: 'Applying update…',
+        note: opts.metadataUpdateMessage?.trim() || fallbackNote,
       };
     }
   }

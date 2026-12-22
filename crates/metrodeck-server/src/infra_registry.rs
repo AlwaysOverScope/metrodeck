@@ -2916,6 +2916,7 @@ pub async fn api_get_local_infra(
     let port = cfg.bind_addr.rsplit(':').next().unwrap_or("8420");
     let machine_infra_id = get_or_create_local_machine_infra_id(&state);
     let peer_listener_urls = state.peer_listener.active_urls();
+    let update_signal = crate::updater::current_update_signal();
     Json(json!({
         "ok": true,
         "config": cfg,
@@ -2930,6 +2931,11 @@ pub async fn api_get_local_infra(
         "account_oidc_available": resolve_account_oidc_settings(&state).is_some(),
         "telemetry": telemetry,
         "active_sessions": state.store.list_agent_sessions().map(|v| v.len()).unwrap_or(0),
+        "updating": update_signal.is_some(),
+        "update_state": update_signal.as_ref().map(|u| u.state.as_str()),
+        "update_message": update_signal.as_ref().and_then(|u| u.message.as_deref()),
+        "update_target_version": update_signal.as_ref().and_then(|u| u.target_version.as_deref()),
+        "update_started_at": update_signal.as_ref().and_then(|u| u.started_at.as_deref()),
     }))
 }
 
@@ -3209,7 +3215,6 @@ pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
         "allocation_mode": "shared_host",
         "drivers": ["local", "tmux"],
         "version": env!("CARGO_PKG_VERSION"),
-        "update_state": crate::updater::current_update_job_state(),
         "protocol_version": "infra/v1",
         "auto_update_enabled": update_cfg.auto_sync_to_client_version || update_cfg.auto_apply,
         "allow_client_ping_update": update_cfg.auto_sync_to_client_version,
@@ -3217,6 +3222,8 @@ pub async fn infra_v1_info(State(state): State<AppState>) -> Json<Value> {
 }
 
 /// `GET /infra/v1/telemetry` — Local host metrics matching standalone `ae-infra`.
+/// Auth-guarded (`check_local_infra_auth`), so this is also where the daemon publishes its live
+/// updating signal (`updating`, `update_state`, `update_message`, `update_target_version`).
 pub async fn infra_v1_telemetry(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3235,12 +3242,18 @@ pub async fn infra_v1_telemetry(
             active_vms: None,
         });
     let sessions = state.store.list_agent_sessions().unwrap_or_default();
+    let update_signal = crate::updater::current_update_signal();
     Ok(Json(json!({
         "ok": true,
         "tenant_id": tenant,
         "health": "healthy",
         "compute": compute,
         "active_sessions": sessions.len(),
+        "updating": update_signal.is_some(),
+        "update_state": update_signal.as_ref().map(|u| u.state.as_str()),
+        "update_message": update_signal.as_ref().and_then(|u| u.message.as_deref()),
+        "update_target_version": update_signal.as_ref().and_then(|u| u.target_version.as_deref()),
+        "update_started_at": update_signal.as_ref().and_then(|u| u.started_at.as_deref()),
         "observed_at": Utc::now().to_rfc3339(),
     })))
 }
@@ -4227,7 +4240,39 @@ pub async fn api_probe_infra(
     let _ = &mut telem_res;
 
     let was_offline = spec.health == HealthState::Offline;
+    let prev_version = spec.version.clone();
+    let prev_update_state = spec.metadata.get("update_state").cloned();
     let now = Utc::now();
+    // Read the updating signal from the auth-guarded `/infra/v1/telemetry` response first;
+    // only fall back to `/infra/v1/info` for older pre-v0.3.19 peer daemons.
+    let auth_telem_ok = telem_res.is_ok();
+    let auth_telem_update = telem_res.as_ref().ok().and_then(|t| {
+        t.get("update_state")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| crate::updater::is_active_update_state(Some(s)))
+            .map(|state_str| {
+                let msg = t
+                    .get("update_message")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let target_ver = t
+                    .get("update_target_version")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let started_at = t
+                    .get("update_started_at")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                (state_str.to_string(), msg, target_ver, started_at)
+            })
+    });
     match info_res {
         Ok((_active_ep, info)) => {
             spec.health = HealthState::Healthy;
@@ -4235,19 +4280,52 @@ pub async fn api_probe_infra(
             if let Some(v) = extract_probed_version(&info) {
                 spec.version = Some(v);
             }
-            if let Some(upd_state) = info
+            let version_changed = prev_version.is_some() && spec.version != prev_version;
+            let legacy_info_update = info
                 .get("update_state")
                 .and_then(|x| x.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                spec.metadata
-                    .insert("update_state".into(), upd_state.to_string());
+                .filter(|s| crate::updater::is_active_update_state(Some(s)))
+                .map(String::from);
+            if let Some((upd_state, upd_msg, upd_target, upd_started)) = auth_telem_update {
+                spec.metadata.insert("update_state".into(), upd_state);
+                spec.metadata.insert(
+                    "update_started_at".into(),
+                    upd_started.unwrap_or_else(|| now.to_rfc3339()),
+                );
+                if let Some(m) = upd_msg {
+                    spec.metadata.insert("update_message".into(), m);
+                } else {
+                    spec.metadata.remove("update_message");
+                }
+                if let Some(tv) = upd_target {
+                    spec.metadata.insert("update_target_version".into(), tv);
+                } else {
+                    spec.metadata.remove("update_target_version");
+                }
+            } else if let Some(upd_state) = legacy_info_update {
+                spec.metadata.insert("update_state".into(), upd_state);
                 spec.metadata
                     .insert("update_started_at".into(), now.to_rfc3339());
-            } else {
-                spec.metadata.remove("update_state");
-                spec.metadata.remove("update_started_at");
+            } else if crate::updater::is_active_update_state(
+                spec.metadata.get("update_state").map(String::as_str),
+            ) {
+                let elapsed_secs = spec
+                    .metadata
+                    .get("update_started_at")
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+                    .unwrap_or(999);
+                let should_clear = version_changed
+                    || was_offline
+                    || (auth_telem_ok && elapsed_secs >= 20)
+                    || elapsed_secs >= 180;
+                if should_clear {
+                    spec.metadata.remove("update_state");
+                    spec.metadata.remove("update_started_at");
+                    spec.metadata.remove("update_message");
+                    spec.metadata.remove("update_target_version");
+                }
             }
             if let Some(d) = info.get("drivers").and_then(|x| serde_json::from_value::<Vec<String>>(x.clone()).ok()) {
                 spec.drivers = d;
@@ -4339,6 +4417,25 @@ pub async fn api_probe_infra(
         }
         Err(err) => {
             spec.health = HealthState::Offline;
+            if crate::updater::is_active_update_state(
+                spec.metadata.get("update_state").map(String::as_str),
+            ) {
+                let elapsed_secs = spec
+                    .metadata
+                    .get("update_started_at")
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+                    .unwrap_or(999);
+                if elapsed_secs >= 180 {
+                    spec.metadata.remove("update_state");
+                    spec.metadata.remove("update_started_at");
+                    spec.metadata.remove("update_message");
+                    spec.metadata.remove("update_target_version");
+                } else {
+                    spec.metadata
+                        .insert("update_state".into(), "restarting".into());
+                }
+            }
             probe_error = Some(err);
         }
     }
@@ -4346,6 +4443,8 @@ pub async fn api_probe_infra(
     let became_healthy = was_offline && spec.health == HealthState::Healthy;
     let health_changed = (was_offline && spec.health != HealthState::Offline)
         || (!was_offline && spec.health == HealthState::Offline);
+    let update_state_changed =
+        prev_update_state.as_deref() != spec.metadata.get("update_state").map(String::as_str);
 
     let telemetry = telem_res.ok();
     // Guard against race where the user deleted this Infra while the HTTP probe was in flight!
@@ -4397,6 +4496,29 @@ pub async fn api_probe_infra(
                 "infra_id": saved.id,
                 "name": saved.name,
                 "health": saved.health,
+                "version": saved.version,
+                "update_state": saved.metadata.get("update_state"),
+                "update_message": saved.metadata.get("update_message"),
+                "update_started_at": saved.metadata.get("update_started_at"),
+            }),
+        );
+    }
+    if update_state_changed {
+        let cur_upd = saved.metadata.get("update_state").map(String::as_str);
+        let _ = state.store.append_event(
+            "infra.update_state_changed",
+            Some(saved.id.clone()),
+            None,
+            json!({
+                "infra_id": saved.id,
+                "name": saved.name,
+                "health": saved.health,
+                "version": saved.version,
+                "updating": crate::updater::is_active_update_state(cur_upd),
+                "update_state": cur_upd,
+                "update_message": saved.metadata.get("update_message"),
+                "update_target_version": saved.metadata.get("update_target_version"),
+                "update_started_at": saved.metadata.get("update_started_at"),
             }),
         );
     }
@@ -7946,19 +8068,39 @@ async fn trigger_peer_daemon_system_update(
 
 fn set_infra_update_metadata(state: &AppState, id: &str, update_state: Option<&str>) {
     if let Ok(mut spec) = state.store.get_managed_infra(id) {
+        let now = Utc::now();
         match update_state {
             Some(s) => {
                 spec.metadata.insert("update_state".into(), s.to_string());
                 spec.metadata
-                    .insert("update_started_at".into(), Utc::now().to_rfc3339());
+                    .insert("update_started_at".into(), now.to_rfc3339());
             }
             None => {
                 spec.metadata.remove("update_state");
                 spec.metadata.remove("update_started_at");
+                spec.metadata.remove("update_message");
+                spec.metadata.remove("update_target_version");
             }
         }
-        spec.updated_at = Utc::now();
-        let _ = state.store.update_managed_infra_if_exists(spec);
+        spec.updated_at = now;
+        let _ = state.store.update_managed_infra_if_exists(spec.clone());
+        let cur_upd = spec.metadata.get("update_state").map(String::as_str);
+        let _ = state.store.append_event(
+            "infra.update_state_changed",
+            Some(spec.id.clone()),
+            None,
+            json!({
+                "infra_id": spec.id,
+                "name": spec.name,
+                "health": spec.health,
+                "version": spec.version,
+                "updating": crate::updater::is_active_update_state(cur_upd),
+                "update_state": cur_upd,
+                "update_message": spec.metadata.get("update_message"),
+                "update_target_version": spec.metadata.get("update_target_version"),
+                "update_started_at": spec.metadata.get("update_started_at"),
+            }),
+        );
     }
 }
 
@@ -12523,6 +12665,65 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         standalone_self.endpoint = "http://127.0.0.1:8420".into();
         standalone_self.endpoints = vec![];
         assert!(!is_self_machine_infra(&state, &standalone_self));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn updating_signal_is_omitted_from_public_info_and_exposed_only_behind_auth() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ae-update-signal-auth-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::state::AppConfig {
+            db_path: tmp.join("ae.db"),
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            ..crate::state::AppConfig::default()
+        };
+        let store = metrodeck_store::Store::open(&cfg.db_path).unwrap();
+        let state = AppState::new(cfg, store);
+
+        // Enable pairing-token auth on local infra so `/infra/v1/telemetry` enforces auth guards.
+        let mut local_cfg = get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.auth_mode = InfraAuthMode::PairingToken;
+        state
+            .store
+            .set_system_setting(LOCAL_INFRA_SETTING_KEY, &local_cfg)
+            .unwrap();
+        let (tok, _) = load_or_generate_local_pairing_token(&state, true).unwrap();
+
+        // 1. Public `/infra/v1/info` must NEVER expose `update_state`.
+        let Json(public_info) = infra_v1_info(State(state.clone())).await;
+        assert!(
+            public_info.get("update_state").is_none(),
+            "public /infra/v1/info must not leak update_state unauthenticated"
+        );
+
+        // 2. Unauthenticated `/infra/v1/telemetry` must fail closed with 401.
+        let unauth_res = infra_v1_telemetry(State(state.clone()), HeaderMap::new()).await;
+        assert!(
+            matches!(unauth_res, Err((StatusCode::UNAUTHORIZED, _))),
+            "unauthenticated /infra/v1/telemetry must be rejected"
+        );
+
+        // 3. Authenticated `/infra/v1/telemetry` and `/api/v1/local-infra` expose the updating fields.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+        );
+        let Json(telem) = infra_v1_telemetry(State(state.clone()), headers)
+            .await
+            .expect("authenticated telemetry must succeed");
+        assert!(telem.get("updating").and_then(|v| v.as_bool()).is_some());
+        assert!(telem.get("update_state").is_some());
+
+        let Json(local_status) = api_get_local_infra(State(state.clone())).await;
+        assert!(local_status.get("updating").and_then(|v| v.as_bool()).is_some());
+        assert!(local_status.get("update_state").is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

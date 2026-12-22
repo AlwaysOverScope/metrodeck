@@ -1885,6 +1885,11 @@ export interface LocalInfraStatusResponse {
   pairing_url?: string | null;
   pairing_token?: string | null;
   active_sessions?: number;
+  updating?: boolean;
+  update_state?: string | null;
+  update_message?: string | null;
+  update_target_version?: string | null;
+  update_started_at?: string | null;
 }
 
 export interface UpdateLocalInfraRequest {

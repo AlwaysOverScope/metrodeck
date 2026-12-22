@@ -79,6 +79,10 @@ import {
   resolveBubbleDeliveryStage,
   savePersistedLocalPending,
 } from '@/utils/messageDelivery';
+import {
+  resolveInfraRowUpdateState,
+  resolveSelfRowUpdateState,
+} from '@/utils/machineUpdateState';
 import { transcriptHasCommand } from '@/utils/promptIdentity';
 import {
   applyPendingSpawnRename,
@@ -10141,6 +10145,8 @@ interface SessionVmFolder {
   name: string;
   kind: 'vm' | 'local';
   isOffline?: boolean;
+  isUpdating?: boolean;
+  updateNote?: string | null;
   sessions: UnifiedSession[];
   terminals: VmTerminalSession[];
 }
@@ -10893,6 +10899,45 @@ const sessionVmFolders = computed<SessionVmFolder[]>(() => {
           );
       }
       folder.terminals.push(term);
+    }
+  }
+
+  // 4. Resolve live machine-updating signals (both remote peers via auth-guarded telemetry/SSE
+  //    and the local connected daemon) so Work's sessions list shows "Machine is updating"
+  //    instead of silently dimming the machine as offline during an update/restart.
+  const localSelfUpd = app.isLocalDaemonUpdating
+    ? resolveSelfRowUpdateState({
+        jobState: app.localDaemonUpdateState?.state,
+        jobMessage: app.localDaemonUpdateState?.message,
+        desktopUpdateInFlight: app.desktopUpdateInFlight,
+      })
+    : { updating: false, label: '', note: null };
+
+  for (const folder of folders) {
+    const inf = app.managedInfras.find((m) => m.id === folder.hostId) ?? null;
+    const isNativeDaemonFolder =
+      folder.kind === 'local' ||
+      folder.hostId === 'local-workspace' ||
+      Boolean(inf && app.isInfraReachableLocally(inf)) ||
+      Boolean(connectedRemoteInfra && connectedRemoteInfra.id === folder.hostId);
+
+    const remoteUpd = inf
+      ? resolveInfraRowUpdateState({
+          updatingEntry: app.updatingInfras[inf.id] ?? null,
+          metadataUpdateState: inf.metadata?.update_state ?? null,
+          metadataUpdateStartedAt: inf.metadata?.update_started_at ?? null,
+          metadataUpdateMessage: inf.metadata?.update_message ?? null,
+        })
+      : { updating: false, label: '', note: null };
+
+    if (remoteUpd.updating) {
+      folder.isUpdating = true;
+      folder.updateNote = remoteUpd.note;
+      folder.isOffline = false;
+    } else if (isNativeDaemonFolder && localSelfUpd.updating) {
+      folder.isUpdating = true;
+      folder.updateNote = localSelfUpd.note;
+      folder.isOffline = false;
     }
   }
 
@@ -12578,7 +12623,13 @@ async function quickApproveSessionReview(approvalId: string) {
           </div>
 
           <div v-if="sessionVmFolders.length === 0" class="rail-muted">
-            {{ isWorkspaceHydrating ? 'Loading sessions…' : 'No sessions yet' }}
+            <div v-if="app.isLocalDaemonUpdating" class="ws-vm-folder__updating-row" role="status" aria-live="polite">
+              <span class="ws-vm-folder__updating-spinner" aria-hidden="true" />
+              <span class="ws-vm-folder__updating-text">Machine is updating</span>
+            </div>
+            <template v-else>
+              {{ isWorkspaceHydrating ? 'Loading sessions…' : 'No sessions yet' }}
+            </template>
           </div>
 
           <div v-else class="ws-vm-tree" role="tree" aria-label="Project Sessions by VM">
@@ -12592,8 +12643,17 @@ async function quickApproveSessionReview(approvalId: string) {
               <!-- VM Folder Header Row (expanded by default; hover shows + session & >_ terminal) -->
               <div
                 class="ws-vm-folder__row"
-                :class="{ 'ws-vm-folder__row--offline': folder.isOffline }"
-                :title="folder.isOffline ? `${folder.name} (offline)` : folder.name"
+                :class="{
+                  'ws-vm-folder__row--offline': folder.isOffline && !folder.isUpdating,
+                  'ws-vm-folder__row--updating': folder.isUpdating,
+                }"
+                :title="
+                  folder.isUpdating
+                    ? `${folder.name} — Machine is updating${folder.updateNote ? ` (${folder.updateNote})` : ''}`
+                    : folder.isOffline
+                      ? `${folder.name} (offline)`
+                      : folder.name
+                "
                 @click="toggleSessionFolder(folder.id)"
                 @contextmenu.prevent="openVmFolderContextMenu($event, folder)"
               >
@@ -12629,7 +12689,16 @@ async function quickApproveSessionReview(approvalId: string) {
                 <span class="ws-vm-folder__name">{{ folder.name }}</span>
 
                 <span
-                  v-if="folder.sessions.length + folder.terminals.length > 0"
+                  v-if="folder.isUpdating"
+                  class="ws-vm-folder__updating-pill mono"
+                  :title="folder.updateNote || 'Machine is updating'"
+                >
+                  <span class="ws-vm-folder__updating-spinner" aria-hidden="true" />
+                  <span>Updating</span>
+                </span>
+
+                <span
+                  v-else-if="folder.sessions.length + folder.terminals.length > 0"
                   class="ws-vm-folder__count mono"
                 >
                   {{ folder.sessions.length + folder.terminals.length }}
@@ -12663,12 +12732,22 @@ async function quickApproveSessionReview(approvalId: string) {
                 </div>
               </div>
 
-              <!-- Agentic sessions & SSH terminals inside this VM folder (empty if empty) -->
+              <!-- Agentic sessions & SSH terminals inside this VM folder (also shown while updating) -->
               <div
-                v-if="isSessionFolderExpanded(folder.id) && (folder.sessions.length > 0 || folder.terminals.length > 0)"
+                v-if="isSessionFolderExpanded(folder.id) && (folder.isUpdating || folder.sessions.length > 0 || folder.terminals.length > 0)"
                 class="ws-vm-folder__children session-list"
                 role="group"
               >
+                <div
+                  v-if="folder.isUpdating"
+                  class="ws-vm-folder__updating-row"
+                  role="status"
+                  aria-live="polite"
+                  :title="folder.updateNote || 'Machine is updating'"
+                >
+                  <span class="ws-vm-folder__updating-spinner" aria-hidden="true" />
+                  <span class="ws-vm-folder__updating-text">Machine is updating</span>
+                </div>
                 <button
                   v-for="s in folder.sessions"
                   :key="s.key"
@@ -17693,6 +17772,67 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .ws-vm-folder__row--offline {
   opacity: 0.72;
+}
+
+.ws-vm-folder__row--updating {
+  color: var(--ae-text-primary);
+}
+
+.ws-vm-folder__updating-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+
+.ws-vm-folder__row:hover .ws-vm-folder__updating-pill {
+  display: none;
+}
+
+.ws-vm-folder__updating-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 2px 4px 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ae-accent-border);
+  background: var(--ae-accent-primary-soft);
+  color: var(--ae-accent-primary);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.3;
+}
+
+.ws-vm-folder__updating-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-vm-folder__updating-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--ae-accent-primary) 30%, transparent);
+  border-top-color: var(--ae-accent-primary);
+  animation: ae-vm-updating-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes ae-vm-updating-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .ws-vm-folder__chev {

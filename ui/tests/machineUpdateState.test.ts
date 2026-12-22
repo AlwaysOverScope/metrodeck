@@ -49,10 +49,20 @@ test('resolveInfraRowUpdateState shows Updating from local tracker or fresh serv
   const serverActive = resolveInfraRowUpdateState({
     metadataUpdateState: 'downloading',
     metadataUpdateStartedAt: new Date(now - 10_000).toISOString(),
+    metadataUpdateMessage: 'Downloading v0.3.18…',
     nowMs: now,
   });
   assert.equal(serverActive.updating, true);
   assert.equal(serverActive.label, 'Updating');
+  assert.equal(serverActive.note, 'Downloading v0.3.18…');
+
+  const serverRestarting = resolveInfraRowUpdateState({
+    metadataUpdateState: 'restarting',
+    metadataUpdateStartedAt: new Date(now - 15_000).toISOString(),
+    nowMs: now,
+  });
+  assert.equal(serverRestarting.updating, true);
+  assert.equal(serverRestarting.note, 'Restarting machine to activate update…');
 
   // Stale server metadata beyond TTL clears cleanly
   const serverStale = resolveInfraRowUpdateState({
