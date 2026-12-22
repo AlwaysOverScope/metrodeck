@@ -1,19 +1,19 @@
 # Changelog
 
-## [Unreleased]
+## [v0.3.19] - 2026-12-22
 
 ### Features
 
-- **work, updates, security**: Show live **"Machine is updating"** status in Work's sessions list (both inline inside each machine folder and as a compact `Updating` badge in the folder header) whenever a local or remote daemon is downloading, installing, or restarting for an update.
-- **daemon, auth, telemetry**: Moved the live daemon updating signal (`updating`, `update_state`, `update_message`, `update_target_version`, `update_started_at`) strictly behind auth-guarded endpoints (`GET /infra/v1/telemetry`, `GET /api/v1/local-infra`, `GET /api/v1/system/update/status`, and authenticated SSE `system.update_state_changed` / `infra.update_state_changed`) instead of public `/infra/v1/info`, kept `restarting` active right through self-restart shutdown, and prevented peer health probes from prematurely clearing active update phases while downloading or restarting.
+- **work, updates, security**: Show live **"Machine is updating"** status in Work's sessions list (both inline inside each machine folder and as a compact `Updating` badge in the folder header) whenever a local or remote daemon is downloading, installing, or restarting for an update (#282).
+- **daemon, auth, telemetry**: Moved the live daemon updating signal (`updating`, `update_state`, `update_message`, `update_target_version`, `update_started_at`) strictly behind auth-guarded endpoints (`GET /infra/v1/telemetry`, `GET /api/v1/local-infra`, `GET /api/v1/system/update/status`, and authenticated SSE `system.update_state_changed` / `infra.update_state_changed`) instead of public `/infra/v1/info`, kept `restarting` active right through self-restart shutdown, and prevented peer health probes from prematurely clearing active update phases while downloading or restarting (#282).
 
 ### Fixes
 
-- **ui, chat, scroll**: Fixed chat wheel-scroll lockups, composer typing jitter at the bottom, and small scroll-ups jumping back down:
+- **ui, chat, scroll**: Fixed chat wheel-scroll lockups, composer typing jitter at the bottom, and small scroll-ups jumping back down (#284):
   - Removed `content-visibility: auto; contain-intrinsic-size: auto 96px;` from `.t3-turn` (`AeChatFeed.vue`) so scrolling upward through rendered transcript pages no longer expands placeholders above an `overflow-anchor: none` stream and fights wheel scrolling.
   - Held the composer wrapper's `minHeight` steady during `resizeTextareaToContent`'s `height: auto` measurement (`composerResize.ts`, `WorkView.vue`) so typing in a multi-line draft no longer bounces the flex-sibling chat stream up and back down on every keystroke.
   - Synced `lastStreamClientHeight` on programmatic scrolls/anchors so the first scroll-up after opening a session or resizing isn't swallowed as a viewport resize, tracked `isStreamPointerDown` while dragging the scrollbar, routed `pinStreamToBottomIfFollowing` through `shouldAutoScrollOnUpdate`, required deliberate downward movement to re-pin after scrolling up, and lowered the programmatic-scroll upward-escape threshold from `6px` to `2px`.
-- **acp, subagents, background-tasks**: Fixed subagents and background tasks disappearing or failing to appear in ACP sessions:
+- **acp, subagents, background-tasks**: Fixed subagents and background tasks disappearing or failing to appear in ACP sessions (#283):
   - Tracked AGY `send_message` subagent revivals while preserving original role names, handled targeted `manage_subagents`/`manage_task` `kill` calls, extracted `Task Description:` command labels, stripped `Created At:`/`Completed At:` headers to avoid false-positive matches in command/file output, and raised the cached AGY transcript scan tail to `4 MiB`.
   - Checked each AGY background task's own `.system_generated/tasks/<id>.log` mtime and extended the silence bound to `15m` while the parent ACP child process is live so long tool calls and quiet background commands no longer vanish at 3 minutes.
   - Added a live `AcpManager::session_id` fallback before SQLite `conversation_id` syncs, included `<HOME>/.claude` fallback for non-`host-native` Claude integrations, and hid tmux-only actions in the Work Background Activity panel for ACP sessions.
