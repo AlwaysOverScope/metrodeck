@@ -515,3 +515,60 @@ test('a feed shorter than the viewport is always at the bottom', () => {
   });
   assert.equal(next.nearBottom, true);
 });
+
+test('scrolling up a little and pausing does not silently re-pin without downward movement', () => {
+  const next = nextNearBottomState({
+    ...PINNED,
+    wasNearBottom: false,
+    scrollTop: 9288, // 12px above bottom (inside REPIN_BOTTOM_PX=16)
+    prevScrollTop: 9288,
+    peakScrollTop: 9300,
+    scrolledUpAtMs: PINNED.nowMs - 600, // past 400ms grace window
+  });
+  assert.equal(
+    next.nearBottom,
+    false,
+    'staying 12px above bottom after scrolling up must not re-pin and jump back down'
+  );
+});
+
+test('pointer drag on scrollbar blocks auto-scroll and escapes programmatic ignore window', () => {
+  assert.equal(
+    shouldAutoScrollOnUpdate({
+      force: false,
+      isUserNearBottom: true,
+      hasActiveSelection: false,
+      nowMs: 5000,
+      userScrolledUpAtMs: 0,
+      isPointerDown: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldIgnoreProgrammaticScrollEvent({
+      nowMonoMs: 1050,
+      ignoreUntilMonoMs: 1120,
+      hasPendingRestore: false,
+      isTouching: false,
+      isPointerDown: true,
+      currentScrollTop: 5000,
+      lastScrollTop: 5000,
+      programmaticTargetTop: 5000,
+    }),
+    false
+  );
+  // Small 3px trackpad/wheel scroll up during streaming escapes the ignore window
+  assert.equal(
+    shouldIgnoreProgrammaticScrollEvent({
+      nowMonoMs: 1050,
+      ignoreUntilMonoMs: 1120,
+      hasPendingRestore: false,
+      isTouching: false,
+      isPointerDown: false,
+      currentScrollTop: 4996,
+      lastScrollTop: 5000,
+      programmaticTargetTop: 5000,
+    }),
+    false
+  );
+});

@@ -70,3 +70,44 @@ test('an exact fit at the cap is not treated as overflowing', () => {
   assert.equal(el.style.height, '180px');
   assert.equal(el.scrollTop, 0);
 });
+
+test('locks parentElement minHeight during height:auto read so the flex sibling stream does not bounce', () => {
+  let minHeightDuringRead = '';
+  const parent = {
+    offsetHeight: 120,
+    style: { minHeight: '' },
+  };
+  const el = {
+    scrollTop: 40,
+    style: { height: '120px' },
+    parentElement: parent,
+    get scrollHeight() {
+      // Observed while height is temporarily 'auto'
+      minHeightDuringRead = parent.style.minHeight;
+      return 120;
+    },
+  };
+
+  const changedSame = resizeTextareaToContent(el, 180);
+  assert.equal(minHeightDuringRead, '120px', 'parent must hold its height during auto measurement');
+  assert.equal(parent.style.minHeight, '', 'parent minHeight must be restored afterwards');
+  assert.equal(changedSame, false, 'unchanged height returns false');
+  assert.equal(el.style.height, '120px');
+
+  // When content grows by a line, returns true and updates height while still locking during read
+  minHeightDuringRead = '';
+  const growingEl = {
+    scrollTop: 0,
+    style: { height: '120px' },
+    parentElement: parent,
+    get scrollHeight() {
+      minHeightDuringRead = parent.style.minHeight;
+      return 144;
+    },
+  };
+  const changedGrew = resizeTextareaToContent(growingEl, 180);
+  assert.equal(minHeightDuringRead, '120px');
+  assert.equal(parent.style.minHeight, '');
+  assert.equal(changedGrew, true);
+  assert.equal(growingEl.style.height, '144px');
+});
