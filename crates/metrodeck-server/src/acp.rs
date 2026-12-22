@@ -280,12 +280,26 @@ impl AcpSessionHandle {
             self.clear_active_turn_rpc(track_as_turn, id).await;
             return Err(e);
         }
-        let out = match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(format!("ACP process exited while awaiting `{method}`")),
-            Err(_) => {
-                self.pending_rpcs.lock().await.remove(&id);
-                Err(format!("ACP `{method}` timed out after {}s", timeout.as_secs()))
+        let out = if track_as_turn {
+            match await_turn_until_child_goes_silent(self, rx, timeout).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(format!("ACP process exited while awaiting `{method}`")),
+                Err(_) => {
+                    self.pending_rpcs.lock().await.remove(&id);
+                    Err(format!(
+                        "ACP `{method}` timed out after {}s with no output",
+                        timeout.as_secs().max(1)
+                    ))
+                }
+            }
+        } else {
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(format!("ACP process exited while awaiting `{method}`")),
+                Err(_) => {
+                    self.pending_rpcs.lock().await.remove(&id);
+                    Err(format!("ACP `{method}` timed out after {}s", timeout.as_secs()))
+                }
             }
         };
         self.clear_active_turn_rpc(track_as_turn, id).await;
@@ -2167,12 +2181,16 @@ const TURN_SILENCE_TICK: Duration = Duration::from_secs(5);
 /// every frame the reader loop parses, and a turn that keeps producing output runs as long as it
 /// needs to.
 async fn await_turn_until_child_goes_silent<T>(
-    handle: &Arc<AcpSessionHandle>,
+    handle: &AcpSessionHandle,
     rx: oneshot::Receiver<T>,
     silence_timeout: Duration,
 ) -> Result<Result<T, oneshot::error::RecvError>, ()> {
     // Never tick slower than the window itself, or a short timeout could not be observed.
     let tick = TURN_SILENCE_TICK.min(silence_timeout.max(Duration::from_millis(50)));
+    // Anchor silence measurement at the start of *this* turn so a session that sat idle longer
+    // than `silence_timeout` between turns never trips immediately on the first tick before the
+    // child emits its opening frame.
+    let mut last_activity = Instant::now();
     tokio::pin!(rx);
     loop {
         tokio::select! {
@@ -2181,8 +2199,16 @@ async fn await_turn_until_child_goes_silent<T>(
                 if handle.closed.load(Ordering::Relaxed) {
                     return Err(());
                 }
-                let quiet_for = handle.last_frame_at.lock().await.elapsed();
-                if quiet_for >= silence_timeout {
+                // A turn parked on a human permission prompt is waiting on the operator, not stalled.
+                if handle.live.lock().await.pending_permission.is_some() {
+                    last_activity = Instant::now();
+                    continue;
+                }
+                let frame_at = *handle.last_frame_at.lock().await;
+                if frame_at > last_activity {
+                    last_activity = frame_at;
+                }
+                if last_activity.elapsed() >= silence_timeout {
                     return Err(());
                 }
             }
@@ -4925,6 +4951,243 @@ for line in sys.stdin:
             !state.acp.has_live_handle(agent_id).await,
             "a stalled child must still be recycled"
         );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn standard_acp_long_streaming_turn_outlives_silence_window() {
+        // Regression test for StandardAcp (`agy --acp`) `session/prompt` timing out after 1800s
+        // even while actively streaming `session/update` frames every few seconds.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-std-longturn-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-agy-longturn",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid = "std-long-1"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif m == "session/prompt":
+        # 20 updates at 100ms = 2.0s of active streaming against a 600ms silence window.
+        for i in range(20):
+            time.sleep(0.1)
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "step "}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "finished."}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        state
+            .acp
+            .set_turn_timeout_override(Some(Duration::from_millis(600)))
+            .await;
+
+        let agent_id = "agt_std_acp_longturn";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+        state.acp.ensure_session(&state, agent_id).await.expect("session");
+
+        let (text, stop) = tokio::time::timeout(
+            Duration::from_secs(30),
+            state.acp.run_prompt(&state, agent_id, "run a long multi-step job"),
+        )
+        .await
+        .expect("run_prompt should not hang")
+        .expect("actively streaming StandardAcp turn must not hit wall-clock timeout");
+        assert_eq!(stop, "end_turn");
+        assert!(text.contains("finished."), "got {text:?}");
+        assert!(
+            state.acp.has_live_handle(agent_id).await,
+            "healthy StandardAcp turn must not recycle child"
+        );
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn standard_acp_silent_turn_still_times_out_and_recycles() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-std-silent-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-agy-silent",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid = "std-silent-1"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif m == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial "}}}})
+        while True:
+            time.sleep(5)
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        state
+            .acp
+            .set_turn_timeout_override(Some(Duration::from_millis(500)))
+            .await;
+
+        let agent_id = "agt_std_acp_silent";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+        state.acp.ensure_session(&state, agent_id).await.expect("session");
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(30),
+            state.acp.run_prompt(&state, agent_id, "hang silently"),
+        )
+        .await
+        .expect("run_prompt should not hang")
+        .expect_err("truly silent StandardAcp child must still time out");
+        assert!(
+            err.contains("timed out") && err.contains("with no output"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            !state.acp.has_live_handle(agent_id).await,
+            "stalled StandardAcp child must be recycled"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn idle_session_past_silence_window_does_not_insta_timeout_next_turn() {
+        // Regression test: if a session sits idle longer than `silence_timeout` between Turn 1 and
+        // Turn 2, Turn 2 must get a fresh silence window starting when Turn 2 is sent.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-idle-gap-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-agy-idlegap",
+            r#"#!/usr/bin/env python3
+import sys, json, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+sid = "std-idle-1"
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif m == "session/prompt":
+        turn += 1
+        # Pause briefly before first frame (> tick, < silence_timeout) to expose stale `last_frame_at`.
+        time.sleep(0.18)
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"reply-{turn}"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#,
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        state
+            .acp
+            .set_turn_timeout_override(Some(Duration::from_millis(500)))
+            .await;
+
+        let agent_id = "agt_std_acp_idlegap";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+        state.acp.ensure_session(&state, agent_id).await.expect("session");
+
+        let (t1, _) = state
+            .acp
+            .run_prompt(&state, agent_id, "first turn")
+            .await
+            .expect("turn 1 must succeed");
+        assert!(t1.contains("reply-1"), "got {t1:?}");
+
+        // Sit idle LONGER than the 500ms silence window before starting Turn 2.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let (t2, _) = state
+            .acp
+            .run_prompt(&state, agent_id, "second turn after long idle")
+            .await
+            .expect("turn 2 after idle gap must not insta-timeout");
+        assert!(t2.contains("reply-2"), "got {t2:?}");
+
+        state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
