@@ -9,6 +9,10 @@
 
 ### Fixes
 
+- **ui, chat, scroll**: Fixed chat wheel-scroll lockups, composer typing jitter at the bottom, and small scroll-ups jumping back down:
+  - Removed `content-visibility: auto; contain-intrinsic-size: auto 96px;` from `.t3-turn` (`AeChatFeed.vue`) so scrolling upward through rendered transcript pages no longer expands placeholders above an `overflow-anchor: none` stream and fights wheel scrolling.
+  - Held the composer wrapper's `minHeight` steady during `resizeTextareaToContent`'s `height: auto` measurement (`composerResize.ts`, `WorkView.vue`) so typing in a multi-line draft no longer bounces the flex-sibling chat stream up and back down on every keystroke.
+  - Synced `lastStreamClientHeight` on programmatic scrolls/anchors so the first scroll-up after opening a session or resizing isn't swallowed as a viewport resize, tracked `isStreamPointerDown` while dragging the scrollbar, routed `pinStreamToBottomIfFollowing` through `shouldAutoScrollOnUpdate`, required deliberate downward movement to re-pin after scrolling up, and lowered the programmatic-scroll upward-escape threshold from `6px` to `2px`.
 - **acp, subagents, background-tasks**: Fixed subagents and background tasks disappearing or failing to appear in ACP sessions:
   - Tracked AGY `send_message` subagent revivals while preserving original role names, handled targeted `manage_subagents`/`manage_task` `kill` calls, extracted `Task Description:` command labels, stripped `Created At:`/`Completed At:` headers to avoid false-positive matches in command/file output, and raised the cached AGY transcript scan tail to `4 MiB`.
   - Checked each AGY background task's own `.system_generated/tasks/<id>.log` mtime and extended the silence bound to `15m` while the parent ACP child process is live so long tool calls and quiet background commands no longer vanish at 3 minutes.

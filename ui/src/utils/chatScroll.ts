@@ -196,11 +196,12 @@ export function shouldAutoScrollOnUpdate(params: {
   userScrolledUpAtMs: number;
   scrollUpCooldownMs?: number;
   isTouching?: boolean;
+  isPointerDown?: boolean;
   lastTouchEndAtMs?: number;
   touchCooldownMs?: number;
 }): boolean {
   if (params.force) return true;
-  if (params.isTouching) return false;
+  if (params.isTouching || params.isPointerDown) return false;
   if (!params.isUserNearBottom) return false;
   if (params.hasActiveSelection) return false;
   const cooldown = params.scrollUpCooldownMs ?? USER_SCROLL_UP_COOLDOWN_MS;
@@ -231,18 +232,19 @@ export function shouldIgnoreProgrammaticScrollEvent(params: {
   ignoreUntilMonoMs: number;
   hasPendingRestore: boolean;
   isTouching: boolean;
+  isPointerDown?: boolean;
   currentScrollTop: number;
   lastScrollTop: number;
   programmaticTargetTop: number | null;
 }): boolean {
-  if (params.isTouching) return false;
+  if (params.isTouching || params.isPointerDown) return false;
   if (params.hasPendingRestore) return true;
   if (params.nowMonoMs >= params.ignoreUntilMonoMs) return false;
   const refTop =
     params.programmaticTargetTop !== null
       ? Math.min(params.lastScrollTop, params.programmaticTargetTop)
       : params.lastScrollTop;
-  if (params.currentScrollTop < refTop - 6) {
+  if (params.currentScrollTop < refTop - 2) {
     return false;
   }
   return true;
@@ -334,7 +336,8 @@ export function nextNearBottomState(input: NearBottomInput): NearBottomState {
   const nearBottom = input.wasNearBottom
     ? !recentlyScrolledUp && !input.touchDraggedUp && dist <= NEAR_BOTTOM_PX
     : !input.touchDraggedUp &&
-      ((movedDown && dist <= 8) || (!recentlyScrolledUp && dist <= REPIN_BOTTOM_PX));
+      ((movedDown && dist <= 8) ||
+        (!recentlyScrolledUp && input.scrolledUpAtMs === 0 && dist <= 2));
 
   return {
     nearBottom,

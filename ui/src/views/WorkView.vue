@@ -1367,8 +1367,22 @@ const COMPOSER_MAX_HEIGHT_PX = 180;
 function autoResizeComposer() {
   const el = composerEl.value;
   if (!el) return;
-  resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
+  const stream = streamEl.value;
+  const wasPinned =
+    isUserNearBottom.value &&
+    !isStreamPointerDown &&
+    !isStreamTouching &&
+    isStreamDomLive(stream);
+  const changed = resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
   composerCursorLayoutTick.value += 1;
+  if (changed && wasPinned && stream) {
+    const maxScroll = Math.max(0, stream.scrollHeight - stream.clientHeight);
+    if (maxScroll - stream.scrollTop > 1) {
+      applyProgrammaticScroll(stream, maxScroll, true, selectedKey.value, false);
+    } else {
+      lastStreamClientHeight = stream.clientHeight;
+    }
+  }
 }
 
 function focusComposerInput() {
@@ -1389,12 +1403,13 @@ function onComposerFocus() {
     app.acknowledgeSessionNotification(activeSession.value.entityId);
   }
   scheduleCollabCursorPresence(true);
-  if (!isUserNearBottom.value || isStreamTouching) return;
+  if (!isUserNearBottom.value || isStreamTouching || isStreamPointerDown) return;
   const focusedAt = Date.now();
   setTimeout(() => {
     if (
       !isUserNearBottom.value ||
       isStreamTouching ||
+      isStreamPointerDown ||
       userScrolledUpAt >= focusedAt ||
       lastStreamTouchEndAt >= focusedAt
     ) {
@@ -3731,6 +3746,7 @@ function applyTurnAnchor(container: HTMLElement, anchor: ScrollAnchor): boolean 
   container.scrollTop = next;
   programmaticScrollTargetTop = container.scrollTop;
   lastStreamScrollTop = container.scrollTop;
+  lastStreamClientHeight = container.clientHeight;
   streamPeakScrollTop = container.scrollTop;
   return true;
 }
@@ -4179,6 +4195,7 @@ let programmaticScrollTargetTop: number | null = null;
 let userScrolledUpAt = 0;
 let ignoreProgrammaticScrollUntil = 0;
 let isStreamTouching = false;
+let isStreamPointerDown = false;
 let streamTouchStartX = 0;
 let streamTouchStartY = 0;
 let streamTouchLastX = 0;
@@ -4256,6 +4273,7 @@ function applyProgrammaticScroll(
   el.scrollTop = targetTop;
   programmaticScrollTargetTop = el.scrollTop;
   lastStreamScrollTop = el.scrollTop;
+  lastStreamClientHeight = el.clientHeight;
   streamPeakScrollTop = el.scrollTop;
   isUserNearBottom.value = atBottom;
   if (atBottom) {
@@ -4319,8 +4337,21 @@ function settleStreamToBottom(key: string | null) {
 function pinStreamToBottomIfFollowing() {
   if (!isWorkViewActive.value || workMode.value !== 'chat') return;
   if (activeVmTerminal.value || activeBrowserTab.value) return;
-  if (isStreamTouching || !isUserNearBottom.value) return;
   if (pendingScrollRestoreKey) return;
+  if (
+    !shouldAutoScrollOnUpdate({
+      force: false,
+      isUserNearBottom: isUserNearBottom.value,
+      hasActiveSelection: hasActiveDomSelection(),
+      nowMs: Date.now(),
+      userScrolledUpAtMs: userScrolledUpAt,
+      isTouching: isStreamTouching,
+      isPointerDown: isStreamPointerDown,
+      lastTouchEndAtMs: lastStreamTouchEndAt,
+    })
+  ) {
+    return;
+  }
 
   const el = streamEl.value;
   if (!isStreamDomLive(el)) return;
@@ -4385,8 +4416,17 @@ function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   }
 }
 
+function clearStreamPointerDown() {
+  isStreamPointerDown = false;
+}
+
 function onStreamPointerDown() {
+  isStreamPointerDown = true;
   cancelAutoRestoreOnUserInteraction(false);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointerup', clearStreamPointerDown, { once: true });
+    window.addEventListener('pointercancel', clearStreamPointerDown, { once: true });
+  }
 }
 
 function onStreamTouchStart(e: TouchEvent) {
@@ -4479,13 +4519,15 @@ function runStreamScrollFrame() {
       ignoreUntilMonoMs: ignoreProgrammaticScrollUntil,
       hasPendingRestore: Boolean(key && pendingScrollRestoreKey === key),
       isTouching: isStreamTouching,
+      isPointerDown: isStreamPointerDown,
       currentScrollTop: top,
       lastScrollTop: lastStreamScrollTop,
       programmaticTargetTop: programmaticScrollTargetTop,
     })
   ) {
     lastStreamScrollTop = top;
-    streamPeakScrollTop = top;
+    lastStreamClientHeight = el.clientHeight;
+    streamPeakScrollTop = Math.max(streamPeakScrollTop, top);
     return;
   }
 
@@ -4673,6 +4715,7 @@ function scrollChatToBottom(force = false) {
       nowMs: Date.now(),
       userScrolledUpAtMs: userScrolledUpAt,
       isTouching: isStreamTouching,
+      isPointerDown: isStreamPointerDown,
       lastTouchEndAtMs: lastStreamTouchEndAt,
     })
   ) {
@@ -4695,6 +4738,7 @@ function scrollChatToBottom(force = false) {
         nowMs: Date.now(),
         userScrolledUpAtMs: userScrolledUpAt,
         isTouching: isStreamTouching,
+        isPointerDown: isStreamPointerDown,
         lastTouchEndAtMs: lastStreamTouchEndAt,
       })
     ) {
@@ -4754,6 +4798,7 @@ function jumpToBottomSmooth() {
     const bottomTop = Math.max(0, el.scrollHeight - el.clientHeight);
     programmaticScrollTargetTop = bottomTop;
     lastStreamScrollTop = bottomTop;
+    lastStreamClientHeight = el.clientHeight;
     streamPeakScrollTop = bottomTop;
     if (selectedKey.value) {
       sessionScrollStore.markPinnedToBottom(selectedKey.value, {
@@ -6291,6 +6336,7 @@ onDeactivated(() => {
     switchFetchTimer = null;
   }
   isStreamTouching = false;
+  isStreamPointerDown = false;
   streamTouchDraggedUp = false;
   isWorkViewActive.value = false;
   if (hotkeyHeld.value || recordingVoice.value) {
@@ -6312,7 +6358,10 @@ onUnmounted(() => {
   streamResizeObserver = null;
   releaseTurnAnchorHold();
   isStreamTouching = false;
+  isStreamPointerDown = false;
   streamTouchDraggedUp = false;
+  window.removeEventListener('pointerup', clearStreamPointerDown);
+  window.removeEventListener('pointercancel', clearStreamPointerDown);
   stopRailResize();
   window.removeEventListener('keydown', onKeyDown, true);
   window.removeEventListener('keyup', onKeyUp, true);
