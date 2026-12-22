@@ -1,3 +1,41 @@
+<script lang="ts">
+// Single shared rAF-coalesced window resize listener for markdown messages that actually contain
+// tables. Avoids mounting N global `window.resize` listeners across a long chat transcript.
+const tableResizeCallbacks = new Set<() => void>();
+let tableResizeRafId: number | null = null;
+let tableResizeAttached = false;
+
+function onSharedTableWindowResize() {
+  if (tableResizeRafId !== null) return;
+  tableResizeRafId = requestAnimationFrame(() => {
+    tableResizeRafId = null;
+    for (const cb of tableResizeCallbacks) {
+      cb();
+    }
+  });
+}
+
+function subscribeTableResize(cb: () => void) {
+  tableResizeCallbacks.add(cb);
+  if (!tableResizeAttached && typeof window !== 'undefined') {
+    window.addEventListener('resize', onSharedTableWindowResize, { passive: true });
+    tableResizeAttached = true;
+  }
+}
+
+function unsubscribeTableResize(cb: () => void) {
+  tableResizeCallbacks.delete(cb);
+  if (tableResizeAttached && tableResizeCallbacks.size === 0 && typeof window !== 'undefined') {
+    window.removeEventListener('resize', onSharedTableWindowResize);
+    tableResizeAttached = false;
+    if (tableResizeRafId !== null) {
+      cancelAnimationFrame(tableResizeRafId);
+      tableResizeRafId = null;
+    }
+  }
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import AeMermaidBlock from '@/components/AeMermaidBlock.vue';
@@ -29,36 +67,91 @@ const settings = useSettingsStore();
 const rootEl = ref<HTMLElement | null>(null);
 const isAndroid = isAndroidNativeApp();
 
+function isNarrowOrAndroidViewport(): boolean {
+  if (isAndroid) return true;
+  if (typeof window === 'undefined') return false;
+  return window.innerWidth <= 820;
+}
+
 function updateTableOverflowFlags() {
+  if (!hasTableBlocks.value) return;
+  // `.md-table-bar` is hidden on desktop (>820px and non-Android), so skip forced layout reads there.
+  if (!isNarrowOrAndroidViewport()) return;
   const el = rootEl.value;
   if (!el) return;
   const blocks = el.querySelectorAll<HTMLElement>('.md-table-block');
+  if (blocks.length === 0) return;
+  // Two-pass read-then-write avoids read/write layout thrashing across multiple tables.
+  const pendingWrites: Array<{ block: HTMLElement; overflows: boolean }> = [];
   for (const block of blocks) {
     if (block.classList.contains('md-table-block--fit')) {
-      block.classList.add('md-table-block--overflowing');
+      pendingWrites.push({ block, overflows: true });
       continue;
     }
     const wrap = block.querySelector<HTMLElement>('.md-table-wrap');
     if (!wrap) continue;
-    const overflows = wrap.scrollWidth > wrap.clientWidth + 4;
-    block.classList.toggle('md-table-block--overflowing', overflows);
+    pendingWrites.push({ block, overflows: wrap.scrollWidth > wrap.clientWidth + 4 });
+  }
+  for (const { block, overflows } of pendingWrites) {
+    if (block.classList.contains('md-table-block--overflowing') !== overflows) {
+      block.classList.toggle('md-table-block--overflowing', overflows);
+    }
   }
 }
 
 let resizeObs: ResizeObserver | null = null;
-onMounted(() => {
-  void nextTick(updateTableOverflowFlags);
-  if (typeof ResizeObserver !== 'undefined' && rootEl.value) {
-    resizeObs = new ResizeObserver(() => updateTableOverflowFlags());
-    resizeObs.observe(rootEl.value);
+let lastObservedTableWidth = -1;
+let isMounted = false;
+
+function handleSharedTableResize() {
+  syncTableOverflowObservers();
+  updateTableOverflowFlags();
+}
+
+function syncTableOverflowObservers() {
+  if (!isMounted) return;
+  if (!hasTableBlocks.value) {
+    resizeObs?.disconnect();
+    resizeObs = null;
+    lastObservedTableWidth = -1;
+    unsubscribeTableResize(handleSharedTableResize);
+    return;
   }
-  window.addEventListener('resize', updateTableOverflowFlags);
+  subscribeTableResize(handleSharedTableResize);
+  // Only attach a ResizeObserver on narrow/Android viewports where `.md-table-bar` is visible,
+  // and react only to real non-zero width changes so `content-visibility: auto` reveals during
+  // vertical scroll never trigger forced-layout table measurements.
+  if (isNarrowOrAndroidViewport() && typeof ResizeObserver !== 'undefined' && rootEl.value) {
+    if (!resizeObs) {
+      resizeObs = new ResizeObserver((entries) => {
+        const width = Math.round(entries[0]?.contentRect?.width ?? 0);
+        if (width <= 0 || width === lastObservedTableWidth) return;
+        lastObservedTableWidth = width;
+        updateTableOverflowFlags();
+      });
+      resizeObs.observe(rootEl.value);
+    }
+  } else if (resizeObs) {
+    resizeObs.disconnect();
+    resizeObs = null;
+    lastObservedTableWidth = -1;
+  }
+}
+
+onMounted(() => {
+  isMounted = true;
+  if (hasTableBlocks.value) {
+    syncTableOverflowObservers();
+    void nextTick(updateTableOverflowFlags);
+  }
 });
 
 onUnmounted(() => {
+  isMounted = false;
   resizeObs?.disconnect();
   resizeObs = null;
-  window.removeEventListener('resize', updateTableOverflowFlags);
+  lastObservedTableWidth = -1;
+  unsubscribeTableResize(handleSharedTableResize);
 });
 
 function flashFileChipState(fileChip: HTMLButtonElement, cls: 'md-file-chip--copied' | 'md-file-chip--opened') {
@@ -397,6 +490,14 @@ const segments = computed(() =>
   )
 );
 
+const hasTableBlocks = computed(() =>
+  segments.value.some((seg) => seg.kind === 'markdown' && seg.html.includes('md-table-block'))
+);
+
+const hasAgentIdRefs = computed(() =>
+  segments.value.some((seg) => seg.kind === 'markdown' && seg.html.includes(AGENT_ID_CLASS))
+);
+
 function renderMarkdownSource(src: string): string {
 
   const lines = src.split('\n');
@@ -691,38 +792,65 @@ function renderMarkdownSource(src: string): string {
  * be ordinary prose than a broken reference, and dressing it up as one would invent a problem.
  */
 function nameAgentIdRefs() {
+  if (!hasAgentIdRefs.value) return;
   const root = rootEl.value;
   if (!root) return;
-  for (const el of root.querySelectorAll(`span.${AGENT_ID_CLASS}`)) {
+  const spans = root.querySelectorAll(`span.${AGENT_ID_CLASS}`);
+  if (spans.length === 0) return;
+  const agentById = new Map<string, (typeof app.agents)[number]>();
+  for (const a of app.agents) {
+    agentById.set(a.entity_id, a);
+  }
+  for (const el of spans) {
     const id = agentIdFromElement(el);
     if (!id) continue;
-    const session = app.agents.find((a) => a.entity_id === id);
+    const session = agentById.get(id);
     const name = session?.name?.trim();
     if (!session || !name) continue;
-    el.textContent = name;
+    if (el.textContent !== name) {
+      el.textContent = name;
+    }
     // The id stays reachable: it is still in `data-agent-id`, and the tooltip spells it out so a
     // reader can check which session this actually is before acting on it.
-    el.setAttribute('title', `${name} — ${id} (${session.runtime}, ${session.status})`);
-    el.classList.add(AGENT_ID_RESOLVED_CLASS);
+    const nextTitle = `${name} — ${id} (${session.runtime}, ${session.status})`;
+    if (el.getAttribute('title') !== nextTitle) {
+      el.setAttribute('title', nextTitle);
+    }
+    if (!el.classList.contains(AGENT_ID_RESOLVED_CLASS)) {
+      el.classList.add(AGENT_ID_RESOLVED_CLASS);
+    }
   }
 }
 
 onMounted(() => {
-  void nextTick(nameAgentIdRefs);
+  if (hasAgentIdRefs.value) {
+    void nextTick(nameAgentIdRefs);
+  }
 });
 
 // Re-run on re-render (the markup comes back undecorated from the cache) and on any rename or
-// status change, so a stale name is never left on screen.
+// status change, so a stale name is never left on screen. Short-circuits before touching
+// `app.agents` when this message contains no agent-id markers so fleet status ticks do zero work
+// on ordinary messages.
 watch(
-  () => app.agents.map((a) => `${a.entity_id}:${a.name}:${a.status}`).join('|'),
   () => {
+    if (!hasAgentIdRefs.value) return '';
+    return app.agents.map((a) => `${a.entity_id}:${a.name}:${a.status}`).join('|');
+  },
+  (sig) => {
+    if (!sig) return;
     void nextTick(nameAgentIdRefs);
   }
 );
 
 watch(segments, () => {
-  void nextTick(nameAgentIdRefs);
-  void nextTick(updateTableOverflowFlags);
+  if (hasAgentIdRefs.value) {
+    void nextTick(nameAgentIdRefs);
+  }
+  syncTableOverflowObservers();
+  if (hasTableBlocks.value) {
+    void nextTick(updateTableOverflowFlags);
+  }
 });
 </script>
 

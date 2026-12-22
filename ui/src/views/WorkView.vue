@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, shallowReactive, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useAppStore, type QueuedPromptItem } from '@/stores/app';
 import { useCollabStore } from '@/stores/collab';
@@ -2445,7 +2445,7 @@ interface CachedTranscript {
   partial?: boolean;
 }
 
-const transcriptCache = reactive<Record<string, CachedTranscript>>({});
+const transcriptCache = shallowReactive<Record<string, CachedTranscript>>({});
 const loadingOlderByAgent = reactive<Record<string, boolean>>({});
 const transcriptErrorByAgent = reactive<Record<string, string | null>>({});
 const transcriptLoadingIds = ref<Set<string>>(new Set());
@@ -2641,16 +2641,16 @@ function hydratePrefetchedTranscript(agentId: string | undefined) {
   markTranscriptFetched(agentId);
 }
 
-// Reactively hydrate cached/prefetched transcripts as soon as app.init() or offline snapshot populates them
+// Reactively hydrate cached/prefetched transcripts as soon as app.init() or offline snapshot populates them.
+// Watches top-level map entries (shallow) rather than deep-traversing every nested message & tool_call payload.
 watch(
-  () => app.prefetchedTranscripts,
-  (map) => {
-    if (!map) return;
-    for (const preId of Object.keys(map)) {
+  () => Object.entries(app.prefetchedTranscripts),
+  (entries) => {
+    for (const [preId] of entries) {
       hydratePrefetchedTranscript(preId);
     }
   },
-  { deep: true, immediate: true }
+  { immediate: true }
 );
 
 function normalizePromptText(s: string, extraImages?: readonly string[]): string {
@@ -9003,6 +9003,16 @@ function findMatchingServerQueueItem(text: string): QueuedPromptItem | null {
   return findQueueItemForText(text, activeQueuedPrompts.value);
 }
 
+function onFeedEditQueued(text: string) {
+  const q = findMatchingServerQueueItem(text);
+  if (q) startEditQueuedPrompt(q);
+}
+
+function onFeedRevokeQueued(text: string) {
+  const q = findMatchingServerQueueItem(text);
+  if (q) void removeQueuedPrompt(q);
+}
+
 async function flushPendingSpawnPrompts(entityId: string, prompts: PendingSpawnPrompt[]) {
   for (let i = 0; i < prompts.length; i++) {
     const item = prompts[i];
@@ -13919,7 +13929,7 @@ async function quickApproveSessionReview(approvalId: string) {
         <div
           ref="streamEl"
           class="stage-stream"
-          @scroll="onStreamScroll"
+          @scroll.passive="onStreamScroll"
           @wheel.passive="onStreamWheel"
           @pointerdown.passive="onStreamPointerDown"
           @touchstart.passive="onStreamTouchStart"
@@ -14049,8 +14059,8 @@ async function quickApproveSessionReview(approvalId: string) {
               :attachment-base-url="attachmentBaseUrl"
               :can-manage-queued="findMatchingServerQueueItem"
               @turn-contextmenu="openFeedTurnContextMenu"
-              @edit-queued="(t) => { const q = findMatchingServerQueueItem(t); if (q) startEditQueuedPrompt(q); }"
-              @revoke-queued="(t) => { const q = findMatchingServerQueueItem(t); if (q) removeQueuedPrompt(q); }"
+              @edit-queued="onFeedEditQueued"
+              @revoke-queued="onFeedRevokeQueued"
               @resend-pending="handleResendPendingBubble"
               @dismiss-pending="handleDismissPendingBubble"
             />

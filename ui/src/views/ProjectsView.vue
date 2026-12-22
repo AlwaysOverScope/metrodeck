@@ -7192,14 +7192,13 @@ const selectedWordCount = computed(() =>
   width: 100%;
   border-radius: 12px;
   padding: 10px 12px;
-  background: var(--ae-bg-glass);
-  backdrop-filter: blur(20px) saturate(170%);
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  background: var(--ae-bg-elevated);
   border: 1px solid var(--ae-border-default);
   box-shadow: var(--ae-shadow-card);
   display: flex;
   flex-direction: column;
   gap: 7px;
+  contain: layout style paint;
   transition: border-color 180ms ease, box-shadow 180ms ease, top 200ms var(--ae-ease-out-expo);
 }
 

@@ -1143,7 +1143,7 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
   poolEl.value.appendChild(el);
 
   const term = new Terminal({
-    cursorBlink: !isAndroid,
+    cursorBlink: !isAndroid && props.visible && agentId === props.agentId,
     cursorStyle: 'bar',
     fontFamily: settings.resolvedMonoFontStack,
     fontSize: termFontSize.value,
@@ -1288,6 +1288,17 @@ function reclaimPaneGeometry(pane: TerminalPane) {
   pane.ws.send(JSON.stringify({ type: 'refresh', cols, rows }));
 }
 
+function syncPaneCursorBlink(activeAgentId: string | null) {
+  const allowBlink = !isAndroid && props.visible;
+  for (const p of panes.values()) {
+    if (p.disposed) continue;
+    const shouldBlink = allowBlink && p.agentId === activeAgentId;
+    if (p.term.options.cursorBlink !== shouldBlink) {
+      p.term.options.cursorBlink = shouldBlink;
+    }
+  }
+}
+
 function activateSession(agentId: string) {
   if (!agentId || disposed || !poolEl.value) return;
   if (!props.visible) return;
@@ -1299,6 +1310,7 @@ function activateSession(agentId: string) {
     const isActive = p.agentId === agentId;
     p.el.classList.toggle('tmux-pane--active', isActive);
   }
+  syncPaneCursorBlink(agentId);
 
   syncHeaderFromPane(pane);
   flushPaneWritesImmediately(pane);
@@ -1553,6 +1565,7 @@ watch(
     } else {
       if (prevId) panes.get(prevId)?.term.blur();
       if (nextId) panes.get(nextId)?.term.blur();
+      syncPaneCursorBlink(null);
       // On mobile/touch viewports, suspend tmux WebSockets shortly after switching back to Chat
       // so background PTY streams don't keep cellular/Wi-Fi radios awake while reading Chat.
       if (isTouchViewport.value && mobileHideSuspendTimer === null) {
@@ -2116,6 +2129,7 @@ onUnmounted(() => {
   pointer-events: none;
   z-index: 0;
   overflow: hidden;
+  contain: strict;
 }
 
 .tmux-pool :deep(.tmux-pane.tmux-pane--active) {
