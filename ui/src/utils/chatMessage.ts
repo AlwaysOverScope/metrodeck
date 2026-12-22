@@ -152,6 +152,13 @@ export function summarizeActivityCalls(calls: ChatToolCall[], hasThoughts = fals
   return top ? `${label} · ${top}` : label;
 }
 
+const CHAT_TIME_FORMATTER =
+  typeof Intl !== 'undefined' && typeof Intl.DateTimeFormat === 'function'
+    ? new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
+    : null;
+const CHAT_TIME_CACHE_LIMIT = 512;
+const chatTimeCache = new Map<string, string>();
+
 /**
  * Local wall-clock time for a turn, or '' if the timestamp is unusable.
  *
@@ -161,13 +168,25 @@ export function summarizeActivityCalls(calls: ChatToolCall[], hasThoughts = fals
  * "Invalid Date" into the timestamp slot instead of leaving it blank.
  */
 export function formatChatTime(iso: string): string {
+  const cached = chatTimeCache.get(iso);
+  if (cached !== undefined) return cached;
+  let formatted = '';
   try {
     const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (!Number.isNaN(d.getTime())) {
+      formatted = CHAT_TIME_FORMATTER
+        ? CHAT_TIME_FORMATTER.format(d)
+        : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
   } catch {
-    return '';
+    formatted = '';
   }
+  if (chatTimeCache.size >= CHAT_TIME_CACHE_LIMIT) {
+    const oldest = chatTimeCache.keys().next().value;
+    if (oldest !== undefined) chatTimeCache.delete(oldest);
+  }
+  chatTimeCache.set(iso, formatted);
+  return formatted;
 }
 
 /** Transcript message as the correlator consumes it. Mirrors `AgentTranscriptMessage`. */

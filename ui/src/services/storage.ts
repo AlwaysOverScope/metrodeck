@@ -819,9 +819,7 @@ class DurableStorage {
     const incoming: PersistedTranscriptSnapshot = trimTranscriptSnapshotForPersistence(
       {
         source: snap.source,
-        messages: Array.isArray(snap.messages)
-          ? (JSON.parse(JSON.stringify(snap.messages)) as unknown[])
-          : [],
+        messages: Array.isArray(snap.messages) ? snap.messages : [],
         fingerprint: snap.fingerprint,
         updatedAt: now,
         totalCount: snap.totalCount,
@@ -860,7 +858,12 @@ class DurableStorage {
             incoming,
             MAX_TRANSCRIPT_MESSAGES
           );
-          store.put({ key: snapKey, value: merged });
+          try {
+            store.put({ key: snapKey, value: merged });
+          } catch {
+            // Fallback for callers that passed a Vue reactive Proxy (which IndexedDB cannot clone directly).
+            store.put({ key: snapKey, value: JSON.parse(JSON.stringify(merged)) });
+          }
         };
 
         const idxReq = store.get(indexKey);
