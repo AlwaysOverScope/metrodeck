@@ -12,6 +12,7 @@
 
 ### Fixes
 
+- **acp, timeout**: Switched `StandardAcp` (`agy --acp`) `session/prompt` turns from a hard 1800s wall-clock deadline to the activity-aware silence timeout (`await_turn_until_child_goes_silent`), anchored each turn's silence window at turn start so sessions idle for >30m between turns never insta-time out on the next prompt, and paused the silence timer while waiting on a pending human permission approval.
 - **tmux, force-send, claude**: Prevented Force Send (`immediate: true`) and `DraftUnsent` retries from concatenating Prompt 2 onto an Escape-restored Prompt 1 (`<prompt 1><prompt 2>`) or duplicating an unsent prompt (`<prompt><prompt>`): `interrupt_tmux_session` now waits for Claude/AGY busy chrome to settle after `Escape` and clears any restored draft left in the input box, and `send_prompt_to_tmux` inspects the active input box before pasting (`classify_pre_paste_input_box`) to clear stale/restored/opaque drafts (`C-e`+`C-u`, with guarded `C-c` only for confirmed idle Claude multi-line/pasted drafts) or press `Enter` directly when the exact target prompt is already drafted (#273).
 
 ## [v0.3.17] - 2026-12-20
