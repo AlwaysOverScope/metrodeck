@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "metrodeck-win-installer"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "flate2",
  "serde",
