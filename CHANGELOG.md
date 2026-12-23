@@ -2,20 +2,22 @@
 
 ## [Unreleased]
 
-### Fixes
-
-- **acp, interrupt-send, subagents**: Prevented Interrupt/Force Send (`immediate: true`) from killing running ACP subagents:
-  - Added `AcpManager::has_active_turn` (`acp.rs`) and skipped `cancel_turn` in `engine.rs` when an ACP session is in `WaitingOnSubagents` with no active parent turn or pending permission, and guarded `AcpManager::cancel_turn` against emitting stray `session/cancel` / `interrupt` frames when idle.
-  - Treated clean JSON-RPC cancellation errors (`-32800` / `"Request cancelled"` / `"cancelled"`) as a graceful `cancelled` turn instead of recycling/killing the live ACP child process (`recycle_failed_handle`).
-- **ui, work, overflow**: Fixed horizontal overflow without ellipsis in Work's sessions list (`.rail-scroll`, `.rail-section`, `.ws-vm-folder`, `.session-list`, `.session-row`, `.session-row__preview`, `.session-row__name`, `.session-row__state`) and the bottom working status indicator (`.t3-working-row`, `.t3-working-activity`, `.t3-working-activity__label`, `.t3-bg-badge`, `.t3-interrupt-link`) in `WorkView.vue`.
+## [v0.3.20] - 2026-12-23
 
 ### Improvements
 
-- **ui, performance**: Eliminated the remaining main-thread CPU, layout, style-recalc, and polling-storm lag spikes surfaced by CDP profiling:
+- **ui, performance**: Eliminated main-thread CPU, layout, style-recalc, and polling-storm lag spikes surfaced by CDP profiling (#285):
   - Fixed a self-feeding Vue 3 reactive watcher storm in `WorkView.vue` where tuple-returning getters (`watch(() => [workMode, activeSession?.entityId])`, `watch(() => [activeSession?.entityId, activeSession?.status])`, etc.) returned fresh array references on every `activeSession` recompute, firing `/background`, `/transcript`, `/queue`, and `scrollChatToBottom` ~65–130 times/sec while a session was working; converted them to multi-source getter arrays (`watch([() => a, () => b])`) and diff-checked `bgActivityByAgent` writes.
   - Hoisted shared `Intl.DateTimeFormat` instances with minute/day-bucket caches in `sessionTiming.ts` (`formatExactClock`, `formatRelativeAgeShort`), cutting ~1.2s of scrolling/typing CPU overhead to sub-millisecond.
   - Added a zero-write / zero-DOM-read capped-draft & forward-typing fast path in `resizeTextareaToContent` (`composerResize.ts`), rAF-coalesced composer `@input` resizes, and skipped unnecessary `stream.clientHeight` reads and collab cursor ticks in `autoResizeComposer` (`WorkView.vue`).
   - Switched `.ae-shimmer-text` (`global.css`) and `.session-row__skeleton` (`WorkView.vue`) animations from non-composited `background-position` to GPU-composited `opacity`, deferred background sidebar preview prefetches while scrolling, and fast-pathed `hasActiveDomSelection` when typing in inputs/textareas.
+
+### Fixes
+
+- **acp, interrupt-send, subagents**: Prevented Interrupt/Force Send (`immediate: true`) from killing running ACP subagents (#286):
+  - Added `AcpManager::has_active_turn` (`acp.rs`) and guarded `AcpManager::cancel_turn` against emitting stray `session/cancel` / `interrupt` frames when an ACP session is in `WaitingOnSubagents` with no active parent turn or pending permission, skipping the 300ms post-interrupt delay in `engine.rs` when `cancel_turn` is a no-op.
+  - Treated clean JSON-RPC cancellation errors (`-32800` / `"Request cancelled"` / `"cancelled"`) as a graceful `cancelled` turn instead of recycling/killing the live ACP child process (`recycle_failed_handle`).
+- **ui, work, overflow**: Fixed horizontal overflow without ellipsis in Work's sessions list (`.rail-scroll`, `.rail-section`, `.ws-vm-folder`, `.session-list`, `.session-row`, `.session-row__preview`, `.session-row__name`, `.session-row__state`) and the bottom working status indicator (`.t3-working-row`, `.t3-working-activity`, `.t3-working-activity__label`, `.t3-bg-badge`, `.t3-interrupt-link`) in `WorkView.vue` (#286).
 
 ## [v0.3.19] - 2026-12-22
 
