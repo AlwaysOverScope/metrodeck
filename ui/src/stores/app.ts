@@ -1871,7 +1871,13 @@ export const useAppStore = defineStore('app', () => {
           ev.payload &&
           typeof ev.payload === 'object'
         ) {
-          const payload = ev.payload as { name?: string; agent?: AgentSessionSpec };
+          const payload = ev.payload as {
+            name?: string;
+            permission_mode?: string | null;
+            model?: string | null;
+            effort?: string | null;
+            agent?: AgentSessionSpec;
+          };
           const nextName =
             typeof payload.name === 'string'
               ? payload.name
@@ -1887,6 +1893,23 @@ export const useAppStore = defineStore('app', () => {
             if (ct) ct.nickname = nextName;
             const ent = entities.value.find((e) => e.id === ev.entity_id);
             if (ent) ent.name = nextName;
+          }
+          if (ag && payload.agent) {
+            ag.model = payload.agent.model ?? null;
+            ag.effort = payload.agent.effort ?? null;
+            if (payload.agent.permission_mode !== undefined) {
+              ag.permission_mode = payload.agent.permission_mode;
+            }
+            if (typeof payload.agent.yolo === 'boolean') {
+              ag.yolo = payload.agent.yolo;
+            }
+          } else if (ag) {
+            if ('model' in payload) ag.model = payload.model ?? null;
+            if ('effort' in payload) ag.effort = payload.effort ?? null;
+            if ('permission_mode' in payload) {
+              ag.permission_mode = payload.permission_mode ?? null;
+              ag.yolo = payload.permission_mode === 'yolo';
+            }
           }
           if (!ag) needsFullRefresh = true;
           continue;
@@ -4666,6 +4689,35 @@ export const useAppStore = defineStore('app', () => {
     }
     scheduleOfflineSnapshotSave();
     return { agent: res.agent, appliesNow: res.permission_mode_applies_now !== false };
+  }
+
+  async function setAgentModel(
+    agentId: string,
+    opts: { model: string | null; effort: string | null; restartTmux?: boolean }
+  ): Promise<{
+    agent: AgentSessionSpec;
+    appliesNow: boolean;
+    appliedLive: boolean;
+    tmuxRestarted: boolean;
+  }> {
+    const res = await api.setAgentModel(agentId, {
+      model: opts.model,
+      effort: opts.effort,
+      restart_tmux: opts.restartTmux,
+    });
+    refreshEpoch += 1;
+    const target = agents.value.find((a) => a.entity_id === agentId);
+    if (target) {
+      target.model = res.agent?.model ?? opts.model ?? null;
+      target.effort = res.agent?.effort ?? opts.effort ?? null;
+    }
+    scheduleOfflineSnapshotSave();
+    return {
+      agent: res.agent,
+      appliesNow: res.model_applies_now !== false,
+      appliedLive: Boolean(res.model_applied_live),
+      tmuxRestarted: Boolean(res.tmux_restarted),
+    };
   }
 
   async function interruptAgent(agentId: string) {
@@ -9137,6 +9189,7 @@ export const useAppStore = defineStore('app', () => {
     forkAgent,
     renameAgent,
     setAgentPermissionMode,
+    setAgentModel,
     interruptAgent,
     setAgentQueue,
     setAgentActivity,
