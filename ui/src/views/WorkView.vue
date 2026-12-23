@@ -58,6 +58,10 @@ import {
   resolveModelAndEffortForSubmission,
   type ModelRuntimeKey,
 } from '@/utils/modelCatalog';
+import {
+  resolveWorkHotkeyAction,
+  shouldAutoFocusComposerOnKey,
+} from '@/utils/workHotkeys';
 import { queueTrayHint } from '@/utils/queueHint';
 import { compareManualOrder, pruneManualOrder, reorderSessionKeys } from '@/utils/sessionOrder';
 import {
@@ -1530,6 +1534,58 @@ function autoResizeComposer() {
   }
 }
 
+let composerFocusedBeforeLeave = false;
+let composerSavedSelection: { start: number; end: number } | null = null;
+
+function snapshotComposerFocusIfActive() {
+  const el = composerEl.value;
+  if (el && typeof document !== 'undefined' && document.activeElement === el) {
+    composerFocusedBeforeLeave = true;
+    composerSavedSelection = {
+      start: el.selectionStart ?? el.value.length,
+      end: el.selectionEnd ?? el.value.length,
+    };
+  }
+}
+
+function restoreComposerFocusIfRemembered() {
+  if (!composerFocusedBeforeLeave) return;
+  composerFocusedBeforeLeave = false;
+  if (
+    !isWorkViewActive.value ||
+    isAndroidMobile.value ||
+    workMode.value !== 'chat' ||
+    !activeSession.value ||
+    activeVmTerminal.value ||
+    activeBrowserTab.value ||
+    anyOverlayOpen()
+  ) {
+    return;
+  }
+  const saved = composerSavedSelection;
+  composerSavedSelection = null;
+  void nextTick(() => {
+    const el = composerEl.value;
+    if (!el || anyOverlayOpen() || workMode.value !== 'chat') return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (
+      active &&
+      active !== document.body &&
+      active !== document.documentElement &&
+      isTypingTarget(active)
+    ) {
+      return;
+    }
+    el.focus({ preventScroll: true });
+    if (saved) {
+      const len = el.value.length;
+      const start = Math.max(0, Math.min(len, saved.start));
+      const end = Math.max(start, Math.min(len, saved.end));
+      el.setSelectionRange(start, end);
+    }
+  });
+}
+
 function focusComposerInput() {
   if (isAndroidMobile.value || workMode.value !== 'chat') return;
   void nextTick(() => {
@@ -1544,6 +1600,8 @@ function focusComposerInput() {
 }
 
 function onComposerFocus() {
+  composerFocusedBeforeLeave = false;
+  composerSavedSelection = null;
   if (activeSession.value?.entityId) {
     app.acknowledgeSessionNotification(activeSession.value.entityId);
   }
@@ -5938,6 +5996,21 @@ function onKeyDown(e: KeyboardEvent) {
     showResourceModal.value = false;
     return;
   }
+  if (e.key === 'Escape' && showModelModal.value) {
+    e.preventDefault();
+    showModelModal.value = false;
+    return;
+  }
+  if (e.key === 'Escape' && showSecurityModal.value) {
+    e.preventDefault();
+    showSecurityModal.value = false;
+    return;
+  }
+  if (e.key === 'Escape' && showHotkeyHelp.value) {
+    e.preventDefault();
+    showHotkeyHelp.value = false;
+    return;
+  }
   if (e.key === 'Escape' && showVoicePopover.value) {
     e.preventDefault();
     showVoicePopover.value = false;
@@ -5949,17 +6022,7 @@ function onKeyDown(e: KeyboardEvent) {
     workMode.value === 'chat' &&
     activeSession.value?.status === 'working' &&
     activeSession.value?.entityId &&
-    !showSpawnModal.value &&
-    !showProjectModal.value &&
-    !showResourceModal.value &&
-    !showHookGitModal.value &&
-    !showVoicePopover.value &&
-    !showRenameModal.value &&
-    !showNotesDrawer.value &&
-    !inspectingResource.value &&
-    // This handler is capture-phase, so without these an Escape meant to dismiss the command
-    // palette or back out of editing a queued prompt would kill a running turn on its way there.
-    !app.commandPaletteOpen &&
+    !anyOverlayOpen() &&
     !isRecalling.value
   ) {
     e.preventDefault();
@@ -5971,24 +6034,6 @@ function onKeyDown(e: KeyboardEvent) {
     e.preventDefault();
     railOpen.value = !railOpen.value;
     return;
-  }
-
-  // --- Session hotkeys ---
-  // Alt-chords work even mid-sentence, because switching sessions while composing is the one
-  // thing you want constantly. Everything else is a bare key and only fires when you are not
-  // typing, which is how ClawTree's sidebar keys feel without stealing characters here.
-  if (e.altKey && !e.ctrlKey && !e.metaKey) {
-    const k = e.key.toLowerCase();
-    if (k === 'arrowdown' || k === 'j') {
-      e.preventDefault();
-      stepSession(1);
-      return;
-    }
-    if (k === 'arrowup' || k === 'k') {
-      e.preventDefault();
-      stepSession(-1);
-      return;
-    }
   }
 
   if (
@@ -6007,49 +6052,64 @@ function onKeyDown(e: KeyboardEvent) {
     }
   }
 
-  if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (anyOverlayOpen()) return;
-
-  switch (e.key) {
-    case 'c':
-    case 'C':
-      e.preventDefault();
-      void quickSpawn('claude', e.shiftKey);
-      return;
-    case 'a':
-    case 'A':
-      e.preventDefault();
-      void quickSpawn('agy', e.shiftKey);
-      return;
-    case 'x':
-    case 'X':
-      e.preventDefault();
-      void quickSpawn('codex', e.shiftKey);
-      return;
-    case 'n':
-      e.preventDefault();
-      openSpawnModal();
-      return;
-    case 'r':
-      if (!activeSession.value || (!activeSession.value.entityId && !activeSession.value.pending)) return;
-      e.preventDefault();
-      openRenameModal(activeSession.value);
-      return;
-    case 'j':
-      e.preventDefault();
-      stepSession(1);
-      return;
-    case 'k':
-      e.preventDefault();
-      stepSession(-1);
-      return;
-    case '?':
-      e.preventDefault();
-      showHotkeyHelp.value = !showHotkeyHelp.value;
-      return;
-    default:
-      break;
+  // --- Session hotkeys (Alt-chords only; bare single-letter keys never spawn sessions) ---
+  const targetIsTyping =
+    isTypingTarget(e.target) ||
+    (typeof document !== 'undefined' && isTypingTarget(document.activeElement));
+  const overlayOpen = anyOverlayOpen();
+  const hasActive = Boolean(
+    activeSession.value && (activeSession.value.entityId || activeSession.value.pending)
+  );
+  const chordAction = resolveWorkHotkeyAction(e, {
+    isTypingTarget: targetIsTyping,
+    overlayOpen,
+    hasActiveSession: hasActive,
+  });
+  if (chordAction) {
+    e.preventDefault();
+    switch (chordAction.type) {
+      case 'step_session':
+        stepSession(chordAction.delta);
+        return;
+      case 'quick_spawn':
+        void quickSpawn(chordAction.runtime, chordAction.spicy);
+        return;
+      case 'open_spawn_modal':
+        openSpawnModal();
+        return;
+      case 'rename_active':
+        if (activeSession.value) openRenameModal(activeSession.value);
+        return;
+      case 'toggle_help':
+        showHotkeyHelp.value = !showHotkeyHelp.value;
+        return;
+    }
   }
+
+  // If focus dropped out of the chat prompt (e.g. after Alt-Tabbing back in WebView2 or clicking
+  // non-interactive chat space), typing any printable character automatically focuses the prompt
+  // so the keystroke lands in your message instead of getting lost.
+  if (
+    composerEl.value &&
+    shouldAutoFocusComposerOnKey(e, {
+      workMode: workMode.value,
+      hasActiveSession: Boolean(activeSession.value),
+      isMobile: isAndroidMobile.value,
+      overlayOpen,
+      hasAuxiliaryPaneOpen: Boolean(activeVmTerminal.value || activeBrowserTab.value),
+      isTypingTarget: targetIsTyping,
+      isInteractiveControlTarget:
+        isInteractiveControlTarget(e.target) ||
+        (typeof document !== 'undefined' && isInteractiveControlTarget(document.activeElement)),
+      hasDomSelection: hasActiveDomSelection(),
+    })
+  ) {
+    composerEl.value.focus({ preventScroll: true });
+    return;
+  }
+
+  if (targetIsTyping || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (overlayOpen) return;
 
   if (isVoiceExtensionEnabled.value && activeSession.value && matchesHotkeyDown(e, settings.voiceHotkey)) {
     e.preventDefault();
@@ -6079,6 +6139,14 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return Boolean(el.closest('input, textarea, select, [contenteditable="true"]'));
 }
 
+function isInteractiveControlTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.closest !== 'function') return false;
+  return Boolean(
+    el.closest('button, a, [role="button"], [role="menuitem"], [role="tab"], [role="option"], summary, .xterm')
+  );
+}
+
 /** Any modal/drawer owns the keyboard while it is up. */
 function anyOverlayOpen(): boolean {
   return Boolean(
@@ -6089,6 +6157,12 @@ function anyOverlayOpen(): boolean {
       showHookGitModal.value ||
       showRenameModal.value ||
       showSecurityModal.value ||
+      showModelModal.value ||
+      showSessionMcpsModal.value ||
+      showCapsulesModal.value ||
+      showOpenBrowserModal.value ||
+      showHotkeyHelp.value ||
+      stageMoreOpen.value ||
       showVoicePopover.value ||
       showNotesDrawer.value ||
       lightboxImageUrl.value ||
@@ -6099,26 +6173,25 @@ function anyOverlayOpen(): boolean {
   );
 }
 
-/** Rows for the `?` cheat sheet. An empty `keys` marks a section heading. */
+/** Rows for the shortcut cheat sheet (`Ctrl / ⌘ + /` or `Alt + /`). An empty `keys` marks a section heading. */
 const HOTKEY_HELP_ROWS: Array<{ keys: string; label: string }> = [
   { keys: '', label: 'Start a session' },
-  { keys: 'C', label: 'Claude Code' },
-  { keys: 'A', label: 'Gemini AGY' },
-  { keys: 'X', label: 'Codex' },
-  { keys: 'Shift + C / A / X', label: 'Same, but Spicy (unrestricted, one-off)' },
-  { keys: 'N', label: 'New session panel (pick machine, security…)' },
+  { keys: 'Alt + C', label: 'Claude Code' },
+  { keys: 'Alt + A', label: 'Gemini AGY' },
+  { keys: 'Alt + X', label: 'Codex' },
+  { keys: 'Alt + Shift + C / A / X', label: 'Same, but Spicy (unrestricted, one-off)' },
+  { keys: 'Alt + N', label: 'New session panel (pick machine, model, security…)' },
   { keys: '', label: 'Move around' },
   { keys: 'Ctrl / ⌘ + K', label: 'Command palette — search everything' },
-  { keys: 'Alt + ↑ / ↓', label: 'Previous / next session (works while typing)' },
-  { keys: 'J / K', label: 'Next / previous session' },
+  { keys: 'Alt + ↑ / ↓  ·  Alt + J / K', label: 'Previous / next session (works while typing)' },
   { keys: 'Ctrl + \\', label: 'Toggle the session rail' },
   { keys: '', label: 'This session' },
-  { keys: 'R', label: 'Rename active session' },
+  { keys: 'Alt + R', label: 'Rename active session' },
   { keys: 'F2', label: 'Rename hovered session or project' },
   { keys: 'Esc', label: 'Interrupt the current turn' },
   { keys: 'Enter', label: 'Send  ·  Ctrl + Enter sends past a running turn' },
   { keys: '↑ at the top', label: 'Edit a queued message  ·  ↑↓ to browse, Esc to cancel' },
-  { keys: '?', label: 'Show or hide this list' },
+  { keys: 'Ctrl / ⌘ + /', label: 'Show or hide this list' },
 ];
 
 function onKeyUp(e: KeyboardEvent) {
@@ -6132,12 +6205,17 @@ function onKeyUp(e: KeyboardEvent) {
 }
 
 function onWindowBlur() {
+  snapshotComposerFocusIfActive();
   ctrlHeld.value = false;
   hoveredSessionKey.value = null;
   if (hotkeyHeld.value || (settings.voiceMode === 'hold' && recordingVoice.value)) {
     stopVoice();
   }
   hotkeyHeld.value = false;
+}
+
+function onWindowFocus() {
+  restoreComposerFocusIfRemembered();
 }
 
 // --- Active Goal State & /goal Support ---
@@ -6385,11 +6463,13 @@ function handleWorkResumeSync() {
 
 function onWorkVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    snapshotComposerFocusIfActive();
     flushCurrentDraft();
     clearTranscriptPoll();
     return;
   }
   handleWorkResumeSync();
+  restoreComposerFocusIfRemembered();
 }
 
 function onWindowOnline() {
@@ -6424,6 +6504,7 @@ onMounted(() => {
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('keyup', onKeyUp, true);
   window.addEventListener('blur', onWindowBlur);
+  window.addEventListener('focus', onWindowFocus);
   window.addEventListener('paste', onWindowPaste);
   window.addEventListener('online', onWindowOnline);
   window.addEventListener('beforeunload', onWindowBeforeUnload);
@@ -6491,9 +6572,11 @@ onActivated(() => {
   ) {
     requestSessionScrollRestore(selectedKey.value);
   }
+  restoreComposerFocusIfRemembered();
 });
 
 onDeactivated(() => {
+  snapshotComposerFocusIfActive();
   ctrlHeld.value = false;
   hoveredSessionKey.value = null;
   flushCurrentDraft();
@@ -6543,6 +6626,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onKeyDown, true);
   window.removeEventListener('keyup', onKeyUp, true);
   window.removeEventListener('blur', onWindowBlur);
+  window.removeEventListener('focus', onWindowFocus);
   window.removeEventListener('paste', onWindowPaste);
   window.removeEventListener('online', onWindowOnline);
   window.removeEventListener('beforeunload', onWindowBeforeUnload);
@@ -16993,7 +17077,7 @@ async function quickApproveSessionReview(approvalId: string) {
           </dl>
 
           <p class="hk-foot">
-            Letter keys work whenever you are not typing in a field.
+            Session shortcuts use Alt chords so typing never accidentally spawns sessions or switches tabs.
           </p>
         </div>
       </div>

@@ -9,6 +9,13 @@
   - Added live `AcpManager::set_session_model` (`session/set_model`) for StandardAcp (AGY) so model switches apply in-place without disrupting running subagents, while Claude/Codex ACP sessions respawn on the next turn preserving conversation history and tmux sessions offer one-click **Save & Restart** (relaunching with updated `--model`/`--effort` and resuming the conversation).
   - Wired `--model` and `-c model_reasoning_effort=...` support for Codex across both ACP (`codex app-server`) and tmux launchers, plus Custom Model ID input for any runtime.
 
+### Fixes
+
+- **work, composer, hotkeys**: Prevented Alt-Tabbing back or losing composer focus from accidentally spawning sessions or triggering navigation shortcuts (`WorkView.vue`, `workHotkeys.ts`):
+  - Remembered composer focus & caret position across window `blur`/`focus`, `visibilitychange`, and `<KeepAlive>` tab switches so returning to MetroDeck resumes typing right where you left off.
+  - Auto-refocused the chat prompt on printable keystrokes when focus drifted to non-interactive stage space in Chat view, and moved bare single-letter session shortcuts (`C`/`A`/`X`/`N`/`R`/`J`/`K`) to `Alt` chords (`Alt+C/A/X/N/R/J/K`) so typing normal prose can never spawn sessions.
+  - Completed `anyOverlayOpen()` / `Escape` guards to include `showModelModal`, `showSecurityModal`, `showSessionMcpsModal`, `showCapsulesModal`, `showOpenBrowserModal`, `showHotkeyHelp`, and `stageMoreOpen`.
+
 ## [v0.3.20] - 2026-12-23
 
 ### Improvements
