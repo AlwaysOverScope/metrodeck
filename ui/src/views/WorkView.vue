@@ -1364,18 +1364,35 @@ const composerCursorLayoutTick = ref(0);
 
 const COMPOSER_MAX_HEIGHT_PX = 180;
 
+let composerResizeRafId: number | null = null;
+
+function scheduleComposerResize() {
+  if (typeof requestAnimationFrame !== 'function') {
+    autoResizeComposer();
+    return;
+  }
+  if (composerResizeRafId !== null) return;
+  composerResizeRafId = requestAnimationFrame(() => {
+    composerResizeRafId = null;
+    autoResizeComposer();
+  });
+}
+
 function autoResizeComposer() {
   const el = composerEl.value;
   if (!el) return;
+  const changed = resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
+  if (settings.collabEnabled && collabComposerCursorPeers.value.length > 0) {
+    composerCursorLayoutTick.value += 1;
+  }
+  if (!changed) return;
   const stream = streamEl.value;
-  const wasPinned =
+  if (
     isUserNearBottom.value &&
     !isStreamPointerDown &&
     !isStreamTouching &&
-    isStreamDomLive(stream);
-  const changed = resizeTextareaToContent(el, COMPOSER_MAX_HEIGHT_PX);
-  composerCursorLayoutTick.value += 1;
-  if (changed && wasPinned && stream) {
+    isStreamDomLive(stream)
+  ) {
     const maxScroll = Math.max(0, stream.scrollHeight - stream.clientHeight);
     if (maxScroll - stream.scrollTop > 1) {
       applyProgrammaticScroll(stream, maxScroll, true, selectedKey.value, false);
@@ -2317,7 +2334,7 @@ async function toggleActiveSessionTransport() {
 }
 
 watch(
-  () => [activeSession.value?.entityId, activeSessionTransport.value] as const,
+  [() => activeSession.value?.entityId, activeSessionTransport],
   ([, transport]) => {
     if (transport === 'acp' && workMode.value === 'tmux') {
       workMode.value = 'chat';
@@ -3290,8 +3307,13 @@ function rowView(key: string): SessionRowView {
 }
 
 let prefetchPreviewsTimer: ReturnType<typeof setTimeout> | null = null;
+let lastStreamUserScrollActivityAt = 0;
 
 async function prefetchSessionPreviews() {
+  if (Date.now() - lastStreamUserScrollActivityAt < 900) {
+    schedulePrefetchSessionPreviews(1000);
+    return;
+  }
   const targets = sessions.value
     .filter(
       (s) =>
@@ -3303,11 +3325,17 @@ async function prefetchSessionPreviews() {
     .slice(0, 8);
   if (targets.length === 0) return;
   // Concurrency 1: sequential low-priority background prefetch so the active session's
-  // transcript and queue ALWAYS win the HTTP/1.1 connection slots.
+  // transcript and queue ALWAYS win the HTTP/1.1 connection slots, and defer whenever the
+  // user is actively scrolling so prefetch state updates never cause scroll frame spikes.
   for (const next of targets) {
     if (!isWorkViewActive.value || isClientOffline()) return;
+    if (Date.now() - lastStreamUserScrollActivityAt < 900) {
+      schedulePrefetchSessionPreviews(1000);
+      return;
+    }
     if (next?.entityId && !transcriptCache[next.entityId]) {
       await fetchLiveTranscript(next.entityId, false, true);
+      await new Promise((r) => setTimeout(r, 120));
     }
   }
 }
@@ -4401,6 +4429,10 @@ watch([streamFeedEl, streamEl], () => observeStreamFeed(streamFeedEl.value), {
 function cancelAutoRestoreOnUserInteraction(scrolledUp = false) {
   cancelPendingRestoreRaf();
   cancelBottomSettle();
+  if (composerResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(composerResizeRafId);
+    composerResizeRafId = null;
+  }
   releaseTurnAnchorHold();
   ignoreProgrammaticScrollUntil = 0;
   programmaticScrollTargetTop = null;
@@ -4489,6 +4521,7 @@ function onStreamTouchCancel() {
 }
 
 function onStreamWheel(ev: WheelEvent) {
+  lastStreamUserScrollActivityAt = Date.now();
   if (ev.deltaY < 0) {
     cancelAutoRestoreOnUserInteraction(true);
   } else if (ev.deltaY > 0) {
@@ -4592,13 +4625,16 @@ function runStreamScrollFrame() {
  * restoring a session, so measuring it while the scroll is still moving was pure waste.
  */
 function onStreamScroll() {
+  lastStreamUserScrollActivityAt = Date.now();
   streamScrollWork.notify();
 }
 
 function hasActiveDomSelection(): boolean {
   if (typeof window === 'undefined') return false;
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === 'TEXTAREA' || activeTag === 'INPUT') return false;
   const sel = window.getSelection();
-  return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
+  return Boolean(sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.toString().length > 0);
 }
 
 function requestSessionScrollRestore(key: string | null) {
@@ -4840,11 +4876,12 @@ async function ensureSingleTmuxSession(agentId: string) {
 
 // Keep per-session transcript cache warm without ever wiping messages to empty on switch!
 watch(
-  () => [workMode.value, activeSession.value?.entityId] as const,
+  [workMode, () => activeSession.value?.entityId],
   ([mode, entityId], prev) => {
     const prevMode = prev?.[0];
     const prevEntityId = prev?.[1];
     const switchedTarget = entityId !== prevEntityId || mode !== prevMode;
+    if (!switchedTarget && prev !== undefined) return;
     if (entityId !== prevEntityId) {
       isFinalizingResponse.value = false;
       if (finalizingResetTimer) {
@@ -5043,13 +5080,13 @@ watch(
 );
 
 watch(
-  () => [
-    workMode.value,
-    selectedKey.value,
-    feedItems.value.length,
-    isSessionTranscriptLoading.value,
-    activeSession.value?.status,
-  ] as const,
+  [
+    workMode,
+    selectedKey,
+    () => feedItems.value.length,
+    isSessionTranscriptLoading,
+    () => activeSession.value?.status,
+  ],
   ([mode, key, nextFeedLen], prev) => {
     const prevKey = prev?.[1];
     const prevFeedLen = typeof prev?.[2] === 'number' ? prev[2] : nextFeedLen;
@@ -5132,7 +5169,7 @@ const showFinalizingSkeleton = computed(() => {
 });
 
 watch(
-  () => [activeSession.value?.entityId, activeSession.value?.status] as const,
+  [() => activeSession.value?.entityId, () => activeSession.value?.status],
   ([entityId, nextStatus], prev) => {
     const prevId = prev?.[0];
     const prevStatus = prev?.[1];
@@ -5179,7 +5216,11 @@ let lastProcessedEventSeq = 0;
 let lastWatchedActiveEntityId: string | undefined;
 let lastWatchedActiveStatus: string | undefined;
 watch(
-  () => [app.eventLog.length, app.eventLog[0]?.seq ?? 0, activeSession.value?.status] as const,
+  [
+    () => app.eventLog.length,
+    () => app.eventLog[0]?.seq ?? 0,
+    () => activeSession.value?.status,
+  ],
   ([, , nextStatus]) => {
     const entityId = activeSession.value?.entityId;
     let hasRelevantEventForActive = false;
@@ -6157,15 +6198,15 @@ function scheduleTranscriptPoll() {
 }
 
 watch(
-  () => [
-    activeSession.value?.entityId,
-    activeSession.value?.status,
-    activeSessionGoal.value?.status,
-    workMode.value,
-    settings.simulatedOffline,
-    isFinalizingResponse.value,
-    app.syncState,
-    app.syncTransportMode,
+  [
+    () => activeSession.value?.entityId,
+    () => activeSession.value?.status,
+    () => activeSessionGoal.value?.status,
+    workMode,
+    () => settings.simulatedOffline,
+    isFinalizingResponse,
+    () => app.syncState,
+    () => app.syncTransportMode,
   ],
   () => {
     scheduleTranscriptPoll();
@@ -6331,6 +6372,10 @@ onDeactivated(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
   cancelBottomSettle();
+  if (composerResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(composerResizeRafId);
+    composerResizeRafId = null;
+  }
   if (switchFetchTimer) {
     clearTimeout(switchFetchTimer);
     switchFetchTimer = null;
@@ -6354,6 +6399,10 @@ onUnmounted(() => {
   saveCurrentSessionScroll(selectedKey.value);
   cancelPendingRestoreRaf();
   cancelBottomSettle();
+  if (composerResizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(composerResizeRafId);
+    composerResizeRafId = null;
+  }
   streamResizeObserver?.disconnect();
   streamResizeObserver = null;
   releaseTurnAnchorHold();
@@ -7948,7 +7997,7 @@ async function fetchBackgroundActivity(agentId?: string, manual = false) {
     const resp = await workAuthorizedFetch(`/api/v1/agents/${encodeURIComponent(aid)}/background`);
     if (!resp.ok) return;
     const data = (await resp.json()) as Partial<AgentBackgroundActivity>;
-    bgActivityByAgent[aid] = {
+    const nextBg: AgentBackgroundActivity = {
       agent_id: aid,
       shells: Array.isArray(data.shells) ? data.shells : [],
       subagents: Array.isArray(data.subagents) ? data.subagents : [],
@@ -7957,6 +8006,18 @@ async function fetchBackgroundActivity(agentId?: string, manual = false) {
           ? data.active_count
           : (data.shells?.length ?? 0) + (data.subagents?.length ?? 0),
     };
+    const prevBg = bgActivityByAgent[aid];
+    const bgUnchanged =
+      prevBg &&
+      prevBg.active_count === nextBg.active_count &&
+      prevBg.shells.length === nextBg.shells.length &&
+      prevBg.subagents.length === nextBg.subagents.length &&
+      (nextBg.shells.length === 0 && nextBg.subagents.length === 0
+        ? true
+        : JSON.stringify(prevBg) === JSON.stringify(nextBg));
+    if (!bgUnchanged) {
+      bgActivityByAgent[aid] = nextBg;
+    }
   } catch {
     // ignore background poll errors
   } finally {
@@ -8026,11 +8087,12 @@ function openSubagentSession(subagentId: string) {
 
 // Keep background-activity badge fresh on initial load, when switching sessions, or when status changes
 watch(
-  () => [activeSession.value?.entityId, activeSession.value?.status] as const,
+  [() => activeSession.value?.entityId, () => activeSession.value?.status],
   ([entityId, status], prev) => {
     if (!isWorkViewActive.value || !entityId) return;
     const prevId = prev?.[0];
     const prevStatus = prev?.[1];
+    if (prev !== undefined && entityId === prevId && status === prevStatus) return;
     if (
       entityId !== prevId ||
       status === 'working' ||
@@ -10271,7 +10333,7 @@ async function refreshWorkspaceTerminals() {
 }
 
 watch(
-  () => [activeProject.value?.id, app.syncState] as const,
+  [() => activeProject.value?.id, () => app.syncState],
   ([newPid], oldVal) => {
     const oldPid = oldVal?.[0];
     if (oldPid !== undefined && newPid !== oldPid) {
@@ -12287,7 +12349,7 @@ async function refreshProjectGitStatus() {
 }
 
 watch(
-  () => [activeProject.value?.id, activeProject.value?.workspace_seed],
+  [() => activeProject.value?.id, () => activeProject.value?.workspace_seed],
   () => {
     if (!isWorkViewActive.value) return;
     void refreshProjectGitStatus();
@@ -15024,7 +15086,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 @click="scheduleCollabCursorPresence(false)"
                 @select="scheduleCollabCursorPresence(false)"
                 @paste="onComposerPaste"
-                @input="autoResizeComposer"
+                @input="scheduleComposerResize"
               />
             </div>
 
@@ -18358,19 +18420,15 @@ async function quickApproveSessionReview(approvalId: string) {
   display: inline-block;
   height: 8px;
   border-radius: 4px;
-  background: linear-gradient(
-    90deg,
-    var(--ae-bg-sunken, rgba(255, 255, 255, 0.06)) 25%,
-    var(--ae-bg-hover, rgba(255, 255, 255, 0.13)) 50%,
-    var(--ae-bg-sunken, rgba(255, 255, 255, 0.06)) 75%
-  );
-  background-size: 200% 100%;
+  background: var(--ae-bg-hover, rgba(255, 255, 255, 0.1));
+  will-change: opacity;
   animation: ae-session-shimmer 1.35s ease-in-out infinite;
 }
 
+/* GPU-composited opacity pulse (avoids 60Hz main-thread RecalcStyle from background-position). */
 @keyframes ae-session-shimmer {
-  0% { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
+  0%, 100% { opacity: 0.42; }
+  50% { opacity: 0.95; }
 }
 
 .preview-you {

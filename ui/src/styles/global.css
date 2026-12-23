@@ -980,21 +980,20 @@ textarea {
   background: linear-gradient(
     90deg,
     var(--ae-text-muted) 0%,
-    var(--ae-text-muted) 38%,
     var(--ae-text-primary) 50%,
-    var(--ae-text-muted) 62%,
     var(--ae-text-muted) 100%
   );
-  background-size: 220% 100%;
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
-  animation: ae-shimmer-sweep 2.4s linear infinite;
+  will-change: opacity;
+  animation: ae-shimmer-sweep 1.8s ease-in-out infinite;
 }
 
+/* GPU-composited opacity pulse (animating background-position forces 60Hz main-thread RecalcStyle). */
 @keyframes ae-shimmer-sweep {
-  from { background-position: 120% 0; }
-  to { background-position: -20% 0; }
+  0%, 100% { opacity: 0.52; }
+  50% { opacity: 1; }
 }
 
 /*

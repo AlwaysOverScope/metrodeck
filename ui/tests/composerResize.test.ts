@@ -111,3 +111,65 @@ test('locks parentElement minHeight during height:auto read so the flex sibling 
   assert.equal(changedGrew, true);
   assert.equal(growingEl.style.height, '144px');
 });
+
+test('typing forward avoids height:auto reflows when content still fits or is already at cap, and shrinks cleanly on delete', () => {
+  const heightWrites: string[] = [];
+  let contentHeight = 44;
+  let visibleHeight = 44;
+  const el = {
+    value: 'hello',
+    scrollTop: 0,
+    get scrollHeight() {
+      return contentHeight;
+    },
+    get clientHeight() {
+      return visibleHeight;
+    },
+    style: {
+      _height: '',
+      get height() {
+        return this._height;
+      },
+      set height(v: string) {
+        heightWrites.push(v);
+        this._height = v;
+        const parsed = Number.parseFloat(v);
+        if (Number.isFinite(parsed)) visibleHeight = parsed;
+      },
+    },
+  };
+
+  // Initial measurement establishes height
+  assert.equal(resizeTextareaToContent(el, 180), true);
+  assert.equal(el.style.height, '44px');
+  heightWrites.length = 0;
+
+  // Typing forward on the same line -> zero style writes!
+  el.value = 'hello world';
+  assert.equal(resizeTextareaToContent(el, 180), false);
+  assert.deepEqual(heightWrites, [], 'same-line keystroke must not write style.height');
+
+  // Wrapping onto a new line -> grows directly without height:auto
+  el.value = 'hello world\nsecond line';
+  contentHeight = 68;
+  assert.equal(resizeTextareaToContent(el, 180), true);
+  assert.deepEqual(heightWrites, ['68px'], 'forward wrap grows directly without height:auto');
+  heightWrites.length = 0;
+
+  // Reaching cap and typing more -> zero style writes once capped
+  el.value += '\n'.repeat(8);
+  contentHeight = 240;
+  assert.equal(resizeTextareaToContent(el, 180), true);
+  assert.equal(el.style.height, '180px');
+  heightWrites.length = 0;
+  el.value += 'more text at cap';
+  assert.equal(resizeTextareaToContent(el, 180), false);
+  assert.deepEqual(heightWrites, [], 'typing at cap must not write style.height');
+
+  // Deleting text shrinks via height:auto
+  el.value = 'short';
+  contentHeight = 44;
+  assert.equal(resizeTextareaToContent(el, 180), true);
+  assert.equal(el.style.height, '44px');
+  assert.ok(heightWrites.includes('auto'), 'shrinking after delete uses height:auto');
+});
