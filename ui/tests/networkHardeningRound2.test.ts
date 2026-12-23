@@ -724,7 +724,7 @@ test('P2-2 / P1-3 / P1-5 UI source contracts: WorkView transportMode check, Upda
   );
   assert.match(
     workView,
-    /app\.syncState,\s*\n\s*app\.syncTransportMode,/,
+    /app\.syncState,\s*\n\s*(?:\(\)\s*=>\s*)?app\.syncTransportMode,/,
     'WorkView poll watcher must react to app.syncTransportMode changes'
   );
 

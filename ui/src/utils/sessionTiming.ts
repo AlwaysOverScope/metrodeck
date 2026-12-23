@@ -1,3 +1,29 @@
+const SHORT_DATE_FMT = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
+const EXACT_TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const EXACT_DATE_FMT = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+
+const MAX_CACHE_ENTRIES = 512;
+const shortDateCache = new Map<number, string>();
+const exactTimeCache = new Map<number, string>();
+const exactDateCache = new Map<number, string>();
+const localDayKeyCache = new Map<number, number>();
+
+function cacheSet<K, V>(map: Map<K, V>, key: K, value: V): V {
+  if (map.size >= MAX_CACHE_ENTRIES) {
+    map.clear();
+  }
+  map.set(key, value);
+  return value;
+}
+
+function localDayKeyForMinute(minuteBucket: number, ms: number): number {
+  const cached = localDayKeyCache.get(minuteBucket);
+  if (cached !== undefined) return cached;
+  const d = new Date(ms);
+  const key = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+  return cacheSet(localDayKeyCache, minuteBucket, key);
+}
+
 export function formatRelativeAgeShort(ms: number, nowMs: number): string {
   if (!Number.isFinite(ms) || !Number.isFinite(nowMs)) return '';
   const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
@@ -8,20 +34,29 @@ export function formatRelativeAgeShort(ms: number, nowMs: number): string {
   if (diffHr < 24) return `${diffHr}h ago`;
   const diffDay = Math.floor(diffHr / 24);
   if (diffDay < 7) return `${diffDay}d ago`;
-  return new Date(ms).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  const dayBucket = Math.floor(ms / 86_400_000);
+  const cached = shortDateCache.get(dayBucket);
+  if (cached !== undefined) return cached;
+  return cacheSet(shortDateCache, dayBucket, SHORT_DATE_FMT.format(new Date(ms)));
 }
 
 export function formatExactClock(ms: number, nowMs: number): string {
   if (!Number.isFinite(ms) || !Number.isFinite(nowMs)) return '';
-  const d = new Date(ms);
-  const now = new Date(nowMs);
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  const timeStr = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  if (sameDay) return timeStr;
-  const dateStr = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const minBucket = Math.floor(ms / 60_000);
+  const nowMinBucket = Math.floor(nowMs / 60_000);
+  const msgDay = localDayKeyForMinute(minBucket, ms);
+  const nowDay = localDayKeyForMinute(nowMinBucket, nowMs);
+
+  let timeStr = exactTimeCache.get(minBucket);
+  if (timeStr === undefined) {
+    timeStr = cacheSet(exactTimeCache, minBucket, EXACT_TIME_FMT.format(new Date(ms)));
+  }
+  if (msgDay === nowDay) return timeStr;
+
+  let dateStr = exactDateCache.get(msgDay);
+  if (dateStr === undefined) {
+    dateStr = cacheSet(exactDateCache, msgDay, EXACT_DATE_FMT.format(new Date(ms)));
+  }
   return `${dateStr}, ${timeStr}`;
 }
 

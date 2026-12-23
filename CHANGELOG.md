@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Improvements
+
+- **ui, performance**: Eliminated the remaining main-thread CPU, layout, style-recalc, and polling-storm lag spikes surfaced by CDP profiling:
+  - Fixed a self-feeding Vue 3 reactive watcher storm in `WorkView.vue` where tuple-returning getters (`watch(() => [workMode, activeSession?.entityId])`, `watch(() => [activeSession?.entityId, activeSession?.status])`, etc.) returned fresh array references on every `activeSession` recompute, firing `/background`, `/transcript`, `/queue`, and `scrollChatToBottom` ~65–130 times/sec while a session was working; converted them to multi-source getter arrays (`watch([() => a, () => b])`) and diff-checked `bgActivityByAgent` writes.
+  - Hoisted shared `Intl.DateTimeFormat` instances with minute/day-bucket caches in `sessionTiming.ts` (`formatExactClock`, `formatRelativeAgeShort`), cutting ~1.2s of scrolling/typing CPU overhead to sub-millisecond.
+  - Added a zero-write / zero-DOM-read capped-draft & forward-typing fast path in `resizeTextareaToContent` (`composerResize.ts`), rAF-coalesced composer `@input` resizes, and skipped unnecessary `stream.clientHeight` reads and collab cursor ticks in `autoResizeComposer` (`WorkView.vue`).
+  - Switched `.ae-shimmer-text` (`global.css`) and `.session-row__skeleton` (`WorkView.vue`) animations from non-composited `background-position` to GPU-composited `opacity`, deferred background sidebar preview prefetches while scrolling, and fast-pathed `hasActiveDomSelection` when typing in inputs/textareas.
+
 ## [v0.3.19] - 2026-12-22
 
 ### Features
