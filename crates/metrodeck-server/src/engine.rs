@@ -2586,11 +2586,15 @@ pub async fn prompt_agent_with_command_id(
     }
 
     let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
+    let mut did_cancel_acp_turn = false;
     if interrupt_first {
         cancel_watcher(agent_id);
         clear_acp_inflight_checkpoint(state, agent_id);
         if spec.transport == metrodeck_protocol::AgentTransport::Acp {
-            let _ = state.acp.cancel_turn(state, agent_id).await;
+            // `cancel_turn` returns `Ok(false)` without emitting `session/cancel` / `interrupt`
+            // when no parent turn or permission prompt is in flight (e.g. `WaitingOnSubagents`),
+            // keeping running background subagents alive.
+            did_cancel_acp_turn = matches!(state.acp.cancel_turn(state, agent_id).await, Ok(true));
         } else {
             let _ = crate::tmux::interrupt_tmux_session(state, agent_id).await;
         }
@@ -2698,7 +2702,13 @@ pub async fn prompt_agent_with_command_id(
         let prompted_seq = Some(ev.seq);
         tokio::spawn(async move {
             let _turn_claim = turn_claim;
-            if interrupt_first {
+            let should_wait_after_interrupt =
+                if spec_for_interrupt.transport == metrodeck_protocol::AgentTransport::Acp {
+                    did_cancel_acp_turn
+                } else {
+                    interrupt_first
+                };
+            if should_wait_after_interrupt {
                 wait_after_interrupt_before_paste(&spec_for_interrupt).await;
             }
             run_unified_agent_turn(state_bg, agent_id_bg, prompt_text, cmd_id_bg, prompted_seq)

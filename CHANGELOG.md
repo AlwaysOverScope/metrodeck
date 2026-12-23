@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- **acp, interrupt-send, subagents**: Prevented Interrupt/Force Send (`immediate: true`) from killing running ACP subagents:
+  - Added `AcpManager::has_active_turn` (`acp.rs`) and skipped `cancel_turn` in `engine.rs` when an ACP session is in `WaitingOnSubagents` with no active parent turn or pending permission, and guarded `AcpManager::cancel_turn` against emitting stray `session/cancel` / `interrupt` frames when idle.
+  - Treated clean JSON-RPC cancellation errors (`-32800` / `"Request cancelled"` / `"cancelled"`) as a graceful `cancelled` turn instead of recycling/killing the live ACP child process (`recycle_failed_handle`).
+- **ui, work, overflow**: Fixed horizontal overflow without ellipsis in Work's sessions list (`.rail-scroll`, `.rail-section`, `.ws-vm-folder`, `.session-list`, `.session-row`, `.session-row__preview`, `.session-row__name`, `.session-row__state`) and the bottom working status indicator (`.t3-working-row`, `.t3-working-activity`, `.t3-working-activity__label`, `.t3-bg-badge`, `.t3-interrupt-link`) in `WorkView.vue`.
+
 ### Improvements
 
 - **ui, performance**: Eliminated the remaining main-thread CPU, layout, style-recalc, and polling-storm lag spikes surfaced by CDP profiling:
