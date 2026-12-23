@@ -457,6 +457,37 @@ export class AeApiClient {
     });
   }
 
+  /**
+   * Update a session's model version and/or reasoning effort.
+   * For ACP sessions, AGY applies live via `session/set_model` and Claude/Codex apply on the next
+   * turn (preserving conversation history). For tmux sessions, pass `restart_tmux: true` to
+   * relaunch immediately with the updated `--model`/`--effort` flags.
+   */
+  async setAgentModel(
+    id: string,
+    opts: {
+      model: string | null;
+      effort: string | null;
+      restart_tmux?: boolean;
+    }
+  ): Promise<{
+    ok: boolean;
+    agent: AgentSessionSpec;
+    model_applies_now?: boolean;
+    model_applied_live?: boolean;
+    tmux_restarted?: boolean;
+    seq?: number;
+  }> {
+    return this.request(`/api/v1/agents/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        model: opts.model ?? '',
+        effort: opts.effort ?? '',
+        restart_tmux: Boolean(opts.restart_tmux),
+      }),
+    });
+  }
+
   async setAgentMcps(
     id: string,
     mcpIds: string[]

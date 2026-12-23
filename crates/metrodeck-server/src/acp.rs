@@ -1673,6 +1673,58 @@ impl AcpManager {
         }
     }
 
+    /// Update the active model on a live ACP session when the underlying protocol supports live
+    /// switching (`StandardAcp` `session/set_model`).
+    ///
+    /// Returns `Ok(true)` if the new model was applied in-place on the running child (so no
+    /// restart is needed and running subagents are unaffected), or `Ok(false)` if the caller
+    /// should close/recycle the child so the next turn respawns with the updated CLI flags.
+    pub async fn set_session_model(
+        &self,
+        agent_id: &str,
+        model: Option<&str>,
+    ) -> Result<bool, String> {
+        let Some(model_id) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        let Some(handle) = handle else {
+            return Ok(false);
+        };
+        if handle.closed.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if handle.protocol != AcpProtocolKind::StandardAcp {
+            return Ok(false);
+        }
+        let sid = handle.session_id.read().await.clone();
+        if sid.is_empty() {
+            return Ok(false);
+        }
+        match handle
+            .call_rpc(
+                "session/set_model",
+                json!({
+                    "sessionId": sid,
+                    "modelId": model_id,
+                }),
+                Duration::from_secs(8),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                tracing::debug!(
+                    agent_id = %agent_id,
+                    model = %model_id,
+                    error = %e,
+                    "live ACP session/set_model rejected; falling back to next-turn respawn"
+                );
+                Ok(false)
+            }
+        }
+    }
+
     /// Terminate and evict a specific handle whose turn timed out or failed, so a deadlocked or
     /// desynchronized child is never reused by subsequent prompts.
     async fn recycle_failed_handle(
@@ -4153,7 +4205,14 @@ async fn build_acp_spawn_config(
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .unwrap_or_else(|| "codex".to_string());
-                let args = vec!["app-server".to_string()];
+                let mut args = Vec::new();
+                if let Some(effort) = spec.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+                    args.extend([
+                        "-c".to_string(),
+                        format!("model_reasoning_effort={}", effort.trim()),
+                    ]);
+                }
+                args.push("app-server".to_string());
                 (AcpProtocolKind::CodexAppServer, bin, args)
             }
         }
@@ -7112,6 +7171,99 @@ for line in sys.stdin:
         assert_eq!(stop2, "end_turn");
         assert!(reply2.contains("Done: follow up"));
         assert_eq!(state.acp.child_pid(agent_id).await, Some(pid_before));
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn set_session_model_updates_live_standard_acp_without_restarting_child() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ae-acp-set-model-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let model_log = tmp_dir.join("models.log");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock_acp_model.py",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+model_log = {model_log:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{}}}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-model-1"}}}})
+    elif m == "session/set_model":
+        with open(model_log, "a") as f:
+            f.write(msg["params"]["modelId"] + "\n")
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"ok": True}}}})
+    elif m == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-model-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "ok"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                model_log = model_log.to_string_lossy()
+            ),
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        let agent_id = "agt_acp_live_model";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+
+        let (_, stop) = state
+            .acp
+            .run_prompt(&state, agent_id, "hello")
+            .await
+            .expect("initial turn");
+        assert_eq!(stop, "end_turn");
+        let pid_before = state.acp.child_pid(agent_id).await.expect("live child pid");
+
+        let applied = state
+            .acp
+            .set_session_model(agent_id, Some("gemini-4-neon-xhigh"))
+            .await
+            .expect("live set_model");
+        assert!(applied, "StandardAcp must apply session/set_model live");
+        assert_eq!(
+            state.acp.child_pid(agent_id).await,
+            Some(pid_before),
+            "live set_model must keep the ACP child process alive"
+        );
+        let logged = std::fs::read_to_string(&model_log).expect("model log");
+        assert_eq!(logged.trim(), "gemini-4-neon-xhigh");
+
+        // Clearing back to None returns Ok(false) so caller knows to respawn for default model.
+        let cleared = state
+            .acp
+            .set_session_model(agent_id, None)
+            .await
+            .expect("clear model");
+        assert!(!cleared);
 
         state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);

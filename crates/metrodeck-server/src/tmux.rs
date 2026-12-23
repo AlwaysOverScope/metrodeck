@@ -4177,6 +4177,18 @@ pub async fn ensure_tmux_session_detailed(
                 if yolo_enabled {
                     create.arg("--dangerously-bypass-approvals-and-sandbox");
                 }
+                if let Some(ref model) = spec.model {
+                    let m = model.trim();
+                    if !m.is_empty() {
+                        create.args(["--model", m]);
+                    }
+                }
+                if let Some(ref effort) = spec.effort {
+                    let e = effort.trim();
+                    if !e.is_empty() {
+                        create.args(["-c", &format!("model_reasoning_effort={e}")]);
+                    }
+                }
             }
         }
         (AgentRuntime::Custom(bin), Ok((_, env_map))) => {
@@ -4507,6 +4519,47 @@ pub async fn restart_tmux_session_if_running(state: &AppState, agent_id: &str) -
         }
     }
     true
+}
+
+/// Kill and immediately relaunch a running tmux session so updated launch-time flags (such as
+/// `--model` and `--effort`) take effect right away. Conversation history is preserved via
+/// `ensure_tmux_session`'s resume planner (`--resume` / `--conversation`).
+///
+/// Returns `false` if no tmux session is currently running (the updated spec will be picked up
+/// automatically the next time the session starts).
+pub async fn relaunch_tmux_session_for_updated_spec(state: &AppState, agent_id: &str) -> bool {
+    let Ok(spec) = state.store.get_agent_session(agent_id) else {
+        return false;
+    };
+    let sess_name = tmux_session_name(agent_id, spec.clawtree_session.as_deref());
+    let exec_target = spec.execution_target;
+    let exec_distro = spec.execution_distro.as_deref();
+    if !has_session_for(&sess_name, exec_target, exec_distro).await {
+        return false;
+    }
+
+    // Best-effort: persist the latest conversation ID before killing the tmux pane so resume
+    // picks up the exact same conversation even if `spec.conversation_id` hadn't been synced yet.
+    if spec.conversation_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Ok((_, env_map)) = state
+            .integrations
+            .resolve_local_exec_env(&spec.runtime, spec.integration_id.as_deref())
+        {
+            let cwd = crate::project_fs::resolve_session_cwd(state, &spec);
+            let plan = crate::recovery::resolve_resume_plan(state, &spec, &env_map, cwd.as_deref());
+            if let Some(cid) = plan.conversation_id() {
+                let mut updated = spec.clone();
+                updated.conversation_id = Some(cid.to_string());
+                let _ = state.store.upsert_agent_session(updated);
+            }
+        }
+    }
+
+    let exact_sess = format!("={sess_name}");
+    let mut kill_cmd = tmux_command_for(exec_target, exec_distro);
+    kill_cmd.args(["kill-session", "-t", &exact_sess]);
+    let _ = run_tmux_output_with_timeout(&mut kill_cmd, TMUX_SETUP_TIMEOUT).await;
+    ensure_tmux_session(state, agent_id).await.is_ok()
 }
 
 /// Detect live interactive approval / permission / choice dialogs in a captured tmux pane

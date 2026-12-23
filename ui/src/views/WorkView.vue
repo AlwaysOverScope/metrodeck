@@ -48,6 +48,16 @@ import {
   deduplicateSessionName,
   nextIncrementedSessionName,
 } from '@/utils/sessionNaming';
+import {
+  CUSTOM_MODEL_VALUE,
+  formatSessionModelBadge,
+  getEffortOptionsForRuntime,
+  getModelOptionsForRuntime,
+  normalizeModelRuntimeKey,
+  parseStoredModelSelection,
+  resolveModelAndEffortForSubmission,
+  type ModelRuntimeKey,
+} from '@/utils/modelCatalog';
 import { queueTrayHint } from '@/utils/queueHint';
 import { compareManualOrder, pruneManualOrder, reorderSessionKeys } from '@/utils/sessionOrder';
 import {
@@ -897,6 +907,124 @@ async function submitSecurityChange() {
     );
   } finally {
     convertingSecurity.value = false;
+  }
+}
+
+// --- Changing a live session's model & reasoning effort ---
+const showModelModal = ref(false);
+const modelTargetSession = ref<UnifiedSession | null>(null);
+const modelDraftChoice = ref('');
+const modelDraftCustom = ref('');
+const modelDraftEffort = ref('');
+const savingModel = ref(false);
+
+const activeSessionModelRuntime = computed<ModelRuntimeKey | null>(() => {
+  const s = activeSession.value;
+  if (!s?.entityId) return null;
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  return normalizeModelRuntimeKey(spec?.runtime ?? s.runtime);
+});
+
+const activeSessionModelBadge = computed<string>(() => {
+  const s = activeSession.value;
+  if (!s?.entityId) return 'Default';
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  return formatSessionModelBadge(spec?.runtime ?? s.runtime, spec?.model, spec?.effort);
+});
+
+const modelModalRuntime = computed<ModelRuntimeKey | null>(() => {
+  const s = modelTargetSession.value;
+  if (!s?.entityId) return null;
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  return normalizeModelRuntimeKey(spec?.runtime ?? s.runtime);
+});
+
+const modelModalTargetTransport = computed<'acp' | 'tmux'>(() => {
+  const s = modelTargetSession.value;
+  if (!s?.entityId) return 'tmux';
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  return spec?.transport === 'acp' ? 'acp' : 'tmux';
+});
+
+const modelModalOptions = computed(() =>
+  modelModalRuntime.value ? getModelOptionsForRuntime(modelModalRuntime.value) : []
+);
+
+const modelModalEffortOptions = computed(() =>
+  modelModalRuntime.value ? getEffortOptionsForRuntime(modelModalRuntime.value) : []
+);
+
+const modelModalCanSubmit = computed(() => {
+  if (savingModel.value || !modelModalRuntime.value) return false;
+  if (modelDraftChoice.value === CUSTOM_MODEL_VALUE && !modelDraftCustom.value.trim()) {
+    return false;
+  }
+  return true;
+});
+
+function openModelModal(session?: UnifiedSession) {
+  const s = session ?? activeSession.value;
+  closeSessionContextMenu();
+  if (!s?.entityId) return;
+  const spec = app.agents.find((a) => a.entity_id === s.entityId);
+  const rk = normalizeModelRuntimeKey(spec?.runtime ?? s.runtime);
+  if (!rk) return;
+  const parsed = parseStoredModelSelection(rk, spec?.model, spec?.effort);
+  modelTargetSession.value = s;
+  modelDraftChoice.value = parsed.modelChoice;
+  modelDraftCustom.value = parsed.customModel;
+  modelDraftEffort.value = parsed.effort;
+  showModelModal.value = true;
+}
+
+async function submitModelChange(restartTmux = false) {
+  const s = modelTargetSession.value;
+  const rk = modelModalRuntime.value;
+  if (!s?.entityId || !rk || savingModel.value) return;
+  if (modelDraftChoice.value === CUSTOM_MODEL_VALUE && !modelDraftCustom.value.trim()) {
+    return;
+  }
+  const resolved = resolveModelAndEffortForSubmission(
+    rk,
+    modelDraftChoice.value,
+    modelDraftCustom.value,
+    modelDraftEffort.value
+  );
+  savingModel.value = true;
+  try {
+    const res = await app.setAgentModel(s.entityId, {
+      model: resolved.model,
+      effort: resolved.effort,
+      restartTmux,
+    });
+    showModelModal.value = false;
+    modelTargetSession.value = null;
+    const label = formatSessionModelBadge(rk, res.agent?.model ?? resolved.model, res.agent?.effort ?? resolved.effort);
+    if (res.tmuxRestarted) {
+      app.addToast(
+        'success',
+        `${s.label} restarted with ${label}`,
+        'Tmux session relaunched with the updated model and resumed your conversation.'
+      );
+    } else if (res.appliedLive) {
+      app.addToast('success', `${s.label} switched to ${label}`, 'Applied live on the running ACP session.');
+    } else if (res.appliesNow) {
+      app.addToast('success', `${s.label} set to ${label}`, 'Applies on this session’s next turn.');
+    } else {
+      app.addToast(
+        'info',
+        `${s.label} saved as ${label}`,
+        'This tmux session keeps its current model until restarted.'
+      );
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'Could not update model',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    savingModel.value = false;
   }
 }
 
@@ -9904,53 +10032,17 @@ function formatEventLine(ev: { event_type: string; payload: unknown }) {
 }
 
 
-const CLAUDE_MODEL_OPTIONS = [
-  { value: '', label: 'Default' },
-  { value: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-  { value: 'claude-opus-4-6', label: 'Opus 4.6' },
-  { value: 'claude-haiku-4-5', label: 'Haiku 4.5' },
-  { value: 'sonnet', label: 'Sonnet (latest)' },
-  { value: 'opus', label: 'Opus (latest)' },
-  { value: 'haiku', label: 'Haiku (latest)' },
-];
-
-const CLAUDE_EFFORT_OPTIONS = [
-  { value: '', label: 'Default' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'max', label: 'Max' },
-];
-
-const AGY_MODEL_OPTIONS = [
-  { value: '', label: 'Default' },
-  { value: 'gemini-4-neon', label: 'Gemini 4 Neon' },
-  { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
-  { value: 'gemini-4-argon', label: 'Gemini 4 Argon' },
-  { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
-  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
-  { value: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
-  { value: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
-  { value: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
-  { value: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)' },
-  { value: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B' },
-];
-
-const AGY_EFFORT_OPTIONS = [
-  { value: '', label: 'Default' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'xhigh', label: 'XHigh' },
-  { value: 'max', label: 'Max' },
-];
-
 const SPAWN_MODEL_PREFS_KEY = 'ae_spawn_model_prefs_v1';
 function loadSpawnModelPrefs(): {
   claude_model: string;
+  claude_custom_model: string;
   claude_effort: string;
   agy_model: string;
+  agy_custom_model: string;
   agy_effort: string;
+  codex_model: string;
+  codex_custom_model: string;
+  codex_effort: string;
 } {
   try {
     const raw = localStorage.getItem(SPAWN_MODEL_PREFS_KEY);
@@ -9958,15 +10050,30 @@ function loadSpawnModelPrefs(): {
       const p = JSON.parse(raw) as Record<string, string>;
       return {
         claude_model: p.claude_model ?? '',
+        claude_custom_model: p.claude_custom_model ?? '',
         claude_effort: p.claude_effort ?? '',
         agy_model: p.agy_model ?? '',
+        agy_custom_model: p.agy_custom_model ?? '',
         agy_effort: p.agy_effort ?? '',
+        codex_model: p.codex_model ?? '',
+        codex_custom_model: p.codex_custom_model ?? '',
+        codex_effort: p.codex_effort ?? '',
       };
     }
   } catch {
     // ignore
   }
-  return { claude_model: '', claude_effort: '', agy_model: '', agy_effort: '' };
+  return {
+    claude_model: '',
+    claude_custom_model: '',
+    claude_effort: '',
+    agy_model: '',
+    agy_custom_model: '',
+    agy_effort: '',
+    codex_model: '',
+    codex_custom_model: '',
+    codex_effort: '',
+  };
 }
 
 const initialModelPrefs = loadSpawnModelPrefs();
@@ -10013,9 +10120,14 @@ const spawnForm = reactive({
   execution_target: 'native' as SessionExecutionTarget,
   execution_distro: '',
   claude_model: initialModelPrefs.claude_model,
+  claude_custom_model: initialModelPrefs.claude_custom_model,
   claude_effort: initialModelPrefs.claude_effort,
   agy_model: initialModelPrefs.agy_model,
+  agy_custom_model: initialModelPrefs.agy_custom_model,
   agy_effort: initialModelPrefs.agy_effort,
+  codex_model: initialModelPrefs.codex_model,
+  codex_custom_model: initialModelPrefs.codex_custom_model,
+  codex_effort: initialModelPrefs.codex_effort,
 });
 
 const selectedSecurityProfile = computed(() => securityProfile(spawnForm.security_profile));
@@ -10040,21 +10152,31 @@ watch(selectedSpawnRuntime, (rt) => {
 });
 
 watch(
-  () => [
-    spawnForm.claude_model,
-    spawnForm.claude_effort,
-    spawnForm.agy_model,
-    spawnForm.agy_effort,
+  [
+    () => spawnForm.claude_model,
+    () => spawnForm.claude_custom_model,
+    () => spawnForm.claude_effort,
+    () => spawnForm.agy_model,
+    () => spawnForm.agy_custom_model,
+    () => spawnForm.agy_effort,
+    () => spawnForm.codex_model,
+    () => spawnForm.codex_custom_model,
+    () => spawnForm.codex_effort,
   ],
-  ([cm, ce, am, ae]) => {
+  ([cm, ccm, ce, am, acm, ae, xm, xcm, xe]) => {
     try {
       localStorage.setItem(
         SPAWN_MODEL_PREFS_KEY,
         JSON.stringify({
           claude_model: cm,
+          claude_custom_model: ccm,
           claude_effort: ce,
           agy_model: am,
+          agy_custom_model: acm,
           agy_effort: ae,
+          codex_model: xm,
+          codex_custom_model: xcm,
+          codex_effort: xe,
         })
       );
     } catch {
@@ -10063,29 +10185,59 @@ watch(
   }
 );
 
-function resolveAgyModelArg(baseModel: string, effort: string): string | null {
-  const m = baseModel.trim();
-  if (!m) return null;
-  // Orchestrator / already-qualified model IDs are passed directly
-  if (
-    m.startsWith('gemini-pro-orchestrator') ||
-    m.endsWith('-low') ||
-    m.endsWith('-medium') ||
-    m.endsWith('-high') ||
-    m.endsWith('-xhigh')
-  ) {
-    return m;
-  }
-  const hasXhigh = m === 'gemini-4-neon' || m === 'gemini-4-hydrogen';
-  const eff = effort.trim().toLowerCase();
-  if (eff === 'low' || eff === 'medium' || eff === 'high') {
-    return `${m}-${eff}`;
-  }
-  if (eff === 'xhigh' || eff === 'max') {
-    return `${m}-${hasXhigh ? 'xhigh' : 'high'}`;
-  }
-  return `${m}-medium`;
-}
+const spawnModelRuntimeKey = computed<ModelRuntimeKey | null>(() =>
+  normalizeModelRuntimeKey(selectedSpawnRuntime.value)
+);
+
+const spawnModelOptions = computed(() =>
+  spawnModelRuntimeKey.value ? getModelOptionsForRuntime(spawnModelRuntimeKey.value) : []
+);
+
+const spawnEffortOptions = computed(() =>
+  spawnModelRuntimeKey.value ? getEffortOptionsForRuntime(spawnModelRuntimeKey.value) : []
+);
+
+const activeSpawnModelChoice = computed({
+  get(): string {
+    if (selectedSpawnRuntime.value === 'claude') return spawnForm.claude_model;
+    if (selectedSpawnRuntime.value === 'agy') return spawnForm.agy_model;
+    if (selectedSpawnRuntime.value === 'codex') return spawnForm.codex_model;
+    return '';
+  },
+  set(v: string) {
+    if (selectedSpawnRuntime.value === 'claude') spawnForm.claude_model = v;
+    else if (selectedSpawnRuntime.value === 'agy') spawnForm.agy_model = v;
+    else if (selectedSpawnRuntime.value === 'codex') spawnForm.codex_model = v;
+  },
+});
+
+const activeSpawnCustomModel = computed({
+  get(): string {
+    if (selectedSpawnRuntime.value === 'claude') return spawnForm.claude_custom_model;
+    if (selectedSpawnRuntime.value === 'agy') return spawnForm.agy_custom_model;
+    if (selectedSpawnRuntime.value === 'codex') return spawnForm.codex_custom_model;
+    return '';
+  },
+  set(v: string) {
+    if (selectedSpawnRuntime.value === 'claude') spawnForm.claude_custom_model = v;
+    else if (selectedSpawnRuntime.value === 'agy') spawnForm.agy_custom_model = v;
+    else if (selectedSpawnRuntime.value === 'codex') spawnForm.codex_custom_model = v;
+  },
+});
+
+const activeSpawnEffortChoice = computed({
+  get(): string {
+    if (selectedSpawnRuntime.value === 'claude') return spawnForm.claude_effort;
+    if (selectedSpawnRuntime.value === 'agy') return spawnForm.agy_effort;
+    if (selectedSpawnRuntime.value === 'codex') return spawnForm.codex_effort;
+    return '';
+  },
+  set(v: string) {
+    if (selectedSpawnRuntime.value === 'claude') spawnForm.claude_effort = v;
+    else if (selectedSpawnRuntime.value === 'agy') spawnForm.agy_effort = v;
+    else if (selectedSpawnRuntime.value === 'codex') spawnForm.codex_effort = v;
+  },
+});
 
 interface SpawnTargetOption {
   key: string;
@@ -11810,8 +11962,6 @@ const spawnOptionsSummary = computed(() => {
     parts.push('own worktree');
   }
   if (spawnSeedShortLabel.value) parts.push(spawnSeedShortLabel.value);
-  const effort = spawnForm.claude_effort || spawnForm.agy_effort;
-  if (effort) parts.push(effort);
   if (spawnForm.initial_prompt.trim()) parts.push('prompt');
   if (settings.useAcpMode) parts.push('acp');
   return parts.join(' · ');
@@ -12123,18 +12273,31 @@ async function spawnWithRuntime(
         activeProjectRemoteRepoUrl.value ||
         null;
 
-  const chosenModel =
+  const resolvedModelChoice =
     rt === 'claude'
-      ? spawnForm.claude_model.trim() || null
+      ? resolveModelAndEffortForSubmission(
+          'claude',
+          spawnForm.claude_model,
+          spawnForm.claude_custom_model,
+          spawnForm.claude_effort
+        )
       : rt === 'agy'
-        ? resolveAgyModelArg(spawnForm.agy_model, spawnForm.agy_effort)
-        : null;
-  const chosenEffort =
-    rt === 'claude'
-      ? spawnForm.claude_effort.trim() || null
-      : rt === 'agy'
-        ? spawnForm.agy_effort.trim() || null
-        : null;
+        ? resolveModelAndEffortForSubmission(
+            'agy',
+            spawnForm.agy_model,
+            spawnForm.agy_custom_model,
+            spawnForm.agy_effort
+          )
+        : rt === 'codex'
+          ? resolveModelAndEffortForSubmission(
+              'codex',
+              spawnForm.codex_model,
+              spawnForm.codex_custom_model,
+              spawnForm.codex_effort
+            )
+          : { model: null, effort: null };
+  const chosenModel = resolvedModelChoice.model;
+  const chosenEffort = resolvedModelChoice.effort;
 
   // An override applies to this spawn only and never reaches `spawnForm`, whose
   // `security_profile` is watched and persisted — see `quickSpawn`.
@@ -13565,6 +13728,22 @@ async function quickApproveSessionReview(approvalId: string) {
                 <span class="stage-more-badge mono">
                   {{ activeSessionTransport === 'acp' ? 'ON' : 'OFF' }}
                 </span>
+              </button>
+
+              <button
+                v-if="activeSession?.entityId && activeSessionModelRuntime"
+                type="button"
+                class="stage-more-item"
+                role="menuitem"
+                title="Choose model version & reasoning effort for this session"
+                @click="openModelModal(); stageMoreOpen = false"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <rect x="3" y="3" width="10" height="10" rx="2" stroke="currentColor" stroke-width="1.3" />
+                  <path d="M6 6.5h4M6 9.5h2.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                </svg>
+                <span class="stage-more-item__label">Model</span>
+                <span class="stage-more-badge mono">{{ activeSessionModelBadge }}</span>
               </button>
 
               <button
@@ -15177,7 +15356,22 @@ async function quickApproveSessionReview(approvalId: string) {
                   </button>
                 </div>
 
-                <span class="t3-dock-meta mono">{{ activeSession.runtime }}</span>
+                <button
+                  v-if="activeSession.entityId && activeSessionModelRuntime"
+                  type="button"
+                  class="t3-model-pill mono"
+                  :title="`Model & effort: ${activeSessionModelBadge} (click to change)`"
+                  aria-label="Choose model version and reasoning effort"
+                  @click="openModelModal()"
+                >
+                  <span class="t3-model-pill__rt">{{ activeSession.runtime }}</span>
+                  <span class="t3-model-pill__sep" aria-hidden="true">·</span>
+                  <span class="t3-model-pill__val">{{ activeSessionModelBadge }}</span>
+                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none" class="t3-model-pill__chev" aria-hidden="true">
+                    <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+                <span v-else class="t3-dock-meta mono">{{ activeSession.runtime }}</span>
               </div>
 
               <div class="t3-composer-bar__right">
@@ -16489,6 +16683,45 @@ async function quickApproveSessionReview(approvalId: string) {
             </p>
           </div>
 
+          <!-- 4. Model & Effort (visible top-level for Claude, AGY, and Codex) -->
+          <div v-if="spawnModelRuntimeKey" class="spawn-step">
+            <span class="spawn-step__label">Model</span>
+            <div class="spawn-model-single-row">
+              <select
+                v-model="activeSpawnModelChoice"
+                class="ae-select spawn-model-select"
+                :aria-label="`${selectedSpawnRuntimeTitle} model version`"
+              >
+                <option v-for="m in spawnModelOptions" :key="m.value" :value="m.value">
+                  {{ m.label }}
+                </option>
+              </select>
+              <select
+                v-model="activeSpawnEffortChoice"
+                class="ae-select spawn-effort-select"
+                :aria-label="`${selectedSpawnRuntimeTitle} reasoning effort`"
+              >
+                <option v-for="e in spawnEffortOptions" :key="e.value" :value="e.value">
+                  {{ e.value ? e.label : 'Effort: Default' }}
+                </option>
+              </select>
+            </div>
+            <input
+              v-if="activeSpawnModelChoice === CUSTOM_MODEL_VALUE"
+              v-model="activeSpawnCustomModel"
+              type="text"
+              class="ae-input mono spawn-model-custom-input"
+              :placeholder="
+                spawnModelRuntimeKey === 'claude'
+                  ? 'e.g. claude-opus-4-6'
+                  : spawnModelRuntimeKey === 'agy'
+                    ? 'e.g. gemini-4-neon-xhigh'
+                    : 'e.g. gpt-5.4'
+              "
+              aria-label="Custom model ID"
+            />
+          </div>
+
           <!-- Optional: everything else -->
           <div class="spawn-opts-wrap">
             <button
@@ -16581,51 +16814,6 @@ async function quickApproveSessionReview(approvalId: string) {
                       <span v-if="mcp.access_policy === 'no_agents'" class="spawn-mcp-badge mono">Off</span>
                     </button>
                   </template>
-                </div>
-              </div>
-
-              <div class="spawn-model-box">
-                <div class="spawn-model-row">
-                  <span class="spawn-model-tag spawn-model-tag--amber">Claude</span>
-                  <select
-                    v-model="spawnForm.claude_model"
-                    class="ae-select spawn-model-select"
-                    aria-label="Claude model version"
-                  >
-                    <option v-for="m in CLAUDE_MODEL_OPTIONS" :key="m.value" :value="m.value">
-                      {{ m.value ? m.label : 'Default' }}
-                    </option>
-                  </select>
-                  <select
-                    v-model="spawnForm.claude_effort"
-                    class="ae-select spawn-effort-select"
-                    aria-label="Claude reasoning effort"
-                  >
-                    <option v-for="e in CLAUDE_EFFORT_OPTIONS" :key="e.value" :value="e.value">
-                      {{ e.value ? e.label : 'Effort' }}
-                    </option>
-                  </select>
-                </div>
-                <div class="spawn-model-row">
-                  <span class="spawn-model-tag spawn-model-tag--indigo">AGY</span>
-                  <select
-                    v-model="spawnForm.agy_model"
-                    class="ae-select spawn-model-select"
-                    aria-label="AGY model version"
-                  >
-                    <option v-for="m in AGY_MODEL_OPTIONS" :key="m.value" :value="m.value">
-                      {{ m.value ? m.label : 'Default' }}
-                    </option>
-                  </select>
-                  <select
-                    v-model="spawnForm.agy_effort"
-                    class="ae-select spawn-effort-select"
-                    aria-label="AGY reasoning effort"
-                  >
-                    <option v-for="e in AGY_EFFORT_OPTIONS" :key="e.value" :value="e.value">
-                      {{ e.value ? e.label : 'Effort' }}
-                    </option>
-                  </select>
                 </div>
               </div>
 
@@ -16866,6 +17054,114 @@ async function quickApproveSessionReview(approvalId: string) {
               @click="submitSecurityChange"
             >
               {{ convertingSecurity ? 'Applying…' : 'Apply' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Switch model version & reasoning effort for an active ACP or tmux session -->
+    <Teleport to="body">
+      <div v-if="showModelModal" class="ae-scrim" @click.self="showModelModal = false">
+        <div class="ae-modal sec-modal model-modal" role="dialog" aria-modal="true" aria-label="Session model">
+          <div class="spawn-head">
+            <h2 class="spawn-head__title">
+              Model · {{ modelTargetSession?.label }}
+            </h2>
+            <button
+              type="button"
+              class="spawn-head__close"
+              aria-label="Close"
+              @click="showModelModal = false"
+            >
+              <svg viewBox="0 0 14 14" width="13" height="13" fill="none" aria-hidden="true">
+                <path d="M3.6 3.6l6.8 6.8M10.4 3.6l-6.8 6.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="model-modal__fields">
+            <div class="ae-field">
+              <label class="ae-label">Model Version</label>
+              <select
+                v-model="modelDraftChoice"
+                class="ae-select"
+                aria-label="Session model version"
+              >
+                <option v-for="m in modelModalOptions" :key="m.value" :value="m.value">
+                  {{ m.label }}
+                </option>
+              </select>
+            </div>
+
+            <div v-if="modelDraftChoice === CUSTOM_MODEL_VALUE" class="ae-field">
+              <label class="ae-label">Custom Model ID</label>
+              <input
+                v-model="modelDraftCustom"
+                type="text"
+                class="ae-input mono"
+                :placeholder="
+                  modelModalRuntime === 'claude'
+                    ? 'e.g. claude-opus-4-6'
+                    : modelModalRuntime === 'agy'
+                      ? 'e.g. gemini-4-neon-xhigh'
+                      : 'e.g. gpt-5.4'
+                "
+                aria-label="Custom session model ID"
+              />
+            </div>
+
+            <div class="ae-field">
+              <label class="ae-label">Reasoning Effort</label>
+              <select
+                v-model="modelDraftEffort"
+                class="ae-select"
+                aria-label="Session reasoning effort"
+              >
+                <option v-for="e in modelModalEffortOptions" :key="e.value" :value="e.value">
+                  {{ e.label }}
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <p class="sec-caveat">
+            <template v-if="modelModalTargetTransport === 'acp'">
+              {{
+                modelModalRuntime === 'agy'
+                  ? 'Switches live on the running ACP session without interrupting background subagents (clearing back to Default applies on the next turn).'
+                  : 'Applies on this session’s next turn — conversation history is preserved.'
+              }}
+            </template>
+            <template v-else>
+              Save updates this session for future restarts, or choose Save &amp; Restart to relaunch the tmux session immediately with the new model while resuming your conversation.
+            </template>
+          </p>
+
+          <div class="sec-modal__actions">
+            <button type="button" class="ae-btn" @click="showModelModal = false">Cancel</button>
+            <button
+              v-if="modelModalTargetTransport === 'tmux'"
+              type="button"
+              class="ae-btn"
+              :disabled="!modelModalCanSubmit"
+              @click="submitModelChange(false)"
+            >
+              {{ savingModel ? 'Saving…' : 'Save' }}
+            </button>
+            <button
+              type="button"
+              class="ae-btn ae-btn--primary"
+              :disabled="!modelModalCanSubmit"
+              @click="submitModelChange(modelModalTargetTransport === 'tmux')"
+            >
+              {{
+                savingModel
+                  ? 'Applying…'
+                  : modelModalTargetTransport === 'tmux'
+                    ? 'Save & Restart'
+                    : 'Apply'
+              }}
             </button>
           </div>
         </div>
@@ -20234,6 +20530,72 @@ async function quickApproveSessionReview(approvalId: string) {
   font-size: 10px;
 }
 
+.spawn-model-single-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.spawn-model-custom-input {
+  margin-top: 6px;
+  height: 30px;
+  font-size: 12px;
+}
+
+.model-modal__fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.t3-model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-sunken);
+  color: var(--ae-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.t3-model-pill:hover {
+  border-color: var(--ae-border-strong);
+  color: var(--ae-text-primary);
+  background: var(--ae-bg-elevated);
+}
+
+.t3-model-pill__rt {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.t3-model-pill__sep {
+  flex-shrink: 0;
+  opacity: 0.45;
+}
+
+.t3-model-pill__val {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.t3-model-pill__chev {
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+
 .t3-dock-meta {
   font-size: 11px;
   color: var(--ae-text-muted);
@@ -22149,6 +22511,15 @@ async function quickApproveSessionReview(approvalId: string) {
 
   .t3-hotkey-pill {
     display: none !important;
+  }
+
+  .t3-model-pill {
+    max-width: 148px;
+  }
+
+  .t3-model-pill__rt,
+  .t3-model-pill__sep {
+    display: none;
   }
 
   .t3-dock-meta {

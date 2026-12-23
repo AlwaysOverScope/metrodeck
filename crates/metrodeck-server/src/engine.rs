@@ -1079,8 +1079,14 @@ pub async fn spawn_agent(
         shared_worktree_agent_id: resolved_shared_agent_id,
         execution_target: req.execution_target,
         execution_distro: req.execution_distro.clone(),
-        model: req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-        effort: req.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        model: match req.model.as_deref() {
+            Some(raw) => crate::routes::api::validate_agent_model_or_effort("model", raw)?,
+            None => None,
+        },
+        effort: match req.effort.as_deref() {
+            Some(raw) => crate::routes::api::validate_agent_model_or_effort("effort", raw)?,
+            None => None,
+        },
         yolo: req.yolo,
         permission_mode: req
             .permission_mode
