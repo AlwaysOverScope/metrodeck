@@ -1255,10 +1255,42 @@ pub struct UpdateAgentBody {
     /// Optional updated list of explicitly attached MCP integration IDs for this session.
     #[serde(default)]
     pub mcp_ids: Option<Vec<String>>,
+    /// Optional explicit model/version (`""` clears back to the runtime's default model).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional reasoning effort (`""` clears back to the runtime's default effort).
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// When `true` on a tmux session whose model/effort changed, kill and relaunch the tmux
+    /// session immediately so the new `--model`/`--effort` flags take effect (preserving history).
+    #[serde(default)]
+    pub restart_tmux: Option<bool>,
 }
 
 /// Permission modes accepted by `PATCH /api/v1/agents/{id}` and honoured by the ACP spawner.
 const AGENT_PERMISSION_MODES: [&str; 4] = ["default", "auto", "plan", "yolo"];
+
+pub(crate) fn validate_agent_model_or_effort(field: &str, raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128 {
+        return Err(format!("{field} must be 128 characters or fewer"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{field} cannot start with '-'"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/' | '@'))
+    {
+        return Err(format!(
+            "{field} contains invalid characters (allowed: letters, digits, . _ - : / @)"
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
 
 /// `PATCH /api/v1/agents/{id}` — Rename or update an agent session's display metadata,
 /// security profile, and attached MCP servers without changing its unique `entity_id`.
@@ -1295,6 +1327,8 @@ pub async fn update_agent(
                         "agent_id": id,
                         "name": updated_spec.name,
                         "permission_mode": updated_spec.permission_mode,
+                        "model": updated_spec.model,
+                        "effort": updated_spec.effort,
                         "agent": updated_spec,
                         "federated": true,
                     }),
@@ -1387,18 +1421,87 @@ pub async fn update_agent(
         mcp_ids_changed = true;
     }
 
+    let mut model_changed = false;
+    let mut effort_changed = false;
+    if body.model.is_some() || body.effort.is_some() {
+        if let Some(raw_model) = body.model.as_deref() {
+            let next_model = validate_agent_model_or_effort("model", raw_model)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+            if spec.model != next_model {
+                spec.model = next_model;
+                model_changed = true;
+            }
+        }
+        if let Some(raw_effort) = body.effort.as_deref() {
+            let next_effort = validate_agent_model_or_effort("effort", raw_effort)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+            if spec.effort != next_effort {
+                spec.effort = next_effort;
+                effort_changed = true;
+            }
+        }
+        if model_changed || effort_changed {
+            spec.updated_at = chrono::Utc::now();
+            state
+                .store
+                .upsert_agent_session(spec.clone())
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            crate::storage_sync::mark_storage_dirty("agent_model");
+            let ev = state
+                .store
+                .append_event(
+                    "agent.updated",
+                    Some(id.clone()),
+                    spec.project_id.clone(),
+                    json!({
+                        "agent_id": id,
+                        "name": spec.name,
+                        "model": spec.model,
+                        "effort": spec.effort,
+                        "agent": spec,
+                    }),
+                )
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            seq = ev.seq;
+        }
+    }
+
     // ACP children bake their permission flags and MCP server list at spawn time, so drop the live
     // child; `ensure_session` re-reads the stored spec (and resumes `conversation_id`) on next turn.
+    // For model/effort changes on StandardAcp (AGY), try live `session/set_model` first so running
+    // subagents stay intact; otherwise close the ACP child so the next turn respawns with new flags.
     let is_acp = spec.transport == metrodeck_protocol::AgentTransport::Acp;
-    if (permission_mode_changed || mcp_ids_changed) && is_acp {
+    let model_or_effort_changed = model_changed || effort_changed;
+    let mut model_applied_live_acp = false;
+    if is_acp && model_or_effort_changed && !permission_mode_changed && !mcp_ids_changed {
+        if spec.runtime == metrodeck_protocol::AgentRuntime::Agy && spec.model.is_some() {
+            model_applied_live_acp = matches!(
+                state.acp.set_session_model(&id, spec.model.as_deref()).await,
+                Ok(true)
+            );
+        }
+        if !model_applied_live_acp {
+            state.acp.close_session(&id).await;
+        }
+    } else if (permission_mode_changed || mcp_ids_changed) && is_acp {
         state.acp.close_session(&id).await;
     }
+
+    let tmux_restarted = if !is_acp && model_or_effort_changed && body.restart_tmux.unwrap_or(false)
+    {
+        crate::tmux::relaunch_tmux_session_for_updated_spec(&state, &id).await
+    } else {
+        false
+    };
 
     Ok(Json(json!({
         "ok": true,
         "agent": spec,
         // `false` means the session keeps its launch-time flags until it is restarted.
         "permission_mode_applies_now": !permission_mode_changed || is_acp,
+        "model_applies_now": !model_or_effort_changed || is_acp || tmux_restarted,
+        "model_applied_live": model_applied_live_acp,
+        "tmux_restarted": tmux_restarted,
         "seq": seq,
     })))
 }
@@ -5054,5 +5157,105 @@ mod security_tests {
         crate::peer_federation::forget_remote_session_route(&remote_agent_id);
         peer_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn update_agent_model_and_effort_validates_persists_and_clears() {
+        let store = metrodeck_store::Store::open_in_memory().expect("store");
+        let state = AppState::new(crate::state::AppConfig::default(), store);
+        let now = chrono::Utc::now();
+        let aid = format!("agt-model-{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: aid.clone(),
+                name: "Model Test".into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Acp,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some(aid.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: Default::default(),
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: Some("auto".into()),
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        // 1. Flag injection / whitespace is rejected with 400.
+        let bad = update_agent(
+            State(state.clone()),
+            Path(aid.clone()),
+            Json(UpdateAgentBody {
+                name: None,
+                permission_mode: None,
+                mcp_ids: None,
+                model: Some("--dangerously-skip-permissions".into()),
+                effort: None,
+                restart_tmux: None,
+            }),
+        )
+        .await;
+        assert!(bad.is_err());
+
+        // 2. Setting explicit model + effort persists cleanly and applies now for ACP.
+        let Json(res) = update_agent(
+            State(state.clone()),
+            Path(aid.clone()),
+            Json(UpdateAgentBody {
+                name: None,
+                permission_mode: None,
+                mcp_ids: None,
+                model: Some("claude-opus-4-6".into()),
+                effort: Some("high".into()),
+                restart_tmux: None,
+            }),
+        )
+        .await
+        .expect("update_agent should succeed");
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["model_applies_now"], json!(true));
+        assert_eq!(res["agent"]["model"], json!("claude-opus-4-6"));
+        assert_eq!(res["agent"]["effort"], json!("high"));
+
+        let stored = state.store.get_agent_session(&aid).unwrap();
+        assert_eq!(stored.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(stored.effort.as_deref(), Some("high"));
+
+        // 3. Empty string clears back to None (runtime default).
+        let Json(cleared) = update_agent(
+            State(state.clone()),
+            Path(aid.clone()),
+            Json(UpdateAgentBody {
+                name: None,
+                permission_mode: None,
+                mcp_ids: None,
+                model: Some("".into()),
+                effort: Some("".into()),
+                restart_tmux: None,
+            }),
+        )
+        .await
+        .expect("clear should succeed");
+        assert!(cleared["agent"]["model"].is_null());
+        assert!(cleared["agent"]["effort"].is_null());
     }
 }

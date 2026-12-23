@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Features
+
+- **work, acp, tmux, models**: Added top-level Model & Reasoning Effort selection when creating new Claude, AGY (including Gemini Helium), or Codex sessions — plus live model/effort switching on active ACP and tmux sessions directly from the chat composer pill and session `⋯` menu:
+  - Extended `PATCH /api/v1/agents/{id}` with validated `model`, `effort`, and `restart_tmux` fields (with multi-client SSE `agent.updated` sync and peer federation proxying).
+  - Added live `AcpManager::set_session_model` (`session/set_model`) for StandardAcp (AGY) so model switches apply in-place without disrupting running subagents, while Claude/Codex ACP sessions respawn on the next turn preserving conversation history and tmux sessions offer one-click **Save & Restart** (relaunching with updated `--model`/`--effort` and resuming the conversation).
+  - Wired `--model` and `-c model_reasoning_effort=...` support for Codex across both ACP (`codex app-server`) and tmux launchers, plus Custom Model ID input for any runtime.
+
 ## [v0.3.20] - 2026-12-23
 
 ### Improvements
