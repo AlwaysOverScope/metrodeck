@@ -3944,7 +3944,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
 .sf-stage-body {
   flex: 1 1 auto;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
   display: flex;
   flex-direction: column;
 }
@@ -3952,6 +3952,7 @@ function openEmptyStageContextMenu(ev: MouseEvent) {
 .sf-canvas-wrap {
   flex: 1 1 auto;
   min-height: 0;
+  overflow: clip;
   display: flex;
 }
 

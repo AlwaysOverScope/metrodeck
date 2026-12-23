@@ -441,10 +441,9 @@ jobs:
             target: aarch64-unknown-linux-gnu
             suffix: linux-aarch64
             ext: ""
-          - os: macos-15
-            target: aarch64-apple-darwin
-            suffix: darwin-aarch64
-            ext: ""
+          # darwin-aarch64 Core binaries are built on the single macOS release runner in
+          # `build-ui-desktop` (reusing the sidecar's Cargo build) to avoid 3-way macOS runner
+          # queue contention and 15-minute GitHub Actions macOS queue cancellations.
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             suffix: windows-x86_64
@@ -499,10 +498,9 @@ jobs:
             target: aarch64-unknown-linux-gnu
             suffix: linux-aarch64
             ext: ""
-          - os: macos-15
-            target: aarch64-apple-darwin
-            suffix: darwin-aarch64
-            ext: ""
+          # darwin-aarch64 Tools bundle is built on the single macOS release runner in
+          # `build-ui-desktop` (reusing the workspace Cargo build) to avoid 3-way macOS runner
+          # queue contention and 15-minute GitHub Actions macOS queue cancellations.
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             suffix: windows-x86_64
@@ -956,6 +954,50 @@ jobs:
           name: ui-desktop-${{ matrix.suffix }}
           path: dist-ui-desktop/*
           if-no-files-found: warn
+
+      # Package & upload macOS Core and Tools release artifacts from this same macOS runner
+      # (reusing target/<triple>/release built for the desktop sidecar) so releases only need
+      # 1 macOS runner instead of 3 competing for GitHub's macOS pool.
+      - name: Build & package macOS Core release binaries
+        if: runner.os == 'macOS' && needs.changes.outputs.deploy == 'true' && needs.changes.outputs.core == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${{ matrix.triple }}" -p metrodeck-server -p metrodeck-cli
+          mkdir -p dist-core
+          for bin in metrodeck-daemon metrodeck; do
+            SRC="target/${{ matrix.triple }}/release/${bin}"
+            OUT="dist-core/${bin}-${{ matrix.suffix }}"
+            cp "$SRC" "$OUT"
+            chmod +x "$OUT"
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'macOS' && needs.changes.outputs.deploy == 'true' && needs.changes.outputs.core == 'true'
+        with:
+          name: core-${{ matrix.suffix }}
+          path: dist-core/*
+
+      - name: Build & package macOS Tools release bundle
+        if: runner.os == 'macOS' && needs.changes.outputs.deploy == 'true' && needs.changes.outputs.tools == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --target "${{ matrix.triple }}" -p mdt-cli -p mdt-invoice -p mdt-stt -p mdt-ups-collector
+          STAGE="stage-tools/metrodeck-tools-${{ matrix.suffix }}"
+          mkdir -p "${STAGE}" dist-tools
+          for bin in mdt mdt-invoice mdt-stt mdt-ups-collector; do
+            cp "target/${{ matrix.triple }}/release/${bin}" "${STAGE}/${bin}"
+            chmod +x "${STAGE}/${bin}"
+          done
+          cp -r custom-tools "${STAGE}/custom-tools"
+          tar -czf "dist-tools/metrodeck-tools-${{ matrix.suffix }}.tar.gz" -C stage-tools "metrodeck-tools-${{ matrix.suffix }}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'macOS' && needs.changes.outputs.deploy == 'true' && needs.changes.outputs.tools == 'true'
+        with:
+          name: tools-${{ matrix.suffix }}
+          path: dist-tools/*
 
   build-ui-android:
     name: Build UI Android (arm64-v8a APK)

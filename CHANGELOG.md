@@ -18,6 +18,7 @@
   - Added `AcpManager::has_active_turn` (`acp.rs`) and guarded `AcpManager::cancel_turn` against emitting stray `session/cancel` / `interrupt` frames when an ACP session is in `WaitingOnSubagents` with no active parent turn or pending permission, skipping the 300ms post-interrupt delay in `engine.rs` when `cancel_turn` is a no-op.
   - Treated clean JSON-RPC cancellation errors (`-32800` / `"Request cancelled"` / `"cancelled"`) as a graceful `cancelled` turn instead of recycling/killing the live ACP child process (`recycle_failed_handle`).
 - **ui, work, overflow**: Fixed horizontal overflow without ellipsis in Work's sessions list (`.rail-scroll`, `.rail-section`, `.ws-vm-folder`, `.session-list`, `.session-row`, `.session-row__preview`, `.session-row__name`, `.session-row__state`) and the bottom working status indicator (`.t3-working-row`, `.t3-working-activity`, `.t3-working-activity__label`, `.t3-bg-badge`, `.t3-interrupt-link`) in `WorkView.vue` (#286).
+- **ui, canvas, ci**: Changed `.board-stage` (`AeCanvasBoard.vue`) and `.sf-stage-body`/`.sf-canvas-wrap` (`SpecFlowView.vue`) from `overflow: hidden` to `overflow: clip` so browser `scrollIntoView` can never programmatically scroll the infinite canvas stage off-screen or desync connector/node pointer hit-testing; consolidated macOS `darwin-aarch64` Core + Tools + Desktop release builds onto a single `macos-15` runner to eliminate 3-way macOS runner queue cancellations.
 
 ## [v0.3.19] - 2026-12-22
 

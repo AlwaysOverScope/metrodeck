@@ -6736,7 +6736,7 @@ const uid = Math.random().toString(36).slice(2, 7);
   flex: 1;
   width: 100%;
   height: 100%;
-  overflow: hidden;
+  overflow: clip;
   user-select: none;
   touch-action: none;
   outline: none;
