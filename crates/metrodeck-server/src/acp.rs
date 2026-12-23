@@ -418,6 +418,23 @@ fn is_acp_stale_session_error(err: &str) -> bool {
         || lower.contains("invalid session")
 }
 
+/// Whether an ACP `session/prompt` error indicates the agent gracefully acknowledged an operator
+/// cancellation (e.g. JSON-RPC `-32800` / "Request cancelled"), as opposed to the 10s hang
+/// watchdog (`"ACP turn cancelled by operator"`) or a real transport/process failure.
+fn is_acp_graceful_cancel_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("acp turn cancelled by operator")
+        || lower.contains("timed out")
+        || lower.contains("exited")
+    {
+        return false;
+    }
+    lower.contains("-32800")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("interrupted")
+}
+
 /// Cap on retained messages per agent, so a long-lived session cannot grow without bound.
 const RETAINED_MESSAGE_LIMIT: usize = 400;
 
@@ -501,6 +518,29 @@ impl AcpManager {
             return false;
         };
         handle.live.lock().await.pending_permission.is_some()
+    }
+
+    /// Whether this ACP agent currently has an in-flight parent turn (`session/prompt`,
+    /// Claude `turn_waiter`, or Codex `active_turn_id`/`turn_waiter`).
+    ///
+    /// Distinct from `spec.status.is_busy()`, which is also true during `WaitingOnSubagents`
+    /// after the parent turn has already returned and only background subagents remain active.
+    pub async fn has_active_turn(&self, agent_id: &str) -> bool {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        let Some(handle) = handle else {
+            return false;
+        };
+        if handle.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        match handle.protocol {
+            AcpProtocolKind::StandardAcp => handle.active_turn_rpc_id().await.is_some(),
+            AcpProtocolKind::ClaudeStreamJson => handle.turn_waiter.lock().await.is_some(),
+            AcpProtocolKind::CodexAppServer => {
+                handle.turn_waiter.lock().await.is_some()
+                    || handle.live.lock().await.active_turn_id.is_some()
+            }
+        }
     }
 
     /// OS pid of the live ACP child, for walking the background work it has spawned.
@@ -1078,6 +1118,17 @@ impl AcpManager {
                             .and_then(|v| v.as_str())
                             .unwrap_or("end_turn")
                             .to_string()
+                    })
+                    .or_else(|e| {
+                        // A clean JSON-RPC cancellation response from the child (e.g. -32800 /
+                        // "Request cancelled") means the child is healthy and cancelled the turn
+                        // cleanly — treat it as a normal `cancelled` stop reason so we do NOT
+                        // kill/recycle the child process and terminate its running subagents.
+                        if is_acp_graceful_cancel_error(&e) {
+                            Ok("cancelled".to_string())
+                        } else {
+                            Err(e)
+                        }
                     });
                 if let Err(ref e) = res {
                     if e.contains("timed out") {
@@ -1522,23 +1573,30 @@ impl AcpManager {
             let mut live = handle.live.lock().await;
             (live.pending_permission.take(), live.active_turn_id.clone())
         };
+        let had_pending_permission = pending.is_some();
         if let Some(p) = pending {
             deny_pending_permission(&handle, p, "Interrupted by operator").await;
             emit_permission_cleared(state, agent_id, "interrupted").await;
         }
 
         let sid = handle.session_id.read().await.clone();
+        let mut cancelled_turn = false;
         match handle.protocol {
             AcpProtocolKind::StandardAcp => {
-                if !sid.is_empty() {
-                    handle
-                        .send_notification("session/cancel", json!({ "sessionId": sid }))
-                        .await?;
-                }
-                // `session/cancel` is a notification: an agent that ignores it would otherwise
-                // hold the turn open for the full 1800s prompt timeout. Give it a grace window,
-                // then force the outstanding `session/prompt` to unwind.
+                // Only send `session/cancel` when a parent `session/prompt` turn is actually in
+                // flight. Sending a stray `session/cancel` while idle in `WaitingOnSubagents`
+                // cancels the agent's running background subagents even though no parent turn is
+                // active.
                 if let Some(cancelled_rpc_id) = handle.active_turn_rpc_id().await {
+                    cancelled_turn = true;
+                    if !sid.is_empty() {
+                        handle
+                            .send_notification("session/cancel", json!({ "sessionId": sid }))
+                            .await?;
+                    }
+                    // `session/cancel` is a notification: an agent that ignores it would otherwise
+                    // hold the turn open for the full 1800s prompt timeout. Give it a grace window,
+                    // then force the outstanding `session/prompt` to unwind.
                     let watchdog = Arc::clone(&handle);
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1558,15 +1616,18 @@ impl AcpManager {
                 }
             }
             AcpProtocolKind::ClaudeStreamJson => {
-                let req_id = format!("int-{}", Utc::now().timestamp_millis());
-                let _ = handle
-                    .write_json_line(&json!({
-                        "type": "control_request",
-                        "request_id": req_id,
-                        "request": { "subtype": "interrupt" }
-                    }))
-                    .await;
+                // Only send an interrupt control_request when a parent turn is actually in flight;
+                // sending it while idle in `WaitingOnSubagents` cancels running subagents.
                 if let Some(tx) = handle.turn_waiter.lock().await.take() {
+                    cancelled_turn = true;
+                    let req_id = format!("int-{}", Utc::now().timestamp_millis());
+                    let _ = handle
+                        .write_json_line(&json!({
+                            "type": "control_request",
+                            "request_id": req_id,
+                            "request": { "subtype": "interrupt" }
+                        }))
+                        .await;
                     // The child still emits a trailing `result` for the turn we just resolved
                     // locally; mark it so it can never complete a *newer* turn instead.
                     handle
@@ -1578,30 +1639,38 @@ impl AcpManager {
                 }
             }
             AcpProtocolKind::CodexAppServer => {
-                if !sid.is_empty() {
-                    if let Some(tid) = active_turn_id {
-                        let _ = handle
-                            .call_rpc(
-                                "turn/interrupt",
-                                json!({ "threadId": sid, "turnId": tid }),
-                                Duration::from_secs(5),
-                            )
-                            .await;
+                let waiter = handle.turn_waiter.lock().await.take();
+                if active_turn_id.is_some() || waiter.is_some() {
+                    cancelled_turn = true;
+                    if !sid.is_empty() {
+                        if let Some(tid) = active_turn_id {
+                            let _ = handle
+                                .call_rpc(
+                                    "turn/interrupt",
+                                    json!({ "threadId": sid, "turnId": tid }),
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                        }
                     }
-                }
-                if let Some(tx) = handle.turn_waiter.lock().await.take() {
-                    handle
-                        .stale_turn_results
-                        .lock()
-                        .await
-                        .push(Instant::now() + STALE_TURN_CREDIT_TTL);
-                    let _ = tx.send(Ok((String::new(), "cancelled".into())));
+                    if let Some(tx) = waiter {
+                        handle
+                            .stale_turn_results
+                            .lock()
+                            .await
+                            .push(Instant::now() + STALE_TURN_CREDIT_TTL);
+                        let _ = tx.send(Ok((String::new(), "cancelled".into())));
+                    }
                 }
             }
         }
 
-        handle.live.lock().await.status = Some(EntityStatus::Idle);
-        Ok(true)
+        if cancelled_turn || had_pending_permission {
+            handle.live.lock().await.status = Some(EntityStatus::Idle);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Terminate and evict a specific handle whose turn timed out or failed, so a deadlocked or
@@ -2251,11 +2320,16 @@ async fn resolve_jsonrpc_response(handle: &Arc<AcpSessionHandle>, msg: &Value) -
         let tx = handle.pending_rpcs.lock().await.remove(&id_num);
         if let Some(tx) = tx {
             if let Some(err_obj) = msg.get("error") {
-                let emsg = err_obj
+                let code = err_obj.get("code").and_then(|v| v.as_i64());
+                let raw_msg = err_obj
                     .get("message")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("unknown JSON-RPC error")
-                    .to_string();
+                    .unwrap_or("unknown JSON-RPC error");
+                let emsg = if code == Some(-32800) && !raw_msg.contains("-32800") {
+                    format!("{raw_msg} (-32800)")
+                } else {
+                    raw_msg.to_string()
+                };
                 let _ = tx.send(Err(emsg));
             } else {
                 let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
@@ -6898,6 +6972,146 @@ send({"type": "result", "subtype": "success", "is_error": False, "result": "Here
             "step-1 tool_use message must NOT have final answer copied into it; got {:?}",
             tool_msg.text
         );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_turn_skips_stray_cancel_when_idle_and_keeps_child_alive_on_graceful_cancel() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-cancel-subagents-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let cancel_log = tmp_dir.join("cancels.log");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-agy-cancel",
+            &format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+
+cancel_log = {cancel_log:?}
+pending_prompt_id = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-cancel-1"}}}})
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0].get("text", "")
+        if "hold" in prompt_text:
+            pending_prompt_id = rid
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-cancel-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Working..."}}}}}}}})
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-cancel-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Done: " + prompt_text}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+    elif m == "session/cancel":
+        with open(cancel_log, "a") as f:
+            f.write("cancel\n")
+        if pending_prompt_id is not None:
+            send({{"jsonrpc": "2.0", "id": pending_prompt_id, "error": {{"code": -32800, "message": "Request cancelled"}}}})
+            pending_prompt_id = None
+"#,
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        let agent_id = "agt_acp_cancel_preserve";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+
+        // 1. Complete a normal turn -> parent is now idle (e.g. WaitingOnSubagents).
+        let (reply1, stop1) = state
+            .acp
+            .run_prompt(&state, agent_id, "spawn subagents")
+            .await
+            .expect("turn 1");
+        assert_eq!(stop1, "end_turn");
+        assert!(reply1.contains("Done: spawn subagents"));
+        assert!(
+            !state.acp.has_active_turn(agent_id).await,
+            "idle parent must report has_active_turn == false"
+        );
+        let pid_before = state.acp.child_pid(agent_id).await.expect("live child pid");
+
+        // Calling cancel_turn while idle must be a no-op and emit ZERO `session/cancel` frames.
+        let cancelled_idle = state
+            .acp
+            .cancel_turn(&state, agent_id)
+            .await
+            .expect("idle cancel");
+        assert!(!cancelled_idle, "idle cancel_turn must return Ok(false)");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !cancel_log.exists(),
+            "idle cancel_turn must NOT send stray session/cancel that kills subagents"
+        );
+        assert_eq!(state.acp.child_pid(agent_id).await, Some(pid_before));
+
+        // 2. Start a held turn, then cancel it cleanly via JSON-RPC -32800 -> child must stay alive!
+        let state_bg = state.clone();
+        let held_task = tokio::spawn(async move {
+            state_bg.acp.run_prompt(&state_bg, agent_id, "hold turn").await
+        });
+        for _ in 0..60 {
+            if state.acp.has_active_turn(agent_id).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.acp.has_active_turn(agent_id).await);
+
+        let cancelled_live = state
+            .acp
+            .cancel_turn(&state, agent_id)
+            .await
+            .expect("live cancel");
+        assert!(cancelled_live, "active cancel_turn must return Ok(true)");
+
+        let (_, stop_cancelled) = held_task
+            .await
+            .expect("join held_task")
+            .expect("graceful -32800 cancel must resolve as Ok(cancelled), not fatal Err");
+        assert_eq!(stop_cancelled, "cancelled");
+        assert_eq!(
+            state.acp.child_pid(agent_id).await,
+            Some(pid_before),
+            "graceful cancel must NOT kill/recycle the ACP child process or its subagents"
+        );
+
+        // 3. Subsequent turn succeeds on the exact same ACP child PID.
+        let (reply2, stop2) = state
+            .acp
+            .run_prompt(&state, agent_id, "follow up")
+            .await
+            .expect("turn 2 after cancel");
+        assert_eq!(stop2, "end_turn");
+        assert!(reply2.contains("Done: follow up"));
+        assert_eq!(state.acp.child_pid(agent_id).await, Some(pid_before));
 
         state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);

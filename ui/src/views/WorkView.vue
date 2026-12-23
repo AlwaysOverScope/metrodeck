@@ -17744,7 +17744,9 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .rail-scroll {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px 6px;
   display: flex;
   flex-direction: column;
@@ -17755,6 +17757,7 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .rail-section__head {
@@ -17862,6 +17865,8 @@ async function quickApproveSessionReview(approvalId: string) {
 .ws-vm-folder {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ws-vm-folder__row {
@@ -17873,6 +17878,10 @@ async function quickApproveSessionReview(approvalId: string) {
   border-radius: 6px;
   cursor: pointer;
   user-select: none;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
   color: var(--ae-text-secondary);
   transition: background var(--ae-duration-instant) var(--ae-ease-standard),
     color var(--ae-duration-instant) var(--ae-ease-standard);
@@ -18299,6 +18308,8 @@ async function quickApproveSessionReview(approvalId: string) {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /*
@@ -18338,6 +18349,10 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
   text-align: left;
   border: 1px solid transparent;
   background: transparent;
@@ -18358,12 +18373,16 @@ async function quickApproveSessionReview(approvalId: string) {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .session-row__preview {
   padding-left: 15px;
   height: 15px;
   min-height: 15px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 3px;
@@ -18510,7 +18529,8 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .session-row__name {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 500;
   overflow: hidden;
@@ -18520,6 +18540,8 @@ async function quickApproveSessionReview(approvalId: string) {
 
 .session-row__rt,
 .session-row__state {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: 10px;
   color: var(--ae-text-muted);
 }
@@ -19522,26 +19544,41 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-working-row {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 8px;
   padding: 2px 13px;
   font-size: 12px;
   color: var(--ae-text-muted);
+  width: 100%;
   max-width: 100%;
   min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.t3-working-row > span:not(.sdot):not(.t3-working-activity) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .t3-working-activity {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: 0 1 auto;
   min-width: 0;
-  max-width: min(620px, 70vw);
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .t3-working-activity__label {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -19551,6 +19588,7 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-working-activity__detail {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -19588,6 +19626,11 @@ async function quickApproveSessionReview(approvalId: string) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   margin-left: 2px;
   padding: 1px 7px;
   border-radius: 999px;
@@ -19606,6 +19649,7 @@ async function quickApproveSessionReview(approvalId: string) {
 .t3-working-dots {
   display: inline-flex;
   align-items: flex-end;
+  flex-shrink: 0;
   gap: 2px;
   margin-left: 2px;
 }
@@ -19635,6 +19679,8 @@ async function quickApproveSessionReview(approvalId: string) {
 }
 
 .t3-interrupt-link {
+  flex-shrink: 0;
+  white-space: nowrap;
   border: none;
   background: transparent;
   color: var(--ae-text-muted);
