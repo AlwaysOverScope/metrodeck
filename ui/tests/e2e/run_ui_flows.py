@@ -2818,6 +2818,9 @@ def test_31_canvas_connector_arrow_directions(page: Page, h: FlowHarness) -> Non
 
     # 7. Drag the selected connector's end handle to Shape's top hotspot -> lands on 'top'
     page.wait_for_timeout(140)  # let context menu transition finish before dragging endpoint handle
+    assert stage.evaluate("el => [el.scrollLeft, el.scrollTop]") == [0, 0], (
+        "Canvas stage must never scroll programmatically (overflow: clip)"
+    )
     end_handle = stage.locator(".connector-endpoint-handle--end").first
     expect(end_handle).to_be_visible(timeout=5_000)
     eh_box = end_handle.bounding_box()
