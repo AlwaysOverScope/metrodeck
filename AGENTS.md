@@ -24,3 +24,10 @@ Because MetroDeck agents run *inside* a live daemon (`:8420`), follow these rule
   cd ui && bash scripts/android-build.sh
   ```
 - **Design & UX Standards**: Zero emojis in UI; follow Obsidian Glass (dark) / Porcelain Crisp (light) design tokens with crisp monoline SVGs.
+
+## Public Repo: No Real Infrastructure Identifiers
+This repository is public. Never put real hostnames, tailnet names, LAN or Tailscale IPs, usernames, machine names, client/project names, session ids, or account ids in code, tests, comments, commit messages, or PR descriptions — even when reproducing a live bug. Translate them to the shared placeholders:
+- Lab server: `labhost`, `labhost.tailabc123.ts.net`
+- Tailscale IPs: `100.86.10.x` · LAN IPs: `192.168.77.x`
+- Home directory / username: `devuser` · Desktop machine: `desktop` · Client/project: `acme`
+- Google subject: `100000000000000000042` · Emails: `@example.com`
