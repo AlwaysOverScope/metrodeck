@@ -3,16 +3,16 @@ import assert from 'node:assert/strict';
 import { splitAutolinkUrl } from '../src/utils/markdownLink.ts';
 
 test('splitAutolinkUrl strips trailing markdown bold/italic/strikethrough delimiters', () => {
-  assert.deepEqual(splitAutolinkUrl('http://192.168.50.95:8477**'), {
-    url: 'http://192.168.50.95:8477',
+  assert.deepEqual(splitAutolinkUrl('http://192.168.77.95:8477**'), {
+    url: 'http://192.168.77.95:8477',
     trailing: '**',
   });
-  assert.deepEqual(splitAutolinkUrl('http://192.168.50.95:8477.**'), {
-    url: 'http://192.168.50.95:8477',
+  assert.deepEqual(splitAutolinkUrl('http://192.168.77.95:8477.**'), {
+    url: 'http://192.168.77.95:8477',
     trailing: '.**',
   });
-  assert.deepEqual(splitAutolinkUrl('http://192.168.50.95:8477**).'), {
-    url: 'http://192.168.50.95:8477',
+  assert.deepEqual(splitAutolinkUrl('http://192.168.77.95:8477**).'), {
+    url: 'http://192.168.77.95:8477',
     trailing: '**).',
   });
   assert.deepEqual(splitAutolinkUrl('https://example.com/app*'), {
@@ -45,16 +45,16 @@ test('splitAutolinkUrl preserves valid internal underscores, query params, and b
     }
   );
   assert.deepEqual(
-    splitAutolinkUrl('http://192.168.50.95:8477/api?a=1&amp;b=2**'),
+    splitAutolinkUrl('http://192.168.77.95:8477/api?a=1&amp;b=2**'),
     {
-      url: 'http://192.168.50.95:8477/api?a=1&amp;b=2',
+      url: 'http://192.168.77.95:8477/api?a=1&amp;b=2',
       trailing: '**',
     }
   );
   assert.deepEqual(
-    splitAutolinkUrl('http://192.168.50.95:8477&#39;'),
+    splitAutolinkUrl('http://192.168.77.95:8477&#39;'),
     {
-      url: 'http://192.168.50.95:8477',
+      url: 'http://192.168.77.95:8477',
       trailing: '&#39;',
     }
   );

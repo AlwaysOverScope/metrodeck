@@ -21,7 +21,7 @@ function makeInfra(id: string, name: string): ManagedInfraSpec {
     id,
     name,
     mode: 'host_node',
-    endpoint: 'http://100.70.189.55:8420',
+    endpoint: 'http://100.86.10.5:8420',
     endpoints: [],
     connectivity: 'tailscale',
     auth_mode: 'oidc',
@@ -128,28 +128,28 @@ describe('resourceUtilization helpers', () => {
     );
   });
 
-  it('collapses 192.168.50.95 and homelab sharing the same IP into one homelab machine with merged endpoints', () => {
+  it('collapses 192.168.77.95 and homelab sharing the same IP into one homelab machine with merged endpoints', () => {
     const rawIpDup: ManagedInfraSpec = {
-      ...makeInfra('infra-ip-dup', '192.168.50.95'),
-      endpoint: 'http://192.168.50.95:8430',
-      endpoints: [{ kind: 'lan', url: 'http://192.168.50.95:8430', priority: 10 }],
+      ...makeInfra('infra-ip-dup', '192.168.77.95'),
+      endpoint: 'http://192.168.77.95:8430',
+      endpoints: [{ kind: 'lan', url: 'http://192.168.77.95:8430', priority: 10 }],
       auth_mode: 'disabled',
       health: 'offline',
     };
     const homelab: ManagedInfraSpec = {
       ...makeInfra('infra-homelab', 'homelab'),
-      endpoint: 'http://192.168.50.95:8420',
+      endpoint: 'http://192.168.77.95:8420',
       endpoints: [
-        { kind: 'tailscale', url: 'http://100.70.189.55:8420', priority: 10 },
-        { kind: 'lan', url: 'http://192.168.50.95:8420', priority: 20 },
+        { kind: 'tailscale', url: 'http://100.86.10.5:8420', priority: 10 },
+        { kind: 'lan', url: 'http://192.168.77.95:8420', priority: 20 },
       ],
       auth_mode: 'oidc',
       health: 'healthy',
     };
     const macbook: ManagedInfraSpec = {
       ...makeInfra('infra-mbp', 'Alexanders-MBP'),
-      endpoint: 'http://100.101.132.27:8420',
-      endpoints: [{ kind: 'tailscale', url: 'http://100.101.132.27:8420', priority: 10 }],
+      endpoint: 'http://100.86.10.27:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.86.10.27:8420', priority: 10 }],
     };
 
     const deduped = dedupeManagedInfrasByHost([rawIpDup, homelab, macbook]);
@@ -157,15 +157,15 @@ describe('resourceUtilization helpers', () => {
       deduped.map((m) => m.name),
       ['homelab', 'Alexanders-MBP']
     );
-    assert.ok(deduped[0].endpoints?.some((e) => e.url === 'http://100.70.189.55:8420'));
-    assert.ok(deduped[0].endpoints?.some((e) => e.url === 'http://192.168.50.95:8420'));
+    assert.ok(deduped[0].endpoints?.some((e) => e.url === 'http://100.86.10.5:8420'));
+    assert.ok(deduped[0].endpoints?.some((e) => e.url === 'http://192.168.77.95:8420'));
 
     const legacyHosts: HostSpec[] = [
       {
         id: 'host-lan-192',
-        name: '192.168.50.95',
+        name: '192.168.77.95',
         provider: 'ssh',
-        lockai_endpoint: 'http://192.168.50.95:8430',
+        lockai_endpoint: 'http://192.168.77.95:8430',
         default_driver: 'local',
         multi_tenant_vm: false,
         config: {},
@@ -188,7 +188,7 @@ describe('resourceUtilization helpers', () => {
 
     const ipNamedSnap = makeSnapshot({
       node_id: 'node-192',
-      name: '192.168.50.95',
+      name: '192.168.77.95',
       compute: { cpu_usage_pct: 12 },
     });
     assert.deepEqual(dedupeStandaloneInfraNodes([ipNamedSnap], deduped), []);
@@ -198,21 +198,21 @@ describe('resourceUtilization helpers', () => {
     assert.equal(isRawIpOrUrlName('192'), true);
     assert.equal(isRawIpOrUrlName('192-tailscale'), true);
     assert.equal(isRawIpOrUrlName('192 · tailscale'), true);
-    assert.equal(isRawIpOrUrlName('192.168.50.95'), true);
+    assert.equal(isRawIpOrUrlName('192.168.77.95'), true);
     assert.equal(isRawIpOrUrlName('homelab'), false);
 
     // Migrated IPv4 URL must keep full IP, never truncate to "192".
     assert.equal(
-      buildMigratedRemoteInfraPayload('http://192.168.50.95:8420')?.name,
-      '192.168.50.95'
+      buildMigratedRemoteInfraPayload('http://192.168.77.95:8420')?.name,
+      '192.168.77.95'
     );
 
     const truncated192: ManagedInfraSpec = {
       ...makeInfra('infra-192-dup', '192'),
-      endpoint: 'http://192.168.50.95:8420',
+      endpoint: 'http://192.168.77.95:8420',
       endpoints: [
-        { kind: 'lan', url: 'http://192.168.50.95:8420', priority: 10 },
-        { kind: 'tailscale', url: 'http://100.70.189.55:8420', priority: 5 },
+        { kind: 'lan', url: 'http://192.168.77.95:8420', priority: 10 },
+        { kind: 'tailscale', url: 'http://100.86.10.5:8420', priority: 5 },
       ],
       auth_mode: 'oidc',
       health: 'healthy',
@@ -220,8 +220,8 @@ describe('resourceUtilization helpers', () => {
     };
     const homelab: ManagedInfraSpec = {
       ...makeInfra('infra-homelab', 'homelab'),
-      endpoint: 'http://100.70.189.55:8420',
-      endpoints: [{ kind: 'tailscale', url: 'http://100.70.189.55:8420', priority: 10 }],
+      endpoint: 'http://100.86.10.5:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.86.10.5:8420', priority: 10 }],
       auth_mode: 'oidc',
       health: 'healthy',
       updated_at: '2026-12-17T00:00:00Z',
@@ -237,15 +237,15 @@ describe('resourceUtilization helpers', () => {
     // Even a standalone "192" record upgrades its display name from its Tailscale DNS endpoint
     const solo192: ManagedInfraSpec = {
       ...makeInfra('infra-solo-192', '192'),
-      endpoint: 'http://192.168.50.95:8420',
+      endpoint: 'http://192.168.77.95:8420',
       endpoints: [
-        { kind: 'tailscale', url: 'http://sorrerserver.tailaec756.ts.net:8420', priority: 10 },
-        { kind: 'lan', url: 'http://192.168.50.95:8420', priority: 20 },
+        { kind: 'tailscale', url: 'http://labhost.tailabc123.ts.net:8420', priority: 10 },
+        { kind: 'lan', url: 'http://192.168.77.95:8420', priority: 20 },
       ],
     };
     assert.deepEqual(
       dedupeManagedInfrasByHost([solo192]).map((m) => m.name),
-      ['sorrerserver']
+      ['labhost']
     );
   });
 });

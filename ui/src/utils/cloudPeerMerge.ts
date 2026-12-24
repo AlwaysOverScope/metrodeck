@@ -315,7 +315,7 @@ export function isRawIpOrUrlName(name: string | null | undefined): boolean {
   if (!trimmed) return true;
   if (/^https?:\/\//i.test(trimmed)) return true;
   const hostPart = trimmed.replace(/:\d+$/, '');
-  // Full IPv4, truncated IPv4 octet prefix (e.g. "192" from "192.168.50.95".split('.')[0]),
+  // Full IPv4, truncated IPv4 octet prefix (e.g. "192" from "192.168.77.95".split('.')[0]),
   // or IP-prefix + transport suffix (e.g. "192-tailscale", "192 · tailscale", "100-lan").
   if (/^\d{1,3}(?:\.\d{1,3}){0,3}$/.test(hostPart)) return true;
   if (/^\d{1,3}(?:\.\d{1,3}){0,3}(?:[\s·_-]+(?:tailscale|netbird|lan|local|vpn|host|node|peer|http|https))$/i.test(hostPart)) {
@@ -387,7 +387,7 @@ function scoreInfraDuplicateCandidate(inf: ManagedInfraSpec): number {
 /**
  * Collapses duplicate `ManagedInfraSpec` records that represent the exact same physical remote
  * machine (sharing a non-virtual, non-loopback LAN or Tailscale IP/hostname — e.g. an IP-named
- * `192` or `192.168.50.95` entry alongside a named `homelab` entry), preferring the human-named
+ * `192` or `192.168.77.95` entry alongside a named `homelab` entry), preferring the human-named
  * healthy daemon record while preserving unique endpoints from all duplicates and reporting
  * absorbed duplicate IDs so project bindings cannot resurrect dropped entries.
  */
@@ -477,7 +477,7 @@ export function dedupeManagedInfrasByHost(
 
 /**
  * Filters legacy `HostSpec` entries whose `lockai_endpoint` points to the same non-virtual host IP
- * or hostname as an already-registered `ManagedInfraSpec` (preventing e.g. `192.168.50.95` and
+ * or hostname as an already-registered `ManagedInfraSpec` (preventing e.g. `192.168.77.95` and
  * `homelab` from showing up as two separate machines).
  */
 export function dedupeLegacyHostsAgainstInfras(

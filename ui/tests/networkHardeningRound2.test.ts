@@ -102,8 +102,8 @@ test('P2-1: isSafeBearerEndpoint and isRawPrivateIpHttpUrl reject Alibaba 100.10
 
   // Genuine Tailscale CGNAT, RFC1918 LAN, and IPv6 ULA remain allowed
   const allowedPrivateHttp = [
-    'http://100.101.132.27:8420',
-    'http://192.168.50.95:8420',
+    'http://100.86.10.27:8420',
+    'http://192.168.77.95:8420',
     'http://10.0.0.15:8420',
     'http://[fd7a:115c:a1e0::1]:8420',
   ];
@@ -184,7 +184,7 @@ test('P0-1: AeApiClient and DurableSyncEngine attach X-MetroDeck-Loopback-Token 
     }) as typeof fetch;
     try {
       const remoteClient = new apiMod.AeApiClient(() => ({
-        baseUrl: 'http://192.168.50.95:8420',
+        baseUrl: 'http://192.168.77.95:8420',
         authToken: 'tok-abc',
         loopbackToken: 'lb-secret-123',
       }));
@@ -278,8 +278,8 @@ test('P1-7: enrollDeviceSession & revokeDeviceSession use transportAwareFetch on
   }) as typeof fetch;
 
   try {
-    const lanUrl = 'http://192.168.50.95:8420';
-    const tsUrl = 'http://100.101.132.27:8420';
+    const lanUrl = 'http://192.168.77.95:8420';
+    const tsUrl = 'http://100.86.10.27:8420';
 
     const enrolled = await enrollDeviceSession(lanUrl, 'eyJ.oidc.tok', 'cli-1', 'Pixel 8');
     assert.ok(enrolled);
@@ -474,9 +474,9 @@ test('P1-5: dispatchCommandFast during live_sse is aborted and demoted on forceR
   const realUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
   // Map LAN and Tailscale sibling origins to the local test HTTP server so non-loopback
-  // same-machine failover (192.168.50.95 -> 100.101.132.27) exercises real fetch + AbortSignal!
-  const lanUrl = 'http://192.168.50.95:8420';
-  const tsUrl = 'http://100.101.132.27:8420';
+  // same-machine failover (192.168.77.95 -> 100.86.10.27) exercises real fetch + AbortSignal!
+  const lanUrl = 'http://192.168.77.95:8420';
+  const tsUrl = 'http://100.86.10.27:8420';
   const origFetch = globalThis.fetch;
   const fetchedOrigins: string[] = [];
   globalThis.fetch = ((input: any, init?: RequestInit) => {

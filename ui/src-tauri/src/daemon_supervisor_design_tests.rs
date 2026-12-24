@@ -690,10 +690,10 @@ fn host_mode_end_to_end_with_launchd() {
 #[test]
 fn supervises_own_daemon_unless_pointed_at_another_machine() {
     for remote in [
-        "http://100.101.132.27:8420",
+        "http://100.86.10.27:8420",
         "https://metrodeck.example.com",
-        "http://192.168.50.189:8420",
-        "sorrerserver:8420",
+        "http://192.168.77.189:8420",
+        "labhost:8420",
         "http://[2001:db8::1]:8420",
     ] {
         assert!(

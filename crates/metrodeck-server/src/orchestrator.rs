@@ -923,18 +923,18 @@ mod tests {
 
     #[test]
     fn an_unresolvable_target_names_the_sessions_that_do_exist() {
-        // From a real incident: an agent was handed the id `panascais-data-cente-1-70bd666b` and
+        // From a real incident: an agent was handed the id `acme-data-cente-1-70bd666b` and
         // could not resolve it, because the only peer list it had showed its own runtime's
         // sessions and that target is an AGY one. It got a bare "not found", correctly refused to
         // guess (the message was a clearance to touch hardware, and guessing would have started
         // an unrelated agent on it), and the operator had to relay by hand.
         //
         // A dead end is what forces that choice, so the error has to carry the alternatives.
-        let mut agy = sample_session("panascais-data-cente-1-70bd666b", "DC Worker", "worker");
+        let mut agy = sample_session("acme-data-cente-1-70bd666b", "DC Worker", "worker");
         agy.runtime = AgentRuntime::Agy;
         agy.status = EntityStatus::Working;
         let list = vec![
-            sample_session("panascais-data-cente-1-cccd840b", "DC Claude A", "worker"),
+            sample_session("acme-data-cente-1-cccd840b", "DC Claude A", "worker"),
             agy,
         ];
 
@@ -945,11 +945,11 @@ mod tests {
         );
         // Every session, whatever its runtime — that is the fact the caller was missing.
         assert!(
-            err.contains("panascais-data-cente-1-70bd666b"),
+            err.contains("acme-data-cente-1-70bd666b"),
             "an unresolvable target must list the AGY session too: {err}"
         );
         assert!(
-            err.contains("panascais-data-cente-1-cccd840b"),
+            err.contains("acme-data-cente-1-cccd840b"),
             "and the Claude one: {err}"
         );
         assert!(
@@ -960,10 +960,10 @@ mod tests {
 
         // The exact id still resolves — the point is discoverability, not a looser match.
         assert_eq!(
-            resolve_target_session(&list, "panascais-data-cente-1-70bd666b")
+            resolve_target_session(&list, "acme-data-cente-1-70bd666b")
                 .unwrap()
                 .entity_id,
-            "panascais-data-cente-1-70bd666b"
+            "acme-data-cente-1-70bd666b"
         );
     }
 
@@ -1019,25 +1019,25 @@ mod tests {
     #[test]
     fn resolve_target_session_handles_copy_pasted_from_headers_and_role_suffixes() {
         let list = vec![
-            sample_session("panascais-data-cente-1-cccd840b", "DC Claude A", "worker"),
-            sample_session("panascais-data-cente-1-70bd666b", "DC Worker", "worker"),
+            sample_session("acme-data-cente-1-cccd840b", "DC Claude A", "worker"),
+            sample_session("acme-data-cente-1-70bd666b", "DC Worker", "worker"),
             sample_session("dup-1", "Shared Name", "worker"),
             sample_session("dup-2", "Shared Name", "worker"),
         ];
 
         for copy_pasted in [
-            "[From DC Claude A (worker, id=panascais-data-cente-1-cccd840b)]",
-            "DC Claude A (worker, id=panascais-data-cente-1-cccd840b)",
-            "id=panascais-data-cente-1-cccd840b",
-            "\"panascais-data-cente-1-cccd840b\"",
+            "[From DC Claude A (worker, id=acme-data-cente-1-cccd840b)]",
+            "DC Claude A (worker, id=acme-data-cente-1-cccd840b)",
+            "id=acme-data-cente-1-cccd840b",
+            "\"acme-data-cente-1-cccd840b\"",
             "DC Claude A (worker)",
-            "DC Claude A (panascais-data-cente-1-cccd840b, claude, idle)",
+            "DC Claude A (acme-data-cente-1-cccd840b, claude, idle)",
         ] {
             assert_eq!(
                 resolve_target_session(&list, copy_pasted)
                     .unwrap_or_else(|e| panic!("failed to resolve '{copy_pasted}': {e}"))
                     .entity_id,
-                "panascais-data-cente-1-cccd840b"
+                "acme-data-cente-1-cccd840b"
             );
         }
 
