@@ -424,7 +424,7 @@ test('mergeDaemonAndCloudProjects preserves cloud projects when fresh Mac local 
   );
   assert.deepEqual(
     mergedUnsynced.map((p) => p.id).sort(),
-    ['mac-local', 'acme-data-center-b8e3dafb']
+    ['acme-data-center-b8e3dafb', 'mac-local']
   );
 
   // Cloud-synced tasks also preserved when local daemon has none yet
