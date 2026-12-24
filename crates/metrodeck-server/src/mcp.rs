@@ -6279,14 +6279,14 @@ mod tests {
             false,
             Some("DC Claude A"),
             Some("worker"),
-            Some("panascais-data-cente-1-cccd840b"),
+            Some("acme-data-cente-1-cccd840b"),
             Some("proj-1"),
             Some("proj-1"),
             "Check the router",
         );
         assert_eq!(
             same_proj,
-            "[From DC Claude A (worker, id=panascais-data-cente-1-cccd840b)]: Check the router\n\n[Reply via MetroDeck MCP `send_message` with target=\"panascais-data-cente-1-cccd840b\"]"
+            "[From DC Claude A (worker, id=acme-data-cente-1-cccd840b)]: Check the router\n\n[Reply via MetroDeck MCP `send_message` with target=\"acme-data-cente-1-cccd840b\"]"
         );
 
         let cross_proj = format_outgoing_message(
@@ -6305,7 +6305,7 @@ mod tests {
             true,
             Some("DC Claude A"),
             Some("worker"),
-            Some("panascais-data-cente-1-cccd840b"),
+            Some("acme-data-cente-1-cccd840b"),
             Some("proj-1"),
             Some("proj-1"),
             "raw text",

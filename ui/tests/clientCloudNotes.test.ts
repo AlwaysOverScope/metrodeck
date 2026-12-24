@@ -388,8 +388,8 @@ test('CLD-R6-H6/M2 & UI-R6-M1: driveSync and app store enforce secret scanning, 
 
 test('mergeDaemonAndCloudProjects preserves cloud projects when fresh Mac local daemon is empty or unsynced', () => {
   const cloudProj = {
-    id: 'panascais-data-center-b8e3dafb',
-    name: 'Panascais - Data Center',
+    id: 'acme-data-center-b8e3dafb',
+    name: 'Acme - Data Center',
     description: '',
     category: 'app',
     status: 'active' as const,
@@ -411,7 +411,7 @@ test('mergeDaemonAndCloudProjects preserves cloud projects when fresh Mac local 
   const onEmptyMac = mergeDaemonAndCloudProjects([], [cloudProj, deletedProj], tombstones, false);
   assert.deepEqual(
     onEmptyMac.map((p) => p.id),
-    ['panascais-data-center-b8e3dafb']
+    ['acme-data-center-b8e3dafb']
   );
 
   // Unsynced local daemon with 1 local project merges with cloud projects
@@ -424,7 +424,7 @@ test('mergeDaemonAndCloudProjects preserves cloud projects when fresh Mac local 
   );
   assert.deepEqual(
     mergedUnsynced.map((p) => p.id).sort(),
-    ['mac-local', 'panascais-data-center-b8e3dafb']
+    ['mac-local', 'acme-data-center-b8e3dafb']
   );
 
   // Cloud-synced tasks also preserved when local daemon has none yet

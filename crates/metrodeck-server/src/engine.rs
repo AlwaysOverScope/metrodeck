@@ -9423,7 +9423,7 @@ for line in sys.stdin:
         let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
 
         // Register a ControlPlane infra bound to 127.0.0.1 (so `self_infra_id` identifies it as
-        // THIS machine) on an unreachable port with OIDC auth — reproducing the Panascais homelab
+        // THIS machine) on an unreachable port with OIDC auth — reproducing the Acme homelab
         // failure where an expired OIDC JWT on co-located `:8430` blocked local SharedHost spawns.
         let now = Utc::now();
         state
@@ -9462,7 +9462,7 @@ for line in sys.stdin:
         let (spec, _seq) = spawn_agent(
             &state,
             SpawnAgentRequest {
-                name: "panascais-claude".into(),
+                name: "acme-claude".into(),
                 runtime: AgentRuntime::Custom("shell".into()),
                 transport: metrodeck_protocol::AgentTransport::Tmux,
                 role: "worker".into(),

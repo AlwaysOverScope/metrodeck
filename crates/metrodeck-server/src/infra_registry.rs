@@ -12653,10 +12653,10 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
 
         // Remote peer with distinct IP must NOT match self.
         standalone_self.id = "host-remote-peer".into();
-        standalone_self.endpoint = "http://100.101.132.27:8420".into();
+        standalone_self.endpoint = "http://100.86.10.27:8420".into();
         standalone_self.endpoints = vec![InfraEndpointCandidate {
             kind: InfraEndpointKind::Tailscale,
-            url: "http://100.101.132.27:8420".into(),
+            url: "http://100.86.10.27:8420".into(),
             priority: 20,
         }];
         assert!(!is_self_machine_infra(&state, &standalone_self));
