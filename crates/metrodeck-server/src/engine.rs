@@ -2019,8 +2019,10 @@ pub fn remove_queued_prompt(
     Ok((remaining, seq))
 }
 
-/// Quick-send a queued prompt immediately: interrupts the in-flight turn if the agent is working,
-/// removes the item from the queue, and dispatches it right away.
+/// Quick-send a queued prompt immediately: removes the item from the queue and dispatches it
+/// right away. For busy ACP sessions, steers directly into the active turn without interrupting
+/// (falling back to interrupt only if the backend rejects mid-turn steering). For busy tmux
+/// sessions, interrupts the in-flight turn first.
 pub async fn send_queued_prompt_now(
     state: &AppState,
     agent_id: &str,
@@ -2591,7 +2593,95 @@ pub async fn prompt_agent_with_command_id(
         }
     }
 
-    let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
+    let force_interrupt = req
+        .metadata
+        .get("force_interrupt")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+
+    // For busy ACP sessions, steer/push immediate prompts directly into the running ACP turn
+    // WITHOUT cancelling/interrupting it first (`agy acp` concurrent `session/prompt`, Claude
+    // `stream-json` mid-turn user frame, Codex `turn/steer`). Only fall back to `cancel_turn`
+    // when `force_interrupt` is explicitly set or the backend rejects mid-turn steering (e.g.
+    // blocked on a permission prompt or a strict ACP v1 adapter).
+    let mut acp_steer_no_active_turn = false;
+    if !forwarded
+        && state.config.enable_local_agent_exec
+        && is_busy
+        && immediate
+        && !force_interrupt
+        && spec.transport == metrodeck_protocol::AgentTransport::Acp
+    {
+        match state
+            .acp
+            .steer_active_turn(state, agent_id, &req.prompt, command_id.as_deref())
+            .await
+        {
+            Ok(crate::acp::AcpMidTurnSteerOutcome::InjectedIntoActiveTurn) => {
+                record_recent_dispatched_prompt(agent_id, &req.prompt);
+                let remaining_queue = list_queued_prompts(agent_id);
+                let payload = json!({
+                    "agent_id": agent_id,
+                    "sandbox_id": spec.sandbox_id,
+                    "prompt": req.prompt,
+                    "source": source,
+                    "queued": false,
+                    "delivery_mode": "steer",
+                    "steered_active_turn": true,
+                    "interrupted_active_turn": false,
+                    "items": remaining_queue,
+                    "count": remaining_queue.len(),
+                    "forwarded_to_lockai": false,
+                    "local_exec_spawned": false,
+                    "immediate": true,
+                    "metadata": req.metadata,
+                });
+                let ev = state
+                    .store
+                    .append_event(
+                        "agent.prompted",
+                        Some(agent_id.to_string()),
+                        spec.project_id.clone(),
+                        payload.clone(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                maybe_record_prompt_receipt(
+                    state,
+                    agent_id,
+                    command_id.as_deref(),
+                    &req.prompt,
+                    Some(ev.seq),
+                );
+                return Ok((payload, ev.seq));
+            }
+            Ok(crate::acp::AcpMidTurnSteerOutcome::NoActiveTurn) => {
+                // No parent turn is currently in flight (e.g. turn just completed, or session is
+                // `WaitingOnSubagents` with only background work active) — start a fresh turn
+                // directly without cancelling anything.
+                acp_steer_no_active_turn = true;
+            }
+            Ok(crate::acp::AcpMidTurnSteerOutcome::Rejected(reason)) => {
+                tracing::info!(
+                    agent_id = %agent_id,
+                    reason = %reason,
+                    "ACP backend rejected non-interrupting mid-turn steer; falling back to interrupt-and-send"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %err,
+                    "ACP mid-turn steer failed; falling back to interrupt-and-send"
+                );
+            }
+        }
+    }
+
+    let interrupt_first = !forwarded
+        && state.config.enable_local_agent_exec
+        && is_busy
+        && immediate
+        && !acp_steer_no_active_turn;
     let mut did_cancel_acp_turn = false;
     if interrupt_first {
         cancel_watcher(agent_id);
@@ -10983,6 +11073,217 @@ mod queue_drain_integration_tests {
             Some(prompted.seq)
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn send_queued_prompt_now_steers_active_acp_turn_without_interrupt() {
+        let (mut state, tmp) = test_state("acp-send-now-no-interrupt");
+        state.config.enable_local_agent_exec = true;
+        let agent_id = format!("agt_acp_send_now_{}", uuid::Uuid::now_v7().simple());
+
+        let cancel_log = tmp.join("cancels.log");
+        let mock_bin = tmp.join("mock_agy_engine_steer.py");
+        std::fs::write(
+            &mock_bin,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+
+cancel_log = {cancel_log:?}
+active_prompt_id = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-eng-steer-1"}}}})
+    elif m == "session/cancel":
+        with open(cancel_log, "a") as f:
+            f.write("cancel\n")
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0].get("text", "")
+        if active_prompt_id is None:
+            active_prompt_id = rid
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-eng-steer-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Running first task..."}}}}}}}})
+        else:
+            prev_id = active_prompt_id
+            active_prompt_id = rid
+            send({{"jsonrpc": "2.0", "id": prev_id, "result": {{"stopReason": "end_turn"}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-eng-steer-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Handled mid-turn push: " + prompt_text}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+            active_prompt_id = None
+"#,
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let now = Utc::now();
+        let spec = AgentSessionSpec {
+            entity_id: agent_id.clone(),
+            name: "ACP Steer Test".into(),
+            runtime: AgentRuntime::Agy,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sbx".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: Some(tmp.to_string_lossy().into_owned()),
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            mcp_ids: Vec::new(),
+            status: EntityStatus::Idle,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        state.store.upsert_agent_session(spec).unwrap();
+
+        // 1. Start Turn 1 via prompt_agent.
+        let (p1, _) = prompt_agent(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "initial work".into(),
+                source: Some("workspace".into()),
+                metadata: BTreeMap::new(),
+            },
+        )
+        .await
+        .expect("prompt 1");
+        assert_eq!(p1.get("queued").and_then(|v| v.as_bool()), Some(false));
+
+        // Wait until ACP child is actively streaming Turn 1.
+        for _ in 0..80 {
+            if state.acp.has_active_turn(&agent_id).await {
+                if let Some(snap) = state.acp.live_snapshot(&agent_id).await {
+                    if snap
+                        .messages
+                        .iter()
+                        .any(|m| m.text.contains("Running first task"))
+                    {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.acp.has_active_turn(&agent_id).await);
+
+        // 2. Queue a follow-up prompt normally while busy.
+        let (p2, _) = prompt_agent_with_command_id(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "add extra validation".into(),
+                source: Some("workspace".into()),
+                metadata: BTreeMap::new(),
+            },
+            Some("cmd-queued-steer".into()),
+        )
+        .await
+        .expect("prompt 2 queued");
+        assert_eq!(p2.get("queued").and_then(|v| v.as_bool()), Some(true));
+        let queue_id = p2
+            .get("queue_item")
+            .and_then(|q| q.get("id"))
+            .and_then(|v| v.as_str())
+            .expect("queue item id")
+            .to_string();
+
+        // 3. Click "Send now" on the queued prompt -> must steer mid-turn WITHOUT interrupting!
+        let (sent_item, remaining, _) = send_queued_prompt_now(&state, &agent_id, &queue_id)
+            .await
+            .expect("send_queued_prompt_now");
+        assert_eq!(sent_item.id, queue_id);
+        assert!(remaining.is_empty());
+
+        // Wait for the steered turn to settle back to Idle.
+        for _ in 0..100 {
+            if let Ok(cur) = state.store.get_agent_session(&agent_id) {
+                if cur.status == EntityStatus::Idle && !is_agent_turn_active(&agent_id) {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let final_spec = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(final_spec.status, EntityStatus::Idle);
+        assert!(
+            !cancel_log.exists(),
+            "send_queued_prompt_now on ACP must NOT send session/cancel"
+        );
+
+        let (events, _, _) = state.store.list_events_after(0, 100).unwrap();
+        let steered_ev = events
+            .iter()
+            .find(|e| {
+                e.event_type == "agent.prompted"
+                    && e.entity_id.as_deref() == Some(agent_id.as_str())
+                    && e.payload.get("prompt").and_then(|v| v.as_str())
+                        == Some("add extra validation")
+            })
+            .expect("agent.prompted event for steered prompt");
+        assert_eq!(
+            steered_ev
+                .payload
+                .get("steered_active_turn")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            steered_ev
+                .payload
+                .get("interrupted_active_turn")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let snap = state.acp.live_snapshot(&agent_id).await.unwrap();
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.text.contains("Handled mid-turn push: add extra validation")),
+            "transcript missing steered reply: {:?}",
+            snap.messages
+        );
+
+        state.acp.close_session(&agent_id).await;
+        clear_prompt_queue(&agent_id);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
