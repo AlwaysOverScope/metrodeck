@@ -1255,22 +1255,25 @@ jobs:
       - build-ui-desktop
       - build-ui-android
       - build-site
+    # A cancelled build (e.g. GitHub never assigning a macOS runner) must block publishing just like a
+    # failure: otherwise the release ships without that platform's installers. Re-run the failed jobs
+    # (`gh run rerun <id> --failed`) to finish the release once runners are available.
     if: |
       always() &&
       !cancelled() &&
       needs.changes.outputs.deploy == 'true' &&
       needs.changes.result == 'success' &&
-      needs.test-core.result != 'failure' &&
-      needs.test-tools.result != 'failure' &&
-      needs.test-ui.result != 'failure' &&
-      needs.test-ui-e2e.result != 'failure' &&
-      needs.test-site.result != 'failure' &&
-      needs.build-core.result != 'failure' &&
-      needs.build-tools.result != 'failure' &&
-      needs.build-ui-web.result != 'failure' &&
-      needs.build-ui-desktop.result != 'failure' &&
-      needs.build-ui-android.result != 'failure' &&
-      needs.build-site.result != 'failure' &&
+      needs.test-core.result != 'failure' && needs.test-core.result != 'cancelled' &&
+      needs.test-tools.result != 'failure' && needs.test-tools.result != 'cancelled' &&
+      needs.test-ui.result != 'failure' && needs.test-ui.result != 'cancelled' &&
+      needs.test-ui-e2e.result != 'failure' && needs.test-ui-e2e.result != 'cancelled' &&
+      needs.test-site.result != 'failure' && needs.test-site.result != 'cancelled' &&
+      needs.build-core.result != 'failure' && needs.build-core.result != 'cancelled' &&
+      needs.build-tools.result != 'failure' && needs.build-tools.result != 'cancelled' &&
+      needs.build-ui-web.result != 'failure' && needs.build-ui-web.result != 'cancelled' &&
+      needs.build-ui-desktop.result != 'failure' && needs.build-ui-desktop.result != 'cancelled' &&
+      needs.build-ui-android.result != 'failure' && needs.build-ui-android.result != 'cancelled' &&
+      needs.build-site.result != 'failure' && needs.build-site.result != 'cancelled' &&
       (
         needs.build-core.result == 'success' ||
         needs.build-tools.result == 'success' ||

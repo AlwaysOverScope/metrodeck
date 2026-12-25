@@ -9,6 +9,11 @@
   - Added live `AcpManager::set_session_model` (`session/set_model`) for StandardAcp (AGY) so model switches apply in-place without disrupting running subagents, while Claude/Codex ACP sessions respawn on the next turn preserving conversation history and tmux sessions offer one-click **Save & Restart** (relaunching with updated `--model`/`--effort` and resuming the conversation).
   - Wired `--model` and `-c model_reasoning_effort=...` support for Codex across both ACP (`codex app-server`) and tmux launchers, plus Custom Model ID input for any runtime.
 
+### Fixes
+
+- **ci, release, macos**: A release no longer publishes when a platform build was cancelled. v0.3.20 shipped without its macOS app and Core/Tools downloads because GitHub never assigned a macOS runner, and the publish step only stopped on outright failures. Cancelled builds now block publishing; re-run the failed jobs to finish the release.
+- **updater, macos**: The desktop app no longer tries to rebuild the daemon from source when a release has no download for its platform. It now reports the missing download instead of failing with `failed to run cargo build`. Source updates only happen when the daemon itself runs from a source checkout, and they now find `cargo` and `npm` in rustup and Homebrew folders even when MetroDeck wasn't started from a terminal.
+
 ## [v0.3.20] - 2026-12-23
 
 ### Improvements
