@@ -31,7 +31,7 @@ export interface PersistedNoteEntry {
   serverScope: string;
   projectId: string;
   relPath: string;
-  kind: 'note' | 'board' | 'context' | 'tree' | 'specflow';
+  kind: 'note' | 'board' | 'deck' | 'context' | 'tree' | 'specflow';
   content: string;
   versionCount?: number;
   baseVersion?: number;
@@ -45,7 +45,7 @@ export interface NotesOutboxEntry {
   serverScope: string;
   projectId: string | null;
   relPath: string;
-  kind: 'note' | 'board' | 'context' | 'specflow_state';
+  kind: 'note' | 'board' | 'deck' | 'context' | 'specflow_state';
   content: string;
   baseVersion?: number | null;
   baseContent?: string;
