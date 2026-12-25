@@ -9,7 +9,7 @@ import {
   isOutboxEntryStranded,
   preserveLivePromptOnAgents,
   preserveLivePromptOnClawtree,
-  reconcileApprovalsWithTerminalCache,
+  reconcileApprovalsSnapshot,
   reconcileFederatedPeerAgents,
   shouldAcceptQueueServerSeq,
   shouldApplyTranscriptQueueSnapshot,
@@ -597,6 +597,7 @@ export const useAppStore = defineStore('app', () => {
   const lastQueueServerSeqByAgent = new Map<string, number>();
   const dismissedQueueIdsByAgent = new Map<string, Map<string, number>>();
   const terminalApprovalsCache = new Map<string, { item: ApprovalItem; at: number }>();
+  const pendingApprovalsSeenAt = new Map<string, number>();
   const livePromptSightedAtByAgent = new Map<string, number>();
 
   function getQueueMutationSeq(agentId: string): number {
@@ -632,7 +633,8 @@ export const useAppStore = defineStore('app', () => {
       approvals.value,
       item,
       terminalApprovalsCache,
-      Date.now()
+      Date.now(),
+      pendingApprovalsSeenAt
     );
   }
   const integrations = ref<ProviderIntegration[]>([]);
@@ -3595,11 +3597,13 @@ export const useAppStore = defineStore('app', () => {
         }
 
         if (apprSettled.status === 'fulfilled') {
-          approvals.value = reconcileApprovalsWithTerminalCache(
-            apprSettled.value,
-            terminalApprovalsCache,
-            nowMs
-          );
+          approvals.value = reconcileApprovalsSnapshot({
+            incoming: apprSettled.value,
+            existing: approvals.value,
+            terminalCache: terminalApprovalsCache,
+            pendingSeenAt: pendingApprovalsSeenAt,
+            nowMs,
+          });
         }
 
         if (ctSettled.status === 'fulfilled') {
@@ -4975,6 +4979,7 @@ export const useAppStore = defineStore('app', () => {
       next[idx] = optimistic;
       approvals.value = next;
       terminalApprovalsCache.set(approvalId, { item: optimistic, at: Date.now() });
+      pendingApprovalsSeenAt.delete(approvalId);
     }
 
     // When live online, submit directly to /api/v1/approvals/:id/decide for 0ms turnaround.
@@ -7204,6 +7209,8 @@ export const useAppStore = defineStore('app', () => {
     projectSecrets.value = [];
     integrations.value = [];
     approvals.value = [];
+    terminalApprovalsCache.clear();
+    pendingApprovalsSeenAt.clear();
     prefetchedTranscripts.value = {};
     projects.value = [];
     tasks.value = [];

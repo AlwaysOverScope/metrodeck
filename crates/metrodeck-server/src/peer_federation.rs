@@ -1590,10 +1590,61 @@ fn federated_approvals_fallback_cache(
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Grace window for retaining a peer's last-known approvals/questions when a peer HTTP poll
+/// transiently times out or errors during a heavy action/build (matches federated agent grace).
+const FEDERATED_APPROVALS_FALLBACK_TTL: Duration = Duration::from_secs(90);
+
+/// Immediately patch and invalidate cached federated approvals when a remote `approval.*` SSE
+/// event arrives or a remote approval decision completes, so an immediate `refreshAll()` never
+/// receives a stale SWR list that drops a brand-new question prompt or resurrects a decided one.
+pub fn upsert_and_invalidate_federated_approval_cache(
+    item: Option<&ApprovalItem>,
+    peer_infra_id: Option<&str>,
+) {
+    let stale_ts = Instant::now()
+        .checked_sub(FEDERATED_SWR_FRESH + Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+
+    {
+        let mut swr = federated_approvals_swr()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(appr) = item {
+            for (scope_key, slot) in swr.iter_mut() {
+                let pending_only = scope_key.ends_with("::pending=true");
+                slot.items.retain(|existing| existing.id != appr.id);
+                if !pending_only || !appr.status.is_terminal() {
+                    slot.items.insert(0, appr.clone());
+                }
+                // Force background revalidation on next read while serving the patched list now.
+                slot.last_fetched = stale_ts;
+            }
+        } else {
+            swr.clear();
+        }
+    }
+
+    if let (Some(appr), Some(infra_id)) = (item, peer_infra_id) {
+        let mut fallback = federated_approvals_fallback_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for pending_only in [false, true] {
+            let key = format!("{infra_id}::{pending_only}");
+            if let Some((list, at)) = fallback.get_mut(&key) {
+                list.retain(|existing| existing.id != appr.id);
+                if !pending_only || !appr.status.is_terminal() {
+                    list.insert(0, appr.clone());
+                }
+                *at = Instant::now();
+            }
+        }
+    }
+}
+
 /// Fetch live approvals/questions from all reachable peer daemons and register their routes.
-/// Uses a short 12s fallback cache ONLY when a peer request transiently times out or errors
-/// (never when a peer responds cleanly with `[]`), so flaky links don't cause question cards
-/// to disappear and reappear on sync.
+/// Uses a 90s fallback cache ONLY when a peer request transiently times out or errors
+/// (never when a peer responds cleanly with `[]`), so flaky links or busy peers executing
+/// actions don't cause question cards to disappear and reappear on sync.
 pub async fn fetch_federated_approvals(state: &AppState, pending_only: bool) -> Vec<ApprovalItem> {
     let (base_scope, _) = peer_scope_key(state);
     if base_scope.is_empty() {
@@ -1721,12 +1772,12 @@ async fn fetch_federated_approvals_now(state: &AppState, pending_only: bool) -> 
                 return Some(list);
             }
 
-            // Transient timeout/error: retain last known peer approvals for up to 12s to prevent flicker
+            // Transient timeout/error: retain last known peer approvals for up to 90s to prevent flicker
             let guard = federated_approvals_fallback_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some((cached, at)) = guard.get(&cache_key) {
-                if at.elapsed() < Duration::from_secs(12) {
+                if at.elapsed() < FEDERATED_APPROVALS_FALLBACK_TTL {
                     return Some(cached.clone());
                 }
             }
@@ -2608,6 +2659,12 @@ async fn run_single_peer_sse_relay(
                         {
                             record_remote_approval_route(appr_id, &peer);
                         }
+                        let parsed_appr =
+                            serde_json::from_value::<ApprovalItem>(ev.payload.clone()).ok();
+                        upsert_and_invalidate_federated_approval_cache(
+                            parsed_appr.as_ref(),
+                            Some(&peer.infra_id),
+                        );
                     }
 
                     let mut payload = ev.payload;
@@ -4474,5 +4531,138 @@ mod tests {
 
         invalidate_peer_cache_for_infra(&infra_id);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn federated_approval_cache_upsert_patches_swr_and_fallback_immediately() {
+        let now = chrono::Utc::now();
+        let unique = uuid::Uuid::now_v7().simple().to_string();
+        let infra_id = format!("homelab-appr-swr-{unique}");
+        let scope_all = format!("scope-{unique}::pending=false");
+        let scope_pending = format!("scope-{unique}::pending=true");
+
+        let make_question = |id: &str, status: metrodeck_protocol::ApprovalStatus| ApprovalItem {
+            id: id.into(),
+            kind: metrodeck_protocol::ApprovalKind::UserQuestion,
+            title: "Which approach?".into(),
+            summary: "Pick one".into(),
+            status,
+            requester_entity_id: Some("agt_test".into()),
+            project_id: Some("proj_1".into()),
+            target: Some("agt_test".into()),
+            preview: json!({ "question": "Which approach?", "options": ["A", "B"] }),
+            on_approve_action: None,
+            decision_note: None,
+            decided_by: None,
+            execution_result: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+        };
+
+        let existing_id = format!("apr_existing_{unique}");
+        let new_id = format!("apr_new_{unique}");
+        let existing_item = make_question(&existing_id, metrodeck_protocol::ApprovalStatus::Pending);
+
+        // Seed fresh SWR slots & fallback cache before a new question arrives over SSE relay.
+        {
+            let mut swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            swr.insert(
+                scope_all.clone(),
+                SwrSlot {
+                    last_fetched: Instant::now(),
+                    in_flight: false,
+                    items: vec![existing_item.clone()],
+                },
+            );
+            swr.insert(
+                scope_pending.clone(),
+                SwrSlot {
+                    last_fetched: Instant::now(),
+                    in_flight: false,
+                    items: vec![existing_item.clone()],
+                },
+            );
+        }
+        {
+            let mut fb = federated_approvals_fallback_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fb.insert(
+                format!("{infra_id}::false"),
+                (vec![existing_item.clone()], Instant::now()),
+            );
+            fb.insert(
+                format!("{infra_id}::true"),
+                (vec![existing_item.clone()], Instant::now()),
+            );
+        }
+
+        // 1. New pending question arrives over peer SSE relay -> immediately patched into SWR + fallback
+        let new_pending = make_question(&new_id, metrodeck_protocol::ApprovalStatus::Pending);
+        upsert_and_invalidate_federated_approval_cache(Some(&new_pending), Some(&infra_id));
+        {
+            let swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(swr[&scope_all].items.iter().any(|a| a.id == new_id));
+            assert!(swr[&scope_pending].items.iter().any(|a| a.id == new_id));
+            assert!(
+                swr[&scope_all].last_fetched.elapsed() >= FEDERATED_SWR_FRESH,
+                "SWR freshness must be invalidated so next read triggers background revalidation"
+            );
+        }
+        {
+            let fb = federated_approvals_fallback_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(fb[&format!("{infra_id}::false")]
+                .0
+                .iter()
+                .any(|a| a.id == new_id));
+            assert!(fb[&format!("{infra_id}::true")]
+                .0
+                .iter()
+                .any(|a| a.id == new_id));
+        }
+
+        // 2. Question is answered (terminal) -> updated in `pending=false`, removed from `pending=true`
+        let resolved = make_question(&new_id, metrodeck_protocol::ApprovalStatus::Approved);
+        upsert_and_invalidate_federated_approval_cache(Some(&resolved), Some(&infra_id));
+        {
+            let swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                swr[&scope_all]
+                    .items
+                    .iter()
+                    .find(|a| a.id == new_id)
+                    .map(|a| a.status),
+                Some(metrodeck_protocol::ApprovalStatus::Approved)
+            );
+            assert!(
+                !swr[&scope_pending].items.iter().any(|a| a.id == new_id),
+                "terminal approval must be removed from pending_only SWR cache"
+            );
+        }
+
+        // Clean up global static test keys.
+        {
+            let mut swr = federated_approvals_swr()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            swr.remove(&scope_all);
+            swr.remove(&scope_pending);
+        }
+        {
+            let mut fb = federated_approvals_fallback_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fb.remove(&format!("{infra_id}::false"));
+            fb.remove(&format!("{infra_id}::true"));
+        }
     }
 }
