@@ -148,8 +148,8 @@ describe('resourceUtilization helpers', () => {
     };
     const macbook: ManagedInfraSpec = {
       ...makeInfra('infra-mbp', 'Alices-MBP'),
-      endpoint: 'http://100.101.132.27:8420',
-      endpoints: [{ kind: 'tailscale', url: 'http://100.101.132.27:8420', priority: 10 }],
+      endpoint: 'http://100.86.10.27:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.86.10.27:8420', priority: 10 }],
     };
 
     const deduped = dedupeManagedInfrasByHost([rawIpDup, homelab, macbook]);

@@ -305,25 +305,25 @@ describe('cloudPeerMerge — Mac & PC Direct Machines and collab discovery', () 
 
   it('isSelfDesktopMachineInfra deduplicates this PC remote-access entry by LAN/Tailscale host without false-matching other hosts or bridges', () => {
     const windowsLocalInfra = {
-      machine_infra_id: 'host-workstation-current',
+      machine_infra_id: 'host-desktop-current',
       detected_urls: ['http://192.168.77.129:8420', 'http://172.17.0.1:8420'],
       peer_listener_urls: ['http://192.168.77.129:8420'],
-      tailscale: { ip: '100.101.132.99', dns_name: 'workstation.tailnet.ts.net' },
+      tailscale: { ip: '100.86.10.199', dns_name: 'desktop.tailnet.ts.net' },
     };
 
     // Remote-access record for THIS PC (even with a different ID, port, or missing auto_hosted_peer)
     const selfRemoteEntry = makeInfra({
-      id: 'infra-workstation-legacy',
-      name: 'WORKSTATION',
+      id: 'infra-desktop-legacy',
+      name: 'DESKTOP',
       endpoint: 'http://192.168.77.129:8430',
       endpoints: [{ kind: 'lan', url: 'http://192.168.77.129:8430', priority: 10 }],
       metadata: {},
     });
     const selfByTailscale = makeInfra({
-      id: 'infra-workstation-ts',
-      name: 'WORKSTATION',
-      endpoint: 'http://100.101.132.99:8420',
-      endpoints: [{ kind: 'tailscale', url: 'http://100.101.132.99:8420', priority: 20 }],
+      id: 'infra-desktop-ts',
+      name: 'DESKTOP',
+      endpoint: 'http://100.86.10.199:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.86.10.199:8420', priority: 20 }],
       metadata: {},
     });
 
@@ -341,8 +341,8 @@ describe('cloudPeerMerge — Mac & PC Direct Machines and collab discovery', () 
     const macbook = makeInfra({
       id: 'infra-mbp',
       name: 'Alices-MBP',
-      endpoint: 'http://100.101.132.27:8420',
-      endpoints: [{ kind: 'tailscale', url: 'http://100.101.132.27:8420', priority: 20 }],
+      endpoint: 'http://100.86.10.27:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.86.10.27:8420', priority: 20 }],
       metadata: {},
     });
 
