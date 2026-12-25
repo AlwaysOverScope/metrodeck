@@ -126,9 +126,13 @@ pub(crate) fn live_peer_cache_snapshot(infra_id: &str) -> (Option<bool>, Option<
     let prefix = format!("{infra_id}|");
     let live_online = {
         let cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        // Several entries can share the prefix when the infra's endpoint list changed (each list
+        // is its own cache key). Use the most recently checked one: picking the first in hash-map
+        // order could report a leftover failure for a peer that is answering right now.
         cache
             .iter()
-            .find(|(k, _)| k.starts_with(&prefix))
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .max_by_key(|(_, entry)| entry.checked_at)
             .and_then(|(_, entry)| {
                 if entry.peer.is_some() {
                     Some(true)
@@ -995,6 +999,14 @@ pub async fn discover_peer_daemons(state: &AppState) -> Vec<PeerDaemon> {
 
     {
         let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+        // Drop entries left behind when an infra's endpoint list changed (each list is its own key).
+        // They are never probed again, so a stale failure would otherwise linger forever.
+        let current_keys: HashSet<&str> = remote_infras.iter().map(|(k, _)| k.as_str()).collect();
+        let current_ids: HashSet<&str> = remote_infras.iter().map(|(_, inf)| inf.id.as_str()).collect();
+        cache.retain(|k, entry| {
+            let id = k.split_once('|').map_or(k.as_str(), |(id, _)| id);
+            entry.probing || !current_ids.contains(id) || current_keys.contains(k.as_str())
+        });
         for (key, inf) in remote_infras {
             if let Some(entry) = cache.get_mut(&key) {
                 let was_online = entry.peer.is_some();
@@ -4474,5 +4486,46 @@ mod tests {
 
         invalidate_peer_cache_for_infra(&infra_id);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_peer_snapshot_prefers_freshest_entry_over_stale_endpoint_key() {
+        let id = format!("stale-key-peer-{}", uuid::Uuid::now_v7());
+        let peer = PeerDaemon {
+            infra_id: id.clone(),
+            infra_name: "Peer".into(),
+            base_url: "http://192.0.2.30:8420".into(),
+            hosts: vec!["192.0.2.30".into()],
+            auth_mode: InfraAuthMode::Disabled,
+            configured_auth_mode: InfraAuthMode::Disabled,
+        };
+        {
+            let mut cache = peer_cache().lock().unwrap_or_else(|e| e.into_inner());
+            // Left over from before the infra's endpoint list changed: an old failure.
+            cache.insert(
+                format!("{id}|http://192.0.2.30:8430"),
+                CachedPeerEntry {
+                    checked_at: Instant::now()
+                        .checked_sub(Duration::from_secs(600))
+                        .unwrap_or_else(Instant::now),
+                    peer: None,
+                    consecutive_failures: 5,
+                    probing: false,
+                },
+            );
+            cache.insert(
+                format!("{id}|http://192.0.2.30:8430,http://192.0.2.30:8420"),
+                CachedPeerEntry {
+                    checked_at: Instant::now(),
+                    peer: Some(peer),
+                    consecutive_failures: 0,
+                    probing: false,
+                },
+            );
+        }
+        for _ in 0..20 {
+            assert_eq!(live_peer_cache_snapshot(&id).0, Some(true));
+        }
+        invalidate_peer_cache_for_infra(&id);
     }
 }
