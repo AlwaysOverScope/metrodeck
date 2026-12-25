@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- **machines, federation**: A remote machine no longer shows as offline while it's answering. When a machine's endpoint list changed, its old reachability result stayed in the cache, and the Machines status could read that stale failure instead of the current result. So a healthy homelab flickered between online and offline even while its sessions were loading. Stale entries are now dropped, and the status always uses the newest check.
+
 ## [v0.3.22] - 2026-12-25
 
 ### Features
