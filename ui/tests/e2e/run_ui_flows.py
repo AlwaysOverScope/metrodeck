@@ -179,6 +179,7 @@ class FlowHarness:
         page.add_init_script(
             f"""
             (() => {{
+              if (window.top !== window) return;
               if (!localStorage.getItem('__e2e_seeded')) {{
                 localStorage.setItem('__e2e_seeded', '1');
                 const seededSettings = JSON.stringify({{
