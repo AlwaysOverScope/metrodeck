@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [v0.3.22] - 2026-12-25
+
+### Features
+
+- **notes, presentations, mcp**: Added first-class **Presentations (`.deck.json`)** note type across Notes/Projects, SpecFlow, backend vault/sync, and MCP (#295):
+  - **Slide Builder (PowerPoint-style)**: 8 structured layouts, 5 themes, direct click-to-edit 16:9 canvas, slide filmstrip (add, layout picker, reorder, duplicate, delete), collapsible speaker notes, undo/redo, and fullscreen Presenter Mode with keyboard navigation and speaker notes HUD.
+  - **HTML-Driven Slides**: Custom HTML/CSS/JS slides (with deck-level shared CSS and theme CSS variables) rendered safely inside a sandboxed 16:9 iframe with Split / Preview / Code tabs — freely mixable with structured slides in the same deck.
+  - **Zero-dependency Exports**: Native widescreen 16:9 PowerPoint (`.pptx`), multi-page PDF (`.pdf`), and standalone offline HTML (`.html`) exports with Save As and export completion notifications.
+  - **Backend & MCP (`presentation_define`)**: Full `.deck.json` vault scanning, version history summaries, twin `.context` pairing, cloud/storage sync with 3-way structural slide-ID conflict merging, and the new `presentation_define` MCP tool so agents can create or upsert slides in structured or HTML mode.
+
+### Fixes
+
+- **work, sync, federation**: Question prompts (`ask_user` / `user_question` cards and live TUI/ACP interactive prompts) now stay docked steadily without randomly disappearing and reappearing while actions are running (#296):
+  - Immediately patches and invalidates both `federated_approvals_swr` and `federated_approvals_fallback_cache` whenever remote `approval.*` SSE events arrive or remote decisions complete, and extends transient peer timeout fallback grace from `12s` to `90s`.
+  - Added `reconcileApprovalsSnapshot` with a 90s pending-absence grace window so pending questions survive stale/incomplete polls during active actions while still clearing immediately once answered or dismissed.
+  - Kept live interactive prompts docked across `working` / `waiting_on_subagents` status updates, prevented sidebar `prefetchOnly` transcript fetches from clearing active prompts, and preserved typed Q&A answers/selections across re-renders.
+
 ## [v0.3.21] - 2026-12-25
 
 ### Features
