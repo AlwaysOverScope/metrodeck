@@ -15049,7 +15049,9 @@ async function quickApproveSessionReview(approvalId: string) {
                       :title="
                         qItem.outboxStatus === 'failed'
                           ? 'Retry sending queued prompt'
-                          : 'Interrupt current turn & send immediately'
+                          : activeSessionTransport === 'acp'
+                            ? 'Push into active turn without interrupting'
+                            : 'Interrupt current turn & send immediately'
                       "
                       @click="quickSendQueuedPrompt(qItem)"
                     >
@@ -15398,7 +15400,11 @@ async function quickApproveSessionReview(approvalId: string) {
                   :class="{ 't3-quick-send-btn--armed': composerCtrlCue.highlightSendNow }"
                   :disabled="composerSendProgress.busy"
                   :aria-busy="composerSendProgress.busy"
-                  title="Interrupt current turn & send immediately (Ctrl+Enter)"
+                  :title="
+                    activeSessionTransport === 'acp'
+                      ? 'Push into active turn without interrupting (Ctrl+Enter)'
+                      : 'Interrupt current turn & send immediately (Ctrl+Enter)'
+                  "
                   @click="sendPrompt(true)"
                 >
                   <span
