@@ -229,11 +229,12 @@ export function isContextPath(path: string | null | undefined): boolean {
 }
 
 /**
- * Derive the canonical twin `.context` relative path paired with a SpecFlow spec or board.
+ * Derive the canonical twin `.context` relative path paired with a SpecFlow spec, board, or presentation.
  * Examples:
  * - `Auth.md` -> `Auth.context`
  * - `Backend/Auth.md` -> `Backend/Auth.context`
  * - `Arch/Flow.board.json` -> `Arch/Flow.context`
+ * - `Review/Demo.deck.json` -> `Review/Demo.context`
  */
 export function contextPathForSpec(specPath: string): string {
   const clean = (specPath || '').trim().replace(/^\/+/, '');
@@ -241,6 +242,9 @@ export function contextPathForSpec(specPath: string): string {
   if (clean.toLowerCase().endsWith('.context')) return clean;
   if (clean.toLowerCase().endsWith('.board.json')) {
     return `${clean.slice(0, -'.board.json'.length)}.context`;
+  }
+  if (clean.toLowerCase().endsWith('.deck.json')) {
+    return `${clean.slice(0, -'.deck.json'.length)}.context`;
   }
   if (clean.toLowerCase().endsWith('.md')) {
     return `${clean.slice(0, -'.md'.length)}.context`;

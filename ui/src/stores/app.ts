@@ -1335,9 +1335,9 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function notifyExportLanded(
-    kind: 'PDF' | 'PNG',
+    kind: 'PDF' | 'PNG' | 'PPTX' | 'HTML',
     result: Pick<SaveExportResult, 'filename' | 'path' | 'method' | 'saved' | 'cancelled'>,
-    subject: 'Diagram' | 'Note' = 'Diagram'
+    subject: 'Diagram' | 'Note' | 'Presentation' = 'Diagram'
   ) {
     if (result.cancelled || !result.saved) return;
     const { title, detail } = formatExportLandingNotification(kind, result, subject);

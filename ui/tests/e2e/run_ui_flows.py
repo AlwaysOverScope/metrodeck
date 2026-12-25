@@ -4428,6 +4428,144 @@ def test_44_project_switch_restores_note_and_diagram(page: Page, h: FlowHarness)
     h.assert_no_runtime_errors("project_switch_restores_note_and_diagram")
 
 
+def test_45_presentations_slide_builder_html_mcp_and_exports(page: Page, h: FlowHarness) -> None:
+    """Presentations (.deck.json) support PowerPoint-style structured slides, sandboxed HTML-driven
+    slides, MCP presentation_define, fullscreen Present mode, and PPTX/PDF/HTML export."""
+    h.goto_hash(page, "/specflow")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+
+    projects = http_json(f"{h.daemon_url}/api/v1/projects")
+    proj_list = projects.get("projects") if isinstance(projects, dict) else projects
+    assert isinstance(proj_list, list) and len(proj_list) > 0
+    active_proj_id = page.locator(".sf-sidebar select").first.input_value() or proj_list[0]["id"]
+
+    # 1. Verify MCP tools/list exposes presentation_define
+    mcp_url = f"{h.daemon_url}/mcp?project_id={active_proj_id}&agent_name=e2e-presenter"
+    tools_resp = http_json(
+        mcp_url,
+        method="POST",
+        body={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+    )
+    tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
+    assert "presentation_define" in tool_names, "presentation_define missing from MCP tools/list"
+
+    # 2. Define a mixed PowerPoint + custom HTML presentation via MCP presentation_define
+    call_resp = http_json(
+        mcp_url,
+        method="POST",
+        body={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "presentation_define",
+                "arguments": {
+                    "path": "McpLaunchDeck",
+                    "title": "Q4 Launch Review",
+                    "mode": "slides",
+                    "theme": "obsidian",
+                    "slides": [
+                        {
+                            "id": "s-cover",
+                            "kind": "slide",
+                            "layout": "title",
+                            "kicker": "QUARTERLY BRIEFING",
+                            "title": "Q4 Launch Review",
+                            "subtitle": "Unified Presentations in MetroDeck",
+                            "notes": "Welcome everyone to the Q4 review.",
+                        },
+                        {
+                            "id": "s-html",
+                            "kind": "html",
+                            "layout": "html",
+                            "title": "Live Telemetry Canvas",
+                            "html": "<div style='padding:64px;font-family:sans-serif'><h1 id='custom-kpi'>99.99% Availability</h1><p>Custom agent-authored HTML slide</p></div>",
+                            "notes": "Rendered inside a sandboxed 16:9 iframe.",
+                        },
+                    ],
+                },
+            },
+        },
+    )
+    assert call_resp["result"].get("isError") is not True, f"MCP call failed: {call_resp}"
+    mcp_payload = json.loads(call_resp["result"]["content"][0]["text"])
+    assert mcp_payload["path"].endswith("McpLaunchDeck.deck.json")
+    assert mcp_payload["slide_count"] == 2
+    assert mcp_payload["html_slide_count"] == 1
+
+    # 3. Reload SpecFlow, open McpLaunchDeck, verify structured Slide 1 + sandboxed HTML Slide 2
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator(".sf-sidebar").first).to_be_visible(timeout=8_000)
+    deck_row = page.locator(".sf-tree-row--file", has_text="McpLaunchDeck").first
+    expect(deck_row).to_be_visible(timeout=8_000)
+    expect(deck_row.locator(".sf-doc-kind--deck")).to_have_text("Deck", timeout=5_000)
+    deck_row.click()
+
+    deck_root = page.get_by_test_id("presentation-deck-root").first
+    expect(deck_root).to_be_visible(timeout=8_000)
+    expect(deck_root.get_by_test_id("deck-slide-stage")).to_be_visible(timeout=5_000)
+    title_input = deck_root.get_by_test_id("slide-title-input").first
+    expect(title_input).to_have_value("Q4 Launch Review", timeout=5_000)
+
+    # Switch to Slide 2 (HTML-driven) and verify sandboxed iframe renders custom HTML
+    deck_root.get_by_test_id("deck-thumb-1").click()
+    html_stage = deck_root.get_by_test_id("deck-html-stage").first
+    expect(html_stage).to_be_visible(timeout=5_000)
+    iframe = html_stage.locator("iframe").first
+    expect(iframe).to_be_visible(timeout=5_000)
+    assert iframe.get_attribute("sandbox") == "allow-scripts"
+    srcdoc = iframe.get_attribute("srcdoc") or ""
+    assert "99.99% Availability" in srcdoc
+
+    # Add a 3rd slide via the Slide Builder filmstrip
+    deck_root.get_by_test_id("deck-add-slide-btn").click()
+    expect(deck_root.get_by_test_id("deck-thumb-2")).to_be_visible(timeout=5_000)
+
+    # 4. Launch fullscreen Present mode, navigate, and exit
+    deck_root.get_by_test_id("deck-present-btn").click()
+    overlay = page.get_by_test_id("deck-presenter-overlay").first
+    expect(overlay).to_be_visible(timeout=5_000)
+    expect(overlay.get_by_test_id("deck-presenter-counter")).to_contain_text("/ 3", timeout=5_000)
+    overlay.get_by_test_id("deck-presenter-exit-btn").click()
+    expect(overlay).to_be_hidden(timeout=5_000)
+
+    # 5. Export PowerPoint (.pptx), PDF, and standalone HTML via top-right Export menu and verify bytes
+    for menu_testid, expected_ext, magic in [
+        ("sf-deck-export-pptx-btn", ".pptx", b"PK\x03\x04"),
+        ("sf-deck-export-pdf-btn", ".pdf", b"%PDF-1.4"),
+        ("sf-deck-export-html-btn", ".html", b"<!DOCTYPE html>"),
+    ]:
+        page.get_by_test_id("sf-export-deck-btn").click()
+        with page.expect_download(timeout=10_000) as dl_info:
+            page.get_by_test_id(menu_testid).click()
+        dl = dl_info.value
+        assert dl.suggested_filename.endswith(expected_ext), f"Unexpected export filename: {dl.suggested_filename}"
+        dl_path = dl.path()
+        assert dl_path is not None
+        raw = Path(dl_path).read_bytes()
+        assert raw.startswith(magic), f"Export {dl.suggested_filename} did not start with {magic!r}"
+
+    # 6. Create an HTML-driven Presentation directly from ProjectsView (/projects)
+    h.goto_hash(page, "/projects")
+    expect(page.locator(".vault-tree").first).to_be_visible(timeout=8_000)
+    page.get_by_test_id("vault-new-deck-btn").click()
+    root_btn = page.locator(".vault-create-root-btn").first
+    if root_btn.is_visible():
+        root_btn.click()
+    page.get_by_test_id("vault-deck-mode-html").click()
+    create_input = page.locator(".vault-create-input").first
+    expect(create_input).to_be_visible(timeout=5_000)
+    create_input.fill("InteractiveDemo")
+    create_input.press("Enter")
+
+    created_row = page.locator(".vault-tree .tree-row[data-rel-path$='InteractiveDemo.deck.json']").first
+    expect(created_row).to_be_visible(timeout=8_000)
+    expect(page.get_by_test_id("presentation-deck-root").first).to_be_visible(timeout=8_000)
+    expect(page.get_by_test_id("deck-html-stage").first).to_be_visible(timeout=8_000)
+
+    h.assert_no_runtime_errors("presentations_slide_builder_html_mcp_and_exports")
+
+
 TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("01_boot_and_setup_connection", test_01_boot_and_setup_connection),
     ("02_add_infra_validation_and_registration", test_02_add_infra_validation_and_registration),
@@ -4473,6 +4611,7 @@ TESTS: list[tuple[str, Callable[[Page, FlowHarness], None]]] = [
     ("42_sidebar_drag_and_drop_reorganize", test_42_sidebar_drag_and_drop_reorganize),
     ("43_canvas_copy_paste_between_diagrams", test_43_canvas_copy_paste_between_diagrams),
     ("44_project_switch_restores_note_and_diagram", test_44_project_switch_restores_note_and_diagram),
+    ("45_presentations_slide_builder_html_mcp_and_exports", test_45_presentations_slide_builder_html_mcp_and_exports),
 ]
 
 

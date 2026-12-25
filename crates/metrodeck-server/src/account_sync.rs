@@ -1335,7 +1335,9 @@ pub(crate) fn collect_disk_notes_readonly(
                 walk(base, &path, out, meta_out);
             } else if meta.is_file() {
                 let low = name_str.to_lowercase();
-                let max_bytes = if low.ends_with(".board.json") || low.ends_with(".context") {
+                let max_bytes = if low.ends_with(".deck.json") {
+                    1024 * 1024
+                } else if low.ends_with(".board.json") || low.ends_with(".context") {
                     512 * 1024
                 } else if low.ends_with(".md") || low.ends_with(".txt") {
                     256 * 1024

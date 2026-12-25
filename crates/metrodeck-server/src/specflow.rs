@@ -128,6 +128,7 @@ pub fn is_syncable_notes_rel_path(rel_path: &str) -> bool {
         || low.ends_with(".txt")
         || low.ends_with(".context")
         || low.ends_with(".board.json")
+        || low.ends_with(".deck.json")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
