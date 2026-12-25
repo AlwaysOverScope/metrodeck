@@ -23,6 +23,7 @@ export interface DroppedMetroDeckEntry {
   name: string;
   kind: 'file' | 'folder';
   isBoard?: boolean;
+  isDeck?: boolean;
 }
 
 export interface DroppedNodeSpec {
@@ -83,6 +84,7 @@ export function parseDroppedMetroDeckEntry(raw: string | null | undefined): Drop
       name,
       kind,
       isBoard: Boolean(parsed.isBoard ?? parsed.rel_path.toLowerCase().endsWith('.board.json')),
+      isDeck: Boolean(parsed.isDeck ?? parsed.rel_path.toLowerCase().endsWith('.deck.json')),
     };
   } catch {
     return null;
@@ -124,7 +126,7 @@ export function extractMermaidFromDropText(raw: string | null | undefined): stri
 }
 
 function stripNoteExtension(name: string): string {
-  return name.replace(/\.board\.json$/i, '').replace(/\.md$/i, '');
+  return name.replace(/\.board\.json$/i, '').replace(/\.deck\.json$/i, '').replace(/\.md$/i, '');
 }
 
 /**
@@ -154,6 +156,16 @@ export function classifyDroppedPayload(payload: {
         shape: 'rect',
         color: 'violet',
         text: `[[${display}]]\nCanvas Board`,
+        w: 220,
+        h: 96,
+      };
+    }
+    if (entry.isDeck) {
+      return {
+        type: 'shape',
+        shape: 'rect',
+        color: 'emerald',
+        text: `[[${display}]]\nPresentation`,
         w: 220,
         h: 96,
       };

@@ -408,12 +408,26 @@ interface BoardDocumentLike {
   [k: string]: unknown;
 }
 
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
+}
+
 function mergeByIdWithBase(
   baseList: BoardRecordLike[],
   localList: BoardRecordLike[],
   remoteList: BoardRecordLike[]
 ): BoardRecordLike[] {
-  const baseById = new Map(baseList.map((item) => [item.id, JSON.stringify(item)]));
+  const baseById = new Map(baseList.map((item) => [item.id, stableStringify(item)]));
   const localById = new Map(localList.map((item) => [item.id, item]));
   const remoteById = new Map(remoteList.map((item) => [item.id, item]));
 
@@ -435,8 +449,8 @@ function mergeByIdWithBase(
     const remoteItem = remoteById.get(id);
 
     if (localItem && remoteItem) {
-      const localStr = JSON.stringify(localItem);
-      const remoteStr = JSON.stringify(remoteItem);
+      const localStr = stableStringify(localItem);
+      const remoteStr = stableStringify(remoteItem);
       if (localStr === remoteStr) {
         out.push(localItem);
       } else if (baseStr && localStr === baseStr) {
@@ -449,12 +463,12 @@ function mergeByIdWithBase(
       }
     } else if (localItem && !remoteItem) {
       // Added locally OR deleted remotely: keep if added locally (not in base) or modified locally
-      if (!baseStr || JSON.stringify(localItem) !== baseStr) {
+      if (!baseStr || stableStringify(localItem) !== baseStr) {
         out.push(localItem);
       }
     } else if (!localItem && remoteItem) {
       // Added remotely OR deleted locally: keep if added remotely (not in base) or modified remotely
-      if (!baseStr || JSON.stringify(remoteItem) !== baseStr) {
+      if (!baseStr || stableStringify(remoteItem) !== baseStr) {
         out.push(remoteItem);
       }
     }
@@ -495,6 +509,47 @@ export function mergeCanvasBoardJson(
         Array.isArray(baseDoc.strokes) ? baseDoc.strokes : [],
         Array.isArray(localDoc.strokes) ? localDoc.strokes : [],
         Array.isArray(remoteDoc.strokes) ? remoteDoc.strokes : []
+      ),
+    };
+    return { merged: JSON.stringify(mergedDoc, null, 2), ok: true };
+  } catch {
+    return { merged: localJson, ok: false };
+  }
+}
+
+interface DeckDocumentLike {
+  version?: number;
+  title?: string;
+  mode?: string;
+  theme?: string;
+  aspectRatio?: string;
+  customCss?: string;
+  slides?: BoardRecordLike[];
+  [k: string]: unknown;
+}
+
+/**
+ * Structural 3-way merge for `.deck.json` presentations: merges slides by ID so
+ * concurrent edits to different slides on desktop/agent never erase each other.
+ */
+export function mergePresentationDeckJson(
+  baseJson: string | null | undefined,
+  localJson: string,
+  remoteJson: string
+): { merged: string; ok: boolean } {
+  try {
+    const localDoc = JSON.parse(localJson) as DeckDocumentLike;
+    const remoteDoc = JSON.parse(remoteJson) as DeckDocumentLike;
+    const baseDoc = baseJson ? (JSON.parse(baseJson) as DeckDocumentLike) : {};
+
+    const mergedDoc: DeckDocumentLike = {
+      ...remoteDoc,
+      ...localDoc,
+      version: Math.max(Number(remoteDoc.version ?? 1), Number(localDoc.version ?? 1)),
+      slides: mergeByIdWithBase(
+        Array.isArray(baseDoc.slides) ? baseDoc.slides : [],
+        Array.isArray(localDoc.slides) ? localDoc.slides : [],
+        Array.isArray(remoteDoc.slides) ? remoteDoc.slides : []
       ),
     };
     return { merged: JSON.stringify(mergedDoc, null, 2), ok: true };
