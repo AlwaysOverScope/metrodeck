@@ -400,7 +400,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "notes_list",
-            "description": "List all Markdown spec notes, twin .context files, folders, and FigJam .board.json canvases in the project's .metrodeck/notes/ vault.",
+            "description": "List all Markdown spec notes, twin .context files, folders, FigJam .board.json canvases, and .deck.json presentations in the project's .metrodeck/notes/ vault.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1134,6 +1134,46 @@ fn subagent_pool_mcp_tool_definitions() -> Vec<Value> {
 }
 
 fn canvas_mcp_tool_definitions() -> Vec<Value> {
+    let presentation_slide_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string", "description": "Optional slide ID (auto-generated as slide_1, slide_2, ... if omitted)." },
+            "kind": { "type": "string", "enum": ["slide", "structured", "html"], "description": "Slide engine: 'structured'/'slide' (structured layout) or 'html' (custom HTML/CSS/JS). Defaults to 'html' when html is provided or deck mode is 'html'." },
+            "layout": { "type": "string", "enum": ["title", "bullets", "two_column", "metrics", "code", "quote", "section", "blank", "html"] },
+            "title": { "type": "string" },
+            "subtitle": { "type": "string" },
+            "kicker": { "type": "string" },
+            "body": { "type": "string" },
+            "bullets": { "type": "array", "items": { "type": "string" } },
+            "left_title": { "type": "string" },
+            "left_bullets": { "type": "array", "items": { "type": "string" } },
+            "right_title": { "type": "string" },
+            "right_bullets": { "type": "array", "items": { "type": "string" } },
+            "metrics": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "value": { "type": "string" },
+                        "label": { "type": "string" },
+                        "detail": { "type": "string" }
+                    },
+                    "required": ["value", "label"]
+                }
+            },
+            "code": { "type": "string" },
+            "code_language": { "type": "string" },
+            "quote": { "type": "string" },
+            "quote_author": { "type": "string" },
+            "html": { "type": "string", "description": "Custom HTML markup for HTML-driven slides (rendered inside a sandboxed 1280x720 16:9 frame)." },
+            "css": { "type": "string", "description": "Optional slide-scoped CSS for HTML-driven slides." },
+            "js": { "type": "string", "description": "Optional slide-scoped JS executed inside the sandboxed iframe." },
+            "notes": { "type": "string", "description": "Optional speaker notes." },
+            "accent": { "type": "string", "description": "Optional hex accent override (e.g. '#38BDF8')." },
+            "background": { "type": "string", "description": "Optional CSS background override." }
+        }
+    });
+
     vec![json!({
         "name": "canvas_define_api_flow",
         "description": "Create or update a modern API Flow sequence diagram (vertical API service lifelines with top-to-bottom horizontal call-stack actions, HTTP/gRPC/SQL/event method badges, activation bars, latency pills, and phase groups) inside a Spatial Canvas board (.board.json) in .metrodeck/notes/. Automatically creates the .board.json if it does not exist, or upserts the api_flow node on an existing board while preserving all other nodes, connectors, and strokes. Use `notes_read` to inspect existing boards.",
@@ -1197,6 +1237,52 @@ fn canvas_mcp_tool_definitions() -> Vec<Value> {
                 "project_id": { "type": "string" }
             },
             "required": ["path", "services", "steps"]
+        }
+    }),
+    json!({
+        "name": "presentation_define",
+        "description": "Create or update a MetroDeck Presentation (.deck.json) in .metrodeck/notes/. Supports both PowerPoint-style structured slides (title, bullets, two_column, metrics, code, quote, section, blank) AND fully custom HTML/CSS/JS slides (kind='html') rendered in a sandboxed 16:9 slide viewport so agents can build bespoke visual/interactive decks. Also supports mixing structured and HTML slides in one deck, speaker notes, custom deck-level CSS, and merge_mode='upsert_slides' to update individual slides by id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative path under .metrodeck/notes/ (e.g. 'Reviews/Q3Roadmap.deck.json' or 'Q3Roadmap'; '.deck.json' is appended automatically if omitted)."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Presentation title (defaults to filename stem)."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["slides", "html"],
+                    "description": "Default authoring flavor: 'slides' for PowerPoint-style structured layouts or 'html' for HTML/CSS/JS driven decks."
+                },
+                "theme": {
+                    "type": "string",
+                    "enum": ["obsidian", "porcelain", "midnight", "warm_paper", "terminal"],
+                    "description": "Visual theme preset (default 'obsidian')."
+                },
+                "custom_css": {
+                    "type": "string",
+                    "description": "Optional shared CSS injected into every HTML slide in the presentation."
+                },
+                "merge_mode": {
+                    "type": "string",
+                    "enum": ["replace", "upsert_slides"],
+                    "description": "'replace' (default) replaces slides with the provided array; 'upsert_slides' updates matching slide IDs in-place and appends new slides."
+                },
+                "slides": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Ordered list of slides. Each slide may be a structured PowerPoint-style slide (kind='structured'/'slide') or custom HTML slide (kind='html').",
+                    "items": presentation_slide_schema
+                },
+                "summary": { "type": "string", "description": "Optional version history commit summary." },
+                "base_version": { "type": "integer", "description": "Optional optimistic-concurrency version_count from notes_read." },
+                "project_id": { "type": "string" }
+            },
+            "required": ["path", "slides"]
         }
     })]
 }
@@ -2406,6 +2492,97 @@ async fn execute_mcp_tool_direct(
                     "title": upserted.title,
                     "service_count": upserted.service_count,
                     "step_count": upserted.step_count,
+                    "updated_existing": upserted.updated_existing,
+                    "version_count": note.version_count,
+                })),
+                Err(e) => mcp_tool_err(e),
+            }
+        }
+        "presentation_define" => {
+            let raw_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_path.is_empty() {
+                return mcp_tool_err("`path` is required (e.g. 'Q3Roadmap.deck.json')");
+            }
+            let deck_path = normalize_deck_path(raw_path);
+            let existing_content = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .read_note(state, project_id.as_deref(), &deck_path)
+                    .await
+                    .ok()
+                    .map(|n| n.content)
+            } else {
+                read_note(state, project_id.as_deref(), &deck_path)
+                    .ok()
+                    .map(|n| n.content)
+            };
+            let fallback_title = deck_path
+                .rsplit('/')
+                .next()
+                .unwrap_or("Presentation")
+                .trim_end_matches(".deck.json")
+                .trim_end_matches(".DECK.JSON");
+            let upserted = match build_presentation_deck_update(
+                existing_content.as_deref(),
+                args,
+                fallback_title,
+            ) {
+                Ok(u) => u,
+                Err(e) => return mcp_tool_err(e),
+            };
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| {
+                    Some(format!(
+                        "{} {} presentation '{}' ({} slide{})",
+                        if upserted.updated_existing {
+                            "Updated"
+                        } else {
+                            "Created"
+                        },
+                        if upserted.mode == "html" { "HTML" } else { "slide" },
+                        upserted.title,
+                        upserted.slide_count,
+                        if upserted.slide_count == 1 { "" } else { "s" }
+                    ))
+                });
+            let wreq = WriteNoteRequest {
+                project_id,
+                path: deck_path.clone(),
+                content: upserted.deck_json,
+                author_kind: Some("session".into()),
+                author_label: Some(sender_label),
+                session_id: ctx.agent_id.clone(),
+                runtime: None,
+                summary,
+                base_version: args
+                    .get("base_version")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+            };
+            let res = if state.cloud_vault.is_cloud_notes_mode(state) {
+                state
+                    .cloud_vault
+                    .write_note_checked(state, &wreq)
+                    .await
+                    .map_err(crate::notes::NoteWriteError::into_string)
+            } else {
+                write_note_with_meta(state, &wreq)
+            };
+            match res {
+                Ok(note) => mcp_tool_ok(json!({
+                    "path": note.rel_path,
+                    "title": upserted.title,
+                    "mode": upserted.mode,
+                    "theme": upserted.theme,
+                    "slide_count": upserted.slide_count,
+                    "html_slide_count": upserted.html_slide_count,
                     "updated_existing": upserted.updated_existing,
                     "version_count": note.version_count,
                 })),
@@ -5200,6 +5377,326 @@ fn build_api_flow_board_update(
     })
 }
 
+struct PresentationDeckUpsert {
+    deck_json: String,
+    title: String,
+    mode: String,
+    theme: String,
+    slide_count: usize,
+    html_slide_count: usize,
+    updated_existing: bool,
+}
+
+fn normalize_deck_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".deck.json") {
+        trimmed.to_string()
+    } else if lower.ends_with(".md") {
+        format!("{}.deck.json", &trimmed[..trimmed.len() - 3])
+    } else if lower.ends_with(".html") {
+        format!("{}.deck.json", &trimmed[..trimmed.len() - 5])
+    } else if lower.ends_with(".json") {
+        format!("{}.deck.json", &trimmed[..trimmed.len() - 5])
+    } else {
+        format!("{trimmed}.deck.json")
+    }
+}
+
+fn build_presentation_deck_update(
+    existing_deck_json: Option<&str>,
+    args: &Value,
+    fallback_title: &str,
+) -> Result<PresentationDeckUpsert, String> {
+    const VALID_THEMES: &[&str] = &["obsidian", "porcelain", "midnight", "warm_paper", "terminal"];
+    const VALID_LAYOUTS: &[&str] = &[
+        "title",
+        "bullets",
+        "two_column",
+        "metrics",
+        "code",
+        "quote",
+        "section",
+        "blank",
+        "html",
+    ];
+
+    let raw_slides = args
+        .get("slides")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "`slides` must be a non-empty array".to_string())?;
+    if raw_slides.is_empty() {
+        return Err("`slides` must contain at least one slide".into());
+    }
+
+    let existing_val = existing_deck_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(|v| v.is_object());
+    let updated_existing = existing_val.is_some();
+
+    let default_mode = args
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "slides" || s == "html")
+        .or_else(|| {
+            existing_val
+                .as_ref()
+                .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(String::from))
+                .filter(|s| s == "slides" || s == "html")
+        })
+        .unwrap_or_else(|| {
+            let any_html = raw_slides.iter().any(|s| {
+                s.get("kind").and_then(|k| k.as_str()) == Some("html")
+                    || s.get("layout").and_then(|l| l.as_str()) == Some("html")
+                    || s.get("html")
+                        .and_then(|h| h.as_str())
+                        .map(|h| !h.trim().is_empty())
+                        .unwrap_or(false)
+            });
+            if any_html {
+                "html".to_string()
+            } else {
+                "slides".to_string()
+            }
+        });
+
+    let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            existing_val
+                .as_ref()
+                .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(String::from))
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| fallback_title.to_string());
+
+    let theme = args
+        .get("theme")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| VALID_THEMES.contains(&s.as_str()))
+        .or_else(|| {
+            existing_val
+                .as_ref()
+                .and_then(|v| v.get("theme").and_then(|t| t.as_str()).map(String::from))
+                .filter(|s| VALID_THEMES.contains(&s.as_str()))
+        })
+        .unwrap_or_else(|| "obsidian".to_string());
+
+    let custom_css = args
+        .get("custom_css")
+        .or_else(|| args.get("customCss"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| {
+            existing_val
+                .as_ref()
+                .and_then(|v| v.get("customCss").and_then(|c| c.as_str()).map(String::from))
+        });
+
+    let merge_mode = args
+        .get("merge_mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "replace".to_string());
+
+    let str_arr = |obj: &serde_json::Map<String, Value>, k1: &str, k2: &str| -> Option<Vec<Value>> {
+        obj.get(k1)
+            .or_else(|| obj.get(k2))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
+                    .collect()
+            })
+    };
+
+    let mut normalized_slides: Vec<Value> = Vec::with_capacity(raw_slides.len());
+    for (idx, item) in raw_slides.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("slides[{idx}] must be an object"))?;
+        let slide_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("slide_{}", idx + 1));
+
+        let html_val = obj.get("html").and_then(|v| v.as_str()).map(String::from);
+        let explicit_kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let explicit_layout = obj
+            .get("layout")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| VALID_LAYOUTS.contains(&s.as_str()));
+
+        let is_html = matches!(explicit_kind.as_deref(), Some("html"))
+            || matches!(explicit_layout.as_deref(), Some("html"))
+            || html_val.as_deref().map(|h| !h.trim().is_empty()).unwrap_or(false)
+            || (explicit_kind.is_none() && explicit_layout.is_none() && default_mode == "html");
+
+        let kind = if is_html { "html" } else { "slide" };
+        let layout = if is_html {
+            "html".to_string()
+        } else {
+            explicit_layout.unwrap_or_else(|| {
+                if idx == 0 && obj.get("bullets").is_none() && obj.get("metrics").is_none() && obj.get("code").is_none() {
+                    "title".to_string()
+                } else if obj.get("metrics").is_some() {
+                    "metrics".to_string()
+                } else if obj.get("code").is_some() {
+                    "code".to_string()
+                } else if obj.get("quote").is_some() {
+                    "quote".to_string()
+                } else if obj.get("left_bullets").is_some() || obj.get("leftBullets").is_some() {
+                    "two_column".to_string()
+                } else {
+                    "bullets".to_string()
+                }
+            })
+        };
+
+        let slide_title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+
+        let mut map = serde_json::Map::new();
+        map.insert("id".into(), Value::String(slide_id));
+        map.insert("kind".into(), Value::String(kind.into()));
+        map.insert("layout".into(), Value::String(layout));
+        map.insert(
+            "title".into(),
+            Value::String(if slide_title.is_empty() {
+                format!("Slide {}", idx + 1)
+            } else {
+                slide_title
+            }),
+        );
+
+        for (src1, src2, dst) in [
+            ("subtitle", "subtitle", "subtitle"),
+            ("kicker", "kicker", "kicker"),
+            ("body", "body", "body"),
+            ("left_title", "leftTitle", "leftTitle"),
+            ("right_title", "rightTitle", "rightTitle"),
+            ("code", "code", "code"),
+            ("code_language", "codeLanguage", "codeLanguage"),
+            ("quote", "quote", "quote"),
+            ("quote_author", "quoteAuthor", "quoteAuthor"),
+            ("css", "css", "css"),
+            ("js", "js", "js"),
+            ("notes", "notes", "notes"),
+            ("accent", "accent", "accent"),
+            ("background", "background", "background"),
+        ] {
+            if let Some(s) = obj.get(src1).or_else(|| obj.get(src2)).and_then(|v| v.as_str()) {
+                if !s.is_empty() {
+                    map.insert(dst.into(), Value::String(s.to_string()));
+                }
+            }
+        }
+        if let Some(html) = html_val {
+            map.insert("html".into(), Value::String(html));
+        }
+        if let Some(b) = str_arr(obj, "bullets", "bullets") {
+            map.insert("bullets".into(), Value::Array(b));
+        }
+        if let Some(b) = str_arr(obj, "left_bullets", "leftBullets") {
+            map.insert("leftBullets".into(), Value::Array(b));
+        }
+        if let Some(b) = str_arr(obj, "right_bullets", "rightBullets") {
+            map.insert("rightBullets".into(), Value::Array(b));
+        }
+        if let Some(metrics) = obj.get("metrics").and_then(|v| v.as_array()) {
+            let clean_metrics: Vec<Value> = metrics
+                .iter()
+                .filter_map(|m| {
+                    let mo = m.as_object()?;
+                    let value = mo.get("value").and_then(|v| v.as_str())?.trim();
+                    let label = mo.get("label").and_then(|v| v.as_str())?.trim();
+                    let mut out = serde_json::Map::new();
+                    out.insert("value".into(), Value::String(value.to_string()));
+                    out.insert("label".into(), Value::String(label.to_string()));
+                    if let Some(d) = mo.get("detail").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        out.insert("detail".into(), Value::String(d.trim().to_string()));
+                    }
+                    Some(Value::Object(out))
+                })
+                .collect();
+            if !clean_metrics.is_empty() {
+                map.insert("metrics".into(), Value::Array(clean_metrics));
+            }
+        }
+
+        normalized_slides.push(Value::Object(map));
+    }
+
+    let final_slides: Vec<Value> = if merge_mode == "upsert_slides" {
+        let mut merged = existing_val
+            .as_ref()
+            .and_then(|v| v.get("slides").and_then(|s| s.as_array()).cloned())
+            .unwrap_or_default();
+        for incoming in normalized_slides {
+            let incoming_id = incoming.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(pos) = merged
+                .iter()
+                .position(|s| s.get("id").and_then(|v| v.as_str()) == Some(incoming_id))
+            {
+                merged[pos] = incoming;
+            } else {
+                merged.push(incoming);
+            }
+        }
+        merged
+    } else {
+        normalized_slides
+    };
+
+    let html_slide_count = final_slides
+        .iter()
+        .filter(|s| s.get("kind").and_then(|v| v.as_str()) == Some("html"))
+        .count();
+
+    let mut deck_obj = serde_json::Map::new();
+    deck_obj.insert("version".into(), json!(1));
+    deck_obj.insert("title".into(), Value::String(title.clone()));
+    deck_obj.insert("mode".into(), Value::String(default_mode.clone()));
+    deck_obj.insert("theme".into(), Value::String(theme.clone()));
+    deck_obj.insert("aspectRatio".into(), Value::String("16:9".into()));
+    if let Some(css) = custom_css {
+        if !css.trim().is_empty() {
+            deck_obj.insert("customCss".into(), Value::String(css));
+        }
+    }
+    deck_obj.insert("slides".into(), Value::Array(final_slides.clone()));
+
+    let deck_json = serde_json::to_string_pretty(&Value::Object(deck_obj))
+        .map_err(|e| format!("Failed to serialize presentation deck JSON: {e}"))?;
+
+    Ok(PresentationDeckUpsert {
+        deck_json,
+        title,
+        mode: default_mode,
+        theme,
+        slide_count: final_slides.len(),
+        html_slide_count,
+        updated_existing,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5222,6 +5719,7 @@ mod tests {
         assert!(names.contains(&"notes_write"));
         assert!(names.contains(&"notes_check"));
         assert!(names.contains(&"canvas_define_api_flow"));
+        assert!(names.contains(&"presentation_define"));
         assert!(names.contains(&"specflow_context_read"));
         assert!(names.contains(&"specflow_context_write"));
         assert!(names.contains(&"specflow_task_read"));
@@ -6772,5 +7270,76 @@ mod tests {
         let err = build_api_flow_board_update(None, &bad_args, "Bad").unwrap_err();
         assert!(err.contains("ghost_svc"));
         assert!(err.contains("web"));
+    }
+
+    #[test]
+    fn presentation_define_supports_slides_html_and_upsert_mode() {
+        assert_eq!(normalize_deck_path("Q3Roadmap"), "Q3Roadmap.deck.json");
+        assert_eq!(normalize_deck_path("Reviews/Q3.deck.json"), "Reviews/Q3.deck.json");
+        assert_eq!(normalize_deck_path("Pitch.html"), "Pitch.deck.json");
+
+        let args = json!({
+            "path": "Reviews/Q3Roadmap",
+            "title": "Q3 Architecture",
+            "mode": "slides",
+            "theme": "midnight",
+            "slides": [
+                {
+                    "id": "s_cover",
+                    "layout": "title",
+                    "kicker": "Q3 Review",
+                    "title": "MetroDeck Q3 Roadmap",
+                    "subtitle": "Presentations + Canvas"
+                },
+                {
+                    "id": "s_html",
+                    "kind": "html",
+                    "title": "Custom Topology",
+                    "html": "<div class=\"hero\">Custom Agent Visual</div>",
+                    "css": ".hero { font-size: 48px; }",
+                    "notes": "Explain custom topology"
+                }
+            ]
+        });
+        let created = build_presentation_deck_update(None, &args, "Q3Roadmap").unwrap();
+        assert!(!created.updated_existing);
+        assert_eq!(created.slide_count, 2);
+        assert_eq!(created.html_slide_count, 1);
+        assert_eq!(created.theme, "midnight");
+
+        // Upsert updates s_html in-place and appends s_metrics while keeping s_cover
+        let upsert_args = json!({
+            "path": "Reviews/Q3Roadmap.deck.json",
+            "merge_mode": "upsert_slides",
+            "slides": [
+                {
+                    "id": "s_html",
+                    "kind": "html",
+                    "title": "Custom Topology v2",
+                    "html": "<div>Updated HTML</div>"
+                },
+                {
+                    "id": "s_metrics",
+                    "layout": "metrics",
+                    "title": "Key KPIs",
+                    "metrics": [
+                        { "value": "99.99%", "label": "Uptime", "detail": "+0.04% QoQ" }
+                    ]
+                }
+            ]
+        });
+        let updated = build_presentation_deck_update(
+            Some(&created.deck_json),
+            &upsert_args,
+            "Q3Roadmap",
+        )
+        .unwrap();
+        assert!(updated.updated_existing);
+        assert_eq!(updated.slide_count, 3);
+        let parsed: Value = serde_json::from_str(&updated.deck_json).unwrap();
+        let slides = parsed["slides"].as_array().unwrap();
+        assert_eq!(slides[0]["id"], "s_cover");
+        assert_eq!(slides[1]["title"], "Custom Topology v2");
+        assert_eq!(slides[2]["layout"], "metrics");
     }
 }
