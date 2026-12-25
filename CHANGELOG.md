@@ -9,6 +9,10 @@
   - Added live `AcpManager::set_session_model` (`session/set_model`) for StandardAcp (AGY) so model switches apply in-place without disrupting running subagents, while Claude/Codex ACP sessions respawn on the next turn preserving conversation history and tmux sessions offer one-click **Save & Restart** (relaunching with updated `--model`/`--effort` and resuming the conversation).
   - Wired `--model` and `-c model_reasoning_effort=...` support for Codex across both ACP (`codex app-server`) and tmux launchers, plus Custom Model ID input for any runtime.
 
+### Fixes
+
+- **canvas, macos**: Trackpad pinch-to-zoom now works in diagrams in the macOS app. WebKit reports a pinch as `gesturestart`/`gesturechange` events rather than Ctrl+wheel, which the canvas didn't handle, so pinching did nothing on Mac.
+
 ## [v0.3.20] - 2026-12-23
 
 ### Improvements
