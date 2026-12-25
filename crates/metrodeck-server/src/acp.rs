@@ -14,10 +14,10 @@
 //!   Native JSON-RPC 2.0 (`initialize`, `thread/start|resume`, `turn/start`, `turn/interrupt`,
 //!   `item/agentMessage/delta`, `item/reasoning/*Delta`, `item/commandExecution|fileChange/requestApproval`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use metrodeck_protocol::{
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{oneshot, Mutex, Notify, RwLock};
 
 use crate::state::AppState;
 use crate::transcript::{TranscriptMessage, TranscriptToolCall};
@@ -105,6 +105,23 @@ pub struct AcpLiveState {
     active_thinking_block: Option<(u64, i64)>,
 }
 
+/// Outcome of attempting to push/steer a follow-up prompt directly into an active ACP turn
+/// without interrupting/cancelling the in-flight execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpMidTurnSteerOutcome {
+    /// Delivered directly into the active ACP turn (AGY concurrent `session/prompt`,
+    /// Claude mid-turn `stream-json` user frame, or Codex `turn/steer`).
+    /// The existing turn runner stays alive as the single owner of completion & tail drain.
+    InjectedIntoActiveTurn,
+    /// No active parent turn is currently in flight (e.g. turn just completed or session is
+    /// `WaitingOnSubagents` with only background work running). Caller may start a fresh
+    /// turn without cancelling anything.
+    NoActiveTurn,
+    /// The active turn cannot accept mid-turn steering (e.g. blocked on a permission prompt,
+    /// strict ACP v1 adapter rejecting concurrent `session/prompt`, or Codex `/compact`).
+    Rejected(String),
+}
+
 pub struct AcpLiveSnapshot {
     pub session_id: Option<String>,
     pub messages: Vec<TranscriptMessage>,
@@ -136,6 +153,31 @@ pub struct AcpSessionHandle {
     /// In-flight `session/prompt` RPC id (`StandardAcp`), so a cancel that the agent ignores can
     /// still force the turn to unwind instead of hanging for the full turn timeout.
     active_turn_rpc: Mutex<Option<u64>>,
+    /// Follow-up `session/prompt` RPCs accepted mid-turn (`StandardAcp`, e.g. `agy acp`), where
+    /// the child supersedes the previous `session/prompt` RPC and transfers turn ownership to the
+    /// steered RPC without cancelling backend work.
+    steered_prompt_rpcs: Mutex<VecDeque<(u64, oneshot::Receiver<Result<Value, String>>)>>,
+    /// Count of in-flight `StandardAcp` steer probes deciding whether the child accepted a
+    /// concurrent `session/prompt`. `run_prompt_with_command_id` waits for this to reach 0 before
+    /// finishing a turn so a superseded RPC #1 never races ahead of pushing RPC #2.
+    standard_acp_steer_in_flight: AtomicU32,
+    steer_gate_notify: Notify,
+    /// Signaled whenever any JSON-RPC response resolves in `resolve_jsonrpc_response`.
+    rpc_resolved_notify: Notify,
+    /// Number of mid-turn `user` frames injected onto Claude `stream-json` stdin during the
+    /// active turn. Used to distinguish mid-turn folding (1 `result`, then silent) from a late
+    /// end-of-turn race (2 `result`s where Claude immediately starts a follow-up turn).
+    claude_mid_turn_steers: AtomicU32,
+    /// Monotonic counter of non-`result` substantive Claude stream frames (`stream_event`,
+    /// `assistant`, `system`, `user`), paired with `claude_activity_notify` for race-free
+    /// post-`result` follow-up turn detection after a mid-turn steer.
+    claude_frame_seq: AtomicU64,
+    claude_last_result_frame_seq: AtomicU64,
+    claude_activity_notify: Notify,
+    /// Buffers a follow-up Claude `result` frame if it arrives in the brief scheduling gap
+    /// between Turn 1 resolving `turn_waiter` and the turn loop re-arming `turn_waiter` after
+    /// a mid-turn steer.
+    buffered_claude_results: Mutex<VecDeque<Result<(String, String), String>>>,
     /// Deadlines for turn-completion frames (`result` / `turn/completed`) still expected for
     /// turns already resolved locally by a cancel; they must never resolve a *newer* turn.
     /// Expiring entries matters: a cancelled turn that never emits its trailing frame would
@@ -194,6 +236,38 @@ impl Drop for PendingPromptGuard {
     }
 }
 
+fn saturating_dec_u32(counter: &AtomicU32) {
+    let mut cur = counter.load(Ordering::SeqCst);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+struct StandardAcpSteerGateGuard<'a> {
+    handle: &'a AcpSessionHandle,
+}
+
+impl<'a> StandardAcpSteerGateGuard<'a> {
+    fn enter(handle: &'a AcpSessionHandle) -> Self {
+        handle
+            .standard_acp_steer_in_flight
+            .fetch_add(1, Ordering::SeqCst);
+        Self { handle }
+    }
+}
+
+impl Drop for StandardAcpSteerGateGuard<'_> {
+    fn drop(&mut self) {
+        self.handle
+            .standard_acp_steer_in_flight
+            .fetch_sub(1, Ordering::SeqCst);
+        self.handle.steer_gate_notify.notify_waiters();
+    }
+}
+
 /// How long a cancelled turn may still claim its trailing completion frame.
 const STALE_TURN_CREDIT_TTL: Duration = Duration::from_secs(15);
 
@@ -242,24 +316,13 @@ impl AcpSessionHandle {
         self.call_rpc_inner(method, params, timeout, false).await
     }
 
-    /// Like [`Self::call_rpc`], but records the in-flight RPC id as the session's active turn so
-    /// [`AcpManager::cancel_turn`] can force it to unwind if the agent ignores `session/cancel`.
-    async fn call_rpc_as_turn(
+    /// Send a JSON-RPC request and return `(rpc_id, rx)` without waiting for the response.
+    async fn send_rpc_no_wait(
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
-    ) -> Result<Value, String> {
-        self.call_rpc_inner(method, params, timeout, true).await
-    }
-
-    async fn call_rpc_inner(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
         track_as_turn: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, String>>), String> {
         let id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -280,18 +343,41 @@ impl AcpSessionHandle {
             self.clear_active_turn_rpc(track_as_turn, id).await;
             return Err(e);
         }
-        let out = if track_as_turn {
-            match await_turn_until_child_goes_silent(self, rx, timeout).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(format!("ACP process exited while awaiting `{method}`")),
-                Err(_) => {
-                    self.pending_rpcs.lock().await.remove(&id);
-                    Err(format!(
-                        "ACP `{method}` timed out after {}s with no output",
-                        timeout.as_secs().max(1)
-                    ))
-                }
+        Ok((id, rx))
+    }
+
+    async fn await_turn_rpc(
+        &self,
+        method: &str,
+        id: u64,
+        rx: oneshot::Receiver<Result<Value, String>>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let out = match await_turn_until_child_goes_silent(self, rx, timeout).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(format!("ACP process exited while awaiting `{method}`")),
+            Err(_) => {
+                self.pending_rpcs.lock().await.remove(&id);
+                Err(format!(
+                    "ACP `{method}` timed out after {}s with no output",
+                    timeout.as_secs().max(1)
+                ))
             }
+        };
+        self.clear_active_turn_rpc(true, id).await;
+        out
+    }
+
+    async fn call_rpc_inner(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        track_as_turn: bool,
+    ) -> Result<Value, String> {
+        let (id, rx) = self.send_rpc_no_wait(method, params, track_as_turn).await?;
+        if track_as_turn {
+            self.await_turn_rpc(method, id, rx, timeout).await
         } else {
             match tokio::time::timeout(timeout, rx).await {
                 Ok(Ok(res)) => res,
@@ -301,9 +387,7 @@ impl AcpSessionHandle {
                     Err(format!("ACP `{method}` timed out after {}s", timeout.as_secs()))
                 }
             }
-        };
-        self.clear_active_turn_rpc(track_as_turn, id).await;
-        out
+        }
     }
 
     async fn clear_active_turn_rpc(&self, tracked: bool, id: u64) {
@@ -846,6 +930,15 @@ impl AcpManager {
             turn_waiter: Mutex::new(None),
             turn_lock: Mutex::new(()),
             active_turn_rpc: Mutex::new(None),
+            steered_prompt_rpcs: Mutex::new(VecDeque::new()),
+            standard_acp_steer_in_flight: AtomicU32::new(0),
+            steer_gate_notify: Notify::new(),
+            rpc_resolved_notify: Notify::new(),
+            claude_mid_turn_steers: AtomicU32::new(0),
+            claude_frame_seq: AtomicU64::new(0),
+            claude_last_result_frame_seq: AtomicU64::new(0),
+            claude_activity_notify: Notify::new(),
+            buffered_claude_results: Mutex::new(VecDeque::new()),
             stale_turn_results: Mutex::new(Vec::new()),
             live: Mutex::new(AcpLiveState {
                 acp_session_id: initial_cid.clone(),
@@ -1100,36 +1193,62 @@ impl AcpManager {
         let mut timed_out = false;
         let turn_res: Result<String, String> = match handle.protocol {
             AcpProtocolKind::StandardAcp => {
+                handle.steered_prompt_rpcs.lock().await.clear();
                 let sid = handle.session_id.read().await.clone();
                 let blocks = parsed.to_standard_acp_blocks();
-                let res = handle
-                    .call_rpc_as_turn(
+                let res = match handle
+                    .send_rpc_no_wait(
                         "session/prompt",
                         json!({
                             "sessionId": sid,
                             "prompt": blocks,
                         }),
-                        turn_timeout,
+                        true,
                     )
                     .await
-                    .map(|result| {
-                        result
-                            .get("stopReason")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("end_turn")
-                            .to_string()
-                    })
-                    .or_else(|e| {
-                        // A clean JSON-RPC cancellation response from the child (e.g. -32800 /
-                        // "Request cancelled") means the child is healthy and cancelled the turn
-                        // cleanly — treat it as a normal `cancelled` stop reason so we do NOT
-                        // kill/recycle the child process and terminate its running subagents.
-                        if is_acp_graceful_cancel_error(&e) {
-                            Ok("cancelled".to_string())
-                        } else {
-                            Err(e)
+                {
+                    Err(e) => Err(e),
+                    Ok((mut current_rpc_id, mut current_rx)) => loop {
+                        let step_res = handle
+                            .await_turn_rpc("session/prompt", current_rpc_id, current_rx, turn_timeout)
+                            .await;
+                        // Wait if a mid-turn steer probe is actively deciding whether the child
+                        // accepted a concurrent `session/prompt` so we never race ahead of it.
+                        while handle.standard_acp_steer_in_flight.load(Ordering::SeqCst) > 0 {
+                            handle.steer_gate_notify.notified().await;
                         }
-                    });
+                        if let Some((next_rpc_id, next_rx)) =
+                            handle.steered_prompt_rpcs.lock().await.pop_front()
+                        {
+                            // The previous `session/prompt` RPC was superseded by a non-interrupting
+                            // mid-turn steer (e.g. `agy acp` `Lease.Steer`): keep the turn alive and
+                            // await the steered RPC until IT finishes.
+                            *handle.active_turn_rpc.lock().await = Some(next_rpc_id);
+                            current_rpc_id = next_rpc_id;
+                            current_rx = next_rx;
+                            continue;
+                        }
+                        break step_res;
+                    },
+                }
+                .map(|result| {
+                    result
+                        .get("stopReason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("end_turn")
+                        .to_string()
+                })
+                .or_else(|e| {
+                    // A clean JSON-RPC cancellation response from the child (e.g. -32800 /
+                    // "Request cancelled") means the child is healthy and cancelled the turn
+                    // cleanly — treat it as a normal `cancelled` stop reason so we do NOT
+                    // kill/recycle the child process and terminate its running subagents.
+                    if is_acp_graceful_cancel_error(&e) {
+                        Ok("cancelled".to_string())
+                    } else {
+                        Err(e)
+                    }
+                });
                 if let Err(ref e) = res {
                     if e.contains("timed out") {
                         timed_out = true;
@@ -1138,7 +1257,9 @@ impl AcpManager {
                 res
             }
             AcpProtocolKind::ClaudeStreamJson => {
-                let (tx, rx) = oneshot::channel();
+                handle.claude_mid_turn_steers.store(0, Ordering::SeqCst);
+                handle.buffered_claude_results.lock().await.clear();
+                let (tx, mut rx) = oneshot::channel();
                 {
                     *handle.turn_waiter.lock().await = Some(tx);
                 }
@@ -1154,78 +1275,169 @@ impl AcpManager {
                     handle.turn_waiter.lock().await.take();
                     Err(e)
                 } else {
-                    match await_turn_until_child_goes_silent(&handle, rx, turn_timeout).await {
-                        Ok(Ok(Ok((result_text, subtype)))) => {
-                            if !result_text.trim().is_empty() {
-                                let mut live = handle.live.lock().await;
-                                let turn_slice_start = assistant_idx.min(live.messages.len());
-                                // Only backfill `result_text` when NO assistant message from this
-                                // turn received any streamed text. On multi-step turns where step 1
-                                // only holds `tool_use` / `thinking` and step 2 streamed the final
-                                // answer, copying `result_text` into `assistant_idx` would duplicate
-                                // the entire answer into both messages.
-                                let any_turn_text = live.messages[turn_slice_start..]
-                                    .iter()
-                                    .any(|m| m.role == "assistant" && !m.text.trim().is_empty());
-                                if !any_turn_text {
-                                    let has_later_or_tools = live.messages.len() > turn_slice_start + 1
-                                        || live
-                                            .messages
-                                            .get(turn_slice_start)
-                                            .is_some_and(|m| !m.tool_calls.is_empty());
-                                    if has_later_or_tools {
-                                        let last_clean_idx = live.messages[turn_slice_start..]
-                                            .iter()
-                                            .rposition(|m| {
-                                                m.role == "assistant"
-                                                    && m.text.trim().is_empty()
-                                                    && m.tool_calls.is_empty()
-                                                    && m.thinking
-                                                        .as_deref()
-                                                        .unwrap_or("")
-                                                        .trim()
-                                                        .is_empty()
-                                            })
-                                            .map(|rel| turn_slice_start + rel);
-                                        if let Some(idx) = last_clean_idx {
-                                            live.messages[idx].text = result_text;
-                                        } else {
-                                            let now_iso = Utc::now().to_rfc3339();
-                                            let new_idx = live.messages.len();
-                                            live.messages.push(TranscriptMessage {
-                                                id: format!(
-                                                    "acp-a-{new_idx}-{}",
-                                                    Utc::now().timestamp_millis()
-                                                ),
-                                                role: "assistant".into(),
-                                                text: result_text,
-                                                thinking: None,
-                                                tool_calls: Vec::new(),
-                                                model: None,
-                                                created_at: Some(now_iso),
-                                                queued: false,
-                                                images: Vec::new(),
-                                                command_id: None,
-                                            });
+                    loop {
+                        let turn_outcome =
+                            await_turn_until_child_goes_silent(&handle, rx, turn_timeout).await;
+                        match turn_outcome {
+                            Ok(Ok(Ok((result_text, subtype)))) => {
+                                if !result_text.trim().is_empty() {
+                                    let mut live = handle.live.lock().await;
+                                    let turn_slice_start = live
+                                        .turn_start_idx
+                                        .unwrap_or(assistant_idx)
+                                        .min(live.messages.len());
+                                    // Only backfill `result_text` when NO assistant message from this
+                                    // turn slice received any streamed text. On multi-step turns where
+                                    // step 1 only holds `tool_use` / `thinking` and step 2 streamed
+                                    // the final answer, copying `result_text` into `assistant_idx`
+                                    // would duplicate the entire answer into both messages.
+                                    let any_turn_text = live.messages[turn_slice_start..]
+                                        .iter()
+                                        .any(|m| m.role == "assistant" && !m.text.trim().is_empty());
+                                    if !any_turn_text {
+                                        let has_later_or_tools = live.messages.len() > turn_slice_start + 1
+                                            || live
+                                                .messages
+                                                .get(turn_slice_start)
+                                                .is_some_and(|m| {
+                                                    m.role != "assistant" || !m.tool_calls.is_empty()
+                                                });
+                                        if has_later_or_tools {
+                                            let last_clean_idx = live.messages[turn_slice_start..]
+                                                .iter()
+                                                .rposition(|m| {
+                                                    m.role == "assistant"
+                                                        && m.text.trim().is_empty()
+                                                        && m.tool_calls.is_empty()
+                                                        && m.thinking
+                                                            .as_deref()
+                                                            .unwrap_or("")
+                                                            .trim()
+                                                            .is_empty()
+                                                })
+                                                .map(|rel| turn_slice_start + rel);
+                                            if let Some(idx) = last_clean_idx {
+                                                live.messages[idx].text = result_text;
+                                            } else {
+                                                let now_iso = Utc::now().to_rfc3339();
+                                                let new_idx = live.messages.len();
+                                                live.messages.push(TranscriptMessage {
+                                                    id: format!(
+                                                        "acp-a-{new_idx}-{}",
+                                                        Utc::now().timestamp_millis()
+                                                    ),
+                                                    role: "assistant".into(),
+                                                    text: result_text,
+                                                    thinking: None,
+                                                    tool_calls: Vec::new(),
+                                                    model: None,
+                                                    created_at: Some(now_iso),
+                                                    queued: false,
+                                                    images: Vec::new(),
+                                                    command_id: None,
+                                                });
+                                            }
+                                        } else if let Some(msg) = live.messages.get_mut(turn_slice_start) {
+                                            if msg.role == "assistant" {
+                                                msg.text = result_text;
+                                            }
                                         }
-                                    } else if let Some(msg) = live.messages.get_mut(assistant_idx) {
-                                        msg.text = result_text;
                                     }
                                 }
+
+                                // If a prompt was steered mid-turn onto Claude stdin, Claude either:
+                                // (A) folded it into the turn that just completed (stdout stays silent), or
+                                // (B) finished Turn 1 right as the steer arrived and immediately begins
+                                //     Turn 2 (`stream_event` / `assistant` / `result`).
+                                // Wait briefly for any immediate follow-up turn so we never flip `Idle`
+                                // while Claude is still answering the steered message.
+                                if subtype == "cancelled"
+                                    || handle.claude_mid_turn_steers.load(Ordering::SeqCst) == 0
+                                {
+                                    break Ok(subtype);
+                                }
+
+                                let seq_at_result =
+                                    handle.claude_last_result_frame_seq.load(Ordering::SeqCst);
+                                let (tx2, mut rx2) = oneshot::channel();
+                                let buffered_next = {
+                                    let mut waiter_guard = handle.turn_waiter.lock().await;
+                                    let mut buf = handle.buffered_claude_results.lock().await;
+                                    if let Some(res) = buf.pop_front() {
+                                        Some(res)
+                                    } else {
+                                        *waiter_guard = Some(tx2);
+                                        None
+                                    }
+                                };
+                                if let Some(res) = buffered_next {
+                                    saturating_dec_u32(&handle.claude_mid_turn_steers);
+                                    let (immed_tx, immed_rx) = oneshot::channel();
+                                    let _ = immed_tx.send(res);
+                                    rx = immed_rx;
+                                    continue;
+                                }
+
+                                let follow_up_detected = if handle.claude_frame_seq.load(Ordering::SeqCst)
+                                    > seq_at_result
+                                {
+                                    true
+                                } else {
+                                    let notified = handle.claude_activity_notify.notified();
+                                    tokio::pin!(notified);
+                                    tokio::select! {
+                                        biased;
+                                        res = &mut rx2 => {
+                                            // Follow-up turn already resolved within the settle window.
+                                            saturating_dec_u32(&handle.claude_mid_turn_steers);
+                                            if let Ok(inner) = res {
+                                                let (immed_tx, immed_rx) = oneshot::channel();
+                                                let _ = immed_tx.send(inner);
+                                                rx = immed_rx;
+                                                continue;
+                                            }
+                                            break Err(
+                                                "Claude stream-json turn was superseded before it completed"
+                                                    .into(),
+                                            );
+                                        }
+                                        _ = &mut notified => true,
+                                        _ = tokio::time::sleep(Duration::from_millis(400)) => false,
+                                    }
+                                };
+
+                                if follow_up_detected {
+                                    saturating_dec_u32(&handle.claude_mid_turn_steers);
+                                    rx = rx2;
+                                    continue;
+                                }
+
+                                // No follow-up frames arrived within the settle window -> Claude
+                                // folded the steered message into the turn that just completed.
+                                handle.turn_waiter.lock().await.take();
+                                handle.claude_mid_turn_steers.store(0, Ordering::SeqCst);
+                                break Ok(subtype);
                             }
-                            Ok(subtype)
-                        }
-                        Ok(Ok(Err(e))) => Err(e),
-                        Ok(Err(_)) => Err(
-                            "Claude stream-json turn was superseded before it completed".into(),
-                        ),
-                        Err(_) => {
-                            handle.turn_waiter.lock().await.take();
-                            timed_out = true;
-                            Err(format!(
-                                "Claude stream-json turn timed out after {}s with no output",
-                                turn_timeout.as_secs().max(1)
-                            ))
+                            Ok(Ok(Err(e))) => {
+                                handle.claude_mid_turn_steers.store(0, Ordering::SeqCst);
+                                break Err(e);
+                            }
+                            Ok(Err(_)) => {
+                                handle.claude_mid_turn_steers.store(0, Ordering::SeqCst);
+                                break Err(
+                                    "Claude stream-json turn was superseded before it completed"
+                                        .into(),
+                                );
+                            }
+                            Err(_) => {
+                                handle.turn_waiter.lock().await.take();
+                                handle.claude_mid_turn_steers.store(0, Ordering::SeqCst);
+                                timed_out = true;
+                                break Err(format!(
+                                    "Claude stream-json turn timed out after {}s with no output",
+                                    turn_timeout.as_secs().max(1)
+                                ));
+                            }
                         }
                     }
                 }
@@ -1295,7 +1507,8 @@ impl AcpManager {
                     live.activity = None;
                     // Drop the slot opened for this turn if nothing ever landed in it.
                     if let Some(msg) = live.messages.get(assistant_idx) {
-                        if msg.text.trim().is_empty()
+                        if msg.role == "assistant"
+                            && msg.text.trim().is_empty()
                             && msg.thinking.as_deref().unwrap_or("").trim().is_empty()
                             && msg.tool_calls.is_empty()
                         {
@@ -1587,6 +1800,7 @@ impl AcpManager {
                 // flight. Sending a stray `session/cancel` while idle in `WaitingOnSubagents`
                 // cancels the agent's running background subagents even though no parent turn is
                 // active.
+                handle.steered_prompt_rpcs.lock().await.clear();
                 if let Some(cancelled_rpc_id) = handle.active_turn_rpc_id().await {
                     cancelled_turn = true;
                     if !sid.is_empty() {
@@ -1618,6 +1832,8 @@ impl AcpManager {
             AcpProtocolKind::ClaudeStreamJson => {
                 // Only send an interrupt control_request when a parent turn is actually in flight;
                 // sending it while idle in `WaitingOnSubagents` cancels running subagents.
+                handle.claude_mid_turn_steers.store(0, Ordering::SeqCst);
+                handle.buffered_claude_results.lock().await.clear();
                 if let Some(tx) = handle.turn_waiter.lock().await.take() {
                     cancelled_turn = true;
                     let req_id = format!("int-{}", Utc::now().timestamp_millis());
@@ -1670,6 +1886,228 @@ impl AcpManager {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    /// Push/steer a follow-up prompt directly into an active ACP turn WITHOUT calling
+    /// `cancel_turn` / `session/cancel` / `turn/interrupt`:
+    /// - **AGY / `StandardAcp`**: sends a concurrent `session/prompt` on the active `sessionId`.
+    ///   `agy acp` transfers turn ownership (`Lease.Steer`) without cancelling backend work;
+    ///   ACP v2 adapters acknowledge immediately; strict ACP v1 adapters reject cleanly while
+    ///   leaving the running turn untouched.
+    /// - **Claude (`ClaudeStreamJson`)**: writes a `{"type":"user", ...}` NDJSON line onto stdin;
+    ///   Claude Code folds it mid-turn at the next tool boundary (or seamlessly runs it next if
+    ///   Turn 1 was already wrapping up).
+    /// - **Codex (`CodexAppServer`)**: sends `turn/steer` with `{threadId, expectedTurnId, input}`.
+    pub async fn steer_active_turn(
+        &self,
+        state: &AppState,
+        agent_id: &str,
+        prompt_text: &str,
+        command_id: Option<&str>,
+    ) -> Result<AcpMidTurnSteerOutcome, String> {
+        let handle = { self.sessions.read().await.get(agent_id).cloned() };
+        let Some(handle) = handle else {
+            return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
+        };
+        if handle.closed.load(Ordering::Relaxed) {
+            return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
+        }
+
+        // If the active turn is blocked waiting on a permission/question card, do not pretend a
+        // mid-turn steer succeeded — let the caller resolve/cancel cleanly (matching `agy acp`'s
+        // own rule).
+        if handle.live.lock().await.pending_permission.is_some() {
+            return Ok(AcpMidTurnSteerOutcome::Rejected(
+                "active ACP turn is waiting for a permission response".into(),
+            ));
+        }
+
+        let parsed = parse_prompt_with_images(state, agent_id, prompt_text);
+        let clean_cmd_id = command_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        match handle.protocol {
+            AcpProtocolKind::CodexAppServer => {
+                let sid = handle.session_id.read().await.clone();
+                let active_turn_id = handle.live.lock().await.active_turn_id.clone();
+                let has_waiter = handle.turn_waiter.lock().await.is_some();
+                if !has_waiter && active_turn_id.is_none() {
+                    return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
+                }
+                let Some(expected_turn_id) = active_turn_id.filter(|s| !s.trim().is_empty()) else {
+                    return Ok(AcpMidTurnSteerOutcome::Rejected(
+                        "Codex active turn id is not yet established".into(),
+                    ));
+                };
+                if sid.trim().is_empty() {
+                    return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
+                }
+                // Stage the user message BEFORE sending `turn/steer` so any post-steer deltas
+                // emitted immediately by Codex land in a fresh assistant message below `User2`.
+                let staged = stage_steered_user_message(&handle, &parsed, clean_cmd_id).await;
+                let input = parsed.to_codex_input_items();
+                match handle
+                    .call_rpc(
+                        "turn/steer",
+                        json!({
+                            "threadId": sid,
+                            "expectedTurnId": expected_turn_id,
+                            "input": input,
+                        }),
+                        Duration::from_secs(15),
+                    )
+                    .await
+                {
+                    Ok(resp) => {
+                        if let Some(tid) = resp
+                            .get("turnId")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            handle.live.lock().await.active_turn_id = Some(tid.to_string());
+                        }
+                        emit_steered_transcript_updated(state, &handle);
+                        Ok(AcpMidTurnSteerOutcome::InjectedIntoActiveTurn)
+                    }
+                    Err(err) => {
+                        rollback_steered_user_message(&handle, staged).await;
+                        if !self.has_active_turn(agent_id).await {
+                            Ok(AcpMidTurnSteerOutcome::NoActiveTurn)
+                        } else {
+                            Ok(AcpMidTurnSteerOutcome::Rejected(err))
+                        }
+                    }
+                }
+            }
+            AcpProtocolKind::ClaudeStreamJson => {
+                if handle.turn_waiter.lock().await.is_none() {
+                    return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
+                }
+                // Stage user message and increment BEFORE writing stdin so post-steer frames
+                // always open a new assistant bubble below `User2` and a racing `result` #1
+                // triggers the follow-up settle window.
+                let staged = stage_steered_user_message(&handle, &parsed, clean_cmd_id).await;
+                handle.claude_mid_turn_steers.fetch_add(1, Ordering::SeqCst);
+                let content = parsed.to_claude_content_blocks();
+                let user_msg = json!({
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": content,
+                    }
+                });
+                if let Err(e) = handle.write_json_line(&user_msg).await {
+                    saturating_dec_u32(&handle.claude_mid_turn_steers);
+                    rollback_steered_user_message(&handle, staged).await;
+                    return Err(e);
+                }
+                emit_steered_transcript_updated(state, &handle);
+                Ok(AcpMidTurnSteerOutcome::InjectedIntoActiveTurn)
+            }
+            AcpProtocolKind::StandardAcp => {
+                let Some(orig_rpc_id) = handle.active_turn_rpc_id().await else {
+                    return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
+                };
+                let sid = handle.session_id.read().await.clone();
+                if sid.trim().is_empty() {
+                    return Ok(AcpMidTurnSteerOutcome::NoActiveTurn);
+                }
+
+                let _steer_gate = StandardAcpSteerGateGuard::enter(&handle);
+                // Stage the user message BEFORE sending the concurrent `session/prompt` so
+                // `session/update` chunks emitted immediately after steering always start a fresh
+                // assistant message below `User2`. Rolled back cleanly if rejected.
+                let staged = stage_steered_user_message(&handle, &parsed, clean_cmd_id).await;
+                let blocks = parsed.to_standard_acp_blocks();
+                let (new_rpc_id, mut new_rx) = match handle
+                    .send_rpc_no_wait(
+                        "session/prompt",
+                        json!({
+                            "sessionId": sid,
+                            "prompt": blocks,
+                        }),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        rollback_steered_user_message(&handle, staged).await;
+                        return Err(e);
+                    }
+                };
+
+                // Probe briefly to distinguish:
+                // 1. Strict ACP v1 server rejecting concurrent `session/prompt` (`Err`) -> Rejected
+                // 2. ACP v2 server ACKing message insertion immediately (`Ok`) -> Injected (RPC #1 stays owner)
+                // 3. `agy acp` superseding `orig_rpc_id` and transferring turn ownership to `new_rpc_id` ->
+                //    push `(new_rpc_id, new_rx)` onto `steered_prompt_rpcs` and update `active_turn_rpc`!
+                let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                let immediate_outcome = loop {
+                    let orig_still_pending =
+                        handle.pending_rpcs.lock().await.contains_key(&orig_rpc_id);
+                    if !orig_still_pending {
+                        // `orig_rpc_id` already resolved (e.g. `agy acp` superseded RPC #1).
+                        // Still peek `new_rx` with `try_recv` in case `new_rx` also errored.
+                        match new_rx.try_recv() {
+                            Ok(Err(e)) => break Some(Err(e)),
+                            Ok(Ok(_)) => break Some(Ok(())),
+                            Err(oneshot::error::TryRecvError::Closed) => {
+                                break Some(Err("ACP process exited during steer".into()));
+                            }
+                            Err(oneshot::error::TryRecvError::Empty) => break None,
+                        }
+                    }
+
+                    let notified = handle.rpc_resolved_notify.notified();
+                    tokio::pin!(notified);
+                    tokio::select! {
+                        biased;
+                        res = &mut new_rx => {
+                            match res {
+                                Ok(Ok(_)) => break Some(Ok(())),
+                                Ok(Err(e)) => break Some(Err(e)),
+                                Err(_) => break Some(Err("ACP process exited during steer".into())),
+                            }
+                        }
+                        _ = &mut notified => {
+                            // Re-check whether `orig_rpc_id` resolved on the next iteration.
+                            continue;
+                        }
+                        _ = tokio::time::sleep_until(probe_deadline) => {
+                            break None;
+                        }
+                    }
+                };
+
+                match immediate_outcome {
+                    Some(Err(e)) => {
+                        rollback_steered_user_message(&handle, staged).await;
+                        Ok(AcpMidTurnSteerOutcome::Rejected(e))
+                    }
+                    Some(Ok(())) => {
+                        emit_steered_transcript_updated(state, &handle);
+                        Ok(AcpMidTurnSteerOutcome::InjectedIntoActiveTurn)
+                    }
+                    None => {
+                        // `new_rpc_id` stayed open (accepted as the steered turn!). Hand it off
+                        // to the active turn runner so it awaits `new_rpc_id` once `orig_rpc_id`
+                        // unwinds, and update `active_turn_rpc` so a later Stop/cancel targets it.
+                        handle
+                            .steered_prompt_rpcs
+                            .lock()
+                            .await
+                            .push_back((new_rpc_id, new_rx));
+                        *handle.active_turn_rpc.lock().await = Some(new_rpc_id);
+                        emit_steered_transcript_updated(state, &handle);
+                        Ok(AcpMidTurnSteerOutcome::InjectedIntoActiveTurn)
+                    }
+                }
+            }
         }
     }
 
@@ -1788,6 +2226,106 @@ impl AcpManager {
 }
 
 /// Tell clients an ACP permission card is gone so it can never linger as an unanswerable prompt.
+struct StagedSteeredUserMessage {
+    msg_id: String,
+    prev_active_assistant_idx: Option<usize>,
+    prev_turn_start_idx: Option<usize>,
+    popped_placeholder: Option<TranscriptMessage>,
+}
+
+async fn stage_steered_user_message(
+    handle: &Arc<AcpSessionHandle>,
+    parsed: &ParsedPrompt,
+    clean_cmd_id: Option<String>,
+) -> StagedSteeredUserMessage {
+    let msg_id = format!("acp-u-{}", uuid::Uuid::now_v7().simple());
+    let mut live = handle.live.lock().await;
+    let prev_active_assistant_idx = live.active_assistant_idx;
+    let prev_turn_start_idx = live.turn_start_idx;
+    // If Turn 1's opening assistant placeholder is still untouched at the tail, pop it so an empty
+    // assistant bubble does not sit between Turn 1's prompt and the steered prompt.
+    let mut popped_placeholder = None;
+    if let Some(last_idx) = live.active_assistant_idx {
+        if last_idx + 1 == live.messages.len() {
+            if let Some(last_msg) = live.messages.get(last_idx) {
+                if last_msg.role == "assistant"
+                    && last_msg.text.trim().is_empty()
+                    && last_msg.thinking.as_deref().unwrap_or("").trim().is_empty()
+                    && last_msg.tool_calls.is_empty()
+                {
+                    popped_placeholder = live.messages.pop();
+                }
+            }
+        }
+    }
+    // Close the pre-steer assistant accumulator so post-steer streaming starts a fresh assistant
+    // message below the injected user prompt.
+    live.active_assistant_idx = None;
+    live.tool_call_indices.clear();
+    live.active_text_block = None;
+    live.active_thinking_block = None;
+
+    live.messages.push(TranscriptMessage {
+        id: msg_id.clone(),
+        role: "user".into(),
+        text: parsed.clean_text.clone(),
+        thinking: None,
+        tool_calls: Vec::new(),
+        model: None,
+        created_at: Some(Utc::now().to_rfc3339()),
+        queued: false,
+        images: parsed.image_paths.clone(),
+        command_id: clean_cmd_id,
+    });
+    live.turn_start_idx = Some(live.messages.len());
+    live.status = Some(EntityStatus::Working);
+    live.activity = Some(crate::activity::activity_thinking());
+
+    StagedSteeredUserMessage {
+        msg_id,
+        prev_active_assistant_idx,
+        prev_turn_start_idx,
+        popped_placeholder,
+    }
+}
+
+async fn rollback_steered_user_message(
+    handle: &Arc<AcpSessionHandle>,
+    staged: StagedSteeredUserMessage,
+) {
+    let mut live = handle.live.lock().await;
+    live.messages.retain(|m| m.id != staged.msg_id);
+    if live.active_assistant_idx.is_none() {
+        if let Some(placeholder) = staged.popped_placeholder {
+            let idx = live.messages.len();
+            live.messages.push(placeholder);
+            live.active_assistant_idx = Some(idx);
+        } else if staged
+            .prev_active_assistant_idx
+            .is_some_and(|idx| idx < live.messages.len())
+        {
+            live.active_assistant_idx = staged.prev_active_assistant_idx;
+        }
+        live.turn_start_idx = staged.prev_turn_start_idx;
+    }
+}
+
+fn emit_steered_transcript_updated(state: &AppState, handle: &Arc<AcpSessionHandle>) {
+    let _ = state.store.append_event(
+        "agent.transcript_updated",
+        Some(handle.agent_id.clone()),
+        handle.project_id.clone(),
+        json!({
+            "agent_id": handle.agent_id,
+            "streaming": true,
+            "steered": true,
+            "transport": "acp",
+            "protocol": handle.protocol.as_str(),
+            "activity": crate::activity::activity_thinking(),
+        }),
+    );
+}
+
 async fn emit_permission_cleared(state: &AppState, agent_id: &str, reason: &str) {
     let project_id = state
         .store
@@ -2387,6 +2925,7 @@ async fn resolve_jsonrpc_response(handle: &Arc<AcpSessionHandle>, msg: &Value) -
                 let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
             }
         }
+        handle.rpc_resolved_notify.notify_waiters();
     }
     true
 }
@@ -2457,6 +2996,10 @@ async fn handle_claude_stream_frame(
     msg: &Value,
 ) -> bool {
     let frame_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(frame_type, "system" | "stream_event" | "assistant" | "user") {
+        handle.claude_frame_seq.fetch_add(1, Ordering::SeqCst);
+        handle.claude_activity_notify.notify_waiters();
+    }
     match frame_type {
         "system" => {
             if let Some(sid) = msg
@@ -2758,16 +3301,25 @@ async fn handle_claude_stream_frame(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if let Some(tx) = handle.turn_waiter.lock().await.take() {
-                if is_error {
-                    let _ = tx.send(Err(if result_text.is_empty() {
-                        format!("Claude returned error ({subtype})")
-                    } else {
-                        result_text
-                    }));
+            let outcome = if is_error {
+                Err(if result_text.is_empty() {
+                    format!("Claude returned error ({subtype})")
                 } else {
-                    let _ = tx.send(Ok((result_text, subtype)));
-                }
+                    result_text
+                })
+            } else {
+                Ok((result_text, subtype))
+            };
+            handle.claude_last_result_frame_seq.store(
+                handle.claude_frame_seq.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            let waiter = handle.turn_waiter.lock().await.take();
+            if let Some(tx) = waiter {
+                let _ = tx.send(outcome);
+            } else if handle.claude_mid_turn_steers.load(Ordering::SeqCst) > 0 {
+                handle.buffered_claude_results.lock().await.push_back(outcome);
+                handle.claude_activity_notify.notify_waiters();
             }
             false
         }
@@ -7264,6 +7816,503 @@ for line in sys.stdin:
             .await
             .expect("clear model");
         assert!(!cleared);
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn steer_active_turn_standard_acp_transfers_turn_without_cancel() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-steer-std-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let cancel_log = tmp_dir.join("cancels.log");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-agy-steer",
+            &format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+
+cancel_log = {cancel_log:?}
+active_prompt_id = None
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-steer-1"}}}})
+    elif m == "session/cancel":
+        with open(cancel_log, "a") as f:
+            f.write("cancel\n")
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0].get("text", "")
+        if active_prompt_id is None:
+            active_prompt_id = rid
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-steer-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Part 1 working..."}}}}}}}})
+        else:
+            # Emulate agy acp Lease.Steer: supersede RPC #1 cleanly without session/cancel,
+            # continue streaming under RPC #2, and resolve RPC #2 at the end of the turn.
+            prev_id = active_prompt_id
+            active_prompt_id = rid
+            send({{"jsonrpc": "2.0", "id": prev_id, "result": {{"stopReason": "end_turn"}}}})
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-steer-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Steered answer: " + prompt_text}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+            active_prompt_id = None
+"#,
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        let agent_id = "agt_acp_steer_std";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+
+        let state_bg = state.clone();
+        let turn_task = tokio::spawn(async move {
+            state_bg
+                .acp
+                .run_prompt_with_command_id(&state_bg, agent_id, "initial task", Some("cmd-1"))
+                .await
+        });
+
+        // Wait until Turn 1 is actively streaming on the child.
+        for _ in 0..80 {
+            if state.acp.has_active_turn(agent_id).await {
+                if let Some(snap) = state.acp.live_snapshot(agent_id).await {
+                    if snap.messages.iter().any(|m| m.text.contains("Part 1 working")) {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.acp.has_active_turn(agent_id).await);
+        let pid_before = state.acp.child_pid(agent_id).await.expect("child pid");
+
+        let outcome = state
+            .acp
+            .steer_active_turn(&state, agent_id, "also check logs", Some("cmd-2"))
+            .await
+            .expect("steer call");
+        assert_eq!(outcome, AcpMidTurnSteerOutcome::InjectedIntoActiveTurn);
+
+        let (reply, stop_reason) = turn_task
+            .await
+            .expect("join turn_task")
+            .expect("steered turn must succeed");
+        assert_eq!(stop_reason, "end_turn");
+        assert!(
+            reply.contains("Steered answer: also check logs"),
+            "unexpected final reply: {reply:?}"
+        );
+        assert!(
+            !cancel_log.exists(),
+            "StandardAcp steer must NOT emit session/cancel"
+        );
+        assert_eq!(state.acp.child_pid(agent_id).await, Some(pid_before));
+
+        let snap = state.acp.live_snapshot(agent_id).await.expect("snapshot");
+        let roles_and_texts: Vec<(&str, &str)> = snap
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text.as_str()))
+            .collect();
+        assert_eq!(roles_and_texts.len(), 4, "messages: {roles_and_texts:?}");
+        assert_eq!(roles_and_texts[0], ("user", "initial task"));
+        assert_eq!(roles_and_texts[1], ("assistant", "Part 1 working..."));
+        assert_eq!(roles_and_texts[2], ("user", "also check logs"));
+        assert_eq!(snap.messages[2].command_id.as_deref(), Some("cmd-2"));
+        assert_eq!(
+            roles_and_texts[3],
+            ("assistant", "Steered answer: also check logs")
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn steer_active_turn_standard_acp_rejects_strict_v1_without_disturbing_active_turn() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-steer-v1-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let release_file = tmp_dir.join("release.flag");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-v1-acp",
+            &format!(
+                r#"#!/usr/bin/env python3
+import sys, json, os, time, threading
+
+release_file = {release_file:?}
+busy = False
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def finish_later(rid):
+    global busy
+    while not os.path.exists(release_file):
+        time.sleep(0.02)
+    send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-v1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Finished original turn"}}}}}}}})
+    send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+    busy = False
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-v1"}}}})
+    elif m == "session/prompt":
+        if busy:
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32000, "message": "turn already in progress"}}}})
+        else:
+            busy = True
+            threading.Thread(target=finish_later, args=(rid,), daemon=True).start()
+"#,
+                release_file = release_file.to_string_lossy()
+            ),
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        let agent_id = "agt_acp_steer_v1";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+
+        let state_bg = state.clone();
+        let turn_task = tokio::spawn(async move {
+            state_bg.acp.run_prompt(&state_bg, agent_id, "turn 1").await
+        });
+        for _ in 0..80 {
+            if state.acp.has_active_turn(agent_id).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(state.acp.has_active_turn(agent_id).await);
+
+        let outcome = state
+            .acp
+            .steer_active_turn(&state, agent_id, "attempted steer", None)
+            .await
+            .expect("steer call");
+        match outcome {
+            AcpMidTurnSteerOutcome::Rejected(reason) => {
+                assert!(reason.contains("turn already in progress"), "reason: {reason}");
+            }
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+
+        // Original turn must still be alive and complete cleanly once released.
+        assert!(state.acp.has_active_turn(agent_id).await);
+        std::fs::write(&release_file, "go").unwrap();
+        let (reply, stop) = turn_task.await.unwrap().expect("turn 1 finishes");
+        assert_eq!(stop, "end_turn");
+        assert_eq!(reply, "Finished original turn");
+
+        let snap = state.acp.live_snapshot(agent_id).await.unwrap();
+        assert!(
+            !snap.messages.iter().any(|m| m.text.contains("attempted steer")),
+            "rejected steer must not pollute live transcript"
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn steer_active_turn_claude_stream_json_handles_fold_and_followup_without_interrupt() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-steer-claude-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let interrupt_log = tmp_dir.join("interrupts.log");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-claude-steer",
+            &format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+
+interrupt_log = {interrupt_log:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+send({{"type": "system", "subtype": "init", "session_id": "claude-steer-1"}})
+
+mode = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "control_request":
+        with open(interrupt_log, "a") as f:
+            f.write(json.dumps(msg) + "\n")
+        continue
+    if t == "user":
+        blocks = msg["message"]["content"]
+        text = blocks[0]["text"] if isinstance(blocks, list) else str(blocks)
+        if text == "start-fold":
+            mode = "fold"
+            send({{"type": "stream_event", "event": {{"type": "message_start"}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delta", "text": "Step 1..."}}}}}})
+        elif mode == "fold":
+            # Mid-turn fold: streams steered reply and emits ONE result!
+            send({{"type": "stream_event", "event": {{"type": "message_start"}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delta", "text": "Folded: " + text}}}}}})
+            send({{"type": "result", "subtype": "end_turn", "is_error": False, "result": "Folded: " + text}})
+            mode = None
+        elif text == "start-two-results":
+            mode = "two"
+            send({{"type": "stream_event", "event": {{"type": "message_start"}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delta", "text": "Turn 1 finishing..."}}}}}})
+        elif mode == "two":
+            # End-of-turn race: Turn 1 emits result #1, then Claude immediately runs Turn 2 and emits result #2!
+            send({{"type": "result", "subtype": "end_turn", "is_error": False, "result": "Turn 1 finishing..."}})
+            send({{"type": "stream_event", "event": {{"type": "message_start"}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delta", "text": "Turn 2 reply: " + text}}}}}})
+            send({{"type": "result", "subtype": "end_turn", "is_error": False, "result": "Turn 2 reply: " + text}})
+            mode = None
+"#,
+                interrupt_log = interrupt_log.to_string_lossy()
+            ),
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        let agent_id = "agt_acp_steer_claude";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Claude))
+            .unwrap();
+
+        // Scenario A: mid-turn fold (single result)
+        let state_a = state.clone();
+        let task_a = tokio::spawn(async move {
+            state_a.acp.run_prompt(&state_a, agent_id, "start-fold").await
+        });
+        for _ in 0..80 {
+            if let Some(snap) = state.acp.live_snapshot(agent_id).await {
+                if snap.messages.iter().any(|m| m.text.contains("Step 1...")) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let outcome_a = state
+            .acp
+            .steer_active_turn(&state, agent_id, "focus on tests", Some("cmd-fold"))
+            .await
+            .expect("steer fold");
+        assert_eq!(outcome_a, AcpMidTurnSteerOutcome::InjectedIntoActiveTurn);
+        let (reply_a, stop_a) = task_a.await.unwrap().expect("fold turn");
+        assert_eq!(stop_a, "end_turn");
+        assert_eq!(reply_a, "Folded: focus on tests");
+
+        // Scenario B: late arrival causing 2 consecutive results
+        let state_b = state.clone();
+        let task_b = tokio::spawn(async move {
+            state_b
+                .acp
+                .run_prompt(&state_b, agent_id, "start-two-results")
+                .await
+        });
+        for _ in 0..80 {
+            if let Some(snap) = state.acp.live_snapshot(agent_id).await {
+                if snap.messages.iter().any(|m| m.text.contains("Turn 1 finishing")) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let outcome_b = state
+            .acp
+            .steer_active_turn(&state, agent_id, "second follow-up", Some("cmd-two"))
+            .await
+            .expect("steer two");
+        assert_eq!(outcome_b, AcpMidTurnSteerOutcome::InjectedIntoActiveTurn);
+        let (reply_b, stop_b) = task_b.await.unwrap().expect("two-result turn");
+        assert_eq!(stop_b, "end_turn");
+        assert_eq!(reply_b, "Turn 2 reply: second follow-up");
+
+        assert!(
+            !interrupt_log.exists(),
+            "Claude stream-json steer must NOT emit interrupt control_request"
+        );
+
+        state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn steer_active_turn_codex_app_server_uses_turn_steer_without_interrupt() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-steer-codex-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create tempdir");
+        let interrupt_log = tmp_dir.join("interrupts.log");
+        let steer_log = tmp_dir.join("steers.log");
+        let mock_bin = write_exec_script(
+            &tmp_dir,
+            "mock-codex-steer",
+            &format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+
+interrupt_log = {interrupt_log:?}
+steer_log = {steer_log:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"serverInfo": {{"name": "mock-codex"}}}}}})
+    elif m == "thread/start":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"thread": {{"id": "thr-steer-1"}}}}}})
+    elif m == "turn/start":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"turn": {{"id": "turn-42"}}}}}})
+        send({{"jsonrpc": "2.0", "method": "item/started", "params": {{"item": {{"id": "am-1", "type": "agentMessage"}}}}}})
+        send({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"delta": "Initial codex progress..."}}}})
+    elif m == "turn/interrupt":
+        with open(interrupt_log, "a") as f:
+            f.write("interrupt\n")
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif m == "turn/steer":
+        params = msg["params"]
+        with open(steer_log, "a") as f:
+            f.write(json.dumps(params) + "\n")
+        assert params["threadId"] == "thr-steer-1"
+        assert params["expectedTurnId"] == "turn-42"
+        steer_text = params["input"][0]["text"]
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"turnId": "turn-42"}}}})
+        send({{"jsonrpc": "2.0", "method": "item/started", "params": {{"item": {{"id": "am-2", "type": "agentMessage"}}}}}})
+        send({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"delta": "Codex steered: " + steer_text}}}})
+        send({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"id": "turn-42", "status": "completed"}}}}}})
+"#,
+                interrupt_log = interrupt_log.to_string_lossy(),
+                steer_log = steer_log.to_string_lossy()
+            ),
+        );
+
+        let store = Store::open_in_memory().expect("store");
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.credentials_dir = tmp_dir.join("creds");
+        cfg.workspaces_dir = tmp_dir.join("ws");
+        let state = AppState::new(cfg, store);
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+        let agent_id = "agt_acp_steer_codex";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Codex))
+            .unwrap();
+
+        let state_bg = state.clone();
+        let turn_task = tokio::spawn(async move {
+            state_bg.acp.run_prompt(&state_bg, agent_id, "build feature").await
+        });
+
+        for _ in 0..80 {
+            if let Some(snap) = state.acp.live_snapshot(agent_id).await {
+                if snap
+                    .messages
+                    .iter()
+                    .any(|m| m.text.contains("Initial codex progress"))
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let outcome = state
+            .acp
+            .steer_active_turn(&state, agent_id, "use rust not python", Some("cmd-cdx"))
+            .await
+            .expect("codex steer");
+        assert_eq!(outcome, AcpMidTurnSteerOutcome::InjectedIntoActiveTurn);
+
+        let (reply, stop) = turn_task.await.unwrap().expect("codex steered turn");
+        assert_eq!(stop, "end_turn");
+        assert_eq!(reply, "Codex steered: use rust not python");
+        assert!(
+            !interrupt_log.exists(),
+            "Codex steer must NOT emit turn/interrupt"
+        );
+        assert!(steer_log.exists(), "Codex must receive turn/steer RPC");
+
+        let snap = state.acp.live_snapshot(agent_id).await.unwrap();
+        assert_eq!(snap.messages.len(), 4);
+        assert_eq!(snap.messages[2].role, "user");
+        assert_eq!(snap.messages[2].text, "use rust not python");
+        assert_eq!(snap.messages[2].command_id.as_deref(), Some("cmd-cdx"));
+        assert_eq!(snap.messages[3].text, "Codex steered: use rust not python");
 
         state.acp.close_session(agent_id).await;
         let _ = std::fs::remove_dir_all(&tmp_dir);

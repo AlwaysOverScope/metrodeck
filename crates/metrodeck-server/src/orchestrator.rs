@@ -759,9 +759,13 @@ pub async fn orchestrator_send_to_session(
     } else if delivery.get("deduplicated").and_then(|v| v.as_bool()) == Some(true) {
         "deduplicated"
     } else if delivery
-        .get("interrupted_active_turn")
+        .get("steered_active_turn")
         .and_then(|v| v.as_bool())
         == Some(true)
+        || delivery
+            .get("interrupted_active_turn")
+            .and_then(|v| v.as_bool())
+            == Some(true)
     {
         "steered"
     } else {
