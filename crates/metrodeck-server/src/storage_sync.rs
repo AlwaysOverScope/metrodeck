@@ -312,6 +312,7 @@ fn copy_markdown_notes_checked(src: &Path, dst: &Path) -> Result<usize, String> 
                     || low.ends_with(".txt")
                     || low.ends_with(".context")
                     || low.ends_with(".board.json")
+                    || low.ends_with(".deck.json")
                 {
                     if let Ok(text) = std::fs::read_to_string(&path) {
                         write_checked_file(&dst.join(&name), &text)?;

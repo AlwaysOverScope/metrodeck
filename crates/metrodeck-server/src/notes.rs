@@ -354,6 +354,13 @@ fn is_board_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_deck_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase().ends_with(".deck.json"))
+        .unwrap_or(false)
+}
+
 pub fn is_context_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -376,6 +383,8 @@ pub fn context_path_for_spec(raw_spec_path: &str) -> Result<String, String> {
     }
     let stem = if low.ends_with(".board.json") {
         &rel_str[..rel_str.len() - ".board.json".len()]
+    } else if low.ends_with(".deck.json") {
+        &rel_str[..rel_str.len() - ".deck.json".len()]
     } else if low.ends_with(".md") {
         &rel_str[..rel_str.len() - ".md".len()]
     } else if low.ends_with(".txt") {
@@ -466,8 +475,9 @@ pub(crate) fn sanitize_rel_path(raw: &str, require_md: bool) -> Result<PathBuf, 
             .map(|e| e.eq_ignore_ascii_case("md"))
             .unwrap_or(false);
         let has_board = is_board_path(&rel);
+        let has_deck = is_deck_path(&rel);
         let has_context = is_context_path(&rel);
-        if !has_md && !has_board && !has_context {
+        if !has_md && !has_board && !has_deck && !has_context {
             let mut s = rel.into_os_string();
             s.push(".md");
             rel = PathBuf::from(s);
@@ -886,6 +896,43 @@ fn summarize_board_change(old_text: &str, new_text: &str) -> Option<String> {
     }
 }
 
+fn summarize_deck_change(old_text: &str, new_text: &str) -> Option<String> {
+    let parse_count = |raw: &str| -> Option<usize> {
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        v.get("slides")?.as_array().map(|a| a.len())
+    };
+    let new_count = parse_count(new_text)?;
+    let old_count = if old_text.trim().is_empty() {
+        0
+    } else {
+        parse_count(old_text).unwrap_or(0)
+    };
+    if old_text.trim().is_empty() {
+        return Some(format!(
+            "Created presentation ({new_count} slide{})",
+            if new_count == 1 { "" } else { "s" }
+        ));
+    }
+    let delta = new_count as isize - old_count as isize;
+    if delta > 0 {
+        Some(format!(
+            "+{delta} slide{} ({new_count} total)",
+            if delta == 1 { "" } else { "s" }
+        ))
+    } else if delta < 0 {
+        let removed = -delta;
+        Some(format!(
+            "-{removed} slide{} ({new_count} total)",
+            if removed == 1 { "" } else { "s" }
+        ))
+    } else {
+        Some(format!(
+            "Updated presentation ({new_count} slide{})",
+            if new_count == 1 { "" } else { "s" }
+        ))
+    }
+}
+
 fn summarize_change_for_path(
     rel_str: &str,
     old_text: &str,
@@ -897,6 +944,10 @@ fn summarize_change_for_path(
     if is_board_path(Path::new(rel_str)) {
         if let Some(board_summary) = summarize_board_change(old_text, new_text) {
             return board_summary;
+        }
+    } else if is_deck_path(Path::new(rel_str)) {
+        if let Some(deck_summary) = summarize_deck_change(old_text, new_text) {
+            return deck_summary;
         }
     }
     summarize_change(diff, added, removed)
@@ -991,6 +1042,9 @@ fn sync_external_disk_change(root: &Path, rel_str: &str, disk_content: &str) -> 
         let initial_summary = if is_board_path(Path::new(rel_str)) {
             summarize_board_change("", disk_content)
                 .unwrap_or_else(|| format!("Initial ({line_count} lines)"))
+        } else if is_deck_path(Path::new(rel_str)) {
+            summarize_deck_change("", disk_content)
+                .unwrap_or_else(|| format!("Initial ({line_count} lines)"))
         } else {
             format!("Initial ({line_count} lines)")
         };
@@ -1035,7 +1089,7 @@ fn record_version(
     }
 
     // Coalesce rapid user keystroke auto-saves (keep baseline intact if > 1 version exists)
-    let coalesce_secs = if is_board_path(Path::new(rel_str)) {
+    let coalesce_secs = if is_board_path(Path::new(rel_str)) || is_deck_path(Path::new(rel_str)) {
         4
     } else {
         USER_COALESCE_SECS
@@ -1148,6 +1202,7 @@ fn scan_notes_recursive(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Not
                 .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt"))
                 .unwrap_or(false)
                 || is_board_path(&path)
+                || is_deck_path(&path)
                 || is_context_path(&path);
             if !is_supported {
                 continue;
@@ -2640,6 +2695,8 @@ mod tests {
         fs::write(tmp.join("Scratchpad.md"), "# hi").unwrap();
         fs::write(tmp.join("system.board.json"), r#"{"version":1,"nodes":[]}"#).unwrap();
         fs::write(tmp.join("flows/auth.board.json"), r#"{"version":1,"nodes":[]}"#).unwrap();
+        fs::write(tmp.join("pitch.deck.json"), r#"{"version":1,"slides":[]}"#).unwrap();
+        fs::write(tmp.join("flows/q3.deck.json"), r#"{"version":1,"slides":[]}"#).unwrap();
         fs::write(tmp.join("ignored.json"), "{}").unwrap();
 
         let mut entries = Vec::new();
@@ -2648,6 +2705,8 @@ mod tests {
         assert!(rels.contains(&"Scratchpad.md"));
         assert!(rels.contains(&"system.board.json"));
         assert!(rels.contains(&"flows/auth.board.json"));
+        assert!(rels.contains(&"pitch.deck.json"));
+        assert!(rels.contains(&"flows/q3.deck.json"));
         assert!(!rels.contains(&"ignored.json"));
 
         let _ = fs::remove_dir_all(&tmp);
@@ -2703,6 +2762,10 @@ mod tests {
         assert_eq!(
             context_path_for_spec("Arch/Flow.board.json").unwrap(),
             "Arch/Flow.context"
+        );
+        assert_eq!(
+            context_path_for_spec("Reviews/Q3.deck.json").unwrap(),
+            "Reviews/Q3.context"
         );
         assert_eq!(
             context_path_for_spec("Auth.context").unwrap(),

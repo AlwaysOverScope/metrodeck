@@ -6497,6 +6497,10 @@ pub async fn decide_approval(
             val.get("approval").cloned().unwrap_or(Value::Null),
         )
         .map_err(|e| format!("invalid peer approval decision response: {e}"))?;
+        crate::peer_federation::upsert_and_invalidate_federated_approval_cache(
+            Some(&remote_item),
+            Some(&peer.infra_id),
+        );
         let seq = val.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
         return Ok((remote_item, seq));
     }

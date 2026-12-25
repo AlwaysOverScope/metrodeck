@@ -12,7 +12,24 @@ import {
 import { mergeCanvasBoardJson as mergeCollabCanvasBoardJson } from '@/utils/canvasCollabMerge';
 import { ApiHttpError } from '@/services/api';
 import { durableStorage } from '@/services/storage';
-import { mergeCanvasBoardJson, threeWayMergeText } from '@/utils/notesReconcile';
+import {
+  mergeCanvasBoardJson,
+  mergePresentationDeckJson,
+  threeWayMergeText,
+} from '@/utils/notesReconcile';
+import {
+  createDefaultDeck,
+  isDeckPath,
+  parsePresentationDeck,
+  serializePresentationDeck,
+  type PresentationMode,
+} from '@/utils/presentationDeck';
+import {
+  exportPresentationToHtml,
+  exportPresentationToPdf,
+  exportPresentationToPptx,
+  type DeckExportResult,
+} from '@/utils/presentationExport';
 import { isAndroidNativeApp } from '@/services/androidBridge';
 import { isLocalhostUrl, isSafeBearerEndpoint } from '@/services/endpointRace';
 import { formatKind, type AgentRuntime, type NoteTreeEntry, type NoteVersionItem } from '@/types/protocol';
@@ -30,6 +47,7 @@ import {
 } from '@/utils/obsidianEditor';
 import { DEFAULT_MERMAID_TEMPLATE } from '@/utils/mermaidRenderer';
 import AeCanvasBoard from '@/components/AeCanvasBoard.vue';
+import AePresentationDeck from '@/components/AePresentationDeck.vue';
 import AeNoteDeleteModal from '@/components/AeNoteDeleteModal.vue';
 import AeObsidianEditor from '@/components/AeObsidianEditor.vue';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
@@ -170,6 +188,12 @@ function isProjectsNetworkError(err: unknown): boolean {
   );
 }
 
+function noteKindForPath(path: string): 'note' | 'board' | 'deck' {
+  if (isBoardPath(path)) return 'board';
+  if (isDeckPath(path)) return 'deck';
+  return 'note';
+}
+
 function mergeProjectsConflict(
   path: string,
   base: string,
@@ -178,6 +202,10 @@ function mergeProjectsConflict(
 ): { content: string; hadConflicts: boolean } {
   if (isBoardPath(path)) {
     const m = mergeCanvasBoardJson(base, ours, theirs);
+    return { content: m.merged, hadConflicts: false };
+  }
+  if (isDeckPath(path)) {
+    const m = mergePresentationDeckJson(base, ours, theirs);
     return { content: m.merged, hadConflicts: false };
   }
   const m = threeWayMergeText(base, ours, theirs);
@@ -235,7 +263,7 @@ async function handleUndoNote() {
     void durableStorage.saveCachedNoteEntry({
       projectId: activeProjectId.value || 'global',
       relPath: activeNotePath.value,
-      kind: isBoardPath(activeNotePath.value) ? 'board' : 'note',
+      kind: noteKindForPath(activeNotePath.value),
       content: restored.content,
       versionCount: versionCount.value,
     });
@@ -266,7 +294,7 @@ async function handleRestoreVersion(v: NoteVersionItem) {
     void durableStorage.saveCachedNoteEntry({
       projectId: activeProjectId.value || 'global',
       relPath: activeNotePath.value,
-      kind: isBoardPath(activeNotePath.value) ? 'board' : 'note',
+      kind: noteKindForPath(activeNotePath.value),
       content: restored.content,
       versionCount: versionCount.value,
     });
@@ -282,8 +310,9 @@ async function handleRestoreVersion(v: NoteVersionItem) {
   }
 }
 
-// Inline create folder / file / board state
-const creatingKind = ref<'file' | 'board' | 'folder' | null>(null);
+// Inline create folder / file / board / presentation state
+const creatingKind = ref<'file' | 'board' | 'deck' | 'folder' | null>(null);
+const creatingDeckMode = ref<PresentationMode>('slides');
 const creatingName = ref('');
 const createInputRef = ref<HTMLInputElement | null>(null);
 
@@ -308,16 +337,21 @@ function isContextPath(path: string): boolean {
 }
 
 const isActiveBoard = computed(() => isBoardPath(activeNotePath.value));
+const isActiveDeck = computed(() => isDeckPath(activeNotePath.value));
 const activeBoardViewportKey = computed(() =>
   buildCanvasViewportKey(activeProjectId.value, activeNotePath.value)
 );
 const activeBoardModelValue = computed(() =>
   activeContentLoadedKey.value === activeBoardViewportKey.value ? activeContent.value : ''
 );
+const activeDeckModelValue = computed(() =>
+  activeContentLoadedKey.value === activeBoardViewportKey.value ? activeContent.value : ''
+);
 
 // Shared Obsidian Live-Preview Editor ref (unified with SpecFlow)
 const obsidianEditorRef = ref<InstanceType<typeof AeObsidianEditor> | null>(null);
 const projectsCanvasBoardRef = ref<InstanceType<typeof AeCanvasBoard> | null>(null);
+const projectsDeckRef = ref<InstanceType<typeof AePresentationDeck> | null>(null);
 const activeBlockIdx = computed<number | null>({
   get: () => obsidianEditorRef.value?.getActiveBlockIdx() ?? null,
   set: (val) => {
@@ -654,7 +688,7 @@ async function openNote(relPath: string, silent = false) {
     void durableStorage.saveCachedNoteEntry({
       projectId: pid || 'global',
       relPath,
-      kind: isBoardPath(relPath) ? 'board' : 'note',
+      kind: noteKindForPath(relPath),
       content: file.content,
       versionCount: file.version_count ?? 0,
     });
@@ -694,7 +728,7 @@ async function flushPendingSave() {
   const { path, pid, content } = payload;
   const baseVersion = activeNotePath.value === path ? versionCount.value : undefined;
   const baseContent = activeNotePath.value === path ? activeNoteBaseContent.value : '';
-  const noteKind = isBoardPath(path) ? 'board' : 'note';
+  const noteKind = noteKindForPath(path);
   void durableStorage.saveCachedNoteEntry({
     projectId: pid || 'global',
     relPath: path,
@@ -993,7 +1027,7 @@ async function pollExternalDiskEdits() {
       void durableStorage.saveCachedNoteEntry({
         projectId: pid || 'global',
         relPath: path,
-        kind: isBoardPath(path) ? 'board' : 'note',
+        kind: noteKindForPath(path),
         content: file.content,
         versionCount: file.version_count ?? 0,
       });
@@ -1057,8 +1091,9 @@ function toggleFolder(relPath: string) {
   selectedFolder.value = relPath;
 }
 
-function startCreate(kind: 'file' | 'board' | 'folder') {
+function startCreate(kind: 'file' | 'board' | 'deck' | 'folder') {
   creatingKind.value = kind;
+  if (kind === 'deck') creatingDeckMode.value = 'slides';
   creatingName.value = '';
   void nextTick(() => createInputRef.value?.focus());
 }
@@ -1095,6 +1130,19 @@ async function submitCreate() {
       await app.notesWriteFile(boardPath, EMPTY_BOARD_JSON, activeProjectId.value);
       expandAncestorsOf(boardPath);
       await refreshVault(boardPath);
+    } else if (kind === 'deck') {
+      const base = targetPath
+        .replace(/\.deck\.json$/i, '')
+        .replace(/\.board\.json$/i, '')
+        .replace(/\.md$/i, '');
+      const deckPath = `${base}.deck.json`;
+      const deckTitle = base.split('/').pop() || 'Presentation';
+      const initialDeckJson = serializePresentationDeck(
+        createDefaultDeck({ title: deckTitle, mode: creatingDeckMode.value })
+      );
+      await app.notesWriteFile(deckPath, initialDeckJson, activeProjectId.value);
+      expandAncestorsOf(deckPath);
+      await refreshVault(deckPath);
     } else {
       const mdPath = targetPath.toLowerCase().endsWith('.md') ? targetPath : `${targetPath}.md`;
       await app.notesWriteFile(mdPath, '', activeProjectId.value);
@@ -1177,6 +1225,18 @@ function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
         },
       },
       {
+        id: 'new-deck-here',
+        label: 'New Presentation Here',
+        icon: 'plus',
+        action: () => {
+          selectedFolder.value = entry.rel_path;
+          const next = new Set(collapsedFolders.value);
+          next.delete(entry.rel_path);
+          collapsedFolders.value = next;
+          startCreate('deck');
+        },
+      },
+      {
         id: 'new-subfolder-here',
         label: 'New Subfolder Here',
         icon: 'folder',
@@ -1190,19 +1250,37 @@ function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
       }
     );
   } else {
+    const isBoard = isBoardPath(entry.name);
+    const isDeck = isDeckPath(entry.name);
     items.push({
       id: 'open-note',
-      label: isBoardPath(entry.name) ? 'Open Canvas Board' : 'Open Note',
+      label: isBoard ? 'Open Canvas Board' : isDeck ? 'Open Presentation' : 'Open Note',
       icon: 'open',
       action: () => void openNote(entry.rel_path),
     });
+    if (isDeck) {
+      items.push({
+        id: 'export-pptx',
+        label: 'Export as PowerPoint (.pptx)',
+        icon: 'external',
+        action: () => void handleExportNoteTreeEntryDeck(entry, 'pptx'),
+      });
+    }
     items.push({
       id: 'export-pdf',
       label: 'Export as PDF',
       icon: 'external',
       action: () => void handleExportNoteTreeEntryPdf(entry),
     });
-    if (isBoardPath(entry.name)) {
+    if (isDeck) {
+      items.push({
+        id: 'export-html',
+        label: 'Export Standalone HTML',
+        icon: 'external',
+        action: () => void handleExportNoteTreeEntryDeck(entry, 'html'),
+      });
+    }
+    if (isBoard) {
       items.push({
         id: 'export-png',
         label: 'Export as PNG',
@@ -1230,7 +1308,13 @@ function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
   if (entries.value.length > 1) {
     items.push({
       id: 'delete-entry',
-      label: isFolder ? 'Delete Folder' : isBoardPath(entry.name) ? 'Delete Board' : 'Delete Note',
+      label: isFolder
+        ? 'Delete Folder'
+        : isBoardPath(entry.name)
+          ? 'Delete Board'
+          : isDeckPath(entry.name)
+            ? 'Delete Presentation'
+            : 'Delete Note',
       icon: 'trash',
       danger: true,
       separatorBefore: true,
@@ -1252,7 +1336,7 @@ function openNoteTreeContextMenu(ev: MouseEvent, entry: NoteTreeEntry) {
   }
 
   openContextMenu(ev, {
-    title: entry.name.replace(/\.(md|board\.json)$/i, ''),
+    title: entry.name.replace(/\.(md|board\.json|deck\.json)$/i, ''),
     subtitle: entry.rel_path,
     items,
   });
@@ -1276,6 +1360,15 @@ function openVaultBackgroundContextMenu(ev: MouseEvent) {
       action: () => {
         selectedFolder.value = '';
         startCreate('board');
+      },
+    },
+    {
+      id: 'vault-bg-new-deck',
+      label: 'New Presentation',
+      icon: 'plus',
+      action: () => {
+        selectedFolder.value = '';
+        startCreate('deck');
       },
     },
     {
@@ -1401,6 +1494,7 @@ function handleTreeDragStart(entry: NoteTreeEntry, e: DragEvent) {
         name: entry.name,
         kind: entry.kind,
         isBoard: entry.rel_path.toLowerCase().endsWith('.board.json'),
+        isDeck: entry.rel_path.toLowerCase().endsWith('.deck.json'),
       })
     );
   }
@@ -1583,7 +1677,7 @@ const blocks = computed<MarkdownBlock[]>(() => splitMarkdownBlocks(activeContent
 
 const activeNoteTitle = computed(() => {
   const base = activeNotePath.value.split('/').pop() || 'Scratchpad';
-  return base.replace(/\.board\.json$/i, '').replace(/\.md$/i, '');
+  return base.replace(/\.board\.json$/i, '').replace(/\.deck\.json$/i, '').replace(/\.md$/i, '');
 });
 
 const boardStats = computed(() => {
@@ -3653,8 +3747,16 @@ async function handleExportActiveNotePdf() {
       activeNotePath.value
         .split('/')
         .pop()
-        ?.replace(/\.(md|board\.json)$/i, '') || 'Note';
-    if (isActiveBoard.value) {
+        ?.replace(/\.(md|board\.json|deck\.json)$/i, '') || 'Note';
+    if (isActiveDeck.value) {
+      if (projectsDeckRef.value) {
+        await projectsDeckRef.value.exportToPdf();
+        return;
+      }
+      const deck = parsePresentationDeck(activeContent.value, title);
+      const res = await exportPresentationToPdf(deck);
+      app.notifyExportLanded('PDF', res, 'Presentation');
+    } else if (isActiveBoard.value) {
       if (projectsCanvasBoardRef.value) {
         await projectsCanvasBoardRef.value.exportToPdf();
         return;
@@ -3683,6 +3785,60 @@ async function handleExportActiveNotePdf() {
     );
   } finally {
     exportingNotePdf.value = false;
+  }
+}
+
+function handleProjectsDeckExported(payload: {
+  format: 'PPTX' | 'PDF' | 'HTML';
+  result: DeckExportResult;
+}) {
+  app.notifyExportLanded(payload.format, payload.result, 'Presentation');
+}
+
+async function handleExportActiveDeckFormat(format: 'pptx' | 'html') {
+  if (!activeNotePath.value || !isActiveDeck.value) return;
+  showSyncExportMenu.value = false;
+  try {
+    if (projectsDeckRef.value) {
+      if (format === 'pptx') await projectsDeckRef.value.exportToPptx();
+      else await projectsDeckRef.value.exportToHtml();
+      return;
+    }
+    const deck = parsePresentationDeck(activeContent.value, activeNoteTitle.value);
+    if (format === 'pptx') {
+      app.notifyExportLanded('PPTX', await exportPresentationToPptx(deck), 'Presentation');
+    } else {
+      app.notifyExportLanded('HTML', await exportPresentationToHtml(deck), 'Presentation');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      `${format.toUpperCase()} export failed`,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+async function handleExportNoteTreeEntryDeck(entry: NoteTreeEntry, format: 'pptx' | 'html') {
+  if (!isDeckPath(entry.rel_path)) return;
+  try {
+    const isActive = activeNotePath.value === entry.rel_path;
+    const raw = isActive
+      ? activeContent.value
+      : (await app.notesReadFile(entry.rel_path, activeProjectId.value)).content;
+    const title = entry.name.replace(/\.deck\.json$/i, '') || 'Presentation';
+    const deck = parsePresentationDeck(raw, title);
+    if (format === 'pptx') {
+      app.notifyExportLanded('PPTX', await exportPresentationToPptx(deck), 'Presentation');
+    } else {
+      app.notifyExportLanded('HTML', await exportPresentationToHtml(deck), 'Presentation');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      `${format.toUpperCase()} export failed`,
+      err instanceof Error ? err.message : String(err)
+    );
   }
 }
 
@@ -3724,8 +3880,12 @@ async function handleExportNoteTreeEntryPdf(entry: NoteTreeEntry) {
     const raw = isActive
       ? activeContent.value
       : (await app.notesReadFile(entry.rel_path, activeProjectId.value)).content;
-    const title = entry.name.replace(/\.(md|board\.json)$/i, '') || 'Note';
-    if (isBoardPath(entry.rel_path)) {
+    const title = entry.name.replace(/\.(md|board\.json|deck\.json)$/i, '') || 'Note';
+    if (isDeckPath(entry.rel_path)) {
+      const deck = parsePresentationDeck(raw, title);
+      const res = await exportPresentationToPdf(deck);
+      app.notifyExportLanded('PDF', res, 'Presentation');
+    } else if (isBoardPath(entry.rel_path)) {
       const res = await exportBoardJsonToPdf(
         raw,
         title,
@@ -4045,6 +4205,20 @@ const selectedWordCount = computed(() =>
           <button
             type="button"
             class="ae-icon-btn vault-mini-btn"
+            data-testid="vault-new-deck-btn"
+            title="New presentation (.deck.json)"
+            aria-label="New presentation"
+            @click="startCreate('deck')"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="8.2" rx="1.4" stroke="currentColor" stroke-width="1.3" />
+              <path d="M8 10.7v2.8M5.4 13.5h5.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              <path d="M6.7 5.2 9.9 6.7 6.7 8.2V5.2Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="ae-icon-btn vault-mini-btn"
             title="New folder"
             aria-label="New folder"
             @click="startCreate('folder')"
@@ -4072,6 +4246,28 @@ const selectedWordCount = computed(() =>
             Root
           </button>
         </div>
+        <div v-if="creatingKind === 'deck'" class="vault-deck-mode-row">
+          <button
+            type="button"
+            class="vault-deck-mode-btn"
+            :class="{ 'is-active': creatingDeckMode === 'slides' }"
+            data-testid="vault-deck-mode-slides"
+            @mousedown.prevent
+            @click="creatingDeckMode = 'slides'"
+          >
+            PowerPoint Slides
+          </button>
+          <button
+            type="button"
+            class="vault-deck-mode-btn"
+            :class="{ 'is-active': creatingDeckMode === 'html' }"
+            data-testid="vault-deck-mode-html"
+            @mousedown.prevent
+            @click="creatingDeckMode = 'html'"
+          >
+            HTML-Driven
+          </button>
+        </div>
         <input
           ref="createInputRef"
           v-model="creatingName"
@@ -4082,7 +4278,9 @@ const selectedWordCount = computed(() =>
               ? 'folder-name'
               : creatingKind === 'board'
                 ? 'architecture.board.json'
-                : 'note-name.md'
+                : creatingKind === 'deck'
+                  ? 'presentation.deck.json'
+                  : 'note-name.md'
           "
           @keydown.esc="creatingKind = null"
           @blur="!creatingName.trim() && (creatingKind = null)"
@@ -4176,6 +4374,17 @@ const selectedWordCount = computed(() =>
             </svg>
             <span class="tree-label">{{ row.entry.name.replace(/\.board\.json$/i, '') }}</span>
             <span class="tree-board-badge mono">board</span>
+          </template>
+
+          <!-- Presentation Deck (.deck.json) Row -->
+          <template v-else-if="isDeckPath(row.entry.name)">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" class="tree-deck-icon">
+              <rect x="2" y="2.5" width="12" height="8.2" rx="1.4" stroke="currentColor" stroke-width="1.3" />
+              <path d="M8 10.7v2.8M5.4 13.5h5.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              <path d="M6.7 5.2 9.9 6.7 6.7 8.2V5.2Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+            </svg>
+            <span class="tree-label">{{ row.entry.name.replace(/\.deck\.json$/i, '') }}</span>
+            <span class="tree-board-badge tree-deck-badge mono">deck</span>
           </template>
 
           <!-- Twin Agent Context (.context) Row -->
@@ -4553,6 +4762,21 @@ const selectedWordCount = computed(() =>
                 </button>
               </template>
               <button
+                v-if="isActiveDeck"
+                type="button"
+                class="default-picker-item sync-export-item"
+                data-testid="notes-export-pptx-item"
+                :disabled="!activeNotePath"
+                @click="void handleExportActiveDeckFormat('pptx')"
+              >
+                <div class="sync-export-item__text">
+                  <span class="sync-export-item__title">Export PowerPoint (.pptx)</span>
+                  <span class="sync-export-item__sub">
+                    Save this presentation as an editable PowerPoint file
+                  </span>
+                </div>
+              </button>
+              <button
                 type="button"
                 class="default-picker-item sync-export-item"
                 data-testid="notes-export-pdf-item"
@@ -4566,15 +4790,34 @@ const selectedWordCount = computed(() =>
                         ? 'Exporting PDF…'
                         : isActiveBoard
                           ? 'Export Diagram as PDF'
-                          : 'Export Note as PDF'
+                          : isActiveDeck
+                            ? 'Export Presentation as PDF'
+                            : 'Export Note as PDF'
                     }}
                   </span>
                   <span class="sync-export-item__sub">
                     {{
                       isActiveBoard
                         ? 'Save the active diagram board as a vector PDF'
-                        : 'Save the active note with tables, code, and diagrams as a PDF'
+                        : isActiveDeck
+                          ? 'Save all widescreen 16:9 slides as a multi-page PDF'
+                          : 'Save the active note with tables, code, and diagrams as a PDF'
                     }}
+                  </span>
+                </div>
+              </button>
+              <button
+                v-if="isActiveDeck"
+                type="button"
+                class="default-picker-item sync-export-item"
+                data-testid="notes-export-html-item"
+                :disabled="!activeNotePath"
+                @click="void handleExportActiveDeckFormat('html')"
+              >
+                <div class="sync-export-item__text">
+                  <span class="sync-export-item__title">Export Standalone HTML</span>
+                  <span class="sync-export-item__sub">
+                    Save a self-contained offline HTML presentation deck
                   </span>
                 </div>
               </button>
@@ -4657,7 +4900,7 @@ const selectedWordCount = computed(() =>
           <!-- Floating Selection-to-Agent Glassmorphic Action Pill (Ctrl+Space instant send, Space extra note) -->
           <Transition name="ae-modal">
             <div
-              v-if="(floatingPos.visible && selectedText && !isActiveBoard) || (quickNoteOpen && selectedText)"
+              v-if="(floatingPos.visible && selectedText && !isActiveBoard && !isActiveDeck) || (quickNoteOpen && selectedText)"
               class="selection-bar"
               :class="{ 'selection-bar--note': quickNoteOpen }"
               :style="{ left: `${floatingPos.x}px`, top: `${floatingPos.y}px` }"
@@ -4886,6 +5129,19 @@ const selectedWordCount = computed(() =>
                 </div>
               </article>
             </div>
+          </template>
+
+          <!-- Presentation Deck (.deck.json) -->
+          <template v-else-if="isActiveDeck">
+            <AePresentationDeck
+              ref="projectsDeckRef"
+              :key="activeBoardViewportKey || activeNotePath"
+              :model-value="activeDeckModelValue"
+              :deck-title="activeNoteTitle"
+              @update:model-value="handleBoardChange"
+              @exported="handleProjectsDeckExported"
+              @dispatch-selection="handleBoardDispatchSelection"
+            />
           </template>
 
           <template v-else>
@@ -5781,6 +6037,40 @@ const selectedWordCount = computed(() =>
   gap: 6px;
   font-size: 10.5px;
   color: var(--ae-text-muted);
+}
+
+.vault-deck-mode-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+
+.vault-deck-mode-btn {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--ae-border-subtle);
+  background: var(--ae-bg-base);
+  color: var(--ae-text-secondary);
+  font-size: 10.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.vault-deck-mode-btn.is-active {
+  border-color: var(--ae-accent-primary);
+  color: var(--ae-text-primary);
+  background: color-mix(in srgb, var(--ae-accent-primary) 16%, var(--ae-bg-base));
+}
+
+.tree-deck-icon {
+  color: var(--ae-emerald-fg, #34d399);
+  flex-shrink: 0;
+}
+
+.tree-deck-badge {
+  color: var(--ae-emerald-fg, #34d399);
+  background: color-mix(in srgb, var(--ae-emerald-fg, #34d399) 14%, transparent);
 }
 
 .vault-create-root-btn {
