@@ -10,6 +10,8 @@ export const CUSTOM_MODEL_VALUE = '__custom__';
 
 export const CLAUDE_MODEL_OPTIONS: ModelSelectOption[] = [
   { value: '', label: 'Default' },
+  { value: 'claude-opus-5-6', label: 'Opus 5.6', shortLabel: 'Opus 5.6' },
+  { value: 'claude-sonnet-5-6', label: 'Sonnet 5.6', shortLabel: 'Sonnet 5.6' },
   { value: 'claude-opus-5-5', label: 'Opus 5.5', shortLabel: 'Opus 5.5' },
   { value: 'claude-sonnet-5-5', label: 'Sonnet 5.5', shortLabel: 'Sonnet 5.5' },
   { value: 'claude-haiku-5-5', label: 'Haiku 5.5', shortLabel: 'Haiku 5.5' },

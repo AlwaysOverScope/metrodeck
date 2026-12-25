@@ -63,7 +63,7 @@ describe('modelCatalog', () => {
 
   it('lists current Claude models with explicit versions, not the 4.x generation', () => {
     const values = CLAUDE_MODEL_OPTIONS.map((o) => o.value);
-    for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']) {
+    for (const id of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']) {
       assert.ok(values.includes(id), id);
     }
     assert.ok(!values.some((v) => /-4-\d/.test(v)), 'no Claude 4.x presets');
