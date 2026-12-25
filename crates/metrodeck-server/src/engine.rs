@@ -2604,7 +2604,6 @@ pub async fn prompt_agent_with_command_id(
     // `stream-json` mid-turn user frame, Codex `turn/steer`). Only fall back to `cancel_turn`
     // when `force_interrupt` is explicitly set or the backend rejects mid-turn steering (e.g.
     // blocked on a permission prompt or a strict ACP v1 adapter).
-    let mut acp_steer_no_active_turn = false;
     if !forwarded
         && state.config.enable_local_agent_exec
         && is_busy
@@ -2655,10 +2654,9 @@ pub async fn prompt_agent_with_command_id(
                 return Ok((payload, ev.seq));
             }
             Ok(crate::acp::AcpMidTurnSteerOutcome::NoActiveTurn) => {
-                // No parent turn is currently in flight (e.g. turn just completed, or session is
-                // `WaitingOnSubagents` with only background work active) — start a fresh turn
-                // directly without cancelling anything.
-                acp_steer_no_active_turn = true;
+                // No parent turn is currently in flight (e.g. `WaitingOnSubagents` or no live
+                // child yet); `cancel_turn` below is a zero-signal no-op (`Ok(false)`) that
+                // leaves any running subagents untouched.
             }
             Ok(crate::acp::AcpMidTurnSteerOutcome::Rejected(reason)) => {
                 tracing::info!(
@@ -2677,11 +2675,7 @@ pub async fn prompt_agent_with_command_id(
         }
     }
 
-    let interrupt_first = !forwarded
-        && state.config.enable_local_agent_exec
-        && is_busy
-        && immediate
-        && !acp_steer_no_active_turn;
+    let interrupt_first = !forwarded && state.config.enable_local_agent_exec && is_busy && immediate;
     let mut did_cancel_acp_turn = false;
     if interrupt_first {
         cancel_watcher(agent_id);
