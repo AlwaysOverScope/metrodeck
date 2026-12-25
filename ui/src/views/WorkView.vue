@@ -16739,7 +16739,7 @@ async function quickApproveSessionReview(approvalId: string) {
               class="ae-input mono spawn-model-custom-input"
               :placeholder="
                 spawnModelRuntimeKey === 'claude'
-                  ? 'e.g. claude-opus-5-5'
+                  ? 'e.g. claude-opus-5-6'
                   : spawnModelRuntimeKey === 'agy'
                     ? 'e.g. gemini-4-neon-xhigh'
                     : 'e.g. gpt-5.4'
@@ -17128,7 +17128,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-input mono"
                 :placeholder="
                   modelModalRuntime === 'claude'
-                    ? 'e.g. claude-opus-5-5'
+                    ? 'e.g. claude-opus-5-6'
                     : modelModalRuntime === 'agy'
                       ? 'e.g. gemini-4-neon-xhigh'
                       : 'e.g. gpt-5.4'
