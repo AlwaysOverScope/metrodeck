@@ -3554,8 +3554,8 @@ async function fetchLiveTranscript(
       app.setAgentActivity(agentId, null);
     }
     if (data.interactive_prompt !== undefined) {
-      updateLiveInteractivePrompt(agentId, data.interactive_prompt ?? null);
       if (data.interactive_prompt) {
+        updateLiveInteractivePrompt(agentId, data.interactive_prompt);
         const liveAgPrompt = app.agents.find((a) => a.entity_id === agentId);
         if (liveAgPrompt && liveAgPrompt.status !== 'needs_input') {
           liveAgPrompt.status = 'needs_input';
@@ -3564,8 +3564,12 @@ async function fetchLiveTranscript(
         if (liveCtPrompt && liveCtPrompt.status !== 'needs_input') {
           liveCtPrompt.status = 'needs_input';
         }
+      } else if (!prefetchOnly) {
+        // Sidebar prefetches (`limit=10`) skip tmux pane capture and always return
+        // `interactive_prompt: null`; never let a prefetch clear an active live prompt.
+        updateLiveInteractivePrompt(agentId, null);
       }
-    } else if (data.status && data.status !== 'needs_input') {
+    } else if (!prefetchOnly && data.status && data.status !== 'needs_input') {
       updateLiveInteractivePrompt(agentId, null);
     }
     // Only apply `/transcript` queue snapshot if no newer SSE `agent.queue_updated`, ack, or
@@ -5393,17 +5397,11 @@ watch(
           const liveCt = app.clawtreeSessions.find((c) => c.entity_id === entityId);
           if (liveCt && liveCt.status !== 'needs_input') liveCt.status = 'needs_input';
         } else if (
-          latest.event_type === 'agent.prompted' ||
-          latest.event_type === 'agent.approval_responded'
+          (latest.event_type === 'agent.prompted' && p.queued !== true) ||
+          latest.event_type === 'agent.approval_responded' ||
+          latest.event_type === 'agent.interactive_prompt_cleared'
         ) {
           updateLiveInteractivePrompt(entityId, null, { immediateClear: true });
-        } else if (
-          latest.event_type === 'agent.interactive_prompt_cleared' ||
-          (latest.event_type === 'agent.status_changed' &&
-            typeof p.status === 'string' &&
-            p.status !== 'needs_input')
-        ) {
-          updateLiveInteractivePrompt(entityId, null);
         }
       }
     }
@@ -7777,11 +7775,17 @@ function approvalIsMultiSelect(item: { preview: unknown }): boolean {
   return isMultiSelectQuestion(approvalPreviewObj(item));
 }
 
+let lastRenderedQuestionApprovalId: string | null = null;
 watch(
   () => activeSessionInteractiveApproval.value?.id ?? null,
-  () => {
-    qaSelectedOptions.value = [];
-    qaFreeAnswer.value = '';
+  (nextId) => {
+    // Only reset draft selections/text when switching to a DIFFERENT question ID; never wipe
+    // in-progress answers if an identical question ever re-renders after a transient sync gap.
+    if (nextId && nextId !== lastRenderedQuestionApprovalId) {
+      qaSelectedOptions.value = [];
+      qaFreeAnswer.value = '';
+      lastRenderedQuestionApprovalId = nextId;
+    }
   }
 );
 
@@ -7793,11 +7797,10 @@ const activeLiveInteractivePrompt = computed<InteractivePromptInfo | null>(() =>
   if (!p) return null;
   const key = `${aid}:${p.kind}:${p.prompt_text}`;
   if (dismissedInteractivePromptKey.value === key) return null;
-  // Keep displaying a freshly-sighted live prompt even if a background `refreshAll` briefly
-  // flashes stale `working` status; `updateLiveInteractivePrompt` clears it immediately on
-  // `agent.approval_responded` / `agent.interactive_prompt_cleared` or after hysteresis.
-  const recentlySighted = Date.now() - (interactivePromptSeenAt.get(aid) ?? 0) < 6000;
-  if (s.status && s.status !== 'needs_input' && !recentlySighted) return null;
+  // Once sighted, keep the prompt docked steadily (like queued prompts) even while other
+  // actions/subagents emit `working`/`waiting_on_subagents` status updates; it clears cleanly
+  // on `agent.approval_responded`, `agent.interactive_prompt_cleared`, `agent.prompted`, or
+  // consecutive non-prefetch transcript confirmations.
   return p;
 });
 

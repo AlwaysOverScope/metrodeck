@@ -2,6 +2,7 @@ import { infraMatchesServerUrl, type FailoverInfraLike } from './endpointFailove
 import { isActiveUpdateJobState } from './machineUpdateState.ts';
 
 export const TERMINAL_APPROVAL_CACHE_TTL_MS = 30_000;
+export const PENDING_APPROVAL_ABSENCE_GRACE_MS = 90_000;
 export const LIVE_PROMPT_STATUS_GRACE_MS = 6_000;
 export const DISMISSED_QUEUE_ITEM_TTL_MS = 12_000;
 export const OUTBOX_INFLIGHT_STABILITY_MS = 1_200;
@@ -62,6 +63,86 @@ export function reconcileApprovalsWithTerminalCache<T extends ApprovalStatusLike
 }
 
 /**
+ * Reconciles a polled full approval list (`pending_only=false`) against both recently observed
+ * terminal approvals AND recently observed pending approvals (e.g. `user_question` prompts).
+ *
+ * Why both directions matter:
+ * - Terminal cache prevents an in-flight `refreshAll` from resurrecting an already-answered card.
+ * - Pending absence grace prevents a stale peer SWR hit, in-flight `refreshAll` racing ahead of
+ *   SSE `approval.created`, or transient peer timeout during a heavy action from wiping a live
+ *   question prompt off the screen and making it reappear on the next poll.
+ *
+ * Because `listApprovals(pending_only=false)` always returns resolved approvals with a terminal
+ * status (`approved`/`denied`/`fulfilled`/`cancelled`/`expired`), a genuinely answered question
+ * is ALWAYS present in `incoming` with a terminal status and clears immediately.
+ */
+export function reconcileApprovalsSnapshot<T extends ApprovalStatusLike>(params: {
+  incoming: T[];
+  existing: T[];
+  terminalCache: Map<string, { item: T; at: number }>;
+  pendingSeenAt: Map<string, number>;
+  nowMs: number;
+  terminalTtlMs?: number;
+  pendingGraceMs?: number;
+}): T[] {
+  const {
+    incoming,
+    existing,
+    terminalCache,
+    pendingSeenAt,
+    nowMs,
+    terminalTtlMs = TERMINAL_APPROVAL_CACHE_TTL_MS,
+    pendingGraceMs = PENDING_APPROVAL_ABSENCE_GRACE_MS,
+  } = params;
+
+  for (const [id, entry] of terminalCache.entries()) {
+    if (nowMs - entry.at > terminalTtlMs) {
+      terminalCache.delete(id);
+    }
+  }
+  for (const [id, seenAt] of pendingSeenAt.entries()) {
+    if (nowMs - seenAt > pendingGraceMs) {
+      pendingSeenAt.delete(id);
+    }
+  }
+
+  const incomingIds = new Set<string>();
+  const merged = incoming.map((item) => {
+    incomingIds.add(item.id);
+    const cachedTerm = terminalCache.get(item.id);
+    if (cachedTerm && !isTerminalApprovalStatus(item.status)) {
+      pendingSeenAt.delete(item.id);
+      return cachedTerm.item;
+    }
+    if (isTerminalApprovalStatus(item.status)) {
+      terminalCache.set(item.id, { item, at: nowMs });
+      pendingSeenAt.delete(item.id);
+    } else if (item.status === 'pending') {
+      pendingSeenAt.set(item.id, nowMs);
+    }
+    return item;
+  });
+
+  // Retain live pending approvals that are completely absent from an incomplete/stale poll
+  // within the grace window (never if already terminal locally).
+  const retainedPending: T[] = [];
+  for (const prev of existing) {
+    if (prev.status !== 'pending') continue;
+    if (incomingIds.has(prev.id)) continue;
+    if (terminalCache.has(prev.id)) {
+      pendingSeenAt.delete(prev.id);
+      continue;
+    }
+    const seenAt = pendingSeenAt.get(prev.id);
+    if (seenAt !== undefined && nowMs - seenAt <= pendingGraceMs) {
+      retainedPending.push(prev);
+    }
+  }
+
+  return retainedPending.length > 0 ? [...retainedPending, ...merged] : merged;
+}
+
+/**
  * Upserts a single approval update from SSE or direct API response without ever regressing
  * an existing terminal approval back to `pending`.
  */
@@ -69,11 +150,15 @@ export function mergeApprovalUpsert<T extends ApprovalStatusLike>(
   current: T[],
   item: T,
   terminalCache: Map<string, { item: T; at: number }>,
-  nowMs: number
+  nowMs: number,
+  pendingSeenAt?: Map<string, number>
 ): T[] {
   if (!item?.id) return current;
   if (isTerminalApprovalStatus(item.status)) {
     terminalCache.set(item.id, { item, at: nowMs });
+    pendingSeenAt?.delete(item.id);
+  } else if (item.status === 'pending' && !terminalCache.has(item.id)) {
+    pendingSeenAt?.set(item.id, nowMs);
   }
   const idx = current.findIndex((a) => a.id === item.id);
   if (idx >= 0) {
@@ -86,6 +171,9 @@ export function mergeApprovalUpsert<T extends ApprovalStatusLike>(
     const next = [...current];
     next[idx] = item;
     return next;
+  }
+  if (terminalCache.has(item.id) && !isTerminalApprovalStatus(item.status)) {
+    return current;
   }
   return [item, ...current];
 }
