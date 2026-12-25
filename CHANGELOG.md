@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- **work, models**: The model picker now lists the current Claude models (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2) instead of the 4.x generation. When a session uses "latest" or the default, its badge shows the exact version it is running, taken from its newest reply. Versions are always explicit, so `claude-opus-5` reads "Opus 5.0" and can't be mistaken for 5.5.
+
 ## [v0.3.21] - 2026-12-25
 
 ### Features
