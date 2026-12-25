@@ -10,12 +10,16 @@ export const CUSTOM_MODEL_VALUE = '__custom__';
 
 export const CLAUDE_MODEL_OPTIONS: ModelSelectOption[] = [
   { value: '', label: 'Default' },
-  { value: 'claude-sonnet-4-6', label: 'Sonnet 4.6', shortLabel: 'Sonnet 4.6' },
-  { value: 'claude-opus-4-6', label: 'Opus 4.6', shortLabel: 'Opus 4.6' },
-  { value: 'claude-haiku-4-5', label: 'Haiku 4.5', shortLabel: 'Haiku 4.5' },
-  { value: 'sonnet', label: 'Sonnet (latest)', shortLabel: 'Sonnet' },
+  { value: 'claude-opus-5-5', label: 'Opus 5.5', shortLabel: 'Opus 5.5' },
+  { value: 'claude-sonnet-5-5', label: 'Sonnet 5.5', shortLabel: 'Sonnet 5.5' },
+  { value: 'claude-haiku-5-5', label: 'Haiku 5.5', shortLabel: 'Haiku 5.5' },
+  { value: 'claude-fable-5-2', label: 'Fable 5.2', shortLabel: 'Fable 5.2' },
+  // Aliases: the installed Claude Code CLI decides which version these mean, so the badge shows
+  // the version a session actually ran (from its transcript) whenever one of these is selected.
   { value: 'opus', label: 'Opus (latest)', shortLabel: 'Opus' },
+  { value: 'sonnet', label: 'Sonnet (latest)', shortLabel: 'Sonnet' },
   { value: 'haiku', label: 'Haiku (latest)', shortLabel: 'Haiku' },
+  { value: 'fable', label: 'Fable (latest)', shortLabel: 'Fable' },
   { value: CUSTOM_MODEL_VALUE, label: 'Custom model ID…' },
 ];
 
@@ -178,6 +182,27 @@ export function parseStoredModelSelection(
   };
 }
 
+const CLAUDE_FAMILY_ALIASES = new Set(['opus', 'sonnet', 'haiku', 'fable']);
+
+/**
+ * Human label with an explicit version for a concrete Claude model ID the agent reported, e.g.
+ * `claude-opus-5-5` → `Opus 5.5`, `claude-opus-5` → `Opus 5.0` (so it can't be mistaken for 5.5),
+ * `claude-sonnet-4-5-20250929` → `Sonnet 4.5`. Returns null for anything else.
+ */
+export function formatClaudeModelId(modelId: string | null | undefined): string | null {
+  const raw = (modelId ?? '').trim().toLowerCase();
+  const m = raw.match(/^(?:anthropic\/)?claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/);
+  if (!m) return null;
+  const family = m[1].charAt(0).toUpperCase() + m[1].slice(1);
+  const version = `${m[2]}.${m[3] ?? '0'}`;
+  return `${family} ${version}${m[4] ? ' · 1M' : ''}`;
+}
+
+function isAliasOrDefaultModel(rawModel: string): boolean {
+  const base = rawModel.trim().toLowerCase().replace(/\[1m\]$/, '');
+  return !base || CLAUDE_FAMILY_ALIASES.has(base);
+}
+
 function formatEffortLabel(effort: string): string {
   const e = effort.trim().toLowerCase();
   if (!e) return '';
@@ -188,7 +213,9 @@ function formatEffortLabel(effort: string): string {
 export function formatSessionModelBadge(
   runtime: unknown,
   storedModel: string | null | undefined,
-  storedEffort: string | null | undefined
+  storedEffort: string | null | undefined,
+  /** The model the session's newest assistant reply reports, when known (from its transcript). */
+  reportedModel?: string | null
 ): string {
   const rk = normalizeModelRuntimeKey(runtime);
   const rawModel = (storedModel ?? '').trim();
@@ -198,12 +225,20 @@ export function formatSessionModelBadge(
     return rawModel || 'Default';
   }
 
+  // A default or alias selection ("Opus (latest)") says nothing about the version; the installed
+  // CLI picks it. Show what the session actually ran instead, with its explicit version.
+  const reportedLabel = rk === 'claude' ? formatClaudeModelId(reportedModel) : null;
+  if (reportedLabel && isAliasOrDefaultModel(rawModel)) {
+    const effortLabel = formatEffortLabel(rawEffort);
+    return effortLabel ? `${reportedLabel} · ${effortLabel}` : reportedLabel;
+  }
+
   const parsed = parseStoredModelSelection(rk, rawModel, rawEffort);
   const options = getModelOptionsForRuntime(rk);
 
   let modelLabel = '';
   if (parsed.modelChoice === CUSTOM_MODEL_VALUE) {
-    modelLabel = parsed.customModel;
+    modelLabel = (rk === 'claude' && formatClaudeModelId(parsed.customModel)) || parsed.customModel;
   } else if (parsed.modelChoice) {
     const hit = options.find((o) => o.value === parsed.modelChoice);
     modelLabel = hit?.shortLabel || hit?.label || parsed.modelChoice;

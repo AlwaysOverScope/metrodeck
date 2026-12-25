@@ -925,11 +925,28 @@ const activeSessionModelRuntime = computed<ModelRuntimeKey | null>(() => {
   return normalizeModelRuntimeKey(spec?.runtime ?? s.runtime);
 });
 
+/** Model the active session's newest assistant reply reports (the version actually running). */
+const activeSessionReportedModel = computed<string | null>(() => {
+  const id = activeSession.value?.entityId;
+  const msgs = id ? transcriptCache[id]?.messages : undefined;
+  if (!msgs) return null;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m.role === 'assistant' && m.model?.trim()) return m.model.trim();
+  }
+  return null;
+});
+
 const activeSessionModelBadge = computed<string>(() => {
   const s = activeSession.value;
   if (!s?.entityId) return 'Default';
   const spec = app.agents.find((a) => a.entity_id === s.entityId);
-  return formatSessionModelBadge(spec?.runtime ?? s.runtime, spec?.model, spec?.effort);
+  return formatSessionModelBadge(
+    spec?.runtime ?? s.runtime,
+    spec?.model,
+    spec?.effort,
+    activeSessionReportedModel.value
+  );
 });
 
 const modelModalRuntime = computed<ModelRuntimeKey | null>(() => {
@@ -16722,7 +16739,7 @@ async function quickApproveSessionReview(approvalId: string) {
               class="ae-input mono spawn-model-custom-input"
               :placeholder="
                 spawnModelRuntimeKey === 'claude'
-                  ? 'e.g. claude-opus-4-6'
+                  ? 'e.g. claude-opus-5-5'
                   : spawnModelRuntimeKey === 'agy'
                     ? 'e.g. gemini-4-neon-xhigh'
                     : 'e.g. gpt-5.4'
@@ -17111,7 +17128,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-input mono"
                 :placeholder="
                   modelModalRuntime === 'claude'
-                    ? 'e.g. claude-opus-4-6'
+                    ? 'e.g. claude-opus-5-5'
                     : modelModalRuntime === 'agy'
                       ? 'e.g. gemini-4-neon-xhigh'
                       : 'e.g. gpt-5.4'
