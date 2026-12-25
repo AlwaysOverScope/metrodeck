@@ -11,6 +11,7 @@ import {
   mergeLwwEntitiesWithTombstones,
   preserveLivePromptOnAgents,
   preserveLivePromptOnClawtree,
+  reconcileApprovalsSnapshot,
   reconcileApprovalsWithTerminalCache,
   reconcileFederatedPeerAgents,
   shouldAcceptQueueServerSeq,
@@ -55,6 +56,102 @@ test('reconcileApprovalsWithTerminalCache prevents stale refreshAll from resurre
   );
   assert.equal(afterExpiry[0].status, 'pending');
   assert.equal(cache.has('apr_1'), false);
+});
+
+test('reconcileApprovalsSnapshot retains pending questions across stale/incomplete polls and clears immediately once terminal', () => {
+  const terminalCache = new Map<string, { item: { id: string; status: string }; at: number }>();
+  const pendingSeenAt = new Map<string, number>();
+
+  // 1. Question prompt arrives live over SSE (`approval.created`)
+  let list = mergeApprovalUpsert(
+    [],
+    { id: 'apr_q_1', status: 'pending' },
+    terminalCache,
+    10_000,
+    pendingSeenAt
+  );
+  assert.equal(list.length, 1);
+  assert.equal(pendingSeenAt.get('apr_q_1'), 10_000);
+
+  // 2. An in-flight refreshAll or stale peer SWR poll returns without `apr_q_1` while an action runs ->
+  //    question prompt MUST remain visible (no disappear/reappear blink!)
+  list = reconcileApprovalsSnapshot({
+    incoming: [{ id: 'apr_other', status: 'approved' }],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 11_000,
+  });
+  assert.equal(
+    list.find((a) => a.id === 'apr_q_1')?.status,
+    'pending',
+    'SSE-delivered pending question must survive stale poll omission'
+  );
+
+  // 3. Subsequent poll sees `apr_q_1` as pending (refreshes sighting timestamp)
+  list = reconcileApprovalsSnapshot({
+    incoming: [
+      { id: 'apr_q_1', status: 'pending' },
+      { id: 'apr_other', status: 'approved' },
+    ],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 25_000,
+  });
+  assert.equal(pendingSeenAt.get('apr_q_1'), 25_000);
+
+  // 4. Peer transiently times out for 20s -> still retained within 90s grace window
+  list = reconcileApprovalsSnapshot({
+    incoming: [{ id: 'apr_other', status: 'approved' }],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 45_000,
+  });
+  assert.equal(list.find((a) => a.id === 'apr_q_1')?.status, 'pending');
+
+  // 5. Server reports `apr_q_1` as answered (`approved`) -> immediately transitions to terminal
+  list = reconcileApprovalsSnapshot({
+    incoming: [
+      { id: 'apr_q_1', status: 'approved' },
+      { id: 'apr_other', status: 'approved' },
+    ],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 46_000,
+  });
+  assert.equal(list.find((a) => a.id === 'apr_q_1')?.status, 'approved');
+  assert.equal(pendingSeenAt.has('apr_q_1'), false);
+
+  // 6. A stale pending poll right after answering must NEVER resurrect it
+  list = reconcileApprovalsSnapshot({
+    incoming: [{ id: 'apr_q_1', status: 'pending' }],
+    existing: list,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 47_000,
+  });
+  assert.equal(list.find((a) => a.id === 'apr_q_1')?.status, 'approved');
+
+  // 7. A genuinely vanished pending item expires cleanly after the 90s absence grace window
+  const ghostList = mergeApprovalUpsert(
+    [],
+    { id: 'apr_ghost', status: 'pending' },
+    terminalCache,
+    100_000,
+    pendingSeenAt
+  );
+  const afterGrace = reconcileApprovalsSnapshot({
+    incoming: [],
+    existing: ghostList,
+    terminalCache,
+    pendingSeenAt,
+    nowMs: 200_000,
+  });
+  assert.equal(afterGrace.length, 0);
+  assert.equal(pendingSeenAt.has('apr_ghost'), false);
 });
 
 test('isTerminalApprovalStatus recognizes all terminal states and keeps pending non-terminal', () => {
