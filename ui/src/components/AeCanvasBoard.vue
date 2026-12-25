@@ -3094,6 +3094,45 @@ function onWheel(e: WheelEvent) {
   markViewportChanged();
 }
 
+// ---- Safari / WKWebView trackpad pinch ----
+// WebKit on macOS reports a trackpad pinch as non-standard `gesture*` events carrying a cumulative
+// `scale`, not as Ctrl+wheel like Chromium, so the macOS desktop app needs these to zoom at all.
+interface WebKitGestureEvent extends UIEvent {
+  scale: number;
+  clientX: number;
+  clientY: number;
+}
+let gestureLastScale: number | null = null;
+
+function onGestureStart(e: Event) {
+  e.preventDefault();
+  gestureLastScale = (e as WebKitGestureEvent).scale || 1;
+  if (contextMenu.open) closeContextMenu();
+}
+
+function onGestureChange(e: Event) {
+  e.preventDefault();
+  const ge = e as WebKitGestureEvent;
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (!rect || gestureLastScale === null || !ge.scale) return;
+  const factor = ge.scale / gestureLastScale;
+  gestureLastScale = ge.scale;
+  const nextZoom = Math.max(0.2, Math.min(3, board.viewport.zoom * factor));
+  if (nextZoom === board.viewport.zoom) return;
+  const anchorX = ge.clientX - rect.left;
+  const anchorY = ge.clientY - rect.top;
+  const ratio = nextZoom / board.viewport.zoom;
+  board.viewport.x = anchorX - (anchorX - board.viewport.x) * ratio;
+  board.viewport.y = anchorY - (anchorY - board.viewport.y) * ratio;
+  board.viewport.zoom = nextZoom;
+  markViewportChanged();
+}
+
+function onGestureEnd(e: Event) {
+  e.preventDefault();
+  gestureLastScale = null;
+}
+
 function zoomBy(factor: number) {
   closeContextMenu();
   const rect = stageRef.value?.getBoundingClientRect();
@@ -4212,12 +4251,18 @@ onMounted(() => {
   window.addEventListener('pagehide', flushSavedViewport);
   window.addEventListener(CANVAS_CLIPBOARD_CHANGED_EVENT, syncSharedClipboard);
   window.addEventListener('storage', onClipboardStorageEvent);
+  stageRef.value?.addEventListener('gesturestart', onGestureStart, { passive: false });
+  stageRef.value?.addEventListener('gesturechange', onGestureChange, { passive: false });
+  stageRef.value?.addEventListener('gestureend', onGestureEnd, { passive: false });
   if (pendingInitialAutoFit) {
     scheduleInitialAutoFit();
   }
 });
 
 onUnmounted(() => {
+  stageRef.value?.removeEventListener('gesturestart', onGestureStart);
+  stageRef.value?.removeEventListener('gesturechange', onGestureChange);
+  stageRef.value?.removeEventListener('gestureend', onGestureEnd);
   flushSavedViewport();
   cancelDockDrag();
   cancelConnectorDrag();
