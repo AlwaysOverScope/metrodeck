@@ -12188,7 +12188,7 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
     fn consolidate_duplicate_managed_infras_merges_192_into_homelab_and_rewrites_bindings() {
         assert!(is_raw_ip_or_url_name("192"));
         assert!(is_raw_ip_or_url_name("192-tailscale"));
-        assert!(is_raw_ip_or_url_name("192.168.50.95"));
+        assert!(is_raw_ip_or_url_name("192.168.77.95"));
         assert!(!is_raw_ip_or_url_name("homelab"));
 
         let tmp = std::env::temp_dir().join(format!(
@@ -12208,10 +12208,10 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
             id: "infra-192-legacy".into(),
             name: "192".into(),
             mode: ManagedInfraMode::HostNode,
-            endpoint: "http://192.168.50.95:8420".into(),
+            endpoint: "http://192.168.77.95:8420".into(),
             endpoints: vec![InfraEndpointCandidate {
                 kind: InfraEndpointKind::Lan,
-                url: "http://192.168.50.95:8420".into(),
+                url: "http://192.168.77.95:8420".into(),
                 priority: 10,
             }],
             connectivity: InfraConnectivityMode::LanOnly,
@@ -12241,16 +12241,16 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
             id: "host-homelab-abc123".into(),
             name: "homelab".into(),
             mode: ManagedInfraMode::HostNode,
-            endpoint: "http://100.70.189.55:8420".into(),
+            endpoint: "http://100.86.10.5:8420".into(),
             endpoints: vec![
                 InfraEndpointCandidate {
                     kind: InfraEndpointKind::Tailscale,
-                    url: "http://100.70.189.55:8420".into(),
+                    url: "http://100.86.10.5:8420".into(),
                     priority: 5,
                 },
                 InfraEndpointCandidate {
                     kind: InfraEndpointKind::Lan,
-                    url: "http://192.168.50.95:8420".into(),
+                    url: "http://192.168.77.95:8420".into(),
                     priority: 20,
                 },
             ],
@@ -12294,11 +12294,11 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         assert!(remaining[0]
             .endpoints
             .iter()
-            .any(|e| e.url == "http://100.70.189.55:8420"));
+            .any(|e| e.url == "http://100.86.10.5:8420"));
         assert!(remaining[0]
             .endpoints
             .iter()
-            .any(|e| e.url == "http://192.168.50.95:8420"));
+            .any(|e| e.url == "http://192.168.77.95:8420"));
 
         let updated_proj = state.store.get_project("proj-test").unwrap();
         assert_eq!(
@@ -12591,19 +12591,19 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
 
         state
             .store
-            .set_system_setting(LOCAL_MACHINE_INFRA_ID_KEY, &"host-sorrerserver-01a267f3")
+            .set_system_setting(LOCAL_MACHINE_INFRA_ID_KEY, &"host-labhost-01a267f3")
             .unwrap();
         let mut local_cfg = get_local_infra_config(&state);
         local_cfg.enabled = true;
         local_cfg.endpoints = vec![
             InfraEndpointCandidate {
                 kind: InfraEndpointKind::Lan,
-                url: "http://192.168.50.95:8420".into(),
+                url: "http://192.168.77.95:8420".into(),
                 priority: 10,
             },
             InfraEndpointCandidate {
                 kind: InfraEndpointKind::Tailscale,
-                url: "http://sorrerserver.tailaec756.ts.net:8420".into(),
+                url: "http://labhost.tailabc123.ts.net:8420".into(),
                 priority: 20,
             },
         ];
@@ -12617,10 +12617,10 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
             id: "homelab-5ee2ef81".into(),
             name: "homelab".into(),
             mode: ManagedInfraMode::ControlPlane,
-            endpoint: "http://192.168.50.95:8430".into(),
+            endpoint: "http://192.168.77.95:8430".into(),
             endpoints: vec![InfraEndpointCandidate {
                 kind: InfraEndpointKind::Tailscale,
-                url: "http://sorrerserver.tailaec756.ts.net:8420".into(),
+                url: "http://labhost.tailabc123.ts.net:8420".into(),
                 priority: 20,
             }],
             connectivity: InfraConnectivityMode::Tailscale,
@@ -12653,10 +12653,10 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
 
         // Remote peer with distinct IP must NOT match self.
         standalone_self.id = "host-remote-peer".into();
-        standalone_self.endpoint = "http://100.101.132.27:8420".into();
+        standalone_self.endpoint = "http://100.86.10.27:8420".into();
         standalone_self.endpoints = vec![InfraEndpointCandidate {
             kind: InfraEndpointKind::Tailscale,
-            url: "http://100.101.132.27:8420".into(),
+            url: "http://100.86.10.27:8420".into(),
             priority: 20,
         }];
         assert!(!is_self_machine_infra(&state, &standalone_self));
