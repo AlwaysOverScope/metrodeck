@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixes
+
+- **work, tmux, federation**: Terminals for sessions on another machine no longer dead-end with `[tmux error] not found: agent session …`. When that machine was slow to prepare the terminal (more than 6 seconds, common when it has to resume an idle session), the app gave up and attached to your local daemon, which can't reach remote tmux sessions. It now waits up to 20 seconds, then shows "Waiting for <machine> to answer…" and keeps retrying that machine.
+
 ## [v0.3.21] - 2026-12-25
 
 ### Features

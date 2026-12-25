@@ -54,6 +54,8 @@ const attachCmd = ref('');
 const copied = ref(false);
 const copiedSelection = ref(false);
 const recoveryBanner = ref<string | null>(null);
+/** Name of the remote machine this terminal is waiting on while its host is slow or unreachable. */
+const waitingHost = ref<string | null>(null);
 const rebuilding = ref(false);
 
 const TERM_FONT_KEY = 'metrodeck_term_font_size';
@@ -91,7 +93,21 @@ function adjustTermFontSize(delta: number) {
 const MAX_WARM_PANES = isAndroid ? 3 : 8;
 const MOBILE_SCROLLBACK = 600;
 const DESKTOP_SCROLLBACK = 2000;
-const ENSURE_TIMEOUT_MS = 6000;
+// Generous: preparing a remote terminal can mean recreating its tmux pane and resuming the agent on a
+// busy host, and the daemon's own forwarding to that host gives up at ~15s.
+const ENSURE_TIMEOUT_MS = 20000;
+const PEER_RETRY_BASE_MS = 2000;
+const PEER_RETRY_MAX_MS = 15000;
+
+/**
+ * The session lives on another machine that didn't answer. Opening the terminal against the connected
+ * daemon instead can never work (it only attaches its own tmux sessions), so wait and retry the host.
+ */
+class PeerUnavailableError extends Error {
+  constructor(readonly hostName: string) {
+    super(`${hostName} is not answering`);
+  }
+}
 const WS_CONNECT_TIMEOUT_MS = 8000;
 const TMUX_HISTORY_SETTLE_MS = 240;
 const TMUX_HISTORY_MAX_STREAM_MS = 1400;
@@ -120,6 +136,8 @@ interface TerminalPane {
   connectTimer: ReturnType<typeof setTimeout> | null;
   attachCmd: string;
   recoveryNote: string | null;
+  waitingOnHost: string | null;
+  peerRetries: number;
   recoveryTimer: ReturnType<typeof setTimeout> | null;
   lastSentCols: number;
   lastSentRows: number;
@@ -262,6 +280,7 @@ function syncHeaderFromPane(pane: TerminalPane) {
     hasReceivedOutput.value = pane.hasReceivedOutput;
     attachCmd.value = pane.attachCmd;
     recoveryBanner.value = pane.recoveryNote;
+    waitingHost.value = pane.connState === 'connecting' ? pane.waitingOnHost : null;
   }
 }
 
@@ -272,6 +291,9 @@ const tmuxHeaderStatus = computed<{
 }>(() => {
   if (rebuilding.value) {
     return { label: 'rebuilding tmux history…', tone: 'sync', spinning: true };
+  }
+  if (connState.value === 'connecting' && waitingHost.value) {
+    return { label: `waiting for ${waitingHost.value}…`, tone: 'warn', spinning: true };
   }
   if (connState.value === 'connecting') {
     return {
@@ -302,6 +324,12 @@ const tmuxCanvasBanner = computed<{
   if (!props.agentId) return null;
   if (rebuilding.value) {
     return { label: 'Rebuilding tmux history…', centered: !hasReceivedOutput.value };
+  }
+  if (connState.value === 'connecting' && waitingHost.value) {
+    return {
+      label: `Waiting for ${waitingHost.value} to answer… Retrying automatically.`,
+      centered: !hasReceivedOutput.value,
+    };
   }
   if (connState.value === 'connecting') {
     return {
@@ -595,6 +623,8 @@ async function resolveWsTargetForAgent(
   if (app.lastConnectedInfraId && agent.infra_id === app.lastConnectedInfraId) {
     return activeToken ? { authToken: activeToken } : {};
   }
+  const hostName =
+    app.managedInfras.find((i) => i.id === agent.infra_id)?.name?.trim() || 'the host machine';
   const controller = new AbortController();
   const ensureTimer = setTimeout(() => controller.abort(), ENSURE_TIMEOUT_MS);
   try {
@@ -611,6 +641,7 @@ async function resolveWsTargetForAgent(
     if (!resp.ok) {
       const body = await resp.json().catch(() => null);
       if (isEndedSessionResponse(resp.status, body)) throw new SessionEndedError(agentId);
+      throw new PeerUnavailableError(hostName);
     }
     if (resp.ok) {
       const data = (await resp.json().catch(() => null)) as {
@@ -634,8 +665,9 @@ async function resolveWsTargetForAgent(
       }
     }
   } catch (err) {
-    if (err instanceof SessionEndedError) throw err;
-    // Fall back to default daemon URL (including timeout aborts)
+    if (err instanceof SessionEndedError || err instanceof PeerUnavailableError) throw err;
+    // Timeout or network failure reaching the connected daemon's ensure for a remote session.
+    throw new PeerUnavailableError(hostName);
   } finally {
     clearTimeout(ensureTimer);
   }
@@ -717,6 +749,8 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
       }
       pane.connectingSince = 0;
       pane.connState = 'connected';
+      pane.waitingOnHost = null;
+      pane.peerRetries = 0;
       pane.historyState = pane.hasReceivedOutput ? 'reloading' : 'loading';
       pane.firstByteAt = 0;
       schedulePaneHistoryFallback(pane, seq, TMUX_HISTORY_FALLBACK_MS);
@@ -831,6 +865,20 @@ function connectPane(pane: TerminalPane, resetBeforeConnect = false) {
         pane.connectingSince = 0;
         syncHeaderFromPane(pane);
         void app.refreshAll(true);
+        return;
+      }
+      if (err instanceof PeerUnavailableError) {
+        // Keep showing "waiting for <host>" and retry the host with backoff, never the local daemon.
+        pane.waitingOnHost = err.hostName;
+        pane.connectingSince = Date.now();
+        syncHeaderFromPane(pane);
+        const delay = Math.min(PEER_RETRY_BASE_MS * 2 ** pane.peerRetries, PEER_RETRY_MAX_MS);
+        pane.peerRetries += 1;
+        if (pane.reconnectTimer) clearTimeout(pane.reconnectTimer);
+        pane.reconnectTimer = setTimeout(() => {
+          pane.reconnectTimer = null;
+          if (seq === pane.connectSeq && !disposed && !pane.disposed) connectPane(pane, false);
+        }, delay);
         return;
       }
       openSocket({});
@@ -1178,6 +1226,8 @@ function getOrCreatePane(agentId: string): TerminalPane | null {
     connectTimer: null,
     attachCmd: '',
     recoveryNote: null,
+    waitingOnHost: null,
+    peerRetries: 0,
     recoveryTimer: null,
     lastSentCols: 0,
     lastSentRows: 0,
