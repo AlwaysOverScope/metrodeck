@@ -2048,7 +2048,13 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
         _ => {
             if check.asset_url.is_some() && cfg.channel != "git" {
                 "release"
-            } else if cfg.source_repo_dir.is_some() {
+            } else if cfg.source_repo_dir.is_some()
+                && (cfg.channel == "git" || detect_source_repo_dir().is_some())
+            {
+                // Only fall back to rebuilding from source when this daemon actually runs from
+                // (or was pointed at) a source checkout. A release build that merely finds a
+                // MetroDeck project workspace must not try to compile it: that can't update the
+                // desktop app, and a release with no asset for this platform should say so.
                 "git"
             } else {
                 "release"
@@ -2184,6 +2190,79 @@ async fn execute_update_job(state: AppState, req: ApplyUpdateRequest) {
     }
 }
 
+/// `cargo` / `npm` as commands that still work when the daemon was started without the login
+/// shell's PATH (macOS app launched from Finder, launchd, systemd, Windows services): rustup and
+/// Homebrew install into folders that are only on PATH through shell profiles.
+fn build_tool_command(name: &str) -> Command {
+    let Some(path) = locate_build_tool(name) else {
+        return Command::new(name);
+    };
+    let mut cmd = Command::new(&path);
+    // npm's launcher runs `env node`, and cargo calls rustc/rustup proxies by name, so the tool's
+    // own folder has to be on the child's PATH too.
+    if let Some(dir) = path.parent() {
+        let mut dirs = vec![dir.to_path_buf()];
+        if let Some(cur) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&cur));
+        }
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
+        }
+    }
+    cmd
+}
+
+fn locate_build_tool(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    dirs.extend(build_tool_fallback_dirs(home.map(PathBuf::from)));
+    locate_build_tool_in(name, dirs)
+}
+
+fn locate_build_tool_in(name: &str, dirs: Vec<PathBuf>) -> Option<PathBuf> {
+    let file_names: Vec<String> = if cfg!(windows) {
+        vec![format!("{name}.exe"), format!("{name}.cmd")]
+    } else {
+        vec![name.to_string()]
+    };
+    dirs.into_iter()
+        .flat_map(|d| file_names.iter().map(move |f| d.join(f)))
+        .find(|p| p.is_file())
+}
+
+fn build_tool_fallback_dirs(home: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
+        dirs.push(PathBuf::from(cargo_home).join("bin"));
+    }
+    if let Some(home) = home {
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join(".volta").join("bin"));
+    }
+    for prefix in ["/opt/homebrew", "/usr/local"] {
+        dirs.push(PathBuf::from(prefix).join("bin"));
+        // Versioned Homebrew Node formulae (node@24, …) are keg-only: not linked into bin/.
+        if let Ok(entries) = std::fs::read_dir(PathBuf::from(prefix).join("opt")) {
+            let mut kegs: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("node"))
+                .map(|e| e.path().join("bin"))
+                .collect();
+            kegs.sort();
+            kegs.reverse();
+            dirs.extend(kegs);
+        }
+    }
+    if cfg!(windows) {
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(pf).join("nodejs"));
+        }
+    }
+    dirs
+}
+
 async fn apply_git_source_update(
     cfg: &UpdateConfig,
     rebuild_dashboard: bool,
@@ -2231,7 +2310,7 @@ async fn apply_git_source_update(
             "Building metrodeck-daemon (debug profile)…"
         },
     );
-    let mut build_cmd = Command::new("cargo");
+    let mut build_cmd = build_tool_command("cargo");
     build_cmd
         .current_dir(repo)
         .args(["build", "--bin", "metrodeck-daemon"]);
@@ -2272,7 +2351,7 @@ async fn apply_git_source_update(
             "building",
             format!("Rebuilding installed companion tools ({})…", names.join(", ")),
         );
-        let mut tcmd = Command::new("cargo");
+        let mut tcmd = build_tool_command("cargo");
         tcmd.current_dir(repo).arg("build");
         if is_release {
             tcmd.arg("--release");
@@ -2326,7 +2405,7 @@ async fn apply_git_source_update(
             let dash = Path::new(dash_str);
             if dash.join("package.json").is_file() {
                 set_job_phase("building", "Building MetroDeck UI (npm run build)…");
-                let npm_out = Command::new("npm")
+                let npm_out = build_tool_command("npm")
                     .current_dir(dash)
                     .args(["run", "build"])
                     .output()
@@ -4389,5 +4468,20 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_tool_lookup_finds_tools_outside_path() {
+        let dir = std::env::temp_dir().join(format!("md-build-tool-{}", std::process::id()));
+        let bin = dir.join(".cargo").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let name = "md-fake-build-tool";
+        let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+        std::fs::write(bin.join(&file), b"").unwrap();
+        // Not on PATH: only reachable through the per-user rustup fallback folder.
+        let dirs = super::build_tool_fallback_dirs(Some(dir.clone()));
+        let found = super::locate_build_tool_in(name, dirs);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(bin.join(file)));
     }
 }
