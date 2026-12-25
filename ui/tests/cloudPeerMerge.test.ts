@@ -305,25 +305,25 @@ describe('cloudPeerMerge — Mac & PC Direct Machines and collab discovery', () 
 
   it('isSelfDesktopMachineInfra deduplicates this PC remote-access entry by LAN/Tailscale host without false-matching other hosts or bridges', () => {
     const windowsLocalInfra = {
-      machine_infra_id: 'host-sorrer-current',
-      detected_urls: ['http://192.168.50.129:8420', 'http://172.17.0.1:8420'],
-      peer_listener_urls: ['http://192.168.50.129:8420'],
-      tailscale: { ip: '100.101.132.99', dns_name: 'sorrer.tailnet.ts.net' },
+      machine_infra_id: 'host-desktop-current',
+      detected_urls: ['http://192.168.77.129:8420', 'http://172.17.0.1:8420'],
+      peer_listener_urls: ['http://192.168.77.129:8420'],
+      tailscale: { ip: '100.86.10.199', dns_name: 'desktop.tailnet.ts.net' },
     };
 
     // Remote-access record for THIS PC (even with a different ID, port, or missing auto_hosted_peer)
     const selfRemoteEntry = makeInfra({
-      id: 'infra-sorrer-legacy',
-      name: 'SORRER',
-      endpoint: 'http://192.168.50.129:8430',
-      endpoints: [{ kind: 'lan', url: 'http://192.168.50.129:8430', priority: 10 }],
+      id: 'infra-desktop-legacy',
+      name: 'DESKTOP',
+      endpoint: 'http://192.168.77.129:8430',
+      endpoints: [{ kind: 'lan', url: 'http://192.168.77.129:8430', priority: 10 }],
       metadata: {},
     });
     const selfByTailscale = makeInfra({
-      id: 'infra-sorrer-ts',
-      name: 'SORRER',
-      endpoint: 'http://100.101.132.99:8420',
-      endpoints: [{ kind: 'tailscale', url: 'http://100.101.132.99:8420', priority: 20 }],
+      id: 'infra-desktop-ts',
+      name: 'DESKTOP',
+      endpoint: 'http://100.86.10.199:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.86.10.199:8420', priority: 20 }],
       metadata: {},
     });
 
@@ -331,9 +331,9 @@ describe('cloudPeerMerge — Mac & PC Direct Machines and collab discovery', () 
     const homelab = makeInfra({
       id: 'infra-homelab',
       name: 'homelab',
-      endpoint: 'http://192.168.50.95:8420',
+      endpoint: 'http://192.168.77.95:8420',
       endpoints: [
-        { kind: 'lan', url: 'http://192.168.50.95:8420', priority: 10 },
+        { kind: 'lan', url: 'http://192.168.77.95:8420', priority: 10 },
         { kind: 'lan', url: 'http://172.17.0.1:8420', priority: 50 },
       ],
       metadata: {},
@@ -341,8 +341,8 @@ describe('cloudPeerMerge — Mac & PC Direct Machines and collab discovery', () 
     const macbook = makeInfra({
       id: 'infra-mbp',
       name: 'Alexanders-MBP',
-      endpoint: 'http://100.101.132.27:8420',
-      endpoints: [{ kind: 'tailscale', url: 'http://100.101.132.27:8420', priority: 20 }],
+      endpoint: 'http://100.86.10.27:8420',
+      endpoints: [{ kind: 'tailscale', url: 'http://100.86.10.27:8420', priority: 20 }],
       metadata: {},
     });
 

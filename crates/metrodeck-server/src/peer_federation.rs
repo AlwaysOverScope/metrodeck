@@ -3915,16 +3915,16 @@ mod tests {
         let old_peer = PeerDaemon {
             infra_id: "legacy-192-id".into(),
             infra_name: "192".into(),
-            base_url: "http://100.70.189.55:8420".into(),
-            hosts: vec!["100.70.189.55".into()],
+            base_url: "http://100.86.10.5:8420".into(),
+            hosts: vec!["100.86.10.5".into()],
             auth_mode: InfraAuthMode::Disabled,
             configured_auth_mode: InfraAuthMode::Disabled,
         };
         let canonical_peer = PeerDaemon {
             infra_id: "host-homelab-canonical".into(),
             infra_name: "homelab".into(),
-            base_url: "http://100.70.189.55:8420".into(),
-            hosts: vec!["100.70.189.55".into()],
+            base_url: "http://100.86.10.5:8420".into(),
+            hosts: vec!["100.86.10.5".into()],
             auth_mode: InfraAuthMode::Disabled,
             configured_auth_mode: InfraAuthMode::Disabled,
         };
@@ -4322,7 +4322,7 @@ mod tests {
             id: infra_id.clone(),
             name: "homelab".into(),
             mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
-            endpoint: "http://100.70.189.55:8420".into(),
+            endpoint: "http://100.86.10.5:8420".into(),
             endpoints: vec![],
             connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
             auth_mode: InfraAuthMode::Oidc,
@@ -4421,7 +4421,7 @@ mod tests {
             id: infra_id.clone(),
             name: "homelab".into(),
             mode: metrodeck_protocol::ManagedInfraMode::ControlPlane,
-            endpoint: "http://100.70.189.55:8420".into(),
+            endpoint: "http://100.86.10.5:8420".into(),
             endpoints: vec![],
             connectivity: metrodeck_protocol::InfraConnectivityMode::Tailscale,
             auth_mode: InfraAuthMode::Oidc,

@@ -2,7 +2,7 @@
  * Recognising an `agent_id` inside prose, so chat can show who a reference points at.
  *
  * Operators copy an agent_id out of the UI and paste it into a prompt; agents quote each other's
- * ids back in messages. Either way the reader sees `panascais-data-cente-1-70bd666b` — correct,
+ * ids back in messages. Either way the reader sees `acme-data-cente-1-70bd666b` — correct,
  * canonical, and unreadable. Worse, a *wrong* id is indistinguishable from a right one, which is
  * how a message intended for one session nearly reached another.
  *

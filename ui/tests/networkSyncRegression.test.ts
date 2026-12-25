@@ -22,7 +22,7 @@ import {
 } from '../src/utils/endpointFailover.ts';
 
 test('choppy SSE + /api/v1/sync reconnect loop never double-applies overlapping events or drops gaps', () => {
-  let cursor = resolveInitialCursor({ lastSeenSeq: 100 }, 'http://192.168.50.95:8420');
+  let cursor = resolveInitialCursor({ lastSeenSeq: 100 }, 'http://192.168.77.95:8420');
   assert.equal(cursor.lastSeenSeq, 100);
 
   // First catch-up page arrives after brief drop (seq 100 is stale overlap, 101..103 are new)
@@ -70,8 +70,8 @@ test('choppy SSE + /api/v1/sync reconnect loop never double-applies overlapping 
 });
 
 test('mid-flight daemon stall transitions in_flight entries cleanly to ambiguous_retry and isolates stranded origins', () => {
-  const homelabLan = 'http://192.168.50.95:8420';
-  const homelabTailscale = 'http://100.101.132.27:8420';
+  const homelabLan = 'http://192.168.77.95:8420';
+  const homelabTailscale = 'http://100.86.10.27:8420';
 
   const outbox: OutboxEntryLike[] = [
     {
@@ -113,41 +113,41 @@ test('per-server sync cursors and monotonic queue seqs survive endpoint switches
   const homelab: FailoverInfraLike = {
     id: 'homelab',
     mode: 'control_plane',
-    endpoint: 'http://192.168.50.95:8420',
+    endpoint: 'http://192.168.77.95:8420',
     endpoints: [
-      { kind: 'lan', url: 'http://192.168.50.95:8420', priority: 10 },
-      { kind: 'tailscale', url: 'http://100.101.132.27:8420', priority: 20 },
+      { kind: 'lan', url: 'http://192.168.77.95:8420', priority: 10 },
+      { kind: 'tailscale', url: 'http://100.86.10.27:8420', priority: 20 },
     ],
     metadata: {
-      daemon_endpoints: 'http://192.168.50.95:8420,http://100.101.132.27:8420',
+      daemon_endpoints: 'http://192.168.77.95:8420,http://100.86.10.27:8420',
     },
   };
   const laptop: FailoverInfraLike = {
     id: 'laptop-peer',
     mode: 'host_node',
-    endpoint: 'http://100.101.132.99:8420',
+    endpoint: 'http://100.86.10.199:8420',
   };
 
   // During a transient homelab stall, only homelab endpoints are eligible; laptop peer is never hijacked.
-  const attachable = selectAttachableInfras([laptop, homelab], 'http://192.168.50.95:8420');
+  const attachable = selectAttachableInfras([laptop, homelab], 'http://192.168.77.95:8420');
   assert.deepEqual(
     attachable.map((i) => i.id),
     ['homelab']
   );
   const probes = new Map([
-    ['laptop-peer', { reachable: true, isDaemon: true, url: 'http://100.101.132.99:8420' }],
-    ['homelab', { reachable: true, isDaemon: true, url: 'http://100.101.132.27:8420' }],
+    ['laptop-peer', { reachable: true, isDaemon: true, url: 'http://100.86.10.199:8420' }],
+    ['homelab', { reachable: true, isDaemon: true, url: 'http://100.86.10.27:8420' }],
   ]);
   const winner = pickBestReachableAttachCandidate(attachable, probes);
   assert.equal(winner?.infra.id, 'homelab');
-  assert.equal(winner?.race.url, 'http://100.101.132.27:8420');
+  assert.equal(winner?.race.url, 'http://100.86.10.27:8420');
 
   // Switching server URL preserves each host's independent cursor
-  const initial = resolveInitialCursor({ lastSeenSeq: 172_577 }, 'http://192.168.50.95:8420');
+  const initial = resolveInitialCursor({ lastSeenSeq: 172_577 }, 'http://192.168.77.95:8420');
   const switched = switchServerCursor(initial, 'http://127.0.0.1:8420');
   assert.equal(switched.changed, true);
   assert.equal(switched.lastSeenSeq, 0);
-  const back = switchServerCursor(switched, 'http://192.168.50.95:8420');
+  const back = switchServerCursor(switched, 'http://192.168.77.95:8420');
   assert.equal(back.lastSeenSeq, 172_577);
 
   // Stale queue snapshot from a lagging reconnect cannot regress newer queue seq

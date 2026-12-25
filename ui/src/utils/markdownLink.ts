@@ -2,7 +2,7 @@
  * Split trailing non-URL punctuation, HTML entities, unbalanced closing delimiters,
  * and Markdown emphasis markers (`*`, `~`, `_`) off a matched bare `http(s)://` URL
  * so autolinking never swallows closing bold/italic/strikethrough delimiters like
- * `**http://192.168.50.95:8477**` into the clickable `href`.
+ * `**http://192.168.77.95:8477**` into the clickable `href`.
  */
 export function splitAutolinkUrl(rawMatch: string): { url: string; trailing: string } {
   let url = rawMatch;

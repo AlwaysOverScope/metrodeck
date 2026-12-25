@@ -32,7 +32,7 @@ const winWithWslEnv: HostEnvironmentCapabilities = {
   daemon_os: 'windows',
   windows_interop_available: true,
   windows_clis: { claude: 'C:\\Users\\sorre\\.local\\bin\\claude.exe', agy: null, codex: null },
-  wsl_clis: { claude: '/home/sorrer/.local/bin/claude', agy: '/home/sorrer/.local/bin/agy', codex: null },
+  wsl_clis: { claude: '/home/devuser/.local/bin/claude', agy: '/home/devuser/.local/bin/agy', codex: null },
   wsl_available: true,
   wsl_distros: ['Ubuntu'],
   supported_targets: ['native', 'wsl', 'windows'],

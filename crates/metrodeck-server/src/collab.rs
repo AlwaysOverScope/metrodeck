@@ -4187,11 +4187,11 @@ mod tests {
         // without `metadata.daemon_endpoints` — secure candidates must preserve and rank them too!
         let mut unified_homelab = infra.clone();
         unified_homelab.metadata.clear();
-        unified_homelab.endpoint = "http://192.168.50.95:8420".into();
+        unified_homelab.endpoint = "http://192.168.77.95:8420".into();
         unified_homelab.endpoints = vec![
             InfraEndpointCandidate {
                 kind: InfraEndpointKind::Lan,
-                url: "http://192.168.50.95:8420".into(),
+                url: "http://192.168.77.95:8420".into(),
                 priority: 1,
             },
             InfraEndpointCandidate {
@@ -4205,7 +4205,7 @@ mod tests {
             u,
             vec![
                 "http://100.86.10.5:8420".to_string(),
-                "http://192.168.50.95:8420".to_string(),
+                "http://192.168.77.95:8420".to_string(),
             ],
             "direct :8420 Tailscale endpoint must be preserved and ranked ahead of LAN: {u:?}"
         );

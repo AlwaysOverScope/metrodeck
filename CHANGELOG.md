@@ -12,6 +12,8 @@
 ### Fixes
 
 - **canvas, macos**: Trackpad pinch-to-zoom now works in diagrams in the macOS app. WebKit reports a pinch as `gesturestart`/`gesturechange` events rather than Ctrl+wheel, which the canvas didn't handle, so pinching did nothing on Mac.
+- **ci, release, macos**: A release no longer publishes when a platform build was cancelled. v0.3.20 shipped without its macOS app and Core/Tools downloads because GitHub never assigned a macOS runner, and the publish step only stopped on outright failures. Cancelled builds now block publishing; re-run the failed jobs to finish the release.
+- **updater, macos**: The desktop app no longer tries to rebuild the daemon from source when a release has no download for its platform. It now reports the missing download instead of failing with `failed to run cargo build`. Source updates only happen when the daemon itself runs from a source checkout, and they now find `cargo` and `npm` in rustup and Homebrew folders even when MetroDeck wasn't started from a terminal.
 
 ## [v0.3.20] - 2026-12-23
 
