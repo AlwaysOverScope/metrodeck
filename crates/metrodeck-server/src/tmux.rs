@@ -30,6 +30,15 @@ use tokio::sync::mpsc;
 
 use crate::state::AppState;
 
+/// The `--model` value for a Claude CLI launch: the session's explicit model, else `default`.
+///
+/// Always passing one matters on resume: `claude --resume <id>` without `--model` keeps the model
+/// the conversation started on, so a session would never move to a newer default after a CLI
+/// update or settings change. `default` follows the user's configured default instead.
+pub(crate) fn claude_model_arg(model: Option<&str>) -> &str {
+    model.map(str::trim).filter(|m| !m.is_empty()).unwrap_or("default")
+}
+
 /// Derive a safe deterministic `tmux` session name for an agent entity.
 /// Always keys off the unique `agent_id` (`<slug(name)>-<randomhash>`) so agents
 /// with identical display names never collide on the same tmux session.
@@ -1974,6 +1983,16 @@ pub fn extract_pane_delta(before: &str, after: &str, prompt: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_launches_always_pass_a_model_so_resume_follows_the_default() {
+        use super::claude_model_arg;
+        assert_eq!(claude_model_arg(None), "default");
+        assert_eq!(claude_model_arg(Some("")), "default");
+        assert_eq!(claude_model_arg(Some("   ")), "default");
+        assert_eq!(claude_model_arg(Some("opus")), "opus");
+        assert_eq!(claude_model_arg(Some(" claude-sonnet-4-6 ")), "claude-sonnet-4-6");
+    }
+
     #[test]
     fn a_session_missing_on_its_peer_is_reported_as_ended_not_a_gateway_fault() {
         let (code, body) = peer_ensure_error("not found: agent session metrodeck-1-b18ac450".into());
@@ -4109,12 +4128,7 @@ pub async fn ensure_tmux_session_detailed(
                     resolved_perm_mode = Some("plan".into());
                     explicit_claude_mode_set = true;
                 }
-                if let Some(ref model) = spec.model {
-                    let m = model.trim();
-                    if !m.is_empty() {
-                        create.args(["--model", m]);
-                    }
-                }
+                create.args(["--model", claude_model_arg(spec.model.as_deref())]);
                 if let Some(ref effort) = spec.effort {
                     let e = effort.trim();
                     if !e.is_empty() {
