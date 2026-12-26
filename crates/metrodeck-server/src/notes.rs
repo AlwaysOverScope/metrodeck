@@ -1024,7 +1024,7 @@ fn sync_external_disk_change(root: &Path, rel_str: &str, disk_content: &str) -> 
         let next_version = current_note_version(&versions).saturating_add(1);
         versions.push(StoredVersion {
             version: next_version,
-            version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
+            version_id: format!("v_{}", &crate::short_id::random_hex(10)),
             rel_path: rel_str.to_string(),
             created_at: Utc::now(),
             author_kind,
@@ -1050,7 +1050,7 @@ fn sync_external_disk_change(root: &Path, rel_str: &str, disk_content: &str) -> 
         };
         versions.push(StoredVersion {
             version: 1,
-            version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
+            version_id: format!("v_{}", &crate::short_id::random_hex(10)),
             rel_path: rel_str.to_string(),
             created_at: Utc::now(),
             author_kind: "user".into(),
@@ -1130,7 +1130,7 @@ fn record_version(
 
     versions.push(StoredVersion {
         version: next_version,
-        version_id: format!("v_{}", &Uuid::now_v7().simple().to_string()[..10]),
+        version_id: format!("v_{}", &crate::short_id::random_hex(10)),
         rel_path: rel_str.to_string(),
         created_at: now,
         author_kind: author_kind.to_string(),

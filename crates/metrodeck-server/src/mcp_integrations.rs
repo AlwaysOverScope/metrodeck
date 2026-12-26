@@ -523,7 +523,7 @@ pub fn upsert_mcp_integration(
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| {
-                    let short = &Uuid::now_v7().simple().to_string()[..8];
+                    let short = &crate::short_id::random_hex(8);
                     format!("mcp_{}_{}", safe_file_slug(&base_key), short)
                 })
         });
