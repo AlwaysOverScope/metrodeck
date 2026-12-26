@@ -1144,7 +1144,7 @@ fn upsert_linked_account_on_profile(
     let acct_id = if let Some(idx) = existing_idx {
         profile.linked_accounts[idx].id.clone()
     } else {
-        format!("acct_{}_{}", req.provider.as_str(), &Uuid::now_v7().simple().to_string()[..10])
+        format!("acct_{}_{}", req.provider.as_str(), &crate::short_id::random_hex(10))
     };
 
     if let Some(tok) = req.access_token.as_deref().filter(|s| !s.trim().is_empty()) {

@@ -924,7 +924,7 @@ impl IntegrationManager {
             format!(
                 "int_{}_{}",
                 req.provider.as_str(),
-                &Uuid::now_v7().simple().to_string()[..8]
+                &crate::short_id::random_hex(8)
             )
         });
 
@@ -1449,7 +1449,7 @@ impl IntegrationManager {
             .map_err(|e| format!("take login PTY writer: {e}"))?;
         let _master = pair.master;
 
-        let session_id = format!("lgn_{}", &Uuid::now_v7().simple().to_string()[..12]);
+        let session_id = format!("lgn_{}", &crate::short_id::random_hex(12));
         let initial_state = ProviderLoginSession {
             session_id: session_id.clone(),
             integration_id: id.to_string(),

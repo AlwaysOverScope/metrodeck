@@ -2032,7 +2032,7 @@ pub async fn start_compute_job(
         ComputeAccessTier::Catalog => unreachable!(),
     };
 
-    let job_id = format!("cjob_{}", &Uuid::now_v7().simple().to_string()[..12]);
+    let job_id = format!("cjob_{}", &crate::short_id::random_hex(12));
     let now = Utc::now();
     let record = ComputeJobRecord {
         job_id: job_id.clone(),

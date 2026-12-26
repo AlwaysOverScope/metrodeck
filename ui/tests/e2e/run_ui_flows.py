@@ -159,6 +159,12 @@ class FlowHarness:
                 # Ignore benign expected network failures during simulated offline tests
                 if "ERR_CONNECTION_REFUSED" in text or "Failed to fetch" in text:
                     return
+                # A 409 from the SpecFlow state PUT is optimistic concurrency doing its job: the
+                # store merges with the server's state and retries (pushSpecFlowStateWithReconcile).
+                # The browser still logs the 409 response as a console error, so don't count it.
+                url = (getattr(msg, "location", None) or {}).get("url", "")
+                if "status of 409" in text and "/api/v1/specflow/state" in url:
+                    return
                 self.console_errors.append(text)
 
         page.on("pageerror", on_page_error)
