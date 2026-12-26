@@ -2854,7 +2854,7 @@ fn resolve_actor_from_profile(
             .unwrap_or_else(|| sanitize_short(&id.sub, "Collaborator"));
         return CollabActor {
             user_id,
-            client_id: format!("peer-{}", &Uuid::now_v7().simple().to_string()[..8]),
+            client_id: format!("peer-{}", &crate::short_id::random_hex(8)),
             display_name: sanitize_short(&display, "Collaborator"),
             email: id.email.clone(),
             device_name: "Device".into(),
@@ -2889,7 +2889,7 @@ fn resolve_actor_from_profile(
 
     CollabActor {
         user_id,
-        client_id: format!("peer-{}", &Uuid::now_v7().simple().to_string()[..8]),
+        client_id: format!("peer-{}", &crate::short_id::random_hex(8)),
         display_name,
         email,
         device_name: "Device".into(),

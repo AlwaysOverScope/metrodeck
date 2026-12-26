@@ -2759,7 +2759,7 @@ pub async fn send_agent_approval_response(
                 r.scope == scope && r.runtime == runtime && r.tool_pattern == pattern
             }) {
                 let rule = ToolAllowRule {
-                    id: format!("tar_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                    id: format!("tar_{}", &crate::short_id::random_hex(12)),
                     scope,
                     runtime,
                     tool_pattern: pattern.to_string(),
@@ -2959,7 +2959,7 @@ pub async fn upload_agent_attachment(
     }
 
     let ext = ext_for_mime(&body.mime_type, body.filename.as_deref());
-    let short_id = &uuid::Uuid::now_v7().simple().to_string()[..12];
+    let short_id = &crate::short_id::random_hex(12);
     let ts = chrono::Utc::now().timestamp();
     let filename = format!("img-{ts}-{short_id}.{ext}");
 
@@ -3931,7 +3931,7 @@ pub async fn create_tool_permission(
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| {
-                    format!("tar_{}", &uuid::Uuid::now_v7().simple().to_string()[..12])
+                    format!("tar_{}", &crate::short_id::random_hex(12))
                 }),
             scope,
             runtime,
@@ -5095,7 +5095,7 @@ mod security_tests {
             metrodeck_store::Store::open_in_memory().unwrap(),
         );
 
-        let remote_agent_id = format!("agt-peer-shot-{}", &uuid::Uuid::now_v7().simple().to_string()[..8]);
+        let remote_agent_id = format!("agt-peer-shot-{}", &crate::short_id::random_hex(8));
         let peer_daemon = crate::peer_federation::PeerDaemon {
             infra_id: "homelab-peer-test".into(),
             infra_name: "homelab".into(),

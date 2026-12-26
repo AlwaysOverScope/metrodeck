@@ -3457,7 +3457,7 @@ async fn execute_mcp_tool_direct(
             let now = chrono::Utc::now();
             let title: String = question.chars().take(96).collect();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_q_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_q_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::UserQuestion,
                 title,
                 summary: context.clone().unwrap_or_else(|| question.to_string()),
@@ -3694,7 +3694,7 @@ async fn execute_mcp_tool_direct(
 
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_sug_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_sug_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::Suggestion,
                 title: title.to_string(),
                 summary: summary.to_string(),
@@ -3809,7 +3809,7 @@ async fn execute_mcp_tool_direct(
                 .or_else(|| Some("global".into()));
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_acc_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_acc_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::AccessRequest,
                 title,
                 summary: reason.to_string(),
@@ -3945,7 +3945,7 @@ async fn execute_mcp_tool_direct(
                 .or_else(|| Some("global".into()));
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_mcp_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_mcp_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::AccessRequest,
                 title: format!("MCP access request: {}", mcp.name),
                 summary: reason.to_string(),
@@ -4174,7 +4174,7 @@ async fn execute_mcp_tool_direct(
                 .unwrap_or_else(|| "extension".into());
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_ext_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_ext_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::ExtensionInstall,
                 title: format!("Install extension: {display_target}"),
                 summary: reason.to_string(),
@@ -4452,7 +4452,7 @@ async fn execute_mcp_tool_direct(
             };
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
-                id: format!("apr_cmp_{}", &uuid::Uuid::now_v7().simple().to_string()[..12]),
+                id: format!("apr_cmp_{}", &crate::short_id::random_hex(12)),
                 kind: metrodeck_protocol::ApprovalKind::ComputeAccess,
                 title,
                 summary: reason.to_string(),

@@ -842,7 +842,7 @@ impl VmTerminalManager {
             .map_err(|e| format!("take PTY writer failed: {e}"))?;
         let killer = child.clone_killer();
 
-        let id = format!("term_{}", &Uuid::now_v7().simple().to_string()[..12]);
+        let id = format!("term_{}", &crate::short_id::random_hex(12));
         let raw_label = req
             .label
             .as_deref()
