@@ -2,9 +2,22 @@
 
 ## [Unreleased]
 
+## [v0.3.23] - 2026-12-26
+
+### Features
+
+- **daemon, claude**: The daemon now keeps Claude Code up to date itself. It runs `claude update` 5 minutes after starting and then every 6 hours. Claude Code's own updater only runs inside interactive sessions and can be switched off, which left the homelab 100 releases behind, where "latest Opus" still meant Opus 5.0. New and restarted sessions use the updated CLI. Set `METRODECK_DISABLE_CLI_AUTO_UPDATE=1` to opt out.
+- **daemon, claude, models**: After Claude Code updates, existing sessions move onto the new version too. The daemon restarts each Claude session that is still running an older CLI, but only once it is idle (never mid-turn, never with a pending prompt, permission dialog or half-typed message), and resumes its conversation. Each restart shows a notice. Claude sessions with no model picked are now always launched with `--model default`, because resuming a conversation otherwise keeps the model it started with. That is why sessions stayed on Opus 5.0 after the CLI was updated. Set `METRODECK_DISABLE_CLI_AUTO_RESTART=1` to keep updating without restarting.
+
 ### Fixes
 
+- **work, tmux, desktop**: Terminals for sessions on another machine (for example the homelab) now load in the macOS app. The app's web view tried to open a plain `ws://` connection straight to that machine's LAN or Tailscale address, and macOS blocked it before any traffic left the Mac, so the terminal sat on "Reconnecting" forever. The terminal now connects only to your own MetroDeck daemon, which relays it to the session's machine.
+- **net, collab, desktop**: MetroDeck now hands the macOS app addresses its web view can actually open. macOS App Transport Security allows plaintext connections to `*.ts.net` names and LAN IPs but blocks Tailscale/NetBird IPs (`100.x`, `fd7a:…`), and MetroDeck had been preferring exactly those IPs. Collab and other direct connections now prefer the Tailscale hostname.
+- **work, tmux, federation**: Terminals for sessions on another machine no longer dead-end with `[tmux error] not found: agent session …`. When that machine was slow to prepare the terminal (more than 6 seconds, common when it has to resume an idle session), the app gave up and attached to your local daemon, which can't reach remote tmux sessions. It now waits up to 20 seconds, then shows "Waiting for <machine> to answer…" and keeps retrying that machine.
+- **work, models**: The model picker now lists the current Claude models (Opus 5.6, Sonnet 5.6, Haiku 5.5, Fable 5.2, plus Opus 5.5 and Sonnet 5.5) instead of the 4.x generation. When a session uses "latest" or the default, its badge shows the exact version it is running, taken from its newest reply. Versions are always explicit, so `claude-opus-5` reads "Opus 5.0" and can't be mistaken for 5.5.
 - **machines, federation**: A remote machine no longer shows as offline while it's answering. When a machine's endpoint list changed, its old reachability result stayed in the cache, and the Machines status could read that stale failure instead of the current result. So a healthy homelab flickered between online and offline even while its sessions were loading. Stale entries are now dropped, and the status always uses the newest check.
+- **daemon, ids**: Fixed IDs colliding when two were created close together. Short IDs (questions, approvals, terminals, collab clients, note versions and more) took the first characters of a time-ordered UUID, which are the timestamp. Two IDs made in the same millisecond (or, for some, the same minute) came out identical, so for example a second `ask_user` question could fail to save. They now use the UUID's random part.
+- **ci**: Release builds now survive brief outages of GitHub's artifact service: each build upload gets a second attempt after 90 seconds.
 
 ## [v0.3.22] - 2026-12-25
 
