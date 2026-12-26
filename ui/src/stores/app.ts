@@ -1850,6 +1850,16 @@ export const useAppStore = defineStore('app', () => {
           needsFullRefresh = true;
           continue;
         }
+        if (ev.event_type === 'agent.cli_restarted' && ev.entity_id) {
+          const ag = agents.value.find((a) => a.entity_id === ev.entity_id);
+          const payload = (ev.payload ?? {}) as { message?: string };
+          addToast(
+            'info',
+            `Restarted ${ag?.name || ev.entity_id}`,
+            payload.message || 'Moved onto the updated Claude Code; conversation resumed.'
+          );
+          continue;
+        }
         if (
           ev.event_type === 'agent.crash_loop' &&
           ev.entity_id &&
