@@ -1570,26 +1570,40 @@ enum PeerPromptForwardError {
     Permanent(String),
 }
 
-fn classify_peer_proxy_error(err: &str) -> PeerPromptForwardError {
-    let lower = err.to_ascii_lowercase();
-    if lower.contains(" post failed:")
+fn is_explicit_transient_peer_error(lower: &str) -> bool {
+    lower.contains(" post failed:")
         || lower.contains(" get failed:")
         || lower.contains("timed out")
         || lower.contains("timeout")
+        || lower.contains("deadline")
+        || lower.contains("elapsed")
         || lower.contains("connection refused")
         || lower.contains("connection reset")
+        || lower.contains("reset by peer")
         || lower.contains("broken pipe")
         || lower.contains("unreachable")
         || lower.contains("dns error")
+        || lower.contains("error sending request")
+        || lower.contains("closed before message completed")
+        || lower.contains("channel closed")
+        || lower.contains("unexpected eof")
         || lower.contains("http 5")
         || lower.contains("http 408")
         || lower.contains("http 429")
+        || lower.contains("too many requests")
         || lower.contains("temporarily unavailable")
         || lower.contains("service unavailable")
         || lower.contains("bad gateway")
         || lower.contains("gateway timeout")
+        || lower.contains("overloaded")
+        || lower.contains("database is locked")
+        || lower.contains("database is busy")
         || lower.contains("restarting")
-    {
+}
+
+fn classify_peer_proxy_error(err: &str) -> PeerPromptForwardError {
+    let lower = err.to_ascii_lowercase();
+    if is_explicit_transient_peer_error(&lower) {
         return PeerPromptForwardError::Transient(err.to_string());
     }
     let is_permanent_4xx = [
@@ -1626,6 +1640,12 @@ fn classify_peer_proxy_error(err: &str) -> PeerPromptForwardError {
     }
 }
 
+/// Bounded per-attempt timeout when forwarding a prompt to a remote peer VM.
+/// Must stay strictly below the client's 10s `/api/v1/sync` timeout so an overloaded VM
+/// falls back cleanly into the server-side `waiting_for_infra` queue instead of aborting
+/// the client's sync request and dropping the whole UI into a reconnecting loop.
+const PEER_PROMPT_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Forward a prompt to a remote peer daemon idempotently via `POST /api/v1/sync` carrying the
 /// client's `command_id` so retries across reconnects/timeouts can never double-queue or
 /// double-send on the remote machine, and the remote machine records the exact prompt receipt.
@@ -1651,8 +1671,14 @@ async fn forward_prompt_to_peer_idempotent(
         }],
     };
     let sync_payload = serde_json::to_value(&sync_req).unwrap_or(Value::Null);
-    match crate::peer_federation::proxy_peer_post(state, peer, "/api/v1/sync", Some(&sync_payload))
-        .await
+    match crate::peer_federation::proxy_peer_post_with_timeout(
+        state,
+        peer,
+        "/api/v1/sync",
+        Some(&sync_payload),
+        PEER_PROMPT_FORWARD_TIMEOUT,
+    )
+    .await
     {
         Ok(res) => {
             if let Some(ack_val) = res
@@ -1664,12 +1690,16 @@ async fn forward_prompt_to_peer_idempotent(
                     if ack.ok {
                         return Ok(ack.result.unwrap_or_else(|| json!({ "ok": true })));
                     }
-                    // A `CommandAck { ok: false }` is cached by `command_id` on the peer; retrying
-                    // it forever would only replay the same rejection.
-                    return Err(PeerPromptForwardError::Permanent(
-                        ack.error
-                            .unwrap_or_else(|| "peer rejected prompt command".to_string()),
-                    ));
+                    let err_msg = ack
+                        .error
+                        .unwrap_or_else(|| "peer rejected prompt command".to_string());
+                    // Only treat explicit overload/lock/downstream-peer failures inside a
+                    // `CommandAck { ok: false }` as transient; genuine rejections stay Permanent
+                    // so they are never trapped in an infinite `waiting_for_infra` poison loop.
+                    if is_explicit_transient_peer_error(&err_msg.to_ascii_lowercase()) {
+                        return Err(PeerPromptForwardError::Transient(err_msg));
+                    }
+                    return Err(PeerPromptForwardError::Permanent(err_msg));
                 }
             }
             Ok(res)
@@ -1678,11 +1708,12 @@ async fn forward_prompt_to_peer_idempotent(
             // Backwards-compatible fallback only when talking to a legacy peer without `/api/v1/sync`.
             if sync_err.contains("404") || sync_err.contains("405") {
                 let payload = serde_json::to_value(req).unwrap_or(Value::Null);
-                let res = crate::peer_federation::proxy_peer_post(
+                let res = crate::peer_federation::proxy_peer_post_with_timeout(
                     state,
                     peer,
                     &format!("/api/v1/agents/{agent_id}/prompt"),
                     Some(&payload),
+                    PEER_PROMPT_FORWARD_TIMEOUT,
                 )
                 .await
                 .map_err(|e| classify_peer_proxy_error(&e))?;
@@ -2300,7 +2331,10 @@ pub async fn prompt_agent_with_command_id(
                             "agent_id": agent_id,
                             "queued": true,
                             "waiting_for_infra": peer.infra_id,
+                            "infra_name": peer.infra_name,
                             "queue_item": queued_item,
+                            "items": items,
+                            "count": items.len(),
                             "queue_length": items.len(),
                             "reason": peer_err,
                         }),
@@ -10895,6 +10929,94 @@ mod queue_drain_integration_tests {
             list_queued_prompts(&agent_id).is_empty(),
             "permanently rejected parked item must be evicted instead of poisoning the queue head forever"
         );
+
+        crate::peer_federation::forget_remote_session_route(&agent_id);
+        srv.abort();
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn overloaded_remote_peer_queues_into_waiting_for_infra_with_items_payload() {
+        use axum::{routing::post, Json, Router};
+
+        assert!(matches!(
+            classify_peer_proxy_error("database is locked"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("HTTP 502 Bad Gateway"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("connection reset by peer"),
+            PeerPromptForwardError::Transient(_)
+        ));
+        assert!(matches!(
+            classify_peer_proxy_error("peer overloaded"),
+            PeerPromptForwardError::Transient(_)
+        ));
+
+        let (state, tmp) = test_state("peer-overloaded-subway-queue");
+        let agent_id = format!("agt-overload-{}", uuid::Uuid::now_v7().simple());
+        let infra_id = "host-overload-test";
+
+        // Mock peer returning 503 Service Unavailable (overloaded VM)
+        let mock_app = Router::new().route(
+            "/api/v1/sync",
+            post(|| async move {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "HTTP 503 Service Unavailable: VM overloaded" })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        crate::peer_federation::record_remote_session_route(
+            &agent_id,
+            &crate::peer_federation::PeerDaemon {
+                infra_id: infra_id.into(),
+                infra_name: "OverloadedVM".into(),
+                base_url: format!("http://[::1]:{}", addr.port()),
+                hosts: vec!["::1".into()],
+                auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+                configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            },
+        );
+
+        let (res, _seq) = prompt_agent_with_command_id(
+            &state,
+            &agent_id,
+            PromptAgentRequest {
+                prompt: "queued safely while VM overloaded".into(),
+                source: Some("workspace".into()),
+                metadata: Default::default(),
+            },
+            Some("cmd-overload-1".into()),
+        )
+        .await
+        .expect("overloaded peer must fall back cleanly to waiting_for_infra");
+
+        assert_eq!(res.get("queued").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            res.get("waiting_for_infra").and_then(Value::as_str),
+            Some(infra_id)
+        );
+        let items = res
+            .get("items")
+            .and_then(Value::as_array)
+            .expect("transient peer fallback must include authoritative `items` array for Queue Tray");
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].get("prompt").and_then(Value::as_str),
+            Some("queued safely while VM overloaded")
+        );
+        assert_eq!(res.get("count").and_then(Value::as_u64), Some(1));
 
         crate::peer_federation::forget_remote_session_route(&agent_id);
         srv.abort();

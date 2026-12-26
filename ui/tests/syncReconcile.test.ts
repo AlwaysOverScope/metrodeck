@@ -472,3 +472,36 @@ test('mergeLwwEntitiesWithTombstones merges multi-device projects/tasks and hono
     ]
   );
 });
+
+test('shouldShowOutboxEntryInQueueTray keeps tray-owned prompts pinned during syncing retries', () => {
+  const now = 10_000;
+  // A prompt queued while offline has no localPendingPrompts bubble (`hasLocalPendingBubble: false`).
+  // When reconnect flips syncState from `reconnecting` -> `syncing`, it MUST stay calmly in the
+  // Queue Tray instead of disappearing and teleporting into the chat feed as an orphan.
+  assert.equal(
+    shouldShowOutboxEntryInQueueTray({
+      status: 'in_flight',
+      attempts: 1,
+      queuedAtMs: now - 200,
+      isDisconnected: false,
+      isSyncing: true,
+      nowMs: now,
+      hasLocalPendingBubble: false,
+    }),
+    true
+  );
+  // Conversely, a brand-new online prompt owned by `localPendingPrompts` (`hasLocalPendingBubble: true`)
+  // still stays out of the Queue Tray during a fast online send.
+  assert.equal(
+    shouldShowOutboxEntryInQueueTray({
+      status: 'in_flight',
+      attempts: 1,
+      queuedAtMs: now - 200,
+      isDisconnected: false,
+      isSyncing: true,
+      nowMs: now,
+      hasLocalPendingBubble: true,
+    }),
+    false
+  );
+});
