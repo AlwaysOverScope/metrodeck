@@ -7156,7 +7156,7 @@ pub async fn decide_approval(
                     effective_ttl.map(|s| Utc::now() + Duration::seconds(s as i64));
 
                 let perm_rule = PermissionRule {
-                    id: format!("rule_cmp_{}", &Uuid::now_v7().simple().to_string()[..12]),
+                    id: format!("rule_cmp_{}", &crate::short_id::random_hex(12)),
                     subject: subject.clone(),
                     capability: capability.clone(),
                     effect: PolicyEffect::Allow,

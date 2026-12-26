@@ -478,7 +478,20 @@ jobs:
           done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_1
+        continue-on-error: true
         with:
+          name: core-${{ matrix.suffix }}
+          path: dist-core/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_1.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_1.outcome == 'failure'
+        with:
+          overwrite: true
           name: core-${{ matrix.suffix }}
           path: dist-core/*
 
@@ -548,7 +561,20 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_2
+        continue-on-error: true
         with:
+          name: tools-${{ matrix.suffix }}
+          path: dist-tools/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_2.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_2.outcome == 'failure'
+        with:
+          overwrite: true
           name: tools-${{ matrix.suffix }}
           path: dist-tools/*
 
@@ -580,7 +606,20 @@ jobs:
           mkdir -p dist-ui-web
           tar -czf dist-ui-web/metrodeck-ui-web.tar.gz -C ui/dist .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_3
+        continue-on-error: true
         with:
+          name: ui-web
+          path: dist-ui-web/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_3.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_3.outcome == 'failure'
+        with:
+          overwrite: true
           name: ui-web
           path: dist-ui-web/*
 
@@ -950,7 +989,21 @@ jobs:
           ls -la dist-ui-desktop
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_4
+        continue-on-error: true
         with:
+          name: ui-desktop-${{ matrix.suffix }}
+          path: dist-ui-desktop/*
+          if-no-files-found: warn
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_4.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_4.outcome == 'failure'
+        with:
+          overwrite: true
           name: ui-desktop-${{ matrix.suffix }}
           path: dist-ui-desktop/*
           if-no-files-found: warn
@@ -973,8 +1026,21 @@ jobs:
           done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_5
+        continue-on-error: true
         if: runner.os == 'macOS' && needs.changes.outputs.deploy == 'true' && needs.changes.outputs.core == 'true'
         with:
+          name: core-${{ matrix.suffix }}
+          path: dist-core/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_5.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_5.outcome == 'failure'
+        with:
+          overwrite: true
           name: core-${{ matrix.suffix }}
           path: dist-core/*
 
@@ -994,8 +1060,21 @@ jobs:
           tar -czf "dist-tools/metrodeck-tools-${{ matrix.suffix }}.tar.gz" -C stage-tools "metrodeck-tools-${{ matrix.suffix }}"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_6
+        continue-on-error: true
         if: runner.os == 'macOS' && needs.changes.outputs.deploy == 'true' && needs.changes.outputs.tools == 'true'
         with:
+          name: tools-${{ matrix.suffix }}
+          path: dist-tools/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_6.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_6.outcome == 'failure'
+        with:
+          overwrite: true
           name: tools-${{ matrix.suffix }}
           path: dist-tools/*
 
@@ -1192,7 +1271,20 @@ jobs:
           ls -lh "${SIGNED}"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_7
+        continue-on-error: true
         with:
+          name: ui-android
+          path: dist-android/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_7.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_7.outcome == 'failure'
+        with:
+          overwrite: true
           name: ui-android
           path: dist-android/*
 
@@ -1231,7 +1323,20 @@ jobs:
           CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'metrodeck-site' }}
         run: npx --yes wrangler@3.114.17 pages deploy site/dist --project-name "${CF_PAGES_PROJECT}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload_8
+        continue-on-error: true
         with:
+          name: site-web
+          path: dist-site/*
+      - name: Wait before retrying the artifact upload (artifact service hiccup)
+        if: steps.upload_8.outcome == 'failure'
+        run: sleep 90
+        shell: bash
+      - name: Retry the artifact upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.upload_8.outcome == 'failure'
+        with:
+          overwrite: true
           name: site-web
           path: dist-site/*
 

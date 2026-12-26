@@ -2653,7 +2653,7 @@ fn resolve_target_workspace_dir(
     if !candidate.exists() {
         return Ok(candidate);
     }
-    let suffix = &Uuid::now_v7().simple().to_string()[..6];
+    let suffix = &crate::short_id::random_hex(6);
     Ok(base.join(format!("{slug}-{suffix}")))
 }
 
@@ -2679,7 +2679,7 @@ fn resolve_sibling_workspace_dir(
     if !candidate.exists() {
         return Ok(candidate);
     }
-    let suffix = &Uuid::now_v7().simple().to_string()[..6];
+    let suffix = &crate::short_id::random_hex(6);
     Ok(base.join(format!("{slug}-{suffix}")))
 }
 

@@ -12,6 +12,7 @@ pub mod compat;
 pub mod net_security;
 pub mod net_routes;
 pub mod routes;
+pub mod short_id;
 pub mod state;
 pub mod updater;
 

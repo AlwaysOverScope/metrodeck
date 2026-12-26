@@ -159,7 +159,7 @@ pub fn execute_browser_action(
                     tab.clone()
                 } else {
                     let id = requested_tab_id.unwrap_or_else(|| {
-                        format!("btab-{}", &Uuid::now_v7().simple().to_string()[..10])
+                        format!("btab-{}", &crate::short_id::random_hex(10))
                     });
                     let tab = BrowserPreviewTab {
                         id,

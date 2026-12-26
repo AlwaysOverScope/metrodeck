@@ -796,7 +796,7 @@ async fn execute_core_builtin(
                 .get("memo")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Consulting services");
-            let draft_id = format!("INV-{}", &Uuid::now_v7().simple().to_string()[..8].to_uppercase());
+            let draft_id = format!("INV-{}", &crate::short_id::random_hex(8).to_uppercase());
             Ok(json!({
                 "draft_id": draft_id,
                 "status": "draft",
