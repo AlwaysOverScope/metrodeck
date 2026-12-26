@@ -4750,9 +4750,10 @@ async fn build_acp_spawn_config(
                         }
                     }
                 }
-                if let Some(model) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
-                    args.extend(["--model".into(), model.trim().to_string()]);
-                }
+                args.extend([
+                    "--model".into(),
+                    crate::tmux::claude_model_arg(spec.model.as_deref()).to_string(),
+                ]);
                 // Reasoning effort, matching what the tmux launcher passes. Claude accepts
                 // `--effort <level>` as a global flag, so an ACP session honours the configured
                 // level instead of silently running at the default.
