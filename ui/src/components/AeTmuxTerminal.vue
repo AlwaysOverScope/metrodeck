@@ -643,27 +643,10 @@ async function resolveWsTargetForAgent(
       if (isEndedSessionResponse(resp.status, body)) throw new SessionEndedError(agentId);
       throw new PeerUnavailableError(hostName);
     }
-    if (resp.ok) {
-      const data = (await resp.json().catch(() => null)) as {
-        peer_base_url?: string;
-        peer_auth_token?: string;
-      } | null;
-      if (data?.peer_base_url && isSafeBearerEndpoint(data.peer_base_url)) {
-        let sameOrigin = false;
-        try {
-          sameOrigin = new URL(data.peer_base_url).origin === new URL(base).origin;
-        } catch {
-          sameOrigin = false;
-        }
-        const peerToken = data.peer_auth_token?.trim() || '';
-        return {
-          baseUrl: data.peer_base_url,
-          // Never forward the user's OIDC JWT (activeToken) to a different-origin peer_base_url.
-          // Pass empty string '' (not undefined) so nullish fallbacks never substitute settings.authToken.
-          authToken: peerToken || (sameOrigin ? activeToken || '' : ''),
-        };
-      }
-    }
+    // The session is ready on its host. Open the terminal through the daemon we're connected to,
+    // which relays it to that host, rather than straight at `peer_base_url`: the desktop web view
+    // can be blocked from plaintext LAN/Tailscale WebSockets (the attempt fails before any packet
+    // leaves), while the daemon reaches the host fine.
   } catch (err) {
     if (err instanceof SessionEndedError || err instanceof PeerUnavailableError) throw err;
     // Timeout or network failure reaching the connected daemon's ensure for a remote session.
