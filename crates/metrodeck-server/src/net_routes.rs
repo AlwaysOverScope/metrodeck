@@ -723,15 +723,39 @@ pub async fn assess(url: &str) -> RouteAssessment {
     }
 }
 
-/// Whether the desktop app's web view would refuse this URL: plaintext (`http`/`ws`) to a host
-/// *name*. macOS App Transport Security blocks cleartext WebKit loads and WebSockets to names
-/// such as `node.tailnet.ts.net`, but lets IP literals through. A mesh tunnel already encrypts
-/// the traffic, so among otherwise equal routes the app should be handed the IP form.
+/// Whether the desktop app's web view would refuse this URL: a plaintext (`http`/`ws`) load that
+/// macOS App Transport Security doesn't allow under the app's `Info.plist`
+/// (`NSAllowsLocalNetworking` plus exceptions for `ts.net`, `netbird.cloud`, `netbird.selfhosted`).
+///
+/// Measured in a `tauri://localhost` WKWebView with those keys:
+/// - allowed: loopback, private LAN IPv4 (RFC 1918), link-local, single-label names (`labhost`),
+///   `*.local`, and the excepted mesh domains (`labhost.tailabc123.ts.net`);
+/// - blocked: every other IP literal, including Tailscale/NetBird `100.64.0.0/10` and IPv6 ULA
+///   mesh addresses, and every other host name.
+///
+/// So among otherwise equal mesh routes the app must be handed the MagicDNS *name*, not the IP.
 pub fn webview_blocks_plaintext(url: &str) -> bool {
     let Some(p) = parse(url) else { return false };
-    matches!(p.scheme.as_str(), "http" | "ws")
-        && p.host.parse::<IpAddr>().is_err()
-        && p.host != "localhost"
+    if !matches!(p.scheme.as_str(), "http" | "ws") {
+        return false;
+    }
+    let host = p.host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if host == "localhost" {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local()),
+            IpAddr::V6(v6) => !(v6.is_loopback() || (v6.segments()[0] & 0xffc0) == 0xfe80),
+        };
+    }
+    let host = host.trim_end_matches('.');
+    let allowed_domain = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+    !(!host.contains('.')
+        || allowed_domain("local")
+        || allowed_domain("ts.net")
+        || allowed_domain("netbird.cloud")
+        || allowed_domain("netbird.selfhosted"))
 }
 
 /// Sort key shared by every ranking: route rank, then routes the app's web view can open.
@@ -1070,13 +1094,21 @@ mod tests {
 
     #[test]
     fn equal_routes_prefer_what_the_app_web_view_can_open() {
-        // macOS ATS blocks plaintext WebSockets to host names but not to IP literals.
-        assert!(webview_blocks_plaintext("http://labhost.tail.ts.net:8420"));
-        assert!(webview_blocks_plaintext("ws://homelab.lan:8420"));
-        assert!(!webview_blocks_plaintext("http://100.86.10.5:8420"));
-        assert!(!webview_blocks_plaintext("http://[fd7a:115c:a1e0::1]:8420"));
+        // Measured in a tauri:// WKWebView with the app's ATS keys.
+        assert!(webview_blocks_plaintext("http://100.86.10.5:8420"));
+        assert!(webview_blocks_plaintext("ws://100.86.10.5:8420"));
+        assert!(webview_blocks_plaintext("http://[fd7a:115c:a1e0::1]:8420"));
+        assert!(webview_blocks_plaintext("http://1.1.1.1/"));
+        assert!(webview_blocks_plaintext("ws://homelab.example.com:8420"));
+        assert!(!webview_blocks_plaintext("http://labhost.tailabc123.ts.net:8420"));
+        assert!(!webview_blocks_plaintext("ws://labhost.tailabc123.ts.net:8420"));
+        assert!(!webview_blocks_plaintext("http://node.netbird.cloud:8420"));
+        assert!(!webview_blocks_plaintext("http://192.168.77.95:8420"));
+        assert!(!webview_blocks_plaintext("http://labhost:8420"));
+        assert!(!webview_blocks_plaintext("http://labhost.local:8420"));
+        assert!(!webview_blocks_plaintext("http://127.0.0.1:8420"));
         assert!(!webview_blocks_plaintext("http://localhost:8420"));
-        assert!(!webview_blocks_plaintext("https://labhost.tail.ts.net"));
+        assert!(!webview_blocks_plaintext("https://100.86.10.5"));
 
         let t = tunnels();
         let mut v: Vec<RouteAssessment> = ["http://labhost.tail.ts.net:8420", "http://100.86.10.5:8420"]
@@ -1092,7 +1124,8 @@ mod tests {
             .collect();
         assert_eq!(v[0].rank, v[1].rank);
         v.sort_by_key(order_key);
-        assert_eq!(v[0].url, "http://100.86.10.5:8420");
+        // The web view can open the MagicDNS name (ts.net exception) but not the mesh IP.
+        assert_eq!(v[0].url, "http://labhost.tail.ts.net:8420");
     }
 
     /// Opt-in live check on a machine on a mesh: `MD_EXPECT_MESH_URL=http://<peer>:8420`.
