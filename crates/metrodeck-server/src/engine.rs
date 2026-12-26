@@ -6245,10 +6245,8 @@ async fn run_local_agent_turn(state: AppState, agent_id: String, prompt: String)
                 "--output-format".into(),
                 "json".into(),
             ];
-            if let Some(m) = spec.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                args.push("--model".into());
-                args.push(m.to_string());
-            }
+            args.push("--model".into());
+            args.push(crate::tmux::claude_model_arg(spec.model.as_deref()).to_string());
             if let Some(e) = spec.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 args.push("--effort".into());
                 args.push(e.to_string());
