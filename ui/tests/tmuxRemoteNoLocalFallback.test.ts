@@ -11,7 +11,10 @@ test('a remote session whose host does not answer waits and retries instead of u
   // The connected daemon's /tmux/ws only attaches its own tmux sessions, so falling back to it for a
   // session on another machine always ends in "[tmux error] not found: agent session …".
   const resolve = src.slice(src.indexOf('async function resolveWsTargetForAgent'), src.indexOf('function connectPane'));
-  assert.match(resolve, /throw new PeerUnavailableError\(hostName\);\n\s*\}\n\s*if \(resp\.ok\)/, 'non-OK ensure must throw');
+  assert.match(resolve, /if \(!resp\.ok\) \{[\s\S]*?throw new PeerUnavailableError\(hostName\);/, 'non-OK ensure must throw');
+  // Remote terminals go through the connected daemon's relay, never straight at the host: the
+  // desktop web view can be blocked from plaintext LAN/Tailscale WebSockets.
+  assert.doesNotMatch(resolve, /baseUrl:\s*data\.peer_base_url/);
   assert.match(resolve, /catch \(err\) \{[\s\S]*?throw new PeerUnavailableError\(hostName\);/, 'ensure timeout/network failure must throw');
   assert.doesNotMatch(resolve, /Fall back to default daemon URL/);
 
