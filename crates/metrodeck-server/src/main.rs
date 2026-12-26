@@ -367,6 +367,7 @@ async fn main() -> anyhow::Result<()> {
     metrodeck_server::peer_federation::spawn_peer_event_relay(state.clone());
     metrodeck_server::queue_supervisor::spawn_prompt_queue_supervisor(state.clone());
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
+    metrodeck_server::cli_auto_update::spawn_agent_cli_auto_updater(state.clone());
     metrodeck_server::storage_sync::spawn_storage_auto_sync_watcher(state.clone());
     metrodeck_server::infra_leases::spawn_hub_lease_refresher(state.clone());
     metrodeck_server::specflow_tasks::spawn_specflow_task_supervisor(state.clone());
