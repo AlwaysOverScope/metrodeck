@@ -2199,6 +2199,34 @@ impl AcpManager {
         let _ = handle.child.lock().await.kill().await;
     }
 
+    /// [`Self::recycle_session_preserving_transcript`], but only while nothing is running.
+    ///
+    /// Holds the per-agent turn lock for the whole check-and-recycle, so a prompt cannot start
+    /// between the idle check and the kill. Refuses when a turn holds the lock, a prompt is
+    /// waiting for it, a permission request is open, or no child is alive. Returns whether a
+    /// child was recycled; the next prompt respawns it and resumes the stored conversation.
+    pub async fn recycle_if_idle_preserving_transcript(&self, agent_id: &str) -> bool {
+        let agent_lock = self.agent_turn_lock(agent_id);
+        let Ok(_turn_guard) = agent_lock.try_lock() else {
+            return false;
+        };
+        let prompt_waiting = self
+            .pending_prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .is_some_and(|v| !v.is_empty());
+        if prompt_waiting
+            || !self.has_live_handle(agent_id).await
+            || self.has_active_turn(agent_id).await
+            || self.has_pending_permission(agent_id).await
+        {
+            return false;
+        }
+        self.recycle_session_preserving_transcript(agent_id).await;
+        true
+    }
+
     /// Close and terminate a live ACP/structured session cleanly (used on shutdown or handoff).
     pub async fn close_session(&self, agent_id: &str) {
         self.forget_retained(agent_id).await;
