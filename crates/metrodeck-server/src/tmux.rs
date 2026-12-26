@@ -4535,6 +4535,123 @@ pub async fn restart_tmux_session_if_running(state: &AppState, agent_id: &str) -
     true
 }
 
+/// `ws(s)://<peer>/api/v1/agents/<id>/tmux/ws?cols=..&rows=..` for a peer daemon base URL.
+pub(crate) fn peer_tmux_ws_url(peer_base_url: &str, agent_id: &str, cols: u16, rows: u16) -> String {
+    let base = peer_base_url.trim().trim_end_matches('/');
+    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    };
+    let id: String = agent_id
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!("{ws_base}/api/v1/agents/{id}/tmux/ws?cols={cols}&rows={rows}")
+}
+
+async fn relay_remote_tmux_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    peer: crate::peer_federation::PeerDaemon,
+    agent_id: String,
+    cols: u16,
+    rows: u16,
+) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+    use tokio_tungstenite::tungstenite::Message as PeerMsg;
+
+    let ws_url = peer_tmux_ws_url(&peer.base_url, &agent_id, cols, rows);
+    let mut token = crate::peer_federation::resolve_peer_auth_token(&state, &peer, false).await;
+    let mut upstream = None;
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let Ok(mut req) = ws_url.as_str().into_client_request() else {
+            last_err = "invalid peer terminal URL".into();
+            break;
+        };
+        if let Some(ref tok) = token {
+            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                req.headers_mut().insert(AUTHORIZATION, val);
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(req)).await {
+            Ok(Ok((stream, _))) => {
+                upstream = Some(stream);
+                break;
+            }
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
+                if resp.status().as_u16() == 401 && attempt == 0 =>
+            {
+                let fresh = crate::peer_federation::resolve_peer_auth_token(&state, &peer, true).await;
+                if fresh.is_some() && fresh != token {
+                    token = fresh;
+                    continue;
+                }
+                last_err = format!("{} rejected the terminal connection (401)", peer.infra_name);
+                break;
+            }
+            Ok(Err(e)) => {
+                last_err = format!("could not reach {}: {e}", peer.infra_name);
+                break;
+            }
+            Err(_) => {
+                last_err = format!("{} did not answer within 20s", peer.infra_name);
+                break;
+            }
+        }
+    }
+    let Some(upstream) = upstream else {
+        tracing::warn!(agent_id = %agent_id, peer = %peer.infra_id, error = %last_err, "tmux relay to peer failed");
+        let _ = socket
+            .send(Message::Text(format!("\r\n\x1b[31m[tmux relay]\x1b[0m {last_err}\r\n").into()))
+            .await;
+        return;
+    };
+
+    let (mut client_tx, mut client_rx) = socket.split();
+    let (mut peer_tx, mut peer_rx) = upstream.split();
+    let upstream_to_client = tokio::spawn(async move {
+        while let Some(Ok(msg)) = peer_rx.next().await {
+            let out = match msg {
+                PeerMsg::Binary(b) => Message::Binary(b.to_vec().into()),
+                PeerMsg::Text(t) => Message::Text(t.as_str().to_string().into()),
+                PeerMsg::Ping(p) => Message::Ping(p.to_vec().into()),
+                PeerMsg::Pong(p) => Message::Pong(p.to_vec().into()),
+                PeerMsg::Close(_) => break,
+                _ => continue,
+            };
+            if client_tx.send(out).await.is_err() {
+                break;
+            }
+        }
+        let _ = client_tx.send(Message::Close(None)).await;
+    });
+    while let Some(Ok(msg)) = client_rx.next().await {
+        let out = match msg {
+            Message::Text(t) => PeerMsg::Text(t.to_string().into()),
+            Message::Binary(b) => PeerMsg::Binary(b.to_vec().into()),
+            Message::Ping(p) => PeerMsg::Ping(p.to_vec().into()),
+            Message::Pong(p) => PeerMsg::Pong(p.to_vec().into()),
+            Message::Close(_) => {
+                let _ = peer_tx.send(PeerMsg::Close(None)).await;
+                break;
+            }
+        };
+        if peer_tx.send(out).await.is_err() {
+            break;
+        }
+    }
+    let _ = peer_tx.close().await;
+    upstream_to_client.abort();
+}
+
 /// Kill and immediately relaunch a running tmux session so updated launch-time flags (such as
 /// `--model` and `--effort`) take effect right away. Conversation history is preserved via
 /// `ensure_tmux_session`'s resume planner (`--resume` / `--conversation`).
@@ -7161,6 +7278,14 @@ pub async fn api_tmux_ws(
 }
 
 async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String, cols: u16, rows: u16) {
+    // A session that lives on another machine: relay its terminal through this daemon. Clients
+    // (the desktop web view in particular) then only ever open a WebSocket to the daemon they are
+    // connected to, which works even where the OS blocks the web view from reaching LAN/Tailscale
+    // addresses directly or from sending plaintext `ws://` off-host.
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &agent_id).await {
+        relay_remote_tmux_ws(socket, state, peer, agent_id, cols, rows).await;
+        return;
+    }
     let ensured = match ensure_tmux_session_detailed(&state, &agent_id).await {
         Ok(res) => res,
         Err(e) => {
@@ -8946,6 +9071,18 @@ mod image_caption_tests {
         let never_err = finalize_prompt_delivery(PromptDelivery::NeverArrived, "mdt-test")
             .expect_err("NeverArrived must fail delivery");
         assert!(never_err.contains("no agent CLI is running"));
+    }
+
+        #[test]
+    fn peer_tmux_ws_url_maps_scheme_and_encodes_the_agent_id() {
+        assert_eq!(
+            super::peer_tmux_ws_url("http://100.86.10.5:8420/", "ore-4-abc", 120, 36),
+            "ws://100.86.10.5:8420/api/v1/agents/ore-4-abc/tmux/ws?cols=120&rows=36"
+        );
+        assert_eq!(
+            super::peer_tmux_ws_url("https://labhost.tailabc123.ts.net", "a b", 80, 24),
+            "wss://labhost.tailabc123.ts.net/api/v1/agents/a%20b/tmux/ws?cols=80&rows=24"
+        );
     }
 
     #[test]

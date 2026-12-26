@@ -3311,8 +3311,9 @@ pub async fn api_collab_peer_ws_ticket(
     // The hub may have been elected over plaintext LAN (e.g. while Tailscale was still
     // reconnecting after wake). A Google ID token can't go there, but the same machine is usually
     // reachable over Tailscale/HTTPS too: switch to that address and tell the client (`hub_url`).
-    // Likewise a plaintext MagicDNS name: macOS blocks the app's `ws://` to host names, so hand it
-    // the same machine's mesh IP instead (`net_routes::webview_blocks_plaintext`).
+    // Likewise a plaintext address the app's web view can't open (macOS ATS blocks `ws://` to
+    // Tailscale/NetBird IPs and public hosts but allows `*.ts.net` names and LAN IPs): hand it
+    // another address of the same machine that it can (`net_routes::webview_blocks_plaintext`).
     let mut hub_url: Option<String> = None;
     let base_blocked_in_webview = crate::net_routes::webview_blocks_plaintext(&clean_base);
     let has_saved_pairing_token = target
