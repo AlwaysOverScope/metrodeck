@@ -2390,11 +2390,15 @@ pub async fn send_queued_prompt_now(
         .any(|q| q.id == queue_id);
     if !exists_locally {
         if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
-            let res = crate::peer_federation::proxy_peer_post(
+            // Sending now interrupts the agent's running turn first, which on a busy host can
+            // take well past the usual 15 s; giving up early reported a failure for a message
+            // the peer went on to deliver.
+            let res = crate::peer_federation::proxy_peer_post_with_timeout(
                 &state,
                 &peer,
                 &format!("/api/v1/agents/{id}/queue/{queue_id}/send_now"),
                 None,
+                std::time::Duration::from_secs(90),
             )
             .await
             .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;

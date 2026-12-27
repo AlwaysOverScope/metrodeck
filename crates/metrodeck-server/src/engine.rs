@@ -2054,7 +2054,28 @@ pub fn remove_queued_prompt(
 /// right away. For busy ACP sessions, steers directly into the active turn without interrupting
 /// (falling back to interrupt only if the backend rejects mid-turn steering). For busy tmux
 /// sessions, interrupts the in-flight turn first.
+/// Deliver one queued prompt immediately (the queue's "Send now").
+///
+/// Delivery runs on its own task. Delivering can take a while (it interrupts the agent's running
+/// turn first), and an HTTP handler's future is dropped when the caller disconnects, e.g. a peer
+/// daemon proxying this request gives up after its timeout. Dropped between taking the item off
+/// the queue and prompting the agent, the message was gone: neither queued nor delivered. On its
+/// own task it always finishes, and if delivery fails the item goes back to the front of the
+/// queue so nothing is lost.
 pub async fn send_queued_prompt_now(
+    state: &AppState,
+    agent_id: &str,
+    queue_id: &str,
+) -> Result<(QueuedPromptItem, Vec<QueuedPromptItem>, i64), String> {
+    let state = state.clone();
+    let agent_id = agent_id.to_string();
+    let queue_id = queue_id.to_string();
+    tokio::spawn(async move { deliver_queued_prompt_now(&state, &agent_id, &queue_id).await })
+        .await
+        .map_err(|e| format!("send-now task failed: {e}"))?
+}
+
+async fn deliver_queued_prompt_now(
     state: &AppState,
     agent_id: &str,
     queue_id: &str,
@@ -2067,13 +2088,13 @@ pub async fn send_queued_prompt_now(
     let Some((item, remaining)) = take_queued_prompt_by_id(state, agent_id, queue_id) else {
         return Err(format!("queued prompt '{queue_id}' not found"));
     };
-    let _ = emit_queue_updated(state, agent_id, project_id, &remaining);
+    let _ = emit_queue_updated(state, agent_id, project_id.clone(), &remaining);
 
     let mut meta = BTreeMap::new();
     meta.insert("immediate".into(), "true".into());
     meta.insert("from_queue_id".into(), item.id.clone());
 
-    let (_, seq) = prompt_agent_with_command_id(
+    let delivered = prompt_agent_with_command_id(
         state,
         agent_id,
         PromptAgentRequest {
@@ -2083,9 +2104,24 @@ pub async fn send_queued_prompt_now(
         },
         item.command_id.clone(),
     )
-    .await?;
+    .await;
 
-    Ok((item, remaining, seq))
+    match delivered {
+        Ok((_, seq)) => Ok((item, remaining, seq)),
+        Err(e) => {
+            // Not delivered: put it back where "Send now" took it from (the front), so the
+            // message is still there to retry instead of silently disappearing.
+            let (_, restored) = push_front_queued_prompt_with_command_id(
+                state,
+                agent_id,
+                item.prompt.clone(),
+                item.source.clone(),
+                item.command_id.clone(),
+            );
+            let _ = emit_queue_updated(state, agent_id, project_id, &restored);
+            Err(format!("{e} (the message is back in the queue)"))
+        }
+    }
 }
 
 /// Persist and activate an autonomous `/goal` loop on an agent session.
@@ -10533,6 +10569,22 @@ mod queue_drain_integration_tests {
             elapsed_ms: 2_000,
             runtime_turn: Some(&claude_done),
         }));
+    }
+
+    #[tokio::test]
+    async fn send_now_that_cannot_deliver_puts_the_message_back_in_the_queue() {
+        let (state, _tmp) = test_state("send-now-requeue");
+        // No session behind this id, so delivery fails after the item has been taken.
+        let agent_id = format!("agt_gone_{}", uuid::Uuid::now_v7().simple());
+        let (item, _) =
+            push_queued_prompt(&state, &agent_id, "from ore-6: review".into(), "agent".into(), None);
+
+        let res = send_queued_prompt_now(&state, &agent_id, &item.id).await;
+        assert!(res.is_err(), "delivery to a missing session must fail");
+
+        let after = list_queued_prompts(&agent_id);
+        assert_eq!(after.len(), 1, "the message must not be lost");
+        assert_eq!(after[0].prompt, "from ore-6: review");
     }
 
     #[tokio::test]
