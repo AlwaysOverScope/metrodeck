@@ -973,15 +973,19 @@ export class AeApiClient {
     );
   }
 
+  /** `infraId`: the peer machine the account lives on (omit for this daemon). */
   async syncIntegrationSessions(
     integrationId: string,
     setAsDefault = true,
-    restartTmux = true
+    restartTmux = true,
+    infraId: string | null = null
   ): Promise<{
     ok: boolean;
     integration: ProviderIntegration;
     updated_count: number;
     updated_agent_ids: string[];
+    /** Sessions already on this account, left untouched (absent from older daemons). */
+    already_on_count?: number;
     seq: number;
   }> {
     return this.request<{
@@ -989,14 +993,19 @@ export class AeApiClient {
       integration: ProviderIntegration;
       updated_count: number;
       updated_agent_ids: string[];
+      already_on_count?: number;
       seq: number;
-    }>(`/api/v1/integrations/${encodeURIComponent(integrationId)}/apply-sessions`, {
-      method: 'POST',
-      body: JSON.stringify({
-        set_as_default: setAsDefault,
-        restart_tmux: restartTmux,
-      }),
-    });
+    }>(
+      `/api/v1/integrations/${encodeURIComponent(integrationId)}/apply-sessions` +
+        (infraId ? `?infra_id=${encodeURIComponent(infraId)}` : ''),
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          set_as_default: setAsDefault,
+          restart_tmux: restartTmux,
+        }),
+      }
+    );
   }
 
   // --------------------------------------------------------------------------

@@ -30,6 +30,11 @@ import {
 import { safeHttpUrl } from '@/utils/urlSafety';
 import AeProviderLogo from '@/components/AeProviderLogo.vue';
 import { accountsLinkedElsewhere, linkedElsewhereHeadline } from '@/utils/linkedAccounts';
+import {
+  accountInfraId,
+  peerAccountsForGroup,
+  sessionsForAccountMachine,
+} from '@/utils/accountSessionSync';
 import AeUsageLimitsPanel from '@/components/AeUsageLimitsPanel.vue';
 import AeMcpEditorModal from '@/components/AeMcpEditorModal.vue';
 
@@ -1027,25 +1032,56 @@ function groupSessionLabel(group: IntegrationGroup): string {
   return group.title;
 }
 
-function matchingSessionCount(group: IntegrationGroup): number {
-  return app.agents.filter((a) => {
-    const rt = formatKind(a.runtime);
-    if (group.key === 'anthropic') return rt === 'claude';
-    if (group.key === 'gemini') return rt === 'agy';
-    if (group.key === 'openai') return rt === 'codex';
-    return group.defaultRuntimes.some((r) => formatKind(r) === rt);
-  }).length;
+/** Machines whose sessions are federated in from a peer daemon (not run by this one). */
+const peerInfraIds = computed(() => {
+  const ids = new Set(Object.keys(app.peerIntegrationsByInfra));
+  for (const g of groups.value) {
+    for (const acc of g.accounts) {
+      const id = accountInfraId(acc);
+      if (id) ids.add(id);
+    }
+  }
+  return ids;
+});
+
+function infraName(infraId: string): string {
+  return app.managedInfras.find((m) => m.id === infraId)?.name || infraId;
+}
+
+/** Sessions "Sync all" on `acc` switches: those on the account's own machine. */
+function matchingSessionCount(group: IntegrationGroup, acc: ProviderIntegration): number {
+  return sessionsForAccountMachine(
+    app.agents,
+    group.key,
+    group.defaultRuntimes,
+    accountInfraId(acc),
+    peerInfraIds.value
+  );
+}
+
+/** Accounts signed in on peer machines (their sessions can only use their own accounts). */
+function peerAccounts(group: IntegrationGroup): ProviderIntegration[] {
+  if (group.defaultRuntimes.length === 0) return [];
+  const listed = new Set(
+    group.accounts.map((a) => accountInfraId(a)).filter((id): id is string => Boolean(id))
+  );
+  return peerAccountsForGroup(app.peerIntegrationsByInfra, group.key, infraName, listed);
 }
 
 async function handleSyncAllSessions(acc: ProviderIntegration) {
-  busyKey.value = acc.id;
+  const key = `${accountInfraId(acc) ?? 'local'}::${acc.id}`;
+  busyKey.value = key;
   try {
-    await app.syncIntegrationSessions(acc.id);
+    await app.syncIntegrationSessions(acc.id, accountInfraId(acc));
   } catch (err) {
-    app.addToast('danger', 'Sync failed', String(err));
+    app.addToast('danger', 'Sync failed', err instanceof Error ? err.message : String(err));
   } finally {
     busyKey.value = null;
   }
+}
+
+function syncBusy(acc: ProviderIntegration): boolean {
+  return busyKey.value === `${accountInfraId(acc) ?? 'local'}::${acc.id}`;
 }
 
 async function handleSetDefault(acc: ProviderIntegration) {
@@ -2258,12 +2294,14 @@ const defaultVaultIsConnected = computed(() => {
                 v-if="acc.status === 'connected' && group.defaultRuntimes.length > 0"
                 type="button"
                 class="ae-btn ae-btn--sm"
-                :disabled="busyKey === acc.id"
-                :title="`Set as default and switch all ${groupSessionLabel(group)} sessions to this account`"
+                :disabled="syncBusy(acc)"
+                :title="`Set as default and switch all ${groupSessionLabel(group)} sessions on ${
+                  accountInfraId(acc) ? infraName(accountInfraId(acc)!) : 'this machine'
+                } to this account`"
                 @click="handleSyncAllSessions(acc)"
               >
                 Sync all {{ groupSessionLabel(group)
-                }}{{ matchingSessionCount(group) > 0 ? ` (${matchingSessionCount(group)})` : '' }}
+                }}{{ matchingSessionCount(group, acc) > 0 ? ` (${matchingSessionCount(group, acc)})` : '' }}
               </button>
               <button
                 v-if="!acc.is_default && acc.status === 'connected'"
@@ -2304,6 +2342,33 @@ const defaultVaultIsConnected = computed(() => {
             </div>
           </div>
         </TransitionGroup>
+
+        <div v-if="peerAccounts(group).length > 0" class="account-list account-list--peer">
+          <div
+            v-for="acc in peerAccounts(group)"
+            :key="`${accountInfraId(acc)}::${acc.id}`"
+            class="account-row"
+          >
+            <div class="account-row__left">
+              <span class="ae-beacon" style="background: var(--ae-emerald-fg)" />
+              <span class="account-label">{{ accountDisplay(acc) }}</span>
+              <span class="ae-pill">On {{ acc.metadata?.infra_name }}</span>
+              <span v-if="acc.is_default" class="ae-pill ae-pill--cyan">Default there</span>
+            </div>
+            <div class="account-row__actions">
+              <button
+                type="button"
+                class="ae-btn ae-btn--sm"
+                :disabled="syncBusy(acc)"
+                :title="`Set as default on ${acc.metadata?.infra_name} and switch its ${groupSessionLabel(group)} sessions to this account`"
+                @click="handleSyncAllSessions(acc)"
+              >
+                Sync all {{ groupSessionLabel(group) }} on {{ acc.metadata?.infra_name
+                }}{{ matchingSessionCount(group, acc) > 0 ? ` (${matchingSessionCount(group, acc)})` : '' }}
+              </button>
+            </div>
+          </div>
+        </div>
       </section>
     </div>
 
