@@ -4266,13 +4266,67 @@ pub async fn logout_integration(
     Ok(Json(json!({ "integration": item, "seq": seq })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct ApplySessionsQuery {
+    /// Machine whose sessions and account this applies to. Absent, empty, or this machine's own
+    /// id means the local daemon; any other id is forwarded to that peer.
+    #[serde(default)]
+    pub infra_id: Option<String>,
+}
+
+/// True when `infra_id` names this daemon (or names nothing), so the request runs here.
+fn apply_sessions_target_is_local(state: &AppState, infra_id: Option<&str>) -> bool {
+    match infra_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(id) => {
+            id == crate::self_host::EMBEDDED_LOCAL_INFRA_ID
+                || crate::self_host::self_infra_id(state).as_deref() == Some(id)
+        }
+    }
+}
+
+/// `POST /api/v1/integrations/{id}/apply-sessions[?infra_id=]` — switch every session of the
+/// account's provider onto that account and make it the default.
+///
+/// Sessions and signed-in accounts belong to the daemon that runs them, and integration ids are
+/// only unique per daemon (every daemon seeds `int_anthropic`). So a peer's account is applied by
+/// forwarding to that peer, never by running locally: a local fallback would switch this
+/// machine's sessions to whatever local account happens to share the id.
 pub async fn apply_integration_to_sessions(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<ApplySessionsQuery>,
     body: Option<Json<SyncIntegrationSessionsRequest>>,
 ) -> ApiResult<Value> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    let (integration, updated_agent_ids, seq) = engine::sync_integration_sessions(&state, &id, req)
+    if !apply_sessions_target_is_local(&state, q.infra_id.as_deref()) {
+        let infra_id = q.infra_id.as_deref().map(str::trim).unwrap_or_default();
+        if id.is_empty()
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(err(StatusCode::BAD_REQUEST, format!("invalid integration id '{id}'")));
+        }
+        let peer = crate::peer_federation::find_peer_for_target_infra(&state, infra_id)
+            .await
+            .ok_or_else(|| {
+                err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("machine '{infra_id}' is not reachable right now"),
+                )
+            })?;
+        let payload = serde_json::to_value(&req).unwrap_or_else(|_| json!({}));
+        let res = crate::peer_federation::proxy_peer_post(
+            &state,
+            &peer,
+            &format!("/api/v1/integrations/{id}/apply-sessions"),
+            Some(&payload),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+        return Ok(Json(res));
+    }
+    let (integration, updated_agent_ids, already_on_count, seq) =
+        engine::sync_integration_sessions(&state, &id, req)
         .await
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({
@@ -4280,6 +4334,7 @@ pub async fn apply_integration_to_sessions(
         "integration": integration,
         "updated_count": updated_agent_ids.len(),
         "updated_agent_ids": updated_agent_ids,
+        "already_on_count": already_on_count,
         "seq": seq,
     })))
 }
@@ -5257,5 +5312,23 @@ mod security_tests {
         .expect("clear should succeed");
         assert!(cleared["agent"]["model"].is_null());
         assert!(cleared["agent"]["effort"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod apply_sessions_target_tests {
+    use super::*;
+    use crate::state::AppConfig;
+    use metrodeck_store::Store;
+
+    #[test]
+    fn only_this_machine_runs_apply_sessions_locally() {
+        let state = AppState::new(AppConfig::default(), Store::open_in_memory().unwrap());
+        assert!(apply_sessions_target_is_local(&state, None));
+        assert!(apply_sessions_target_is_local(&state, Some("  ")));
+        assert!(apply_sessions_target_is_local(&state, Some("local-pc")));
+        // A peer's id must be forwarded: running it here would switch this machine's sessions
+        // to a local account that merely shares the id (every daemon seeds `int_anthropic`).
+        assert!(!apply_sessions_target_is_local(&state, Some("labhost-daemon")));
     }
 }

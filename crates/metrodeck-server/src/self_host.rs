@@ -17,7 +17,7 @@ pub const LOCAL_DEFAULT_HOST_ID: &str = "local-default";
 
 /// The embedded "local hosted" Infra is never a real target — `engine::spawn_agent` already
 /// filters it out when choosing one, so self-detection must ignore it too.
-const EMBEDDED_LOCAL_INFRA_ID: &str = "local-pc";
+pub(crate) const EMBEDDED_LOCAL_INFRA_ID: &str = "local-pc";
 
 /// Addresses that resolve to this machine.
 ///

@@ -5551,8 +5551,9 @@ export const useAppStore = defineStore('app', () => {
     return res.agent;
   }
 
-  async function syncIntegrationSessions(integrationId: string) {
-    const res = await api.syncIntegrationSessions(integrationId, true, true);
+  /** `infraId`: the peer machine the account is signed in on (null = this daemon). */
+  async function syncIntegrationSessions(integrationId: string, infraId: string | null = null) {
+    const res = await api.syncIntegrationSessions(integrationId, true, true, infraId);
     await refreshAll(true);
     const resHint =
       res.integration.credential_hint &&
@@ -5560,11 +5561,29 @@ export const useAppStore = defineStore('app', () => {
         ? res.integration.credential_hint
         : null;
     const accName = res.integration.account_label || resHint || res.integration.name;
-    addToast(
-      'success',
-      `Synced ${res.updated_count} session${res.updated_count === 1 ? '' : 's'}`,
-      `All matching sessions and default now use ${accName}.`
-    );
+    const where = infraId
+      ? managedInfras.value.find((m) => m.id === infraId)?.name || infraId
+      : null;
+    const already = res.already_on_count ?? 0;
+    const plural = (n: number) => `${n} session${n === 1 ? '' : 's'}`;
+    const alreadyNote = already > 0 ? ` ${plural(already)} already used it.` : '';
+    if (res.updated_count === 0) {
+      addToast(
+        'info',
+        already > 0 ? 'Already in sync' : 'No sessions to switch',
+        already > 0
+          ? `All ${plural(already)}${where ? ` on ${where}` : ''} already use ${accName}.`
+          : `${accName} is now the default${where ? ` on ${where}` : ''}, but no sessions ${
+              where ? 'there' : 'on this machine'
+            } use this runtime.`
+      );
+    } else {
+      addToast(
+        'success',
+        `Switched ${plural(res.updated_count)}`,
+        `Matching sessions${where ? ` on ${where}` : ''} and the default now use ${accName}.${alreadyNote}`
+      );
+    }
     return res;
   }
 
