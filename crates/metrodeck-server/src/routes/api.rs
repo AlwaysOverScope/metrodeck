@@ -3865,10 +3865,18 @@ pub async fn delete_permission(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Value> {
+    let existing_rule = state
+        .store
+        .list_permission_rules()
+        .ok()
+        .and_then(|rules| rules.into_iter().find(|r| r.id == id));
     let seq = state
         .store
         .delete_permission_rule(&id)
         .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    if let Some(rule) = existing_rule {
+        crate::compute::notify_remote_delegated_grant_revoked(&state, &rule).await;
+    }
     Ok(Json(json!({ "ok": true, "deleted": id, "seq": seq })))
 }
 
