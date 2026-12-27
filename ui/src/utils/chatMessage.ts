@@ -68,6 +68,19 @@ export interface ChatFeedItem<InterruptKindT extends string = string, SpecialT =
 
 export const ATTACH_IMAGE_LINE_RE = /^\[Attached image:\s*(.+?)\]\s*$/i;
 
+/**
+ * Unwraps Claude Code's `<pasted_content id="c103">...</pasted_content id="c103">` (and standard
+ * `<pasted_content ...>...</pasted_content>`) tags defensively on the client too so already-cached
+ * IndexedDB transcripts or older remote daemons never show raw paste wrapper tags in chat bubbles.
+ */
+export function unwrapClaudePastedContentTags(raw: string): string {
+  if (!raw || !raw.includes('<pasted_content')) return raw;
+  return raw.replace(
+    /<(pasted_content(?:\s+[^<>\n]*)?)>([\s\S]*?)(?:<\/\1>|<\/pasted_content>|$)/g,
+    '$2'
+  );
+}
+
 export interface ParsedUserMessage {
   text: string;
   images: Array<{ url: string; path: string; name: string }>;
@@ -84,6 +97,7 @@ export function parseUserMessageParts(
   extraImages: string[] | undefined,
   baseUrl: string
 ): ParsedUserMessage {
+  const cleanedRaw = unwrapClaudePastedContentTags(raw);
   const base = baseUrl.replace(/\/+$/, '');
   const images: ParsedUserMessage['images'] = [];
   const seenKeys = new Set<string>();
@@ -109,7 +123,7 @@ export function parseUserMessageParts(
     }
   }
 
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of cleanedRaw.split(/\r?\n/)) {
     const m = line.trim().match(ATTACH_IMAGE_LINE_RE);
     if (m) {
       const p = m[1].trim();

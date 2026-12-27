@@ -27,9 +27,16 @@ export interface TranscriptMessageLike {
 
 const ATTACH_IMAGE_LINE_RE = /^\[Attached image:\s*(.+?)\]\s*$/i;
 const LEADING_SYSTEM_NOTICE_RE = /^\s*\[MetroDeck System Notice:\s*[^\]]*\]\s*/i;
+const CLAUDE_PASTED_CONTENT_RE =
+  /<(pasted_content(?:\s+[^<>\n]*)?)>([\s\S]*?)(?:<\/\1>|<\/pasted_content>|$)/g;
+
+export function stripClaudePastedContentTags(raw: string): string {
+  if (!raw || !raw.includes('<pasted_content')) return raw;
+  return raw.replace(CLAUDE_PASTED_CONTENT_RE, '$2');
+}
 
 export function stripLeadingSystemNotices(raw: string): string {
-  let cur = raw;
+  let cur = stripClaudePastedContentTags(raw);
   while (LEADING_SYSTEM_NOTICE_RE.test(cur)) {
     cur = cur.replace(LEADING_SYSTEM_NOTICE_RE, '');
   }

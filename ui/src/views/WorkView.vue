@@ -163,6 +163,8 @@ import {
   shouldKeepPendingPrompt,
 } from '@/utils/pendingPromptLifecycle';
 import {
+  formatSubwaySyncError,
+  formatTranscriptFetchError,
   transcriptLoadLabel,
   transcriptLoadState,
   transcriptShowsSkeleton,
@@ -3814,8 +3816,7 @@ async function fetchLiveTranscript(
     // NEVER call markTranscriptFetched(agentId) inside catch: an empty-cache failure must
     // surface an honest error + Retry button instead of a blank Welcome screen or stuck skeleton!
     if (!signal?.aborted && !prefetchOnly) {
-      const msg = err instanceof Error ? err.message : String(err ?? '');
-      transcriptErrorByAgent[agentId] = msg.trim() || 'Could not load session messages.';
+      transcriptErrorByAgent[agentId] = formatTranscriptFetchError(err);
     }
   } finally {
     if (prefetchOnly) {
@@ -4168,6 +4169,7 @@ const feedItems = computed<CorrelatedTurnItem[]>(() => {
           isSyncing: isSyncingForTray,
           nowMs: nowTrayMs,
           isStranded: stranded,
+          hasLocalPendingBubble: false,
         })
       ) {
         visibleTrayOfflinePrompts.push({ prompt: pText });
@@ -7663,7 +7665,8 @@ const offlineBannerText = computed(() => {
     const sec = app.reconnectInSec;
     const base =
       sec && sec > 0 ? `Reconnecting to daemon in ${sec}s…` : 'Reconnecting to daemon…';
-    return app.syncError ? `${base} (${app.syncError})` : base;
+    const cleanErr = formatSubwaySyncError(app.syncError);
+    return cleanErr ? `${base} (${cleanErr})` : base;
   }
   if (app.syncState === 'ambiguous_retry') return 'Verifying message delivery…';
   return 'Offline — messages queue safely until reconnected';
@@ -8824,6 +8827,7 @@ const activeQueuedPrompts = computed<UnifiedQueuedPrompt[]>(() => {
         isSyncing,
         nowMs,
         isStranded: stranded,
+        hasLocalPendingBubble: false,
       })
     ) {
       continue;
@@ -9588,6 +9592,17 @@ async function sendPrompt(immediate = false) {
           } else if (outcome.queued) {
             if (outcome.items) {
               app.setAgentQueue(targetId, outcome.items, { serverSeq: ack?.event_seq ?? undefined });
+            }
+          } else if (outcome.unknown) {
+            // The VM/daemon did not ack within the wait window (e.g. overloaded VM or subway drop).
+            // Hand off from the temporary `opt-q-*` placeholder to the durable outbox entry so the
+            // Queue Tray shows honest `verifying`/`offline` status with working Retry/Discard controls.
+            if (app.outbox.some((e) => e.command.command_id === cmdId)) {
+              app.setAgentQueue(
+                targetId,
+                (app.agentQueues[targetId] ?? []).filter((q) => q.id !== optQueueId),
+                { replaceOptimistic: true }
+              );
             }
           } else if (ack?.ok && !outcome.unknown) {
             // Race: agent went idle right before dispatch so server delivered immediately (`queued: false`).
@@ -14395,7 +14410,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 role="alert"
               >
                 <div class="welcome-error-note__text">
-                  Could not load session messages: {{ activeTranscriptError }}
+                  {{ activeTranscriptError }}
                 </div>
                 <button
                   type="button"
@@ -14952,7 +14967,9 @@ async function quickApproveSessionReview(approvalId: string) {
                   queueTrayHint({
                     pending: activeSession.pending,
                     offline: showOfflineBanner,
-                    infraOffline: !!activeSessionOfflineInfra,
+                    infraOffline:
+                      !!activeSessionOfflineInfra ||
+                      activeQueuedPrompts.some((q) => Boolean(q.waiting_for_infra)),
                     status: activeSession.status,
                   })
                 }}
