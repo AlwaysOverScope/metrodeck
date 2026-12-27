@@ -562,7 +562,10 @@ export class AeApiClient {
   }> {
     return this.request(
       `/api/v1/agents/${encodeURIComponent(id)}/queue/${encodeURIComponent(queueId)}/send_now`,
-      { method: 'POST' }
+      { method: 'POST' },
+      // Sending interrupts the agent's running turn first; on a busy host (and through a peer
+      // daemon, which waits up to 90 s) that can take far longer than the usual 20 s.
+      100_000
     );
   }
 
