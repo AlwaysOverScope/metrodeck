@@ -1343,10 +1343,11 @@ pub async fn api_agent_transcript(
             } else {
                 format!("?{}", qs_parts.join("&"))
             };
-            let val = crate::peer_federation::proxy_peer_get(
+            let val = crate::peer_federation::proxy_peer_get_with_timeout(
                 &state,
                 &peer,
                 &format!("/api/v1/agents/{id}/transcript{suffix}"),
+                std::time::Duration::from_secs(7),
             )
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))))?;
@@ -2936,6 +2937,68 @@ fn parse_agy_jsonl_lines(raw: &str, agent_id: &str, messages: &mut Vec<Transcrip
     }
 }
 
+/// Unwraps Claude Code's `<pasted_content id="c103">...</pasted_content id="c103">` (and
+/// `<pasted_content ...>...</pasted_content>` / unclosed trailing `<pasted_content ...>`)
+/// wrappers that Claude Code writes around bracketed-pasted user messages in its `.jsonl`
+/// transcripts, returning clean human-readable prompt text.
+pub(crate) fn unwrap_claude_pasted_content_tags(text: &str) -> String {
+    if !text.contains("<pasted_content") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    while cursor < text.len() {
+        let Some(rel_start) = text[cursor..].find("<pasted_content") else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let tag_start = cursor + rel_start;
+        let after_name = tag_start + "<pasted_content".len();
+        let next_byte = bytes.get(after_name).copied();
+        let valid_delim = matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r'));
+        if !valid_delim {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+        let search_limit = (after_name + 256).min(text.len());
+        let Some(rel_gt) = text[after_name..search_limit].find('>') else {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        };
+        let open_end = after_name + rel_gt;
+        let open_inner = &text[tag_start + 1..open_end];
+        if open_inner.contains('<') || open_inner.contains('\n') {
+            out.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+
+        out.push_str(&text[cursor..tag_start]);
+        let body_start = open_end + 1;
+        let exact_close = format!("</{open_inner}>");
+        if let Some(rel_close) = text[body_start..].find(&exact_close) {
+            out.push_str(&text[body_start..body_start + rel_close]);
+            cursor = body_start + rel_close + exact_close.len();
+        } else if open_inner != "pasted_content" {
+            if let Some(rel_close) = text[body_start..].find("</pasted_content>") {
+                out.push_str(&text[body_start..body_start + rel_close]);
+                cursor = body_start + rel_close + "</pasted_content>".len();
+            } else {
+                // Unclosed `<pasted_content ...>` extending to EOF
+                out.push_str(&text[body_start..]);
+                cursor = text.len();
+            }
+        } else {
+            out.push_str(&text[body_start..]);
+            cursor = text.len();
+        }
+    }
+    out
+}
+
 /// Returns `true` when a Claude Code JSONL user/attachment text payload is an internal runtime
 /// XML envelope (background task notifications, system reminders, local slash-command noise)
 /// that should never be rendered as a user chat bubble.
@@ -3009,7 +3072,7 @@ fn parse_claude_jsonl_lines_impl(
                 let content = v
                     .get("content")
                     .and_then(|x| x.as_str())
-                    .map(|s| s.trim().to_string())
+                    .map(|s| unwrap_claude_pasted_content_tags(s).trim().to_string())
                     .unwrap_or_default();
                 match op {
                     "enqueue" if !content.is_empty() && !is_internal_claude_xml_envelope(&content) => {
@@ -3054,7 +3117,7 @@ fn parse_claude_jsonl_lines_impl(
                         let prompt = att
                             .get("prompt")
                             .and_then(|x| x.as_str())
-                            .map(|s| s.trim().to_string())
+                            .map(|s| unwrap_claude_pasted_content_tags(s).trim().to_string())
                             .unwrap_or_default();
                         if !prompt.is_empty() && !is_internal_claude_xml_envelope(&prompt) {
                             let att_ts = att
@@ -3096,7 +3159,7 @@ fn parse_claude_jsonl_lines_impl(
                 }
                 let content = msg.and_then(|m| m.get("content"));
                 let mut user_images: Vec<String> = Vec::new();
-                let text = match content {
+                let raw_text = match content {
                     Some(Value::String(s)) => s.trim().to_string(),
                     Some(Value::Array(blocks)) => {
                         for b in blocks {
@@ -3125,6 +3188,9 @@ fn parse_claude_jsonl_lines_impl(
                     }
                     _ => String::new(),
                 };
+                let text = unwrap_claude_pasted_content_tags(&raw_text)
+                    .trim()
+                    .to_string();
                 if text.contains("[Request interrupted by user") {
                     // User interrupted the active turn — any prior `live_queue` entries were
                     // aborted and must not remain pinned at the bottom of the transcript.
@@ -3697,7 +3763,8 @@ fn prompt_has_attached_image_marker(raw: &str) -> bool {
 }
 
 fn normalize_prompt_text(s: &str) -> String {
-    let stripped = strip_attached_image_markers(s);
+    let unwrapped = unwrap_claude_pasted_content_tags(s);
+    let stripped = strip_attached_image_markers(&unwrapped);
     strip_metrodeck_system_notices(&stripped)
         .replace("\r\n", "\n")
         .lines()
@@ -6945,5 +7012,59 @@ mod messaging_hardening_tests {
         assert_eq!(fb_page.len(), 30);
         assert_eq!(fb_page.first().unwrap().id, "agy-60");
         assert_eq!(fb_page.last().unwrap().id, "agy-89");
+    }
+
+    #[test]
+    fn unwrap_claude_pasted_content_tags_handles_id_closing_standard_and_mixed_text() {
+        // Exact Claude Code tmux bracketed-paste format with id repeated on closing tag
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(
+                r#"<pasted_content id="c103">fix the login bug</pasted_content id="c103">"#
+            ),
+            "fix the login bug"
+        );
+        // Standard XML closing tag
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(
+                r#"<pasted_content id="a1b2">multi\nline\npaste</pasted_content>"#
+            ),
+            r#"multi\nline\npaste"#
+        );
+        // Mixed prose + multiple pasted blocks
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(
+                r#"Check this: <pasted_content id="c103">first block</pasted_content id="c103"> and <pasted_content id="d404">second block</pasted_content id="d404">!"#
+            ),
+            "Check this: first block and second block!"
+        );
+        // Unclosed tag at EOF
+        assert_eq!(
+            unwrap_claude_pasted_content_tags(r#"<pasted_content id="f900">unclosed text"#),
+            "unclosed text"
+        );
+        // Plain text untouched
+        assert_eq!(
+            unwrap_claude_pasted_content_tags("normal user message"),
+            "normal user message"
+        );
+        // Full Claude JSONL transcript parsing + prompt_match_key dedup
+        let jsonl = concat!(
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-26T10:00:00Z","message":{"role":"user","content":"<pasted_content id=\"c103\">hello from tmux paste</pasted_content id=\"c103\">"}}"#,
+            "\n",
+            r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-26T10:00:05Z","content":"<pasted_content id=\"b202\">queued follow up</pasted_content id=\"b202\">"}"#,
+            "\n"
+        );
+        let msgs = parse_claude_transcript_str(jsonl).expect("parse claude jsonl");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "hello from tmux paste");
+        assert!(!msgs[0].queued);
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].text, "queued follow up");
+        assert!(msgs[1].queued);
+        assert_eq!(
+            prompt_match_key(r#"<pasted_content id="c103">hello from tmux paste</pasted_content id="c103">"#),
+            prompt_match_key("hello from tmux paste")
+        );
     }
 }

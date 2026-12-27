@@ -806,7 +806,7 @@ async fn send_peer_request_with_timeout(
         resolve_peer_auth_token_with_verified_transport(state, peer, false, transport_verified)
             .await;
     for attempt in 0..2 {
-        let mut req = effective_client.request(method.clone(), url);
+        let mut req = effective_client.request(method.clone(), url).timeout(timeout);
         if let Some(target_ver) = crate::updater::effective_fleet_target_version() {
             req = req.header(crate::updater::CLIENT_VERSION_HEADER, target_ver.to_string());
         }
@@ -2085,8 +2085,21 @@ pub async fn proxy_peer_get(
     peer: &PeerDaemon,
     path_and_query: &str,
 ) -> Result<Value, String> {
+    proxy_peer_get_with_timeout(state, peer, path_and_query, Duration::from_secs(15)).await
+}
+
+pub async fn proxy_peer_get_with_timeout(
+    state: &AppState,
+    peer: &PeerDaemon,
+    path_and_query: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
     validate_peer_proxy_path(path_and_query)?;
-    let client = shared_peer_get_client()?;
+    let client = if timeout > Duration::from_secs(15) {
+        shared_peer_long_client()?
+    } else {
+        shared_peer_get_client()?
+    };
     let url = format!("{}{}", peer.base_url, path_and_query);
     let resp = send_peer_request_with_timeout(
         state,
@@ -2095,7 +2108,7 @@ pub async fn proxy_peer_get(
         reqwest::Method::GET,
         &url,
         None,
-        Duration::from_secs(15),
+        timeout,
     )
     .await
     .map_err(|e| format!("peer '{}' GET failed: {e}", peer.infra_name))?;

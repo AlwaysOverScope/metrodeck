@@ -289,6 +289,12 @@ export interface OutboxQueueTrayVisibilityInput {
   isSyncing: boolean;
   nowMs: number;
   isStranded?: boolean;
+  /**
+   * When explicitly `false`, this outbox entry has no optimistic bubble in `localPendingPrompts`
+   * (e.g. it was queued while offline/reconnecting), so it must stay calmly in the Queue Tray
+   * while `isSyncing` retries instead of jumping into the chat feed and back on every retry cycle.
+   */
+  hasLocalPendingBubble?: boolean;
 }
 
 /**
@@ -309,6 +315,9 @@ export function shouldShowOutboxEntryInQueueTray(input: OutboxQueueTrayVisibilit
     return true;
   }
   if (input.isSyncing && (input.status === 'in_flight' || input.status === 'queued')) {
+    if (input.hasLocalPendingBubble === false) {
+      return true;
+    }
     if (input.attempts > 1) {
       return true;
     }

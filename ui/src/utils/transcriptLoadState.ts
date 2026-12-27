@@ -92,3 +92,37 @@ export function transcriptLoadLabel(state: TranscriptLoadState, sessionLabel: st
   const trimmed = sessionLabel.trim();
   return trimmed ? `Loading ${trimmed}…` : 'Loading messages…';
 }
+
+const TRANSIENT_TRANSPORT_RE =
+  /\b(aborted|abort|timed?\s*out|timeout|failed to fetch|load failed|networkerror|network error|connection refused|connection reset|econnrefused|econnreset|bad gateway|service unavailable|gateway timeout|http\s*50[234]|overloaded|database is locked|post failed:|get failed:)\b/i;
+
+/**
+ * Normalizes a transcript fetch failure into a calm, readable subway-mode message so an
+ * overloaded or transiently unreachable VM never renders raw browser exceptions
+ * (`signal is aborted without reason`, HTML 502 bodies, etc.) inside the chat stage.
+ */
+export function formatTranscriptFetchError(err: unknown): string {
+  const raw = (err instanceof Error ? err.message : String(err ?? '')).trim();
+  if (!raw || TRANSIENT_TRANSPORT_RE.test(raw) || raw.startsWith('<')) {
+    return 'Machine is temporarily busy or unreachable — messages you send will queue safely and sync once it responds.';
+  }
+  const singleLine = raw.replace(/\s+/g, ' ');
+  return singleLine.length > 180 ? `${singleLine.slice(0, 177)}…` : singleLine;
+}
+
+/**
+ * Formats a sync-engine transport error for the compact offline/reconnecting banner so raw
+ * browser abort exceptions or long proxy payloads never blow up the header layout.
+ */
+export function formatSubwaySyncError(err: string | null | undefined): string | null {
+  const raw = (err ?? '').trim();
+  if (!raw) return null;
+  if (/abort|timed?\s*out|timeout/i.test(raw)) return 'connection timed out';
+  if (/failed to fetch|load failed|network/i.test(raw)) return 'connection dropped';
+  if (/http\s*50[234]|bad gateway|service unavailable|gateway timeout|overloaded/i.test(raw)) {
+    return 'machine busy';
+  }
+  if (raw.startsWith('<')) return 'machine temporarily unreachable';
+  const singleLine = raw.replace(/\s+/g, ' ');
+  return singleLine.length > 80 ? `${singleLine.slice(0, 77)}…` : singleLine;
+}

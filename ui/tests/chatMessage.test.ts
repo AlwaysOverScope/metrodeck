@@ -6,6 +6,7 @@ import {
   formatChatTime,
   parseUserMessageParts,
   summarizeActivityCalls,
+  unwrapClaudePastedContentTags,
 } from '../src/utils/chatMessage.ts';
 
 const BASE = 'http://homelab:8420';
@@ -111,4 +112,25 @@ test('correlateTranscript renders consecutive Inbox Q&A answers as separate over
   assert.equal(items[2].specialMessage?.title, 'Q3');
   assert.equal(items[3].id, 'u3#seg-1');
   assert.equal(items[3].specialMessage?.title, 'Q4');
+});
+
+test('unwrapClaudePastedContentTags and parseUserMessageParts strip Claude pasted_content wrappers', () => {
+  assert.equal(
+    unwrapClaudePastedContentTags('<pasted_content id="c103">fix the bug</pasted_content id="c103">'),
+    'fix the bug'
+  );
+  assert.equal(
+    unwrapClaudePastedContentTags(
+      'Before <pasted_content id="a1b2">part 1</pasted_content id="a1b2"> middle <pasted_content id="c3d4">part 2</pasted_content>'
+    ),
+    'Before part 1 middle part 2'
+  );
+  const parsed = parseUserMessageParts(
+    '<pasted_content id="c103">check this screenshot\n[Attached image: /srv/uploads/abc123/shot.png]</pasted_content id="c103">',
+    undefined,
+    BASE
+  );
+  assert.equal(parsed.text, 'check this screenshot');
+  assert.equal(parsed.images.length, 1);
+  assert.equal(parsed.images[0].name, 'shot.png');
 });
