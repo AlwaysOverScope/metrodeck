@@ -410,6 +410,46 @@ pub struct ComputeJobRecord {
     pub finished_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_cpus: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_disk_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_volume: Option<String>,
+}
+
+/// Cryptographically signed, time-bounded approval proof attached by the coordinating daemon
+/// when forwarding an operator-approved `isolated_build` job to a remote Operator Fleet host
+/// (`/infra/v1/compute/exec`). Bound strictly to the requesting session, target host, tier,
+/// capability, rule ID (for revocation), and expiry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComputeDelegatedGrant {
+    /// Originating `PermissionRule.id` on the coordinating daemon (used for revocation checks).
+    pub rule_id: String,
+    /// Optional Inbox `ApprovalItem.id` (e.g. `apr_cmp_...`) that created this grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    /// Exact requesting agent/session entity ID approved by the operator.
+    pub requester_entity_id: String,
+    /// Optional project scope of the requesting session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Target host's `infra_id` (e.g. `host-sorrer-01a27b77`).
+    pub target_infra_id: String,
+    /// Target host's name/hostname (e.g. `SORRER`, `Alexanders-MBP`).
+    pub target_host: String,
+    /// Approved access tier (remote `/infra/v1/compute/exec` strictly requires `IsolatedBuild`).
+    pub access_tier: ComputeAccessTier,
+    /// Exact capability granted (e.g. `compute.exec.isolated.host-sorrer-01a27b77`).
+    pub capability: String,
+    /// UTC timestamp when this proof was issued (checked against local kill switch watermark).
+    pub issued_at: DateTime<Utc>,
+    /// Mandatory UTC expiry timestamp (never permanent over the wire).
+    pub expires_at: DateTime<Utc>,
+    /// URL-safe base64 HMAC-SHA256 signature binding all fields above to the peer auth credential.
+    pub signature: String,
 }
 
 /// Request to execute an offloaded build, compile, or elevated SSH command on a target host.
@@ -443,6 +483,21 @@ pub struct ComputeExecRequest {
     /// When true, wait for the command to finish (up to timeout) before returning; otherwise run asynchronously.
     #[serde(default = "default_true")]
     pub wait: bool,
+    /// Optional per-job CPU core limit (clamped to the host policy's CPU ceiling; default = host policy `max_cpu_pct`% of cores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<f64>,
+    /// Optional per-job memory limit in MiB (clamped to host policy `max_memory_mb` if set; default = host policy or 4096 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
+    /// Optional per-job scratch/cache disk limit in MiB (default = 10240 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_disk_mb: Option<u64>,
+    /// Optional named persistent cache volume mounted at `/cache` (and `$METRODECK_CACHE_DIR`) to preserve build outputs/caches between jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_volume: Option<String>,
+    /// Optional signed delegated approval proof attached by the coordinating daemon for remote `/infra/v1/compute/exec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_grant: Option<ComputeDelegatedGrant>,
 }
 
 fn default_exec_tier() -> ComputeAccessTier {
