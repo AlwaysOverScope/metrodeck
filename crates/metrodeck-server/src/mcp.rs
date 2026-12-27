@@ -191,6 +191,22 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "description": "Max execution timeout in seconds (5..=3600, default 600)."
                     },
+                    "max_cpus": {
+                        "type": "number",
+                        "description": "Optional per-job CPU core limit (0.25..=256, clamped to the host policy's CPU cap). Default when omitted: host policy max_cpu_pct% of available cores (typically 75%, min 0.5)."
+                    },
+                    "max_memory_mb": {
+                        "type": "integer",
+                        "description": "Optional per-job memory limit in MiB (128..=1048576, clamped to host policy max_memory_mb if configured). Default when omitted: host policy max_memory_mb or 4096 MiB."
+                    },
+                    "max_disk_mb": {
+                        "type": "integer",
+                        "description": "Optional per-job scratch and cache disk limit in MiB (64..=1048576). Default when omitted: 10240 MiB (10 GiB)."
+                    },
+                    "cache_volume": {
+                        "type": "string",
+                        "description": "Optional named persistent volume (1..=64 chars: [a-zA-Z0-9][a-zA-Z0-9_.-]*) mounted at /cache (and exported via $METRODECK_CACHE_DIR) to preserve build caches and outputs across jobs."
+                    },
                     "env": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
@@ -1755,11 +1771,40 @@ pub fn verify_mcp_session_token(state: &AppState, token: &str) -> Result<McpSess
         .map_err(|_| "invalid MCP session token claims".to_string())
 }
 
+/// Header carrying the signed MCP session token so it never needs to appear in request URLs.
+pub const MCP_SESSION_TOKEN_HEADER: &str = "x-metrodeck-mcp-token";
+
+fn extract_mcp_token_from_headers<'a>(headers: &'a axum::http::HeaderMap) -> Option<&'a str> {
+    if let Some(tok) = headers
+        .get(MCP_SESSION_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok);
+    }
+    if let Some(bearer) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| s.starts_with("v1."))
+    {
+        return Some(bearer);
+    }
+    None
+}
+
 fn resolve_verified_mcp_context(
     state: &AppState,
+    headers: &axum::http::HeaderMap,
     q: &McpHttpQuery,
 ) -> Result<McpHttpQuery, String> {
-    if let Some(tok) = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // Prefer HTTP header (`X-MetroDeck-Mcp-Token` or `Authorization: Bearer v1...`) so tokens
+    // stay out of URLs/logs; retain `?token=` fallback strictly for legacy already-running bridges.
+    let raw_token = extract_mcp_token_from_headers(headers)
+        .or_else(|| q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(tok) = raw_token {
         let claims = verify_mcp_session_token(state, tok)?;
         return Ok(McpHttpQuery {
             project_id: claims.project_id,
@@ -1800,9 +1845,10 @@ fn resolve_verified_mcp_context(
     })
 }
 
-/// Streamable HTTP MCP endpoint: `POST /mcp`
-pub async fn api_mcp_http(
+/// Streamable HTTP MCP endpoint: `POST /mcp` (preferred route accepting header-carried tokens).
+pub async fn api_mcp_http_with_headers(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<McpHttpQuery>,
     Json(req): Json<Value>,
 ) -> Json<Value> {
@@ -1810,7 +1856,7 @@ pub async fn api_mcp_http(
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    let verified_ctx = match resolve_verified_mcp_context(&state, &q) {
+    let verified_ctx = match resolve_verified_mcp_context(&state, &headers, &q) {
         Ok(ctx) => ctx,
         Err(msg) => {
             if method == "tools/call" {
@@ -1859,6 +1905,15 @@ pub async fn api_mcp_http(
         }),
     };
     Json(resp)
+}
+
+/// Backwards-compatible wrapper for direct callers/tests without HTTP headers.
+pub async fn api_mcp_http(
+    state: State<AppState>,
+    q: Query<McpHttpQuery>,
+    req: Json<Value>,
+) -> Json<Value> {
+    api_mcp_http_with_headers(state, axum::http::HeaderMap::new(), q, req).await
 }
 
 /// Collect Git integration IDs explicitly bound to a project (via `metadata.git_integration_id`
@@ -4583,6 +4638,14 @@ async fn execute_mcp_tool_direct(
                 .and_then(|v| v.as_str())
                 .map(String::from);
             let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let max_cpus = args.get("max_cpus").and_then(|v| v.as_f64());
+            let max_memory_mb = args.get("max_memory_mb").and_then(|v| v.as_u64());
+            let max_disk_mb = args.get("max_disk_mb").and_then(|v| v.as_u64());
+            let cache_volume = args
+                .get("cache_volume")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let env: std::collections::BTreeMap<String, String> = args
                 .get("env")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -4609,6 +4672,11 @@ async fn execute_mcp_tool_direct(
                 requester_entity_id: ctx.agent_id.clone(),
                 workspace_patch: None,
                 wait,
+                max_cpus,
+                max_memory_mb,
+                max_disk_mb,
+                cache_volume,
+                delegated_grant: None,
             };
             match crate::compute::start_compute_job(state, req, false).await {
                 Ok(job) => mcp_tool_ok(json!({
@@ -4798,6 +4866,72 @@ async fn execute_mcp_tool_direct(
     }
 }
 
+/// Strip any sensitive query parameters (`token=`, `access_token=`, `ticket=`, `secret=`, `key=`)
+/// or signed `v1.<b64>.<b64>` MCP session tokens from error strings so credentials can never leak
+/// into agent transcripts, MCP tool outputs, or daemon logs.
+pub(crate) fn redact_sensitive_error_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_param = [
+            "token=",
+            "access_token=",
+            "ticket=",
+            "secret=",
+            "api_key=",
+            "key=",
+        ]
+        .iter()
+        .filter_map(|needle| lower.find(needle).map(|pos| (pos, needle.len())))
+        .min_by_key(|(pos, _)| *pos);
+
+        if let Some((pos, key_len)) = next_param {
+            let val_start = pos + key_len;
+            out.push_str(&rest[..val_start]);
+            out.push_str("[REDACTED]");
+            let after_val = rest[val_start..]
+                .find(|c: char| matches!(c, '&' | ')' | '"' | '\'' | ' ' | '\t' | '\n' | '\r' | ','))
+                .map(|rel| val_start + rel)
+                .unwrap_or(rest.len());
+            rest = &rest[after_val..];
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+
+    // Defense in depth: also redact any standalone `v1.<base64url>.<base64url>` signed MCP token.
+    let mut final_out = String::with_capacity(out.len());
+    let mut scan = out.as_str();
+    while let Some(pos) = scan.find("v1.") {
+        let candidate = &scan[pos..];
+        let end = candidate
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+            .unwrap_or(candidate.len());
+        let token_slice = &candidate[..end];
+        let parts: Vec<&str> = token_slice.split('.').collect();
+        if parts.len() == 3 && parts[1].len() >= 16 && parts[2].len() >= 16 {
+            final_out.push_str(&scan[..pos]);
+            final_out.push_str("[REDACTED_MCP_TOKEN]");
+            scan = &scan[pos + end..];
+        } else {
+            final_out.push_str(&scan[..pos + 3]);
+            scan = &scan[pos + 3..];
+        }
+    }
+    final_out.push_str(scan);
+    final_out
+}
+
+fn format_sanitized_mcp_http_error(daemon_url: &str, err: reqwest::Error) -> String {
+    let clean_base = redact_sensitive_error_text(daemon_url);
+    let clean_err = redact_sensitive_error_text(&err.without_url().to_string());
+    format!("failed to reach ae-daemon at {clean_base}: {clean_err}")
+}
+
 /// Stdio MCP server loop invoked via `ae-daemon --mcp`.
 /// Forwards every MCP request over HTTP to the running `ae-daemon` (`POST /mcp`) so it never
 /// opens SQLite concurrently and always sees live in-memory daemon state & tmux sessions.
@@ -4817,11 +4951,10 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
+    // Never place `AE_MCP_TOKEN` in the request URL query string — pass it via
+    // `X-MetroDeck-Mcp-Token` header so transport errors and logs can never leak session tokens.
     let mut endpoint = format!("{}/mcp", daemon_url.trim_end_matches('/'));
     let mut query_parts: Vec<String> = Vec::new();
-    if let Some(ref tok) = mcp_token {
-        query_parts.push(format!("token={}", url_encode(tok)));
-    }
     if let Some(ref pid) = project_id {
         query_parts.push(format!("project_id={}", url_encode(pid)));
     }
@@ -4893,21 +5026,30 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
                 "id": msg["id"],
                 "result": { "tools": mcp_tool_definitions() }
             }),
-            _ => match client.post(&endpoint).json(&msg).send().await {
-                Ok(r) => match r.json::<Value>().await {
-                    Ok(v) => v,
+            _ => {
+                let mut req_builder = client.post(&endpoint).json(&msg);
+                if let Some(ref tok) = mcp_token {
+                    req_builder = req_builder.header(MCP_SESSION_TOKEN_HEADER, tok.as_str());
+                }
+                match req_builder.send().await {
+                    Ok(r) => match r.json::<Value>().await {
+                        Ok(v) => v,
+                        Err(e) => json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": mcp_tool_err(format!(
+                                "daemon MCP decode error: {}",
+                                redact_sensitive_error_text(&e.without_url().to_string())
+                            ))
+                        }),
+                    },
                     Err(e) => json!({
                         "jsonrpc": "2.0",
                         "id": msg["id"],
-                        "result": mcp_tool_err(format!("daemon MCP decode error: {e}"))
+                        "result": mcp_tool_err(format_sanitized_mcp_http_error(&daemon_url, e))
                     }),
-                },
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": msg["id"],
-                    "result": mcp_tool_err(format!("failed to reach ae-daemon at {daemon_url}: {e}"))
-                }),
-            },
+                }
+            }
         };
 
         if writeln!(stdout, "{}", resp).is_err() {
@@ -6486,6 +6628,10 @@ mod tests {
             started_at: Some(now),
             finished_at: Some(now),
             duration_ms: Some(10),
+            effective_cpus: None,
+            effective_memory_mb: None,
+            effective_disk_mb: None,
+            cache_volume: None,
         });
         let res_job = execute_mcp_tool_direct(
             &state,
@@ -7341,5 +7487,58 @@ mod tests {
         assert_eq!(slides[0]["id"], "s_cover");
         assert_eq!(slides[1]["title"], "Custom Topology v2");
         assert_eq!(slides[2]["layout"], "metrics");
+    }
+
+    #[tokio::test]
+    async fn mcp_session_token_works_via_header_and_is_redacted_from_errors() {
+        let mut cfg = crate::state::AppConfig::default();
+        cfg.auth_mode = metrodeck_protocol::InfraAuthMode::PairingToken;
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        let token = sign_mcp_session_token(
+            &state,
+            Some("ore-2-44ddd920"),
+            Some("ore-de252e01"),
+            Some("ore-2"),
+            "worker",
+        );
+
+        // 1. Token passed via `X-MetroDeck-Mcp-Token` header authenticates without `?token=` in URL
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            MCP_SESSION_TOKEN_HEADER,
+            axum::http::HeaderValue::from_str(&token).unwrap(),
+        );
+        let ctx = resolve_verified_mcp_context(&state, &headers, &McpHttpQuery::default())
+            .expect("header-carried MCP token must verify");
+        assert_eq!(ctx.agent_id.as_deref(), Some("ore-2-44ddd920"));
+        assert_eq!(ctx.project_id.as_deref(), Some("ore-de252e01"));
+
+        // 2. Token passed via `Authorization: Bearer v1...` also authenticates
+        let mut bearer_headers = axum::http::HeaderMap::new();
+        bearer_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let ctx2 = resolve_verified_mcp_context(&state, &bearer_headers, &McpHttpQuery::default())
+            .expect("bearer MCP token must verify");
+        assert_eq!(ctx2.agent_id.as_deref(), Some("ore-2-44ddd920"));
+
+        // 3. Error redaction strips both `?token=` query params and raw `v1.<b64>.<b64>` tokens
+        let leaked = format!(
+            "error sending request for url (http://127.0.0.1:8420/mcp?token={token}&agent_id=ore-2-44ddd920): connection refused"
+        );
+        let redacted = redact_sensitive_error_text(&leaked);
+        assert!(
+            !redacted.contains(&token),
+            "signed token must NEVER appear in redacted error: {redacted}"
+        );
+        assert!(redacted.contains("token=[REDACTED]"));
+        assert!(redacted.contains("agent_id=ore-2-44ddd920"));
+
+        let standalone = format!("unexpected auth token {token} in log");
+        let redacted2 = redact_sensitive_error_text(&standalone);
+        assert!(!redacted2.contains(&token));
+        assert!(redacted2.contains("[REDACTED_MCP_TOKEN]"));
     }
 }

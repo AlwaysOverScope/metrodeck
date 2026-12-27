@@ -197,7 +197,7 @@ pub fn router(state: AppState) -> Router {
             post(api::project_orchestrator_spawn_worker),
         )
         // Streamable HTTP MCP Endpoint (also backed by `ae-daemon --mcp` stdio bridge)
-        .route("/mcp", post(crate::mcp::api_mcp_http))
+        .route("/mcp", post(crate::mcp::api_mcp_http_with_headers))
         // Rotating Device-Bound Mobile/Client Sessions (24h access + 30d single-use rotating refresh)
         .route(
             "/api/v1/auth/device-session",
@@ -596,6 +596,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/infra/v1/compute/kill-switch",
             post(crate::compute::infra_v1_compute_kill_switch),
+        )
+        .route(
+            "/infra/v1/compute/grants/revoke",
+            post(crate::compute::infra_v1_compute_revoke_grant),
         )
         // Pluggable Secret-Free Portable Storage & Private GitHub Sync
         .route(
