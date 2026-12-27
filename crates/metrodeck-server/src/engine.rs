@@ -2963,7 +2963,7 @@ pub async fn sync_integration_sessions(
     state: &AppState,
     integration_id: &str,
     req: SyncIntegrationSessionsRequest,
-) -> Result<(ProviderIntegration, Vec<String>, i64), String> {
+) -> Result<(ProviderIntegration, Vec<String>, usize, i64), String> {
     let mut integration = state.integrations.get(integration_id)?;
     if integration.status != IntegrationStatus::Connected {
         return Err(format!(
@@ -2988,8 +2988,15 @@ pub async fn sync_integration_sessions(
         .map_err(|e| e.to_string())?;
 
     let mut updated_ids = Vec::new();
+    let mut already_on = 0usize;
     for sess in sessions {
         if !integration_matches_runtime(&integration, &sess.runtime) {
+            continue;
+        }
+        // Already on this account: switching would clear its conversation and restart its
+        // terminal for nothing, so the session would lose its place.
+        if sess.integration_id.as_deref() == Some(integration.id.as_str()) {
+            already_on += 1;
             continue;
         }
         let _ = set_agent_integration(
@@ -3015,12 +3022,13 @@ pub async fn sync_integration_sessions(
                 "provider": integration.provider.as_str(),
                 "updated_agent_ids": updated_ids,
                 "updated_count": updated_ids.len(),
+                "already_on_count": already_on,
                 "set_as_default": req.set_as_default,
             }),
         )
         .map_err(|e| e.to_string())?;
 
-    Ok((integration, updated_ids, ev.seq))
+    Ok((integration, updated_ids, already_on, ev.seq))
 }
 
 fn watcher_gen_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
