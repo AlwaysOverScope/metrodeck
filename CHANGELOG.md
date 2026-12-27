@@ -1,5 +1,22 @@
 # Changelog
 
+## [v0.3.24] - 2026-12-27
+
+### Features
+
+- **operator-fleet, compute**: Added per-job resource limits (`max_cpus`, `max_memory_mb`, `max_disk_mb`, clamped to host policy ceilings with documented defaults) and persistent named `cache_volume` mounts (`/cache` and `$METRODECK_CACHE_DIR`) on `operator_fleet_run` so build caches and outputs persist across jobs (#306).
+
+### Security
+
+- **mcp**: Removed signed MCP session tokens from `?token=` request URLs — `ae-daemon --mcp` now sends `AE_MCP_TOKEN` in the `X-MetroDeck-Mcp-Token` header, and all MCP HTTP/decode errors strip URLs and redact sensitive query parameters and token strings so session tokens never leak into transcripts or logs (#306).
+
+### Fixes
+
+- **operator-fleet, compute**: Fixed approved remote `isolated_build` jobs being rejected with HTTP 403 on the target machine. Coordinating daemons now attach a signed, time-bounded `ComputeDelegatedGrant` proof bound to the requesting session, target host, tier, rule ID, and expiry; target hosts verify it strictly while preserving local Kill Switch/Paused precedence (`503 host_paused_or_cut_off`), explicit local `Deny` rules, and remote revocation on rule deletion. Linux `--cap-drop=ALL` containers now also run as the daemon's non-root `uid:gid` so `0700` `/workspace` and `/cache` bind mounts stay writable (#306).
+- **queue**: "Send now" on a queued prompt can no longer lose the message when a peer connection drops or a busy host takes longer than 15s — delivery now runs on an independent task, returns failed items to the front of the queue, and waits up to 90s/100s (#305).
+- **integrations**: "Sync all sessions" now forwards `?infra_id=` to the machine hosting those sessions, skips sessions already using the target account, and surfaces per-machine sync actions with accurate counts (#304).
+- **updates, work, chat**: Gated "What's New" to this client's own `appVersion` so connecting to a newer remote daemon never opens release notes before this client updates; hardened VM subway-mode chat against overloaded/disconnected VMs (bounded peer timeouts, authoritative `items` in `waiting_for_infra` acks, stable Queue Tray pinning across reconnect retries, and clean error messages); and unwrapped Claude Code's `<pasted_content id="...">` tags in transcripts and chat rendering (#303).
+
 ## [Unreleased]
 
 ## [v0.3.23] - 2026-12-26
