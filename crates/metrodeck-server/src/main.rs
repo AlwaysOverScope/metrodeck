@@ -360,6 +360,16 @@ async fn main() -> anyhow::Result<()> {
     // determined unambiguously.
     metrodeck_server::self_host::backfill_local_default_sessions(&state);
     if !state.config.client_only {
+        // Strictly reap any orphaned ACP child processes left behind by a prior daemon instance
+        // BEFORE resuming interrupted ACP turns so two copies of the same session can never run
+        // concurrently on the same workspace.
+        let reaped = metrodeck_server::acp::reap_orphaned_acp_processes(&state).await;
+        if reaped > 0 {
+            tracing::warn!(
+                reaped,
+                "reaped orphaned ACP session process(es) from previous daemon before resuming turns"
+            );
+        }
         metrodeck_server::engine::resume_interrupted_acp_turns(state.clone());
         metrodeck_server::recovery::spawn_tmux_recovery_supervisor(state.clone());
         metrodeck_server::subagent_pool::spawn_subagent_pool_supervisor(state.clone());
@@ -458,7 +468,9 @@ async fn main() -> anyhow::Result<()> {
                 async move { Ok::<_, std::convert::Infallible>(svc) }
             },
         );
-        axum::serve(tls_listener, make_svc).await?;
+        axum::serve(tls_listener, make_svc)
+            .with_graceful_shutdown(daemon_shutdown_signal())
+            .await?;
     } else {
         tracing::info!(
             addr = %bind_addr,
@@ -470,7 +482,50 @@ async fn main() -> anyhow::Result<()> {
             listener,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(daemon_shutdown_signal())
         .await?;
     }
+
+    // Cleanly terminate all live ACP child process groups before exiting so a restarting daemon
+    // never leaves an old ACP agent editing files concurrently with a resumed copy. Detached tmux
+    // sessions are intentionally left untouched so they survive daemon restarts.
+    let closed_acp = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        state.acp.close_all_sessions(),
+    )
+    .await
+    .unwrap_or(0);
+    if closed_acp > 0 {
+        tracing::info!(
+            closed_acp,
+            "terminated live ACP session child processes during graceful daemon shutdown"
+        );
+    }
     Ok(())
+}
+
+async fn daemon_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let sigterm = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = sigterm => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
