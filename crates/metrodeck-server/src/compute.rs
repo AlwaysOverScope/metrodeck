@@ -66,7 +66,7 @@ const MAX_WORKSPACE_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WORKSPACE_UNPACK_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SYNC_MANIFEST_FILES: usize = 200;
 const DEFAULT_BUILD_CONTAINER_IMAGE: &str = "ubuntu:24.04";
-const DEFAULT_JOB_MEMORY_MB: u64 = 4096;
+const DEFAULT_JOB_MEMORY_MB: u64 = 16_384;
 const DEFAULT_JOB_DISK_MB: u64 = 65_536;
 const MAX_DELEGATED_GRANT_TTL_SECS: i64 = 7 * 86_400;
 const DELEGATED_GRANT_HMAC_DOMAIN: &str = "metrodeck-compute-delegated-grant-v1:";
@@ -3185,12 +3185,60 @@ pub(crate) async fn prepare_workspace_sync(
         }
         let raw_bytes = std::fs::read(&canon)
             .map_err(|e| format!("failed to read sync_archive_path: {e}"))?;
-        let (all_files, total_bytes, includes_git_dir) =
-            inspect_or_extract_tar_bytes(&raw_bytes, None, MAX_WORKSPACE_UNPACK_BYTES)?;
-        let payload_bytes = raw_bytes.len() as u64;
+        let lower_name = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let looks_like_tar = lower_name.ends_with(".tar")
+            || lower_name.ends_with(".tar.gz")
+            || lower_name.ends_with(".tgz");
+        let parsed_tar = if looks_like_tar {
+            Some(inspect_or_extract_tar_bytes(
+                &raw_bytes,
+                None,
+                MAX_WORKSPACE_UNPACK_BYTES,
+            )?)
+        } else {
+            None
+        };
+
+        let (mode_str, payload_bytes_vec, all_files, total_bytes, includes_git_dir) =
+            if let Some((all_files, total_bytes, includes_git_dir)) = parsed_tar {
+                (
+                    "archive_file",
+                    raw_bytes,
+                    all_files,
+                    total_bytes,
+                    includes_git_dir,
+                )
+            } else {
+                // Plain single regular file: wrap it in a 1-entry tar.gz preserving its basename
+                // so the remote job receives `/workspace/<filename>` cleanly.
+                let parent_dir = canon
+                    .parent()
+                    .ok_or_else(|| "sync_archive_path has no parent directory".to_string())?;
+                let file_name = canon
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "sync_archive_path must have a valid UTF-8 filename".to_string())?
+                    .to_string();
+                let (gz_bytes, unpacked_bytes) =
+                    build_tar_gz_from_files(parent_dir, std::slice::from_ref(&file_name))?;
+                (
+                    "single_file",
+                    gz_bytes,
+                    vec![file_name],
+                    unpacked_bytes,
+                    false,
+                )
+            };
+
+        let payload_bytes = payload_bytes_vec.len() as u64;
         let (file_count, files, files_truncated) = truncate_manifest_files(all_files);
         let manifest = WorkspaceSyncManifest {
-            mode: "archive_file".into(),
+            mode: mode_str.into(),
             dry_run,
             source_path: Some(canon.to_string_lossy().into_owned()),
             git_branch: None,
@@ -3206,7 +3254,7 @@ pub(crate) async fn prepare_workspace_sync(
         let archive_b64 = if dry_run {
             None
         } else {
-            Some(BASE64_STD.encode(&raw_bytes))
+            Some(BASE64_STD.encode(&payload_bytes_vec))
         };
         return Ok(Some(PreparedWorkspaceSync {
             manifest,
@@ -6388,8 +6436,8 @@ fn resolve_container_vm_sizing(
             }
         }
         None => match policy.max_memory_mb {
-            Some(ceiling_mb) => 8u32.min((ceiling_mb / 1024).max(1) as u32),
-            None => 8,
+            Some(ceiling_mb) => 16u32.min((ceiling_mb / 1024).max(1) as u32),
+            None => 16,
         },
     };
     let disk_gb = match req.disk_gb {
@@ -8090,6 +8138,7 @@ mod tests {
         assert_eq!(compute_cpu_throttle_pause_ms(0.70, 0.25, 2.0), 100);
 
         // Default disk limit raised to 64 GiB so large builds / VM artifacts aren't capped at 10 GiB
+        assert_eq!(DEFAULT_JOB_MEMORY_MB, 16_384);
         assert_eq!(DEFAULT_JOB_DISK_MB, 65_536);
 
         // Profile validation prevents flag injection & traversal
@@ -8248,5 +8297,105 @@ mod tests {
             Some("secret-peer-tok"),
         )
         .expect("signed ContainerEngineSetup grant must verify");
+    }
+
+    #[tokio::test]
+    async fn sync_archive_path_supports_plain_single_file_and_16gb_default_memory() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt-single-file-sync-{}",
+            Uuid::now_v7().simple()
+        ));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let sample_file = ws.join("patch.rs");
+        let sample_body = b"pub fn ore_answer() -> u32 { 42 }\n";
+        std::fs::write(&sample_file, sample_body).unwrap();
+
+        let cfg = crate::state::AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("workspaces"),
+            db_path: tmp.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        let now = Utc::now();
+        let (proj, _) = state
+            .store
+            .create_project(metrodeck_protocol::Project {
+                id: "proj_ore_single_file".into(),
+                name: "ore-single-file".into(),
+                description: String::new(),
+                category: "work".into(),
+                status: metrodeck_protocol::ProjectStatus::Active,
+                workspace_seed: Some(ws.to_string_lossy().into_owned()),
+                default_host_id: None,
+                default_infra_id: None,
+                infra_bindings: vec![],
+                allowed_capabilities: vec![],
+                resources: vec![],
+                metadata: Default::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let req = ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "cat patch.rs".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::Auto,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: Some("patch.rs".into()),
+            priority: ComputeJobPriority::Low,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(60),
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            cache_volume: None,
+            env: Default::default(),
+            fetch_artifacts: Vec::new(),
+            wait: true,
+            requester_entity_id: None,
+            project_id: Some(proj.id.clone()),
+            workspace_patch: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        };
+
+        // 1. Default memory limit is 16 GiB (16_384 MiB), clamped only if host policy sets lower
+        let (_, eff_mem_default, _) =
+            validate_job_resource_limits(&req, &ComputeHostPolicy::default(), Some(16.0)).unwrap();
+        assert_eq!(eff_mem_default, 16_384);
+
+        let mut capped_policy = ComputeHostPolicy::default();
+        capped_policy.max_memory_mb = Some(8192);
+        let (_, eff_mem_capped, _) =
+            validate_job_resource_limits(&req, &capped_policy, Some(16.0)).unwrap();
+        assert_eq!(eff_mem_capped, 8192);
+
+        // 2. Plain single regular file in sync_archive_path auto-packs and unpacks cleanly
+        let prepared = prepare_workspace_sync(&state, &req, false)
+            .await
+            .expect("single-file sync_archive_path should succeed")
+            .expect("expected PreparedWorkspaceSync");
+        assert_eq!(prepared.manifest.mode, "single_file");
+        assert_eq!(prepared.manifest.file_count, 1);
+        assert_eq!(prepared.manifest.files, vec!["patch.rs".to_string()]);
+        assert_eq!(prepared.manifest.total_bytes, sample_body.len() as u64);
+
+        let unpack_dir = tmp.join("unpack");
+        std::fs::create_dir_all(&unpack_dir).unwrap();
+        let raw_gz = BASE64_STD
+            .decode(prepared.archive_b64.as_deref().unwrap())
+            .unwrap();
+        inspect_or_extract_tar_bytes(&raw_gz, Some(&unpack_dir), MAX_WORKSPACE_UNPACK_BYTES)
+            .unwrap();
+        assert_eq!(std::fs::read(unpack_dir.join("patch.rs")).unwrap(), sample_body);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

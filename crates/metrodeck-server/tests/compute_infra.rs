@@ -1028,8 +1028,8 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         "cache_volume must persist output between jobs: {:?}",
         job2.stdout_tail
     );
-    // Documented defaults applied when limits omitted (4 GiB RAM, 64 GiB disk)
-    assert_eq!(job2.effective_memory_mb, Some(4096));
+    // Documented defaults applied when limits omitted (16 GiB RAM, 64 GiB disk)
+    assert_eq!(job2.effective_memory_mb, Some(16384));
     assert_eq!(job2.effective_disk_mb, Some(65536));
 
     // 3. Another session on A is refused
