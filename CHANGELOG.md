@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.3.28] - 2026-12-28
+
+- **Client Cloud Notes Sync — Preserve `.deck.json` Presentations**: Added `.deck.json` support to `isSyncableNotesRelPath`, `normalizeNoteRelPath`, and `contextPathForSpec` in `clientNotesVault` (`mergeBundle.ts`) so agent-created and cross-device presentation decks are preserved across Google Drive / Client Cloud Notes pulls, edits, and pushes instead of being silently dropped or renamed to `.deck.json.md` (#316).
+
+## [v0.3.28] - 2026-12-28
+
+### Fixes
+
+- **cloud-sync**: allow .deck.json presentations in client cloud vault merge & path normalization (#316)
+
 ## [v0.3.27] - 2026-12-28
 
 - **Windows Container Engine Auto-Detection (Docker Desktop & WSL 2)**: On Windows Operator Fleet hosts, MetroDeck now automatically detects and uses whichever container engine is installed and running — probing native Windows Docker/Podman first and falling back seamlessly to Docker/Podman inside installed WSL 2 distros (`wsl-docker:<distro>` / `wsl-podman:<distro>`) with automatic Windows-to-WSL path translation (`/workspace`, `/cache`, `--env-file`) and full container hardening. `operator_fleet_container_engine(action='setup'|'start')` on Windows also finds and starts whichever engine is installed (#315).
