@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.3.26] - 2026-12-28
+
+- **MetroDeck-Managed Container Engine Lifecycle (`operator_fleet_container_engine`)**: Added operator-approved `container_engine_setup` (`compute.container_engine.manage.<infra_id>`) with cross-host signed `ComputeDelegatedGrant` verification, `operator_fleet_container_engine` MCP tool (`status`, `setup`, `start`, `stop`, `teardown`), and `/api/v1/compute/container-engine` + `/infra/v1/compute/container-engine` endpoints. Runs strictly allowlisted host commands (`brew install docker colima`, `colima start/stop/delete --profile metrodeck --cpu ... --memory ... --disk ...`) outside `sandbox-exec` and `RLIMIT_FSIZE`, and auto-discovers `~/.colima/metrodeck/docker.sock` (plus default Colima/OrbStack sockets and `/opt/homebrew/bin`).
+- **macOS Seatbelt + Homebrew Compatibility & Higher Default Disk Limit**: Exported `HOMEBREW_NO_SANDBOX=1` inside macOS Seatbelt `sandbox_dir` jobs so `brew` no longer crashes on nested `sandbox-exec: sandbox_apply: Operation not permitted` while MetroDeck's outer Seatbelt profile still blocks sensitive owner folders (`~/Desktop`, `~/Documents`, `~/Downloads`, `~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains, etc.). Raised default `max_disk_mb` from 10 GiB to 64 GiB (configurable up to 1 TiB).
+- **Enforced CPU, Memory & Disk Limits on `sandbox_dir` (macOS & Linux)**: Added a Unix process-group resource watchdog enforcing hard RSS memory limits (`memory_limit_exceeded`), active `SIGSTOP`/`SIGCONT` CPU quota throttling against `max_cpus`, and `sandbox_dir` total directory size enforcement (`disk_limit_exceeded`) alongside `RLIMIT_FSIZE` and `nice`, reported transparently as `process_group_watchdog_and_rlimit`.
+
 ## [v0.3.25] - 2026-12-28
 
 - **Default Agent Driving & `WaitingOnSubagents` Responsiveness**: Sessions waiting on background subagents or tasks (both tmux and ACP) now answer incoming user and inter-agent messages immediately without cancelling running background work, with fixed `pane_looks_busy` detection for background-subagent lines, ACP turn-end tail-draining, and automatic `queue_supervisor` draining and stale-`Working` recovery.
