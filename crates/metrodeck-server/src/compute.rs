@@ -30,10 +30,11 @@ use metrodeck_protocol::{
     ComputeAccessTier, ComputeCapabilities, ComputeCatalogEntry, ComputeCatalogResponse,
     ComputeDelegatedGrant, ComputeExecRequest, ComputeHostPolicy, ComputeIsolationDetails,
     ComputeIsolationMode, ComputeJobPriority, ComputeJobRecord, ComputeJobStatus,
-    ComputeLimitsEnforcement, ComputeTelemetry, ComputeWorkspaceSyncMode, HealthState,
-    HostComputeMode, InfraAuthMode, KillSwitchRequest, KillSwitchResponse, ManagedInfraMode,
-    ManagedInfraSpec, OwnerActivityRequest, PermissionRule, PolicyDecision, PolicyEffect,
-    TelemetryHistoryPoint, UpdateComputePolicyRequest, WorkspaceSyncManifest,
+    ComputeLimitsEnforcement, ComputeTelemetry, ComputeWorkspaceSyncMode, ContainerEngineAction,
+    ContainerEngineRequest, ContainerEngineResponse, HealthState, HostComputeMode, InfraAuthMode,
+    KillSwitchRequest, KillSwitchResponse, ManagedInfraMode, ManagedInfraSpec,
+    OwnerActivityRequest, PermissionRule, PolicyDecision, PolicyEffect, TelemetryHistoryPoint,
+    UpdateComputePolicyRequest, WorkspaceSyncManifest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -66,7 +67,7 @@ const MAX_WORKSPACE_UNPACK_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SYNC_MANIFEST_FILES: usize = 200;
 const DEFAULT_BUILD_CONTAINER_IMAGE: &str = "ubuntu:24.04";
 const DEFAULT_JOB_MEMORY_MB: u64 = 4096;
-const DEFAULT_JOB_DISK_MB: u64 = 10_240;
+const DEFAULT_JOB_DISK_MB: u64 = 65_536;
 const MAX_DELEGATED_GRANT_TTL_SECS: i64 = 7 * 86_400;
 const DELEGATED_GRANT_HMAC_DOMAIN: &str = "metrodeck-compute-delegated-grant-v1:";
 const COMPUTE_REVOKED_GRANTS_SETTING_KEY: &str = "compute_revoked_delegated_grants";
@@ -500,6 +501,13 @@ impl ComputeManager {
         caps
     }
 
+    /// Clear cached local capabilities so the next probe immediately observes newly started
+    /// or stopped container engines (e.g. after `operator_fleet_container_engine`).
+    pub fn invalidate_local_capabilities_cache(&self) {
+        let mut guard = self.local_caps_cache.lock().unwrap();
+        *guard = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_local_caps_cache_for_test(&self, caps: ComputeCapabilities) {
         let mut guard = self.local_caps_cache.lock().unwrap();
@@ -850,8 +858,15 @@ fn delegated_grant_matches_local_host(
     let target_host = grant.target_host.trim();
     let cap_lower = grant.capability.trim().to_ascii_lowercase();
 
-    let expected_cap_target = format!("compute.exec.isolated.{}", target_id.to_ascii_lowercase());
-    if cap_lower != expected_cap_target && cap_lower != "compute.exec.isolated.local-pc" {
+    let expected_cap_target = grant
+        .access_tier
+        .capability_for(Some(target_id))
+        .to_ascii_lowercase();
+    let expected_cap_local = grant
+        .access_tier
+        .capability_for(Some("local-pc"))
+        .to_ascii_lowercase();
+    if cap_lower != expected_cap_target && cap_lower != expected_cap_local {
         return Err(format!(
             "delegated grant capability '{}' does not match target host '{}'",
             grant.capability, target_id
@@ -911,13 +926,16 @@ pub fn verify_delegated_compute_grant(
 ) -> Result<(), (StatusCode, String)> {
     let host_label = local_host_display_name(state);
 
-    if requested_tier != ComputeAccessTier::IsolatedBuild
-        || grant.access_tier != ComputeAccessTier::IsolatedBuild
-    {
+    let allowed_delegated_tier = matches!(
+        requested_tier,
+        ComputeAccessTier::IsolatedBuild | ComputeAccessTier::ContainerEngineSetup
+    );
+    if !allowed_delegated_tier || grant.access_tier != requested_tier {
         return Err((
             StatusCode::FORBIDDEN,
             format!(
-                "permission_required on host '{host_label}': delegated grant only authorizes 'isolated_build', not '{}'",
+                "permission_required on host '{host_label}': delegated grant authorizes '{}', not '{}'",
+                grant.access_tier.as_str(),
                 requested_tier.as_str()
             ),
         ));
@@ -1042,7 +1060,10 @@ pub fn verify_delegated_compute_grant(
 /// deleted on the coordinating daemon so target hosts immediately reject any replayed proof.
 pub async fn notify_remote_delegated_grant_revoked(state: &AppState, rule: &PermissionRule) {
     let cap_lower = rule.capability.trim().to_ascii_lowercase();
-    let Some(target_infra_id) = cap_lower.strip_prefix("compute.exec.isolated.") else {
+    let Some(target_infra_id) = cap_lower
+        .strip_prefix("compute.exec.isolated.")
+        .or_else(|| cap_lower.strip_prefix("compute.container_engine.manage."))
+    else {
         return;
     };
     if target_infra_id.is_empty() || target_infra_id == "*" || target_infra_id == "local-pc" {
@@ -1181,6 +1202,7 @@ pub fn revoke_compute_grants_for_infra(state: &AppState, infra_id: &str) -> usiz
     };
     let isolated_cap = ComputeAccessTier::IsolatedBuild.capability_for(Some(infra_id));
     let sandbox_dir_cap = format!("compute.exec.sandbox_dir.{infra_id}");
+    let container_mgr_cap = ComputeAccessTier::ContainerEngineSetup.capability_for(Some(infra_id));
     let ssh_cap = ComputeAccessTier::DirectSsh.capability_for(Some(infra_id));
     let catalog_cap = ComputeAccessTier::Catalog.capability_for(Some(infra_id));
     let mut revoked = 0;
@@ -1191,9 +1213,11 @@ pub fn revoke_compute_grants_for_infra(state: &AppState, infra_id: &str) -> usiz
         let cap = rule.capability.trim().to_ascii_lowercase();
         if cap == isolated_cap.to_ascii_lowercase()
             || cap == sandbox_dir_cap.to_ascii_lowercase()
+            || cap == container_mgr_cap.to_ascii_lowercase()
             || cap == ssh_cap.to_ascii_lowercase()
             || cap == catalog_cap.to_ascii_lowercase()
             || cap == "compute.exec.isolated.*"
+            || cap == "compute.container_engine.manage.*"
             || cap == "compute.ssh.direct.*"
             || cap == "compute.exec.*"
             || cap == "compute.ssh.*"
@@ -1212,35 +1236,70 @@ pub fn revoke_compute_grants_for_infra(state: &AppState, infra_id: &str) -> usiz
 // Local Capability Detection
 // =============================================================================
 
-fn which_exists(bin: &str) -> bool {
+/// Resolve a host binary from `PATH` plus standard macOS/Linux user-toolchain locations
+/// (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.docker/bin`, `~/.rd/bin`, `~/.orbstack/bin`,
+/// `~/.local/bin`) so LaunchAgent/systemd daemons with minimal `PATH` still find `brew`,
+/// `colima`, `docker`, and `podman`.
+pub(crate) fn resolve_host_binary(bin: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(bin);
-            if candidate.is_file() {
-                return true;
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    #[cfg(unix)]
+    {
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let p = PathBuf::from(extra);
+            if !dirs.contains(&p) {
+                dirs.push(p);
             }
-            #[cfg(windows)]
-            {
-                for ext in [".exe", ".cmd", ".bat"] {
-                    let candidate_win = dir.join(format!("{bin}{ext}"));
-                    if candidate_win.is_file() {
-                        return true;
-                    }
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for rel in [".docker/bin", ".rd/bin", ".orbstack/bin", ".local/bin"] {
+                let p = home.join(rel);
+                if !dirs.contains(&p) {
+                    dirs.push(p);
                 }
             }
         }
     }
-    false
+    for dir in dirs {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            for ext in [".exe", ".cmd", ".bat"] {
+                let candidate_win = dir.join(format!("{bin}{ext}"));
+                if candidate_win.is_file() {
+                    return Some(candidate_win);
+                }
+            }
+        }
+    }
+    None
 }
 
-/// Run a short probe command with a strict wall-clock timeout so wedged sockets or hung
-/// container daemons never stall capability detection or job dispatch.
-fn run_short_probe_command(program: &str, args: &[&str], timeout: Duration) -> bool {
+fn which_exists(bin: &str) -> bool {
+    resolve_host_binary(bin).is_some()
+}
+
+/// Run a short probe command with a strict wall-clock timeout and optional extra env vars so
+/// wedged sockets or hung container daemons never stall capability detection or job dispatch.
+fn run_short_probe_command_env(
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> bool {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
@@ -1265,33 +1324,84 @@ fn run_short_probe_command(program: &str, args: &[&str], timeout: Duration) -> b
     }
 }
 
+fn run_short_probe_command(program: &str, args: &[&str], timeout: Duration) -> bool {
+    let Some(bin) = resolve_host_binary(program) else {
+        return false;
+    };
+    run_short_probe_command_env(&bin, args, &[], timeout)
+}
+
+/// Candidate Unix socket URIs for MetroDeck-managed Colima or macOS Docker runtimes when the
+/// user's default `DOCKER_HOST` is unset or inactive.
+fn candidate_managed_docker_sockets() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        let mut out = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for rel in [
+                ".colima/metrodeck/docker.sock",
+                ".colima/default/docker.sock",
+                ".orbstack/run/docker.sock",
+                ".rd/docker.sock",
+            ] {
+                let p = home.join(rel);
+                if p.exists() {
+                    out.push(format!("unix://{}", p.to_string_lossy()));
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
+    }
+}
+
 /// Probe whether a container engine (`docker` or `podman`) is actually reachable/running,
 /// distinguishing between "CLI installed on PATH" vs "engine daemon answering info".
-fn probe_container_engine() -> (bool, Option<String>, Option<String>) {
-    let has_docker_cli = which_exists("docker");
-    let has_podman_cli = which_exists("podman");
+/// Also discovers MetroDeck's dedicated Colima socket (`~/.colima/metrodeck/docker.sock`)
+/// when default `docker info` has no active context.
+fn probe_container_engine() -> (bool, Option<String>, Option<String>, Option<String>) {
+    let docker_bin = resolve_host_binary("docker");
+    let podman_bin = resolve_host_binary("podman");
+    let has_docker_cli = docker_bin.is_some();
+    let has_podman_cli = podman_bin.is_some();
     let cli_installed = has_docker_cli || has_podman_cli;
     if !cli_installed {
-        return (false, None, None);
+        return (false, None, None, None);
     }
     let probe_timeout = Duration::from_millis(2500);
-    if has_docker_cli
-        && run_short_probe_command(
-            "docker",
+    if let Some(ref bin) = docker_bin {
+        if run_short_probe_command_env(
+            bin,
             &["info", "--format", "{{.ServerVersion}}"],
+            &[],
             probe_timeout,
-        )
-    {
-        return (true, Some("docker".into()), None);
+        ) {
+            return (true, Some("docker".into()), None, None);
+        }
+        // Check MetroDeck-managed Colima / OrbStack / Rancher Desktop sockets before concluding stopped.
+        for sock_uri in candidate_managed_docker_sockets() {
+            if run_short_probe_command_env(
+                bin,
+                &["info", "--format", "{{.ServerVersion}}"],
+                &[("DOCKER_HOST", sock_uri.as_str())],
+                probe_timeout,
+            ) {
+                return (true, Some("docker".into()), Some(sock_uri), None);
+            }
+        }
     }
-    if has_podman_cli
-        && run_short_probe_command(
-            "podman",
+    if let Some(ref bin) = podman_bin {
+        if run_short_probe_command_env(
+            bin,
             &["info", "--format", "{{.Version.Version}}"],
+            &[],
             probe_timeout,
-        )
-    {
-        return (true, Some("podman".into()), None);
+        ) {
+            return (true, Some("podman".into()), None, None);
+        }
     }
     let cli_names = match (has_docker_cli, has_podman_cli) {
         (true, true) => "docker/podman",
@@ -1300,9 +1410,9 @@ fn probe_container_engine() -> (bool, Option<String>, Option<String>) {
         (false, false) => "",
     };
     let note = format!(
-        "{cli_names} CLI is installed, but no container engine is running (start Docker Desktop, colima, or podman machine to enable container isolation; sandbox_dir remains available until then)"
+        "{cli_names} CLI is installed, but no container engine is running (call operator_fleet_container_engine(action='setup') or start Docker Desktop/Colima/Podman to enable container isolation; sandbox_dir with process-group CPU/RAM/disk limits remains available until then)"
     );
-    (true, None, Some(note))
+    (true, None, None, Some(note))
 }
 
 fn detect_local_capabilities_fresh() -> ComputeCapabilities {
@@ -1359,7 +1469,7 @@ fn detect_local_capabilities_fresh() -> ComputeCapabilities {
         }
     }
 
-    let (container_cli_installed, container_runtime, container_engine_note) =
+    let (container_cli_installed, container_runtime, container_docker_host, container_engine_note) =
         probe_container_engine();
     let container_engine_running = container_runtime.is_some();
     let docker_available = container_engine_running;
@@ -1417,6 +1527,7 @@ fn detect_local_capabilities_fresh() -> ComputeCapabilities {
         container_cli_installed,
         container_engine_running,
         container_runtime,
+        container_docker_host,
         container_engine_note,
         bwrap_available,
         seatbelt_available,
@@ -1509,16 +1620,15 @@ pub(crate) fn describe_isolation_details(
                     run_as,
                     enforces: vec![
                         "ephemeral 0700 workspace directory (removed on exit)".into(),
-                        "macOS Seatbelt (sandbox-exec) denying reads/writes to ~/Desktop, ~/Documents, ~/Downloads, ~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.config/gh, ~/Library/Keychains, ~/Library/Cookies".into(),
+                        "macOS Seatbelt (sandbox-exec) denying reads/writes to ~/Desktop, ~/Documents, ~/Downloads, ~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.config/gh, ~/Library/Keychains, ~/Library/Cookies (with HOMEBREW_NO_SANDBOX=1 to avoid nested sandbox_apply failures)".into(),
                         "scrubbed environment variables (host secrets/tokens stripped)".into(),
-                        "RLIMIT_FSIZE file-size cap and nice priority scheduling".into(),
+                        "process-group RSS memory watchdog, SIGSTOP/SIGCONT CPU quota throttling, RLIMIT_FSIZE + directory disk quota, and nice priority scheduling".into(),
                         "wall-clock timeout and process-group kill switch".into(),
                     ],
                     does_not_isolate: vec![
                         "runs under daemon OS UID (not a separate container/VM user)".into(),
                         "network egress is not blocked".into(),
-                        "hard RAM/CPU cgroup limits are not enforced by macOS sandbox_dir (start Docker/Colima for strict --memory/--cpus enforcement)".into(),
-                        "other readable system/non-sensitive host paths remain accessible".into(),
+                        "other readable system/non-sensitive host paths remain accessible (use operator_fleet_container_engine(action='setup') to provision a dedicated Colima/Docker VM for full container isolation)".into(),
                     ],
                 }
             } else if used_bwrap {
@@ -1529,13 +1639,12 @@ pub(crate) fn describe_isolation_details(
                         "ephemeral 0700 workspace directory (removed on exit)".into(),
                         "Linux bubblewrap (bwrap) mount namespace hiding host $HOME behind empty tmpfs with read-only system dirs".into(),
                         "scrubbed environment variables (host secrets/tokens stripped)".into(),
-                        "RLIMIT_FSIZE file-size cap and nice priority scheduling".into(),
+                        "process-group RSS memory watchdog, SIGSTOP/SIGCONT CPU quota throttling, RLIMIT_FSIZE + directory disk quota, and nice priority scheduling".into(),
                         "wall-clock timeout and process-group kill switch".into(),
                     ],
                     does_not_isolate: vec![
                         "runs under daemon OS UID in user/mount namespace".into(),
                         "network egress is not blocked".into(),
-                        "hard RAM/CPU cgroup limits are not enforced by sandbox_dir (enable Docker/Podman for strict --memory/--cpus enforcement)".into(),
                     ],
                 }
             } else {
@@ -1545,14 +1654,13 @@ pub(crate) fn describe_isolation_details(
                     enforces: vec![
                         "ephemeral 0700 workspace directory (removed on exit)".into(),
                         "scrubbed environment variables (host secrets/tokens stripped)".into(),
-                        "OS scheduling priority (nice / Windows priority class) and Unix RLIMIT_FSIZE".into(),
+                        "OS scheduling priority (nice / Windows priority class), Unix process-group CPU/memory/disk watchdogs, and Unix RLIMIT_FSIZE".into(),
                         "wall-clock timeout and process-group/tree kill switch".into(),
                     ],
                     does_not_isolate: vec![
                         "runs as the daemon's OS user account".into(),
-                        "host filesystem reads outside workspace are not blocked (enable Docker/Colima/Podman for full filesystem & network isolation)".into(),
+                        "host filesystem reads outside workspace are not blocked (use operator_fleet_container_engine(action='setup') or Docker/Podman for full filesystem & network isolation)".into(),
                         "network egress is not blocked".into(),
-                        "hard RAM/CPU cgroup limits are not enforced by sandbox_dir (advisory thread-count env hints only)".into(),
                     ],
                 }
             }
@@ -1600,18 +1708,19 @@ pub(crate) fn describe_limits_enforcement(
             #[cfg(unix)]
             {
                 ComputeLimitsEnforcement {
-                    enforced_by: "rlimit_and_nice".into(),
-                    cpu: "advisory_only".into(),
-                    memory: "advisory_only".into(),
-                    disk: "best_effort".into(),
+                    enforced_by: "process_group_watchdog_and_rlimit".into(),
+                    cpu: "enforced".into(),
+                    memory: "enforced".into(),
+                    disk: "enforced".into(),
                     priority: if priority == ComputeJobPriority::Low {
                         "enforced".into()
                     } else {
                         "default".into()
                     },
                     notes: vec![
-                        "sandbox_dir sets cooperative thread limits (CARGO_BUILD_JOBS, RAYON_NUM_THREADS, CMAKE_BUILD_PARALLEL_LEVEL, OMP_NUM_THREADS) and RLIMIT_FSIZE, plus nice -n 10 for priority='low'.".into(),
-                        "Hard RAM and CPU cgroup enforcement is NOT active in sandbox_dir; start a container engine (Docker/Colima/Podman) for strict --memory and --cpus enforcement.".into(),
+                        "Memory is enforced via a 250ms process-group RSS watchdog that terminates the job process group if total RSS exceeds max_memory_mb.".into(),
+                        "CPU is enforced via process-group SIGSTOP/SIGCONT duty-cycle throttling against max_cpus, paired with cooperative CARGO_BUILD_JOBS/RAYON_NUM_THREADS/CMAKE_BUILD_PARALLEL_LEVEL/OMP_NUM_THREADS hints.".into(),
+                        "Disk is enforced via RLIMIT_FSIZE per-file caps plus a sandbox_dir total-size watchdog against max_disk_mb (default 64 GiB).".into(),
                     ],
                 }
             }
@@ -3480,6 +3589,12 @@ fn kill_process_group(pid: Option<u32>) {
                 return;
             }
         }
+        // Always resume any SIGSTOP-throttled processes right before SIGKILL so no child lingers stopped.
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "CONT", "--", &format!("-{p}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         let _ = std::process::Command::new("kill")
             .args(["-s", "KILL", "--", &format!("-{p}")])
             .stdout(Stdio::null())
@@ -3521,6 +3636,162 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> 
     String::from_utf8_lossy(&buf).to_string()
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SandboxResourceLimits {
+    pub max_cpus: f64,
+    pub max_memory_mb: u64,
+    pub max_disk_mb: u64,
+    pub sandbox_dir: PathBuf,
+}
+
+/// Parse `ps` cumulative CPU time strings (`SS`, `MM:SS`, `MM:SS.cc`, `HH:MM:SS`, `D-HH:MM:SS`)
+/// into total CPU seconds.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn parse_ps_cputime_secs(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.trim().parse::<f64>().ok()?, r),
+        None => (0.0, s),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let secs = match parts.len() {
+        1 => parts[0].parse::<f64>().ok()?,
+        2 => parts[0].parse::<f64>().ok()? * 60.0 + parts[1].parse::<f64>().ok()?,
+        3 => {
+            parts[0].parse::<f64>().ok()? * 3600.0
+                + parts[1].parse::<f64>().ok()? * 60.0
+                + parts[2].parse::<f64>().ok()?
+        }
+        _ => return None,
+    };
+    Some(days * 86_400.0 + secs)
+}
+
+/// Compute how many milliseconds to `SIGSTOP` a Unix process group to hold its average CPU rate
+/// within `max_cpus` after burning `delta_cpu_secs` during `delta_wall_secs`.
+pub(crate) fn compute_cpu_throttle_pause_ms(
+    delta_cpu_secs: f64,
+    delta_wall_secs: f64,
+    max_cpus: f64,
+) -> u64 {
+    if !max_cpus.is_finite()
+        || max_cpus <= 0.0
+        || !delta_cpu_secs.is_finite()
+        || !delta_wall_secs.is_finite()
+        || delta_wall_secs <= 0.0
+    {
+        return 0;
+    }
+    let budget = max_cpus * delta_wall_secs * 1.05;
+    if delta_cpu_secs <= budget {
+        return 0;
+    }
+    let needed_total_wall = delta_cpu_secs / max_cpus;
+    let pause_secs = (needed_total_wall - delta_wall_secs).clamp(0.05, 0.45);
+    (pause_secs * 1000.0).round() as u64
+}
+
+/// Sample total resident memory (bytes) and cumulative CPU seconds for every process belonging
+/// to Unix process group `pgid`. Uses `/proc` directly on Linux and `ps -o rss=,time= -g <pgid>`
+/// on macOS/BSD.
+#[cfg(unix)]
+fn sample_process_group_usage(pgid: u32) -> Option<(u64, f64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        let mut total_rss_bytes: u64 = 0;
+        let mut total_cpu_secs: f64 = 0.0;
+        let mut found = false;
+        let entries = std::fs::read_dir("/proc").ok()?;
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(pid_str) = fname.to_str() else {
+                continue;
+            };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let stat_path = entry.path().join("stat");
+            let Ok(raw) = std::fs::read_to_string(&stat_path) else {
+                continue;
+            };
+            let Some(rparen) = raw.rfind(')') else {
+                continue;
+            };
+            let fields: Vec<&str> = raw[rparen + 1..].split_whitespace().collect();
+            // After `)`: 0=state, 1=ppid, 2=pgrp, ..., 11=utime, 12=stime, ..., 21=rss (pages)
+            let pgrp = fields.get(2).and_then(|v| v.parse::<u32>().ok());
+            if pgrp != Some(pgid) {
+                continue;
+            }
+            found = true;
+            let utime = fields
+                .get(11)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let stime = fields
+                .get(12)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let rss_pages = fields
+                .get(21)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            total_cpu_secs += (utime + stime) as f64 / clk_tck;
+            total_rss_bytes = total_rss_bytes.saturating_add(rss_pages.saturating_mul(page_size));
+        }
+        if found {
+            return Some((total_rss_bytes, total_cpu_secs));
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=,time=", "-g", &pgid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut total_rss_bytes: u64 = 0;
+        let mut total_cpu_secs: f64 = 0.0;
+        let mut found = false;
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(rss_kb) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            let cpu_secs = parts.next().and_then(parse_ps_cputime_secs).unwrap_or(0.0);
+            found = true;
+            total_rss_bytes = total_rss_bytes.saturating_add(rss_kb.saturating_mul(1024));
+            total_cpu_secs += cpu_secs;
+        }
+        if found {
+            Some((total_rss_bytes, total_cpu_secs))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, sig: i32) {
+    if pgid <= 1 || pgid == std::process::id() {
+        return;
+    }
+    unsafe {
+        let _ = libc::kill(-(pgid as libc::pid_t), sig);
+    }
+}
+
 #[derive(Debug)]
 struct ExecOutcome {
     status: ComputeJobStatus,
@@ -3536,6 +3807,7 @@ async fn spawn_and_watch_command(
     timeout: Duration,
     mut cancel_rx: watch::Receiver<Option<(ComputeJobStatus, String)>>,
     stdin_payload: Option<Vec<u8>>,
+    sandbox_limits: Option<SandboxResourceLimits>,
 ) -> ExecOutcome {
     #[cfg(unix)]
     {
@@ -3605,6 +3877,75 @@ async fn spawn_and_watch_command(
         };
     }
 
+    // Optional Unix process-group resource watchdog (hard RSS memory enforcement, SIGSTOP/SIGCONT
+    // CPU quota throttling, and sandbox_dir disk quota enforcement for `sandbox_dir` jobs).
+    let (limit_tx, mut limit_rx) = tokio::sync::oneshot::channel::<(String, String)>();
+    #[cfg(unix)]
+    let watchdog_handle = if let (Some(pgid), Some(lim)) = (pid, sandbox_limits) {
+        Some(tokio::spawn(async move {
+            let mem_limit_bytes = lim.max_memory_mb.saturating_mul(1024 * 1024);
+            let disk_limit_bytes = lim.max_disk_mb.saturating_mul(1024 * 1024);
+            let mut last_cpu: Option<f64> = None;
+            let mut last_wall = tokio::time::Instant::now();
+            let mut tick_count: u64 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                tick_count = tick_count.saturating_add(1);
+                let Some((rss_bytes, cpu_secs)) = sample_process_group_usage(pgid) else {
+                    break;
+                };
+                if mem_limit_bytes > 0 && rss_bytes > mem_limit_bytes {
+                    let rss_mb = rss_bytes / (1024 * 1024);
+                    let _ = limit_tx.send((
+                        "memory_limit_exceeded".to_string(),
+                        format!(
+                            "compute job exceeded max_memory_mb ({} MiB; observed {} MiB RSS)",
+                            lim.max_memory_mb, rss_mb
+                        ),
+                    ));
+                    return;
+                }
+                if tick_count % 8 == 0 && disk_limit_bytes > 0 {
+                    let dir_bytes = compute_dir_size_bytes(&lim.sandbox_dir);
+                    if dir_bytes > disk_limit_bytes {
+                        let used_mb = dir_bytes / (1024 * 1024);
+                        let _ = limit_tx.send((
+                            "disk_limit_exceeded".to_string(),
+                            format!(
+                                "compute job exceeded max_disk_mb ({} MiB; sandbox_dir used {} MiB)",
+                                lim.max_disk_mb, used_mb
+                            ),
+                        ));
+                        return;
+                    }
+                }
+                let now_wall = tokio::time::Instant::now();
+                let delta_wall = now_wall.duration_since(last_wall).as_secs_f64();
+                if let Some(prev_cpu) = last_cpu {
+                    let delta_cpu = (cpu_secs - prev_cpu).max(0.0);
+                    let pause_ms =
+                        compute_cpu_throttle_pause_ms(delta_cpu, delta_wall, lim.max_cpus);
+                    if pause_ms > 0 {
+                        signal_process_group(pgid, libc::SIGSTOP);
+                        tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                        signal_process_group(pgid, libc::SIGCONT);
+                    }
+                }
+                last_cpu = Some(cpu_secs);
+                last_wall = tokio::time::Instant::now();
+            }
+        }))
+    } else {
+        drop(limit_tx);
+        None
+    };
+    #[cfg(not(unix))]
+    let watchdog_handle: Option<tokio::task::JoinHandle<()>> = {
+        let _ = sandbox_limits;
+        drop(limit_tx);
+        None
+    };
+
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
 
@@ -3621,6 +3962,12 @@ async fn spawn_and_watch_command(
                 }
                 Err(e) => (ComputeJobStatus::Failed, None, None, Some(format!("wait failed: {e}"))),
             }
+        }
+        Ok((reason, detail)) = &mut limit_rx => {
+            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            (ComputeJobStatus::Failed, None, Some(reason), Some(detail))
         }
         _ = &mut sleep => {
             kill_process_group(pid);
@@ -3643,6 +3990,15 @@ async fn spawn_and_watch_command(
             (st, None, Some(reason), None)
         }
     };
+
+    if let Some(h) = watchdog_handle {
+        h.abort();
+    }
+    #[cfg(unix)]
+    if let Some(pgid) = pid {
+        // Guarantee no stopped descendant lingers if the watchdog was aborted mid-throttle.
+        signal_process_group(pgid, libc::SIGCONT);
+    }
 
     let stdout = match stdout_task {
         Some(t) => t.await.unwrap_or_default(),
@@ -3795,10 +4151,10 @@ async fn start_compute_job_inner(
 
     // 3. Host Policy Tier & Concurrency Check
     match req.access_tier {
-        ComputeAccessTier::Catalog => {
+        ComputeAccessTier::Catalog | ComputeAccessTier::ContainerEngineSetup => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "access_tier for compute execution must be 'isolated_build' or 'direct_ssh'".into(),
+                "access_tier for compute execution must be 'isolated_build' or 'direct_ssh' (use operator_fleet_container_engine for container_engine_setup)".into(),
             ));
         }
         ComputeAccessTier::IsolatedBuild => {
@@ -3988,7 +4344,7 @@ async fn start_compute_job_inner(
                 ComputeIsolationMode::Container
             }
         },
-        ComputeAccessTier::Catalog => unreachable!(),
+        ComputeAccessTier::Catalog | ComputeAccessTier::ContainerEngineSetup => unreachable!(),
     };
 
     // Prepare workspace sync payload & transparent manifest upfront (when not already forwarded inline)
@@ -4674,6 +5030,8 @@ async fn run_local_compute_job(
                 .container_runtime
                 .as_deref()
                 .unwrap_or_else(|| if which_exists("docker") { "docker" } else { "podman" });
+            let runtime_bin = resolve_host_binary(runtime)
+                .unwrap_or_else(|| PathBuf::from(runtime));
             // Security (SRV-R4-M1 & SRV-R6-L2): Pass env vars via an ephemeral 0600 `--env-file`
             // inside the daemon-owned 0700 compute root (outside `sandbox_dir` and never in shared `/tmp`).
             let env_parent = compute_root.join("env");
@@ -4688,7 +5046,10 @@ async fn run_local_compute_job(
                 ComputeJobPriority::Normal => "1024",
                 ComputeJobPriority::High => "2048",
             };
-            let mut cmd = Command::new(runtime);
+            let mut cmd = Command::new(&runtime_bin);
+            if let Some(ref docker_host) = local_caps.container_docker_host {
+                cmd.env("DOCKER_HOST", docker_host);
+            }
             cmd.args([
                 "run",
                 "--rm",
@@ -4769,7 +5130,7 @@ async fn run_local_compute_job(
                 }
             }
             cmd.arg(image).args(["sh", "-lc", &req.command]);
-            spawn_and_watch_command(cmd, timeout, cancel_rx, None).await
+            spawn_and_watch_command(cmd, timeout, cancel_rx, None, None).await
         }
         ComputeIsolationMode::SandboxDir => {
             let os_sbx_allowed = !os_sandbox_disabled_by_env();
@@ -4878,8 +5239,31 @@ async fn run_local_compute_job(
 
             cmd.current_dir(&sandbox_dir);
             cmd.env_clear();
-            if let Ok(path) = std::env::var("PATH") {
-                cmd.env("PATH", path);
+            {
+                #[allow(unused_mut)]
+                let mut path_str = std::env::var("PATH").unwrap_or_default();
+                #[cfg(target_os = "macos")]
+                {
+                    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                        if Path::new(extra).is_dir()
+                            && !path_str.split(':').any(|seg| seg == extra)
+                        {
+                            if !path_str.is_empty() {
+                                path_str.push(':');
+                            }
+                            path_str.push_str(extra);
+                        }
+                    }
+                }
+                if !path_str.is_empty() {
+                    cmd.env("PATH", path_str);
+                }
+            }
+            if used_seatbelt && !safe_env.contains_key("HOMEBREW_NO_SANDBOX") {
+                // macOS Seatbelt does not allow nested `sandbox_apply()` calls; Homebrew honors
+                // `HOMEBREW_NO_SANDBOX=1` to skip its inner sandbox while MetroDeck's outer
+                // Seatbelt profile continues to block sensitive owner directories.
+                cmd.env("HOMEBREW_NO_SANDBOX", "1");
             }
             #[cfg(windows)]
             {
@@ -4956,7 +5340,19 @@ async fn run_local_compute_job(
                 }
             }
 
-            let out = spawn_and_watch_command(cmd, timeout, cancel_rx, None).await;
+            let out = spawn_and_watch_command(
+                cmd,
+                timeout,
+                cancel_rx,
+                None,
+                Some(SandboxResourceLimits {
+                    max_cpus: effective_cpus,
+                    max_memory_mb: effective_memory_mb,
+                    max_disk_mb: effective_disk_mb,
+                    sandbox_dir: sandbox_dir.clone(),
+                }),
+            )
+            .await;
             drop(seatbelt_profile_guard);
             out
         }
@@ -5422,7 +5818,7 @@ async fn run_remote_compute_job(
                 )
             }
         }
-        ComputeAccessTier::Catalog => unreachable!(),
+        ComputeAccessTier::Catalog | ComputeAccessTier::ContainerEngineSetup => unreachable!(),
     };
 
     let mut ssh = Command::new("ssh");
@@ -5445,7 +5841,7 @@ async fn run_remote_compute_job(
     }
     ssh.arg("--").arg(&ssh_target).arg(&remote_script);
 
-    let outcome = spawn_and_watch_command(ssh, timeout, cancel_rx, None).await;
+    let outcome = spawn_and_watch_command(ssh, timeout, cancel_rx, None, None).await;
     let _ = validated_artifacts; // Remote SSH ephemeral cleanup already ran via EXIT trap
     drop(key_guard);
     (outcome, Vec::new())
@@ -5935,6 +6331,783 @@ pub async fn infra_v1_compute_kill_switch(
                 Json(json!({ "ok": false, "error": e })),
             )
         })
+}
+
+// =============================================================================
+// MetroDeck-Managed Container Engine Lifecycle (macOS Colima/Docker & Podman)
+// =============================================================================
+
+fn validate_container_profile(raw: Option<&str>) -> Result<String, String> {
+    let profile = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("metrodeck")
+        .to_ascii_lowercase();
+    if profile.len() > 32
+        || !profile
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !profile
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(
+            "profile must be 1..=32 lowercase chars [a-z0-9_-] starting with an alphanumeric"
+                .into(),
+        );
+    }
+    Ok(profile)
+}
+
+fn resolve_container_vm_sizing(
+    req: &ContainerEngineRequest,
+    policy: &ComputeHostPolicy,
+    host_cores: u32,
+) -> Result<(u32, u32, u32), String> {
+    let core_ceiling = (((host_cores.max(1) as f64) * (policy.max_cpu_pct as f64)) / 100.0)
+        .floor()
+        .max(1.0) as u32;
+    let cpus = match req.cpus {
+        Some(c) => {
+            if !(1..=64).contains(&c) {
+                return Err("cpus must be between 1 and 64".into());
+            }
+            c.min(core_ceiling.max(1))
+        }
+        None => ((host_cores / 2).clamp(2, 8)).min(core_ceiling.max(1)),
+    };
+    let memory_gb = match req.memory_gb {
+        Some(m) => {
+            if !(1..=256).contains(&m) {
+                return Err("memory_gb must be between 1 and 256 GiB".into());
+            }
+            match policy.max_memory_mb {
+                Some(ceiling_mb) => m.min((ceiling_mb / 1024).max(1) as u32),
+                None => m,
+            }
+        }
+        None => match policy.max_memory_mb {
+            Some(ceiling_mb) => 8u32.min((ceiling_mb / 1024).max(1) as u32),
+            None => 8,
+        },
+    };
+    let disk_gb = match req.disk_gb {
+        Some(d) => {
+            if !(10..=512).contains(&d) {
+                return Err("disk_gb must be between 10 and 512 GiB".into());
+            }
+            d
+        }
+        None => 60,
+    };
+    Ok((cpus, memory_gb, disk_gb))
+}
+
+async fn run_allowlisted_host_command(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, String), String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Ensure Homebrew / standard user bins are on PATH when invoked from LaunchAgent/systemd.
+    #[cfg(unix)]
+    {
+        let mut path_str = std::env::var("PATH").unwrap_or_default();
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            if Path::new(extra).is_dir() && !path_str.split(':').any(|seg| seg == extra) {
+                if !path_str.is_empty() {
+                    path_str.push(':');
+                }
+                path_str.push_str(extra);
+            }
+        }
+        if !path_str.is_empty() {
+            cmd.env("PATH", path_str);
+        }
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn '{}': {e}", bin.display()))?;
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(read_bounded_stream(s)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(read_bounded_stream(s)));
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => return Err(format!("wait failed for '{}': {e}", bin.display())),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!(
+                "'{} {}' timed out after {}s",
+                bin.display(),
+                args.join(" "),
+                timeout.as_secs()
+            ));
+        }
+    };
+
+    let stdout = match stdout_task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let stderr = match stderr_task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let combined = if stderr.trim().is_empty() {
+        stdout
+    } else if stdout.trim().is_empty() {
+        stderr
+    } else {
+        format!("{stdout}\n{stderr}")
+    };
+    let tail: String = combined
+        .chars()
+        .rev()
+        .take(4000)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    Ok((status.success(), tail))
+}
+
+async fn run_local_container_engine_action(
+    state: &AppState,
+    infra_id: &str,
+    host_name: &str,
+    policy: &ComputeHostPolicy,
+    req: &ContainerEngineRequest,
+) -> Result<ContainerEngineResponse, (StatusCode, String)> {
+    let profile =
+        validate_container_profile(req.profile.as_deref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let caps_before = state.compute.probe_local_capabilities();
+    let (cpus, memory_gb, disk_gb) = resolve_container_vm_sizing(req, policy, caps_before.cpu_cores)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let mut output_parts: Vec<String> = Vec::new();
+    let mut action_ok = true;
+    let message: String;
+
+    match req.action {
+        ContainerEngineAction::Status => {
+            message = if caps_before.container_engine_running {
+                format!(
+                    "Container engine ({}) is running and reachable on '{}'.",
+                    caps_before.container_runtime.as_deref().unwrap_or("docker"),
+                    host_name
+                )
+            } else if let Some(ref note) = caps_before.container_engine_note {
+                note.clone()
+            } else if cfg!(target_os = "macos") {
+                "No container engine is running on this Mac. Call operator_fleet_container_engine(action='setup') (after operator approval) to install/start MetroDeck's Colima container VM outside the job sandbox.".into()
+            } else {
+                "No container engine is currently running on this host.".into()
+            };
+        }
+        ContainerEngineAction::Setup => {
+            if caps_before.container_engine_running {
+                message = format!(
+                    "Container engine ({}) is already running on '{}'.",
+                    caps_before.container_runtime.as_deref().unwrap_or("docker"),
+                    host_name
+                );
+            } else if cfg!(target_os = "macos") {
+                // 1. Install `docker` and `colima` via Homebrew outside sandbox-exec if missing.
+                let needs_docker = resolve_host_binary("docker").is_none();
+                let needs_colima = resolve_host_binary("colima").is_none();
+                if needs_docker || needs_colima {
+                    let Some(brew_bin) = resolve_host_binary("brew") else {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "Homebrew (`brew`) was not found in PATH, /opt/homebrew/bin, or /usr/local/bin; install Homebrew or Docker Desktop on this Mac first".into(),
+                        ));
+                    };
+                    let mut brew_args = vec!["install"];
+                    if needs_docker {
+                        brew_args.push("docker");
+                    }
+                    if needs_colima {
+                        brew_args.push("colima");
+                    }
+                    let (ok, out) =
+                        run_allowlisted_host_command(&brew_bin, &brew_args, Duration::from_secs(600))
+                            .await
+                            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                    if !out.trim().is_empty() {
+                        output_parts.push(format!("=== brew {} ===\n{}", brew_args.join(" "), out.trim()));
+                    }
+                    if !ok {
+                        action_ok = false;
+                    }
+                }
+                // 2. Start MetroDeck's dedicated Colima VM with bounded CPU, memory, and disk.
+                if action_ok {
+                    let Some(colima_bin) = resolve_host_binary("colima") else {
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "colima binary still not found after Homebrew install".into(),
+                        ));
+                    };
+                    let cpu_s = cpus.to_string();
+                    let mem_s = memory_gb.to_string();
+                    let disk_s = disk_gb.to_string();
+                    let colima_args = [
+                        "start",
+                        "--profile",
+                        profile.as_str(),
+                        "--cpu",
+                        cpu_s.as_str(),
+                        "--memory",
+                        mem_s.as_str(),
+                        "--disk",
+                        disk_s.as_str(),
+                    ];
+                    let (ok, out) = run_allowlisted_host_command(
+                        &colima_bin,
+                        &colima_args,
+                        Duration::from_secs(600),
+                    )
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                    if !out.trim().is_empty() {
+                        output_parts.push(format!("=== colima start ===\n{}", out.trim()));
+                    }
+                    if !ok {
+                        action_ok = false;
+                    }
+                }
+                state.compute.invalidate_local_capabilities_cache();
+                let caps_after = state.compute.probe_local_capabilities();
+                if action_ok && caps_after.container_engine_running {
+                    message = format!(
+                        "MetroDeck Colima container engine ('{profile}') is running on '{host_name}' ({cpus} CPUs, {memory_gb} GiB RAM, {disk_gb} GiB disk)."
+                    );
+                } else {
+                    action_ok = false;
+                    message = format!(
+                        "Container engine setup on '{host_name}' did not bring a Docker daemon online; inspect output_tail."
+                    );
+                }
+            } else {
+                // Non-macOS host (Linux / Windows)
+                if let Some(podman_bin) = resolve_host_binary("podman") {
+                    let _ = run_allowlisted_host_command(
+                        &podman_bin,
+                        &["machine", "start"],
+                        Duration::from_secs(180),
+                    )
+                    .await;
+                }
+                state.compute.invalidate_local_capabilities_cache();
+                let caps_after = state.compute.probe_local_capabilities();
+                action_ok = caps_after.container_engine_running;
+                message = if action_ok {
+                    format!(
+                        "Container engine ({}) is now running on '{host_name}'.",
+                        caps_after.container_runtime.as_deref().unwrap_or("docker")
+                    )
+                } else {
+                    format!(
+                        "Automatic Homebrew/Colima setup is macOS-specific; start Docker Engine, Docker Desktop, or rootless Podman on '{host_name}' ({}).",
+                        std::env::consts::OS
+                    )
+                };
+            }
+        }
+        ContainerEngineAction::Start => {
+            if let Some(colima_bin) = resolve_host_binary("colima") {
+                let cpu_s = cpus.to_string();
+                let mem_s = memory_gb.to_string();
+                let disk_s = disk_gb.to_string();
+                let (ok, out) = run_allowlisted_host_command(
+                    &colima_bin,
+                    &[
+                        "start",
+                        "--profile",
+                        profile.as_str(),
+                        "--cpu",
+                        cpu_s.as_str(),
+                        "--memory",
+                        mem_s.as_str(),
+                        "--disk",
+                        disk_s.as_str(),
+                    ],
+                    Duration::from_secs(600),
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                if !out.trim().is_empty() {
+                    output_parts.push(out.trim().to_string());
+                }
+                action_ok = ok;
+            } else if let Some(podman_bin) = resolve_host_binary("podman") {
+                let (ok, out) = run_allowlisted_host_command(
+                    &podman_bin,
+                    &["machine", "start"],
+                    Duration::from_secs(300),
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                if !out.trim().is_empty() {
+                    output_parts.push(out.trim().to_string());
+                }
+                action_ok = ok;
+            } else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("neither 'colima' nor 'podman' is installed on '{host_name}'; run action='setup' first"),
+                ));
+            }
+            state.compute.invalidate_local_capabilities_cache();
+            let caps_after = state.compute.probe_local_capabilities();
+            action_ok = action_ok && caps_after.container_engine_running;
+            message = if action_ok {
+                format!("Container engine started on '{host_name}' (profile '{profile}').")
+            } else {
+                format!("Failed to start container engine on '{host_name}'; inspect output_tail.")
+            };
+        }
+        ContainerEngineAction::Stop => {
+            if let Some(colima_bin) = resolve_host_binary("colima") {
+                let (ok, out) = run_allowlisted_host_command(
+                    &colima_bin,
+                    &["stop", "--profile", profile.as_str()],
+                    Duration::from_secs(180),
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                if !out.trim().is_empty() {
+                    output_parts.push(out.trim().to_string());
+                }
+                action_ok = ok;
+            } else if let Some(podman_bin) = resolve_host_binary("podman") {
+                let (ok, out) = run_allowlisted_host_command(
+                    &podman_bin,
+                    &["machine", "stop"],
+                    Duration::from_secs(180),
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                if !out.trim().is_empty() {
+                    output_parts.push(out.trim().to_string());
+                }
+                action_ok = ok;
+            } else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("neither 'colima' nor 'podman' is installed on '{host_name}'"),
+                ));
+            }
+            state.compute.invalidate_local_capabilities_cache();
+            message = if action_ok {
+                format!("Stopped container engine profile '{profile}' on '{host_name}'.")
+            } else {
+                format!("Failed to stop container engine profile '{profile}' on '{host_name}'.")
+            };
+        }
+        ContainerEngineAction::Teardown => {
+            if let Some(colima_bin) = resolve_host_binary("colima") {
+                let (ok, out) = run_allowlisted_host_command(
+                    &colima_bin,
+                    &["delete", "--profile", profile.as_str(), "--force"],
+                    Duration::from_secs(180),
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                if !out.trim().is_empty() {
+                    output_parts.push(out.trim().to_string());
+                }
+                action_ok = ok;
+            } else if let Some(podman_bin) = resolve_host_binary("podman") {
+                let (ok, out) = run_allowlisted_host_command(
+                    &podman_bin,
+                    &["machine", "rm", "-f"],
+                    Duration::from_secs(180),
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                if !out.trim().is_empty() {
+                    output_parts.push(out.trim().to_string());
+                }
+                action_ok = ok;
+            } else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("neither 'colima' nor 'podman' is installed on '{host_name}'"),
+                ));
+            }
+            state.compute.invalidate_local_capabilities_cache();
+            message = if action_ok {
+                format!("Removed container engine profile '{profile}' on '{host_name}'.")
+            } else {
+                format!("Failed to remove container engine profile '{profile}' on '{host_name}'.")
+            };
+        }
+    }
+
+    let caps_final = state.compute.probe_local_capabilities();
+    if req.action != ContainerEngineAction::Status {
+        let _ = state.store.append_event(
+            "compute.container_engine_changed",
+            Some(infra_id.to_string()),
+            req.project_id.clone(),
+            json!({
+                "infra_id": infra_id,
+                "action": req.action,
+                "profile": profile,
+                "ok": action_ok,
+                "container_engine_running": caps_final.container_engine_running,
+                "container_runtime": caps_final.container_runtime,
+                "requester": req.requester_entity_id,
+            }),
+        );
+    }
+
+    Ok(ContainerEngineResponse {
+        ok: action_ok,
+        infra_id: infra_id.to_string(),
+        host_name: host_name.to_string(),
+        os: std::env::consts::OS.to_string(),
+        action: req.action,
+        profile,
+        container_engine_running: caps_final.container_engine_running,
+        container_runtime: caps_final.container_runtime,
+        docker_host: caps_final.container_docker_host,
+        brew_available: resolve_host_binary("brew").is_some(),
+        colima_available: resolve_host_binary("colima").is_some(),
+        lima_available: resolve_host_binary("limactl").is_some(),
+        docker_cli_installed: resolve_host_binary("docker").is_some(),
+        podman_cli_installed: resolve_host_binary("podman").is_some(),
+        configured_cpus: Some(cpus),
+        configured_memory_gb: Some(memory_gb),
+        configured_disk_gb: Some(disk_gb),
+        message,
+        output_tail: output_parts.join("\n\n"),
+    })
+}
+
+/// Manage a MetroDeck-provided container engine on a local or remote Operator Fleet host.
+pub async fn manage_container_engine(
+    state: &AppState,
+    req: ContainerEngineRequest,
+    operator_bypass: bool,
+) -> Result<ContainerEngineResponse, (StatusCode, String)> {
+    manage_container_engine_inner(state, req, operator_bypass, None, None).await
+}
+
+async fn manage_container_engine_inner(
+    state: &AppState,
+    req: ContainerEngineRequest,
+    operator_bypass: bool,
+    verified_delegated: Option<ComputeDelegatedGrant>,
+    remote_caller_host_label: Option<String>,
+) -> Result<ContainerEngineResponse, (StatusCode, String)> {
+    let infra_id = validate_infra_id(&req.infra_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        .to_string();
+    let _ = validate_container_profile(req.profile.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let (is_local, infra_name, policy, remote_spec) = if infra_id == "local-pc" {
+        let cfg = get_local_infra_config(state);
+        (
+            true,
+            local_host_display_name(state),
+            cfg.compute_policy,
+            None,
+        )
+    } else {
+        let spec = state
+            .store
+            .get_managed_infra(&infra_id)
+            .map_err(|_| (StatusCode::NOT_FOUND, format!("unknown infra_id '{infra_id}'")))?;
+        let is_self = spec.mode == ManagedInfraMode::LocalHosted
+            || crate::infra_registry::is_self_machine_infra(state, &spec);
+        (
+            is_self,
+            spec.name.clone(),
+            spec.compute_policy.clone(),
+            if is_self { None } else { Some(spec) },
+        )
+    };
+
+    let is_mutating = req.action != ContainerEngineAction::Status;
+    if is_mutating {
+        let (accepting, avail_reason) = policy.availability();
+        if !accepting {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "host_paused_or_cut_off: '{infra_name}' is not accepting container engine changes ({avail_reason})"
+                ),
+            ));
+        }
+    }
+
+    let mut matched_rule_for_delegation: Option<PermissionRule> = None;
+    if !operator_bypass && is_mutating {
+        let dec = check_compute_authorization(
+            state,
+            req.requester_entity_id.as_deref(),
+            req.project_id.as_deref(),
+            ComputeAccessTier::ContainerEngineSetup,
+            Some(&infra_id),
+        );
+        if let Some(ref delegated) = verified_delegated {
+            if dec.effect == PolicyEffect::Deny && dec.matched_rule_id.is_some() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "permission_required on host '{}': explicitly denied by local policy ({})",
+                        remote_caller_host_label.as_deref().unwrap_or(&infra_name),
+                        dec.reason
+                    ),
+                ));
+            }
+            let delegated_dec = check_compute_authorization(
+                state,
+                Some(&delegated.requester_entity_id),
+                delegated.project_id.as_deref(),
+                ComputeAccessTier::ContainerEngineSetup,
+                Some(&infra_id),
+            );
+            if delegated_dec.effect == PolicyEffect::Deny && delegated_dec.matched_rule_id.is_some()
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "permission_required on host '{}': explicitly denied by local policy ({})",
+                        remote_caller_host_label.as_deref().unwrap_or(&infra_name),
+                        delegated_dec.reason
+                    ),
+                ));
+            }
+        } else if dec.effect != PolicyEffect::Allow {
+            if let Some(ref host_label) = remote_caller_host_label {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "permission_required on host '{host_label}': {} — host '{host_label}' has no active allow rule or valid delegated container_engine_setup approval",
+                        dec.reason
+                    ),
+                ));
+            }
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "permission_required: {} — call operator_fleet_request_access(access_tier='container_engine_setup', infra_id='{}', reason='...') to request operator approval",
+                    dec.reason, infra_id
+                ),
+            ));
+        } else if let Some(ref rid) = dec.matched_rule_id {
+            matched_rule_for_delegation = state
+                .store
+                .list_permission_rules()
+                .ok()
+                .and_then(|rules| rules.into_iter().find(|r| r.id == *rid));
+        }
+    }
+
+    if is_local {
+        return run_local_container_engine_action(state, &infra_id, &infra_name, &policy, &req)
+            .await;
+    }
+
+    // Forward to remote Operator Fleet station over `/infra/v1/compute/container-engine`
+    let spec = remote_spec.ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "missing remote infra spec".into(),
+        )
+    })?;
+    let base = resolve_active_infra_base_url(state, &spec).await;
+    let base = base.trim().trim_end_matches('/').to_string();
+    if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("host '{}' has no reachable MetroDeck daemon endpoint", spec.name),
+        ));
+    }
+    if let Err(e) = crate::extensions::validate_outbound_http_url(&base, &[]) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("blocked outbound container-engine URL for '{}': {e}", spec.name),
+        ));
+    }
+    let auth_token =
+        resolve_infra_auth_token_fresh_for_endpoint(state, &spec, &base, false).await;
+    let mut outbound = req.clone();
+    outbound.infra_id = "local-pc".into();
+    outbound.delegated_grant = if is_mutating {
+        if let (Some(rule), Some(requester)) = (
+            matched_rule_for_delegation,
+            req.requester_entity_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let now = Utc::now();
+            let target_host = state
+                .compute
+                .cached_remote_capabilities(&spec.id)
+                .map(|c| c.hostname)
+                .unwrap_or_else(|| spec.name.clone());
+            let mut grant = ComputeDelegatedGrant {
+                rule_id: rule.id,
+                approval_id: None,
+                requester_entity_id: requester.to_string(),
+                project_id: req.project_id.clone(),
+                target_infra_id: spec.id.clone(),
+                target_host,
+                access_tier: ComputeAccessTier::ContainerEngineSetup,
+                capability: ComputeAccessTier::ContainerEngineSetup.capability_for(Some(&spec.id)),
+                approved_isolation: None,
+                issued_at: now,
+                expires_at: rule
+                    .expires_at
+                    .unwrap_or_else(|| now + chrono::Duration::seconds(1800)),
+                signature: String::new(),
+            };
+            sign_delegated_compute_grant(&mut grant, auth_token.as_deref());
+            Some(grant)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(660))
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("http client error: {e}")))?;
+    let mut http_req = http
+        .post(format!("{base}/infra/v1/compute/container-engine"))
+        .json(&outbound);
+    if let Some(tok) = auth_token.as_deref() {
+        http_req = http_req.bearer_auth(tok);
+    }
+    let resp = http_req.send().await.map_err(|e| {
+        let clean = crate::mcp::redact_sensitive_error_text(&e.without_url().to_string());
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("remote /infra/v1/compute/container-engine transport error: {clean}"),
+        )
+    })?;
+    let status_code = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status_code.is_success() {
+        let err_msg = serde_json::from_str::<Value>(&body_text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+            .unwrap_or_else(|| body_text.chars().take(400).collect());
+        return Err((
+            StatusCode::from_u16(status_code.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            err_msg,
+        ));
+    }
+    let parsed: ContainerEngineResponse = serde_json::from_str(&body_text).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("invalid container-engine response from '{}': {e}", spec.name),
+        )
+    })?;
+    // Refresh remote capabilities cache promptly if the engine state changed.
+    if is_mutating {
+        state
+            .compute
+            .remote_caps_cache
+            .lock()
+            .unwrap()
+            .remove(&spec.id);
+        let _ = fetch_remote_capabilities(state, &spec, &http).await;
+    }
+    Ok(parsed)
+}
+
+/// `POST /api/v1/compute/container-engine` — Operator-authenticated API to inspect or manage
+/// MetroDeck's container engine on this host or a remote Operator Fleet host.
+pub async fn api_manage_container_engine(
+    State(state): State<AppState>,
+    Json(req): Json<ContainerEngineRequest>,
+) -> Result<Json<ContainerEngineResponse>, (StatusCode, Json<Value>)> {
+    manage_container_engine(&state, req, true)
+        .await
+        .map(Json)
+        .map_err(|(status, err)| (status, Json(json!({ "ok": false, "error": err }))))
+}
+
+/// `POST /infra/v1/compute/container-engine` — Authenticated remote peer endpoint to inspect or
+/// manage this host's container engine (mutating actions require a valid signed
+/// `ComputeDelegatedGrant` with `access_tier = container_engine_setup` or local policy allow).
+pub async fn infra_v1_compute_container_engine(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut req): Json<ContainerEngineRequest>,
+) -> Result<Json<ContainerEngineResponse>, (StatusCode, Json<Value>)> {
+    let _tenant = check_local_infra_auth(&state, &headers).await?;
+    let host_label = local_host_display_name(&state);
+
+    let provided_bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let incoming_requester = req.requester_entity_id.clone();
+    let incoming_grant = req.delegated_grant.take();
+    let verified_delegated = if req.action != ContainerEngineAction::Status {
+        let local_cfg = get_local_infra_config(&state);
+        let (accepting, avail_reason) = local_cfg.compute_policy.availability();
+        if !accepting {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "error": format!(
+                        "host_paused_or_cut_off: '{host_label}' is not accepting container engine changes ({avail_reason})"
+                    )
+                })),
+            ));
+        }
+        if let Some(grant) = incoming_grant {
+            verify_delegated_compute_grant(
+                &state,
+                &grant,
+                ComputeAccessTier::ContainerEngineSetup,
+                incoming_requester.as_deref(),
+                provided_bearer.as_deref(),
+            )
+            .map_err(|(status, err)| (status, Json(json!({ "ok": false, "error": err }))))?;
+            Some(grant)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    req.infra_id = "local-pc".into();
+    req.delegated_grant = None;
+    let is_read_only = req.action == ContainerEngineAction::Status;
+    manage_container_engine_inner(&state, req, is_read_only, verified_delegated, Some(host_label))
+        .await
+        .map(Json)
+        .map_err(|(status, err)| (status, Json(json!({ "ok": false, "error": err }))))
 }
 
 #[cfg(test)]
@@ -6890,6 +8063,7 @@ mod tests {
             container_cli_installed: true,
             container_engine_running: false,
             container_runtime: None,
+            container_docker_host: None,
             container_engine_note: Some("stopped".into()),
             bwrap_available: false,
             seatbelt_available: true,
@@ -6898,5 +8072,181 @@ mod tests {
             probed_at: Utc::now(),
         });
         assert!(!host_has_running_container_engine(&state, "local-pc"));
+    }
+
+    #[test]
+    fn cpu_time_parser_and_throttle_math_and_container_profile_validation() {
+        assert_eq!(parse_ps_cputime_secs("0:01.50"), Some(1.5));
+        assert_eq!(parse_ps_cputime_secs("02:30"), Some(150.0));
+        assert_eq!(parse_ps_cputime_secs("1:02:03.25"), Some(3723.25));
+        assert_eq!(parse_ps_cputime_secs("1-00:00:10"), Some(86_410.0));
+        assert_eq!(parse_ps_cputime_secs(""), None);
+
+        // Within 1.05x burst grace -> no throttle pause
+        assert_eq!(compute_cpu_throttle_pause_ms(0.50, 0.25, 2.0), 0);
+        // Burning 2.0 CPU-secs in 0.25s wall on a 2.0 CPU limit -> needs 1.0s total -> pause capped at 450ms
+        assert_eq!(compute_cpu_throttle_pause_ms(2.0, 0.25, 2.0), 450);
+        // Mild overshoot: 0.70 CPU-secs in 0.25s wall on 2.0 CPU limit -> 0.35s needed -> 100ms pause
+        assert_eq!(compute_cpu_throttle_pause_ms(0.70, 0.25, 2.0), 100);
+
+        // Default disk limit raised to 64 GiB so large builds / VM artifacts aren't capped at 10 GiB
+        assert_eq!(DEFAULT_JOB_DISK_MB, 65_536);
+
+        // Profile validation prevents flag injection & traversal
+        assert_eq!(validate_container_profile(None).unwrap(), "metrodeck");
+        assert_eq!(validate_container_profile(Some("My-Build_1")).unwrap(), "my-build_1");
+        assert!(validate_container_profile(Some("--privileged")).is_err());
+        assert!(validate_container_profile(Some("../escape")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandbox_dir_watchdog_enforces_memory_limit_and_kills_overshooting_process() {
+        let tmp = std::env::temp_dir().join(format!("mdt-mem-enforced-{}", Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (_tx, rx) = watch::channel(None);
+
+        // Allocate ~96 MiB in Python inside a job capped at 32 MiB RSS -> watchdog must kill it!
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-c",
+            "import time; buf = bytearray(96 * 1024 * 1024)\nfor i in range(0, len(buf), 4096): buf[i] = 1\ntime.sleep(10)",
+        ]);
+        let outcome = spawn_and_watch_command(
+            cmd,
+            Duration::from_secs(15),
+            rx,
+            None,
+            Some(SandboxResourceLimits {
+                max_cpus: 2.0,
+                max_memory_mb: 32,
+                max_disk_mb: 1024,
+                sandbox_dir: tmp.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            outcome.status,
+            ComputeJobStatus::Failed,
+            "expected memory watchdog kill, got: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.kill_reason.as_deref(),
+            Some("memory_limit_exceeded"),
+            "got outcome: {outcome:?}"
+        );
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("max_memory_mb"),
+            "expected descriptive memory error, got: {:?}",
+            outcome.error
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn container_engine_management_requires_approval_and_blocks_tier_escalation() {
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(crate::state::AppConfig::default(), store);
+
+        // 1. Read-only `status` works without mutating approval
+        let st_res = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::Status,
+                cpus: None,
+                memory_gb: None,
+                disk_gb: None,
+                profile: None,
+                requester_entity_id: Some("agt-ce-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect("read-only container engine status should succeed");
+        assert!(st_res.ok);
+        assert_eq!(st_res.profile, "metrodeck");
+
+        // 2. Mutating `setup` fails closed (403) without `container_engine_setup` approval
+        let (code, err) = manage_container_engine(
+            &state,
+            ContainerEngineRequest {
+                infra_id: "local-pc".into(),
+                action: ContainerEngineAction::Setup,
+                cpus: Some(4),
+                memory_gb: Some(8),
+                disk_gb: Some(60),
+                profile: None,
+                requester_entity_id: Some("agt-ce-1".into()),
+                project_id: None,
+                delegated_grant: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("unapproved container engine setup must be denied");
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        assert!(
+            err.contains("container_engine_setup"),
+            "error should guide caller to request container_engine_setup: {err}"
+        );
+
+        // 3. An `IsolatedBuild` delegated grant MUST NOT verify for `ContainerEngineSetup`
+        let now = Utc::now();
+        let mut iso_grant = ComputeDelegatedGrant {
+            rule_id: "rule_iso_1".into(),
+            approval_id: None,
+            requester_entity_id: "agt-ce-1".into(),
+            project_id: None,
+            target_infra_id: "local-pc".into(),
+            target_host: state.compute.probe_local_capabilities().hostname,
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            capability: "compute.exec.isolated.local-pc".into(),
+            approved_isolation: None,
+            issued_at: now,
+            expires_at: now + chrono::Duration::seconds(3600),
+            signature: String::new(),
+        };
+        sign_delegated_compute_grant(&mut iso_grant, Some("secret-peer-tok"));
+        let esc_err = verify_delegated_compute_grant(
+            &state,
+            &iso_grant,
+            ComputeAccessTier::ContainerEngineSetup,
+            Some("agt-ce-1"),
+            Some("secret-peer-tok"),
+        )
+        .expect_err("IsolatedBuild grant must never escalate to ContainerEngineSetup");
+        assert_eq!(esc_err.0, StatusCode::FORBIDDEN);
+
+        // 4. A properly signed `ContainerEngineSetup` delegated grant verifies cleanly!
+        let mut ce_grant = ComputeDelegatedGrant {
+            rule_id: "rule_ce_1".into(),
+            approval_id: None,
+            requester_entity_id: "agt-ce-1".into(),
+            project_id: None,
+            target_infra_id: "local-pc".into(),
+            target_host: state.compute.probe_local_capabilities().hostname,
+            access_tier: ComputeAccessTier::ContainerEngineSetup,
+            capability: "compute.container_engine.manage.local-pc".into(),
+            approved_isolation: None,
+            issued_at: now,
+            expires_at: now + chrono::Duration::seconds(1800),
+            signature: String::new(),
+        };
+        sign_delegated_compute_grant(&mut ce_grant, Some("secret-peer-tok"));
+        verify_delegated_compute_grant(
+            &state,
+            &ce_grant,
+            ComputeAccessTier::ContainerEngineSetup,
+            Some("agt-ce-1"),
+            Some("secret-peer-tok"),
+        )
+        .expect("signed ContainerEngineSetup grant must verify");
     }
 }
