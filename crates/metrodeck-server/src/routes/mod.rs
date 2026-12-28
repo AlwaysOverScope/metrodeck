@@ -494,6 +494,10 @@ pub fn router(state: AppState) -> Router {
             get(crate::compute::api_compute_audit),
         )
         .route(
+            "/api/v1/compute/container-engine",
+            post(crate::compute::api_manage_container_engine),
+        )
+        .route(
             "/api/v1/local-infra/compute-policy",
             get(crate::compute::api_get_local_compute_policy)
                 .put(crate::compute::api_update_local_compute_policy),
@@ -604,6 +608,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/infra/v1/compute/grants/revoke",
             post(crate::compute::infra_v1_compute_revoke_grant),
+        )
+        .route(
+            "/infra/v1/compute/container-engine",
+            post(crate::compute::infra_v1_compute_container_engine),
         )
         // Pluggable Secret-Free Portable Storage & Private GitHub Sync
         .route(

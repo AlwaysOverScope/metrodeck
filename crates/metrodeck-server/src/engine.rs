@@ -7575,6 +7575,10 @@ pub async fn decide_approval(
                     metrodeck_protocol::ComputeAccessTier::IsolatedBuild => {
                         override_ttl.or(ttl_seconds).or(Some(default_iso_ttl))
                     }
+                    metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup => {
+                        let raw = override_ttl.or(ttl_seconds).unwrap_or(1800);
+                        Some(raw.clamp(60, 86_400))
+                    }
                     metrodeck_protocol::ComputeAccessTier::Catalog => {
                         override_ttl.or(ttl_seconds).or(Some(3600))
                     }

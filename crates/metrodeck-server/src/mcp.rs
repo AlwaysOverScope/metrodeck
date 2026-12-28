@@ -119,14 +119,14 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "operator_fleet_request_access",
-            "description": "Prompt the operator via MetroDeck Inbox for permission to access the MetroDeck Operator Fleet (the user's own MetroDeck-managed machines — distinct from any project-specific infrastructure). Supports three least-privilege tiers: 'catalog' (browse gated Operator Fleet hosts & specs), 'isolated_build' (run commands/workloads in an isolated VM, hardened container, or resource-capped sandbox — recommended default), or 'direct_ssh' (ELEVATED: direct brokered SSH into an operator host, strictly time-bounded TTL, requires explicit justification and host opt-in). Poll get_approval_status after calling.",
+            "description": "Prompt the operator via MetroDeck Inbox for permission to access the MetroDeck Operator Fleet (the user's own MetroDeck-managed machines — distinct from any project-specific infrastructure). Supports four least-privilege tiers: 'catalog' (browse gated Operator Fleet hosts & specs), 'isolated_build' (run commands/workloads in an isolated VM, hardened container, or resource-capped sandbox — recommended default), 'container_engine_setup' (provision, start, stop, or tear down a MetroDeck-managed container engine such as Colima/Docker on macOS outside the job sandbox using allowlisted host commands), or 'direct_ssh' (ELEVATED: direct brokered SSH into an operator host, strictly time-bounded TTL, requires explicit justification and host opt-in). Poll get_approval_status after calling.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "access_tier": {
                         "type": "string",
-                        "enum": ["catalog", "isolated_build", "direct_ssh"],
-                        "description": "Requested Operator Fleet access tier ('isolated_build' recommended for isolated workloads; 'direct_ssh' only when direct host shell access is truly required)."
+                        "enum": ["catalog", "isolated_build", "container_engine_setup", "direct_ssh"],
+                        "description": "Requested Operator Fleet access tier ('isolated_build' recommended for isolated workloads; 'container_engine_setup' to install/start/stop MetroDeck's Colima/Docker engine on macOS; 'direct_ssh' only when direct host shell access is truly required)."
                     },
                     "infra_id": {
                         "type": "string",
@@ -218,7 +218,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "max_disk_mb": {
                         "type": "integer",
-                        "description": "Optional per-job scratch and cache disk limit in MiB (64..=1048576). Default when omitted: 10240 MiB (10 GiB)."
+                        "description": "Optional per-job scratch and cache disk limit in MiB (64..=1048576). Default when omitted: 65536 MiB (64 GiB)."
                     },
                     "cache_volume": {
                         "type": "string",
@@ -273,6 +273,42 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "operator_fleet_container_engine",
+            "description": "Inspect, provision, start, stop, or tear down a MetroDeck-managed container engine (e.g. Colima + Docker on macOS) on an Operator Fleet host OUTSIDE the job sandbox using strictly allowlisted host commands (no arbitrary shell execution). 'status' is read-only; 'setup', 'start', 'stop', and 'teardown' require operator approval via operator_fleet_request_access(access_tier='container_engine_setup', infra_id=..., reason=...).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "infra_id": {
+                        "type": "string",
+                        "description": "Target Operator Fleet host ID from operator_fleet_catalog (e.g. 'host-macbook-...' or 'local-pc')."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "setup", "start", "stop", "teardown"],
+                        "description": "Action to perform (default 'status'). 'setup' installs docker & colima via Homebrew on macOS (outside sandbox-exec) if missing and starts the 'metrodeck' Colima VM."
+                    },
+                    "cpus": {
+                        "type": "integer",
+                        "description": "Optional CPU core count for the container VM (1..=64, clamped to host policy ceiling)."
+                    },
+                    "memory_gb": {
+                        "type": "integer",
+                        "description": "Optional memory allocation in GiB for the container VM (1..=256, default 8)."
+                    },
+                    "disk_gb": {
+                        "type": "integer",
+                        "description": "Optional virtual disk size in GiB for the container VM (10..=512, default 60)."
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "Optional Colima profile name (default 'metrodeck')."
+                    },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["infra_id"]
             }
         }),
     ]
@@ -4649,10 +4685,13 @@ async fn execute_mcp_tool_direct(
             let access_tier = match tier_str {
                 "catalog" => metrodeck_protocol::ComputeAccessTier::Catalog,
                 "isolated_build" => metrodeck_protocol::ComputeAccessTier::IsolatedBuild,
+                "container_engine_setup" => {
+                    metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup
+                }
                 "direct_ssh" => metrodeck_protocol::ComputeAccessTier::DirectSsh,
                 _ => {
                     return mcp_tool_err(
-                        "access_tier must be one of: 'catalog', 'isolated_build', 'direct_ssh'",
+                        "access_tier must be one of: 'catalog', 'isolated_build', 'container_engine_setup', 'direct_ssh'",
                     );
                 }
             };
@@ -4672,7 +4711,7 @@ async fn execute_mcp_tool_direct(
             }
             if access_tier != metrodeck_protocol::ComputeAccessTier::Catalog && infra_id.is_none() {
                 return mcp_tool_err(
-                    "infra_id is required when requesting 'isolated_build' or 'direct_ssh' access",
+                    "infra_id is required when requesting 'isolated_build', 'container_engine_setup', or 'direct_ssh' access",
                 );
             }
             let isolation = args
@@ -4767,6 +4806,7 @@ async fn execute_mcp_tool_direct(
                     let risk_level = match access_tier {
                         metrodeck_protocol::ComputeAccessTier::Catalog => "low",
                         metrodeck_protocol::ComputeAccessTier::IsolatedBuild => "medium",
+                        metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup => "medium",
                         metrodeck_protocol::ComputeAccessTier::DirectSsh => "high",
                     };
                     return mcp_tool_ok(json!({
@@ -4802,6 +4842,7 @@ async fn execute_mcp_tool_direct(
             let risk_level = match access_tier {
                 metrodeck_protocol::ComputeAccessTier::Catalog => "low",
                 metrodeck_protocol::ComputeAccessTier::IsolatedBuild => "medium",
+                metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup => "medium",
                 metrodeck_protocol::ComputeAccessTier::DirectSsh => "high",
             };
             let title = match access_tier {
@@ -4810,6 +4851,9 @@ async fn execute_mcp_tool_direct(
                 }
                 metrodeck_protocol::ComputeAccessTier::IsolatedBuild => {
                     format!("Isolated Build on {host_name}")
+                }
+                metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup => {
+                    format!("Manage Container Engine on {host_name}")
                 }
                 metrodeck_protocol::ComputeAccessTier::DirectSsh => {
                     format!("Elevated Direct SSH: {host_name}")
@@ -4842,6 +4886,8 @@ async fn execute_mcp_tool_direct(
                     "requester_name": sender_label,
                     "security_note": if access_tier == metrodeck_protocol::ComputeAccessTier::DirectSsh {
                         "SSH private keys remain strictly in MetroDeck's Host-Brokered Vault and are never shown to the agent. Access is time-bounded and can be terminated instantaneously via the host Kill Switch."
+                    } else if access_tier == metrodeck_protocol::ComputeAccessTier::ContainerEngineSetup {
+                        "MetroDeck runs ONLY allowlisted container-engine commands (brew install docker colima / colima start|stop|delete) outside the job sandbox with zero arbitrary shell execution. Respects host Kill Switch."
                     } else if access_tier == metrodeck_protocol::ComputeAccessTier::IsolatedBuild {
                         "Command runs inside an isolated VM/container/sandbox with scrubbed credentials and resource caps. Host Kill Switch can abort immediately."
                     } else {
@@ -5085,6 +5131,66 @@ async fn execute_mcp_tool_direct(
                     "ok": true,
                     "jobs": jobs,
                 }))
+            }
+        }
+        "operator_fleet_container_engine" | "compute_container_engine" => {
+            let infra_id = args
+                .get("infra_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if infra_id.is_empty() {
+                return mcp_tool_err("infra_id is required");
+            }
+            let action = match args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("status")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "status" => metrodeck_protocol::ContainerEngineAction::Status,
+                "setup" => metrodeck_protocol::ContainerEngineAction::Setup,
+                "start" => metrodeck_protocol::ContainerEngineAction::Start,
+                "stop" => metrodeck_protocol::ContainerEngineAction::Stop,
+                "teardown" => metrodeck_protocol::ContainerEngineAction::Teardown,
+                other => {
+                    return mcp_tool_err(format!(
+                        "invalid action '{other}': expected one of 'status', 'setup', 'start', 'stop', 'teardown'"
+                    ));
+                }
+            };
+            let req = metrodeck_protocol::ContainerEngineRequest {
+                infra_id,
+                action,
+                cpus: args.get("cpus").and_then(|v| v.as_u64()).map(|n| n as u32),
+                memory_gb: args
+                    .get("memory_gb")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+                disk_gb: args
+                    .get("disk_gb")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32),
+                profile: args
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                requester_entity_id: ctx.agent_id.clone(),
+                project_id: resolve_pid().ok(),
+                delegated_grant: None,
+            };
+            match crate::compute::manage_container_engine(state, req, false).await {
+                Ok(res) => mcp_tool_ok(json!(res)),
+                Err((status, err)) => mcp_tool_ok(json!({
+                    "ok": false,
+                    "status_code": status.as_u16(),
+                    "error": err,
+                })),
             }
         }
         "operator_fleet_cancel_job" | "compute_cancel_job" => {

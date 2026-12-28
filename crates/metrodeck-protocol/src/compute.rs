@@ -33,6 +33,9 @@ pub enum ComputeAccessTier {
     Catalog,
     /// Run builds/compiles in an isolated VM, hardened container, or resource-capped sandbox.
     IsolatedBuild,
+    /// Provision, start, stop, or tear down a MetroDeck-managed container engine (e.g. Colima/Docker on macOS)
+    /// outside the job sandbox using allowlisted host commands.
+    ContainerEngineSetup,
     /// Elevated direct host SSH execution (brokered via MetroDeck Vault; agent never sees raw keys).
     DirectSsh,
 }
@@ -42,6 +45,7 @@ impl ComputeAccessTier {
         match self {
             Self::Catalog => "catalog",
             Self::IsolatedBuild => "isolated_build",
+            Self::ContainerEngineSetup => "container_engine_setup",
             Self::DirectSsh => "direct_ssh",
         }
     }
@@ -52,6 +56,10 @@ impl ComputeAccessTier {
             (Self::Catalog, None) => "compute.catalog".to_string(),
             (Self::IsolatedBuild, Some(id)) => format!("compute.exec.isolated.{id}"),
             (Self::IsolatedBuild, None) => "compute.exec.isolated.*".to_string(),
+            (Self::ContainerEngineSetup, Some(id)) => {
+                format!("compute.container_engine.manage.{id}")
+            }
+            (Self::ContainerEngineSetup, None) => "compute.container_engine.manage.*".to_string(),
             (Self::DirectSsh, Some(id)) => format!("compute.ssh.direct.{id}"),
             (Self::DirectSsh, None) => "compute.ssh.direct.*".to_string(),
         }
@@ -359,6 +367,10 @@ pub struct ComputeCapabilities {
     /// Active reachable container runtime (`"docker"` or `"podman"`), if running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_runtime: Option<String>,
+    /// Optional `DOCKER_HOST` socket URI discovered for a MetroDeck-managed Colima/OrbStack engine
+    /// (e.g. `unix:///Users/owner/.colima/metrodeck/docker.sock`) when the default socket is inactive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_docker_host: Option<String>,
     /// Diagnostic note when a container CLI is installed without a running engine (e.g. colima/Docker Desktop stopped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_engine_note: Option<String>,
@@ -713,4 +725,100 @@ pub struct OwnerActivityRequest {
     pub owner_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Lifecycle action for managing a MetroDeck-provided container engine on an Operator Fleet host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerEngineAction {
+    /// Inspect installed CLIs, running container engine, and Colima/Podman profile status (read-only).
+    Status,
+    /// Install (via Homebrew on macOS) and start a dedicated MetroDeck container VM outside the job sandbox.
+    Setup,
+    /// Start the MetroDeck-managed container VM with configured CPU, memory, and disk caps.
+    Start,
+    /// Stop the MetroDeck-managed container VM to reclaim RAM and CPU.
+    Stop,
+    /// Delete the MetroDeck-managed container VM and free its disk image.
+    Teardown,
+}
+
+impl Default for ContainerEngineAction {
+    fn default() -> Self {
+        Self::Status
+    }
+}
+
+impl ContainerEngineAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Setup => "setup",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Teardown => "teardown",
+        }
+    }
+}
+
+/// Request to inspect or manage a host's container engine via MetroDeck's allowlisted broker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerEngineRequest {
+    pub infra_id: String,
+    #[serde(default)]
+    pub action: ContainerEngineAction,
+    /// Optional CPU core allocation for the container VM (1..=64, clamped to host policy ceiling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    /// Optional memory allocation in GiB for the container VM (1..=256, default 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u32>,
+    /// Optional virtual disk size in GiB for the container VM (10..=512, default 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gb: Option<u32>,
+    /// Optional Colima profile name (default `"metrodeck"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Signed delegated authorization proof attached by a coordinator forwarding to a remote host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_grant: Option<ComputeDelegatedGrant>,
+}
+
+/// Result of inspecting or managing a host's container engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerEngineResponse {
+    pub ok: bool,
+    pub infra_id: String,
+    pub host_name: String,
+    pub os: String,
+    pub action: ContainerEngineAction,
+    pub profile: String,
+    pub container_engine_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_host: Option<String>,
+    #[serde(default)]
+    pub brew_available: bool,
+    #[serde(default)]
+    pub colima_available: bool,
+    #[serde(default)]
+    pub lima_available: bool,
+    #[serde(default)]
+    pub docker_cli_installed: bool,
+    #[serde(default)]
+    pub podman_cli_installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_memory_gb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_disk_gb: Option<u32>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_tail: String,
 }

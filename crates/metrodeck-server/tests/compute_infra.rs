@@ -1028,9 +1028,9 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         "cache_volume must persist output between jobs: {:?}",
         job2.stdout_tail
     );
-    // Documented defaults applied when limits omitted
+    // Documented defaults applied when limits omitted (4 GiB RAM, 64 GiB disk)
     assert_eq!(job2.effective_memory_mb, Some(4096));
-    assert_eq!(job2.effective_disk_mb, Some(10240));
+    assert_eq!(job2.effective_disk_mb, Some(65536));
 
     // 3. Another session on A is refused
     let err_other_session = metrodeck_server::compute::start_compute_job(
@@ -1382,6 +1382,7 @@ async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_ou
         container_cli_installed: true,
         container_engine_running: false,
         container_runtime: None,
+        container_docker_host: None,
         container_engine_note: Some("docker CLI is installed, but no container engine is running".into()),
         bwrap_available: false,
         seatbelt_available: false,
@@ -1899,6 +1900,14 @@ async fn issue_4_5_6_limits_priority_isolation_details_and_workspace_sync_manife
     let le = commit_job
         .limits_enforcement
         .expect("limits_enforcement must be returned");
+    #[cfg(unix)]
+    {
+        assert_eq!(le.enforced_by, "process_group_watchdog_and_rlimit");
+        assert_eq!(le.cpu, "enforced");
+        assert_eq!(le.memory, "enforced");
+        assert_eq!(le.disk, "enforced");
+    }
+    #[cfg(not(unix))]
     assert_eq!(le.memory, "advisory_only");
     assert_eq!(le.priority, "enforced");
 
