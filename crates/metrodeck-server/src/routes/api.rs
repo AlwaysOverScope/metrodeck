@@ -10,8 +10,8 @@ use metrodeck_protocol::{
     ToolDefinition, ToolInvokeRequest, UpdateProjectInfrasRequest, UpdateTaskRequest,
     UpdateUsageConfigRequest, UpsertEntityRequest, UpsertProviderIntegrationRequest,
 };
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
@@ -26,10 +26,57 @@ fn err(code: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (code, Json(json!({ "ok": false, "error": msg.into() })))
 }
 
-pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
+pub(crate) fn resolve_health_auth_summary(
+    state: &AppState,
+    is_non_loopback_peer: bool,
+) -> (
+    metrodeck_protocol::InfraAuthMode,
+    Option<metrodeck_protocol::InfraAuthMode>,
+    bool,
+) {
+    let local_cfg = crate::infra_registry::get_local_infra_config(state);
+    let peer_listener_active = state.peer_listener.is_active();
+    let peer_auth_mode = if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled {
+        Some(state.config.auth_mode)
+    } else if local_cfg.enabled
+        && local_cfg.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled
+    {
+        Some(local_cfg.auth_mode)
+    } else {
+        None
+    };
+    let effective_auth_mode =
+        if state.config.auth_mode != metrodeck_protocol::InfraAuthMode::Disabled {
+            state.config.auth_mode
+        } else if is_non_loopback_peer {
+            peer_auth_mode.unwrap_or(metrodeck_protocol::InfraAuthMode::Disabled)
+        } else {
+            metrodeck_protocol::InfraAuthMode::Disabled
+        };
+    (effective_auth_mode, peer_auth_mode, peer_listener_active)
+}
+
+pub async fn health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<axum::extract::Extension<ConnectInfo<std::net::SocketAddr>>>,
+) -> ApiResult<Value> {
     let latest_seq = state.store.latest_seq().unwrap_or(0);
-    let auth_mode = state.config.auth_mode;
-    let oidc_audience_configured = if auth_mode == metrodeck_protocol::InfraAuthMode::Oidc {
+    let has_forwarded = headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("forwarded")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("cf-connecting-ip");
+    let is_non_loopback_peer = connect_info
+        .as_ref()
+        .is_some_and(|axum::extract::Extension(ConnectInfo(addr))| !addr.ip().is_loopback())
+        || has_forwarded;
+
+    let (auth_mode, peer_auth_mode, peer_listener_active) =
+        resolve_health_auth_summary(&state, is_non_loopback_peer);
+    let oidc_audience_configured = if auth_mode == metrodeck_protocol::InfraAuthMode::Oidc
+        || peer_auth_mode == Some(metrodeck_protocol::InfraAuthMode::Oidc)
+    {
         Some(crate::auth::daemon_oidc_audience_configured(&state))
     } else {
         None
@@ -40,6 +87,7 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
         "instance_id": state.instance_id,
         "auth_mode": auth_mode,
         "auth_required": auth_mode != metrodeck_protocol::InfraAuthMode::Disabled,
+        "peer_listener_active": peer_listener_active,
         "client_only": state.config.client_only,
         "headless": state.config.headless,
         "can_host_local_sessions": state.config.can_host_local_sessions(),
@@ -52,6 +100,9 @@ pub async fn health(State(state): State<AppState>) -> ApiResult<Value> {
         "latest_seq": latest_seq,
         "time": Utc::now(),
     });
+    if let Some(pm) = peer_auth_mode {
+        payload["peer_auth_mode"] = json!(pm);
+    }
     if let Some(configured) = oidc_audience_configured {
         payload["oidc_audience_configured"] = json!(configured);
     }
@@ -5342,5 +5393,49 @@ mod apply_sessions_target_tests {
         // A peer's id must be forwarded: running it here would switch this machine's sessions
         // to a local account that merely shares the id (every daemon seeds `int_anthropic`).
         assert!(!apply_sessions_target_is_local(&state, Some("labhost-daemon")));
+    }
+
+    #[tokio::test]
+    async fn health_reports_effective_peer_oidc_auth_on_non_loopback_and_peer_auth_mode_on_loopback() {
+        let state = AppState::new(AppConfig::default(), Store::open_in_memory().unwrap());
+        // Simulate Desktop Local Hosting enabled with OIDC while primary loopback config is Disabled
+        let mut local_cfg = crate::infra_registry::get_local_infra_config(&state);
+        local_cfg.enabled = true;
+        local_cfg.auth_mode = metrodeck_protocol::InfraAuthMode::Oidc;
+        let _ = state.store.set_system_setting(
+            crate::infra_registry::LOCAL_INFRA_SETTING_KEY,
+            &local_cfg,
+        );
+
+        // 1. Loopback request (`127.0.0.1`) keeps `auth_required: false` for local Desktop UI
+        //    while explicitly advertising `peer_auth_mode: "oidc"`.
+        let loopback_resp = health(
+            State(state.clone()),
+            HeaderMap::new(),
+            Some(axum::extract::Extension(ConnectInfo(
+                "127.0.0.1:50000".parse().unwrap(),
+            ))),
+        )
+        .await
+        .expect("loopback health")
+        .0;
+        assert_eq!(loopback_resp["auth_mode"], "disabled");
+        assert_eq!(loopback_resp["auth_required"], false);
+        assert_eq!(loopback_resp["peer_auth_mode"], "oidc");
+
+        // 2. Non-loopback peer request (`192.168.77.10`) reports the true peer OIDC enforcement!
+        let peer_resp = health(
+            State(state.clone()),
+            HeaderMap::new(),
+            Some(axum::extract::Extension(ConnectInfo(
+                "192.168.77.10:50000".parse().unwrap(),
+            ))),
+        )
+        .await
+        .expect("peer health")
+        .0;
+        assert_eq!(peer_resp["auth_mode"], "oidc");
+        assert_eq!(peer_resp["auth_required"], true);
+        assert_eq!(peer_resp["peer_auth_mode"], "oidc");
     }
 }
