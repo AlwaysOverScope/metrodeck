@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.3.25] - 2026-12-28
+
+- **Default Agent Driving & `WaitingOnSubagents` Responsiveness**: Sessions waiting on background subagents or tasks (both tmux and ACP) now answer incoming user and inter-agent messages immediately without cancelling running background work, with fixed `pane_looks_busy` detection for background-subagent lines, ACP turn-end tail-draining, and automatic `queue_supervisor` draining and stale-`Working` recovery.
+- **Busy-Machine Terminal Retention**: Aligned peer terminal retention grace to 10 minutes (matching federated sessions), raised per-peer terminal fetch timeout to 5s, prevented error payloads from clearing cached terminals, and added client-side terminal reconciliation so terminals in Sessions no longer disappear when a machine is under heavy load.
+- **Ctrl+Enter Queue Head Targeting**: Pressing `Ctrl+Enter` / `Cmd+Enter` with an empty composer now highlights and sends the first (FIFO head) runnable queued message rather than the most recent item across Work and SpecFlow.
+- **Operator Fleet Reliability, Isolation & Windows Hardening**:
+  - Host container capability now requires a reachable container engine (`docker info` / `podman info`), preventing Homebrew/CLI-only installs from locking out `sandbox_dir` jobs, with explicit operator-approved `sandbox_dir` overrides.
+  - Hardened Windows Operator Fleet execution (Docker `-v` verbatim path normalization, Windows `sandbox_dir` env and `cmd /C` fallback, `.cmd`/`.bat` tool detection, process-tree termination, and upgrade guidance for pre-v0.3.24 hosts).
+  - Added per-job `priority` (`low` / `normal` / `high`), target-host CPU ceiling validation, explicit `limits_enforcement` and `isolation_details` reporting, macOS Seatbelt (`sandbox-exec`) & Linux `bwrap` OS sandboxing for `sandbox_dir`, and `sync_workspace` archive/commit/dry-run manifests.
+  - Deduplicated repeated pending/active Operator Fleet & access approval prompts, added `POST /api/v1/mcp/tokens/revoke` for live MCP token revocation/key rotation, and persisted in-flight inter-session messages across daemon restarts with `[MetroDeck Delivery Failed]` sender notifications.
+- **Release Completeness Gate**: CI now verifies all platform release binaries are built before publishing tags, and the daemon updater only advertises updates once a downloadable binary exists for the host's target triple.
+
 ## [v0.3.24] - 2026-12-27
 
 ### Features
