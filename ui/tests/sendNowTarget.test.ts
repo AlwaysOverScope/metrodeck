@@ -35,23 +35,21 @@ test('text in the composer is always the target', () => {
   );
 });
 
-test('an empty composer forces the prompt just queued', () => {
-  // The reported gap: Enter queued it, the composer emptied, and the button went with the text.
+test('an empty composer forces the first queued prompt in FIFO order', () => {
   assert.deepEqual(
     resolveSendNowTarget({
       ...EMPTY,
       queued: [
-        { id: 'old', createdAt: T(1) },
-        { id: 'newest', createdAt: T(3) },
         { id: 'middle', createdAt: T(2) },
+        { id: 'first', createdAt: T(1) },
+        { id: 'newest', createdAt: T(3) },
       ],
     }),
-    { kind: 'queued', id: 'newest' }
+    { kind: 'queued', id: 'first' }
   );
 });
 
-test('the newest is chosen, not the head of the queue', () => {
-  // Taking the head would run something queued minutes ago instead of the one being chased.
+test('the head of the queue is chosen, not the most recent', () => {
   const out = resolveSendNowTarget({
     ...EMPTY,
     queued: [
@@ -59,7 +57,7 @@ test('the newest is chosen, not the head of the queue', () => {
       { id: 'tail', createdAt: T(9) },
     ],
   });
-  assert.deepEqual(out, { kind: 'queued', id: 'tail' });
+  assert.deepEqual(out, { kind: 'queued', id: 'head' });
 });
 
 test('nothing queued and nothing typed does nothing', () => {
@@ -91,30 +89,30 @@ test('a prompt waiting on a disconnected machine is never the target', () => {
   );
 });
 
-test('a blocked newest falls through to the newest runnable one', () => {
+test('a blocked head falls through to the first runnable queued prompt', () => {
   const out = resolveSendNowTarget({
     ...EMPTY,
     queued: [
-      { id: 'runnable', createdAt: T(2) },
-      { id: 'blocked', createdAt: T(8), waitingForInfra: 'mac-mini' },
+      { id: 'blocked', createdAt: T(1), waitingForInfra: 'mac-mini' },
+      { id: 'runnable-first', createdAt: T(2) },
+      { id: 'runnable-later', createdAt: T(8) },
     ],
   });
-  assert.deepEqual(out, { kind: 'queued', id: 'runnable' });
+  assert.deepEqual(out, { kind: 'queued', id: 'runnable-first' });
 });
 
-test('queued prompts with no timestamps fall back to queue order', () => {
+test('queued prompts with no timestamps fall back to first in queue order', () => {
   // Locally-created items can be in flight before the server stamps them; the list is already
-  // kept in order, so the last one is still the most recent.
+  // kept in FIFO order, so the first entry is the head.
   const out = resolveSendNowTarget({
     ...EMPTY,
     queued: [{ id: 'first' }, { id: 'second' }],
   });
-  assert.deepEqual(out, { kind: 'queued', id: 'second' });
+  assert.deepEqual(out, { kind: 'queued', id: 'first' });
 });
 
-test('two prompts queued in the same instant resolve to the later one', () => {
-  // A batch submit can stamp several identically; the queue is kept newest-last, so list order
-  // is the tiebreak that matches what the reader just did.
+test('two prompts queued in the same instant resolve to the earlier one', () => {
+  // A batch submit can stamp several identically; keep FIFO list order so the first entry wins.
   const out = resolveSendNowTarget({
     ...EMPTY,
     queued: [
@@ -122,10 +120,10 @@ test('two prompts queued in the same instant resolve to the later one', () => {
       { id: 'later', createdAt: T(5) },
     ],
   });
-  assert.deepEqual(out, { kind: 'queued', id: 'later' });
+  assert.deepEqual(out, { kind: 'queued', id: 'earlier' });
 });
 
-test('Ctrl held with empty composer and queued messages shows double arrow and arms send-queued', () => {
+test('Ctrl held with empty composer and queued messages shows double arrow and arms first queued item', () => {
   const cue = resolveComposerCtrlCue({
     ctrlHeld: true,
     isSessionBusy: true,
@@ -137,7 +135,7 @@ test('Ctrl held with empty composer and queued messages shows double arrow and a
     ],
   });
   assert.equal(cue.armed, true);
-  assert.deepEqual(cue.target, { kind: 'queued', id: 'q2' });
+  assert.deepEqual(cue.target, { kind: 'queued', id: 'q1' });
   assert.equal(cue.showDoubleArrow, true);
   assert.equal(cue.forceShowSubmitForQueued, true);
   assert.equal(cue.highlightSendNow, false);

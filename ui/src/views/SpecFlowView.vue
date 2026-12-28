@@ -198,7 +198,7 @@ function onAgentComposerKeydown(e: KeyboardEvent) {
     return;
   }
 
-  // Ctrl/Cmd+Enter sends past a running turn (composer text or newest queued prompt); plain Enter sends; Shift+Enter is a newline.
+  // Ctrl/Cmd+Enter sends past a running turn (composer text or first queued prompt); plain Enter sends; Shift+Enter is a newline.
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     if (isRecalling.value) return void saveQueueRecallEdit();
