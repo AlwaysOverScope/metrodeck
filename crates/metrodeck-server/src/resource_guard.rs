@@ -175,6 +175,11 @@ pub fn tmux_agent_prefix_args(_state: &AppState) -> Vec<String> {
 /// Construct a `tokio::process::Command` for a spawned ACP child process with Linux headroom
 /// isolation (`systemd-run --user --scope` when verified available, plus `pre_exec` `nice +10`
 /// and best-effort lowest `ioprio` inherited by all descendant compilers/test runners).
+///
+/// On Unix, ALWAYS places the ACP child into its own process group (`setpgid(0, 0)`) so shutdown
+/// and orphan reaping can terminate the entire session tree cleanly, and on Linux sets
+/// `PR_SET_PDEATHSIG(SIGTERM)` with a parent-PID race check so even a `SIGKILL`/OOM daemon crash
+/// never leaves an orphaned ACP agent running alongside a newly resumed copy after restart.
 pub fn build_acp_child_command(
     state: &AppState,
     bin: &str,
@@ -183,9 +188,10 @@ pub fn build_acp_child_command(
 ) -> tokio::process::Command {
     #[cfg(target_os = "linux")]
     {
-        if apply_headroom && !resource_limits_disabled() {
+        let use_headroom = apply_headroom && !resource_limits_disabled();
+        let (mut cmd, nice_opt) = if use_headroom {
             let policy = resolve_agent_resource_policy(state);
-            let mut cmd = if systemd_user_scope_available() {
+            let c = if systemd_user_scope_available() {
                 let mut c = tokio::process::Command::new("systemd-run");
                 c.args([
                     "--user",
@@ -210,32 +216,64 @@ pub fn build_acp_child_command(
                 c.args(args);
                 c
             };
-            apply_linux_child_priority_pre_exec(&mut cmd, policy.nice_level);
-            return cmd;
-        }
+            (c, Some(policy.nice_level))
+        } else {
+            let mut c = tokio::process::Command::new(bin);
+            c.args(args);
+            (c, None)
+        };
+        apply_linux_acp_child_pre_exec(&mut cmd, nice_opt);
+        return cmd;
     }
-    let _ = (state, apply_headroom);
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(args);
-    cmd
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = (state, apply_headroom);
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(args);
+        // SAFETY: Only async-signal-safe `setpgid(0, 0)` runs between `fork()` and `exec()`.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        return cmd;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, apply_headroom);
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(args);
+        cmd
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_child_priority_pre_exec(cmd: &mut tokio::process::Command, nice_level: i32) {
-    // SAFETY: Only async-signal-safe raw syscalls (`setpriority`, `ioprio_set`) are invoked
-    // between `fork()` and `exec()`; no heap allocations, locks, or Rust std I/O occur.
+fn apply_linux_acp_child_pre_exec(cmd: &mut tokio::process::Command, nice_level: Option<i32>) {
+    let parent_pid = unsafe { libc::getpid() };
+    // SAFETY: Only async-signal-safe raw syscalls (`setpgid`, `prctl`, `getppid`, `_exit`,
+    // `setpriority`, `ioprio_set`) are invoked between `fork()` and `exec()`; no heap
+    // allocations, locks, or Rust std I/O occur.
     unsafe {
         cmd.pre_exec(move || {
-            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, nice_level as libc::c_int);
-            // IOPRIO_WHO_PROCESS = 1, IOPRIO_CLASS_BE = 2, priority = 7 (lowest best-effort)
-            const IOPRIO_WHO_PROCESS: libc::c_long = 1;
-            const IOPRIO_BE_LOWEST: libc::c_long = (2 << 13) | 7;
-            let _ = libc::syscall(
-                libc::SYS_ioprio_set,
-                IOPRIO_WHO_PROCESS,
-                0 as libc::c_long,
-                IOPRIO_BE_LOWEST,
-            );
+            let _ = libc::setpgid(0, 0);
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0);
+            // Close the race window where the parent daemon died between fork() and prctl().
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            if let Some(nice) = nice_level {
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, nice as libc::c_int);
+                // IOPRIO_WHO_PROCESS = 1, IOPRIO_CLASS_BE = 2, priority = 7 (lowest best-effort)
+                const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+                const IOPRIO_BE_LOWEST: libc::c_long = (2 << 13) | 7;
+                let _ = libc::syscall(
+                    libc::SYS_ioprio_set,
+                    IOPRIO_WHO_PROCESS,
+                    0 as libc::c_long,
+                    IOPRIO_BE_LOWEST,
+                );
+            }
             Ok(())
         });
     }

@@ -22,10 +22,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use metrodeck_protocol::{
     AgentActivityInfo, AgentRuntime, AgentSessionSpec, EntityStatus, InteractivePromptInfo,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
@@ -136,6 +137,8 @@ pub struct AcpSessionHandle {
     pub protocol: AcpProtocolKind,
     pub yolo: bool,
     pub session_id: RwLock<String>,
+    credentials_dir: PathBuf,
+    child_pid: Option<u32>,
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
     next_rpc_id: AtomicU64,
@@ -828,6 +831,10 @@ impl AcpManager {
         agent_id: &str,
         initial_cid: Option<String>,
     ) -> Result<Arc<AcpSessionHandle>, String> {
+        // Ensure no orphaned ACP process from a previous daemon instance is still running for
+        // this session before spawning a new child on the same workspace.
+        let _ = reap_orphaned_acp_process_for_agent(state, agent_id).await;
+
         let override_bin = self.bin_override.read().await.clone();
         let spawn_cfg = build_acp_spawn_config(state, spec, override_bin.as_deref()).await?;
 
@@ -917,12 +924,19 @@ impl AcpManager {
             }
         }
 
+        let child_pid = child.id();
+        if let Some(pid) = child_pid {
+            save_acp_child_pid(&state.config.credentials_dir, agent_id, pid);
+        }
+
         let handle = Arc::new(AcpSessionHandle {
             agent_id: agent_id.to_string(),
             project_id: spec.project_id.clone(),
             protocol: spawn_cfg.protocol,
             yolo: spawn_cfg.yolo_enabled,
             session_id: RwLock::new(initial_cid.clone().unwrap_or_default()),
+            credentials_dir: state.config.credentials_dir.clone(),
+            child_pid,
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
             next_rpc_id: AtomicU64::new(1),
@@ -1007,7 +1021,7 @@ impl AcpManager {
                             }
                         };
                         handle.closed.store(true, Ordering::Relaxed);
-                        let _ = handle.child.lock().await.kill().await;
+                        terminate_acp_handle_process(&handle).await;
                         return Err(format!("{e}{detail}"));
                     }
                 }
@@ -1027,7 +1041,7 @@ impl AcpManager {
                         if tail.is_empty() { String::new() } else { format!(": {tail}") }
                     };
                     handle.closed.store(true, Ordering::Relaxed);
-                    let _ = handle.child.lock().await.kill().await;
+                    terminate_acp_handle_process(&handle).await;
                     return Err(format!("{e}{detail}"));
                 }
             }
@@ -2181,7 +2195,7 @@ impl AcpManager {
         }
         handle.closed.store(true, Ordering::Relaxed);
         handle.fail_all_pending(reason).await;
-        let _ = handle.child.lock().await.kill().await;
+        terminate_acp_handle_process(handle).await;
     }
 
     /// Tear down any live ACP child for `agent_id` while preserving its retained transcript
@@ -2196,7 +2210,7 @@ impl AcpManager {
         handle
             .fail_all_pending("ACP session recycled for recovery")
             .await;
-        let _ = handle.child.lock().await.kill().await;
+        terminate_acp_handle_process(&handle).await;
     }
 
     /// [`Self::recycle_session_preserving_transcript`], but only while nothing is running.
@@ -2249,8 +2263,331 @@ impl AcpManager {
         }
         handle.closed.store(true, Ordering::Relaxed);
         handle.fail_all_pending("ACP session closed").await;
-        let _ = handle.child.lock().await.kill().await;
+        terminate_acp_handle_process(&handle).await;
     }
+
+    /// Terminate all live ACP child processes cleanly on daemon shutdown (`SIGTERM` / `SIGINT`)
+    /// so restarting `metrodeck-daemon` (under `KillMode=process` or separate `systemd-run --scope`
+    /// slices) NEVER leaves an orphaned copy of an ACP session editing files while the new daemon
+    /// resumes the same session.
+    pub async fn close_all_sessions(&self) -> usize {
+        let handles: Vec<Arc<AcpSessionHandle>> = {
+            let mut guard = self.sessions.write().await;
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        let count = handles.len();
+        if count == 0 {
+            return 0;
+        }
+        let futs = handles.into_iter().map(|handle| async move {
+            handle.closed.store(true, Ordering::Relaxed);
+            handle
+                .fail_all_pending("MetroDeck daemon shutting down")
+                .await;
+            terminate_acp_handle_process(&handle).await;
+        });
+        futures_util::future::join_all(futs).await;
+        count
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedAcpChildPid {
+    agent_id: String,
+    pid: u32,
+    daemon_pid: u32,
+    /// Linux `/proc/<pid>/stat` field 22 (`starttime` ticks since boot), preventing false kills
+    /// if the OS later recycles the same PID for an unrelated process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proc_start_ticks: Option<u64>,
+    started_at: DateTime<Utc>,
+}
+
+fn acp_pids_dir(credentials_dir: &Path) -> PathBuf {
+    credentials_dir.join("acp-pids")
+}
+
+fn acp_pid_safe_id(agent_id: &str) -> String {
+    agent_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn acp_pid_file_path(credentials_dir: &Path, agent_id: &str) -> PathBuf {
+    acp_pids_dir(credentials_dir).join(format!("{}.json", acp_pid_safe_id(agent_id)))
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_proc_start_ticks(pid: u32) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = raw.rfind(')')?;
+    let rest = raw.get(rparen + 1..)?.trim();
+    let mut fields = rest.split_whitespace();
+    // Field 3 (index 0 after comm) is process state; treat zombies/dead as already gone.
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X" | "x") {
+        return None;
+    }
+    // Field 22 overall = index 18 after state (index 19 after comm).
+    fields.nth(18)?.parse::<u64>().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_linux_proc_start_ticks(_pid: u32) -> Option<u64> {
+    None
+}
+
+fn is_persisted_acp_pid_alive(entry: &PersistedAcpChildPid) -> bool {
+    if entry.pid == 0 || entry.pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(current_ticks) = read_linux_proc_start_ticks(entry.pid) else {
+            return false;
+        };
+        if let Some(expected_ticks) = entry.proc_start_ticks {
+            return current_ticks == expected_ticks;
+        }
+        true
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let rc = unsafe { libc::kill(entry.pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {}", entry.pid);
+        std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/NH"])
+            .output()
+            .ok()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains(&entry.pid.to_string())
+            })
+            .unwrap_or(false)
+    }
+}
+
+fn save_acp_child_pid(credentials_dir: &Path, agent_id: &str, pid: u32) {
+    let dir = acp_pids_dir(credentials_dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let entry = PersistedAcpChildPid {
+        agent_id: agent_id.to_string(),
+        pid,
+        daemon_pid: std::process::id(),
+        proc_start_ticks: read_linux_proc_start_ticks(pid),
+        started_at: Utc::now(),
+    };
+    if let Ok(body) = serde_json::to_string(&entry) {
+        let path = acp_pid_file_path(credentials_dir, agent_id);
+        let _ = crate::net_security::write_secret_file_atomic(&path, body.as_bytes());
+    }
+}
+
+fn clear_acp_child_pid_if_matches(credentials_dir: &Path, agent_id: &str, pid: u32) {
+    let path = acp_pid_file_path(credentials_dir, agent_id);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(entry) = serde_json::from_str::<PersistedAcpChildPid>(&raw) {
+            if entry.pid == pid && entry.daemon_pid == std::process::id() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+async fn terminate_persisted_acp_pid(entry: &PersistedAcpChildPid) -> bool {
+    if !is_persisted_acp_pid_alive(entry) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let pgid = entry.pid as libc::pid_t;
+        // Signal the entire process group first (ACP child + any running tool/shell children),
+        // then the PID directly in case it did not become a group leader.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGTERM);
+            let _ = libc::kill(pgid, libc::SIGTERM);
+        }
+        let grace_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < grace_deadline {
+            if !is_persisted_acp_pid_alive(entry) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+            let _ = libc::kill(pgid, libc::SIGKILL);
+        }
+        let kill_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < kill_deadline {
+            if !is_persisted_acp_pid_alive(entry) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+    #[cfg(windows)]
+    {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/PID", &entry.pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        true
+    }
+}
+
+async fn terminate_acp_handle_process(handle: &AcpSessionHandle) {
+    #[cfg(unix)]
+    if let Some(pid) = handle.child_pid {
+        if pid > 0 && pid != std::process::id() {
+            let pgid = pid as libc::pid_t;
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGTERM);
+                let _ = libc::kill(pgid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(400);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = handle.child.lock().await.try_wait() {
+                    exited = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            if !exited {
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                    let _ = libc::kill(pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = handle.child.lock().await.kill().await;
+    if let Some(pid) = handle.child_pid {
+        clear_acp_child_pid_if_matches(&handle.credentials_dir, &handle.agent_id, pid);
+    }
+}
+
+/// Reap any orphaned ACP child process left behind by a previous `metrodeck-daemon` instance
+/// for `agent_id`. Safe against PID reuse via Linux `/proc/<pid>/stat` start-time verification.
+pub async fn reap_orphaned_acp_process_for_agent(state: &AppState, agent_id: &str) -> bool {
+    let path = acp_pid_file_path(&state.config.credentials_dir, agent_id);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        let _ = std::fs::remove_file(&path);
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        let _ = std::fs::remove_file(&path);
+        return false;
+    };
+    let Ok(entry) = serde_json::from_str::<PersistedAcpChildPid>(&raw) else {
+        let _ = std::fs::remove_file(&path);
+        return false;
+    };
+    if entry.daemon_pid == std::process::id() {
+        return false;
+    }
+    let reaped = if is_persisted_acp_pid_alive(&entry) {
+        tracing::warn!(
+            agent_id = %entry.agent_id,
+            pid = entry.pid,
+            old_daemon_pid = entry.daemon_pid,
+            "reaping orphaned ACP session process from previous daemon before resuming/spawning"
+        );
+        terminate_persisted_acp_pid(&entry).await
+    } else {
+        false
+    };
+    let _ = std::fs::remove_file(&path);
+    reaped
+}
+
+/// On daemon startup (strictly BEFORE `resume_interrupted_acp_turns`), reap any orphaned ACP
+/// child processes left alive by a previous daemon instance (e.g. `SIGKILL`, crash, or
+/// `KillMode=process` restart) so a resumed session can NEVER run concurrently with its old copy.
+pub async fn reap_orphaned_acp_processes(state: &AppState) -> usize {
+    let dir = acp_pids_dir(&state.config.credentials_dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            return 0;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut paths = Vec::new();
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            paths.push(path);
+        }
+    }
+    let mut reaped = 0usize;
+    for path in paths {
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        let Ok(entry) = serde_json::from_str::<PersistedAcpChildPid>(&raw) else {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        };
+        if entry.daemon_pid == std::process::id() {
+            continue;
+        }
+        if is_persisted_acp_pid_alive(&entry) {
+            tracing::warn!(
+                agent_id = %entry.agent_id,
+                pid = entry.pid,
+                old_daemon_pid = entry.daemon_pid,
+                "reaping orphaned ACP session process from previous daemon on startup"
+            );
+            if terminate_persisted_acp_pid(&entry).await {
+                reaped += 1;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    reaped
 }
 
 /// Tell clients an ACP permission card is gone so it can never linger as an unanswerable prompt.
@@ -2743,6 +3080,9 @@ async fn acp_stdout_reader_loop(
             _ => String::new(),
         }
     };
+    if let Some(pid) = handle.child_pid {
+        clear_acp_child_pid_if_matches(&handle.credentials_dir, &handle.agent_id, pid);
+    }
     let close_reason = if stderr_snippet.is_empty() {
         format!("ACP stdio stream closed{exit_detail}")
     } else {
@@ -8344,6 +8684,179 @@ for line in sys.stdin:
         assert_eq!(snap.messages[3].text, "Codex steered: use rust not python");
 
         state.acp.close_session(agent_id).await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_orphaned_acp_processes_kills_surviving_process_group_and_guards_pid_reuse() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-orphan-reap-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let creds_dir = tmp_dir.join("creds");
+        std::fs::create_dir_all(&creds_dir).unwrap();
+
+        let cfg = crate::state::AppConfig {
+            credentials_dir: creds_dir.clone(),
+            workspaces_dir: tmp_dir.join("ws"),
+            db_path: tmp_dir.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+
+        // 1. Spawn a real process group that spawns a grandchild (`sleep 60 & wait`) to simulate
+        //    an orphaned ACP child + active tool subprocess left alive after a daemon restart.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 60 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut orphan_child = cmd.spawn().expect("spawn simulated orphan ACP child");
+        let orphan_pid = orphan_child.id().expect("orphan child pid");
+        // Give `sh` a moment to spawn its grandchild `sleep 60`
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let orphan_entry = PersistedAcpChildPid {
+            agent_id: "agt-orphan-1".into(),
+            pid: orphan_pid,
+            daemon_pid: std::process::id().wrapping_add(100_000),
+            proc_start_ticks: read_linux_proc_start_ticks(orphan_pid),
+            started_at: Utc::now(),
+        };
+        std::fs::create_dir_all(acp_pids_dir(&creds_dir)).unwrap();
+        std::fs::write(
+            acp_pid_file_path(&creds_dir, "agt-orphan-1"),
+            serde_json::to_string(&orphan_entry).unwrap(),
+        )
+        .unwrap();
+
+        // 2. Spawn a second unrelated process and write a PID file with a MISMATCHED start-tick
+        //    value (Linux) to verify PID-reuse protection never kills an unrelated process!
+        #[cfg(target_os = "linux")]
+        let mut unrelated_child = {
+            let mut c = tokio::process::Command::new("sleep");
+            c.arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let ch = c.spawn().expect("spawn unrelated process");
+            let upid = ch.id().unwrap();
+            let real_ticks = read_linux_proc_start_ticks(upid).unwrap();
+            let mismatched = PersistedAcpChildPid {
+                agent_id: "agt-reused-pid".into(),
+                pid: upid,
+                daemon_pid: std::process::id().wrapping_add(100_001),
+                proc_start_ticks: Some(real_ticks.wrapping_add(9999)),
+                started_at: Utc::now(),
+            };
+            std::fs::write(
+                acp_pid_file_path(&creds_dir, "agt-reused-pid"),
+                serde_json::to_string(&mismatched).unwrap(),
+            )
+            .unwrap();
+            ch
+        };
+
+        let reaped = reap_orphaned_acp_processes(&state).await;
+        assert_eq!(reaped, 1, "only the genuine orphaned ACP process should be reaped");
+
+        // Reap our own child wait handle so Linux clears any zombie entry
+        let status = tokio::time::timeout(Duration::from_secs(2), orphan_child.wait())
+            .await
+            .expect("orphan ACP child must exit promptly when reaped")
+            .expect("wait on orphan child");
+        assert!(!status.success(), "orphan child must have been terminated");
+        assert!(
+            !acp_pid_file_path(&creds_dir, "agt-orphan-1").exists(),
+            "orphan PID marker must be cleaned up"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                unrelated_child.try_wait().unwrap().is_none(),
+                "PID-reuse guard must NOT kill an unrelated process with mismatched start ticks"
+            );
+            let _ = unrelated_child.kill().await;
+            let _ = unrelated_child.wait().await;
+            assert!(
+                !acp_pid_file_path(&creds_dir, "agt-reused-pid").exists(),
+                "stale mismatched PID marker must still be removed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_all_sessions_terminates_live_children_and_clears_pid_markers() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mdt-acp-close-all-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let creds_dir = tmp_dir.join("creds");
+        let ws_dir = tmp_dir.join("ws");
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let fake_script = tmp_dir.join("fake-acp-close-all.sh");
+        std::fs::write(
+            &fake_script,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n' ;;\n    *\"\\\"session/new\\\"\"*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-close-all\"}}\\n' ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_script, perms).unwrap();
+        }
+
+        let cfg = crate::state::AppConfig {
+            credentials_dir: creds_dir.clone(),
+            workspaces_dir: ws_dir.clone(),
+            db_path: tmp_dir.join("test.db"),
+            ..crate::state::AppConfig::default()
+        };
+        let state = AppState::new(cfg, metrodeck_store::Store::open_in_memory().unwrap());
+        state
+            .acp
+            .set_bin_override(Some(fake_script.to_string_lossy().into_owned()))
+            .await;
+
+        let agent_id = "agt-close-all-1";
+        state
+            .store
+            .upsert_agent_session(make_acp_spec(agent_id, AgentRuntime::Agy))
+            .unwrap();
+
+        let _handle = state
+            .acp
+            .ensure_session(&state, agent_id)
+            .await
+            .expect("spawn fake ACP session");
+        let pid_path = acp_pid_file_path(&creds_dir, agent_id);
+        assert!(pid_path.exists(), "PID marker must be recorded on ACP spawn");
+
+        let closed = state.acp.close_all_sessions().await;
+        assert_eq!(closed, 1);
+        assert!(
+            !state.acp.has_live_handle(agent_id).await,
+            "session handle must be removed after close_all_sessions"
+        );
+        assert!(
+            !pid_path.exists(),
+            "PID marker must be removed after graceful close_all_sessions"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
