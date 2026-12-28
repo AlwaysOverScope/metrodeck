@@ -23,16 +23,17 @@ use std::time::Duration;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD}, Engine as _};
 use chrono::{DateTime, Utc};
 use metrodeck_policy::{EvalContext, PolicyProver};
 use metrodeck_protocol::{
     ComputeAccessTier, ComputeCapabilities, ComputeCatalogEntry, ComputeCatalogResponse,
-    ComputeDelegatedGrant, ComputeExecRequest, ComputeHostPolicy, ComputeIsolationMode,
-    ComputeJobRecord, ComputeJobStatus, ComputeTelemetry, ComputeWorkspaceSyncMode, HealthState,
+    ComputeDelegatedGrant, ComputeExecRequest, ComputeHostPolicy, ComputeIsolationDetails,
+    ComputeIsolationMode, ComputeJobPriority, ComputeJobRecord, ComputeJobStatus,
+    ComputeLimitsEnforcement, ComputeTelemetry, ComputeWorkspaceSyncMode, HealthState,
     HostComputeMode, InfraAuthMode, KillSwitchRequest, KillSwitchResponse, ManagedInfraMode,
     ManagedInfraSpec, OwnerActivityRequest, PermissionRule, PolicyDecision, PolicyEffect,
-    TelemetryHistoryPoint, UpdateComputePolicyRequest,
+    TelemetryHistoryPoint, UpdateComputePolicyRequest, WorkspaceSyncManifest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -60,6 +61,9 @@ const MAX_TIMEOUT_SECS: u64 = 3600;
 const MIN_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
 const MAX_PATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WORKSPACE_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WORKSPACE_UNPACK_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SYNC_MANIFEST_FILES: usize = 200;
 const DEFAULT_BUILD_CONTAINER_IMAGE: &str = "ubuntu:24.04";
 const DEFAULT_JOB_MEMORY_MB: u64 = 4096;
 const DEFAULT_JOB_DISK_MB: u64 = 10_240;
@@ -326,7 +330,7 @@ impl ComputeManager {
             .unwrap_or_default()
     }
 
-    fn cached_remote_capabilities(&self, infra_id: &str) -> Option<ComputeCapabilities> {
+    pub(crate) fn cached_remote_capabilities(&self, infra_id: &str) -> Option<ComputeCapabilities> {
         let guard = self.remote_caps_cache.lock().unwrap_or_else(|e| e.into_inner());
         let (ts, caps) = guard.get(infra_id)?;
         if Utc::now().signed_duration_since(*ts).num_seconds() < REMOTE_CAPS_CACHE_TTL_SECS {
@@ -336,7 +340,7 @@ impl ComputeManager {
         }
     }
 
-    fn put_remote_capabilities(&self, infra_id: &str, caps: ComputeCapabilities) {
+    pub(crate) fn put_remote_capabilities(&self, infra_id: &str, caps: ComputeCapabilities) {
         let mut guard = self.remote_caps_cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(infra_id.to_string(), (Utc::now(), caps));
     }
@@ -471,12 +475,18 @@ impl ComputeManager {
         Ok(true)
     }
 
-    /// Probe local hardware, OS, arch, and installed build toolchains (cached for 60 seconds).
+    /// Probe local hardware, OS, arch, and installed build toolchains (cached for 60s, or 15s
+    /// when a container CLI is installed without a running engine so engine startup is noticed fast).
     pub fn probe_local_capabilities(&self) -> ComputeCapabilities {
         {
             let guard = self.local_caps_cache.lock().unwrap();
             if let Some((ts, ref caps)) = *guard {
-                if Utc::now().signed_duration_since(ts).num_seconds() < 60 {
+                let ttl_secs = if caps.container_cli_installed && !caps.container_engine_running {
+                    15
+                } else {
+                    60
+                };
+                if Utc::now().signed_duration_since(ts).num_seconds() < ttl_secs {
                     return caps.clone();
                 }
             }
@@ -488,6 +498,12 @@ impl ComputeManager {
             *guard = Some((Utc::now(), caps.clone()));
         }
         caps
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_caps_cache_for_test(&self, caps: ComputeCapabilities) {
+        let mut guard = self.local_caps_cache.lock().unwrap();
+        *guard = Some((Utc::now(), caps));
     }
 }
 
@@ -677,15 +693,22 @@ pub fn validate_cache_volume_name(raw: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
-/// Validate per-job CPU, memory, and disk limits against the host's configured ceilings.
+/// Validate per-job CPU, memory, and disk limits against the target host's configured ceilings.
+/// `target_cores` is the target host's CPU core count (so a smaller coordinating machine does NOT
+/// artificially clamp jobs dispatched to a high-core remote host like a 32-core desktop).
 /// Returns `(effective_cpus, effective_memory_mb, effective_disk_mb)`.
 pub fn validate_job_resource_limits(
     req: &ComputeExecRequest,
     policy: &ComputeHostPolicy,
+    target_cores: Option<f64>,
 ) -> Result<(f64, u64, u64), String> {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get() as f64)
-        .unwrap_or(2.0);
+    let cores = target_cores
+        .filter(|c| c.is_finite() && *c >= 1.0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get() as f64)
+                .unwrap_or(2.0)
+        });
     let host_cpu_ceiling = ((cores * (policy.max_cpu_pct as f64)) / 100.0).max(0.5);
     let effective_cpus = match req.max_cpus {
         Some(v) => {
@@ -765,7 +788,7 @@ fn delegated_grant_signing_key(auth_token: Option<&str>) -> ring::hmac::Key {
 }
 
 fn delegated_grant_canonical_payload(grant: &ComputeDelegatedGrant) -> String {
-    format!(
+    let mut base = format!(
         "v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         grant.rule_id.trim(),
         grant.approval_id.as_deref().unwrap_or("").trim(),
@@ -777,7 +800,20 @@ fn delegated_grant_canonical_payload(grant: &ComputeDelegatedGrant) -> String {
         grant.capability.trim(),
         grant.issued_at.to_rfc3339(),
         grant.expires_at.to_rfc3339(),
-    )
+    );
+    // Keep v1 signature byte-identical when `approved_isolation` is None (backwards compatible
+    // with v0.3.24 peers), while binding explicit isolation approvals cryptographically when set.
+    if let Some(iso) = grant.approved_isolation {
+        base.push_str("\napproved_isolation:");
+        base.push_str(match iso {
+            ComputeIsolationMode::Auto => "auto",
+            ComputeIsolationMode::Vm => "vm",
+            ComputeIsolationMode::Container => "container",
+            ComputeIsolationMode::SandboxDir => "sandbox_dir",
+            ComputeIsolationMode::DirectSsh => "direct_ssh",
+        });
+    }
+    base
 }
 
 /// Sign a `ComputeDelegatedGrant` in-place using the peer auth bearer token shared with the target host.
@@ -845,8 +881,17 @@ fn delegated_grant_matches_local_host(
             || (!local_short.is_empty()
                 && !target_short.is_empty()
                 && target_short.eq_ignore_ascii_case(local_short)));
+    let env_computername_matches = std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .is_some_and(|cn| {
+            !target_host.is_empty()
+                && (target_host.eq_ignore_ascii_case(&cn)
+                    || (!target_short.is_empty() && target_short.eq_ignore_ascii_case(&cn)))
+        });
 
-    if id_matches || host_matches {
+    if id_matches || host_matches || env_computername_matches {
         Ok(())
     } else {
         Err(format!(
@@ -1081,12 +1126,61 @@ pub fn check_compute_authorization(
     decision
 }
 
+/// Check whether the caller has an explicit operator-approved `sandbox_dir` grant
+/// (`compute.exec.sandbox_dir.<infra_id>`) — wildcard `"*"` rules are NEVER accepted here.
+pub fn has_explicit_sandbox_dir_approval(
+    state: &AppState,
+    requester_entity_id: Option<&str>,
+    project_id: Option<&str>,
+    infra_id: &str,
+) -> bool {
+    let mut rules = state.store.list_permission_rules().unwrap_or_default();
+    rules.retain(|r| {
+        r.effect == PolicyEffect::Deny
+            || r.capability
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("compute.exec.sandbox_dir.")
+    });
+    let cap = format!("compute.exec.sandbox_dir.{infra_id}");
+    let ctx = EvalContext {
+        entity_id: requester_entity_id,
+        entity_kind: Some("agent"),
+        role: None,
+        project_id,
+        capability: &cap,
+    };
+    PolicyProver::evaluate(&ctx, &rules, None, Utc::now()).effect == PolicyEffect::Allow
+}
+
+/// Returns true ONLY when the target host has an actively running container engine
+/// (`docker` / `podman` daemon answering `info`), NOT merely because the CLI binary is on PATH.
+/// For unprobed remote hosts without cached capabilities, falls back to `spec.drivers`.
+pub fn host_has_running_container_engine(state: &AppState, infra_id: &str) -> bool {
+    if infra_id == "local-pc" {
+        return state.compute.probe_local_capabilities().docker_available;
+    }
+    if let Some(caps) = state.compute.cached_remote_capabilities(infra_id) {
+        return caps.docker_available;
+    }
+    state
+        .store
+        .get_managed_infra(infra_id)
+        .ok()
+        .is_some_and(|s| {
+            s.drivers.iter().any(|d| {
+                d.eq_ignore_ascii_case("docker") || d.eq_ignore_ascii_case("podman")
+            })
+        })
+}
+
 /// Revoke all persisted compute `PermissionRule`s targeting `infra_id` (used when engaging Kill Switch).
 pub fn revoke_compute_grants_for_infra(state: &AppState, infra_id: &str) -> usize {
     let Ok(rules) = state.store.list_permission_rules() else {
         return 0;
     };
     let isolated_cap = ComputeAccessTier::IsolatedBuild.capability_for(Some(infra_id));
+    let sandbox_dir_cap = format!("compute.exec.sandbox_dir.{infra_id}");
     let ssh_cap = ComputeAccessTier::DirectSsh.capability_for(Some(infra_id));
     let catalog_cap = ComputeAccessTier::Catalog.capability_for(Some(infra_id));
     let mut revoked = 0;
@@ -1096,6 +1190,7 @@ pub fn revoke_compute_grants_for_infra(state: &AppState, infra_id: &str) -> usiz
         }
         let cap = rule.capability.trim().to_ascii_lowercase();
         if cap == isolated_cap.to_ascii_lowercase()
+            || cap == sandbox_dir_cap.to_ascii_lowercase()
             || cap == ssh_cap.to_ascii_lowercase()
             || cap == catalog_cap.to_ascii_lowercase()
             || cap == "compute.exec.isolated.*"
@@ -1126,14 +1221,88 @@ fn which_exists(bin: &str) -> bool {
             }
             #[cfg(windows)]
             {
-                let exe = dir.join(format!("{bin}.exe"));
-                if exe.is_file() {
-                    return true;
+                for ext in [".exe", ".cmd", ".bat"] {
+                    let candidate_win = dir.join(format!("{bin}{ext}"));
+                    if candidate_win.is_file() {
+                        return true;
+                    }
                 }
             }
         }
     }
     false
+}
+
+/// Run a short probe command with a strict wall-clock timeout so wedged sockets or hung
+/// container daemons never stall capability detection or job dispatch.
+fn run_short_probe_command(program: &str, args: &[&str], timeout: Duration) -> bool {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Probe whether a container engine (`docker` or `podman`) is actually reachable/running,
+/// distinguishing between "CLI installed on PATH" vs "engine daemon answering info".
+fn probe_container_engine() -> (bool, Option<String>, Option<String>) {
+    let has_docker_cli = which_exists("docker");
+    let has_podman_cli = which_exists("podman");
+    let cli_installed = has_docker_cli || has_podman_cli;
+    if !cli_installed {
+        return (false, None, None);
+    }
+    let probe_timeout = Duration::from_millis(2500);
+    if has_docker_cli
+        && run_short_probe_command(
+            "docker",
+            &["info", "--format", "{{.ServerVersion}}"],
+            probe_timeout,
+        )
+    {
+        return (true, Some("docker".into()), None);
+    }
+    if has_podman_cli
+        && run_short_probe_command(
+            "podman",
+            &["info", "--format", "{{.Version.Version}}"],
+            probe_timeout,
+        )
+    {
+        return (true, Some("podman".into()), None);
+    }
+    let cli_names = match (has_docker_cli, has_podman_cli) {
+        (true, true) => "docker/podman",
+        (true, false) => "docker",
+        (false, true) => "podman",
+        (false, false) => "",
+    };
+    let note = format!(
+        "{cli_names} CLI is installed, but no container engine is running (start Docker Desktop, colima, or podman machine to enable container isolation; sandbox_dir remains available until then)"
+    );
+    (true, None, Some(note))
 }
 
 fn detect_local_capabilities_fresh() -> ComputeCapabilities {
@@ -1146,6 +1315,12 @@ fn detect_local_capabilities_fresh() -> ComputeCapabilities {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("COMPUTERNAME")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "localhost".into());
 
     let probes: &[(&str, &str)] = &[
@@ -1184,7 +1359,19 @@ fn detect_local_capabilities_fresh() -> ComputeCapabilities {
         }
     }
 
-    let docker_available = which_exists("docker") || which_exists("podman");
+    let (container_cli_installed, container_runtime, container_engine_note) =
+        probe_container_engine();
+    let container_engine_running = container_runtime.is_some();
+    let docker_available = container_engine_running;
+    let seatbelt_available = cfg!(target_os = "macos")
+        && Path::new("/usr/bin/sandbox-exec").is_file();
+    let bwrap_available = cfg!(target_os = "linux")
+        && which_exists("bwrap")
+        && run_short_probe_command(
+            "bwrap",
+            &["--ro-bind", "/", "/", "--", "true"],
+            Duration::from_millis(1500),
+        );
     let lockai_available = which_exists("lock-ai");
     let proxmox_available = which_exists("qm") || which_exists("pvesh");
 
@@ -1227,9 +1414,248 @@ fn detect_local_capabilities_fresh() -> ComputeCapabilities {
         gpu_name,
         gpu_vram_mb,
         docker_available,
+        container_cli_installed,
+        container_engine_running,
+        container_runtime,
+        container_engine_note,
+        bwrap_available,
+        seatbelt_available,
         proxmox_available,
         lockai_available,
         probed_at: Utc::now(),
+    }
+}
+
+fn current_os_user_label() -> String {
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        format!("uid={uid} gid={gid} (daemon OS user)")
+    }
+    #[cfg(windows)]
+    {
+        let user = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".into());
+        format!("windows user '{user}' (daemon OS user)")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        "daemon OS user".to_string()
+    }
+}
+
+fn os_sandbox_disabled_by_env() -> bool {
+    std::env::var("METRODECK_DISABLE_OS_SANDBOX")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Build an explicit, honest summary of what the chosen isolation mode enforces vs. does NOT isolate.
+pub(crate) fn describe_isolation_details(
+    isolation: ComputeIsolationMode,
+    caps: Option<&ComputeCapabilities>,
+    policy: &ComputeHostPolicy,
+    used_seatbelt: bool,
+    used_bwrap: bool,
+) -> ComputeIsolationDetails {
+    match isolation {
+        ComputeIsolationMode::Container => {
+            let runtime = caps
+                .and_then(|c| c.container_runtime.as_deref())
+                .unwrap_or("docker");
+            let mut enforces = vec![
+                format!("ephemeral {runtime} container (--rm)"),
+                "--cap-drop=ALL and --security-opt=no-new-privileges".into(),
+                "--pids-limit=512".into(),
+                "cgroup CPU (--cpus), memory (--memory), and --cpu-shares limits".into(),
+                "only ephemeral /workspace (and optional named /cache) mounted; host home & Docker socket never mounted".into(),
+                "scrubbed environment variables (host secrets/tokens stripped)".into(),
+                "wall-clock timeout and process-group kill switch".into(),
+            ];
+            let mut does_not_isolate = vec![
+                "shares host kernel with container runtime".into(),
+                "overlay rootfs disk quota is best-effort (/tmp tmpfs and cache volume sizes are enforced)".into(),
+            ];
+            if policy.allow_container_network {
+                does_not_isolate.push("container network egress is enabled by host policy".into());
+            } else {
+                enforces.push("network egress disabled (--network=none)".into());
+            }
+            #[cfg(target_os = "linux")]
+            let run_as = {
+                let uid = unsafe { libc::geteuid() };
+                let gid = unsafe { libc::getegid() };
+                if uid != 0 {
+                    format!("container uid={uid}:{gid} (--cap-drop=ALL)")
+                } else {
+                    "container default user (--cap-drop=ALL)".into()
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let run_as = "container default user (--cap-drop=ALL)".to_string();
+            ComputeIsolationDetails {
+                mechanism: "container".into(),
+                run_as,
+                enforces,
+                does_not_isolate,
+            }
+        }
+        ComputeIsolationMode::SandboxDir => {
+            let run_as = current_os_user_label();
+            if used_seatbelt {
+                ComputeIsolationDetails {
+                    mechanism: "sandbox_dir_seatbelt".into(),
+                    run_as,
+                    enforces: vec![
+                        "ephemeral 0700 workspace directory (removed on exit)".into(),
+                        "macOS Seatbelt (sandbox-exec) denying reads/writes to ~/Desktop, ~/Documents, ~/Downloads, ~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.config/gh, ~/Library/Keychains, ~/Library/Cookies".into(),
+                        "scrubbed environment variables (host secrets/tokens stripped)".into(),
+                        "RLIMIT_FSIZE file-size cap and nice priority scheduling".into(),
+                        "wall-clock timeout and process-group kill switch".into(),
+                    ],
+                    does_not_isolate: vec![
+                        "runs under daemon OS UID (not a separate container/VM user)".into(),
+                        "network egress is not blocked".into(),
+                        "hard RAM/CPU cgroup limits are not enforced by macOS sandbox_dir (start Docker/Colima for strict --memory/--cpus enforcement)".into(),
+                        "other readable system/non-sensitive host paths remain accessible".into(),
+                    ],
+                }
+            } else if used_bwrap {
+                ComputeIsolationDetails {
+                    mechanism: "sandbox_dir_bwrap".into(),
+                    run_as,
+                    enforces: vec![
+                        "ephemeral 0700 workspace directory (removed on exit)".into(),
+                        "Linux bubblewrap (bwrap) mount namespace hiding host $HOME behind empty tmpfs with read-only system dirs".into(),
+                        "scrubbed environment variables (host secrets/tokens stripped)".into(),
+                        "RLIMIT_FSIZE file-size cap and nice priority scheduling".into(),
+                        "wall-clock timeout and process-group kill switch".into(),
+                    ],
+                    does_not_isolate: vec![
+                        "runs under daemon OS UID in user/mount namespace".into(),
+                        "network egress is not blocked".into(),
+                        "hard RAM/CPU cgroup limits are not enforced by sandbox_dir (enable Docker/Podman for strict --memory/--cpus enforcement)".into(),
+                    ],
+                }
+            } else {
+                ComputeIsolationDetails {
+                    mechanism: "sandbox_dir_os_user".into(),
+                    run_as,
+                    enforces: vec![
+                        "ephemeral 0700 workspace directory (removed on exit)".into(),
+                        "scrubbed environment variables (host secrets/tokens stripped)".into(),
+                        "OS scheduling priority (nice / Windows priority class) and Unix RLIMIT_FSIZE".into(),
+                        "wall-clock timeout and process-group/tree kill switch".into(),
+                    ],
+                    does_not_isolate: vec![
+                        "runs as the daemon's OS user account".into(),
+                        "host filesystem reads outside workspace are not blocked (enable Docker/Colima/Podman for full filesystem & network isolation)".into(),
+                        "network egress is not blocked".into(),
+                        "hard RAM/CPU cgroup limits are not enforced by sandbox_dir (advisory thread-count env hints only)".into(),
+                    ],
+                }
+            }
+        }
+        ComputeIsolationMode::DirectSsh => ComputeIsolationDetails {
+            mechanism: "direct_ssh".into(),
+            run_as: "remote SSH user (host-brokered Vault key)".into(),
+            enforces: vec![
+                "host-brokered Vault SSH (private keys never exposed to agent)".into(),
+                "scrubbed caller environment variables".into(),
+                "time-bounded grant TTL, timeout, and kill switch".into(),
+            ],
+            does_not_isolate: vec![
+                "direct shell on target host with the SSH account's full filesystem & network access".into(),
+                "no container or cgroup resource caps".into(),
+            ],
+        },
+        other => ComputeIsolationDetails {
+            mechanism: format!("{other:?}").to_ascii_lowercase(),
+            run_as: current_os_user_label(),
+            enforces: vec!["policy-gated execution".into()],
+            does_not_isolate: vec!["isolation posture depends on remote host implementation".into()],
+        },
+    }
+}
+
+/// Build an honest `ComputeLimitsEnforcement` record for the executing mode & OS.
+pub(crate) fn describe_limits_enforcement(
+    isolation: ComputeIsolationMode,
+    priority: ComputeJobPriority,
+) -> ComputeLimitsEnforcement {
+    match isolation {
+        ComputeIsolationMode::Container => ComputeLimitsEnforcement {
+            enforced_by: "container_cgroups".into(),
+            cpu: "enforced".into(),
+            memory: "enforced".into(),
+            disk: "best_effort".into(),
+            priority: "enforced".into(),
+            notes: vec![
+                "CPU (--cpus), memory (--memory), and priority (--cpu-shares) are enforced by the container runtime.".into(),
+                "Disk cap is enforced for /tmp tmpfs and pre-run cache volume size checks; container rootfs overlay quota depends on host storage driver.".into(),
+            ],
+        },
+        ComputeIsolationMode::SandboxDir => {
+            #[cfg(unix)]
+            {
+                ComputeLimitsEnforcement {
+                    enforced_by: "rlimit_and_nice".into(),
+                    cpu: "advisory_only".into(),
+                    memory: "advisory_only".into(),
+                    disk: "best_effort".into(),
+                    priority: if priority == ComputeJobPriority::Low {
+                        "enforced".into()
+                    } else {
+                        "default".into()
+                    },
+                    notes: vec![
+                        "sandbox_dir sets cooperative thread limits (CARGO_BUILD_JOBS, RAYON_NUM_THREADS, CMAKE_BUILD_PARALLEL_LEVEL, OMP_NUM_THREADS) and RLIMIT_FSIZE, plus nice -n 10 for priority='low'.".into(),
+                        "Hard RAM and CPU cgroup enforcement is NOT active in sandbox_dir; start a container engine (Docker/Colima/Podman) for strict --memory and --cpus enforcement.".into(),
+                    ],
+                }
+            }
+            #[cfg(windows)]
+            {
+                ComputeLimitsEnforcement {
+                    enforced_by: "policy_advisory".into(),
+                    cpu: "advisory_only".into(),
+                    memory: "advisory_only".into(),
+                    disk: "best_effort".into(),
+                    priority: if priority != ComputeJobPriority::Normal {
+                        "enforced".into()
+                    } else {
+                        "default".into()
+                    },
+                    notes: vec![
+                        "Windows sandbox_dir sets Windows process priority class and cooperative thread-count env hints, plus pre-run cache volume size checks.".into(),
+                        "Hard RAM and CPU limits require Docker Desktop container isolation.".into(),
+                    ],
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = priority;
+                ComputeLimitsEnforcement {
+                    enforced_by: "policy_advisory".into(),
+                    cpu: "advisory_only".into(),
+                    memory: "advisory_only".into(),
+                    disk: "best_effort".into(),
+                    priority: "advisory_only".into(),
+                    notes: vec![
+                        "Limits are advisory in sandbox_dir on this OS; use container isolation for strict enforcement.".into(),
+                    ],
+                }
+            }
+        }
+        _ => ComputeLimitsEnforcement {
+            enforced_by: "policy_advisory".into(),
+            cpu: "advisory_only".into(),
+            memory: "advisory_only".into(),
+            disk: "advisory_only".into(),
+            priority: "advisory_only".into(),
+            notes: vec!["Direct SSH does not apply container/cgroup resource caps.".into()],
+        },
     }
 }
 
@@ -1785,6 +2211,25 @@ pub async fn build_compute_catalog(
                     &supported,
                 );
 
+                let isolation_posture = Some(if caps.docker_available {
+                    describe_isolation_details(
+                        ComputeIsolationMode::Container,
+                        Some(&caps),
+                        policy,
+                        false,
+                        false,
+                    )
+                } else {
+                    let os_sbx_allowed = !os_sandbox_disabled_by_env();
+                    describe_isolation_details(
+                        ComputeIsolationMode::SandboxDir,
+                        Some(&caps),
+                        policy,
+                        os_sbx_allowed && caps.seatbelt_available,
+                        os_sbx_allowed && caps.bwrap_available,
+                    )
+                });
+
                 entries.push(ComputeCatalogEntry {
                     infra_id: "local-pc".into(),
                     name: "Local Host (This Machine)".into(),
@@ -1802,6 +2247,7 @@ pub async fn build_compute_catalog(
                     active_endpoint: None,
                     active_transport: Some("local".into()),
                     supported_isolations: supported,
+                    isolation_posture,
                     allow_isolated_builds: policy.allow_isolated_builds,
                     allow_direct_ssh: policy.allow_direct_ssh,
                     active_jobs,
@@ -1905,9 +2351,13 @@ pub async fn build_compute_catalog(
             {
                 supported.push(ComputeIsolationMode::Vm);
             }
-            if infra.drivers.iter().any(|d| d == "docker")
-                || caps.as_ref().map(|c| c.docker_available).unwrap_or(false)
-            {
+            let remote_container_running = match caps.as_ref() {
+                Some(c) => c.docker_available,
+                None => infra.drivers.iter().any(|d| {
+                    d.eq_ignore_ascii_case("docker") || d.eq_ignore_ascii_case("podman")
+                }),
+            };
+            if remote_container_running {
                 supported.push(ComputeIsolationMode::Container);
             }
             supported.push(ComputeIsolationMode::SandboxDir);
@@ -1971,6 +2421,26 @@ pub async fn build_compute_catalog(
             &supported,
         );
 
+        let remote_iso_posture = caps.as_ref().map(|c| {
+            if c.docker_available {
+                describe_isolation_details(
+                    ComputeIsolationMode::Container,
+                    Some(c),
+                    policy,
+                    false,
+                    false,
+                )
+            } else {
+                describe_isolation_details(
+                    ComputeIsolationMode::SandboxDir,
+                    Some(c),
+                    policy,
+                    c.seatbelt_available,
+                    c.bwrap_available,
+                )
+            }
+        });
+
         entries.push(ComputeCatalogEntry {
             infra_id: infra.id.clone(),
             name: infra.name.clone(),
@@ -1990,6 +2460,7 @@ pub async fn build_compute_catalog(
             active_endpoint,
             active_transport,
             supported_isolations: supported,
+            isolation_posture: remote_iso_posture,
             allow_isolated_builds: policy.allow_isolated_builds,
             allow_direct_ssh: policy.allow_direct_ssh,
             active_jobs,
@@ -2078,6 +2549,891 @@ fn resolve_project_workspace_dir(state: &AppState, project_id: Option<&str>) -> 
     }
 }
 
+/// Prefer the calling session's own `worktree_path` (when running in an isolated git worktree)
+/// before falling back to `project.workspace_seed`.
+fn resolve_effective_workspace_dir(
+    state: &AppState,
+    requester_entity_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(aid) = requester_entity_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(spec) = state.store.get_agent_session(aid) {
+            if let Some(wt) = spec
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let p = PathBuf::from(wt);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    resolve_project_workspace_dir(state, project_id)
+}
+
+fn validate_git_commit_ref(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err("sync_commit must be 1..=160 characters".into());
+    }
+    if trimmed.starts_with('-') || trimmed.contains("..") || trimmed.contains('\0') {
+        return Err(format!("invalid sync_commit ref '{trimmed}'"));
+    }
+    if !trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '^' | '~' | '@')
+    }) {
+        return Err(format!(
+            "sync_commit '{trimmed}' contains disallowed characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn write_ustar_header(
+    out: &mut Vec<u8>,
+    rel_path: &str,
+    size: u64,
+    mode: u32,
+) -> Result<(), String> {
+    // Split long paths across ustar prefix (155) + name (100)
+    let bytes = rel_path.as_bytes();
+    let (prefix, name) = if bytes.len() <= 100 {
+        (&[][..], bytes)
+    } else {
+        // Find a '/' split where prefix <= 155 and name <= 100
+        let mut split_at = None;
+        for (idx, b) in bytes.iter().enumerate() {
+            if *b == b'/' && idx <= 155 && (bytes.len() - idx - 1) <= 100 {
+                split_at = Some(idx);
+            }
+        }
+        let Some(pos) = split_at else {
+            return Err(format!(
+                "workspace path too long for POSIX tar archive: '{rel_path}'"
+            ));
+        };
+        (&bytes[..pos], &bytes[pos + 1..])
+    };
+
+    let mut hdr = [0u8; 512];
+    hdr[..name.len()].copy_from_slice(name);
+    let mode_s = format!("{:07o}\0", mode & 0o777);
+    hdr[100..108].copy_from_slice(mode_s.as_bytes());
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+    let size_s = format!("{size:011o}\0");
+    if size_s.len() != 12 {
+        return Err(format!("file too large for POSIX tar archive: '{rel_path}'"));
+    }
+    hdr[124..136].copy_from_slice(size_s.as_bytes());
+    hdr[136..148].copy_from_slice(b"00000000000\0");
+    hdr[148..156].copy_from_slice(b"        ");
+    hdr[156] = b'0'; // regular file
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    if !prefix.is_empty() {
+        hdr[345..345 + prefix.len()].copy_from_slice(prefix);
+    }
+    let chksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+    let chksum_s = format!("{chksum:06o}\0 ");
+    hdr[148..156].copy_from_slice(chksum_s.as_bytes());
+    out.extend_from_slice(&hdr);
+    Ok(())
+}
+
+fn build_tar_gz_from_files(base_dir: &Path, rel_paths: &[String]) -> Result<(Vec<u8>, u64), String> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let mut tar_buf = Vec::new();
+    let mut total_unpacked: u64 = 0;
+    for rel in rel_paths {
+        let norm_rel = rel.replace('\\', "/");
+        let full = base_dir.join(&norm_rel);
+        let Ok(lmeta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if !lmeta.is_file() || lmeta.file_type().is_symlink() {
+            continue;
+        }
+        let data = std::fs::read(&full)
+            .map_err(|e| format!("failed to read workspace file '{norm_rel}': {e}"))?;
+        total_unpacked = total_unpacked.saturating_add(data.len() as u64);
+        if total_unpacked > MAX_WORKSPACE_UNPACK_BYTES {
+            return Err(format!(
+                "workspace archive exceeds {} MiB uncompressed safety cap",
+                MAX_WORKSPACE_UNPACK_BYTES / (1024 * 1024)
+            ));
+        }
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            lmeta.permissions().mode() & 0o777
+        };
+        #[cfg(not(unix))]
+        let mode = 0o644u32;
+
+        write_ustar_header(&mut tar_buf, &norm_rel, data.len() as u64, mode)?;
+        tar_buf.extend_from_slice(&data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        if pad > 0 {
+            tar_buf.extend(std::iter::repeat_n(0u8, pad));
+        }
+    }
+    tar_buf.extend(std::iter::repeat_n(0u8, 1024));
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&tar_buf)
+        .map_err(|e| format!("gzip compression failed: {e}"))?;
+    let gz = enc
+        .finish()
+        .map_err(|e| format!("gzip finish failed: {e}"))?;
+    if gz.len() > MAX_WORKSPACE_ARCHIVE_BYTES {
+        return Err(format!(
+            "compressed workspace archive ({} MiB) exceeds {} MiB transfer cap; use sync_commit or sync_archive_path for a smaller slice",
+            gz.len() / (1024 * 1024),
+            MAX_WORKSPACE_ARCHIVE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok((gz, total_unpacked))
+}
+
+fn parse_tar_octal(field: &[u8]) -> u64 {
+    let s = String::from_utf8_lossy(field);
+    let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return 0;
+    }
+    u64::from_str_radix(trimmed, 8).unwrap_or(0)
+}
+
+fn parse_tar_cstr(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).to_string()
+}
+
+fn decode_tar_bytes_maybe_gz(raw: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let dec = GzDecoder::new(raw);
+        let mut out = Vec::new();
+        let mut limited = dec.take(MAX_WORKSPACE_UNPACK_BYTES.saturating_add(1));
+        limited
+            .read_to_end(&mut out)
+            .map_err(|e| format!("invalid gzip archive: {e}"))?;
+        if out.len() as u64 > MAX_WORKSPACE_UNPACK_BYTES {
+            return Err(format!(
+                "uncompressed archive exceeds {} MiB safety cap",
+                MAX_WORKSPACE_UNPACK_BYTES / (1024 * 1024)
+            ));
+        }
+        Ok(out)
+    } else {
+        if raw.len() as u64 > MAX_WORKSPACE_UNPACK_BYTES {
+            return Err(format!(
+                "archive exceeds {} MiB safety cap",
+                MAX_WORKSPACE_UNPACK_BYTES / (1024 * 1024)
+            ));
+        }
+        Ok(raw.to_vec())
+    }
+}
+
+fn validate_tar_entry_relative_path(raw: &str) -> Result<PathBuf, String> {
+    let cleaned = raw.trim_start_matches("./");
+    if cleaned.is_empty() {
+        return Ok(PathBuf::new());
+    }
+    if cleaned.starts_with('/') || cleaned.starts_with('\\') || cleaned.contains('\0') {
+        return Err(format!("archive contains disallowed absolute path '{raw}'"));
+    }
+    let mut norm = PathBuf::new();
+    for comp in Path::new(cleaned).components() {
+        match comp {
+            Component::Normal(p) => norm.push(p),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "archive entry '{raw}' attempts directory traversal"
+                ));
+            }
+        }
+    }
+    Ok(norm)
+}
+
+/// Inspect (and optionally extract) a POSIX/GNU tar or tar.gz buffer, rejecting symlinks,
+/// hardlinks, device nodes, absolute paths, and `..` traversal.
+fn inspect_or_extract_tar_bytes(
+    raw: &[u8],
+    extract_to: Option<&Path>,
+    max_extract_bytes: u64,
+) -> Result<(Vec<String>, u64, bool), String> {
+    let tar = decode_tar_bytes_maybe_gz(raw)?;
+    let mut pos = 0usize;
+    let mut files = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut includes_git_dir = false;
+    let mut pending_long_name: Option<String> = None;
+
+    while pos + 512 <= tar.len() {
+        let hdr = &tar[pos..pos + 512];
+        pos += 512;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let typeflag = hdr[156];
+        let size = parse_tar_octal(&hdr[124..136]);
+        let size_usize = usize::try_from(size)
+            .map_err(|_| "archive entry size overflow".to_string())?;
+        let data_end = pos
+            .checked_add(size_usize)
+            .ok_or_else(|| "archive entry exceeds buffer".to_string())?;
+        if data_end > tar.len() {
+            return Err("truncated tar archive".into());
+        }
+        let data = &tar[pos..data_end];
+        let padded = ((size_usize + 511) / 512) * 512;
+        pos = pos.saturating_add(padded);
+
+        // GNU long filename ('L') or PAX extended header ('x'/'g')
+        if typeflag == b'L' {
+            let name = parse_tar_cstr(data);
+            pending_long_name = Some(name);
+            continue;
+        }
+        if typeflag == b'x' || typeflag == b'g' {
+            // Best-effort parse of PAX `path=...` record
+            if typeflag == b'x' {
+                if let Ok(pax_txt) = std::str::from_utf8(data) {
+                    for line in pax_txt.lines() {
+                        if let Some((_, kv)) = line.split_once(' ') {
+                            if let Some(p) = kv.strip_prefix("path=") {
+                                pending_long_name = Some(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let entry_name = if let Some(long) = pending_long_name.take() {
+            long
+        } else {
+            let name = parse_tar_cstr(&hdr[0..100]);
+            let prefix = parse_tar_cstr(&hdr[345..500]);
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        // Reject symlinks, hardlinks, char/block devices, FIFOs
+        if matches!(typeflag, b'1' | b'2' | b'3' | b'4' | b'6') {
+            return Err(format!(
+                "archive entry '{entry_name}' uses disallowed link/device type '{typeflag}' (only regular files and directories are permitted)"
+            ));
+        }
+
+        let norm_rel = validate_tar_entry_relative_path(&entry_name)?;
+        if norm_rel.as_os_str().is_empty() {
+            continue;
+        }
+        let rel_str = norm_rel.to_string_lossy().replace('\\', "/");
+        if rel_str == ".git" || rel_str.starts_with(".git/") {
+            includes_git_dir = true;
+        }
+
+        if typeflag == b'5' {
+            if let Some(dst_root) = extract_to {
+                let _ = create_dir_all_no_symlinks(dst_root, &norm_rel)?;
+            }
+            continue;
+        }
+
+        if typeflag == 0 || typeflag == b'0' {
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > max_extract_bytes {
+                return Err(format!(
+                    "unpacked workspace archive exceeds {} MiB limit",
+                    max_extract_bytes / (1024 * 1024)
+                ));
+            }
+            files.push(rel_str);
+            if let Some(dst_root) = extract_to {
+                if let Some(parent) = norm_rel.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = create_dir_all_no_symlinks(dst_root, parent)?;
+                    }
+                }
+                reject_symlinks_on_relative_path(dst_root, &norm_rel)?;
+                let dst = dst_root.join(&norm_rel);
+                std::fs::write(&dst, data)
+                    .map_err(|e| format!("failed to extract '{}': {e}", norm_rel.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = (parse_tar_octal(&hdr[100..108]) as u32) & 0o755;
+                    if mode != 0 {
+                        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((files, total_bytes, includes_git_dir))
+}
+
+fn extract_workspace_archive_safely(
+    b64_data: &str,
+    sandbox_dir: &Path,
+    effective_disk_mb: u64,
+) -> Result<(), String> {
+    let raw = BASE64_STD
+        .decode(b64_data.trim())
+        .map_err(|e| format!("invalid base64 workspace_archive_b64: {e}"))?;
+    if raw.len() > MAX_WORKSPACE_ARCHIVE_BYTES {
+        return Err(format!(
+            "workspace archive exceeds {} MiB transfer limit",
+            MAX_WORKSPACE_ARCHIVE_BYTES / (1024 * 1024)
+        ));
+    }
+    let max_bytes = effective_disk_mb
+        .saturating_mul(1024 * 1024)
+        .min(MAX_WORKSPACE_UNPACK_BYTES);
+    let _ = inspect_or_extract_tar_bytes(&raw, Some(sandbox_dir), max_bytes)?;
+    Ok(())
+}
+
+async fn probe_git_branch_and_commit(ws_dir: &Path) -> (Option<String>, Option<String>) {
+    let branch = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(ws_dir)
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let commit = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(ws_dir)
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    (branch, commit)
+}
+
+fn truncate_manifest_files(mut files: Vec<String>) -> (usize, Vec<String>, bool) {
+    let total_count = files.len();
+    let truncated = total_count > MAX_SYNC_MANIFEST_FILES;
+    if truncated {
+        files.truncate(MAX_SYNC_MANIFEST_FILES);
+    }
+    (total_count, files, truncated)
+}
+
+fn collect_workspace_files_filtered(ws_dir: &Path) -> Vec<String> {
+    const EXCLUDED_DIRS: &[&str] = &[
+        ".git",
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        ".metrodeck",
+        ".next",
+        ".nuxt",
+        "__pycache__",
+    ];
+    let mut out = Vec::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel_dir) = stack.pop() {
+        if out.len() >= 10_000 {
+            break;
+        }
+        let abs = if rel_dir.as_os_str().is_empty() {
+            ws_dir.to_path_buf()
+        } else {
+            ws_dir.join(&rel_dir)
+        };
+        let Ok(entries) = std::fs::read_dir(&abs) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let p = entry.path();
+            let Ok(lmeta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if lmeta.file_type().is_symlink() {
+                continue;
+            }
+            let next_rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_dir.join(&name)
+            };
+            if lmeta.is_dir() {
+                if EXCLUDED_DIRS.iter().any(|ex| *ex == name_str) {
+                    continue;
+                }
+                stack.push(next_rel);
+            } else if lmeta.is_file() {
+                out.push(next_rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub(crate) struct PreparedWorkspaceSync {
+    pub manifest: WorkspaceSyncManifest,
+    pub patch_text: Option<String>,
+    pub archive_b64: Option<String>,
+}
+
+/// Prepare workspace sync payload and exact manifest for `sync_commit`, `sync_archive_path`,
+/// `sync_workspace = archive`, or `sync_workspace = git_patch`.
+pub(crate) async fn prepare_workspace_sync(
+    state: &AppState,
+    req: &ComputeExecRequest,
+    dry_run: bool,
+) -> Result<Option<PreparedWorkspaceSync>, String> {
+    // 1. Caller-supplied explicit archive file path (`sync_archive_path`)
+    if let Some(raw_arch) = req
+        .sync_archive_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ws = resolve_effective_workspace_dir(
+            state,
+            req.requester_entity_id.as_deref(),
+            req.project_id.as_deref(),
+        );
+        let uploads_dir = crate::routes::api::uploads_root_dir(state);
+        let candidate = {
+            let p = PathBuf::from(raw_arch);
+            if p.is_absolute() {
+                p
+            } else if let Some(ref ws_dir) = ws {
+                ws_dir.join(p)
+            } else {
+                p
+            }
+        };
+        let canon = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("sync_archive_path '{}' not found: {e}", raw_arch))?;
+        let mut allowed = false;
+        if let Some(ref ws_dir) = ws {
+            if let Ok(cws) = std::fs::canonicalize(ws_dir) {
+                if canon.starts_with(&cws) {
+                    allowed = true;
+                }
+            }
+        }
+        if !allowed {
+            if let Ok(cup) = std::fs::canonicalize(&uploads_dir) {
+                if canon.starts_with(&cup) {
+                    allowed = true;
+                }
+            }
+        }
+        if !allowed {
+            return Err(format!(
+                "sync_archive_path '{}' must reside inside the session/project workspace or MetroDeck uploads directory",
+                raw_arch
+            ));
+        }
+        let meta = std::fs::symlink_metadata(&canon)
+            .map_err(|e| format!("failed to stat sync_archive_path: {e}"))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err("sync_archive_path must be a regular file".into());
+        }
+        if meta.len() > MAX_WORKSPACE_ARCHIVE_BYTES as u64 {
+            return Err(format!(
+                "sync_archive_path exceeds {} MiB limit",
+                MAX_WORKSPACE_ARCHIVE_BYTES / (1024 * 1024)
+            ));
+        }
+        let raw_bytes = std::fs::read(&canon)
+            .map_err(|e| format!("failed to read sync_archive_path: {e}"))?;
+        let (all_files, total_bytes, includes_git_dir) =
+            inspect_or_extract_tar_bytes(&raw_bytes, None, MAX_WORKSPACE_UNPACK_BYTES)?;
+        let payload_bytes = raw_bytes.len() as u64;
+        let (file_count, files, files_truncated) = truncate_manifest_files(all_files);
+        let manifest = WorkspaceSyncManifest {
+            mode: "archive_file".into(),
+            dry_run,
+            source_path: Some(canon.to_string_lossy().into_owned()),
+            git_branch: None,
+            git_commit: None,
+            includes_git_dir,
+            includes_untracked: false,
+            file_count,
+            total_bytes,
+            payload_bytes,
+            files,
+            files_truncated,
+        };
+        let archive_b64 = if dry_run {
+            None
+        } else {
+            Some(BASE64_STD.encode(&raw_bytes))
+        };
+        return Ok(Some(PreparedWorkspaceSync {
+            manifest,
+            patch_text: None,
+            archive_b64,
+        }));
+    }
+
+    // 2. Clean git commit export (`sync_commit`) via `git archive --format=tar.gz <commit>`
+    if let Some(raw_commit) = req
+        .sync_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let commit_ref = validate_git_commit_ref(raw_commit)?;
+        let ws = resolve_effective_workspace_dir(
+            state,
+            req.requester_entity_id.as_deref(),
+            req.project_id.as_deref(),
+        )
+        .ok_or_else(|| {
+            "cannot resolve project/session workspace directory for sync_commit".to_string()
+        })?;
+        let rev_out = Command::new("git")
+            .args(["rev-parse", "--verify", &format!("{commit_ref}^{{commit}}")])
+            .current_dir(&ws)
+            .output()
+            .await
+            .map_err(|e| format!("git rev-parse failed: {e}"))?;
+        if !rev_out.status.success() {
+            return Err(format!(
+                "sync_commit '{}' could not be resolved: {}",
+                commit_ref,
+                String::from_utf8_lossy(&rev_out.stderr).trim()
+            ));
+        }
+        let resolved_sha = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+        let (git_branch, _) = probe_git_branch_and_commit(&ws).await;
+
+        let arch_out = Command::new("git")
+            .args(["archive", "--format=tar.gz", &resolved_sha])
+            .current_dir(&ws)
+            .output()
+            .await
+            .map_err(|e| format!("git archive failed: {e}"))?;
+        if !arch_out.status.success() {
+            return Err(format!(
+                "git archive failed for '{resolved_sha}': {}",
+                String::from_utf8_lossy(&arch_out.stderr).trim()
+            ));
+        }
+        if arch_out.stdout.len() > MAX_WORKSPACE_ARCHIVE_BYTES {
+            return Err(format!(
+                "git archive for '{resolved_sha}' ({} MiB) exceeds {} MiB transfer limit",
+                arch_out.stdout.len() / (1024 * 1024),
+                MAX_WORKSPACE_ARCHIVE_BYTES / (1024 * 1024)
+            ));
+        }
+        let (all_files, total_bytes, includes_git_dir) =
+            inspect_or_extract_tar_bytes(&arch_out.stdout, None, MAX_WORKSPACE_UNPACK_BYTES)?;
+        let payload_bytes = arch_out.stdout.len() as u64;
+        let (file_count, files, files_truncated) = truncate_manifest_files(all_files);
+        let manifest = WorkspaceSyncManifest {
+            mode: "git_commit".into(),
+            dry_run,
+            source_path: Some(ws.to_string_lossy().into_owned()),
+            git_branch,
+            git_commit: Some(resolved_sha),
+            includes_git_dir,
+            includes_untracked: false,
+            file_count,
+            total_bytes,
+            payload_bytes,
+            files,
+            files_truncated,
+        };
+        let archive_b64 = if dry_run {
+            None
+        } else {
+            Some(BASE64_STD.encode(&arch_out.stdout))
+        };
+        return Ok(Some(PreparedWorkspaceSync {
+            manifest,
+            patch_text: None,
+            archive_b64,
+        }));
+    }
+
+    // 3. `sync_workspace` mode (`none`, `git_patch`, `archive`)
+    match req.sync_workspace {
+        ComputeWorkspaceSyncMode::None => {
+            if dry_run {
+                return Ok(Some(PreparedWorkspaceSync {
+                    manifest: WorkspaceSyncManifest {
+                        mode: "none".into(),
+                        dry_run: true,
+                        source_path: resolve_effective_workspace_dir(
+                            state,
+                            req.requester_entity_id.as_deref(),
+                            req.project_id.as_deref(),
+                        )
+                        .map(|p| p.to_string_lossy().into_owned()),
+                        git_branch: None,
+                        git_commit: None,
+                        includes_git_dir: false,
+                        includes_untracked: false,
+                        file_count: 0,
+                        total_bytes: 0,
+                        payload_bytes: 0,
+                        files: Vec::new(),
+                        files_truncated: false,
+                    },
+                    patch_text: None,
+                    archive_b64: None,
+                }));
+            }
+            Ok(None)
+        }
+        ComputeWorkspaceSyncMode::GitPatch => {
+            let ws = resolve_effective_workspace_dir(
+                state,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+            )
+            .ok_or_else(|| {
+                "cannot resolve project/session workspace directory for sync_workspace='git_patch'"
+                    .to_string()
+            })?;
+            let (git_branch, git_commit) = probe_git_branch_and_commit(&ws).await;
+            let patch = export_project_git_patch(&ws).await?;
+            let names_out = Command::new("git")
+                .args(["diff", "--name-only", "HEAD"])
+                .current_dir(&ws)
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let payload_bytes = patch.len() as u64;
+            let (file_count, files, files_truncated) = truncate_manifest_files(names_out);
+            let manifest = WorkspaceSyncManifest {
+                mode: "git_patch".into(),
+                dry_run,
+                source_path: Some(ws.to_string_lossy().into_owned()),
+                git_branch,
+                git_commit,
+                includes_git_dir: false,
+                includes_untracked: false,
+                file_count,
+                total_bytes: payload_bytes,
+                payload_bytes,
+                files,
+                files_truncated,
+            };
+            Ok(Some(PreparedWorkspaceSync {
+                manifest,
+                patch_text: if dry_run { None } else { Some(patch) },
+                archive_b64: None,
+            }))
+        }
+        ComputeWorkspaceSyncMode::Archive => {
+            let ws = resolve_effective_workspace_dir(
+                state,
+                req.requester_entity_id.as_deref(),
+                req.project_id.as_deref(),
+            )
+            .ok_or_else(|| {
+                "cannot resolve project/session workspace directory for sync_workspace='archive'"
+                    .to_string()
+            })?;
+            let (git_branch, git_commit) = probe_git_branch_and_commit(&ws).await;
+            let git_files_out = Command::new("git")
+                .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+                .current_dir(&ws)
+                .output()
+                .await
+                .ok()
+                .filter(|o| o.status.success());
+            let mut rel_files: Vec<String> = if let Some(out) = git_files_out {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            } else {
+                collect_workspace_files_filtered(&ws)
+            };
+            rel_files.retain(|f| {
+                let norm = f.replace('\\', "/");
+                !(norm == ".git"
+                    || norm.starts_with(".git/")
+                    || norm.starts_with("target/")
+                    || norm.starts_with("node_modules/")
+                    || norm.starts_with(".metrodeck/"))
+            });
+            rel_files.sort();
+            rel_files.dedup();
+            let (gz_bytes, total_bytes) = build_tar_gz_from_files(&ws, &rel_files)?;
+            let payload_bytes = gz_bytes.len() as u64;
+            let (file_count, files, files_truncated) = truncate_manifest_files(rel_files);
+            let manifest = WorkspaceSyncManifest {
+                mode: "archive".into(),
+                dry_run,
+                source_path: Some(ws.to_string_lossy().into_owned()),
+                git_branch,
+                git_commit,
+                includes_git_dir: false,
+                includes_untracked: true,
+                file_count,
+                total_bytes,
+                payload_bytes,
+                files,
+                files_truncated,
+            };
+            let archive_b64 = if dry_run {
+                None
+            } else {
+                Some(BASE64_STD.encode(&gz_bytes))
+            };
+            Ok(Some(PreparedWorkspaceSync {
+                manifest,
+                patch_text: None,
+                archive_b64,
+            }))
+        }
+    }
+}
+
+/// Preview exactly what files/bytes would be sent for a workspace sync without executing any job.
+pub async fn preview_workspace_sync(
+    state: &AppState,
+    req: &ComputeExecRequest,
+) -> Result<WorkspaceSyncManifest, String> {
+    let prepared = prepare_workspace_sync(state, req, true).await?;
+    Ok(prepared
+        .map(|p| p.manifest)
+        .unwrap_or(WorkspaceSyncManifest {
+            mode: "none".into(),
+            dry_run: true,
+            source_path: None,
+            git_branch: None,
+            git_commit: None,
+            includes_git_dir: false,
+            includes_untracked: false,
+            file_count: 0,
+            total_bytes: 0,
+            payload_bytes: 0,
+            files: Vec::new(),
+            files_truncated: false,
+        }))
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn escape_sbpl_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\0' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build a macOS Seatbelt (`sandbox-exec`) profile for `sandbox_dir` that preserves toolchain
+/// compatibility (`/opt/homebrew`, `/usr`, `/System`, `/Library/Developer`) while explicitly
+/// blocking reads and writes to sensitive owner directories (Desktop, Documents, Downloads,
+/// `.ssh`, `.aws`, `.gnupg`, `.kube`, `.config/gh`, Keychains, Cookies).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn build_macos_seatbelt_profile(
+    sandbox_dir: &Path,
+    cache_volume_dir: Option<&Path>,
+    real_home: Option<&Path>,
+) -> String {
+    let mut sbpl = String::from("(version 1)\n(allow default)\n");
+    if let Some(home) = real_home {
+        let sensitive_rel = [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".config/gh",
+            ".config/glab-cli",
+            "Library/Keychains",
+            "Library/Cookies",
+            "Library/Mail",
+            "Library/Messages",
+        ];
+        for rel in sensitive_rel {
+            let target = home.join(rel);
+            let esc = escape_sbpl_string(&target.to_string_lossy());
+            sbpl.push_str(&format!(
+                "(deny file-read* file-write* (subpath \"{esc}\"))\n"
+            ));
+        }
+    }
+    // Always re-allow the ephemeral workspace and optional cache volume (later rules win in SBPL).
+    let sbx_esc = escape_sbpl_string(&sandbox_dir.to_string_lossy());
+    sbpl.push_str(&format!(
+        "(allow file-read* file-write* (subpath \"{sbx_esc}\"))\n"
+    ));
+    if let Some(cache) = cache_volume_dir {
+        let cache_esc = escape_sbpl_string(&cache.to_string_lossy());
+        sbpl.push_str(&format!(
+            "(allow file-read* file-write* (subpath \"{cache_esc}\"))\n"
+        ));
+    }
+    sbpl
+}
+
 async fn export_project_git_patch(ws_dir: &Path) -> Result<String, String> {
     let out = Command::new("git")
         .args(["diff", "HEAD"])
@@ -2130,7 +3486,17 @@ fn kill_process_group(pid: Option<u32>) {
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(p) = pid {
+        if p > 0 && p != std::process::id() {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &p.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
     }
@@ -2389,8 +3755,22 @@ async fn start_compute_job_inner(
             (name, pol, Some(spec))
         };
 
+    let target_cores = if is_local {
+        Some(state.compute.probe_local_capabilities().cpu_cores as f64)
+    } else {
+        // Use cached target host CPU core count if known; otherwise allow up to 256 cores on
+        // the coordinating daemon so the remote host applies its own exact hardware ceiling
+        // (e.g. a 32-core Windows desktop isn't clamped by a 4-core laptop coordinator).
+        Some(
+            state
+                .compute
+                .cached_remote_capabilities(&infra_id)
+                .map(|c| c.cpu_cores as f64)
+                .unwrap_or(256.0),
+        )
+    };
     let (effective_cpus, effective_memory_mb, effective_disk_mb) =
-        validate_job_resource_limits(&req, &policy)
+        validate_job_resource_limits(&req, &policy, target_cores)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     // 2. Unconditional Kill Switch & Host Availability Mode check (cannot be bypassed by rules!)
@@ -2540,7 +3920,20 @@ async fn start_compute_job_inner(
     }
 
     // Resolve concrete isolation mode (SRV-R4-C4: fail closed on unsupported VM mode
-    // and reject agent isolation downgrades on container-enforced hosts).
+    // and reject silent agent isolation downgrades ONLY when a container engine is actively running,
+    // unless the operator explicitly approved `sandbox_dir` for this session/host).
+    let explicit_sandbox_dir_approved = operator_bypass
+        || verified_delegated
+            .as_ref()
+            .and_then(|g| g.approved_isolation)
+            == Some(ComputeIsolationMode::SandboxDir)
+        || has_explicit_sandbox_dir_approval(
+            state,
+            req.requester_entity_id.as_deref(),
+            req.project_id.as_deref(),
+            &infra_id,
+        );
+
     let isolation_used = match req.access_tier {
         ComputeAccessTier::DirectSsh => ComputeIsolationMode::DirectSsh,
         ComputeAccessTier::IsolatedBuild => match req.isolation {
@@ -2557,60 +3950,61 @@ async fn start_compute_job_inner(
                 ));
             }
             ComputeIsolationMode::Auto => {
-                // Security (SRV-R5-M2): When docker/podman is available on the target host,
-                // default Auto to Container isolation (falling back to DEFAULT_BUILD_CONTAINER_IMAGE)
-                // even when `policy.default_container_image` is None.
-                let docker_available = if is_local {
-                    state.compute.probe_local_capabilities().docker_available
-                } else {
-                    remote_spec.as_ref().is_some_and(|s| {
-                        s.drivers.iter().any(|d| {
-                            d.eq_ignore_ascii_case("docker") || d.eq_ignore_ascii_case("podman")
-                        })
-                    })
-                };
-                if docker_available
-                    || req.container_image.is_some()
-                    || policy.default_container_image.is_some()
-                {
+                // Only select Container when a container engine is actually running/reachable
+                // (or an explicit container_image was requested). Having the `docker` CLI binary
+                // installed without a running daemon must NOT lock the host out of `sandbox_dir`.
+                let container_engine_running = host_has_running_container_engine(state, &infra_id);
+                if container_engine_running || req.container_image.is_some() {
                     ComputeIsolationMode::Container
                 } else {
                     ComputeIsolationMode::SandboxDir
                 }
             }
             ComputeIsolationMode::SandboxDir => {
-                let docker_available = if is_local {
-                    state.compute.probe_local_capabilities().docker_available
-                } else {
-                    remote_spec.as_ref().is_some_and(|s| {
-                        s.drivers.iter().any(|d| {
-                            d.eq_ignore_ascii_case("docker") || d.eq_ignore_ascii_case("podman")
-                        })
-                    })
-                };
-                // Security (SRV-R5-M2): Treat container isolation as enforced whenever docker/podman
-                // is available, even if `policy.default_container_image` is None.
-                let container_enforced = docker_available;
-                if !operator_bypass && container_enforced {
+                // Security (SRV-R5-M2): Prevent silent downgrade when a container engine is
+                // ACTUALLY running and reachable, unless the operator explicitly approved
+                // `sandbox_dir` (e.g. via `operator_fleet_request_access(..., isolation='sandbox_dir')`).
+                let container_enforced = host_has_running_container_engine(state, &infra_id);
+                if container_enforced && !explicit_sandbox_dir_approved {
                     return Err((
                         StatusCode::FORBIDDEN,
-                        "isolation downgrade to 'sandbox_dir' is forbidden on a container-enabled host; use 'container' or 'auto'".into(),
+                        "isolation downgrade to 'sandbox_dir' is forbidden on a container-enabled host; use 'container' or 'auto' (or request explicit sandbox_dir approval via operator_fleet_request_access(access_tier='isolated_build', isolation='sandbox_dir', ...))".into(),
                     ));
                 }
                 ComputeIsolationMode::SandboxDir
             }
             ComputeIsolationMode::Container => {
-                if is_local && !state.compute.probe_local_capabilities().docker_available {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "container isolation requested, but neither docker nor podman is available on this host".into(),
-                    ));
+                if is_local {
+                    let local_caps = state.compute.probe_local_capabilities();
+                    if !local_caps.docker_available {
+                        let msg = if let Some(note) = local_caps.container_engine_note {
+                            format!("container isolation requested, but {note}")
+                        } else {
+                            "container isolation requested, but neither docker nor podman is running on this host".into()
+                        };
+                        return Err((StatusCode::BAD_REQUEST, msg));
+                    }
                 }
                 ComputeIsolationMode::Container
             }
         },
         ComputeAccessTier::Catalog => unreachable!(),
     };
+
+    // Prepare workspace sync payload & transparent manifest upfront (when not already forwarded inline)
+    let mut prepared_sync_manifest: Option<WorkspaceSyncManifest> = None;
+    let mut prepared_patch: Option<String> = req.workspace_patch.clone();
+    let mut prepared_archive_b64: Option<String> = req.workspace_archive_b64.clone();
+    if prepared_patch.is_none() && prepared_archive_b64.is_none() {
+        if let Some(prep) = prepare_workspace_sync(state, &req, false)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        {
+            prepared_sync_manifest = Some(prep.manifest);
+            prepared_patch = prep.patch_text;
+            prepared_archive_b64 = prep.archive_b64;
+        }
+    }
 
     let job_id = format!("cjob_{}", &crate::short_id::random_hex(12));
     let now = Utc::now();
@@ -2653,6 +4047,13 @@ async fn start_compute_job_inner(
                 target_host: spec.name.clone(),
                 access_tier: ComputeAccessTier::IsolatedBuild,
                 capability: ComputeAccessTier::IsolatedBuild.capability_for(Some(&spec.id)),
+                approved_isolation: if isolation_used == ComputeIsolationMode::SandboxDir
+                    && explicit_sandbox_dir_approved
+                {
+                    Some(ComputeIsolationMode::SandboxDir)
+                } else {
+                    None
+                },
                 issued_at: now,
                 expires_at,
                 signature: String::new(),
@@ -2660,6 +4061,32 @@ async fn start_compute_job_inner(
         })
     } else {
         None
+    };
+
+    let initial_limits_enforcement = Some(describe_limits_enforcement(isolation_used, req.priority));
+    let initial_isolation_details = if is_local {
+        let local_caps = state.compute.probe_local_capabilities();
+        let os_sbx_allowed = !os_sandbox_disabled_by_env();
+        Some(describe_isolation_details(
+            isolation_used,
+            Some(&local_caps),
+            &policy,
+            isolation_used == ComputeIsolationMode::SandboxDir
+                && os_sbx_allowed
+                && local_caps.seatbelt_available,
+            isolation_used == ComputeIsolationMode::SandboxDir
+                && os_sbx_allowed
+                && local_caps.bwrap_available,
+        ))
+    } else {
+        let cached = state.compute.cached_remote_capabilities(&infra_id);
+        Some(describe_isolation_details(
+            isolation_used,
+            cached.as_ref(),
+            &policy,
+            false,
+            false,
+        ))
     };
 
     let record = ComputeJobRecord {
@@ -2686,7 +4113,11 @@ async fn start_compute_job_inner(
         effective_cpus: Some((effective_cpus * 100.0).round() / 100.0),
         effective_memory_mb: Some(effective_memory_mb),
         effective_disk_mb: Some(effective_disk_mb),
+        priority: req.priority,
         cache_volume: validated_cache_volume.clone(),
+        limits_enforcement: initial_limits_enforcement,
+        isolation_details: initial_isolation_details,
+        sync_manifest: prepared_sync_manifest,
     };
 
     state.compute.insert_job(record.clone());
@@ -2721,6 +4152,8 @@ async fn start_compute_job_inner(
     let job_id_bg = job_id.clone();
     let mut req_bg = req.clone();
     req_bg.cache_volume = validated_cache_volume;
+    req_bg.workspace_patch = prepared_patch;
+    req_bg.workspace_archive_b64 = prepared_archive_b64;
     req_bg.delegated_grant = outbound_delegated_grant;
     let handle = tokio::spawn(async move {
         let started = Utc::now();
@@ -3182,9 +4615,32 @@ async fn run_local_compute_job(
         None
     };
 
-    let project_ws = resolve_project_workspace_dir(state, req.project_id.as_deref());
+    let project_ws = resolve_effective_workspace_dir(
+        state,
+        req.requester_entity_id.as_deref(),
+        req.project_id.as_deref(),
+    );
 
-    // Optional workspace patch or lightweight copy into ephemeral sandbox
+    // Optional workspace archive extraction or git patch into ephemeral sandbox
+    if let Some(ref archive_b64) = req.workspace_archive_b64 {
+        if !archive_b64.trim().is_empty() {
+            if let Err(e) =
+                extract_workspace_archive_safely(archive_b64, &sandbox_dir, effective_disk_mb)
+            {
+                return (
+                    ExecOutcome {
+                        status: ComputeJobStatus::Failed,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        kill_reason: None,
+                        error: Some(format!("failed to unpack workspace archive: {e}")),
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+    }
     if let Some(ref patch_text) = req.workspace_patch {
         if !patch_text.trim().is_empty() {
             let patch_file = sandbox_dir.join(".mdt-input.patch");
@@ -3200,6 +4656,13 @@ async fn run_local_compute_job(
         }
     }
 
+    let local_caps = state.compute.probe_local_capabilities();
+    #[allow(unused_mut)]
+    let mut used_seatbelt = false;
+    #[allow(unused_mut)]
+    let mut used_bwrap = false;
+    let coop_jobs = (effective_cpus.floor().max(1.0) as u32).to_string();
+
     let outcome = match isolation {
         ComputeIsolationMode::Container => {
             let image = req
@@ -3207,11 +4670,10 @@ async fn run_local_compute_job(
                 .as_deref()
                 .or(policy.default_container_image.as_deref())
                 .unwrap_or(DEFAULT_BUILD_CONTAINER_IMAGE);
-            let runtime = if which_exists("docker") {
-                "docker"
-            } else {
-                "podman"
-            };
+            let runtime = local_caps
+                .container_runtime
+                .as_deref()
+                .unwrap_or_else(|| if which_exists("docker") { "docker" } else { "podman" });
             // Security (SRV-R4-M1 & SRV-R6-L2): Pass env vars via an ephemeral 0600 `--env-file`
             // inside the daemon-owned 0700 compute root (outside `sandbox_dir` and never in shared `/tmp`).
             let env_parent = compute_root.join("env");
@@ -3221,6 +4683,11 @@ async fn run_local_compute_job(
             let _env_cleanup = EphemeralDirGuard::new(env_dir.clone());
 
             let tmpfs_mb = effective_disk_mb.min(2048);
+            let cpu_shares = match req.priority {
+                ComputeJobPriority::Low => "256",
+                ComputeJobPriority::Normal => "1024",
+                ComputeJobPriority::High => "2048",
+            };
             let mut cmd = Command::new(runtime);
             cmd.args([
                 "run",
@@ -3245,21 +4712,40 @@ async fn run_local_compute_job(
             }
             cmd.arg(format!("--memory={effective_memory_mb}m"));
             cmd.arg(format!("--cpus={effective_cpus:.2}"));
+            cmd.arg(format!("--cpu-shares={cpu_shares}"));
             cmd.arg("--tmpfs")
                 .arg(format!("/tmp:rw,nosuid,size={tmpfs_mb}m"));
+            let host_workspace_mount = strip_windows_verbatim_prefix(&sandbox_dir);
             cmd.arg("-v")
-                .arg(format!("{}:/workspace", sandbox_dir.display()))
+                .arg(format!("{host_workspace_mount}:/workspace"))
                 .arg("-w")
                 .arg("/workspace");
             if let Some(ref vol_dir) = cache_volume_dir {
+                let host_cache_mount = strip_windows_verbatim_prefix(vol_dir);
                 cmd.arg("-v")
-                    .arg(format!("{}:/cache", vol_dir.display()));
+                    .arg(format!("{host_cache_mount}:/cache"));
             }
             let mut merged_env = safe_env.clone();
             merged_env.entry("HOME".into()).or_insert_with(|| "/workspace".into());
+            merged_env
+                .entry("CARGO_BUILD_JOBS".into())
+                .or_insert_with(|| coop_jobs.clone());
+            merged_env
+                .entry("RAYON_NUM_THREADS".into())
+                .or_insert_with(|| coop_jobs.clone());
+            merged_env
+                .entry("CMAKE_BUILD_PARALLEL_LEVEL".into())
+                .or_insert_with(|| coop_jobs.clone());
+            merged_env
+                .entry("OMP_NUM_THREADS".into())
+                .or_insert_with(|| coop_jobs.clone());
             merged_env.insert(
                 "METRODECK_MAX_DISK_MB".into(),
                 effective_disk_mb.to_string(),
+            );
+            merged_env.insert(
+                "METRODECK_JOB_PRIORITY".into(),
+                req.priority.as_str().to_string(),
             );
             if cache_volume_dir.is_some() {
                 merged_env.insert("METRODECK_CACHE_DIR".into(), "/cache".into());
@@ -3286,24 +4772,193 @@ async fn run_local_compute_job(
             spawn_and_watch_command(cmd, timeout, cancel_rx, None).await
         }
         ComputeIsolationMode::SandboxDir => {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-lc", &req.command]);
+            let os_sbx_allowed = !os_sandbox_disabled_by_env();
+            let real_home = std::env::var_os("HOME").map(PathBuf::from);
+            #[allow(unused_mut)]
+            let mut seatbelt_profile_guard: Option<EphemeralFileGuard> = None;
+
+            #[cfg(target_os = "macos")]
+            let mut cmd = if os_sbx_allowed && local_caps.seatbelt_available {
+                let sbpl = build_macos_seatbelt_profile(
+                    &sandbox_dir,
+                    cache_volume_dir.as_deref(),
+                    real_home.as_deref(),
+                );
+                let sbpl_parent = compute_root.join("seatbelt");
+                let _ = ensure_private_dir_0700(&sbpl_parent);
+                let sbpl_path = sbpl_parent.join(format!("{job_id}.sb"));
+                if crate::net_security::write_secret_file_atomic(&sbpl_path, sbpl.as_bytes())
+                    .is_ok()
+                {
+                    used_seatbelt = true;
+                    seatbelt_profile_guard = Some(EphemeralFileGuard::new(Some(sbpl_path.clone())));
+                    let mut c = Command::new("/usr/bin/sandbox-exec");
+                    c.arg("-f")
+                        .arg(&sbpl_path)
+                        .arg("sh")
+                        .args(["-lc", &req.command]);
+                    c
+                } else {
+                    let mut c = Command::new("sh");
+                    c.args(["-lc", &req.command]);
+                    c
+                }
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-lc", &req.command]);
+                c
+            };
+
+            #[cfg(target_os = "linux")]
+            let mut cmd = if os_sbx_allowed && local_caps.bwrap_available {
+                used_bwrap = true;
+                let mut c = Command::new("bwrap");
+                c.args(["--die-with-parent", "--ro-bind", "/", "/"]);
+                // Hide the daemon OS user's personal home directory behind an empty tmpfs when
+                // it does not enclose our sandbox_dir; then explicitly bind sandbox_dir & cache rw.
+                if let Some(ref home) = real_home {
+                    if home.is_dir() && !sandbox_dir.starts_with(home) {
+                        c.arg("--tmpfs").arg(home);
+                    }
+                }
+                c.args(["--dev", "/dev", "--proc", "/proc"]);
+                c.arg("--bind").arg(&sandbox_dir).arg(&sandbox_dir);
+                if let Some(ref vol_dir) = cache_volume_dir {
+                    c.arg("--bind").arg(vol_dir).arg(vol_dir);
+                }
+                c.arg("--chdir").arg(&sandbox_dir);
+                c.args(["--", "sh", "-lc", &req.command]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-lc", &req.command]);
+                c
+            };
+
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+            let mut cmd = {
+                let _ = (&os_sbx_allowed, &real_home);
+                let mut c = Command::new("sh");
+                c.args(["-lc", &req.command]);
+                c
+            };
+
+            #[cfg(windows)]
+            let mut cmd = {
+                let _ = (&os_sbx_allowed, &real_home);
+                let mut c = if which_exists("sh") {
+                    let mut s = Command::new("sh");
+                    s.args(["-lc", &req.command]);
+                    s
+                } else {
+                    let mut s = Command::new("cmd");
+                    s.args(["/C", &req.command]);
+                    s
+                };
+                // Apply Windows scheduling priority class natively
+                match req.priority {
+                    ComputeJobPriority::Low => {
+                        c.creation_flags(0x0000_4000); // BELOW_NORMAL_PRIORITY_CLASS
+                    }
+                    ComputeJobPriority::High => {
+                        c.creation_flags(0x0000_8000); // ABOVE_NORMAL_PRIORITY_CLASS
+                    }
+                    ComputeJobPriority::Normal => {}
+                }
+                c
+            };
+
+            #[cfg(not(any(unix, windows)))]
+            let mut cmd = {
+                let _ = (&os_sbx_allowed, &real_home);
+                let mut c = Command::new("sh");
+                c.args(["-lc", &req.command]);
+                c
+            };
+
             cmd.current_dir(&sandbox_dir);
             cmd.env_clear();
             if let Ok(path) = std::env::var("PATH") {
                 cmd.env("PATH", path);
             }
+            #[cfg(windows)]
+            {
+                // Preserve essential Windows runtime vars so Winsock, cmd.exe, and toolchains work.
+                for win_var in [
+                    "SystemRoot",
+                    "WINDIR",
+                    "COMSPEC",
+                    "PATHEXT",
+                    "NUMBER_OF_PROCESSORS",
+                    "PROCESSOR_ARCHITECTURE",
+                    "OS",
+                ] {
+                    if let Ok(val) = std::env::var(win_var) {
+                        cmd.env(win_var, val);
+                    }
+                }
+                cmd.env("USERPROFILE", &sandbox_dir);
+                cmd.env("TEMP", &sandbox_dir);
+                cmd.env("TMP", &sandbox_dir);
+            }
             cmd.env("HOME", &sandbox_dir);
             cmd.env("TMPDIR", &sandbox_dir);
             cmd.env("TERM", "dumb");
             cmd.env("METRODECK_MAX_DISK_MB", effective_disk_mb.to_string());
+            cmd.env("METRODECK_JOB_PRIORITY", req.priority.as_str());
             if let Some(ref vol_dir) = cache_volume_dir {
                 cmd.env("METRODECK_CACHE_DIR", vol_dir);
+            }
+            for k in [
+                "CARGO_BUILD_JOBS",
+                "RAYON_NUM_THREADS",
+                "CMAKE_BUILD_PARALLEL_LEVEL",
+                "OMP_NUM_THREADS",
+            ] {
+                if !safe_env.contains_key(k) {
+                    cmd.env(k, &coop_jobs);
+                }
             }
             for (k, v) in safe_env {
                 cmd.env(k, v);
             }
-            spawn_and_watch_command(cmd, timeout, cancel_rx, None).await
+
+            // Apply Unix OS scheduling priority (`nice -n 10` for Low) and `RLIMIT_FSIZE` cap
+            // in `pre_exec` using async-signal-safe syscalls.
+            #[cfg(unix)]
+            {
+                let fsize_limit = effective_disk_mb.saturating_mul(1024 * 1024);
+                let set_low_nice = req.priority == ComputeJobPriority::Low;
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if set_low_nice {
+                            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                        }
+                        let mut cur = libc::rlimit {
+                            rlim_cur: 0,
+                            rlim_max: 0,
+                        };
+                        if libc::getrlimit(libc::RLIMIT_FSIZE, &mut cur) == 0 {
+                            let desired = fsize_limit as libc::rlim_t;
+                            let capped = if cur.rlim_max == libc::RLIM_INFINITY {
+                                desired
+                            } else {
+                                desired.min(cur.rlim_max)
+                            };
+                            let next = libc::rlimit {
+                                rlim_cur: capped,
+                                rlim_max: capped,
+                            };
+                            let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &next);
+                        }
+                        Ok(())
+                    });
+                }
+            }
+
+            let out = spawn_and_watch_command(cmd, timeout, cancel_rx, None).await;
+            drop(seatbelt_profile_guard);
+            out
         }
         other => ExecOutcome {
             status: ComputeJobStatus::Failed,
@@ -3316,6 +4971,20 @@ async fn run_local_compute_job(
             )),
         },
     };
+
+    // Update final honest isolation & limits enforcement posture on the job record
+    let final_iso = describe_isolation_details(
+        isolation,
+        Some(&local_caps),
+        policy,
+        used_seatbelt,
+        used_bwrap,
+    );
+    let final_limits = describe_limits_enforcement(isolation, req.priority);
+    state.compute.update_job(job_id, |j| {
+        j.isolation_details = Some(final_iso);
+        j.limits_enforcement = Some(final_limits);
+    });
 
     // Safely copy requested artifacts back to the project workspace under `.metrodeck/artifacts/<job_id>/`
     let fetched = if outcome.status == ComputeJobStatus::Succeeded && !validated_artifacts.is_empty()
@@ -3384,10 +5053,18 @@ async fn run_remote_compute_job(
             let mut forwarded = req.clone();
             forwarded.infra_id = "local-pc".into();
             forwarded.env = safe_env.clone();
+            forwarded.sync_workspace = ComputeWorkspaceSyncMode::None;
+            forwarded.sync_dry_run = false;
+            forwarded.sync_commit = None;
+            forwarded.sync_archive_path = None;
             if req.sync_workspace == ComputeWorkspaceSyncMode::GitPatch
                 && forwarded.workspace_patch.is_none()
             {
-                if let Some(ws) = resolve_project_workspace_dir(state, req.project_id.as_deref()) {
+                if let Some(ws) = resolve_effective_workspace_dir(
+                    state,
+                    req.requester_entity_id.as_deref(),
+                    req.project_id.as_deref(),
+                ) {
                     if let Ok(patch) = export_project_git_patch(&ws).await {
                         forwarded.workspace_patch = Some(patch);
                     }
@@ -3479,6 +5156,7 @@ async fn run_remote_compute_job(
                     if let Some(remote_job) = parsed_job {
                         state.compute.update_job(job_id, |j| {
                             j.isolation_used = remote_job.isolation_used;
+                            j.priority = remote_job.priority;
                             if remote_job.effective_cpus.is_some() {
                                 j.effective_cpus = remote_job.effective_cpus;
                             }
@@ -3487,6 +5165,12 @@ async fn run_remote_compute_job(
                             }
                             if remote_job.effective_disk_mb.is_some() {
                                 j.effective_disk_mb = remote_job.effective_disk_mb;
+                            }
+                            if remote_job.limits_enforcement.is_some() {
+                                j.limits_enforcement = remote_job.limits_enforcement;
+                            }
+                            if remote_job.isolation_details.is_some() {
+                                j.isolation_details = remote_job.isolation_details;
                             }
                         });
                         return (
@@ -3543,7 +5227,7 @@ async fn run_remote_compute_job(
                         .await
                         .unwrap_or_default();
                     let txt = String::from_utf8_lossy(&body).trim().to_string();
-                    let detail = if txt.is_empty() {
+                    let mut detail = if txt.is_empty() {
                         format!(
                             "remote host '{}' ({}) rejected /infra/v1/compute/exec with HTTP {}",
                             spec.name,
@@ -3559,6 +5243,15 @@ async fn run_remote_compute_job(
                             status_code.as_u16()
                         )
                     };
+                    if status_code == StatusCode::FORBIDDEN
+                        && forwarded.delegated_grant.is_some()
+                        && txt.contains("compute.exec.isolated.local-pc")
+                    {
+                        detail.push_str(&format!(
+                            " (hint: '{}' appears to be running an older MetroDeck daemon that predates signed delegated compute grants — update MetroDeck on '{}' to v0.3.24+)",
+                            spec.name, spec.name
+                        ));
+                    }
                     return (
                         ExecOutcome {
                             status: ComputeJobStatus::Failed,
@@ -3572,6 +5265,8 @@ async fn run_remote_compute_job(
                     );
                 }
                 Some(Err(e)) => {
+                    let clean_err =
+                        crate::mcp::redact_sensitive_error_text(&e.without_url().to_string());
                     return (
                         ExecOutcome {
                             status: ComputeJobStatus::Failed,
@@ -3580,7 +5275,7 @@ async fn run_remote_compute_job(
                             stderr: String::new(),
                             kill_reason: None,
                             error: Some(format!(
-                                "remote /infra/v1/compute/exec transport error: {e}"
+                                "remote /infra/v1/compute/exec transport error: {clean_err}"
                             )),
                         },
                         Vec::new(),
@@ -4092,6 +5787,9 @@ fn sanitize_remote_compute_exec_request(req: &mut ComputeExecRequest, tenant: &s
     req.requester_entity_id = Some(format!("infra-peer:{tenant}"));
     req.project_id = None;
     req.sync_workspace = ComputeWorkspaceSyncMode::None;
+    req.sync_dry_run = false;
+    req.sync_commit = None;
+    req.sync_archive_path = None;
     req.fetch_artifacts.clear();
     req.delegated_grant = None;
 }
@@ -4421,7 +6119,12 @@ mod tests {
                 max_cpus: None,
                 max_memory_mb: None,
                 max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
                 cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
                 delegated_grant: None,
             },
             true,
@@ -4582,7 +6285,12 @@ mod tests {
                 max_cpus: None,
                 max_memory_mb: None,
                 max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
                 cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
                 delegated_grant: None,
             };
             let (_tx, rx) = watch::channel(None);
@@ -4671,7 +6379,12 @@ mod tests {
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         };
         let (_tx, rx) = watch::channel(None);
@@ -4768,7 +6481,12 @@ mod tests {
                 max_cpus: None,
                 max_memory_mb: None,
                 max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
                 cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
                 delegated_grant: None,
             },
             false,
@@ -4799,7 +6517,12 @@ mod tests {
                 max_cpus: None,
                 max_memory_mb: None,
                 max_disk_mb: None,
+                priority: ComputeJobPriority::Normal,
                 cache_volume: None,
+                sync_dry_run: false,
+                sync_commit: None,
+                sync_archive_path: None,
+                workspace_archive_b64: None,
                 delegated_grant: None,
             },
             false,
@@ -4829,7 +6552,12 @@ mod tests {
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: ComputeJobPriority::Normal,
             cache_volume: Some("ore-cargo-target".into()),
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: Some("H4sIAAAAAAAA/w==".into()),
             delegated_grant: None,
         };
         sanitize_remote_compute_exec_request(&mut req, "peer-tenant-1");
@@ -5105,5 +6833,70 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn seatbelt_profile_windows_paths_and_tar_traversal_guards() {
+        // 1. Seatbelt profile blocks sensitive user dirs while re-allowing sandbox + cache dirs
+        let sbpl = build_macos_seatbelt_profile(
+            Path::new("/Users/alex/Library/Application Support/metrodeck/compute-sandboxes/jobs/cjob_1"),
+            Some(Path::new("/Users/alex/Library/Application Support/metrodeck/compute-sandboxes/volumes/p/c")),
+            Some(Path::new("/Users/alex")),
+        );
+        assert!(sbpl.contains("(deny file-read* file-write* (subpath \"/Users/alex/.ssh\"))"));
+        assert!(sbpl.contains("(deny file-read* file-write* (subpath \"/Users/alex/Documents\"))"));
+        assert!(sbpl.contains("(deny file-read* file-write* (subpath \"/Users/alex/Library/Keychains\"))"));
+        assert!(sbpl.contains("(allow file-read* file-write* (subpath \"/Users/alex/Library/Application Support/metrodeck/compute-sandboxes/jobs/cjob_1\"))"));
+
+        // 2. Windows verbatim prefix stripping for Docker -v mounts
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\alex\sandbox")),
+            r"C:\Users\alex\sandbox"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/var/lib/metrodeck/sandbox")),
+            "/var/lib/metrodeck/sandbox"
+        );
+
+        // 3. Tar archive extractor rejects `../` traversal and symlinks
+        let mut evil_tar = Vec::new();
+        write_ustar_header(&mut evil_tar, "../escape.txt", 4, 0o644).unwrap();
+        evil_tar.extend_from_slice(b"evil");
+        evil_tar.extend(std::iter::repeat_n(0u8, 508 + 1024));
+        let err = inspect_or_extract_tar_bytes(&evil_tar, None, 1024 * 1024)
+            .expect_err("path traversal tar entry must be rejected");
+        assert!(err.contains("traversal"));
+
+        let mut sym_tar = Vec::new();
+        write_ustar_header(&mut sym_tar, "link.txt", 0, 0o777).unwrap();
+        sym_tar[156] = b'2'; // symlink typeflag
+        sym_tar.extend(std::iter::repeat_n(0u8, 1024));
+        let err_sym = inspect_or_extract_tar_bytes(&sym_tar, None, 1024 * 1024)
+            .expect_err("symlink tar entry must be rejected");
+        assert!(err_sym.contains("link/device"));
+
+        // 4. Local caps cache with CLI installed + stopped engine permits sandbox_dir
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(crate::state::AppConfig::default(), store);
+        state.compute.set_local_caps_cache_for_test(ComputeCapabilities {
+            arch: "aarch64".into(),
+            os: "macos".into(),
+            hostname: "MacBook".into(),
+            cpu_cores: 12,
+            toolchains: vec!["docker".into(), "rust".into()],
+            gpu_name: None,
+            gpu_vram_mb: None,
+            docker_available: false,
+            container_cli_installed: true,
+            container_engine_running: false,
+            container_runtime: None,
+            container_engine_note: Some("stopped".into()),
+            bwrap_available: false,
+            seatbelt_available: true,
+            proxmox_available: false,
+            lockai_available: false,
+            probed_at: Utc::now(),
+        });
+        assert!(!host_has_running_container_engine(&state, "local-pc"));
     }
 }

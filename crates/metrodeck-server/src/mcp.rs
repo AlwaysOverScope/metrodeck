@@ -177,7 +177,24 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     "sync_workspace": {
                         "type": "string",
                         "enum": ["none", "git_patch", "archive"],
-                        "description": "Optional workspace sync mode before executing (default 'none')."
+                        "description": "Optional workspace sync mode before executing (default 'none'). 'archive' packs tracked + non-ignored workspace files (excluding .git/, target/, node_modules/) and returns an exact sync_manifest."
+                    },
+                    "sync_dry_run": {
+                        "type": "boolean",
+                        "description": "When true, compute and return the exact workspace sync_manifest (source path, git commit/branch, file count, byte size, file list) WITHOUT executing any command."
+                    },
+                    "sync_commit": {
+                        "type": "string",
+                        "description": "Optional git commit or ref to export cleanly via `git archive <commit>` (excludes untracked files and .git)."
+                    },
+                    "sync_archive_path": {
+                        "type": "string",
+                        "description": "Optional path to a caller-provided .tar.gz/.tgz/.tar archive inside the workspace or uploads directory to ship directly."
+                    },
+                    "priority": {
+                        "type": "string",
+                        "enum": ["low", "normal", "high"],
+                        "description": "Scheduling priority (default 'normal'; 'low' maps to Docker --cpu-shares=256, Unix nice -n 10, Windows BELOW_NORMAL_PRIORITY_CLASS)."
                     },
                     "workdir": {
                         "type": "string",
@@ -1720,6 +1737,144 @@ pub struct McpSessionClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
     pub agent_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iat: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
+}
+
+const MCP_REVOKED_TOKENS_SETTING_KEY: &str = "mcp_revoked_tokens";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedMcpTokenRevocations {
+    #[serde(default)]
+    revoked_token_hashes: std::collections::HashSet<String>,
+    #[serde(default)]
+    revoked_before_by_agent: std::collections::HashMap<String, i64>,
+}
+
+fn sha256_hex_token_digest(raw_token: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, raw_token.trim().as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest.as_ref() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn load_mcp_token_revocations(state: &AppState) -> PersistedMcpTokenRevocations {
+    state
+        .store
+        .get_system_setting::<PersistedMcpTokenRevocations>(MCP_REVOKED_TOKENS_SETTING_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_mcp_token_revocations(
+    state: &AppState,
+    rev: &PersistedMcpTokenRevocations,
+) -> Result<(), String> {
+    state
+        .store
+        .set_system_setting(MCP_REVOKED_TOKENS_SETTING_KEY, rev)
+        .map_err(|e| e.to_string())
+}
+
+/// Revoke a specific exposed MCP token (by SHA-256 hash, so plaintext is never stored),
+/// revoke all prior tokens for a given `agent_id`, and/or rotate the daemon's MCP HMAC signing key.
+#[derive(Debug, Default, Deserialize)]
+pub struct RevokeMcpTokensRequest {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub rotate_signing_key: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v1/mcp/tokens/revoke` — Operator endpoint to revoke an exposed session MCP token
+/// or rotate the daemon's MCP signing key immediately.
+pub async fn api_revoke_mcp_tokens(
+    State(state): State<AppState>,
+    Json(req): Json<RevokeMcpTokensRequest>,
+) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
+    let token_opt = req
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let agent_opt = req
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if token_opt.is_none() && agent_opt.is_none() && !req.rotate_signing_key {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "specify at least one of 'token', 'agent_id', or 'rotate_signing_key: true'"
+            })),
+        ));
+    }
+
+    let mut rev = load_mcp_token_revocations(&state);
+    let mut token_hash_prefix: Option<String> = None;
+    let now_ts = chrono::Utc::now().timestamp();
+
+    if let Some(tok) = token_opt {
+        let digest = sha256_hex_token_digest(tok);
+        token_hash_prefix = Some(digest[..12].to_string());
+        rev.revoked_token_hashes.insert(digest);
+    }
+    if let Some(aid) = agent_opt {
+        // Cutoff set to now + 1 so tokens minted in the same second as exposure are invalidated,
+        // while any token freshly minted afterwards (or with a later iat) stays valid.
+        let cutoff = now_ts + 1;
+        rev.revoked_before_by_agent.insert(aid.to_string(), cutoff);
+    }
+    if token_opt.is_some() || agent_opt.is_some() {
+        save_mcp_token_revocations(&state, &rev).map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+    }
+
+    if req.rotate_signing_key {
+        state.rotate_mcp_signing_key().map_err(|e| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+    }
+
+    let _ = state.store.append_event(
+        "mcp.token_revoked",
+        agent_opt.map(String::from),
+        None,
+        json!({
+            "token_revoked": token_opt.is_some(),
+            "token_digest_prefix": token_hash_prefix,
+            "agent_id": agent_opt,
+            "signing_key_rotated": req.rotate_signing_key,
+            "reason": req.reason.as_deref().map(redact_sensitive_error_text),
+        }),
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "token_revoked": token_opt.is_some(),
+        "token_digest_prefix": token_hash_prefix,
+        "agent_id": agent_opt,
+        "signing_key_rotated": req.rotate_signing_key,
+    })))
 }
 
 /// Mint an HMAC-SHA256 signed MCP session token binding `(agent_id, project_id, agent_name, role)`
@@ -1740,10 +1895,13 @@ pub fn sign_mcp_session_token(
             let r = agent_role.trim();
             if r.is_empty() { "worker".to_string() } else { r.to_string() }
         },
+        iat: Some(chrono::Utc::now().timestamp()),
+        jti: Some(crate::short_id::random_hex(16)),
     };
     let payload_bytes = serde_json::to_vec(&claims).unwrap_or_default();
     let payload_b64 = URL_SAFE_NO_PAD.encode(payload_bytes);
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, state.mcp_signing_key.as_slice());
+    let signing_bytes = state.mcp_signing_key_bytes();
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &signing_bytes);
     let sig = ring::hmac::sign(&key, payload_b64.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
     format!("v1.{payload_b64}.{sig_b64}")
@@ -1761,14 +1919,35 @@ pub fn verify_mcp_session_token(state: &AppState, token: &str) -> Result<McpSess
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
         .map_err(|_| "invalid MCP session token signature encoding".to_string())?;
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, state.mcp_signing_key.as_slice());
+    let signing_bytes = state.mcp_signing_key_bytes();
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &signing_bytes);
     ring::hmac::verify(&key, payload_b64.as_bytes(), &sig_bytes)
         .map_err(|_| "invalid or tampered MCP session token".to_string())?;
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
         .map_err(|_| "invalid MCP session token payload encoding".to_string())?;
-    serde_json::from_slice::<McpSessionClaims>(&payload_bytes)
-        .map_err(|_| "invalid MCP session token claims".to_string())
+    let claims = serde_json::from_slice::<McpSessionClaims>(&payload_bytes)
+        .map_err(|_| "invalid MCP session token claims".to_string())?;
+
+    let rev = load_mcp_token_revocations(state);
+    if !rev.revoked_token_hashes.is_empty() {
+        let digest = sha256_hex_token_digest(trimmed);
+        if rev.revoked_token_hashes.contains(&digest) {
+            return Err("MCP session token has been revoked".into());
+        }
+    }
+    if let Some(ref aid) = claims.agent_id {
+        if let Some(&cutoff) = rev.revoked_before_by_agent.get(aid) {
+            // Legacy tokens without `iat` are treated as issued at 0, so revoking by `agent_id`
+            // immediately invalidates leaked legacy tokens too.
+            let issued_at = claims.iat.unwrap_or(0);
+            if issued_at < cutoff {
+                return Err("MCP session token has been revoked for this session".into());
+            }
+        }
+    }
+
+    Ok(claims)
 }
 
 /// Header carrying the signed MCP session token so it never needs to appear in request URLs.
@@ -3862,6 +4041,26 @@ async fn execute_mcp_tool_direct(
                 .as_ref()
                 .map(|p| format!("project:{p}"))
                 .or_else(|| Some("global".into()));
+            // Deduplicate: if an identical Pending AccessRequest already exists for this session
+            // and `(resource_kind, effective_target)`, return it instead of spamming Inbox.
+            if let Ok(pending_list) = state.store.list_approvals(true) {
+                if let Some(existing) = pending_list.into_iter().find(|a| {
+                    a.kind == metrodeck_protocol::ApprovalKind::AccessRequest
+                        && a.status == metrodeck_protocol::ApprovalStatus::Pending
+                        && a.requester_entity_id == ctx.agent_id
+                        && a.target.as_deref() == Some(effective_target.as_str())
+                        && a.preview.get("resource_kind").and_then(|v| v.as_str())
+                            == Some(resource_kind)
+                }) {
+                    return mcp_tool_ok(json!({
+                        "ok": true,
+                        "approval_id": existing.id,
+                        "status": "pending",
+                        "deduplicated": true,
+                        "note": "An identical pending access request already exists in operator Inbox; poll get_approval_status to check approval.",
+                    }));
+                }
+            }
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
                 id: format!("apr_acc_{}", &crate::short_id::random_hex(12)),
@@ -3998,6 +4197,24 @@ async fn execute_mcp_tool_direct(
                 .as_ref()
                 .map(|p| format!("project:{p}"))
                 .or_else(|| Some("global".into()));
+            // Deduplicate pending MCP access requests for the same `(session, mcp.id)`.
+            if let Ok(pending_list) = state.store.list_approvals(true) {
+                if let Some(existing) = pending_list.into_iter().find(|a| {
+                    a.kind == metrodeck_protocol::ApprovalKind::AccessRequest
+                        && a.status == metrodeck_protocol::ApprovalStatus::Pending
+                        && a.requester_entity_id == ctx.agent_id
+                        && a.target.as_deref() == Some(mcp.id.as_str())
+                        && a.preview.get("resource_kind").and_then(|v| v.as_str()) == Some("mcp")
+                }) {
+                    return mcp_tool_ok(json!({
+                        "ok": true,
+                        "approval_id": existing.id,
+                        "status": "pending",
+                        "deduplicated": true,
+                        "note": "An identical pending MCP access request already exists in operator Inbox; poll get_approval_status to check approval.",
+                    }));
+                }
+            }
             let now = chrono::Utc::now();
             let item = metrodeck_protocol::ApprovalItem {
                 id: format!("apr_mcp_{}", &crate::short_id::random_hex(12)),
@@ -4471,6 +4688,99 @@ async fn execute_mcp_tool_direct(
             let ttl_seconds = args.get("ttl_seconds").and_then(|v| v.as_u64());
             let pid = resolve_pid().ok();
 
+            // 1. Short-circuit if this session ALREADY holds an active, non-expiring Allow rule
+            // for this `(access_tier, infra_id)` (and explicit sandbox_dir if requested on a
+            // container-enabled host) so retries never spam duplicate Inbox approvals.
+            let existing_auth = crate::compute::check_compute_authorization(
+                state,
+                ctx.agent_id.as_deref(),
+                pid.as_deref(),
+                access_tier,
+                infra_id.as_deref(),
+            );
+            let sandbox_dir_needed = access_tier
+                == metrodeck_protocol::ComputeAccessTier::IsolatedBuild
+                && isolation == metrodeck_protocol::ComputeIsolationMode::SandboxDir
+                && infra_id
+                    .as_deref()
+                    .is_some_and(|iid| crate::compute::host_has_running_container_engine(state, iid));
+            let sandbox_dir_already_ok = !sandbox_dir_needed
+                || infra_id.as_deref().is_some_and(|iid| {
+                    crate::compute::has_explicit_sandbox_dir_approval(
+                        state,
+                        ctx.agent_id.as_deref(),
+                        pid.as_deref(),
+                        iid,
+                    )
+                });
+            if existing_auth.effect == metrodeck_protocol::PolicyEffect::Allow
+                && sandbox_dir_already_ok
+            {
+                let matched_rule = existing_auth.matched_rule_id.as_deref().and_then(|rid| {
+                    state
+                        .store
+                        .list_permission_rules()
+                        .ok()
+                        .and_then(|rules| rules.into_iter().find(|r| r.id == rid))
+                });
+                let has_plenty_of_ttl = matched_rule
+                    .as_ref()
+                    .and_then(|r| r.expires_at)
+                    .map(|exp| exp > chrono::Utc::now() + chrono::Duration::seconds(60))
+                    .unwrap_or(true);
+                if has_plenty_of_ttl {
+                    return mcp_tool_ok(json!({
+                        "ok": true,
+                        "already_authorized": true,
+                        "status": "approved",
+                        "access_tier": access_tier,
+                        "infra_id": infra_id,
+                        "rule_id": existing_auth.matched_rule_id,
+                        "expires_at": matched_rule.as_ref().and_then(|r| r.expires_at),
+                        "note": "This session is already authorized for the requested Operator Fleet host and tier (no new Inbox approval needed). Proceed directly with operator_fleet_run. If a remote host still refuses with HTTP 403 mentioning 'compute.exec.isolated.local-pc', update MetroDeck on that remote host to v0.3.24+.",
+                    }));
+                }
+            }
+
+            // 2. Deduplicate: if an identical Pending ComputeAccess approval already exists for
+            // this `(requester_entity_id, infra_id, access_tier, isolation)`, return that same
+            // `approval_id` instead of creating repeated Inbox prompts!
+            let target_key = infra_id
+                .clone()
+                .unwrap_or_else(|| "compute.catalog".to_string());
+            if let Ok(pending_list) = state.store.list_approvals(true) {
+                if let Some(existing) = pending_list.into_iter().find(|a| {
+                    a.kind == metrodeck_protocol::ApprovalKind::ComputeAccess
+                        && a.status == metrodeck_protocol::ApprovalStatus::Pending
+                        && a.requester_entity_id == ctx.agent_id
+                        && a.target.as_deref() == Some(target_key.as_str())
+                        && matches!(
+                            &a.on_approve_action,
+                            Some(metrodeck_protocol::ApprovalContinuation::GrantComputeAccess {
+                                access_tier: existing_tier,
+                                isolation: existing_iso,
+                                ..
+                            }) if *existing_tier == access_tier
+                                && existing_iso.unwrap_or_default() == isolation
+                        )
+                }) {
+                    let risk_level = match access_tier {
+                        metrodeck_protocol::ComputeAccessTier::Catalog => "low",
+                        metrodeck_protocol::ComputeAccessTier::IsolatedBuild => "medium",
+                        metrodeck_protocol::ComputeAccessTier::DirectSsh => "high",
+                    };
+                    return mcp_tool_ok(json!({
+                        "ok": true,
+                        "approval_id": existing.id,
+                        "status": "pending",
+                        "deduplicated": true,
+                        "access_tier": access_tier,
+                        "risk_level": risk_level,
+                        "note": "An identical Operator Fleet access request is already pending in operator Inbox; poll get_approval_status instead of creating duplicate prompts.",
+                    }));
+                }
+            }
+
             let mut host_name = infra_id
                 .clone()
                 .unwrap_or_else(|| "All Machines".into());
@@ -4609,25 +4919,42 @@ async fn execute_mcp_tool_direct(
                     .ok()
                     .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                     .unwrap_or(false);
-                let host_has_docker = if infra_id == "local-pc" {
-                    state.compute.probe_local_capabilities().docker_available
-                } else {
-                    state.store.get_managed_infra(&infra_id).ok().is_some_and(|s| {
-                        s.compute_policy.default_container_image.is_some()
-                            || s.drivers.iter().any(|d| {
-                                d.eq_ignore_ascii_case("docker") || d.eq_ignore_ascii_case("podman")
-                            })
-                    })
-                };
-                if host_has_docker && !allow_downgrade {
+                let pid_for_check = resolve_pid().ok();
+                let explicit_sandbox_approved = crate::compute::has_explicit_sandbox_dir_approval(
+                    state,
+                    ctx.agent_id.as_deref(),
+                    pid_for_check.as_deref(),
+                    &infra_id,
+                );
+                let host_has_running_engine =
+                    crate::compute::host_has_running_container_engine(state, &infra_id);
+                if host_has_running_engine && !allow_downgrade && !explicit_sandbox_approved {
                     return mcp_tool_err(format!(
-                        "isolation downgrade to 'sandbox_dir' is forbidden on Docker-capable host '{infra_id}'; use 'container' or 'auto'"
+                        "isolation downgrade to 'sandbox_dir' is forbidden on container-enabled host '{infra_id}'; use 'container' or 'auto' (or request explicit sandbox_dir approval via operator_fleet_request_access(access_tier='isolated_build', infra_id='{infra_id}', isolation='sandbox_dir', ...))"
                     ));
                 }
             }
             let sync_workspace = args
                 .get("sync_workspace")
                 .and_then(|v| serde_json::from_value::<metrodeck_protocol::ComputeWorkspaceSyncMode>(v.clone()).ok())
+                .unwrap_or_default();
+            let sync_dry_run = args
+                .get("sync_dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sync_commit = args
+                .get("sync_commit")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let sync_archive_path = args
+                .get("sync_archive_path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let priority = args
+                .get("priority")
+                .and_then(|v| serde_json::from_value::<metrodeck_protocol::ComputeJobPriority>(v.clone()).ok())
                 .unwrap_or_default();
             let workdir = args
                 .get("workdir")
@@ -4675,9 +5002,24 @@ async fn execute_mcp_tool_direct(
                 max_cpus,
                 max_memory_mb,
                 max_disk_mb,
+                priority,
                 cache_volume,
+                sync_dry_run,
+                sync_commit,
+                sync_archive_path,
+                workspace_archive_b64: None,
                 delegated_grant: None,
             };
+            if sync_dry_run {
+                return match crate::compute::preview_workspace_sync(state, &req).await {
+                    Ok(manifest) => mcp_tool_ok(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "sync_manifest": manifest,
+                    })),
+                    Err(e) => mcp_tool_err(format!("workspace sync dry-run failed: {e}")),
+                };
+            }
             match crate::compute::start_compute_job(state, req, false).await {
                 Ok(job) => mcp_tool_ok(json!({
                     "ok": true,
@@ -4877,10 +5219,16 @@ pub(crate) fn redact_sensitive_error_text(raw: &str) -> String {
         let next_param = [
             "token=",
             "access_token=",
+            "pairing_token=",
+            "refresh_token=",
+            "id_token=",
+            "loopback_token=",
             "ticket=",
             "secret=",
             "api_key=",
             "key=",
+            "authorization: bearer ",
+            "x-metrodeck-mcp-token: ",
         ]
         .iter()
         .filter_map(|needle| lower.find(needle).map(|pos| (pos, needle.len())))
@@ -6631,7 +6979,11 @@ mod tests {
             effective_cpus: None,
             effective_memory_mb: None,
             effective_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            limits_enforcement: None,
+            isolation_details: None,
+            sync_manifest: None,
         });
         let res_job = execute_mcp_tool_direct(
             &state,
