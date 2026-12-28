@@ -1703,7 +1703,11 @@ export interface InfraOidcSettings {
 }
 
 export type HostComputeMode = 'active' | 'idle_only' | 'draining' | 'paused';
-export type ComputeAccessTier = 'catalog' | 'isolated_build' | 'direct_ssh';
+export type ComputeAccessTier =
+  | 'catalog'
+  | 'isolated_build'
+  | 'container_engine_setup'
+  | 'direct_ssh';
 export type ComputeIsolationMode = 'auto' | 'vm' | 'container' | 'sandbox_dir' | 'direct_ssh';
 export type ComputeWorkspaceSyncMode = 'none' | 'git_patch' | 'archive';
 export type ComputeJobStatus =
@@ -1747,6 +1751,13 @@ export interface ComputeCapabilities {
   gpu_name?: string | null;
   gpu_vram_mb?: number | null;
   docker_available: boolean;
+  container_cli_installed?: boolean;
+  container_engine_running?: boolean;
+  container_runtime?: string | null;
+  container_docker_host?: string | null;
+  container_engine_note?: string | null;
+  bwrap_available?: boolean;
+  seatbelt_available?: boolean;
   proxmox_available: boolean;
   lockai_available: boolean;
   probed_at: string;
