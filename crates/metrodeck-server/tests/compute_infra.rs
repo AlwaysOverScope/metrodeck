@@ -1032,6 +1032,63 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
     assert_eq!(job2.effective_memory_mb, Some(16384));
     assert_eq!(job2.effective_disk_mb, Some(65536));
 
+    // 2c. Background (`wait: false`) remote job returns immediately and transitions to Succeeded
+    //     with real stdout/exit_code instead of getting stuck at Queued forever.
+    let async_job = metrodeck_server::compute::start_compute_job(
+        &state_a,
+        ComputeExecRequest {
+            infra_id: target_infra_id.into(),
+            command: "echo async-remote-ok".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::Auto,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(15),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: Some("ore-de252e01".into()),
+            requester_entity_id: Some("ore-2-44ddd920".into()),
+            wait: false,
+            workspace_patch: None,
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
+            cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        },
+        false,
+    )
+    .await
+    .expect("async wait=false remote job should be accepted");
+    let mut final_async = None;
+    for _ in 0..80 {
+        if let Some(j) = state_a.compute.get_job(&async_job.job_id) {
+            if j.status == ComputeJobStatus::Succeeded || j.status == ComputeJobStatus::Failed {
+                final_async = Some(j);
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let final_async = final_async.expect("async wait=false remote job must reach terminal state");
+    assert_eq!(final_async.status, ComputeJobStatus::Succeeded);
+    assert_eq!(final_async.exit_code, Some(0));
+    assert!(
+        final_async.stdout_tail.contains("async-remote-ok"),
+        "async remote job must capture stdout: {:?}",
+        final_async.stdout_tail
+    );
+    assert!(
+        final_async.host_version.is_some(),
+        "remote job result must report target host_version"
+    );
+
     // 3. Another session on A is refused
     let err_other_session = metrodeck_server::compute::start_compute_job(
         &state_a,
