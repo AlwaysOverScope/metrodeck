@@ -83,6 +83,7 @@ export interface WorkspaceOfflineSnapshot {
   localInfra?: unknown;
   integrations?: unknown[];
   agentQueues?: Record<string, unknown[]>;
+  vmTerminals?: unknown[];
 }
 
 export interface PersistedTranscriptSnapshot {

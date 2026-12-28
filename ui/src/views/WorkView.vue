@@ -82,6 +82,13 @@ import {
   type AttachmentUploadStatus,
 } from '@/utils/attachmentUpload';
 import {
+  RESUME_IMPORTANT_AWAY_MS,
+  evaluateSessionSyncIndicator,
+  mergeSessionSyncReason,
+  shouldSkipRedundantTranscriptFetch,
+  type SessionSyncReason,
+} from '@/utils/sessionSyncIndicator';
+import {
   buildChatFeedQueueNorms,
   findOrphanedOutboxPrompts,
   loadPersistedLocalPending,
@@ -2467,7 +2474,7 @@ async function toggleActiveSessionTransport() {
     if (next === 'acp') {
       workMode.value = 'chat';
     }
-    void fetchLiveTranscript(spec.entity_id, false);
+    void fetchLiveTranscript(spec.entity_id, false, false, 'reconnect');
   } catch (err) {
     app.addToast(
       'danger',
@@ -2519,7 +2526,7 @@ async function recoverDegradedSession() {
     const ag = app.agents.find((a) => a.entity_id === aid);
     if (ag) ag.status = 'idle';
     app.addToast('success', 'Session recovered', activeSession.value?.label || aid);
-    void fetchLiveTranscript(aid, false);
+    void fetchLiveTranscript(aid, false, false, 'reconnect');
   } catch (err) {
     app.addToast('danger', 'Recovery failed', err instanceof Error ? err.message : String(err));
   } finally {
@@ -3506,12 +3513,47 @@ watch(
 
 
 let activeTranscriptFetchAgentId: string | null = null;
-let pendingTranscriptRefresh: { agentId: string; forceScroll: boolean } | null = null;
+let pendingTranscriptRefresh: {
+  agentId: string;
+  forceScroll: boolean;
+  reason: SessionSyncReason;
+} | null = null;
+const activeTranscriptSyncByAgent = reactive<
+  Record<string, { startedAt: number; reason: SessionSyncReason }>
+>({});
+const lastFullTranscriptFetchedAtByAgent = new Map<string, number>();
+let lastWorkAwayAt = 0;
+
+function shouldSkipFreshTranscriptSync(
+  agentId: string,
+  reason: SessionSyncReason,
+  forceScroll = false,
+  awayMs = 0
+): boolean {
+  const cached = transcriptCache[agentId];
+  const ag =
+    app.agents.find((a) => a.entity_id === agentId) ??
+    app.clawtreeSessions.find((c) => c.entity_id === agentId);
+  return shouldSkipRedundantTranscriptFetch({
+    reason,
+    nowMs: Date.now(),
+    lastFullFetchedAtMs: lastFullTranscriptFetchedAtByAgent.get(agentId) ?? null,
+    hasFullCache: Boolean(cached && !cached.partial),
+    hasError: Boolean(transcriptErrorByAgent[agentId]),
+    forceScroll,
+    liveSseHealthy: app.syncState === 'live_sse' && app.syncTransportMode === 'sse',
+    sessionStatus: ag?.status,
+    hasActiveGoal: activeGoalByAgent[agentId]?.status === 'active',
+    isFinalizing: activeSession.value?.entityId === agentId && isFinalizingResponse.value,
+    awayMs,
+  });
+}
 
 async function fetchLiveTranscript(
   agentId: string | undefined,
   forceScroll = false,
-  prefetchOnly = false
+  prefetchOnly = false,
+  reason: SessionSyncReason = 'background'
 ) {
   if (!agentId) return;
   const fetchStartedAt = Date.now();
@@ -3533,17 +3575,29 @@ async function fetchLiveTranscript(
     // aborting on every back-to-back SSE event (`agent.transcript_updated` + `agent.status_changed`)
     // starved Chat whenever a fetch took >50ms. Only abort when switching to a different session.
     if (activeTranscriptFetchAgentId === agentId) {
+      const currentSync = activeTranscriptSyncByAgent[agentId];
+      if (currentSync) {
+        currentSync.reason = mergeSessionSyncReason(currentSync.reason, reason);
+      }
       pendingTranscriptRefresh = {
         agentId,
         forceScroll:
           Boolean(
             pendingTranscriptRefresh?.agentId === agentId && pendingTranscriptRefresh.forceScroll
           ) || forceScroll,
+        reason: mergeSessionSyncReason(
+          pendingTranscriptRefresh?.agentId === agentId ? pendingTranscriptRefresh.reason : null,
+          reason
+        ),
       };
       return;
     }
+    if (activeTranscriptFetchAgentId && activeTranscriptFetchAgentId !== agentId) {
+      delete activeTranscriptSyncByAgent[activeTranscriptFetchAgentId];
+    }
     fetchToken = ++nextFetchToken;
     activeFetchTokenByAgent.set(agentId, fetchToken);
+    activeTranscriptSyncByAgent[agentId] = { startedAt: fetchStartedAt, reason };
     if (!transcriptCache[agentId]) {
       setTranscriptLoading(agentId, true);
     }
@@ -3745,6 +3799,9 @@ async function fetchLiveTranscript(
     }
     delete transcriptErrorByAgent[agentId];
     markTranscriptFetched(agentId);
+    if (!prefetchOnly) {
+      lastFullTranscriptFetchedAtByAgent.set(agentId, Date.now());
+    }
     pruneLocalPendingForAgent(agentId, nextMsgs);
 
     // Keep live agent status (and matching clawtree session mirror) in sync so Chat never gets
@@ -3824,6 +3881,7 @@ async function fetchLiveTranscript(
       if (activeTranscriptFetchAgentId === agentId) {
         activeTranscriptFetchAgentId = null;
       }
+      delete activeTranscriptSyncByAgent[agentId];
       setTranscriptLoading(agentId, false);
       if (activeSession.value?.entityId === agentId && isFinalizingResponse.value) {
         isFinalizingResponse.value = false;
@@ -3841,7 +3899,7 @@ async function fetchLiveTranscript(
           activeSession.value?.entityId === agentId &&
           !isClientOffline()
         ) {
-          void fetchLiveTranscript(queued.agentId, queued.forceScroll, false);
+          void fetchLiveTranscript(queued.agentId, queued.forceScroll, false, queued.reason);
         }
       }
     }
@@ -5051,7 +5109,9 @@ watch(
       // Fetch lightweight queue immediately in parallel (~15ms) so queued prompts appear
       // right away after reload/switch without waiting for full remote transcript parsing.
       void app.loadAgentQueue(entityId);
-      void fetchLiveTranscript(entityId, false);
+      if (!shouldSkipFreshTranscriptSync(entityId, 'switch', false)) {
+        void fetchLiveTranscript(entityId, false, false, 'switch');
+      }
     }
   },
   { immediate: true }
@@ -5140,8 +5200,134 @@ function retryActiveTranscript() {
   const id = activeSession.value?.entityId;
   if (!id) return;
   delete transcriptErrorByAgent[id];
-  void fetchLiveTranscript(id, false);
+  void fetchLiveTranscript(id, false, false, 'manual');
 }
+
+const sessionSyncIndicator = ref<{
+  visible: boolean;
+  label: 'Syncing…' | 'Reconnecting…';
+  tone: 'syncing' | 'reconnecting';
+  tooltip: string;
+}>({
+  visible: false,
+  label: 'Syncing…',
+  tone: 'syncing',
+  tooltip: '',
+});
+let syncIndicatorTimer: ReturnType<typeof setTimeout> | null = null;
+let syncIndicatorVisibleSince: number | null = null;
+let syncIndicatorLastReason: SessionSyncReason | null = null;
+let syncIndicatorLastTone: 'syncing' | 'reconnecting' | null = null;
+let syncIndicatorAgentId: string | null = null;
+let reconnectingSinceMs: number | null = null;
+const lastBgSyncHiddenAtByAgent = new Map<string, number>();
+
+function clearSyncIndicatorTimer() {
+  if (syncIndicatorTimer) {
+    clearTimeout(syncIndicatorTimer);
+    syncIndicatorTimer = null;
+  }
+}
+
+function resetSyncIndicatorState() {
+  clearSyncIndicatorTimer();
+  syncIndicatorVisibleSince = null;
+  syncIndicatorLastReason = null;
+  syncIndicatorLastTone = null;
+  sessionSyncIndicator.value = {
+    visible: false,
+    label: 'Syncing…',
+    tone: 'syncing',
+    tooltip: '',
+  };
+}
+
+function recomputeSessionSyncIndicator() {
+  clearSyncIndicatorTimer();
+  const agentId = workMode.value === 'chat' ? activeSession.value?.entityId ?? null : null;
+  const nowMs = Date.now();
+
+  if (agentId !== syncIndicatorAgentId) {
+    syncIndicatorAgentId = agentId;
+    syncIndicatorVisibleSince = null;
+    syncIndicatorLastReason = null;
+    syncIndicatorLastTone = null;
+  }
+
+  const isGlobalReconnecting =
+    app.syncState === 'reconnecting' || app.syncState === 'ambiguous_retry';
+  if (isGlobalReconnecting) {
+    if (reconnectingSinceMs === null) reconnectingSinceMs = nowMs;
+  } else {
+    reconnectingSinceMs = null;
+  }
+
+  const inFlight = agentId ? activeTranscriptSyncByAgent[agentId] ?? null : null;
+  const view = evaluateSessionSyncIndicator({
+    agentId,
+    showsSkeleton: isSessionTranscriptLoading.value,
+    clientOffline: isClientOffline(),
+    syncState: app.syncState,
+    hasContent: feedItems.value.length > 0 || pendingPrompts.value.length > 0,
+    inFlightStartedAt: inFlight?.startedAt ?? null,
+    inFlightReason: inFlight?.reason ?? null,
+    reconnectingSince: reconnectingSinceMs,
+    visibleSince: syncIndicatorVisibleSince,
+    lastVisibleReason: syncIndicatorLastReason,
+    lastVisibleTone: syncIndicatorLastTone,
+    lastBackgroundHiddenAt: agentId ? lastBgSyncHiddenAtByAgent.get(agentId) ?? null : null,
+    nowMs,
+  });
+
+  if (view.visible) {
+    if (syncIndicatorVisibleSince === null) {
+      syncIndicatorVisibleSince = nowMs;
+    }
+    syncIndicatorLastReason = inFlight?.reason ?? (isGlobalReconnecting ? 'reconnect' : syncIndicatorLastReason);
+    syncIndicatorLastTone = view.tone;
+  } else if (syncIndicatorVisibleSince !== null) {
+    if (agentId && syncIndicatorLastReason === 'background') {
+      lastBgSyncHiddenAtByAgent.set(agentId, nowMs);
+    }
+    syncIndicatorVisibleSince = null;
+    syncIndicatorLastReason = null;
+    syncIndicatorLastTone = null;
+  }
+
+  sessionSyncIndicator.value = {
+    visible: view.visible,
+    label: view.label,
+    tone: view.tone,
+    tooltip: view.tooltip,
+  };
+
+  if (view.nextCheckInMs !== null) {
+    syncIndicatorTimer = setTimeout(() => {
+      syncIndicatorTimer = null;
+      recomputeSessionSyncIndicator();
+    }, view.nextCheckInMs);
+  }
+}
+
+watch(
+  [
+    () => activeSession.value?.entityId,
+    workMode,
+    () => {
+      const id = activeSession.value?.entityId;
+      const entry = id ? activeTranscriptSyncByAgent[id] : undefined;
+      return entry ? `${entry.startedAt}:${entry.reason}` : '';
+    },
+    isSessionTranscriptLoading,
+    () => settings.simulatedOffline,
+    () => app.syncState,
+    () => feedItems.value.length > 0 || pendingPrompts.value.length > 0,
+  ],
+  () => {
+    recomputeSessionSyncIndicator();
+  },
+  { immediate: true }
+);
 
 const isWorkspaceHydrating = computed(
   () =>
@@ -5162,7 +5348,7 @@ watch(
       (nextSync === 'live_sse' || nextSync === 'syncing') &&
       (prevSync === 'offline' || prevSync === 'reconnecting' || prevSync === 'ambiguous_retry')
     ) {
-      void fetchLiveTranscript(entityId, !transcriptCache[entityId]);
+      void fetchLiveTranscript(entityId, !transcriptCache[entityId], false, 'reconnect');
     }
   }
 );
@@ -6321,8 +6507,12 @@ function scheduleTranscriptPoll() {
     if (!isWorkViewActive.value) return;
     if (isClientOffline()) return;
     const entityId = activeSession.value?.entityId;
-    if (workMode.value === 'chat' && entityId) {
-      await fetchLiveTranscript(entityId, false);
+    if (
+      workMode.value === 'chat' &&
+      entityId &&
+      !shouldSkipFreshTranscriptSync(entityId, 'background', false)
+    ) {
+      await fetchLiveTranscript(entityId, false, false, 'background');
     }
     const now = Date.now();
     const bgDue = showBgPanel.value || now - lastBgPollAt >= 8000;
@@ -6357,43 +6547,22 @@ watch(
   }
 );
 
-// Switching to a session must not wait out the (up to 25s) idle poll interval before its full
-// window loads — the rail prefetch only keeps a 10-message tail warm. Fetch right away, debounced
-// so arrowing through the list doesn't fire a request per row.
-let switchFetchTimer: ReturnType<typeof setTimeout> | null = null;
-watch(
-  () => activeSession.value?.entityId,
-  (entityId) => {
-    if (switchFetchTimer) {
-      clearTimeout(switchFetchTimer);
-      switchFetchTimer = null;
-    }
-    if (!isWorkViewActive.value || !entityId || workMode.value !== 'chat' || isClientOffline()) return;
-    switchFetchTimer = setTimeout(() => {
-      switchFetchTimer = null;
-      if (!isWorkViewActive.value || activeSession.value?.entityId !== entityId) return;
-      void fetchLiveTranscript(entityId, false);
-    }, 90);
-  }
-);
-
-onUnmounted(() => {
-  if (switchFetchTimer) {
-    clearTimeout(switchFetchTimer);
-    switchFetchTimer = null;
-  }
-});
-
 function handleWorkResumeSync() {
   if (!isWorkViewActive.value) return;
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   if (isClientOffline()) return;
+  const awayMs = lastWorkAwayAt > 0 ? Math.max(0, Date.now() - lastWorkAwayAt) : 0;
+  lastWorkAwayAt = 0;
   // App.vue & syncEngine already trigger the coalesced workspace refresh on resume;
   // only refresh the active session's live queue, transcript, and background activity here.
   const entityId = activeSession.value?.entityId;
   if (entityId) {
     void app.loadAgentQueue(entityId);
-    void fetchLiveTranscript(entityId, false);
+    if (!shouldSkipFreshTranscriptSync(entityId, 'resume', false, awayMs)) {
+      const reason: SessionSyncReason =
+        awayMs >= RESUME_IMPORTANT_AWAY_MS ? 'resume' : 'background';
+      void fetchLiveTranscript(entityId, false, false, reason);
+    }
     void fetchBackgroundActivity(entityId);
   }
   scheduleTranscriptPoll();
@@ -6401,6 +6570,7 @@ function handleWorkResumeSync() {
 
 function onWorkVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    lastWorkAwayAt = Date.now();
     flushCurrentDraft();
     clearTranscriptPoll();
     return;
@@ -6427,6 +6597,10 @@ function onSignOutClearCaches() {
   for (const k of Object.keys(transcriptErrorByAgent)) delete transcriptErrorByAgent[k];
   for (const k of Object.keys(locallySettledIdleFp)) delete locallySettledIdleFp[k];
   for (const k of Object.keys(draftCache)) delete draftCache[k];
+  for (const k of Object.keys(activeTranscriptSyncByAgent)) delete activeTranscriptSyncByAgent[k];
+  lastFullTranscriptFetchedAtByAgent.clear();
+  lastBgSyncHiddenAtByAgent.clear();
+  resetSyncIndicatorState();
   transcriptFetchedIds.value = new Set();
   transcriptLoadingIds.value = new Set();
   transcriptStablePolls.clear();
@@ -6487,12 +6661,18 @@ onActivated(() => {
     schedulePrefetchSessionPreviews(2000);
   }
   const entityId = activeSession.value?.entityId;
+  const awayMs = lastWorkAwayAt > 0 ? Math.max(0, Date.now() - lastWorkAwayAt) : 0;
+  lastWorkAwayAt = 0;
   if (entityId) {
     // Silently catch up any messages/activity that arrived while viewing Settings/other tabs,
     // without clearing the kept-alive transcript cache or flashing a loading state.
     void app.loadAgentQueue(entityId);
     if (workMode.value === 'chat') {
-      void fetchLiveTranscript(entityId, false);
+      if (!shouldSkipFreshTranscriptSync(entityId, 'resume', false, awayMs)) {
+        const reason: SessionSyncReason =
+          awayMs >= RESUME_IMPORTANT_AWAY_MS ? 'resume' : 'background';
+        void fetchLiveTranscript(entityId, false, false, reason);
+      }
     } else if (workMode.value === 'tmux') {
       void ensureSingleTmuxSession(entityId);
     }
@@ -6510,6 +6690,7 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
+  lastWorkAwayAt = Date.now();
   ctrlHeld.value = false;
   hoveredSessionKey.value = null;
   flushCurrentDraft();
@@ -6520,9 +6701,9 @@ onDeactivated(() => {
     cancelAnimationFrame(composerResizeRafId);
     composerResizeRafId = null;
   }
-  if (switchFetchTimer) {
-    clearTimeout(switchFetchTimer);
-    switchFetchTimer = null;
+  resetSyncIndicatorState();
+  if (activeTranscriptFetchAgentId) {
+    delete activeTranscriptSyncByAgent[activeTranscriptFetchAgentId];
   }
   isStreamTouching = false;
   isStreamPointerDown = false;
@@ -6565,6 +6746,7 @@ onUnmounted(() => {
   window.removeEventListener('ae-sign-out-clear-caches', onSignOutClearCaches);
   document.removeEventListener('visibilitychange', onWorkVisibilityChange);
   clearTranscriptPoll();
+  resetSyncIndicatorState();
   clearSwipeTimers();
   if (finalizingResetTimer) {
     clearTimeout(finalizingResetTimer);
@@ -10518,8 +10700,15 @@ async function refreshWorkspaceTerminals() {
   }
 }
 
+const healthyInfraSignature = computed(() =>
+  app.managedInfras
+    .map((m) => `${m.id}:${m.health}:${Boolean(app.updatingInfras[m.id]) ? 'u' : 'r'}`)
+    .sort()
+    .join('|')
+);
+
 watch(
-  [() => activeProject.value?.id, () => app.syncState],
+  [() => activeProject.value?.id, () => app.syncState, healthyInfraSignature],
   ([newPid], oldVal) => {
     const oldPid = oldVal?.[0];
     if (oldPid !== undefined && newPid !== oldPid) {
@@ -13464,6 +13653,41 @@ async function quickApproveSessionReview(approvalId: string) {
             >
               {{ statusLabel(activeSession.status, isCompleted(activeSession)) }}
             </span>
+            <Transition name="stage-sync-fade">
+              <span
+                v-if="sessionSyncIndicator.visible"
+                class="stage-sync-pill mono"
+                :class="`stage-sync-pill--${sessionSyncIndicator.tone}`"
+                role="status"
+                aria-live="polite"
+                :title="sessionSyncIndicator.tooltip"
+              >
+                <svg
+                  class="stage-sync-pill__spinner"
+                  viewBox="0 0 14 14"
+                  width="11"
+                  height="11"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle
+                    cx="7"
+                    cy="7"
+                    r="5"
+                    stroke="currentColor"
+                    stroke-opacity="0.24"
+                    stroke-width="1.5"
+                  />
+                  <path
+                    d="M7 2a5 5 0 0 1 5 5"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                  />
+                </svg>
+                <span>{{ sessionSyncIndicator.label }}</span>
+              </span>
+            </Transition>
             <button
               v-if="activeSessionNotification"
               type="button"
@@ -18997,6 +19221,60 @@ async function quickApproveSessionReview(approvalId: string) {
 .stage-status {
   font-size: 11.5px;
   font-weight: 500;
+}
+
+.stage-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  flex-shrink: 0;
+  white-space: nowrap;
+  user-select: none;
+  border: 1px solid var(--ae-cyan-border);
+  background: var(--ae-cyan-bg);
+  color: var(--ae-cyan-fg);
+}
+
+.stage-sync-pill--reconnecting {
+  border-color: var(--ae-amber-border);
+  background: var(--ae-amber-bg);
+  color: var(--ae-amber-fg);
+}
+
+.stage-sync-pill__spinner {
+  flex-shrink: 0;
+  animation: stageSyncSpin 0.85s linear infinite;
+}
+
+@keyframes stageSyncSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-sync-pill__spinner {
+    animation: none;
+  }
+}
+
+.stage-sync-fade-enter-active,
+.stage-sync-fade-leave-active {
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+.stage-sync-fade-enter-from,
+.stage-sync-fade-leave-to {
+  opacity: 0;
+  transform: translateY(-1px);
 }
 
 /* `.sdot` and its variants are global — see styles/global.css. */

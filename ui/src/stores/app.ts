@@ -717,6 +717,7 @@ export const useAppStore = defineStore('app', () => {
       missCounts: vmTerminalMissCounts,
       peerMissThreshold: 3,
     });
+    scheduleOfflineSnapshotSave();
   }
 
   function upsertVmTerminalLocal(term: VmTerminalSession) {
@@ -730,6 +731,7 @@ export const useAppStore = defineStore('app', () => {
     } else {
       vmTerminals.value = [...vmTerminals.value, term];
     }
+    scheduleOfflineSnapshotSave();
   }
 
   function removeVmTerminalLocal(id: string) {
@@ -737,6 +739,7 @@ export const useAppStore = defineStore('app', () => {
     vmTerminalMissCounts.delete(id);
     if (!vmTerminals.value.some((t) => t.id === id)) return;
     vmTerminals.value = vmTerminals.value.filter((t) => t.id !== id);
+    scheduleOfflineSnapshotSave();
   }
 
   function upsertBrowserTabLocal(tab: BrowserPreviewTab) {
@@ -1821,6 +1824,10 @@ export const useAppStore = defineStore('app', () => {
           }
           continue;
         }
+        if (ev.event_type === 'terminal.peer_synced') {
+          void listVmTerminals(null).catch(() => {});
+          continue;
+        }
         if (ev.event_type === 'terminal.closed') {
           const payloadId =
             ev.payload && typeof ev.payload === 'object'
@@ -2156,6 +2163,7 @@ export const useAppStore = defineStore('app', () => {
             }
           }
           if (p.health === 'healthy' && (wasNotHealthy || p.peer_reconnected || versionChanged)) {
+            void listVmTerminals(null).catch(() => {});
             scheduleRefresh();
           }
         }
@@ -2838,6 +2846,9 @@ export const useAppStore = defineStore('app', () => {
         if (Array.isArray(offlineSnap.integrations)) {
           integrations.value = offlineSnap.integrations as ProviderIntegration[];
         }
+        if (Array.isArray(offlineSnap.vmTerminals) && offlineSnap.vmTerminals.length > 0) {
+          vmTerminals.value = offlineSnap.vmTerminals as VmTerminalSession[];
+        }
         if (offlineSnap.agentQueues && typeof offlineSnap.agentQueues === 'object') {
           const hydratedQueues: Record<string, QueuedPromptItem[]> = {};
           for (const [aid, items] of Object.entries(offlineSnap.agentQueues)) {
@@ -3241,6 +3252,7 @@ export const useAppStore = defineStore('app', () => {
       localInfra: localInfra.value,
       integrations: integrations.value,
       agentQueues: agentQueues.value,
+      vmTerminals: vmTerminals.value,
     });
   }
 
@@ -3283,10 +3295,15 @@ export const useAppStore = defineStore('app', () => {
         let acctRes: AccountProfileResponse | null = null;
         let storageRes: StorageStatusResponse | null = null;
         let taskList: TaskItem[] | null = null;
-        let termList: VmTerminalSession[] | null = null;
 
         await runWithConcurrency(
           [
+            async () => {
+              const list = await api.listVmTerminals(null).catch(() => null);
+              if (list && myEpoch === refreshEpoch) {
+                applyVmTerminalsSnapshot(list);
+              }
+            },
             async () => {
               intRes = await api.listIntegrations().catch(() => null);
             },
@@ -3302,17 +3319,11 @@ export const useAppStore = defineStore('app', () => {
             async () => {
               taskList = await api.listTasks().catch(() => null);
             },
-            async () => {
-              termList = await api.listVmTerminals(null).catch(() => null);
-            },
           ],
           2
         );
 
         if (myEpoch !== refreshEpoch) return;
-        if (termList) {
-          applyVmTerminalsSnapshot(termList);
-        }
 
         const resolvedStorage = storageRes as StorageStatusResponse | null;
         const daemonCloudSynced = Boolean(
