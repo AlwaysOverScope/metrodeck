@@ -1255,7 +1255,14 @@ fn replace_executable(staged: &Path, exe: &Path) -> std::io::Result<()> {
 }
 
 fn pick_github_asset(assets: &[Value]) -> (Option<String>, Option<String>) {
-    let target = DAEMON_TARGET_TRIPLE.to_ascii_lowercase();
+    pick_github_asset_for_target(assets, DAEMON_TARGET_TRIPLE)
+}
+
+pub(crate) fn pick_github_asset_for_target(
+    assets: &[Value],
+    target_triple: &str,
+) -> (Option<String>, Option<String>) {
+    let target = target_triple.to_ascii_lowercase();
     let arch_hint = if target.contains("aarch64") || target.contains("arm64") {
         "aarch64"
     } else {
@@ -1470,11 +1477,12 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
 
     let cur = SemVer::parse(DAEMON_VERSION);
     let avail = SemVer::parse(&manifest.version);
-    let update_available = match (&cur, &avail) {
+    let version_is_newer = match (&cur, &avail) {
         (Some(c), Some(a)) => a > c,
         _ => manifest.version.trim_start_matches('v') != DAEMON_VERSION,
     };
     let asset = manifest.assets.get(DAEMON_TARGET_TRIPLE);
+    let update_available = version_is_newer && asset.is_some();
     if let Some(a) = asset {
         validate_custom_manifest_url(&a.url)
             .map_err(|e| format!("invalid release asset.url in custom manifest: {e}"))?;
@@ -1509,6 +1517,10 @@ async fn check_custom_manifest(url: &str, channel: &str) -> Result<UpdateCheckRe
         incoming_commits: Vec::new(),
         status_message: if update_available {
             format!("Update v{avail_str} available from custom manifest.")
+        } else if version_is_newer {
+            format!(
+                "Release v{avail_str} is still building for {DAEMON_TARGET_TRIPLE} — update will appear once its binary is published."
+            )
         } else if drift {
             "On-disk binary is newer than the running daemon — restart to activate.".into()
         } else {
@@ -1609,6 +1621,82 @@ pub(crate) fn select_best_github_release<'a>(
     best
 }
 
+/// Select the highest non-draft GitHub release matching `allow_prerelease`, capped at
+/// `<= target_cap`, AND containing a downloadable binary for `target_triple`.
+///
+/// Prevents advertising a partially-published release (e.g. while macOS arm64 is still building
+/// or queued) as "update ready" on a platform whose binary does not exist yet.
+pub(crate) fn select_best_github_release_for_target<'a>(
+    releases: &'a [Value],
+    allow_prerelease: bool,
+    target_cap: Option<&SemVer>,
+    target_triple: &str,
+) -> Option<(SemVer, &'a Value)> {
+    let mut best: Option<(SemVer, &'a Value)> = None;
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let is_pre = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if is_pre && !allow_prerelease {
+            continue;
+        }
+        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(ver) = SemVer::parse(tag) else {
+            continue;
+        };
+        if ver.is_prerelease() && !allow_prerelease {
+            continue;
+        }
+        if let Some(cap) = target_cap {
+            if &ver > cap {
+                continue;
+            }
+        }
+        let assets = rel
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        if pick_github_asset_for_target(assets, target_triple).0.is_none() {
+            continue;
+        }
+        if best.as_ref().map(|(b, _)| &ver > b).unwrap_or(true) {
+            best = Some((ver, rel));
+        }
+    }
+    best
+}
+
+/// Resolve which release should be presented to this host given the newest release overall
+/// (`highest_any`) and the newest release that actually carries a binary for this host
+/// (`highest_for_target`).
+/// Returns `(selected_release, pending_newer_version_still_building)`.
+pub(crate) fn resolve_target_ready_release<'a>(
+    current: Option<&SemVer>,
+    highest_any: Option<(SemVer, &'a Value)>,
+    highest_for_target: Option<(SemVer, &'a Value)>,
+) -> (Option<(SemVer, &'a Value)>, Option<SemVer>) {
+    let pending_newer = match (&highest_any, &highest_for_target) {
+        (Some((any_ver, _)), Some((target_ver, _))) if any_ver > target_ver => {
+            Some(any_ver.clone())
+        }
+        (Some((any_ver, _)), None) if current.map(|c| any_ver > c).unwrap_or(true) => {
+            Some(any_ver.clone())
+        }
+        _ => None,
+    };
+
+    // Prefer the highest release that ACTUALLY has a downloadable binary for this target so
+    // an older client can still upgrade to the latest complete build; fall back to `highest_any`
+    // only for informational metadata when no target-ready release exists at all.
+    let selected = highest_for_target.or(highest_any);
+    (selected, pending_newer)
+}
+
 async fn check_github_releases(
     state: &AppState,
     repo: &str,
@@ -1653,7 +1741,16 @@ async fn check_github_releases(
         .map_err(|e| format!("invalid GitHub releases JSON: {e}"))?;
 
     let allow_prerelease = matches!(channel, "alpha" | "beta" | "nightly");
-    let best = select_best_github_release(&releases, allow_prerelease, target_cap);
+    let cur_ver = SemVer::parse(DAEMON_VERSION);
+    let highest_any = select_best_github_release(&releases, allow_prerelease, target_cap);
+    let highest_for_target = select_best_github_release_for_target(
+        &releases,
+        allow_prerelease,
+        target_cap,
+        DAEMON_TARGET_TRIPLE,
+    );
+    let (best, pending_newer_ver) =
+        resolve_target_ready_release(cur_ver.as_ref(), highest_any, highest_for_target);
 
     let drift = detect_binary_drift();
     let bin_dir = daemon_bin_dir();
@@ -1687,8 +1784,6 @@ async fn check_github_releases(
         });
     };
 
-    let cur_ver = SemVer::parse(DAEMON_VERSION);
-    let update_available = cur_ver.map(|c| best_ver > c).unwrap_or(false);
     let avail_str = rel
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -1701,6 +1796,10 @@ async fn check_github_releases(
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
     let (asset_url, asset_name) = pick_github_asset(assets);
+    let version_is_newer = cur_ver.map(|c| best_ver > c).unwrap_or(false);
+    // Never advertise an update as ready unless this release actually provides a downloadable
+    // binary for THIS host's architecture/OS.
+    let update_available = version_is_newer && asset_url.is_some();
     // GitHub `browser_download_url` assets (`SHA256SUMS.txt`, `releases.json`) always respond
     // with HTTP 302 to `release-assets.githubusercontent.com`. Use a separate unauthenticated
     // redirect-following HTTPS client so the API Bearer token is never leaked on redirects and
@@ -1784,6 +1883,10 @@ async fn check_github_releases(
         incoming_commits: Vec::new(),
         status_message: if update_available {
             format!("New {channel} release v{avail_str} is available.")
+        } else if let Some(ref pending_ver) = pending_newer_ver {
+            format!(
+                "Release v{pending_ver} is still building for {DAEMON_TARGET_TRIPLE} — update will appear automatically once all platform binaries finish publishing."
+            )
         } else if drift {
             "On-disk binary is newer than the running daemon — restart to activate.".into()
         } else {
@@ -4371,6 +4474,73 @@ mod tests {
         // Capped at v0.3.9 finds no release <= 0.3.9.
         let cap_9 = SemVer::parse("0.3.9").unwrap();
         assert!(select_best_github_release(&releases, true, Some(&cap_9)).is_none());
+    }
+
+    #[test]
+    fn select_best_github_release_for_target_skips_partial_releases_missing_host_binary() {
+        let releases = vec![
+            // v0.3.24 published Linux/Windows only while macOS arm64 is still building
+            json!({
+                "tag_name": "v0.3.24",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": "metrodeck-daemon-linux-x86_64", "browser_download_url": "https://example.invalid/linux" },
+                    { "name": "metrodeck-daemon-windows-x86_64.exe", "browser_download_url": "https://example.invalid/win.exe" }
+                ]
+            }),
+            // v0.3.23 has all platforms including macOS arm64
+            json!({
+                "tag_name": "v0.3.23",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": "metrodeck-daemon-linux-x86_64", "browser_download_url": "https://example.invalid/linux-23" },
+                    { "name": "metrodeck-daemon-darwin-aarch64", "browser_download_url": "https://example.invalid/mac-23" }
+                ]
+            }),
+        ];
+
+        // Linux sees v0.3.24 ready immediately
+        let linux_any = select_best_github_release(&releases, true, None);
+        let linux_target = select_best_github_release_for_target(
+            &releases,
+            true,
+            None,
+            "x86_64-unknown-linux-gnu",
+        );
+        let (linux_sel, linux_pending) = resolve_target_ready_release(
+            SemVer::parse("0.3.23").as_ref(),
+            linux_any,
+            linux_target,
+        );
+        assert_eq!(linux_sel.unwrap().0.to_string(), "0.3.24");
+        assert!(linux_pending.is_none());
+
+        // macOS arm64 on v0.3.23 does NOT see v0.3.24 as ready yet, and knows v0.3.24 is still building
+        let mac_any = select_best_github_release(&releases, true, None);
+        let mac_target = select_best_github_release_for_target(
+            &releases,
+            true,
+            None,
+            "aarch64-apple-darwin",
+        );
+        let (mac_sel, mac_pending) = resolve_target_ready_release(
+            SemVer::parse("0.3.23").as_ref(),
+            mac_any,
+            mac_target,
+        );
+        assert_eq!(mac_sel.unwrap().0.to_string(), "0.3.23");
+        assert_eq!(mac_pending.unwrap().to_string(), "0.3.24");
+
+        // macOS arm64 on v0.3.22 gets offered v0.3.23 (the newest complete build for macOS)
+        let (mac_old_sel, mac_old_pending) = resolve_target_ready_release(
+            SemVer::parse("0.3.22").as_ref(),
+            select_best_github_release(&releases, true, None),
+            select_best_github_release_for_target(&releases, true, None, "aarch64-apple-darwin"),
+        );
+        assert_eq!(mac_old_sel.unwrap().0.to_string(), "0.3.23");
+        assert_eq!(mac_old_pending.unwrap().to_string(), "0.3.24");
     }
 
     #[test]
