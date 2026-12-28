@@ -31,6 +31,7 @@ import {
   normalizeQueuedPromptText,
   retainInFlightOptimisticQueueItems,
 } from '@/utils/chatQueueDedup';
+import { reconcileVmTerminalsSnapshot } from '@/utils/sessionGrouping';
 import { reconcileUsageSummary } from '@/utils/usageLimits';
 import {
   isActiveUpdateJobState,
@@ -685,8 +686,42 @@ export const useAppStore = defineStore('app', () => {
   const browserTabs = ref<BrowserPreviewTab[]>([]);
   const pendingFocusBrowserTabId = ref<string | null>(null);
   const vmTerminals = ref<VmTerminalSession[]>([]);
+  const vmTerminalMissCounts = new Map<string, number>();
+  const closedVmTerminalTimestamps = new Map<string, number>();
+
+  function getActiveClosedVmTerminalIds(nowMs = Date.now()): Set<string> {
+    const out = new Set<string>();
+    for (const [id, at] of closedVmTerminalTimestamps.entries()) {
+      if (nowMs - at < 60_000) {
+        out.add(id);
+      } else {
+        closedVmTerminalTimestamps.delete(id);
+      }
+    }
+    return out;
+  }
+
+  function applyVmTerminalsSnapshot(incoming: VmTerminalSession[]) {
+    const busyOrUnhealthyHostIds = new Set<string>();
+    const knownInfraIds = new Set<string>();
+    for (const inf of managedInfras.value) {
+      knownInfraIds.add(inf.id);
+      if (inf.health !== 'healthy' || Boolean(updatingInfras.value[inf.id])) {
+        busyOrUnhealthyHostIds.add(inf.id);
+      }
+    }
+    vmTerminals.value = reconcileVmTerminalsSnapshot(vmTerminals.value, incoming, {
+      busyOrUnhealthyHostIds,
+      knownInfraIds,
+      closedTerminalIds: getActiveClosedVmTerminalIds(),
+      missCounts: vmTerminalMissCounts,
+      peerMissThreshold: 3,
+    });
+  }
 
   function upsertVmTerminalLocal(term: VmTerminalSession) {
+    closedVmTerminalTimestamps.delete(term.id);
+    vmTerminalMissCounts.delete(term.id);
     const idx = vmTerminals.value.findIndex((t) => t.id === term.id);
     if (idx >= 0) {
       const next = vmTerminals.value.slice();
@@ -698,6 +733,8 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function removeVmTerminalLocal(id: string) {
+    closedVmTerminalTimestamps.set(id, Date.now());
+    vmTerminalMissCounts.delete(id);
     if (!vmTerminals.value.some((t) => t.id === id)) return;
     vmTerminals.value = vmTerminals.value.filter((t) => t.id !== id);
   }
@@ -3274,7 +3311,7 @@ export const useAppStore = defineStore('app', () => {
 
         if (myEpoch !== refreshEpoch) return;
         if (termList) {
-          vmTerminals.value = termList;
+          applyVmTerminalsSnapshot(termList);
         }
 
         const resolvedStorage = storageRes as StorageStatusResponse | null;
@@ -6204,11 +6241,11 @@ export const useAppStore = defineStore('app', () => {
   async function listVmTerminals(projectId?: string | null): Promise<VmTerminalSession[]> {
     const list = await api.listVmTerminals(projectId);
     if (!projectId) {
-      vmTerminals.value = list;
+      applyVmTerminalsSnapshot(list);
     } else {
       for (const t of list) upsertVmTerminalLocal(t);
     }
-    return list;
+    return vmTerminals.value;
   }
 
   async function createVmTerminal(req: CreateVmTerminalRequest): Promise<VmTerminalSession> {

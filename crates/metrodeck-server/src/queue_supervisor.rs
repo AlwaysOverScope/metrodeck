@@ -63,14 +63,22 @@ pub(crate) fn should_drain_queue_now(input: &QueueDrainInput) -> bool {
         // conversation in order rather than racing a second one into it.
         return false;
     }
-    // `Idle` only, deliberately.
+    // `Idle` and `WaitingOnSubagents` only, deliberately.
+    //
+    // In `WaitingOnSubagents`, the parent turn has already finished and only background subagents
+    // or shells remain running — the CLI is sitting at its input prompt (tmux) or between turns
+    // (ACP), so queued prompts and inter-agent messages can be driven immediately without waiting
+    // for every background task to finish (and without cancelling them).
     //
     // `NeedsInput` is the tempting one to include and the one that must not be: it means the agent
     // is holding a question, and very often that question is a tool-permission or trust dialog
     // expecting `y`. Answering it with whatever prose is next in the queue both loses the prompt
     // and grants something nobody approved. `Working`, `Provisioning` and the error states are not
     // ready by definition.
-    if !matches!(input.status, EntityStatus::Idle) {
+    if !matches!(
+        input.status,
+        EntityStatus::Idle | EntityStatus::WaitingOnSubagents
+    ) {
         return false;
     }
     input.idle_passes >= QUEUE_DRAIN_IDLE_PASSES
@@ -91,6 +99,37 @@ pub async fn run_queue_drain_pass(state: &AppState) {
         return;
     };
 
+    // First pass (no I/O): identify sessions with runnable queued items and no active watcher
+    // that need live reconciliation (`Working`) or parent-turn readiness confirmation
+    // (`WaitingOnSubagents`). Sessions with empty queues incur zero tmux/ACP I/O.
+    let mut effective_statuses: std::collections::HashMap<String, EntityStatus> =
+        std::collections::HashMap::with_capacity(sessions.len());
+    let mut waiting_parent_ready: HashSet<String> = HashSet::new();
+
+    for spec in &sessions {
+        let watcher_active = crate::engine::is_agent_turn_active(&spec.entity_id);
+        let has_runnable_item = crate::engine::list_queued_prompts(&spec.entity_id)
+            .iter()
+            .any(|item| item.waiting_for_infra.is_none());
+
+        let mut eff = spec.status;
+        if has_runnable_item && !watcher_active {
+            if eff == EntityStatus::Working {
+                // Self-heal stale/orphaned `Working` sessions that have piled-up queued messages
+                // even when no UI client is actively polling `/reconcile` for that session.
+                eff = crate::engine::reconcile_working_status_from_tmux(state, spec).await;
+            }
+            if eff == EntityStatus::WaitingOnSubagents {
+                let (ready, _) =
+                    crate::engine::is_waiting_on_subagents_parent_turn_ready(state, spec).await;
+                if ready {
+                    waiting_parent_ready.insert(spec.entity_id.clone());
+                }
+            }
+        }
+        effective_statuses.insert(spec.entity_id.clone(), eff);
+    }
+
     let mut counts = state
         .queue_idle_streaks
         .lock()
@@ -101,7 +140,16 @@ pub async fn run_queue_drain_pass(state: &AppState) {
         live.insert(spec.entity_id.clone());
 
         let watcher_active = crate::engine::is_agent_turn_active(&spec.entity_id);
-        let idle_passes = if matches!(spec.status, EntityStatus::Idle) && !watcher_active {
+        let eff_status = effective_statuses
+            .get(&spec.entity_id)
+            .copied()
+            .unwrap_or(spec.status);
+        let ready_to_count = !watcher_active
+            && (matches!(eff_status, EntityStatus::Idle)
+                || (matches!(eff_status, EntityStatus::WaitingOnSubagents)
+                    && waiting_parent_ready.contains(&spec.entity_id)));
+
+        let idle_passes = if ready_to_count {
             let entry = counts.entry(spec.entity_id.clone()).or_insert(0);
             *entry = entry.saturating_add(1);
             *entry
@@ -116,7 +164,7 @@ pub async fn run_queue_drain_pass(state: &AppState) {
             .any(|item| item.waiting_for_infra.is_none());
 
         let input = QueueDrainInput {
-            status: spec.status,
+            status: eff_status,
             idle_passes,
             watcher_active,
             local_exec_enabled,
@@ -129,7 +177,8 @@ pub async fn run_queue_drain_pass(state: &AppState) {
         if crate::engine::dispatch_next_queued_prompt(state, &spec) {
             tracing::info!(
                 agent_id = %spec.entity_id,
-                "queue supervisor dispatched a queued prompt to an idle agent"
+                status = ?eff_status,
+                "queue supervisor dispatched a queued prompt to a ready agent"
             );
             // It is `Working` now. Make it earn the idle streak again before the next item, so a
             // deep queue drains one turn at a time instead of all at once on the following pass.
@@ -262,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn only_idle_drains_among_every_status() {
+    fn only_idle_and_waiting_on_subagents_drain_among_every_status() {
         // Stated exhaustively, so adding a status to the protocol cannot quietly opt into draining.
         let statuses = [
             EntityStatus::Unknown,
@@ -277,7 +326,10 @@ mod tests {
             EntityStatus::Error,
         ];
         for status in statuses {
-            let expected = matches!(status, EntityStatus::Idle);
+            let expected = matches!(
+                status,
+                EntityStatus::Idle | EntityStatus::WaitingOnSubagents
+            );
             let input = QueueDrainInput {
                 status,
                 ..drainable()

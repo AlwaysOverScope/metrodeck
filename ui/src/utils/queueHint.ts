@@ -32,8 +32,8 @@ export interface QueueHintInput {
 /** Statuses where a queued prompt cannot start, whatever anyone clicks. */
 const NO_TURN_AVAILABLE = new Set(['stopped', 'error']);
 
-/** Statuses where a turn is in flight and the queue drains off its tail. */
-const BUSY = new Set(['working', 'provisioning', 'waiting_on_subagents']);
+/** Statuses where a parent turn is in flight and the queue drains off its tail. */
+const BUSY = new Set(['working', 'provisioning']);
 
 export function queueTrayHint(input: QueueHintInput): string {
   // Ordered by which fact dominates: a session that has not started yet cannot be idle, and an

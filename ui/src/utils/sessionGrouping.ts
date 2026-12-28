@@ -261,3 +261,79 @@ export function resolveActiveProjectTerminal<
   }
   return match;
 }
+
+export interface ReconcileVmTerminalsOpts {
+  /** Infra/host IDs currently offline, degraded, or updating (retain their terminals across polls). */
+  busyOrUnhealthyHostIds?: ReadonlySet<string>;
+  /** All currently known managed infra IDs (peer terminals for removed infras can prune promptly). */
+  knownInfraIds?: ReadonlySet<string>;
+  /** Terminal IDs explicitly closed locally or via `terminal.closed` SSE (never resurrect). */
+  closedTerminalIds?: ReadonlySet<string>;
+  /** Mutable miss-counter map per terminal ID so transient busy-peer blips require consecutive misses. */
+  missCounts?: Map<string, number>;
+  /** How many consecutive missing polls before an online peer terminal is dropped (default 3). */
+  peerMissThreshold?: number;
+}
+
+/**
+ * Reconciles an incoming `/api/v1/terminals` poll against the client's current terminal list so
+ * terminals in the Sessions rail (and any open terminal pane) do not disappear when a remote
+ * machine gets busy, overloaded, or briefly misses a federated poll.
+ *
+ * Explicitly closed terminals (`closedTerminalIds`) are always removed immediately.
+ */
+export function reconcileVmTerminalsSnapshot<
+  T extends { id: string; host_id: string },
+>(
+  previous: ReadonlyArray<T>,
+  incoming: ReadonlyArray<T>,
+  opts: ReconcileVmTerminalsOpts = {}
+): T[] {
+  const closed = opts.closedTerminalIds;
+  const busyHosts = opts.busyOrUnhealthyHostIds;
+  const knownInfras = opts.knownInfraIds;
+  const misses = opts.missCounts;
+  const threshold = opts.peerMissThreshold ?? 3;
+
+  const incomingById = new Map<string, T>();
+  const out: T[] = [];
+  for (const term of incoming) {
+    if (closed?.has(term.id)) continue;
+    incomingById.set(term.id, term);
+    misses?.delete(term.id);
+    out.push(term);
+  }
+
+  for (const prev of previous) {
+    if (incomingById.has(prev.id)) continue;
+    if (closed?.has(prev.id)) {
+      misses?.delete(prev.id);
+      continue;
+    }
+
+    // 1. Host is currently busy / degraded / offline / updating -> retain unconditionally.
+    if (busyHosts?.has(prev.host_id)) {
+      misses?.set(prev.id, 0);
+      out.push(prev);
+      continue;
+    }
+
+    // 2. Federated peer terminal on a still-known host -> require `threshold` consecutive misses
+    //    before pruning so a single slow/overloaded poll never flickers or unmounts the terminal.
+    const isPeerTerm = prev.id.startsWith('peer__');
+    const hostStillKnown = !knownInfras || knownInfras.size === 0 || knownInfras.has(prev.host_id);
+    if (isPeerTerm && hostStillKnown && misses) {
+      const nextMiss = (misses.get(prev.id) ?? 0) + 1;
+      if (nextMiss < threshold) {
+        misses.set(prev.id, nextMiss);
+        out.push(prev);
+        continue;
+      }
+      misses.delete(prev.id);
+    } else {
+      misses?.delete(prev.id);
+    }
+  }
+
+  return out;
+}

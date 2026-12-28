@@ -26,11 +26,18 @@ test('an idle agent is told the queue runs on its own', () => {
 });
 
 test('a busy agent is told the queue drains off the current turn', () => {
-  for (const status of ['working', 'provisioning', 'waiting_on_subagents']) {
+  for (const status of ['working', 'provisioning']) {
     const hint = queueTrayHint({ status });
     assert.ok(promisesAutomatic(hint), `${status}: ${hint}`);
     assert.ok(!asksForAClick(hint), `${status} should not ask for a click`);
   }
+});
+
+test('a waiting_on_subagents agent runs queued prompts automatically without waiting for background tasks', () => {
+  const hint = queueTrayHint({ status: 'waiting_on_subagents' });
+  assert.ok(promisesAutomatic(hint), hint);
+  assert.ok(!/when turn finishes/i.test(hint), hint);
+  assert.ok(!asksForAClick(hint), hint);
 });
 
 test('needs_input is the one state that really does wait for the human', () => {
