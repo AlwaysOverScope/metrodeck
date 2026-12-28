@@ -16,10 +16,13 @@ import {
   type CloudSyncProvider,
 } from '../src/services/cloudSync/types.ts';
 import {
+  contextPathForSpec,
+  isSyncableNotesRelPath,
   mergeDaemonAndCloudProjects,
   mergeDaemonAndCloudTasks,
   mergeNotesSnapshots,
   mergeSpecFlowStateJson,
+  normalizeNoteRelPath,
 } from '../src/services/cloudSync/mergeBundle.ts';
 import {
   ClientNotesVault,
@@ -440,4 +443,82 @@ test('mergeDaemonAndCloudProjects preserves cloud projects when fresh Mac local 
   const onEmptyTasks = mergeDaemonAndCloudTasks([], [cloudTask], {}, false);
   assert.equal(onEmptyTasks.length, 1);
   assert.equal(onEmptyTasks[0].id, 't1');
+});
+
+test('ClientNotesVault and mergeBundle preserve .deck.json presentations across cloud sync pull/edit/push', async () => {
+  assert.equal(isSyncableNotesRelPath('Architecture.deck.json'), true);
+  assert.equal(isSyncableNotesRelPath('Reviews/Launch.deck.json'), true);
+  assert.equal(normalizeNoteRelPath('Architecture.deck.json', true), 'Architecture.deck.json');
+  assert.equal(normalizeNoteRelPath('Reviews/Launch.DECK.JSON', true), 'Reviews/Launch.DECK.JSON');
+  assert.equal(contextPathForSpec('Reviews/Launch.deck.json'), 'Reviews/Launch.context');
+
+  const deckA = JSON.stringify({
+    version: 1,
+    title: 'Architecture Deck',
+    mode: 'slides',
+    theme: 'obsidian',
+    slides: [{ id: 's1', kind: 'slide', layout: 'title', title: 'Architecture Deck' }],
+  });
+  const deckB = JSON.stringify({
+    version: 1,
+    title: 'Launch Demo',
+    mode: 'html',
+    theme: 'midnight',
+    slides: [{ id: 's1', kind: 'html', layout: 'html', title: 'Live Demo', html: '<h1>Live</h1>' }],
+  });
+  const now = '2026-12-28T20:00:00.000Z';
+
+  const vault = new ClientNotesVault();
+  await vault.ensureHydrated('deck-sync-test');
+
+  // 1. Pull remote cloud bundle containing two agent-created .deck.json presentations
+  const remoteBundle = makeBaseBundle({
+    notes: {
+      proj_1: {
+        'Scratchpad.md': '# Notes\n',
+        'Architecture.deck.json': deckA,
+        'Reviews/Launch.deck.json': deckB,
+      },
+    },
+    note_meta: {
+      proj_1: {
+        'Scratchpad.md': now,
+        'Architecture.deck.json': now,
+        'Reviews/Launch.deck.json': now,
+      },
+    },
+    exported_at: now,
+  });
+
+  const mergeRes = vault.mergeFromBundle(remoteBundle);
+  assert.equal(mergeRes.changedCount, 3);
+
+  // 2. Both presentations must appear in listNotes and read back intact
+  const tree = await vault.listNotes('proj_1');
+  const filePaths = tree.entries.filter((e) => e.kind === 'file').map((e) => e.rel_path);
+  assert.ok(filePaths.includes('Architecture.deck.json'), 'Architecture.deck.json missing from listNotes');
+  assert.ok(filePaths.includes('Reviews/Launch.deck.json'), 'Reviews/Launch.deck.json missing from listNotes');
+
+  const readB = await vault.readNote('Reviews/Launch.deck.json', 'proj_1');
+  assert.equal(readB.rel_path, 'Reviews/Launch.deck.json');
+  assert.equal(readB.content, deckB);
+
+  // 3. Writing a new presentation on the client keeps .deck.json (must NOT append .md)
+  const written = await vault.writeNote('ClientPitch.deck.json', deckA, 'proj_1');
+  assert.equal(written.rel_path, 'ClientPitch.deck.json');
+
+  // 4. Twin .context for a presentation resolves to Reviews/Launch.context
+  const ctxRes = await vault.putSpecFlowContext({
+    project_id: 'proj_1',
+    spec_path: 'Reviews/Launch.deck.json',
+    content: '# Deck Context\n',
+  });
+  assert.equal(ctxRes.context_path, 'Reviews/Launch.context');
+
+  // 5. Exporting the bundle back to Google Drive preserves all three .deck.json presentations
+  const exported = vault.exportForBundle();
+  assert.equal(exported.notes.proj_1['Architecture.deck.json'], deckA);
+  assert.equal(exported.notes.proj_1['Reviews/Launch.deck.json'], deckB);
+  assert.equal(exported.notes.proj_1['ClientPitch.deck.json'], deckA);
+  assert.equal(exported.notes.proj_1['Reviews/Launch.context'], '# Deck Context\n');
 });

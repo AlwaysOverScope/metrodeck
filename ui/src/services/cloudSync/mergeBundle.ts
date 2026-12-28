@@ -47,6 +47,7 @@ export function isSyncableNotesRelPath(relPath: string): boolean {
     low.endsWith('.md') ||
     low.endsWith('.txt') ||
     low.endsWith('.board.json') ||
+    low.endsWith('.deck.json') ||
     low.endsWith('.context')
   );
 }
@@ -77,7 +78,12 @@ export function normalizeNoteRelPath(raw: string, requireExt: boolean): string {
   let joined = parts.join('/');
   if (requireExt) {
     const low = joined.toLowerCase();
-    if (!low.endsWith('.md') && !low.endsWith('.board.json') && !low.endsWith('.context')) {
+    if (
+      !low.endsWith('.md') &&
+      !low.endsWith('.board.json') &&
+      !low.endsWith('.deck.json') &&
+      !low.endsWith('.context')
+    ) {
       joined = `${joined}.md`;
     }
   }
@@ -89,6 +95,7 @@ export function contextPathForSpec(rawSpecPath: string): string {
   const low = rel.toLowerCase();
   if (low.endsWith('.context')) return rel;
   if (low.endsWith('.board.json')) return `${rel.slice(0, -'.board.json'.length)}.context`;
+  if (low.endsWith('.deck.json')) return `${rel.slice(0, -'.deck.json'.length)}.context`;
   if (low.endsWith('.md')) return `${rel.slice(0, -'.md'.length)}.context`;
   if (low.endsWith('.txt')) return `${rel.slice(0, -'.txt'.length)}.context`;
   return `${rel}.context`;
