@@ -169,6 +169,13 @@ pub async fn has_session_for(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> bool {
+    if target == SessionExecutionTarget::Native
+        && crate::pty_backend::configured_backend() == crate::pty_backend::TerminalBackendKind::Pty
+    {
+        return crate::pty_backend::PtyPool::global()
+            .has_session(session_name)
+            .await;
+    }
     let exact = if session_name.starts_with('=') {
         session_name.to_string()
     } else {
@@ -354,6 +361,13 @@ pub async fn capture_pane_plain_for(
     target: SessionExecutionTarget,
     distro: Option<&str>,
 ) -> Result<String, String> {
+    if target == SessionExecutionTarget::Native
+        && crate::pty_backend::configured_backend() == crate::pty_backend::TerminalBackendKind::Pty
+    {
+        return crate::pty_backend::PtyPool::global()
+            .capture_plain(session_name)
+            .await;
+    }
     let pane_target = exact_tmux_pane_target(session_name);
     let mut cmd = tmux_command_for(target, distro);
     cmd.args(["capture-pane", "-p", "-J", "-S", "-300", "-t", &pane_target]);
@@ -7313,6 +7327,14 @@ async fn handle_tmux_ws(mut socket: WebSocket, state: AppState, agent_id: String
 
     let mut cur_cols = cols.clamp(30, 400);
     let mut cur_rows = rows.clamp(10, 200);
+    if ensured.execution_target == SessionExecutionTarget::Native
+        && crate::pty_backend::configured_backend() == crate::pty_backend::TerminalBackendKind::Pty
+    {
+        crate::pty_backend::PtyPool::global()
+            .bridge_websocket(socket, &session_name, cur_cols, cur_rows)
+            .await;
+        return;
+    }
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
         rows: cur_rows,

@@ -310,6 +310,7 @@ jobs:
             -p metrodeck-host \
             -p metrodeck-tools-bridge \
             -p metrodeck-clawtree \
+            -p metrodeck-pty \
             -p metrodeck-server \
             -p metrodeck-cli
       - name: Print Subway & Responsiveness SLA Scorecard
