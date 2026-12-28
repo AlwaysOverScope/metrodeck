@@ -198,6 +198,10 @@ pub fn router(state: AppState) -> Router {
         )
         // Streamable HTTP MCP Endpoint (also backed by `ae-daemon --mcp` stdio bridge)
         .route("/mcp", post(crate::mcp::api_mcp_http_with_headers))
+        .route(
+            "/api/v1/mcp/tokens/revoke",
+            post(crate::mcp::api_revoke_mcp_tokens),
+        )
         // Rotating Device-Bound Mobile/Client Sessions (24h access + 30d single-use rotating refresh)
         .route(
             "/api/v1/auth/device-session",

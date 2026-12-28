@@ -707,6 +707,13 @@ pub async fn orchestrator_send_to_session(
 
     let target = resolve_target_session(&sessions, &req.target)?;
 
+    if matches!(target.status, EntityStatus::Stopped) {
+        return Err(format!(
+            "target session '{}' ({}) is stopped and cannot receive messages",
+            target.name, target.entity_id
+        ));
+    }
+
     let is_self_loop = req
         .from_orchestrator_id
         .as_deref()

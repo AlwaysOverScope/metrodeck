@@ -1151,7 +1151,139 @@ pub struct QueuedPromptItem {
     pub waiting_for_infra: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_entity_id: Option<String>,
     pub created_at: chrono::DateTime<Utc>,
+}
+
+/// Extract the canonical sender `entity_id` from a formatted inter-session message header
+/// (`[From <name> (<role>, id=<entity_id>...)]: ...`) so delivery failures can always notify
+/// the originating session even across queue drains and daemon restarts.
+pub(crate) fn extract_sender_entity_id_from_prompt(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim_start();
+    if !trimmed.starts_with("[From ") {
+        return None;
+    }
+    let header_end = trimmed.find("]:")?;
+    let header = &trimmed[..header_end];
+    let id_pos = header.find("id=")?;
+    let rest = &header[id_pos + 3..];
+    let end = rest
+        .find(|c: char| matches!(c, ',' | ')' | ' ' | ']'))
+        .unwrap_or(rest.len());
+    let candidate = rest[..end].trim();
+    if candidate.is_empty() {
+        None
+    } else {
+        Some(candidate.to_string())
+    }
+}
+
+/// Persist a durable in-flight delivery checkpoint row in SQLite `agent_prompt_queue` (at
+/// position `-1`) BEFORE returning `ok: true` on a direct prompt send. Deleted as soon as
+/// tmux / ACP confirms delivery; if the daemon crashes or restarts before delivery succeeds,
+/// `rehydrate_prompt_queues_from_store` restores it at the front of the target's queue.
+pub(crate) fn persist_inflight_delivery_checkpoint(
+    state: &AppState,
+    agent_id: &str,
+    prompt: &str,
+    source: &str,
+    command_id: Option<String>,
+    sender_entity_id: Option<String>,
+) -> String {
+    let id = format!("inflight_{}", uuid::Uuid::now_v7().simple());
+    let now = Utc::now();
+    let item = QueuedPromptItem {
+        id: id.clone(),
+        agent_id: agent_id.to_string(),
+        prompt: prompt.to_string(),
+        source: source.to_string(),
+        waiting_for_infra: None,
+        command_id,
+        sender_entity_id: sender_entity_id.or_else(|| extract_sender_entity_id_from_prompt(prompt)),
+        created_at: now,
+    };
+    let payload = serde_json::to_value(&item).unwrap_or(Value::Null);
+    let _ = state.store.upsert_agent_prompt_queue_item(
+        &id,
+        agent_id,
+        -1,
+        &payload,
+        &now.to_rfc3339(),
+    );
+    id
+}
+
+pub(crate) fn ack_inflight_delivery_checkpoint(state: &AppState, inflight_id: Option<&str>) {
+    if let Some(id) = inflight_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = state.store.delete_agent_prompt_queue_item(id);
+    }
+}
+
+/// Notify the originating session when an inter-session `send_message` fails to deliver
+/// (e.g. target tmux session died/errored or ACP transport failed before accepting the prompt).
+/// Never bounces on its own notices or self-sends.
+pub(crate) fn notify_sender_of_delivery_failure<'a>(
+    state: &'a AppState,
+    target_spec: &'a AgentSessionSpec,
+    prompt: &'a str,
+    explicit_sender_id: Option<&'a str>,
+    err_msg: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        if prompt.trim_start().starts_with("[MetroDeck Delivery Failed]") {
+            return;
+        }
+        let sender_id = explicit_sender_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| extract_sender_entity_id_from_prompt(prompt));
+        let Some(sender_id) = sender_id else {
+            return;
+        };
+        if sender_id.eq_ignore_ascii_case(&target_spec.entity_id) {
+            return;
+        }
+
+        let preview: String = prompt.chars().take(160).collect();
+        let _ = state.store.append_event(
+            "orchestrator.delivery_failed",
+            Some(sender_id.clone()),
+            target_spec.project_id.clone(),
+            json!({
+                "from_entity_id": sender_id,
+                "target_entity_id": target_spec.entity_id,
+                "target_name": target_spec.name,
+                "error": err_msg,
+                "prompt_preview": preview,
+            }),
+        );
+
+        let Ok(sender_spec) = state.store.get_agent_session(&sender_id) else {
+            return;
+        };
+        if matches!(sender_spec.status, EntityStatus::Stopped) {
+            return;
+        }
+
+        let notice = format!(
+            "[MetroDeck Delivery Failed] Your message to '{}' ({}) was NOT delivered: {}. Use list_sessions or peek_session to check the target session before retrying.",
+            target_spec.name, target_spec.entity_id, err_msg
+        );
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("delivery_failure_for".into(), target_spec.entity_id.clone());
+        let _ = prompt_agent(
+            state,
+            &sender_id,
+            PromptAgentRequest {
+                prompt: notice,
+                source: Some("delivery_failure_notice".into()),
+                metadata: meta,
+            },
+        )
+        .await;
+    })
 }
 
 fn prompt_queue_map(
@@ -1455,6 +1587,7 @@ fn push_queued_prompt_with_command_id(
             }
         }
     }
+    let sender_entity_id = extract_sender_entity_id_from_prompt(&prompt);
     let item = QueuedPromptItem {
         id: format!("q_{}", uuid::Uuid::now_v7().simple()),
         agent_id: agent_id.to_string(),
@@ -1462,6 +1595,7 @@ fn push_queued_prompt_with_command_id(
         source,
         waiting_for_infra,
         command_id: clean_cmd_id,
+        sender_entity_id,
         created_at: now,
     };
     let (position, snapshot) = {
@@ -1527,6 +1661,7 @@ pub(crate) fn push_front_queued_prompt_with_command_id(
             }
         }
     }
+    let sender_entity_id = extract_sender_entity_id_from_prompt(&prompt);
     let item = QueuedPromptItem {
         id: format!("q_{}", uuid::Uuid::now_v7().simple()),
         agent_id: agent_id.to_string(),
@@ -1534,6 +1669,7 @@ pub(crate) fn push_front_queued_prompt_with_command_id(
         source,
         waiting_for_infra: None,
         command_id: clean_cmd_id,
+        sender_entity_id,
         created_at: now,
     };
     let snapshot = {
@@ -1855,6 +1991,35 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
     drained
 }
 
+/// Pop the next runnable queued prompt from RAM while keeping its SQLite row alive at
+/// position `-1` until delivery to tmux/ACP actually succeeds (prevents silent loss if the
+/// daemon restarts mid-delivery).
+fn pop_next_runnable_queued_prompt_deferred_ack(
+    state: &AppState,
+    agent_id: &str,
+) -> Option<(QueuedPromptItem, Vec<QueuedPromptItem>)> {
+    bind_prompt_queue_store(&state.store);
+    hydrate_agent_queue_from_store_if_missing(&state.store, agent_id);
+    let (next, remaining) = {
+        let mut guard = prompt_queue_map().lock().unwrap_or_else(|e| e.into_inner());
+        let list = guard.get_mut(agent_id)?;
+        let pos = list.iter().position(|it| it.waiting_for_infra.is_none())?;
+        let next = list.remove(pos);
+        let remaining = list.clone();
+        (next, remaining)
+    };
+    let payload = serde_json::to_value(&next).unwrap_or(Value::Null);
+    let _ = state.store.upsert_agent_prompt_queue_item(
+        &next.id,
+        agent_id,
+        -1,
+        &payload,
+        &next.created_at.to_rfc3339(),
+    );
+    persist_queue_positions_to_store(&state.store, agent_id, &remaining);
+    Some((next, remaining))
+}
+
 fn pop_next_runnable_queued_prompt(
     state: &AppState,
     agent_id: &str,
@@ -1890,7 +2055,8 @@ pub(crate) fn dispatch_next_queued_prompt(state: &AppState, spec: &AgentSessionS
     let Some(turn_claim) = ActiveWatcherGuard::try_enter_exclusive(&spec.entity_id) else {
         return false;
     };
-    let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(state, &spec.entity_id)
+    let Some((next_item, remaining)) =
+        pop_next_runnable_queued_prompt_deferred_ack(state, &spec.entity_id)
     else {
         return false;
     };
@@ -1937,12 +2103,23 @@ pub(crate) fn dispatch_next_queued_prompt(state: &AppState, spec: &AgentSessionS
     let aid_bg = spec.entity_id.clone();
     let next_prompt = next_item.prompt;
     let next_cmd_id = next_item.command_id;
+    let inflight_id = next_item.id;
+    let sender_id = next_item.sender_entity_id;
     tokio::spawn(async move {
         // Held for the whole turn, so no other driver can claim this agent until it finishes.
         // `run_unified_agent_turn` takes its own guard on top; the count simply reads 2 for the
         // duration and unwinds to 0 when both drop.
         let _turn_claim = turn_claim;
-        run_unified_agent_turn(state_bg, aid_bg, next_prompt, next_cmd_id, ev_seq).await;
+        run_unified_agent_turn_with_checkpoint(
+            state_bg,
+            aid_bg,
+            next_prompt,
+            next_cmd_id,
+            ev_seq,
+            Some(inflight_id),
+            sender_id,
+        )
+        .await;
     });
     true
 }
@@ -2855,6 +3032,21 @@ pub async fn prompt_agent_with_command_id(
     );
 
     if let Some(turn_claim) = turn_claim {
+        let sender_id = req
+            .metadata
+            .get("orchestrator_entity_id")
+            .cloned()
+            .or_else(|| extract_sender_entity_id_from_prompt(&prompt_text));
+        // Persist a durable in-flight delivery checkpoint in SQLite BEFORE returning `ok: true`
+        // so a daemon restart between this return and tmux/ACP accepting the prompt never loses it.
+        let inflight_id = persist_inflight_delivery_checkpoint(
+            state,
+            agent_id,
+            &prompt_text,
+            &source,
+            command_id.clone(),
+            sender_id.clone(),
+        );
         let state_bg = state.clone();
         let agent_id_bg = agent_id.to_string();
         let spec_for_interrupt = spec.clone();
@@ -2871,8 +3063,16 @@ pub async fn prompt_agent_with_command_id(
             if should_wait_after_interrupt {
                 wait_after_interrupt_before_paste(&spec_for_interrupt).await;
             }
-            run_unified_agent_turn(state_bg, agent_id_bg, prompt_text, cmd_id_bg, prompted_seq)
-                .await;
+            run_unified_agent_turn_with_checkpoint(
+                state_bg,
+                agent_id_bg,
+                prompt_text,
+                cmd_id_bg,
+                prompted_seq,
+                Some(inflight_id),
+                sender_id,
+            )
+            .await;
         });
     }
 
@@ -5002,6 +5202,11 @@ async fn run_acp_agent_turn_inner(
                 "duration_seconds": duration_seconds,
             }),
         );
+        if !ok && stop_reason != "cancelled" {
+            let fail_reason = format!("ACP turn failed (stop_reason={stop_reason})");
+            notify_sender_of_delivery_failure(&state, &spec, &original_prompt, None, &fail_reason)
+                .await;
+        }
         return;
     }
 }
@@ -5230,6 +5435,27 @@ async fn run_unified_agent_turn(
     initial_command_id: Option<String>,
     initial_prompted_seq: Option<i64>,
 ) {
+    run_unified_agent_turn_with_checkpoint(
+        state,
+        agent_id,
+        initial_prompt,
+        initial_command_id,
+        initial_prompted_seq,
+        None,
+        None,
+    )
+    .await;
+}
+
+async fn run_unified_agent_turn_with_checkpoint(
+    state: AppState,
+    agent_id: String,
+    initial_prompt: String,
+    initial_command_id: Option<String>,
+    initial_prompted_seq: Option<i64>,
+    mut inflight_checkpoint_id: Option<String>,
+    mut sender_entity_id: Option<String>,
+) {
     const MAX_EXECUTOR_BUSY_RETRIES: u32 = 4;
 
     let _active_watcher_guard = ActiveWatcherGuard::enter(&agent_id);
@@ -5239,6 +5465,9 @@ async fn run_unified_agent_turn(
         .map(|s| s.transport == metrodeck_protocol::AgentTransport::Acp)
         .unwrap_or(false)
     {
+        // ACP maintains its own durable `acp_inflight_checkpoint`; clear the queue checkpoint
+        // right as ACP takes ownership.
+        ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.as_deref());
         run_acp_agent_turn(
             state,
             agent_id,
@@ -5253,6 +5482,7 @@ async fn run_unified_agent_turn(
         .map(|s| (s.execution_target, s.execution_distro))
         .unwrap_or((metrodeck_protocol::SessionExecutionTarget::Native, None));
     if !crate::tmux::tmux_available_for(init_target, init_distro.as_deref()).await {
+        ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.as_deref());
         run_local_agent_turn(state, agent_id, initial_prompt).await;
         return;
     }
@@ -5309,7 +5539,11 @@ async fn run_unified_agent_turn(
             }
         };
         let (session_name, before, _created) = match send_res {
-            Ok(res) => res,
+            Ok(res) => {
+                // Delivery into live tmux succeeded — now safe to delete the durable in-flight checkpoint.
+                ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
+                res
+            }
             Err(err_msg) if crate::tmux::is_tmux_executor_busy_error(&err_msg) => {
                 let sess_name = crate::tmux::tmux_session_name(
                     &agent_id,
@@ -5408,6 +5642,7 @@ async fn run_unified_agent_turn(
                     spec.project_id.clone(),
                     prompted_seq,
                 );
+                ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
                 let (_, items) = push_front_queued_prompt_with_command_id(
                     &state,
                     &agent_id,
@@ -5436,6 +5671,7 @@ async fn run_unified_agent_turn(
                     error = %err_msg,
                     "tmux prompt delivery failed after retry"
                 );
+                ack_inflight_delivery_checkpoint(&state, inflight_checkpoint_id.take().as_deref());
                 emit_prompt_retracted(
                     &state,
                     &agent_id,
@@ -5461,10 +5697,18 @@ async fn run_unified_agent_turn(
                 );
                 let _ = state.store.append_event(
                     "agent.status_changed",
-                    Some(agent_id),
-                    spec.project_id,
+                    Some(agent_id.clone()),
+                    spec.project_id.clone(),
                     json!({ "status": EntityStatus::NeedsInput }),
                 );
+                notify_sender_of_delivery_failure(
+                    &state,
+                    &spec,
+                    &prompt,
+                    sender_entity_id.take().as_deref(),
+                    &err_msg,
+                )
+                .await;
                 return;
             }
         };
@@ -7246,6 +7490,60 @@ pub async fn decide_approval(
                     ),
                 };
                 let _ = state.store.upsert_permission_rule(perm_rule.clone());
+
+                // If the operator explicitly approved `sandbox_dir` isolation for this host,
+                // persist the explicit `compute.exec.sandbox_dir.<infra_id>` rule so container-
+                // enabled hosts honor the operator's explicit decision without allowing silent downgrades.
+                if access_tier == metrodeck_protocol::ComputeAccessTier::IsolatedBuild
+                    && isolation == Some(metrodeck_protocol::ComputeIsolationMode::SandboxDir)
+                {
+                    if let Some(tid) = target_id {
+                        let sbx_rule = PermissionRule {
+                            id: format!("rule_sbx_{}", &crate::short_id::random_hex(12)),
+                            subject: subject.clone(),
+                            capability: format!("compute.exec.sandbox_dir.{tid}"),
+                            effect: PolicyEffect::Allow,
+                            expires_at,
+                            reason: format!(
+                                "approved explicit sandbox_dir isolation via {}",
+                                item.id
+                            ),
+                        };
+                        let _ = state.store.upsert_permission_rule(sbx_rule);
+                    }
+                }
+
+                // Auto-fulfill any other duplicate pending ComputeAccess approvals for the same
+                // `(requester_entity_id, target, access_tier)` so the operator never has to approve duplicates.
+                if let Ok(other_pending) = state.store.list_approvals(true) {
+                    for mut dup in other_pending {
+                        if dup.id == item.id
+                            || dup.kind != ApprovalKind::ComputeAccess
+                            || dup.status != ApprovalStatus::Pending
+                            || dup.requester_entity_id != item.requester_entity_id
+                            || dup.target != item.target
+                        {
+                            continue;
+                        }
+                        let same_tier = matches!(
+                            &dup.on_approve_action,
+                            Some(ApprovalContinuation::GrantComputeAccess {
+                                access_tier: dup_tier,
+                                ..
+                            }) if *dup_tier == access_tier
+                        );
+                        if same_tier {
+                            dup.status = ApprovalStatus::Fulfilled;
+                            dup.decided_by = item.decided_by.clone();
+                            dup.decision_note = Some(format!(
+                                "Auto-fulfilled by sibling approval {}",
+                                item.id
+                            ));
+                            dup.updated_at = Utc::now();
+                            let _ = state.store.update_approval(&dup);
+                        }
+                    }
+                }
 
                 let _ = state.store.append_event(
                     "compute.access_granted",
@@ -11463,5 +11761,108 @@ for line in sys.stdin:
         state.acp.close_session(&agent_id).await;
         clear_prompt_queue(&agent_id);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn sender_extraction_inflight_checkpoint_and_delivery_failure_notification() {
+        assert_eq!(
+            extract_sender_entity_id_from_prompt(
+                "[From ore-7 (worker, id=ore-7-abc123)]: please check build"
+            )
+            .as_deref(),
+            Some("ore-7-abc123")
+        );
+        assert_eq!(
+            extract_sender_entity_id_from_prompt(
+                "[From Global Orch (global_orchestrator, id=orch-1, project=p1)]: ping"
+            )
+            .as_deref(),
+            Some("orch-1")
+        );
+        assert_eq!(extract_sender_entity_id_from_prompt("plain user prompt"), None);
+
+        let store = metrodeck_store::Store::open_in_memory().unwrap();
+        let state = AppState::new(
+            crate::state::AppConfig {
+                enable_local_agent_exec: false,
+                ..crate::state::AppConfig::default()
+            },
+            store,
+        );
+        let now = Utc::now();
+        let make_spec = |id: &str, name: &str| AgentSessionSpec {
+            entity_id: id.into(),
+            name: name.into(),
+            runtime: AgentRuntime::Claude,
+            transport: Default::default(),
+            role: "worker".into(),
+            host_id: "local-default".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: format!("sbx-{id}"),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: Some("proj-msg-unit".into()),
+            integration_id: None,
+            mcp_ids: vec![],
+            clawtree_session: Some(id.into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: EntityStatus::Idle,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        let sender = make_spec("ore-7-unit", "ore-7");
+        let target = make_spec("ore-2-unit", "ore-2");
+        state.store.upsert_agent_session(sender).unwrap();
+        state.store.upsert_agent_session(target.clone()).unwrap();
+
+        // In-flight checkpoint persists to SQLite, rehydrates after restart, and deletes on ack
+        let ck_id = persist_inflight_delivery_checkpoint(
+            &state,
+            "ore-2-unit",
+            "[From ore-7 (worker, id=ore-7-unit)]: hello",
+            "orchestrator",
+            None,
+            Some("ore-7-unit".into()),
+        );
+        rehydrate_prompt_queues_from_store(&state);
+        assert_eq!(list_queued_prompts("ore-2-unit").len(), 1);
+        ack_inflight_delivery_checkpoint(&state, Some(&ck_id));
+        rehydrate_prompt_queues_from_store(&state);
+        assert!(list_queued_prompts("ore-2-unit").is_empty());
+
+        // Delivery failure emits `orchestrator.delivery_failed` and notifies sender `ore-7-unit`
+        notify_sender_of_delivery_failure(
+            &state,
+            &target,
+            "[From ore-7 (worker, id=ore-7-unit)]: run tests",
+            Some("ore-7-unit"),
+            "tmux session missing",
+        )
+        .await;
+        let (events, _, _) = state.store.list_events_after(0, 100).unwrap();
+        assert!(events.iter().any(|e| {
+            e.event_type == "orchestrator.delivery_failed"
+                && e.entity_id.as_deref() == Some("ore-7-unit")
+                && e.payload["target_entity_id"] == "ore-2-unit"
+        }));
+        assert!(events.iter().any(|e| {
+            e.event_type == "agent.prompted"
+                && e.entity_id.as_deref() == Some("ore-7-unit")
+                && e.payload["prompt"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("[MetroDeck Delivery Failed]")
+        }));
     }
 }

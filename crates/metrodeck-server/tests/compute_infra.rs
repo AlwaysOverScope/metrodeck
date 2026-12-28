@@ -237,7 +237,12 @@ async fn direct_ssh_cannot_be_bypassed_by_wildcard_rule_and_requires_host_opt_in
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         false,
@@ -339,7 +344,12 @@ async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         false,
@@ -372,7 +382,12 @@ async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         false,
@@ -438,7 +453,12 @@ async fn kill_switch_immediately_terminates_running_job_and_revokes_grants() {
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         true,
@@ -489,7 +509,12 @@ async fn laptop_idle_only_mode_reclaims_active_jobs_when_owner_returns() {
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         true,
@@ -547,7 +572,12 @@ async fn artifact_path_traversal_is_rejected() {
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         true,
@@ -831,7 +861,12 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         false,
@@ -925,7 +960,12 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             max_cpus: Some(1.0),
             max_memory_mb: Some(1024),
             max_disk_mb: Some(512),
+            priority: metrodeck_protocol::ComputeJobPriority::Low,
             cache_volume: Some("ore-build-cache".into()),
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         false,
@@ -970,7 +1010,12 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: Some("ore-build-cache".into()),
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         false,
@@ -1008,7 +1053,12 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         false,
@@ -1027,6 +1077,7 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
         target_host: host_b_name.clone(),
         access_tier: ComputeAccessTier::IsolatedBuild,
         capability: format!("compute.exec.isolated.{target_infra_id}"),
+        approved_isolation: None,
         issued_at: Utc::now(),
         expires_at: Utc::now() + chrono::Duration::seconds(3600),
         signature: String::new(),
@@ -1231,7 +1282,12 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
             max_cpus: None,
             max_memory_mb: None,
             max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
             cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
             delegated_grant: None,
         },
         false,
@@ -1247,4 +1303,789 @@ async fn cross_host_approved_isolated_build_runs_on_target_and_enforces_all_secu
 
     srv_b.abort();
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn issue_1_container_cli_installed_without_running_engine_does_not_lock_out_host() {
+    let tmp = std::env::temp_dir().join(format!("mdt-issue1-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let state = AppState::new(
+        AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        },
+        Store::open_in_memory().unwrap(),
+    );
+    let app = build_router(state.clone());
+
+    // Approve isolated_build on local-pc for session `ore-2`
+    let now_s = Utc::now();
+    state
+        .store
+        .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+            entity_id: "ore-2".into(),
+            name: "ore-2".into(),
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: Default::default(),
+            role: "worker".into(),
+            host_id: "local-default".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sbx-ore-2".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            mcp_ids: vec![],
+            clawtree_session: Some("ore-2".into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status: metrodeck_protocol::EntityStatus::Idle,
+            created_at: Some(now_s),
+            updated_at: now_s,
+        })
+        .unwrap();
+    state
+        .store
+        .upsert_permission_rule(PermissionRule {
+            id: "rule_local_iso".into(),
+            subject: "entity:ore-2".into(),
+            capability: "compute.exec.isolated.local-pc".into(),
+            effect: PolicyEffect::Allow,
+            expires_at: None,
+            reason: "test".into(),
+        })
+        .unwrap();
+
+    // Case A: docker CLI is installed (e.g. Homebrew colima/docker), but NO engine is running.
+    // `docker_available == false`, `container_cli_installed == true`, `container_engine_running == false`.
+    let stopped_caps = metrodeck_protocol::ComputeCapabilities {
+        arch: std::env::consts::ARCH.into(),
+        os: std::env::consts::OS.into(),
+        hostname: "Alexanders-MBP".into(),
+        cpu_cores: 12,
+        toolchains: vec!["rust".into(), "docker".into()],
+        gpu_name: None,
+        gpu_vram_mb: None,
+        docker_available: false,
+        container_cli_installed: true,
+        container_engine_running: false,
+        container_runtime: None,
+        container_engine_note: Some("docker CLI is installed, but no container engine is running".into()),
+        bwrap_available: false,
+        seatbelt_available: false,
+        proxmox_available: false,
+        lockai_available: false,
+        probed_at: Utc::now(),
+    };
+    // Put stopped_caps into remote cache for a simulated MacBook station too, and verify both
+    // local-pc (via MCP) and remote host behavior!
+    seed_remote_station(&state, "host-mbp-01", "Alexanders-MBP", false);
+    state
+        .store
+        .upsert_permission_rule(PermissionRule {
+            id: "rule_mbp_iso".into(),
+            subject: "entity:ore-2".into(),
+            capability: "compute.exec.isolated.host-mbp-01".into(),
+            effect: PolicyEffect::Allow,
+            expires_at: None,
+            reason: "test".into(),
+        })
+        .unwrap();
+
+    // Simulate MacBook's live `/infra/v1/compute/capabilities` reporting engine NOT running
+    let caps_router = axum::Router::new()
+        .route("/health", axum::routing::get(|| async { axum::Json(json!({ "ok": true })) }))
+        .route(
+            "/infra/v1/compute/capabilities",
+            axum::routing::get({
+                let c = stopped_caps.clone();
+                move || {
+                    let c = c.clone();
+                    async move { axum::Json(json!({ "ok": true, "capabilities": c })) }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, caps_router).await;
+    });
+    let mut mac_updated = state.store.get_managed_infra("host-mbp-01").unwrap();
+    mac_updated.endpoint = format!("http://{addr}");
+    state.store.upsert_managed_infra(mac_updated).unwrap();
+
+    // Fetch catalog to populate live remote capabilities cache for host-mbp-01
+    let catalog = metrodeck_server::compute::build_compute_catalog(
+        &state,
+        &metrodeck_server::compute::CatalogQueryOptions {
+            operator_mode: true,
+            include_paused: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mbp_entry = catalog
+        .entries
+        .iter()
+        .find(|e| e.infra_id == "host-mbp-01")
+        .expect("MacBook entry in catalog");
+    assert!(
+        !mbp_entry
+            .supported_isolations
+            .contains(&ComputeIsolationMode::Container),
+        "stopped container engine must not advertise Container as active"
+    );
+    assert!(
+        mbp_entry
+            .supported_isolations
+            .contains(&ComputeIsolationMode::SandboxDir)
+    );
+    assert!(
+        !metrodeck_server::compute::host_has_running_container_engine(&state, "host-mbp-01"),
+        "host with CLI installed and stopped engine must NOT be treated as container-enforced"
+    );
+
+    // Explicit `sandbox_dir` MUST NOT be rejected 403 on host-mbp-01 when engine is stopped!
+    let job_sbx = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "host-mbp-01".into(),
+            command: "echo ok".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(15),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: Some("ore-2".into()),
+            workspace_patch: None,
+            wait: false,
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
+            cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        },
+        false,
+    )
+    .await
+    .expect("sandbox_dir must be permitted when no container engine is running");
+    assert_eq!(job_sbx.isolation_used, ComputeIsolationMode::SandboxDir);
+
+    // Now simulate an active container-enabled host (`host-running-docker`) where engine IS running
+    seed_remote_station(&state, "host-running-docker", "Running Docker Host", false);
+    let mut running_spec = state.store.get_managed_infra("host-running-docker").unwrap();
+    running_spec.endpoint = format!("http://{addr}");
+    state.store.upsert_managed_infra(running_spec).unwrap();
+    state
+        .store
+        .upsert_permission_rule(PermissionRule {
+            id: "rule_run_iso".into(),
+            subject: "entity:ore-2".into(),
+            capability: "compute.exec.isolated.host-running-docker".into(),
+            effect: PolicyEffect::Allow,
+            expires_at: None,
+            reason: "test".into(),
+        })
+        .unwrap();
+
+    // Silent downgrade to sandbox_dir is STILL forbidden (403)
+    let err_silent = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "host-running-docker".into(),
+            command: "echo no".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(15),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: Some("ore-2".into()),
+            workspace_patch: None,
+            wait: false,
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
+            cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        },
+        false,
+    )
+    .await
+    .expect_err("silent downgrade on running container host must stay forbidden");
+    assert_eq!(err_silent.0, StatusCode::FORBIDDEN);
+
+    // Explicit operator approval for `isolation: "sandbox_dir"` grants `compute.exec.sandbox_dir.<id>`
+    let (_, req_sbx) = json_request(
+        &app,
+        Method::POST,
+        "/mcp?agent_id=ore-2",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "operator_fleet_request_access",
+                "arguments": {
+                    "access_tier": "isolated_build",
+                    "infra_id": "host-running-docker",
+                    "isolation": "sandbox_dir",
+                    "reason": "Host setup task requiring sandbox_dir"
+                }
+            }
+        })),
+    )
+    .await;
+    let req_sbx_payload: Value =
+        serde_json::from_str(req_sbx["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let sbx_apr_id = req_sbx_payload["approval_id"].as_str().unwrap();
+    let (dec_st, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/approvals/{sbx_apr_id}/decide"),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(dec_st, StatusCode::OK);
+    assert!(metrodeck_server::compute::has_explicit_sandbox_dir_approval(
+        &state,
+        Some("ore-2"),
+        None,
+        "host-running-docker"
+    ));
+
+    // Now explicit sandbox_dir IS permitted!
+    let job_approved_sbx = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "host-running-docker".into(),
+            command: "echo setup".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(15),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: None,
+            requester_entity_id: Some("ore-2".into()),
+            workspace_patch: None,
+            wait: false,
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            priority: metrodeck_protocol::ComputeJobPriority::Normal,
+            cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        },
+        false,
+    )
+    .await
+    .expect("explicitly approved sandbox_dir must succeed");
+    assert_eq!(job_approved_sbx.isolation_used, ComputeIsolationMode::SandboxDir);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn issue_3_approval_requests_deduplicate_and_short_circuit_when_already_authorized() {
+    let state = AppState::new(AppConfig::default(), Store::open_in_memory().unwrap());
+    seed_remote_station(&state, "host-sorrer-01", "SORRER", false);
+    let app = build_router(state.clone());
+
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let (_, res) = json_request(
+            &app,
+            Method::POST,
+            "/mcp?agent_id=ore-2-44ddd920&project_id=ore-proj",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": i + 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "operator_fleet_request_access",
+                    "arguments": {
+                        "access_tier": "isolated_build",
+                        "infra_id": "host-sorrer-01",
+                        "reason": "Run Rust build on SORRER"
+                    }
+                }
+            })),
+        )
+        .await;
+        let payload: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["status"], "pending");
+        if i > 0 {
+            assert_eq!(payload["deduplicated"], true);
+        }
+        ids.push(payload["approval_id"].as_str().unwrap().to_string());
+    }
+
+    // All 5 calls returned the exact same approval_id and created ONLY 1 pending Inbox item!
+    assert!(ids.iter().all(|id| id == &ids[0]));
+    let pending = state.store.list_approvals(true).unwrap();
+    assert_eq!(pending.len(), 1, "expected exactly 1 pending approval, got {}", pending.len());
+
+    // Approve that 1 item
+    let (dec_st, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/approvals/{}/decide", ids[0]),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(dec_st, StatusCode::OK);
+
+    // Calling operator_fleet_request_access again now short-circuits as already_authorized
+    let (_, after_res) = json_request(
+        &app,
+        Method::POST,
+        "/mcp?agent_id=ore-2-44ddd920&project_id=ore-proj",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "operator_fleet_request_access",
+                "arguments": {
+                    "access_tier": "isolated_build",
+                    "infra_id": "host-sorrer-01",
+                    "reason": "Retry after approval"
+                }
+            }
+        })),
+    )
+    .await;
+    let after_payload: Value =
+        serde_json::from_str(after_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(after_payload["ok"], true);
+    assert_eq!(after_payload["already_authorized"], true);
+    assert_eq!(after_payload["status"], "approved");
+    assert!(
+        state.store.list_approvals(true).unwrap().is_empty(),
+        "already-authorized retry must NOT create a new pending Inbox prompt"
+    );
+
+    // Generic request_access also deduplicates identical pending items
+    for i in 0..3 {
+        let (_, r) = json_request(
+            &app,
+            Method::POST,
+            "/mcp?agent_id=ore-2-44ddd920&project_id=ore-proj",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 200 + i,
+                "method": "tools/call",
+                "params": {
+                    "name": "request_access",
+                    "arguments": {
+                        "resource_kind": "tool",
+                        "target": "cargo",
+                        "reason": "Need cargo"
+                    }
+                }
+            })),
+        )
+        .await;
+        let p: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(p["ok"], true);
+        if i > 0 {
+            assert_eq!(p["deduplicated"], true);
+        }
+    }
+    assert_eq!(state.store.list_approvals(true).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn issue_4_5_6_limits_priority_isolation_details_and_workspace_sync_manifest() {
+    let tmp = std::env::temp_dir().join(format!("mdt-issue456-{}", uuid::Uuid::now_v7().simple()));
+    let repo_dir = tmp.join("repo");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::create_dir_all(repo_dir.join("target")).unwrap();
+    std::fs::write(repo_dir.join("src/main.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+    std::fs::write(repo_dir.join("target/junk.bin"), vec![0u8; 64]).unwrap();
+
+    // Initialize git repo and commit `src/main.rs`
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git must be installed");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init"]);
+    run_git(&["add", "src/main.rs"]);
+    run_git(&["commit", "-m", "initial"]);
+    // Create an untracked file after commit
+    std::fs::write(repo_dir.join("untracked.txt"), "untracked-note\n").unwrap();
+
+    let state = AppState::new(
+        AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        },
+        Store::open_in_memory().unwrap(),
+    );
+    let app = build_router(state.clone());
+    let (proj_st, proj_body) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "name": "Sync Test",
+            "workspace_seed": repo_dir.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(proj_st, StatusCode::OK, "create project failed: {proj_body}");
+    let proj_id = proj_body["project"]["id"].as_str().unwrap().to_string();
+
+    // Issue #4: 32-core host allows 16 cores, 16 GB RAM, 100 GB disk, low priority without local clamping
+    let policy = ComputeHostPolicy::default(); // max_cpu_pct=75 -> 24 cores on 32-core host
+    let big_req = ComputeExecRequest {
+        infra_id: "host-sorrer".into(),
+        command: "cargo test".into(),
+        access_tier: ComputeAccessTier::IsolatedBuild,
+        isolation: ComputeIsolationMode::Auto,
+        sync_workspace: ComputeWorkspaceSyncMode::None,
+        workdir: None,
+        container_image: None,
+        timeout_secs: Some(60),
+        env: BTreeMap::new(),
+        fetch_artifacts: vec![],
+        project_id: Some(proj_id.clone()),
+        requester_entity_id: None,
+        workspace_patch: None,
+        wait: true,
+        max_cpus: Some(16.0),
+        max_memory_mb: Some(16384),
+        max_disk_mb: Some(102400),
+        priority: metrodeck_protocol::ComputeJobPriority::Low,
+        cache_volume: None,
+        sync_dry_run: false,
+        sync_commit: None,
+        sync_archive_path: None,
+        workspace_archive_b64: None,
+        delegated_grant: None,
+    };
+    let (cpus, mem, disk) =
+        metrodeck_server::compute::validate_job_resource_limits(&big_req, &policy, Some(32.0))
+            .unwrap();
+    assert_eq!(cpus, 16.0);
+    assert_eq!(mem, 16384);
+    assert_eq!(disk, 102400);
+
+    // Issue #6a: sync_dry_run with sync_workspace="archive" returns manifest without running
+    let dry_archive_req = ComputeExecRequest {
+        sync_workspace: ComputeWorkspaceSyncMode::Archive,
+        sync_dry_run: true,
+        ..big_req.clone()
+    };
+    let manifest_arch =
+        metrodeck_server::compute::preview_workspace_sync(&state, &dry_archive_req)
+            .await
+            .unwrap();
+    assert_eq!(manifest_arch.mode, "archive");
+    assert!(manifest_arch.dry_run);
+    assert!(!manifest_arch.includes_git_dir);
+    assert!(manifest_arch.includes_untracked);
+    assert!(manifest_arch.files.contains(&"src/main.rs".to_string()));
+    assert!(manifest_arch.files.contains(&"untracked.txt".to_string()));
+    assert!(
+        !manifest_arch.files.iter().any(|f| f.starts_with("target/") || f.starts_with(".git/")),
+        "archive must exclude target/ and .git/: {:?}",
+        manifest_arch.files
+    );
+
+    // Issue #6b: sync_commit="HEAD" runs on local-pc sandbox_dir, unpacks ONLY committed files,
+    // and Issue #4/#5: returns honest limits_enforcement + isolation_details!
+    let commit_job = metrodeck_server::compute::start_compute_job(
+        &state,
+        ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "cat src/main.rs && test ! -e untracked.txt && echo PRIO=$METRODECK_JOB_PRIORITY".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(30),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: Some(proj_id.clone()),
+            requester_entity_id: None,
+            workspace_patch: None,
+            wait: true,
+            max_cpus: Some(2.0),
+            max_memory_mb: Some(2048),
+            max_disk_mb: Some(512),
+            priority: metrodeck_protocol::ComputeJobPriority::Low,
+            cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: Some("HEAD".into()),
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        commit_job.status,
+        ComputeJobStatus::Succeeded,
+        "commit sync job failed: err={:?} stdout={:?} stderr={:?}",
+        commit_job.error,
+        commit_job.stdout_tail,
+        commit_job.stderr_tail
+    );
+    assert!(commit_job.stdout_tail.contains("println!(\"v1\")"));
+    assert!(commit_job.stdout_tail.contains("PRIO=low"));
+    assert_eq!(commit_job.priority, metrodeck_protocol::ComputeJobPriority::Low);
+
+    let sm = commit_job.sync_manifest.expect("sync_manifest must be returned");
+    assert_eq!(sm.mode, "git_commit");
+    assert!(!sm.includes_untracked);
+    assert!(!sm.includes_git_dir);
+    assert!(sm.git_commit.is_some());
+    assert_eq!(sm.files, vec!["src/main.rs".to_string()]);
+
+    let le = commit_job
+        .limits_enforcement
+        .expect("limits_enforcement must be returned");
+    assert_eq!(le.memory, "advisory_only");
+    assert_eq!(le.priority, "enforced");
+
+    let iso = commit_job
+        .isolation_details
+        .expect("isolation_details must be returned");
+    assert!(iso.mechanism.starts_with("sandbox_dir"));
+    assert!(!iso.enforces.is_empty());
+    assert!(!iso.does_not_isolate.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn issue_7_mcp_token_revocation_and_key_rotation() {
+    let tmp = std::env::temp_dir().join(format!("mdt-issue7-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let state = AppState::new(
+        AppConfig {
+            credentials_dir: tmp.join("creds"),
+            workspaces_dir: tmp.join("ws"),
+            db_path: tmp.join("test.db"),
+            ..AppConfig::default()
+        },
+        Store::open_in_memory().unwrap(),
+    );
+    let app = build_router(state.clone());
+
+    let tok_ore2 = metrodeck_server::mcp::sign_mcp_session_token(
+        &state,
+        Some("ore-2-44ddd920"),
+        Some("ore-proj"),
+        Some("ore-2"),
+        "worker",
+    );
+    let tok_ore7 = metrodeck_server::mcp::sign_mcp_session_token(
+        &state,
+        Some("ore-7-999"),
+        Some("ore-proj"),
+        Some("ore-7"),
+        "worker",
+    );
+    assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &tok_ore2).is_ok());
+    assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &tok_ore7).is_ok());
+
+    // 1. Revoke ONLY ore-2's exposed token -> ore-2 rejected, ore-7 still valid
+    let (st, body) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/mcp/tokens/revoke",
+        Some(json!({ "token": tok_ore2, "reason": "exposed in transcript" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["token_revoked"], true);
+    assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &tok_ore2).is_err());
+    assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &tok_ore7).is_ok());
+
+    // 2. Rotate signing key -> ALL previous tokens (including ore-7) immediately invalidated;
+    // newly minted tokens verify cleanly!
+    let (st_rot, rot_body) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/mcp/tokens/revoke",
+        Some(json!({ "rotate_signing_key": true, "reason": "key rotation" })),
+    )
+    .await;
+    assert_eq!(st_rot, StatusCode::OK);
+    assert_eq!(rot_body["signing_key_rotated"], true);
+    assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &tok_ore7).is_err());
+
+    let fresh_tok = metrodeck_server::mcp::sign_mcp_session_token(
+        &state,
+        Some("ore-7-999"),
+        Some("ore-proj"),
+        Some("ore-7"),
+        "worker",
+    );
+    assert!(metrodeck_server::mcp::verify_mcp_session_token(&state, &fresh_tok).is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn issue_8_inflight_queue_survives_restart_and_dead_target_fails_loudly() {
+    let store = Store::open_in_memory().unwrap();
+    let state = AppState::new(
+        AppConfig {
+            enable_local_agent_exec: false,
+            ..AppConfig::default()
+        },
+        store,
+    );
+
+    let now = Utc::now();
+    let make_agent = |id: &str, name: &str, status: metrodeck_protocol::EntityStatus| {
+        metrodeck_protocol::AgentSessionSpec {
+            entity_id: id.into(),
+            name: name.into(),
+            runtime: metrodeck_protocol::AgentRuntime::Claude,
+            transport: Default::default(),
+            role: "worker".into(),
+            host_id: "local-default".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: format!("sbx-{id}"),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: Some("proj-msg".into()),
+            integration_id: None,
+            mcp_ids: vec![],
+            clawtree_session: Some(id.into()),
+            worktree_mode: Default::default(),
+            worktree_path: None,
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: Default::default(),
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status,
+            created_at: Some(now),
+            updated_at: now,
+        }
+    };
+    state
+        .store
+        .upsert_agent_session(make_agent(
+            "ore-7-sender",
+            "ore-7",
+            metrodeck_protocol::EntityStatus::Idle,
+        ))
+        .unwrap();
+    state
+        .store
+        .upsert_agent_session(make_agent(
+            "ore-2-stopped",
+            "ore-2",
+            metrodeck_protocol::EntityStatus::Stopped,
+        ))
+        .unwrap();
+
+    // 1. Sending to a stopped session fails loudly instead of silently returning ok: true!
+    let err = metrodeck_server::orchestrator::orchestrator_send_to_session(
+        &state,
+        "proj-msg",
+        metrodeck_server::orchestrator::OrchestratorSendRequest {
+            target: "ore-2-stopped".into(),
+            prompt: "[From ore-7 (worker, id=ore-7-sender)]: hello".into(),
+            from_orchestrator_id: Some("ore-7-sender".into()),
+            note_path: None,
+            allow_orchestrator_target: true,
+            mode: Default::default(),
+        },
+    )
+    .await
+    .expect_err("sending to a stopped session must fail loudly");
+    assert!(err.contains("stopped"));
+
+    // 2. Durable in-flight prompt survives simulated daemon restart via SQLite rehydration
+    let msg = "[From ore-7 (worker, id=ore-7-sender)]: don't lose this across restart";
+    let item_json = json!({
+        "id": "inflight_test_1",
+        "agent_id": "ore-2-stopped",
+        "prompt": msg,
+        "source": "orchestrator",
+        "sender_entity_id": "ore-7-sender",
+        "created_at": now,
+    });
+    state
+        .store
+        .upsert_agent_prompt_queue_item(
+            "inflight_test_1",
+            "ore-2-stopped",
+            -1,
+            &item_json,
+            &now.to_rfc3339(),
+        )
+        .unwrap();
+    // Simulate daemon restart -> rehydrate from SQLite
+    metrodeck_server::engine::rehydrate_prompt_queues_from_store(&state);
+    let restored = metrodeck_server::engine::list_queued_prompts("ore-2-stopped");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, "inflight_test_1");
+    assert_eq!(restored[0].sender_entity_id.as_deref(), Some("ore-7-sender"));
+    assert_eq!(restored[0].prompt, msg);
 }
