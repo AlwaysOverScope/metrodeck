@@ -1297,6 +1297,11 @@ fn run_short_probe_command_env(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1322,6 +1327,77 @@ fn run_short_probe_command_env(
             }
         }
     }
+}
+
+/// Same bounded probe as [`run_short_probe_command_env`], returning `(ok, stdout_trimmed, stderr_trimmed)`
+/// so capability detection can surface actionable diagnostics when a container probe fails.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn run_short_probe_command_capture(
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> (bool, String, String) {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return (false, String::new(), format!("failed to spawn {}", program.display()));
+    };
+    let stdout_reader = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut s, 8192), &mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut s, 8192), &mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (
+                        false,
+                        String::new(),
+                        format!("timed out after {}ms", timeout.as_millis()),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (false, String::new(), format!("wait error: {e}"));
+            }
+        }
+    };
+    let out = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let err = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    (ok, out, err)
 }
 
 fn run_short_probe_command(program: &str, args: &[&str], timeout: Duration) -> bool {
@@ -1358,13 +1434,15 @@ fn candidate_managed_docker_sockets() -> Vec<String> {
     }
 }
 
-/// Parse a WSL-bridged container runtime descriptor (`"wsl-docker:<distro>"` or
-/// `"wsl-podman:<distro>"`) into `(distro_name, engine_bin)`.
-pub(crate) fn parse_wsl_container_runtime(runtime: &str) -> Option<(&str, &str)> {
-    let (engine, distro) = if let Some(d) = runtime.strip_prefix("wsl-docker:") {
-        ("docker", d)
+/// Parse a WSL-bridged container runtime descriptor (`"wsl-docker:<distro>"`,
+/// `"wsl-docker-root:<distro>"`, or `"wsl-podman:<distro>"`) into `(distro_name, engine_bin, as_root)`.
+pub(crate) fn parse_wsl_container_runtime(runtime: &str) -> Option<(&str, &str, bool)> {
+    let (engine, as_root, distro) = if let Some(d) = runtime.strip_prefix("wsl-docker-root:") {
+        ("docker", true, d)
+    } else if let Some(d) = runtime.strip_prefix("wsl-docker:") {
+        ("docker", false, d)
     } else if let Some(d) = runtime.strip_prefix("wsl-podman:") {
-        ("podman", d)
+        ("podman", false, d)
     } else {
         return None;
     };
@@ -1377,12 +1455,13 @@ pub(crate) fn parse_wsl_container_runtime(runtime: &str) -> Option<(&str, &str)>
     {
         return None;
     }
-    Some((trimmed, engine))
+    Some((trimmed, engine, as_root))
 }
 
 /// Order candidate WSL distros for Windows container probing: running distros first (avoids
 /// cold-booting stopped VMs when one is already live), excluding Docker Desktop's internal
 /// helper distros (`docker-desktop`, `docker-desktop-data`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn select_windows_wsl_distro_candidates(
     running: &[String],
     all: &[String],
@@ -1427,60 +1506,162 @@ fn find_windows_docker_desktop_exe() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn probe_wsl_container_engine() -> (bool, Option<String>, Option<String>) {
+fn probe_wsl_container_engine() -> (bool, Option<String>, Option<String>, Option<String>) {
     let Some(wsl_bin) = crate::interop::resolve_wsl_exe() else {
-        return (false, None, None);
+        return (false, None, None, None);
     };
     let running = crate::interop::discover_running_wsl_distros();
     let all = crate::interop::discover_wsl_distros();
     let candidates = select_windows_wsl_distro_candidates(&running, &all);
     if candidates.is_empty() {
-        return (false, None, None);
+        return (false, None, None, None);
     }
-    let probe_timeout = Duration::from_millis(3000);
-    let mut installed_stopped: Option<(String, &'static str)> = None;
+    // Use Linux-only PATH inside WSL and explicitly clear DOCKER_CONTEXT so Windows Docker
+    // Desktop shims (`/mnt/c/Program Files/Docker/...`) or a stale `desktop-linux` context in
+    // `~/.docker/config.json` NEVER shadow or hijack native WSL 2 Docker Engine.
+    const LINUX_PATH_PREFIX: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    let probe_timeout = Duration::from_millis(6000);
+    let mut installed_stopped: Option<(String, &'static str, String)> = None;
     for distro in candidates.iter().take(4) {
-        if run_short_probe_command_env(
+        // 1. Standard WSL 2 Docker Engine on `/var/run/docker.sock` as default WSL user.
+        let (ok_sock, _, err_sock) = run_short_probe_command_capture(
             &wsl_bin,
-            &["-d", distro, "--", "docker", "info", "--format", "{{.ServerVersion}}"],
+            &[
+                "-d",
+                distro,
+                "--",
+                "sh",
+                "-c",
+                &format!(
+                    "{LINUX_PATH_PREFIX}; unset DOCKER_CONTEXT DOCKER_HOST; DOCKER_HOST=unix:///var/run/docker.sock docker info --format '{{{{.ServerVersion}}}}'"
+                ),
+            ],
             &[],
             probe_timeout,
-        ) {
-            return (true, Some(format!("wsl-docker:{distro}")), None);
+        );
+        if ok_sock {
+            return (
+                true,
+                Some(format!("wsl-docker:{distro}")),
+                Some("unix:///var/run/docker.sock".into()),
+                None,
+            );
         }
-        if run_short_probe_command_env(
+
+        // 2. Rootless / custom-socket Docker inside WSL (without forcing `/var/run/docker.sock`).
+        let (ok_def, _, _) = run_short_probe_command_capture(
             &wsl_bin,
-            &["-d", distro, "--", "podman", "info", "--format", "{{.Version.Version}}"],
+            &[
+                "-d",
+                distro,
+                "--",
+                "sh",
+                "-c",
+                &format!(
+                    "{LINUX_PATH_PREFIX}; unset DOCKER_CONTEXT; docker info --format '{{{{.ServerVersion}}}}'"
+                ),
+            ],
             &[],
             probe_timeout,
-        ) {
-            return (true, Some(format!("wsl-podman:{distro}")), None);
+        );
+        if ok_def {
+            return (true, Some(format!("wsl-docker:{distro}")), None, None);
         }
+
+        // 3. Fallback when `/var/run/docker.sock` is live but default WSL user isn't in `docker` group.
+        let (ok_root, _, err_root) = run_short_probe_command_capture(
+            &wsl_bin,
+            &[
+                "-d",
+                distro,
+                "-u",
+                "root",
+                "--",
+                "sh",
+                "-c",
+                &format!(
+                    "{LINUX_PATH_PREFIX}; unset DOCKER_CONTEXT DOCKER_HOST; DOCKER_HOST=unix:///var/run/docker.sock docker info --format '{{{{.ServerVersion}}}}'"
+                ),
+            ],
+            &[],
+            probe_timeout,
+        );
+        if ok_root {
+            return (
+                true,
+                Some(format!("wsl-docker-root:{distro}")),
+                Some("unix:///var/run/docker.sock".into()),
+                None,
+            );
+        }
+
+        // 4. Native Podman inside WSL.
+        let (ok_podman, _, _) = run_short_probe_command_capture(
+            &wsl_bin,
+            &[
+                "-d",
+                distro,
+                "--",
+                "sh",
+                "-c",
+                &format!("{LINUX_PATH_PREFIX}; podman info --format '{{{{.Version.Version}}}}'"),
+            ],
+            &[],
+            probe_timeout,
+        );
+        if ok_podman {
+            return (true, Some(format!("wsl-podman:{distro}")), None, None);
+        }
+
         if installed_stopped.is_none() {
             if run_short_probe_command_env(
                 &wsl_bin,
-                &["-d", distro, "--", "sh", "-lc", "command -v docker >/dev/null 2>&1"],
+                &[
+                    "-d",
+                    distro,
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("{LINUX_PATH_PREFIX}; command -v docker >/dev/null 2>&1"),
+                ],
                 &[],
                 probe_timeout,
             ) {
-                installed_stopped = Some((distro.clone(), "docker"));
+                let diag = if !err_sock.is_empty() {
+                    err_sock
+                } else {
+                    err_root
+                };
+                installed_stopped = Some((distro.clone(), "docker", diag));
             } else if run_short_probe_command_env(
                 &wsl_bin,
-                &["-d", distro, "--", "sh", "-lc", "command -v podman >/dev/null 2>&1"],
+                &[
+                    "-d",
+                    distro,
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("{LINUX_PATH_PREFIX}; command -v podman >/dev/null 2>&1"),
+                ],
                 &[],
                 probe_timeout,
             ) {
-                installed_stopped = Some((distro.clone(), "podman"));
+                installed_stopped = Some((distro.clone(), "podman", String::new()));
             }
         }
     }
-    if let Some((distro, engine)) = installed_stopped {
+    if let Some((distro, engine, diag)) = installed_stopped {
+        let detail = if diag.is_empty() {
+            String::new()
+        } else {
+            format!(" ({diag})")
+        };
         let note = format!(
-            "{engine} CLI is installed in WSL distro '{distro}', but the engine daemon is not running (call operator_fleet_container_engine(action='setup') to start {engine} in WSL '{distro}')"
+            "{engine} CLI is installed in WSL distro '{distro}', but the engine daemon is not running{detail} (call operator_fleet_container_engine(action='setup') to start {engine} in WSL '{distro}')"
         );
-        return (true, None, Some(note));
+        return (true, None, None, Some(note));
     }
-    (false, None, None)
+    (false, None, None, None)
 }
 
 /// Probe whether a container engine (`docker` or `podman`) is actually reachable/running,
@@ -1527,9 +1708,9 @@ fn probe_container_engine() -> (bool, Option<String>, Option<String>, Option<Str
     }
     #[cfg(target_os = "windows")]
     {
-        let (wsl_cli, wsl_rt, wsl_note) = probe_wsl_container_engine();
+        let (wsl_cli, wsl_rt, wsl_docker_host, wsl_note) = probe_wsl_container_engine();
         if let Some(rt) = wsl_rt {
-            return (true, Some(rt), None, None);
+            return (true, Some(rt), wsl_docker_host, None);
         }
         if !cli_installed && wsl_cli {
             return (true, None, None, wsl_note);
@@ -1621,7 +1802,7 @@ fn detect_local_capabilities_fresh() -> ComputeCapabilities {
     let docker_available = container_engine_running;
     if let Some(ref rt) = container_runtime {
         let engine_tag = parse_wsl_container_runtime(rt)
-            .map(|(_, eng)| eng)
+            .map(|(_, eng, _)| eng)
             .unwrap_or(rt.as_str());
         if !toolchains.iter().any(|t| t == engine_tag) {
             toolchains.push(engine_tag.to_string());
@@ -4676,6 +4857,16 @@ async fn start_compute_job_inner(
         limits_enforcement: initial_limits_enforcement,
         isolation_details: initial_isolation_details,
         sync_manifest: prepared_sync_manifest,
+        container_runtime: if is_local && isolation_used == ComputeIsolationMode::Container {
+            state.compute.probe_local_capabilities().container_runtime
+        } else {
+            None
+        },
+        host_version: if is_local {
+            Some(env!("CARGO_PKG_VERSION").to_string())
+        } else {
+            remote_spec.as_ref().and_then(|s| s.version.clone())
+        },
     };
 
     state.compute.insert_job(record.clone());
@@ -5214,7 +5405,18 @@ async fn run_local_compute_job(
         }
     }
 
-    let local_caps = state.compute.probe_local_capabilities();
+    let mut local_caps = state.compute.probe_local_capabilities();
+    if isolation == ComputeIsolationMode::Container && local_caps.container_runtime.is_none() {
+        // Re-probe fresh once in case Docker (or WSL 2 Docker) started after the last 60s probe.
+        state.compute.invalidate_local_capabilities_cache();
+        local_caps = state.compute.probe_local_capabilities();
+    }
+    if isolation == ComputeIsolationMode::Container {
+        state.compute.update_job(job_id, |j| {
+            j.container_runtime = local_caps.container_runtime.clone();
+            j.host_version = Some(env!("CARGO_PKG_VERSION").to_string());
+        });
+    }
     #[allow(unused_mut)]
     let mut used_seatbelt = false;
     #[allow(unused_mut)]
@@ -5228,10 +5430,27 @@ async fn run_local_compute_job(
                 .as_deref()
                 .or(policy.default_container_image.as_deref())
                 .unwrap_or(DEFAULT_BUILD_CONTAINER_IMAGE);
-            let runtime = local_caps
-                .container_runtime
-                .as_deref()
-                .unwrap_or_else(|| if which_exists("docker") { "docker" } else { "podman" });
+            let Some(runtime) = local_caps.container_runtime.as_deref() else {
+                let note = local_caps
+                    .container_engine_note
+                    .as_deref()
+                    .unwrap_or("neither native docker/podman nor WSL 2 docker/podman answered");
+                return (
+                    ExecOutcome {
+                        status: ComputeJobStatus::Failed,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        kill_reason: None,
+                        error: Some(format!(
+                            "no reachable container engine on host '{}' (MetroDeck v{}): {note}",
+                            local_caps.hostname,
+                            env!("CARGO_PKG_VERSION")
+                        )),
+                    },
+                    Vec::new(),
+                );
+            };
             // Security (SRV-R4-M1 & SRV-R6-L2): Pass env vars via an ephemeral 0600 `--env-file`
             // inside the daemon-owned 0700 compute root (outside `sandbox_dir` and never in shared `/tmp`).
             let env_parent = compute_root.join("env");
@@ -5246,18 +5465,42 @@ async fn run_local_compute_job(
                 ComputeJobPriority::Normal => "1024",
                 ComputeJobPriority::High => "2048",
             };
-            let mut cmd = if let Some((wsl_distro, wsl_engine)) =
+            let mut cmd = if let Some((wsl_distro, wsl_engine, as_root)) =
                 parse_wsl_container_runtime(runtime)
             {
                 let wsl_bin = crate::interop::resolve_wsl_exe()
                     .unwrap_or_else(|| PathBuf::from("wsl.exe"));
                 let mut c = Command::new(&wsl_bin);
-                c.args(["-d", wsl_distro, "--", wsl_engine]);
+                #[cfg(target_os = "windows")]
+                {
+                    c.creation_flags(0x0800_0000);
+                }
+                c.args(["-d", wsl_distro]);
+                if as_root {
+                    c.args(["-u", "root"]);
+                }
+                // Force Linux-native PATH and clear DOCKER_CONTEXT so Windows Docker Desktop
+                // shims or stale `desktop-linux` contexts inside WSL never intercept `docker run`.
+                c.args([
+                    "--",
+                    "env",
+                    "-u",
+                    "DOCKER_CONTEXT",
+                    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                ]);
+                if let Some(ref docker_host) = local_caps.container_docker_host {
+                    c.arg(format!("DOCKER_HOST={docker_host}"));
+                }
+                c.arg(wsl_engine);
                 c
             } else {
                 let runtime_bin = resolve_host_binary(runtime)
                     .unwrap_or_else(|| PathBuf::from(runtime));
                 let mut c = Command::new(&runtime_bin);
+                #[cfg(target_os = "windows")]
+                {
+                    c.creation_flags(0x0800_0000);
+                }
                 if let Some(ref docker_host) = local_caps.container_docker_host {
                     c.env("DOCKER_HOST", docker_host);
                 }
@@ -5782,6 +6025,12 @@ async fn run_remote_compute_job(
                             }
                             if remote_job.isolation_details.is_some() {
                                 j.isolation_details = remote_job.isolation_details;
+                            }
+                            if remote_job.container_runtime.is_some() {
+                                j.container_runtime = remote_job.container_runtime;
+                            }
+                            if remote_job.host_version.is_some() {
+                                j.host_version = remote_job.host_version;
                             }
                         });
                         return (
@@ -8684,11 +8933,15 @@ mod tests {
     fn windows_wsl_container_runtime_parsing_ordering_and_path_translation() {
         assert_eq!(
             parse_wsl_container_runtime("wsl-docker:Ubuntu-24.04"),
-            Some(("Ubuntu-24.04", "docker"))
+            Some(("Ubuntu-24.04", "docker", false))
+        );
+        assert_eq!(
+            parse_wsl_container_runtime("wsl-docker-root:Ubuntu"),
+            Some(("Ubuntu", "docker", true))
         );
         assert_eq!(
             parse_wsl_container_runtime("wsl-podman:Debian"),
-            Some(("Debian", "podman"))
+            Some(("Debian", "podman", false))
         );
         assert_eq!(parse_wsl_container_runtime("docker"), None);
         assert_eq!(parse_wsl_container_runtime("wsl-docker:../bad;rm"), None);
@@ -8711,6 +8964,10 @@ mod tests {
         );
         assert_eq!(
             format_container_host_path_for_runtime(win_path, "wsl-docker:Ubuntu-24.04"),
+            "/mnt/c/Users/sorrer/.metrodeck/compute/sandboxes/job1"
+        );
+        assert_eq!(
+            format_container_host_path_for_runtime(win_path, "wsl-docker-root:Ubuntu"),
             "/mnt/c/Users/sorrer/.metrodeck/compute/sandboxes/job1"
         );
     }

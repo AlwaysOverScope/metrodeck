@@ -7157,6 +7157,8 @@ mod tests {
             limits_enforcement: None,
             isolation_details: None,
             sync_manifest: None,
+            container_runtime: None,
+            host_version: None,
         });
         let res_job = execute_mcp_tool_direct(
             &state,
