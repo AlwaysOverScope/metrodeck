@@ -5388,6 +5388,78 @@ fn format_sanitized_mcp_http_error(daemon_url: &str, err: reqwest::Error) -> Str
     format!("failed to reach ae-daemon at {clean_base}: {clean_err}")
 }
 
+const MCP_BRIDGE_RETRY_BACKOFF_MS: &[u64] = &[150, 300, 600, 1000, 1500, 2000];
+
+fn is_retryable_mcp_transport_error(err: &reqwest::Error) -> bool {
+    // Only retry when the daemon could not be reached or dropped the connection before responding
+    // (typical during a 1–5s daemon restart/upgrade). Never retry after a client read timeout on
+    // a mutating tool call so we never risk double execution.
+    if err.is_timeout() {
+        return false;
+    }
+    if err.is_connect() {
+        return true;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("connection closed before message completed")
+        || msg.contains("connection reset")
+        || msg.contains("broken pipe")
+        || msg.contains("connection refused")
+        || msg.contains("hyper::error(incomplete")
+}
+
+/// Forward one JSON-RPC MCP message to the live daemon with automatic retry across brief daemon
+/// restarts (`ConnectionRefused`, `ConnectionReset`, `HTTP 502/503`).
+async fn post_mcp_json_with_restart_retry(
+    client: &reqwest::Client,
+    endpoint: &str,
+    mcp_token: Option<&str>,
+    msg: &Value,
+    request_timeout: std::time::Duration,
+    allow_timeout_retry: bool,
+) -> Result<Value, String> {
+    let mut attempt = 0usize;
+    loop {
+        let mut req_builder = client.post(endpoint).timeout(request_timeout).json(msg);
+        if let Some(tok) = mcp_token {
+            req_builder = req_builder.header(MCP_SESSION_TOKEN_HEADER, tok);
+        }
+        match req_builder.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if matches!(
+                    status,
+                    reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                ) && attempt < MCP_BRIDGE_RETRY_BACKOFF_MS.len()
+                {
+                    let delay = MCP_BRIDGE_RETRY_BACKOFF_MS[attempt];
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    continue;
+                }
+                return resp.json::<Value>().await.map_err(|e| {
+                    format!(
+                        "daemon MCP decode error: {}",
+                        redact_sensitive_error_text(&e.without_url().to_string())
+                    )
+                });
+            }
+            Err(err) => {
+                let can_retry = attempt < MCP_BRIDGE_RETRY_BACKOFF_MS.len()
+                    && (is_retryable_mcp_transport_error(&err)
+                        || (allow_timeout_retry && err.is_timeout()));
+                if can_retry {
+                    let delay = MCP_BRIDGE_RETRY_BACKOFF_MS[attempt];
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    continue;
+                }
+                return Err(format_sanitized_mcp_http_error(endpoint, err));
+            }
+        }
+    }
+}
+
 /// Stdio MCP server loop invoked via `ae-daemon --mcp`.
 /// Forwards every MCP request over HTTP to the running `ae-daemon` (`POST /mcp`) so it never
 /// opens SQLite concurrently and always sees live in-memory daemon state & tmux sessions.
@@ -5402,8 +5474,13 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
     let agent_role = std::env::var("AE_AGENT_ROLE").ok().filter(|s| !s.trim().is_empty());
     let mcp_token = std::env::var("AE_MCP_TOKEN").ok().filter(|s| !s.trim().is_empty());
 
+    // Disable idle keep-alive pooling on localhost so a daemon restart never leaves half-closed
+    // pooled TCP sockets that fail the next MCP tool call, and allow long-running tool calls
+    // (such as `operator_fleet_run(wait=true)` / `operator_fleet_container_engine`) up to 11 min.
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(660))
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
@@ -5429,14 +5506,14 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
     }
 
     let health_url = format!("{}/health", daemon_url.trim_end_matches('/'));
-    let stdin = io::stdin();
     let stdout = std::sync::Arc::new(std::sync::Mutex::new(io::stdout()));
 
-    // Watch the live daemon's version/git_sha so when the daemon upgrades while a long-lived
-    // CLI session is open, we emit `notifications/tools/list_changed` and let the MCP client
-    // refresh its tool definitions automatically without restarting the session.
+    // Watch the live daemon's version/git_sha/instance_id so whenever the daemon restarts or
+    // upgrades while a long-lived CLI session is open, we emit `notifications/tools/list_changed`
+    // and let the MCP client refresh its tool definitions automatically without manual reconnect.
     let watcher_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
+        .pool_max_idle_per_host(0)
         .build()
         .unwrap_or_else(|_| client.clone());
     let watcher_stdout = stdout.clone();
@@ -5447,8 +5524,12 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
                 if let Ok(body) = resp.json::<Value>().await {
                     let ver = body.get("version").and_then(|v| v.as_str()).unwrap_or("");
                     let sha = body.get("git_sha").and_then(|v| v.as_str()).unwrap_or("");
-                    if !ver.is_empty() || !sha.is_empty() {
-                        let sig = format!("{ver}@{sha}");
+                    let inst = body
+                        .get("instance_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !ver.is_empty() || !sha.is_empty() || !inst.is_empty() {
+                        let sig = format!("{ver}@{sha}@{inst}");
                         if let Some(ref prev) = last_sig {
                             if prev != &sig {
                                 let notif = json!({
@@ -5465,15 +5546,14 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
         }
     });
 
-    for line_res in stdin.lock().lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+    use tokio::io::AsyncBufReadExt as _;
+    let mut stdin_lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+
+    while let Ok(Some(line)) = stdin_lines.next_line().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -5502,9 +5582,8 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
             continue;
         }
 
-        // Fast-path initialize / ping locally; forward `tools/list` to the live daemon (with a
-        // short fallback to compiled-in definitions if unreachable) so long-lived sessions pick
-        // up newly deployed daemon tools as soon as the daemon upgrades!
+        // Fast-path initialize / ping locally; forward `tools/list` and tool calls to the live
+        // daemon with automatic restart-retry so long-lived sessions never go stale across restarts.
         let resp: Value = match method {
             "initialize" => {
                 let env_mode = detect_env_pipeline_mode();
@@ -5520,21 +5599,17 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
                 "result": {}
             }),
             "tools/list" => {
-                let mut req_builder = client
-                    .post(&endpoint)
-                    .timeout(std::time::Duration::from_secs(2))
-                    .json(&msg);
-                if let Some(ref tok) = mcp_token {
-                    req_builder = req_builder.header(MCP_SESSION_TOKEN_HEADER, tok.as_str());
-                }
-                let live_resp = match req_builder.send().await {
-                    Ok(r) if r.status().is_success() => r
-                        .json::<Value>()
-                        .await
-                        .ok()
-                        .filter(|v| v.get("result").and_then(|r| r.get("tools")).is_some()),
-                    _ => None,
-                };
+                let live_resp = post_mcp_json_with_restart_retry(
+                    &client,
+                    &endpoint,
+                    mcp_token.as_deref(),
+                    &msg,
+                    std::time::Duration::from_secs(3),
+                    true,
+                )
+                .await
+                .ok()
+                .filter(|v| v.get("result").and_then(|r| r.get("tools")).is_some());
                 live_resp.unwrap_or_else(|| {
                     json!({
                         "jsonrpc": "2.0",
@@ -5543,30 +5618,23 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
                     })
                 })
             }
-            _ => {
-                let mut req_builder = client.post(&endpoint).json(&msg);
-                if let Some(ref tok) = mcp_token {
-                    req_builder = req_builder.header(MCP_SESSION_TOKEN_HEADER, tok.as_str());
-                }
-                match req_builder.send().await {
-                    Ok(r) => match r.json::<Value>().await {
-                        Ok(v) => v,
-                        Err(e) => json!({
-                            "jsonrpc": "2.0",
-                            "id": msg["id"],
-                            "result": mcp_tool_err(format!(
-                                "daemon MCP decode error: {}",
-                                redact_sensitive_error_text(&e.without_url().to_string())
-                            ))
-                        }),
-                    },
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": msg["id"],
-                        "result": mcp_tool_err(format_sanitized_mcp_http_error(&daemon_url, e))
-                    }),
-                }
-            }
+            _ => match post_mcp_json_with_restart_retry(
+                &client,
+                &endpoint,
+                mcp_token.as_deref(),
+                &msg,
+                std::time::Duration::from_secs(660),
+                false,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err_msg) => json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": mcp_tool_err(err_msg)
+                }),
+            },
         };
 
         let write_ok = stdout
@@ -8067,5 +8135,69 @@ mod tests {
         let redacted2 = redact_sensitive_error_text(&standalone);
         assert!(!redacted2.contains(&token));
         assert!(redacted2.contains("[REDACTED_MCP_TOKEN]"));
+    }
+
+    #[tokio::test]
+    async fn mcp_stdio_bridge_retries_across_transient_503_daemon_restart() {
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let router = Router::new().route(
+            "/mcp",
+            post(move || {
+                let c = hits_clone.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(json!({ "error": "restarting" })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 7,
+                                "result": { "tools": [{ "name": "operator_fleet_container_engine" }] }
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let endpoint = format!("http://{addr}/mcp");
+        let req = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list" });
+        let resp = post_mcp_json_with_restart_retry(
+            &client,
+            &endpoint,
+            None,
+            &req,
+            std::time::Duration::from_secs(3),
+            true,
+        )
+        .await
+        .expect("bridge should recover across transient 503 restart responses");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            resp["result"]["tools"][0]["name"],
+            "operator_fleet_container_engine"
+        );
+        srv.abort();
     }
 }

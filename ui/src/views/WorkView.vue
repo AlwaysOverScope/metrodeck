@@ -509,6 +509,43 @@ async function ctxForkSession() {
   }
 }
 
+const ctxBusyMcpReconnect = ref(false);
+
+async function ctxReconnectSessionMcp() {
+  const s = sessionCtxMenu.value?.session;
+  if (!s?.entityId || ctxBusyMcpReconnect.value) return;
+  ctxBusyMcpReconnect.value = true;
+  try {
+    const resp = await workAuthorizedFetch(
+      `/api/v1/agents/${encodeURIComponent(s.entityId)}/mcp/reconnect`,
+      { method: 'POST', body: '{}' },
+      true,
+      60_000
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data?.error || `MCP reconnect failed (${resp.status})`);
+    }
+    closeSessionContextMenu();
+    app.addToast(
+      'success',
+      'MCP reconnected',
+      `${s.label} (${data?.transport || 'session'}) refreshed with latest MetroDeck tools`
+    );
+    if (activeSession.value?.entityId === s.entityId) {
+      void fetchLiveTranscript(s.entityId, false, false, 'reconnect');
+    }
+  } catch (err) {
+    app.addToast(
+      'danger',
+      'MCP reconnect failed',
+      err instanceof Error ? err.message : String(err)
+    );
+  } finally {
+    ctxBusyMcpReconnect.value = false;
+  }
+}
+
 const showCapsulesModal = ref(false);
 const capsulesModalInitialTab = ref<'capsules' | 'pool'>('capsules');
 const capsulesTransferAgentId = ref<string | null>(null);
@@ -16065,6 +16102,15 @@ async function quickApproveSessionReview(approvalId: string) {
             "
           >
             <span>Interrupt Turn</span>
+          </button>
+          <button
+            v-if="sessionCtxMenu.session.entityId"
+            type="button"
+            class="ctx-item"
+            :disabled="ctxBusyMcpReconnect || sessionCtxMenu.session.status === 'working'"
+            @click="ctxReconnectSessionMcp"
+          >
+            <span>{{ ctxBusyMcpReconnect ? 'Reconnecting MCP…' : 'Reconnect MCP' }}</span>
           </button>
           <button
             v-if="sessionCtxMenu.session.entityId"

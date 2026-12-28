@@ -2448,6 +2448,114 @@ pub async fn api_tmux_recover_one(
     }
 }
 
+/// `POST /api/v1/agents/{id}/mcp/reconnect` — 1-click MCP reconnect for a session.
+/// Re-seeds the session's MCP config with the current `metrodeck-daemon` binary + fresh signed
+/// token and safely recycles an idle ACP or tmux session (preserving conversation & transcript)
+/// so the CLI picks up the latest MetroDeck MCP tools without manual `/mcp` menus.
+pub async fn api_reconnect_agent_mcp(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Some(peer) = crate::peer_federation::resolve_remote_agent_peer(&state, &id).await {
+        let val = crate::peer_federation::proxy_peer_post_with_timeout(
+            &state,
+            &peer,
+            &format!("/api/v1/agents/{id}/mcp/reconnect"),
+            Some(&json!({})),
+            std::time::Duration::from_secs(55),
+        )
+        .await
+        .map_err(|e| {
+            if e.to_ascii_lowercase().contains("409") || e.to_ascii_lowercase().contains("currently") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            } else {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+            }
+        })?;
+        return Ok(Json(val));
+    }
+
+    let spec = state
+        .store
+        .get_agent_session(&id)
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e.to_string() }))))?;
+
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        if state.acp.has_active_turn(&id).await || state.acp.has_pending_permission(&id).await {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "error": "Session is currently mid-turn or waiting on a permission prompt — wait for it to finish or interrupt first before reconnecting MCP."
+                })),
+            ));
+        }
+        crate::mcp_integrations::reseed_agent_mcp_config(&state, &spec);
+        reset_crash_tracker(&id);
+        state.acp.recycle_session_preserving_transcript(&id).await;
+        match state.acp.ensure_session(&state, &id).await {
+            Ok(_) => {
+                state.acp.set_live_status(&id, EntityStatus::Idle).await;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "agent_id": id,
+                    "transport": "acp",
+                    "reconnected": true,
+                })));
+            }
+            Err(e) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": e })),
+                ));
+            }
+        }
+    }
+
+    if spec.status == EntityStatus::Working {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "Session is currently working — wait for it to go idle or interrupt first before reconnecting MCP."
+            })),
+        ));
+    }
+
+    crate::mcp_integrations::reseed_agent_mcp_config(&state, &spec);
+    let sess_name = crate::tmux::tmux_session_name(&id, spec.clawtree_session.as_deref());
+    harvest_live_session(&state, &spec, &sess_name).await;
+    crate::tmux::mark_tmux_session_unconfigured(&sess_name);
+    let _ = crate::tmux::tmux_command_for(
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .args(["kill-session", "-t", &format!("={sess_name}")])
+    .output()
+    .await;
+
+    match crate::tmux::ensure_tmux_session_detailed(&state, &id).await {
+        Ok(res) => Ok(Json(json!({
+            "ok": true,
+            "agent_id": id,
+            "transport": "tmux",
+            "reconnected": true,
+            "conversation_id": res.conversation_id,
+            "resume_source": res.resume_source,
+        }))),
+        Err(e) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )),
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct RecoverAllBody {
     #[serde(default)]
