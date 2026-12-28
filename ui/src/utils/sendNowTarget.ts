@@ -8,12 +8,12 @@
  * you just submitted means opening the tray and finding it.
  *
  * So the chord keeps one meaning — *send now* — and the context decides what it acts on: the
- * composer when you are holding text, otherwise the prompt you most recently queued.
+ * composer when you are holding text, otherwise the first (next-in-FIFO) queued prompt.
  */
 
 export interface SendNowQueued {
   id: string;
-  /** ISO creation time. Decides which of several queued prompts is "the one you just sent". */
+  /** ISO creation time. Decides which of several queued prompts is first in FIFO order. */
   createdAt?: string | null;
   /**
    * Set when the item cannot run yet because its machine is disconnected. Forcing one of these
@@ -51,22 +51,20 @@ export function resolveSendNowTarget(input: SendNowInput): SendNowTarget {
   const forceable = input.queued.filter((q) => !q.waitingForInfra);
   if (forceable.length === 0) return { kind: 'none' };
 
-  // The newest, because this fires right after submitting and that is the prompt being chased.
-  // Taking the head of the queue instead would run something the reader queued minutes ago.
+  // Pick the first (oldest / FIFO head) runnable queued prompt so Ctrl+Enter while empty drains
+  // queued messages in order rather than jumping to the most recently added item.
   let best = forceable[0];
   let bestMs = parseTime(best.createdAt);
   for (const item of forceable.slice(1)) {
     const ms = parseTime(item.createdAt);
-    // Neither is dated: fall back to queue order, which is already newest-last. Locally created
-    // items are in flight before the server stamps them, so this is a real state, not a defence.
+    // Neither is dated: keep the earlier entry in queue order (FIFO head).
     if (bestMs === null && ms === null) {
-      best = item;
       continue;
     }
     // A dated item beats an undated one; an undated one never displaces a dated one.
     if (ms === null) continue;
-    // `>=` so the later arrival wins a tie, matching the order the queue is kept in.
-    if (bestMs === null || ms >= bestMs) {
+    // Strictly `<` so an earlier arrival wins a tie, preserving FIFO queue order.
+    if (bestMs === null || ms < bestMs) {
       best = item;
       bestMs = ms;
     }

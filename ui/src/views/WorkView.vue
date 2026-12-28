@@ -1905,9 +1905,8 @@ function onComposerKeydown(e: KeyboardEvent) {
       return;
     }
     // One chord, one meaning — "send now" — with the context deciding what it acts on. With an
-    // empty composer that is the prompt just queued, which is otherwise only reachable by opening
-    // the tray and finding it: pressing Enter on a busy session empties the composer, and the
-    // "Send now" button beside it disappears along with the text that justified showing it.
+    // empty composer that is the first (FIFO head) queued prompt, so pressing Ctrl+Enter drains
+    // queued messages in order without opening the tray.
     const target = resolveSendNowTarget({
       composerHasContent: Boolean(promptText.value.trim()) || pastedImages.value.length > 0,
       isRecalling: isRecalling.value,
