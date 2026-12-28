@@ -5906,6 +5906,11 @@ async fn run_remote_compute_job(
             }
             let mut forwarded = req.clone();
             forwarded.infra_id = "local-pc".into();
+            // `run_remote_compute_job` already runs inside the coordinator's background task
+            // (the caller returned immediately if `req.wait == false`). Always wait for the
+            // remote host's terminal job result here so async (`wait=false`) remote jobs never
+            // get permanently stuck in `Queued` with empty output!
+            forwarded.wait = true;
             forwarded.env = safe_env.clone();
             forwarded.sync_workspace = ComputeWorkspaceSyncMode::None;
             forwarded.sync_dry_run = false;
