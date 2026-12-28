@@ -1,5 +1,26 @@
 # Changelog
 
+## [v0.3.29] - 2026-12-28
+
+- **Prevent Duplicate Concurrent ACP Sessions on Daemon Restart**: Added a 3-layer defense so restarting `metrodeck-daemon` (under `KillMode=process` or separate `systemd-run --user --scope` slices) never leaves an orphaned ACP agent running concurrently alongside a resumed copy: `SIGTERM`/`SIGINT` graceful shutdown (`AcpManager::close_all_sessions`), per-session process groups (`setpgid(0, 0)`) + Linux `PR_SET_PDEATHSIG(SIGTERM)` with `getppid()` race check, and a PID-reuse-safe durable PID/PGID registry (`acp-pids/`) reaped strictly before `resume_interrupted_acp_turns()` (#319).
+- **Hardened Windows WSL 2 Docker Fallback & Job Observability**: Fixed Windows container jobs falling back to a stopped Windows `docker.exe` (`//./pipe/dockerDesktopLinuxEngine`) when Docker Engine is running in WSL 2 — probing WSL 2 with a Linux-only `PATH`, `unset DOCKER_CONTEXT`, explicit `unix:///var/run/docker.sock` (plus rootless and `wsl-docker-root:<distro>` fallback), 6s timeout + `CREATE_NO_WINDOW`, and removing the blind `which_exists("docker")` fallback. Added `container_runtime` and `host_version` fields to `ComputeJobRecord` so every job result explicitly reports the chosen engine and executing host version (#320).
+- **Fixed Background (`wait=false`) Remote Operator Fleet Jobs Stuck in Queued**: Set `forwarded.wait = true` inside `run_remote_compute_job` (which already executes in the coordinator's background task) so `wait=false` remote jobs return immediately to the caller while tracking `running` → `succeeded`/`failed` with full `exit_code`, stdout/stderr, and artifacts (#323).
+- **Self-Healing Stdio MCP Bridge & 1-Click Reconnect MCP**: Disabled stale localhost keep-alive sockets (`.pool_max_idle_per_host(0)`), added progressive connect-phase retries across ~5.5s for daemon restarts, switched stdio reads to async `tokio::io::stdin()`, raised long tool timeouts to 660s, and tightened `/health` watching to 10s (`version@git_sha@instance_id`) to emit `notifications/tools/list_changed`. Added peer-federated `POST /api/v1/agents/{id}/mcp/reconnect` and a 1-click **Reconnect MCP** button in the WorkView session context menu (#322).
+- **Accurate `/health` Effective Peer Auth Reporting**: `GET /health` now reports the true active peer auth mode (`oidc` / `auth_required: true`) on non-loopback requests (preventing `peer_federation` from downgrading Desktop peer auth to `Disabled` on probe) and exposes `peer_auth_mode` and `peer_listener_active` on loopback requests (#321).
+
+## [v0.3.29] - 2026-12-28
+
+### Features
+
+- **mcp,work**: self-healing stdio MCP bridge across daemon restarts and 1-click Reconnect MCP action (#322)
+
+### Fixes
+
+- **compute**: always wait for remote host result inside background coordinator task so wait=false jobs complete cleanly (#323)
+- **health**: report effective peer auth_mode on non-loopback requests and expose peer_auth_mode (#321)
+- **compute**: harden Windows WSL 2 Docker fallback, prevent dead docker.exe fallback, and report container_runtime + host_version on jobs (#320)
+- **acp,daemon**: terminate and reap ACP child process groups across daemon restarts (#319)
+
 ## [v0.3.28] - 2026-12-28
 
 - **Client Cloud Notes Sync — Preserve `.deck.json` Presentations**: Added `.deck.json` support to `isSyncableNotesRelPath`, `normalizeNoteRelPath`, and `contextPathForSpec` in `clientNotesVault` (`mergeBundle.ts`) so agent-created and cross-device presentation decks are preserved across Google Drive / Client Cloud Notes pulls, edits, and pushes instead of being silently dropped or renamed to `.deck.json.md` (#316).
