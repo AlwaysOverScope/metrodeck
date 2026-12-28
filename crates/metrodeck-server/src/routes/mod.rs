@@ -433,6 +433,10 @@ pub fn router(state: AppState) -> Router {
             post(crate::recovery::api_tmux_recover_one),
         )
         .route(
+            "/api/v1/agents/{id}/mcp/reconnect",
+            post(crate::recovery::api_reconnect_agent_mcp),
+        )
+        .route(
             "/api/v1/agents/{id}/tmux/capture",
             get(crate::tmux::api_tmux_capture),
         )
