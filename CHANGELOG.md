@@ -1,5 +1,25 @@
 # Changelog
 
+## [v0.3.27] - 2026-12-28
+
+- **Windows Container Engine Auto-Detection (Docker Desktop & WSL 2)**: On Windows Operator Fleet hosts, MetroDeck now automatically detects and uses whichever container engine is installed and running — probing native Windows Docker/Podman first and falling back seamlessly to Docker/Podman inside installed WSL 2 distros (`wsl-docker:<distro>` / `wsl-podman:<distro>`) with automatic Windows-to-WSL path translation (`/workspace`, `/cache`, `--env-file`) and full container hardening. `operator_fleet_container_engine(action='setup'|'start')` on Windows also finds and starts whichever engine is installed (#315).
+- **Calm, Anti-Spam Session Syncing Indicator**: Added a subtle `Syncing…` / `Reconnecting…` indicator pill in the Work stage header that only appears when important syncs (`switch`, `reconnect`, `resume`, `manual`) take noticeable time (`>= 450ms`) or routine background syncs genuinely stall (`>= 2.2s`, with a 12s cooldown), holds a 400ms minimum dwell to prevent single-frame flashes, removes redundant double-fetching on session switch, and skips pointless refetches on fresh idle live-SSE sessions (#313).
+- **Fast Post-Update Terminal Session Recovery**: Prevented `api_list_terminals` from caching an empty `[]` peer terminal list for up to 30s while peers are restarting/unreachable, invalidated the peer terminal cache and emitted `terminal.peer_synced` on peer probe/SSE recovery, persisted `vmTerminals` in IndexedDB (`WorkspaceOfflineSnapshot`) for instant post-reload hydration, and prioritized `listVmTerminals` first in workspace refreshes (#313).
+- **Live MCP Tool Discovery, 16 GiB Default Job Memory & Single-File Sync**: Updated `mcp-stdio` to forward `tools/list` to the live daemon (with local fallback) and emit `notifications/tools/list_changed` on daemon upgrades so long-lived sessions pick up new tools like `operator_fleet_container_engine` automatically; raised default Operator Fleet job and container-VM memory from 4 GiB / 8 GiB to 16 GiB (`16384 MiB`); and enhanced `sync_archive_path` to ship plain single regular files in addition to `.tar`/`.tar.gz` archives (#314).
+- **CI Release Pipeline**: Switched the `darwin-aarch64` build runner from `macos-15` to `macos-latest` (#312).
+
+## [v0.3.27] - 2026-12-28
+
+### Features
+
+- **compute**: auto-detect Docker Desktop or WSL 2 Docker/Podman on Windows (#315)
+- **work,terminals**: add calm session syncing indicator and speed up post-update terminal recovery (#313)
+- **fleet,mcp**: live MCP tools/list forwarding, 16 GiB default memory, single-file sync (#314)
+
+### Other Changes
+
+- **release**: switch macOS desktop/core/tools runner from macos-15 to macos-latest (#312)
+
 ## [v0.3.26] - 2026-12-28
 
 - **MetroDeck-Managed Container Engine Lifecycle (`operator_fleet_container_engine`)**: Added operator-approved `container_engine_setup` (`compute.container_engine.manage.<infra_id>`) with cross-host signed `ComputeDelegatedGrant` verification, `operator_fleet_container_engine` MCP tool (`status`, `setup`, `start`, `stop`, `teardown`), and `/api/v1/compute/container-engine` + `/infra/v1/compute/container-engine` endpoints. Runs strictly allowlisted host commands (`brew install docker colima`, `colima start/stop/delete --profile metrodeck --cpu ... --memory ... --disk ...`) outside `sandbox-exec` and `RLIMIT_FSIZE`, and auto-discovers `~/.colima/metrodeck/docker.sock` (plus default Colima/OrbStack sockets and `/opt/homebrew/bin`).
