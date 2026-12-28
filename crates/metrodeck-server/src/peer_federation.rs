@@ -206,6 +206,7 @@ fn sync_peer_probe_result_to_store(
             let _ = state.store.update_managed_infra_if_exists(spec.clone());
         }
         if reconnected || version_changed || was_not_healthy || cleared_updating {
+            crate::vm_terminal::invalidate_peer_terminals_cache_for_db(&state.config.db_path);
             let _ = state.store.append_event(
                 "infra.health_changed",
                 Some(spec.id.clone()),
@@ -2279,7 +2280,7 @@ pub async fn proxy_peer_delete(
 fn should_relay_peer_event(event_type: &str) -> bool {
     event_type.starts_with("agent.")
         || event_type.starts_with("approval.")
-        || event_type.starts_with("terminal.")
+        || (event_type.starts_with("terminal.") && event_type != "terminal.peer_synced")
         || event_type == "entity.status_changed"
         || event_type == "usage.recorded"
 }
@@ -2611,6 +2612,19 @@ async fn run_single_peer_sse_relay(
     }
 
     let connected_at = Instant::now();
+    // Peer SSE relay just connected (e.g. startup or post-update restart): drop any stale
+    // cached peer terminal list and notify connected UI clients to pull live terminals now.
+    crate::vm_terminal::invalidate_peer_terminals_cache_for_db(&state.config.db_path);
+    let _ = state.store.append_event(
+        "terminal.peer_synced",
+        None,
+        None,
+        json!({
+            "infra_id": peer.infra_id,
+            "infra_name": peer.infra_name,
+            "_relayed_from_infra_id": peer.infra_id,
+        }),
+    );
     let mut delivered_events: u64 = 0;
     let mut line_buf: Vec<u8> = Vec::new();
     let mut last_transcript_ping: HashMap<String, Instant> = HashMap::new();

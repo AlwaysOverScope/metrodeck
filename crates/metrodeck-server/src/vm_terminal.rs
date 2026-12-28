@@ -1569,6 +1569,24 @@ fn parse_peer_terminals_response(
     Some(out)
 }
 
+fn peer_terminals_cache_timestamp(
+    now: Instant,
+    had_failure: bool,
+    fresh_empty: bool,
+) -> Option<Instant> {
+    if had_failure && fresh_empty {
+        // Never poison the cache with `[]` for 30s when peers failed, timed out, or are still
+        // restarting after an update.
+        return None;
+    }
+    if had_failure {
+        // Serve surviving peers' terminals right away, but mark the entry immediately stale so
+        // the next request triggers a background refresh to pick up recovering peers promptly.
+        return Some(now.checked_sub(PEER_TERMINALS_FRESH_TTL).unwrap_or(now));
+    }
+    Some(now)
+}
+
 /// Fetch live terminals from all reachable peer daemons with **per-peer** bounded timeouts
 /// (matching `peer_federation::fetch_federated_agents`) so one sleeping/unreachable peer NEVER
 /// cancels or wipes out healthy peers' terminals, and retain last-known terminals per peer for
@@ -1584,13 +1602,11 @@ async fn fetch_peer_terminals_bounded(
         format!("/api/v1/terminals?local_only=true&project_id={project_key}")
     };
 
-    let known_infras: HashSet<String> = state
-        .store
-        .list_managed_infras()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|i| i.id)
-        .collect();
+    let all_infras = state.store.list_managed_infras().unwrap_or_default();
+    let known_infras: HashSet<String> = all_infras.iter().map(|i| i.id.clone()).collect();
+    let has_remote_infras = all_infras
+        .iter()
+        .any(|i| !crate::infra_registry::is_self_machine_infra(state, i));
 
     let peers = crate::peer_federation::discover_peer_daemons(state).await;
     if peers.is_empty() {
@@ -1601,7 +1617,9 @@ async fn fetch_peer_terminals_bounded(
             &known_infras,
             Instant::now(),
         );
-        return (merged, false);
+        // If remote infras are configured but none are reachable yet (e.g. daemon just restarted
+        // or peers are mid-update), signal `had_failure = true` so `[]` is NOT cached for 30s.
+        return (merged, has_remote_infras);
     }
 
     let futs = peers.into_iter().map(|peer| {
@@ -1622,7 +1640,7 @@ async fn fetch_peer_terminals_bounded(
                     Some(rewritten) => (Some((peer.infra_id, rewritten)), false),
                     None => (None, true),
                 },
-                Ok(Err(_)) => (None, false),
+                Ok(Err(_)) => (None, true),
                 Err(_) => (None, true),
             }
         }
@@ -1630,10 +1648,10 @@ async fn fetch_peer_terminals_bounded(
 
     let results = futures_util::future::join_all(futs).await;
     let mut fresh = HashMap::new();
-    let mut any_timed_out = false;
-    for (entry, timed_out) in results {
-        if timed_out {
-            any_timed_out = true;
+    let mut had_failure = false;
+    for (entry, failed) in results {
+        if failed {
+            had_failure = true;
         }
         if let Some((infra_id, list)) = entry {
             fresh.insert(infra_id, list);
@@ -1647,13 +1665,12 @@ async fn fetch_peer_terminals_bounded(
         &known_infras,
         Instant::now(),
     );
-    let timed_out_empty = any_timed_out && merged.is_empty();
-    (merged, timed_out_empty)
+    (merged, had_failure)
 }
 
 /// `GET /api/v1/terminals` — list active persistent VM terminal sessions (local + live peers).
 /// Uses a 3s stale-while-revalidate cache and caps peer discovery + proxy fan-out under a single
-/// 1500ms outer timeout so opening WorkView never stalls on offline/slow peers.
+/// bounded per-peer timeout so opening WorkView never stalls on offline/slow peers.
 pub async fn api_list_terminals(
     State(state): State<AppState>,
     Query(q): Query<ListTerminalsQuery>,
@@ -1686,14 +1703,18 @@ pub async fn api_list_terminals(
                     let key_bg = cache_key.clone();
                     tokio::spawn(async move {
                         let _guard = PeerTerminalsInFlightGuard(key_bg.clone());
-                        let (fresh, timed_out) =
+                        let (fresh, had_failure) =
                             fetch_peer_terminals_bounded(&st_bg, pid_bg.as_deref()).await;
-                        if !timed_out {
+                        if let Some(ts) = peer_terminals_cache_timestamp(
+                            Instant::now(),
+                            had_failure,
+                            fresh.is_empty(),
+                        ) {
                             if let Ok(mut map) = peer_terminals_cache().lock() {
                                 if map.len() > 64 {
                                     map.retain(|_, (at, _)| at.elapsed() < PEER_TERMINALS_STALE_TTL);
                                 }
-                                map.insert(key_bg, (Instant::now(), fresh));
+                                map.insert(key_bg, (ts, fresh));
                             }
                         }
                     });
@@ -1701,14 +1722,16 @@ pub async fn api_list_terminals(
                 list
             }
             _ => {
-                let (fresh, timed_out) =
+                let (fresh, had_failure) =
                     fetch_peer_terminals_bounded(&state, q.project_id.as_deref()).await;
-                if !timed_out {
+                if let Some(ts) =
+                    peer_terminals_cache_timestamp(Instant::now(), had_failure, fresh.is_empty())
+                {
                     if let Ok(mut map) = peer_terminals_cache().lock() {
                         if map.len() > 64 {
                             map.retain(|_, (at, _)| at.elapsed() < PEER_TERMINALS_STALE_TTL);
                         }
-                        map.insert(cache_key, (Instant::now(), fresh.clone()));
+                        map.insert(cache_key, (ts, fresh.clone()));
                     }
                 }
                 fresh
@@ -2565,5 +2588,20 @@ mod tests {
         assert_eq!(merged3[0].host_id, "peer-homelab");
 
         invalidate_peer_terminals_cache_for_db(&db);
+    }
+
+    #[test]
+    fn peer_terminals_cache_timestamp_never_poisons_empty_on_failure_and_refreshes_partial() {
+        let now = Instant::now();
+        // Peer restarting/unreachable and empty result -> do NOT cache [] for 30s!
+        assert_eq!(peer_terminals_cache_timestamp(now, true, true), None);
+        // Partial failure with some surviving terminals -> serve immediately, but mark stale
+        // so the next poll refreshes recovering peers in the background right away.
+        let partial_ts = peer_terminals_cache_timestamp(now, true, false)
+            .expect("partial surviving terminals should still cache as stale");
+        assert!(now.saturating_duration_since(partial_ts) >= PEER_TERMINALS_FRESH_TTL);
+        // All peers healthy -> normal fresh cache timestamp.
+        assert_eq!(peer_terminals_cache_timestamp(now, false, false), Some(now));
+        assert_eq!(peer_terminals_cache_timestamp(now, false, true), Some(now));
     }
 }
