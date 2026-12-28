@@ -551,6 +551,13 @@ pub struct ComputeJobRecord {
     pub isolation_details: Option<ComputeIsolationDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_manifest: Option<WorkspaceSyncManifest>,
+    /// Exact container runtime chosen on the target host (e.g. `"docker"`, `"wsl-docker:Ubuntu"`,
+    /// `"wsl-docker-root:Ubuntu"`, `"podman"`), when container isolation was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_runtime: Option<String>,
+    /// MetroDeck daemon version on the target host that executed this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
 }
 
 /// Cryptographically signed, time-bounded approval proof attached by the coordinating daemon
