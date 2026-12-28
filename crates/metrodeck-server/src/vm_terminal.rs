@@ -1465,8 +1465,10 @@ pub struct ListTerminalsQuery {
 
 const PEER_TERMINALS_FRESH_TTL: Duration = Duration::from_secs(3);
 const PEER_TERMINALS_STALE_TTL: Duration = Duration::from_secs(30);
-const PEER_TERMINALS_PER_PEER_TIMEOUT: Duration = Duration::from_millis(2500);
-const PEER_TERMINALS_GRACE: Duration = Duration::from_secs(90);
+const PEER_TERMINALS_PER_PEER_TIMEOUT: Duration = Duration::from_millis(5000);
+// Match `peer_federation::FEDERATED_AGENTS_GRACE` (10m) so a busy/overloaded machine's
+// terminals never disappear from the Sessions rail while its agent sessions remain visible.
+const PEER_TERMINALS_GRACE: Duration = Duration::from_secs(10 * 60);
 
 type PeerTerminalsCacheKey = (PathBuf, String);
 type PeerTerminalsLastKnownKey = (PathBuf, String, String);
@@ -1545,6 +1547,28 @@ fn merge_peer_terminals_with_last_known(
     out
 }
 
+/// Parse a peer `/api/v1/terminals` JSON body strictly: only returns `Some(list)` when the
+/// peer returned a valid, non-error payload containing a `"terminals"` array. Error JSON
+/// payloads (e.g. `{"ok": false, "error": "overloaded"}`) return `None` so callers retain
+/// last-known terminals instead of wiping them with `[]`.
+fn parse_peer_terminals_response(
+    body: &Value,
+    infra_id: &str,
+    infra_name: &str,
+) -> Option<Vec<VmTerminalSession>> {
+    if body.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
+    }
+    let arr = body.get("terminals")?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Ok(t) = serde_json::from_value::<VmTerminalSession>(item.clone()) {
+            out.push(rewrite_peer_terminal_meta(t, infra_id, infra_name));
+        }
+    }
+    Some(out)
+}
+
 /// Fetch live terminals from all reachable peer daemons with **per-peer** bounded timeouts
 /// (matching `peer_federation::fetch_federated_agents`) so one sleeping/unreachable peer NEVER
 /// cancels or wipes out healthy peers' terminals, and retain last-known terminals per peer for
@@ -1590,18 +1614,14 @@ async fn fetch_peer_terminals_bounded(
             )
             .await;
             match res {
-                Ok(Ok(body)) => {
-                    let remote_terms: Vec<VmTerminalSession> = body
-                        .get("terminals")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
-                    let rewritten: Vec<VmTerminalSession> = remote_terms
-                        .into_iter()
-                        .map(|t| rewrite_peer_terminal_meta(t, &peer.infra_id, &peer.infra_name))
-                        .collect();
-                    (Some((peer.infra_id, rewritten)), false)
-                }
+                Ok(Ok(body)) => match parse_peer_terminals_response(
+                    &body,
+                    &peer.infra_id,
+                    &peer.infra_name,
+                ) {
+                    Some(rewritten) => (Some((peer.infra_id, rewritten)), false),
+                    None => (None, true),
+                },
                 Ok(Err(_)) => (None, false),
                 Err(_) => (None, true),
             }
@@ -2496,7 +2516,8 @@ mod tests {
         let merged1 = merge_peer_terminals_with_last_known(&db, "", fresh1, &known, t0);
         assert_eq!(merged1.len(), 2);
 
-        // Next poll: peer-desktop briefly misses/times out, only peer-homelab answers -> both retained!
+        // Next poll: peer-desktop is busy/unresponsive for 5 minutes (> old 90s grace, < 10m grace)
+        // -> terminals MUST still be retained so they do not disappear while the machine is busy!
         let mut fresh2 = HashMap::new();
         fresh2.insert(
             "peer-homelab".into(),
@@ -2507,9 +2528,29 @@ mod tests {
             "",
             fresh2,
             &known,
-            t0 + Duration::from_secs(10),
+            t0 + Duration::from_secs(5 * 60),
         );
         assert_eq!(merged2.len(), 2);
+
+        // Error/malformed peer response must NOT parse as an empty terminal list (no wipe).
+        assert!(parse_peer_terminals_response(
+            &json!({"ok": false, "error": "machine busy"}),
+            "peer-desktop",
+            "Desktop"
+        )
+        .is_none());
+        assert!(parse_peer_terminals_response(
+            &json!({"error": "gateway timeout"}),
+            "peer-desktop",
+            "Desktop"
+        )
+        .is_none());
+        assert!(parse_peer_terminals_response(
+            &json!({"ok": true, "terminals": []}),
+            "peer-desktop",
+            "Desktop"
+        )
+        .is_some());
 
         // If peer-desktop is removed from known_infras, its cached terminals are pruned immediately.
         let smaller: HashSet<String> = ["peer-homelab".to_string()].into_iter().collect();
@@ -2518,7 +2559,7 @@ mod tests {
             "",
             HashMap::new(),
             &smaller,
-            t0 + Duration::from_secs(15),
+            t0 + Duration::from_secs(5 * 60 + 5),
         );
         assert_eq!(merged3.len(), 1);
         assert_eq!(merged3[0].host_id, "peer-homelab");

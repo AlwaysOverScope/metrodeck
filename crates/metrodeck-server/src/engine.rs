@@ -1976,10 +1976,15 @@ pub async fn drain_prompts_waiting_for_infra(state: &AppState, infra_id: &str) -
             let _ = emit_queue_updated(state, &aid, pid, &items);
             if let Some(spec) = spec_opt {
                 if state.config.enable_local_agent_exec {
-                    if !spec.status.is_busy()
-                        && spec.status != EntityStatus::NeedsInput
-                        && dispatch_next_queued_prompt(state, &spec)
-                    {
+                    let ready_now = if spec.status == EntityStatus::WaitingOnSubagents {
+                        !is_turn_watcher_active(&aid)
+                            && is_waiting_on_subagents_parent_turn_ready(state, &spec)
+                                .await
+                                .0
+                    } else {
+                        !spec.status.is_busy() && spec.status != EntityStatus::NeedsInput
+                    };
+                    if ready_now && dispatch_next_queued_prompt(state, &spec) {
                         drained += 1;
                     } else if !is_turn_watcher_active(&aid) {
                         spawn_orphan_queue_drain_watcher(state.clone(), aid.clone());
@@ -2699,23 +2704,33 @@ pub async fn prompt_agent_with_command_id(
         }
     }
 
-    // `WaitingOnSubagents` is busy. The agent is mid-turn with background work still running —
-    // its TUI is executing, not sitting at a prompt — so pasting into it drops the text on the
-    // floor: the TUI discards keystrokes it is not accepting, the paste leaves no trace in the
-    // pane, and nothing here can tell, because `send-keys` itself succeeded. The operator sees
-    // the prompt in chat and the session never receives it.
-    //
-    // Every other status check in this file already pairs it with `Working` (see
-    // `reconcile_status_and_prompt_from_tmux`); this was the one place it was missing. Queue it
-    // instead and let the drain watcher deliver it once the pane is genuinely ready. A session
-    // left *stale* in this status does not deadlock: the idle re-check below clears `is_busy`
-    // when the pane actually looks idle.
-    let mut is_busy = spec.status.is_busy() || is_turn_watcher_active(agent_id);
+    // `WaitingOnSubagents` means the parent turn has finished and only background subagents or
+    // detached shells remain running. Unlike `Working`, the CLI is sitting at its input prompt
+    // (tmux) or has no active parent turn (ACP), so it CAN answer incoming user and inter-agent
+    // messages immediately without cancelling its background subagents — UNLESS a live turn
+    // watcher is still running or the live tmux pane / ACP handle shows the parent turn woke up.
+    let watcher_active = is_turn_watcher_active(agent_id);
+    let mut is_busy = spec.status.is_busy() || watcher_active;
+    let mut live_needs_input = spec.status == EntityStatus::NeedsInput;
+    if !forwarded
+        && state.config.enable_local_agent_exec
+        && spec.status == EntityStatus::WaitingOnSubagents
+        && !watcher_active
+    {
+        let (ready, needs_input) =
+            is_waiting_on_subagents_parent_turn_ready(state, &spec).await;
+        if needs_input {
+            live_needs_input = true;
+            is_busy = false;
+        } else if ready {
+            is_busy = false;
+        }
+    }
     // In explicit `queue` mode (e.g. inter-agent `send_message(..., mode="queue")`), also wait
     // rather than typing over an open input/permission dialog (`NeedsInput`) or jumping ahead of
     // any already-queued prompts. For ordinary non-immediate prompts, still never jump ahead of
     // runnable queued prompts waiting in FIFO order.
-    let hold_for_input_dialog = explicit_queue_mode && spec.status == EntityStatus::NeedsInput;
+    let hold_for_input_dialog = explicit_queue_mode && live_needs_input;
     let queued_snapshot = list_queued_prompts(agent_id);
     let has_pending_queue = if explicit_queue_mode {
         !queued_snapshot.is_empty()
@@ -3501,9 +3516,39 @@ fn line_has_hard_busy_signal(line: &str, lower: &str) -> bool {
         || lower.contains("ctrl+b to run in background")
 }
 
+/// Lines representing background subagents or detached background tasks when the parent turn has
+/// already returned to its input prompt (e.g. Claude Code `⎿  Running…`, `✳ Waiting for 3
+/// background agents to finish`, or a footer dock reading `2 background tasks running…`).
+///
+/// Only matched when NO hard busy signal (`esc to interrupt`, `esc to cancel`, Braille spinner,
+/// etc.) is present on the line so an actively spinning parent turn is never masked.
+fn line_is_background_subagent_line(line: &str, lower: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('\u{23bf}') {
+        // `⎿  Running…` / `⎿  Running in the background (pid ...)` is a transcript tool-result
+        // row for a backgrounded Agent/Bash tool, not a parent-turn spinner.
+        return true;
+    }
+    lower.contains("to see subagents")
+        || (lower.contains("waiting for") && lower.contains("background agent"))
+        || lower.contains("background task")
+        || lower.contains("subagent(s)")
+        || lower.contains("subagents running")
+        || lower.contains("agents running")
+        || lower.contains("tasks running")
+        || lower.contains("shells running")
+        || lower.contains("local shell(s)")
+}
+
 fn line_looks_busy_chrome(line: &str) -> bool {
     let lower = line.to_lowercase();
-    line_has_hard_busy_signal(line, &lower) || line_has_busy_spinner_verb(line, &lower)
+    if line_has_hard_busy_signal(line, &lower) {
+        return true;
+    }
+    if line_is_background_subagent_line(line, &lower) {
+        return false;
+    }
+    line_has_busy_spinner_verb(line, &lower)
 }
 
 /// The notice Claude Code leaves in the pane after `Esc` cancels a turn.
@@ -3709,6 +3754,51 @@ pub(crate) fn pane_looks_idle_prompt(pane: &str) -> bool {
             || lower.contains("type your message")
             || lower.contains("ask anything")
     })
+}
+
+/// Check whether a session in `EntityStatus::WaitingOnSubagents` (with no active parent turn
+/// watcher) is sitting idle at its input prompt / between ACP turns and ready to answer an
+/// incoming message immediately without interrupting its running background subagents.
+///
+/// Returns `(ready_for_prompt, needs_input_dialog)`.
+pub(crate) async fn is_waiting_on_subagents_parent_turn_ready(
+    state: &AppState,
+    spec: &AgentSessionSpec,
+) -> (bool, bool) {
+    if spec.transport == metrodeck_protocol::AgentTransport::Acp {
+        if state.acp.has_pending_permission(&spec.entity_id).await {
+            return (false, true);
+        }
+        if state.acp.has_active_turn(&spec.entity_id).await {
+            return (false, false);
+        }
+        return (true, false);
+    }
+
+    if has_pending_agent_question_or_access(state, &spec.entity_id) {
+        return (false, true);
+    }
+
+    let sess_name =
+        crate::tmux::tmux_session_name(&spec.entity_id, spec.clawtree_session.as_deref());
+    match crate::tmux::capture_pane_plain_for(
+        &sess_name,
+        spec.execution_target,
+        spec.execution_distro.as_deref(),
+    )
+    .await
+    {
+        Ok(pane) => {
+            if crate::tmux::detect_interactive_prompt_in_pane(&pane).is_some() {
+                return (false, true);
+            }
+            if pane_looks_busy(&pane) {
+                return (false, false);
+            }
+            (true, false)
+        }
+        Err(_) => (true, false),
+    }
 }
 
 /// Reconcile an agent session's status (`Idle`, `Working`, `WaitingOnSubagents`, or `NeedsInput`)
@@ -4197,6 +4287,20 @@ async fn reconcile_status_and_prompt_with_pane(
                 return (EntityStatus::Working, None, pane_opt);
             }
         }
+        // Parent turn is sitting at its prompt while background subagents run — if queued
+        // prompts are waiting, drive the next one right away instead of stranding it until
+        // every background task finishes.
+        let has_runnable_queued = list_queued_prompts(&spec.entity_id)
+            .iter()
+            .any(|q| q.waiting_for_infra.is_none());
+        if has_runnable_queued
+            && !is_turn_watcher_active(&spec.entity_id)
+            && state.config.enable_local_agent_exec
+            && !has_pending_agent_question_or_access(state, &spec.entity_id)
+            && dispatch_next_queued_prompt(state, spec)
+        {
+            return (EntityStatus::Working, None, pane_opt);
+        }
         if age_secs < 3 {
             return (EntityStatus::WaitingOnSubagents, None, pane_opt);
         }
@@ -4443,14 +4547,16 @@ fn spawn_orphan_queue_drain_watcher(state: AppState, agent_id: String) {
             // failed capture below would kill this watcher and strand the queue forever.
             let is_acp = spec.transport == metrodeck_protocol::AgentTransport::Acp;
             let (looks_idle, live_prompt_visible) = if is_acp {
+                let has_perm = state.acp.has_pending_permission(&spec.entity_id).await;
+                let has_turn = state.acp.has_active_turn(&spec.entity_id).await;
                 let acp_status = state
                     .acp
                     .live_snapshot(&spec.entity_id)
                     .await
                     .and_then(|s| s.status);
                 (
-                    !matches!(acp_status, Some(EntityStatus::Working)),
-                    matches!(acp_status, Some(EntityStatus::NeedsInput)),
+                    !has_turn && !has_perm && !matches!(acp_status, Some(EntityStatus::Working)),
+                    has_perm || matches!(acp_status, Some(EntityStatus::NeedsInput)),
                 )
             } else {
                 let sess_name = crate::tmux::tmux_session_name(
@@ -5092,10 +5198,17 @@ async fn run_acp_agent_turn_inner(
             EntityStatus::Error
         };
 
-        // BEFORE flipping SQLite/entity/live status to `Idle`, pop any next runnable queued
-        // prompt. If one exists, keep status `Working` continuously instead of flashing `Idle`
-        // and then running the follow-up turn while SQLite/entity/live stay stuck on `Idle`.
-        if ok && stop_reason != "cancelled" && next_status == EntityStatus::Idle {
+        // BEFORE flipping SQLite/entity/live status to `Idle` or `WaitingOnSubagents`, pop any
+        // next runnable queued prompt. Even when background subagents remain active, the parent
+        // ACP turn has finished and can answer the next queued message immediately without
+        // cancelling its running subagents.
+        if ok
+            && stop_reason != "cancelled"
+            && matches!(
+                next_status,
+                EntityStatus::Idle | EntityStatus::WaitingOnSubagents
+            )
+        {
             if let Some((next_item, remaining)) = pop_next_runnable_queued_prompt(&state, &agent_id)
             {
                 let _ = state.store.append_event(
@@ -10548,6 +10661,61 @@ mod queue_drain_integration_tests {
     }
 
     #[tokio::test]
+    async fn waiting_on_subagents_queue_drains_automatically_without_manual_send_now() {
+        let (state, tmp) = test_state("waiting-subagents");
+        let agent_id = format!("agent-queue-wait-sub-{}", Uuid::now_v7().simple());
+        seed_agent(&state, &agent_id, EntityStatus::WaitingOnSubagents);
+        push_queued_prompt(
+            &state,
+            &agent_id,
+            "reply while background tasks run".into(),
+            "orchestrator".into(),
+            None,
+        );
+        assert_eq!(list_queued_prompts(&agent_id).len(), 1);
+
+        settle_and_drain(&state).await;
+
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "queued prompt on a WaitingOnSubagents session must drain automatically"
+        );
+        let spec = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(spec.status, EntityStatus::Working);
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn stale_working_acp_session_with_queued_messages_self_heals_and_drains() {
+        let (state, tmp) = test_state("stale-working-acp");
+        let agent_id = format!("agent-queue-stale-acp-{}", Uuid::now_v7().simple());
+        let mut spec = seed_agent(&state, &agent_id, EntityStatus::Working);
+        spec.transport = metrodeck_protocol::AgentTransport::Acp;
+        spec.updated_at = Utc::now() - chrono::Duration::seconds(60);
+        state.store.upsert_agent_session(spec).unwrap();
+        push_queued_prompt(
+            &state,
+            &agent_id,
+            "inter-agent message after stale working".into(),
+            "orchestrator".into(),
+            None,
+        );
+        assert_eq!(list_queued_prompts(&agent_id).len(), 1);
+
+        settle_and_drain(&state).await;
+
+        assert!(
+            list_queued_prompts(&agent_id).is_empty(),
+            "stale Working ACP session with queued messages must self-heal and drain"
+        );
+        let updated = state.store.get_agent_session(&agent_id).unwrap();
+        assert_eq!(updated.status, EntityStatus::Working);
+        clear_prompt_queue(&agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn an_agent_holding_a_question_is_left_alone() {
         // `needs_input` is often a trust or permission dialog expecting `y`; answering it with the
         // next queued prompt would both lose the prompt and approve something nobody read.
@@ -11864,5 +12032,481 @@ for line in sys.stdin:
                     .unwrap_or("")
                     .contains("[MetroDeck Delivery Failed]")
         }));
+    }
+
+    #[test]
+    fn pane_looks_busy_does_not_false_positive_on_background_subagent_lines() {
+        let claude_running_subagent = "\
+● Agent(Checking PathService)
+  ⎿  Running…
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts · /tasks to see subagents";
+        assert!(
+            !pane_looks_busy(claude_running_subagent),
+            "Claude Code sitting at ❯ with a background Agent(…)/⎿ Running… must not look busy"
+        );
+        assert!(
+            pane_looks_idle_prompt(claude_running_subagent),
+            "Claude Code sitting at ❯ while waiting on a subagent must read as prompt-ready"
+        );
+
+        let claude_waiting_for_bg = "\
+● Kicked off the migration.
+
+✳ Waiting for 3 background agents to finish
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts";
+        assert!(!pane_looks_busy(claude_waiting_for_bg));
+        assert!(pane_looks_idle_prompt(claude_waiting_for_bg));
+
+        let claude_bg_bash = "\
+● Bash(npm run dev)
+  ⎿  Running in the background (pid 4821)
+╭──────────────────────────────────────────────────────────────╮
+│ ❯                                                            │
+╰──────────────────────────────────────────────────────────────╯
+  ? for shortcuts";
+        assert!(!pane_looks_busy(claude_bg_bash));
+        assert!(pane_looks_idle_prompt(claude_bg_bash));
+
+        let agy_bg_dock_idle = "\
+Background task started; I will report back when it finishes.
+──────────────────────────────────────────────────────────────────────────────
+> Type your message
+──────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                              2 background tasks running…";
+        assert!(
+            !pane_looks_busy(agy_bg_dock_idle),
+            "AGY sitting at its idle input box with background tasks running in footer must not look busy"
+        );
+        assert!(pane_looks_idle_prompt(agy_bg_dock_idle));
+    }
+
+    #[tokio::test]
+    async fn waiting_on_subagents_answers_messages_immediately_in_tmux_and_acp_without_cancel() {
+        let (mut state, tmp) = test_state("waiting-subagents-immediate-answer");
+        state.config.enable_local_agent_exec = true;
+        let now = Utc::now();
+
+        // 1. Tmux session in `WaitingOnSubagents` with no active parent turn watcher:
+        //    both normal/queue mode and immediate/steer mode deliver right away WITHOUT interrupting!
+        let tmux_agent_id = format!("agt_tmux_wait_{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: tmux_agent_id.clone(),
+                name: "Tmux Waiting Worker".into(),
+                runtime: AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "local".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: Some(tmux_agent_id.clone()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::WaitingOnSubagents,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let mut queue_meta = BTreeMap::new();
+        queue_meta.insert("delivery_mode".into(), "queue".into());
+        let (tmux_res, _) = prompt_agent(
+            &state,
+            &tmux_agent_id,
+            PromptAgentRequest {
+                prompt: "status check while your subagent runs".into(),
+                source: Some("orchestrator".into()),
+                metadata: queue_meta,
+            },
+        )
+        .await
+        .expect("tmux waiting_on_subagents prompt");
+        assert_eq!(
+            tmux_res.get("queued").and_then(|v| v.as_bool()),
+            Some(false),
+            "tmux session in WaitingOnSubagents with idle parent turn must answer immediately, got: {tmux_res}"
+        );
+        assert_eq!(
+            tmux_res
+                .get("interrupted_active_turn")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert!(list_queued_prompts(&tmux_agent_id).is_empty());
+        cancel_watcher(&tmux_agent_id);
+        clear_prompt_queue(&tmux_agent_id);
+
+        // 2. ACP session in `WaitingOnSubagents` with live mock child and no active parent turn:
+        //    must deliver immediately AND never emit `session/cancel` (keeping subagents alive!).
+        let cancel_log = tmp.join("acp_wait_cancels.log");
+        let mock_bin = tmp.join("mock_agy_waiting_sub.py");
+        std::fs::write(
+            &mock_bin,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json
+
+cancel_log = {cancel_log:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-wait-sub-1"}}}})
+    elif m == "session/cancel":
+        with open(cancel_log, "a") as f:
+            f.write("cancel\n")
+    elif m == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0].get("text", "")
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-wait-sub-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Answered while waiting: " + prompt_text}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        let acp_agent_id = format!("agt_acp_wait_{}", uuid::Uuid::now_v7().simple());
+        state
+            .store
+            .upsert_agent_session(AgentSessionSpec {
+                entity_id: acp_agent_id.clone(),
+                name: "ACP Waiting Worker".into(),
+                runtime: AgentRuntime::Agy,
+                transport: metrodeck_protocol::AgentTransport::Acp,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: "sbx".into(),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: None,
+                integration_id: None,
+                mcp_ids: Vec::new(),
+                clawtree_session: None,
+                worktree_mode: Default::default(),
+                worktree_path: Some(tmp.to_string_lossy().into_owned()),
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: EntityStatus::WaitingOnSubagents,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let mut acp_meta = BTreeMap::new();
+        acp_meta.insert("delivery_mode".into(), "queue".into());
+        let (acp_res, _) = prompt_agent(
+            &state,
+            &acp_agent_id,
+            PromptAgentRequest {
+                prompt: "quick follow-up while subagents run".into(),
+                source: Some("orchestrator".into()),
+                metadata: acp_meta,
+            },
+        )
+        .await
+        .expect("acp waiting_on_subagents prompt");
+        assert_eq!(
+            acp_res.get("queued").and_then(|v| v.as_bool()),
+            Some(false),
+            "ACP session in WaitingOnSubagents with no active turn must answer immediately, got: {acp_res}"
+        );
+        assert_eq!(
+            acp_res
+                .get("interrupted_active_turn")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        for _ in 0..100 {
+            if let Some(snap) = state.acp.live_snapshot(&acp_agent_id).await {
+                if snap
+                    .messages
+                    .iter()
+                    .any(|m| m.text.contains("Answered while waiting: quick follow-up"))
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let snap = state.acp.live_snapshot(&acp_agent_id).await.unwrap();
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.text.contains("Answered while waiting: quick follow-up")),
+            "ACP session did not answer message while WaitingOnSubagents: {:?}",
+            snap.messages
+        );
+        assert!(
+            !cancel_log.exists(),
+            "answering while WaitingOnSubagents must never emit session/cancel"
+        );
+
+        state.acp.close_session(&acp_agent_id).await;
+        clear_prompt_queue(&acp_agent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn acp_turn_completion_tail_drains_queued_message_even_when_waiting_on_subagents() {
+        let (mut state, tmp) = test_state("acp-tail-drain-waiting-subagents");
+        state.config.enable_local_agent_exec = true;
+        let now = Utc::now();
+
+        let parent_id = format!("agt_acp_parent_{}", uuid::Uuid::now_v7().simple());
+        let child_id = format!("agt_acp_child_{}", uuid::Uuid::now_v7().simple());
+        let release_file = tmp.join("release_turn1");
+        let cancel_log = tmp.join("tail_cancels.log");
+        let mock_bin = tmp.join("mock_agy_tail_wait.py");
+        std::fs::write(
+            &mock_bin,
+            format!(
+                r#"#!/usr/bin/env python3
+import sys, json, os, time
+
+release_file = {release_file:?}
+cancel_log = {cancel_log:?}
+turn_num = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "conv-tail-sub-1"}}}})
+    elif m == "session/cancel":
+        with open(cancel_log, "a") as f:
+            f.write("cancel\n")
+    elif m == "session/prompt":
+        turn_num += 1
+        prompt_text = msg["params"]["prompt"][0].get("text", "")
+        if turn_num == 1:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-tail-sub-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Turn 1 running..."}}}}}}}})
+            for _ in range(200):
+                if os.path.exists(release_file):
+                    break
+                time.sleep(0.02)
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "conv-tail-sub-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Tail-drained reply: " + prompt_text}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+"#,
+                release_file = release_file.to_string_lossy(),
+                cancel_log = cancel_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        state
+            .acp
+            .set_bin_override(Some(mock_bin.to_string_lossy().into_owned()))
+            .await;
+
+        // Seed parent ACP session AND a working child worker session whose `parent_id` is parent_id
+        // so `collect_agent_background_activity` reports active_count >= 1 (`WaitingOnSubagents`).
+        state
+            .store
+            .upsert_entity_privileged(metrodeck_protocol::UpsertEntityRequest {
+                id: Some(parent_id.clone()),
+                kind: metrodeck_protocol::EntityKind::Agent,
+                name: "ACP Parent".into(),
+                status: EntityStatus::Idle,
+                parent_id: None,
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+        state
+            .store
+            .upsert_entity_privileged(metrodeck_protocol::UpsertEntityRequest {
+                id: Some(child_id.clone()),
+                kind: metrodeck_protocol::EntityKind::Agent,
+                name: "Working Child".into(),
+                status: EntityStatus::Working,
+                parent_id: Some(parent_id.clone()),
+                labels: Default::default(),
+                attributes: json!({}),
+            })
+            .unwrap();
+
+        let make_spec = |id: &str, name: &str, status: EntityStatus| AgentSessionSpec {
+            entity_id: id.into(),
+            name: name.into(),
+            runtime: AgentRuntime::Agy,
+            transport: metrodeck_protocol::AgentTransport::Acp,
+            role: "worker".into(),
+            host_id: "local".into(),
+            infra_id: None,
+            environment_id: None,
+            sandbox_id: "sbx".into(),
+            lockai_session_id: None,
+            conversation_id: None,
+            project_id: None,
+            integration_id: None,
+            mcp_ids: Vec::new(),
+            clawtree_session: None,
+            worktree_mode: Default::default(),
+            worktree_path: Some(tmp.to_string_lossy().into_owned()),
+            worktree_branch: None,
+            shared_worktree_agent_id: None,
+            execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+            execution_distro: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            permission_mode: None,
+            active_goal: None,
+            status,
+            created_at: Some(now),
+            updated_at: now,
+        };
+        state
+            .store
+            .upsert_agent_session(make_spec(&parent_id, "ACP Parent", EntityStatus::Idle))
+            .unwrap();
+        state
+            .store
+            .upsert_agent_session(make_spec(&child_id, "Working Child", EntityStatus::Working))
+            .unwrap();
+
+        // 1. Start Turn 1.
+        let (p1, _) = prompt_agent(
+            &state,
+            &parent_id,
+            PromptAgentRequest {
+                prompt: "start background worker".into(),
+                source: Some("workspace".into()),
+                metadata: BTreeMap::new(),
+            },
+        )
+        .await
+        .expect("turn 1");
+        assert_eq!(p1.get("queued").and_then(|v| v.as_bool()), Some(false));
+
+        for _ in 0..80 {
+            if state.acp.has_active_turn(&parent_id).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(state.acp.has_active_turn(&parent_id).await);
+
+        // 2. Queue an inter-agent follow-up message while Turn 1 is active.
+        let mut q_meta = BTreeMap::new();
+        q_meta.insert("delivery_mode".into(), "queue".into());
+        let (p2, _) = prompt_agent(
+            &state,
+            &parent_id,
+            PromptAgentRequest {
+                prompt: "inter-agent message while subagent runs".into(),
+                source: Some("orchestrator".into()),
+                metadata: q_meta,
+            },
+        )
+        .await
+        .expect("queued follow-up");
+        assert_eq!(p2.get("queued").and_then(|v| v.as_bool()), Some(true));
+
+        // 3. Complete Turn 1 -> even though child worker is still Working (`WaitingOnSubagents`),
+        //    the ACP turn loop MUST tail-drain and answer the queued message immediately!
+        std::fs::write(&release_file, "go").unwrap();
+
+        for _ in 0..120 {
+            if let Some(snap) = state.acp.live_snapshot(&parent_id).await {
+                if snap
+                    .messages
+                    .iter()
+                    .any(|m| m.text.contains("Tail-drained reply: inter-agent message while subagent runs"))
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let snap = state.acp.live_snapshot(&parent_id).await.unwrap();
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.text.contains("Tail-drained reply: inter-agent message while subagent runs")),
+            "ACP turn ending into WaitingOnSubagents must still tail-drain queued messages: {:?}",
+            snap.messages
+        );
+        assert!(
+            list_queued_prompts(&parent_id).is_empty(),
+            "queued message must be drained instead of stranding behind WaitingOnSubagents"
+        );
+        assert!(
+            !cancel_log.exists(),
+            "tail-drain must never send session/cancel"
+        );
+
+        state.acp.close_session(&parent_id).await;
+        clear_prompt_queue(&parent_id);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -336,7 +336,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Send a message or prompt to another MetroDeck session. Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Choose `mode`: `'queue'` (default) delivers immediately if the target is idle, or waits in its daemon-owned FIFO prompt queue until idle without interrupting active work; `'steer'` force-sends immediately, interrupting any in-flight turn so the target pivots right away. Incoming messages include the sender's canonical `id=<agent_id>` — pass that `agent_id` as `target` to reply reliably even if a session is renamed.",
+            "description": "Send a message or prompt to another MetroDeck session. Use this MetroDeck MCP tool (not runtime-native subagent messaging) to coordinate or reply back to sibling/orchestrator sessions. Choose `mode`: `'queue'` (default) delivers immediately if the target is idle or waiting on background subagents (without interrupting background work), or waits in its daemon-owned FIFO prompt queue and drains automatically as soon as the current turn finishes; `'steer'` force-sends immediately, steering or interrupting any in-flight turn so the target pivots right away. Incoming messages include the sender's canonical `id=<agent_id>` — pass that `agent_id` as `target` to reply reliably even if a session is renamed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -351,7 +351,7 @@ pub fn mcp_tool_definitions() -> Value {
                     "mode": {
                         "type": "string",
                         "enum": ["queue", "steer"],
-                        "description": "Delivery mode (default 'queue'). 'queue' sends right away if idle, or appends to the target's daemon prompt queue to wait until idle (never interrupts active work or input prompts). 'steer' force-sends immediately, interrupting/cancelling any in-flight turn to redirect the target session."
+                        "description": "Delivery mode (default 'queue'). 'queue' sends right away if idle or waiting on background subagents (leaving background work untouched), or appends to the target's daemon prompt queue to drain automatically when the active turn finishes (never interrupts active work or input prompts). 'steer' force-sends immediately, steering/interrupting any in-flight turn to redirect the target session."
                     },
                     "project_id": {
                         "type": "string",
