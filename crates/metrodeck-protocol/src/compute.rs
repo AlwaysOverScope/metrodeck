@@ -98,6 +98,97 @@ impl Default for ComputeWorkspaceSyncMode {
     }
 }
 
+/// Scheduling priority hint for an offloaded compute job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeJobPriority {
+    /// Background / yield-friendly priority (`nice -n 10`, Docker `--cpu-shares=256`, Windows `BELOW_NORMAL_PRIORITY_CLASS`).
+    Low,
+    /// Standard default scheduling priority (Docker `--cpu-shares=1024`).
+    Normal,
+    /// Elevated scheduling priority where host policy permits (Docker `--cpu-shares=2048`).
+    High,
+}
+
+impl Default for ComputeJobPriority {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl ComputeJobPriority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Honest accounting of how each requested resource limit is enforced on the executing host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComputeLimitsEnforcement {
+    /// Primary enforcement mechanism: `"container_cgroups"`, `"rlimit_and_nice"`, or `"policy_advisory"`.
+    pub enforced_by: String,
+    /// CPU enforcement posture: `"enforced"`, `"best_effort"`, or `"advisory_only"`.
+    pub cpu: String,
+    /// Memory enforcement posture: `"enforced"`, `"best_effort"`, or `"advisory_only"`.
+    pub memory: String,
+    /// Disk enforcement posture: `"enforced"`, `"best_effort"`, or `"advisory_only"`.
+    pub disk: String,
+    /// Scheduling priority enforcement posture: `"enforced"`, `"default"`, or `"advisory_only"`.
+    pub priority: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Explicit, transparent summary of what an isolation mode actually enforces vs. does NOT isolate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComputeIsolationDetails {
+    /// Concrete isolation mechanism used:
+    /// `"container"`, `"sandbox_dir_seatbelt"`, `"sandbox_dir_bwrap"`, `"sandbox_dir_os_user"`, or `"direct_ssh"`.
+    pub mechanism: String,
+    /// OS identity executing the command (e.g. `"uid=501 (daemon OS user)"` or `"container uid=1000:1000 (--cap-drop=ALL)"`).
+    pub run_as: String,
+    /// Concrete controls actively enforced for this job.
+    #[serde(default)]
+    pub enforces: Vec<String>,
+    /// Explicit boundaries NOT isolated by this mode.
+    #[serde(default)]
+    pub does_not_isolate: Vec<String>,
+}
+
+/// Exact manifest describing what `sync_workspace` / `sync_commit` / `sync_archive_path` sends.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSyncManifest {
+    /// `"none"`, `"git_patch"`, `"archive"`, `"git_commit"`, or `"archive_file"`.
+    pub mode: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    #[serde(default)]
+    pub includes_git_dir: bool,
+    #[serde(default)]
+    pub includes_untracked: bool,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub payload_bytes: u64,
+    /// Relative paths included in the sync payload (capped at 200 entries; check `files_truncated`).
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub files_truncated: bool,
+}
+
 /// Per-host compute governance policy, resource caps, availability mode, and kill switch state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeHostPolicy {
@@ -256,8 +347,27 @@ pub struct ComputeCapabilities {
     pub gpu_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_vram_mb: Option<u64>,
+    /// True ONLY when a container engine (`docker` or `podman`) is actually reachable/running.
     #[serde(default)]
     pub docker_available: bool,
+    /// True when the `docker` or `podman` CLI binary is installed on PATH (even if the engine is stopped).
+    #[serde(default)]
+    pub container_cli_installed: bool,
+    /// Explicit alias of `docker_available`: true when `docker info` / `podman info` succeeded.
+    #[serde(default)]
+    pub container_engine_running: bool,
+    /// Active reachable container runtime (`"docker"` or `"podman"`), if running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_runtime: Option<String>,
+    /// Diagnostic note when a container CLI is installed without a running engine (e.g. colima/Docker Desktop stopped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_engine_note: Option<String>,
+    /// True when Linux `bwrap` (bubblewrap) is installed and permitted by host user namespaces.
+    #[serde(default)]
+    pub bwrap_available: bool,
+    /// True when macOS `/usr/bin/sandbox-exec` (Seatbelt) is available to harden `sandbox_dir`.
+    #[serde(default)]
+    pub seatbelt_available: bool,
     #[serde(default)]
     pub proxmox_available: bool,
     #[serde(default)]
@@ -309,6 +419,9 @@ pub struct ComputeCatalogEntry {
     pub active_transport: Option<String>,
     #[serde(default)]
     pub supported_isolations: Vec<ComputeIsolationMode>,
+    /// Explicit summary of what `sandbox_dir` (or container) actually isolates on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_posture: Option<ComputeIsolationDetails>,
     pub allow_isolated_builds: bool,
     pub allow_direct_ssh: bool,
     pub active_jobs: u32,
@@ -416,8 +529,16 @@ pub struct ComputeJobRecord {
     pub effective_memory_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_disk_mb: Option<u64>,
+    #[serde(default)]
+    pub priority: ComputeJobPriority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_volume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_enforcement: Option<ComputeLimitsEnforcement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_details: Option<ComputeIsolationDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_manifest: Option<WorkspaceSyncManifest>,
 }
 
 /// Cryptographically signed, time-bounded approval proof attached by the coordinating daemon
@@ -444,6 +565,9 @@ pub struct ComputeDelegatedGrant {
     pub access_tier: ComputeAccessTier,
     /// Exact capability granted (e.g. `compute.exec.isolated.host-workstation-01a27b77`).
     pub capability: String,
+    /// Optional explicitly approved isolation override (e.g. `SandboxDir` when operator approved host-level setup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_isolation: Option<ComputeIsolationMode>,
     /// UTC timestamp when this proof was issued (checked against local kill switch watermark).
     pub issued_at: DateTime<Utc>,
     /// Mandatory UTC expiry timestamp (never permanent over the wire).
@@ -492,9 +616,24 @@ pub struct ComputeExecRequest {
     /// Optional per-job scratch/cache disk limit in MiB (default = 10240 MiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_disk_mb: Option<u64>,
+    /// Scheduling priority (`low`, `normal`, `high`; default `normal`).
+    #[serde(default)]
+    pub priority: ComputeJobPriority,
     /// Optional named persistent cache volume mounted at `/cache` (and `$METRODECK_CACHE_DIR`) to preserve build outputs/caches between jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_volume: Option<String>,
+    /// When true, compute and return the `WorkspaceSyncManifest` without executing the command.
+    #[serde(default)]
+    pub sync_dry_run: bool,
+    /// Optional git commit/ref to export cleanly via `git archive <commit>` (excludes untracked files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_commit: Option<String>,
+    /// Optional path to a caller-provided `.tar.gz`/`.tgz`/`.tar` archive inside the workspace to ship directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_archive_path: Option<String>,
+    /// Internal wire payload: base64-encoded gzipped tar archive forwarded to `/infra/v1/compute/exec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_archive_b64: Option<String>,
     /// Optional signed delegated approval proof attached by the coordinating daemon for remote `/infra/v1/compute/exec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_grant: Option<ComputeDelegatedGrant>,
