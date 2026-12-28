@@ -1424,6 +1424,59 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
+      - name: Verify all platform release artifacts are complete before publishing
+        if: needs.changes.outputs.is_release == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # GitHub Actions matrix jobs with `fail-fast: false` can still allow `publish-release` to
+          # run when one platform leg (e.g. macOS runner acquisition timeout) was cancelled while
+          # sibling legs succeeded. Hard-gate on every required platform binary BEFORE cutting tags
+          # or publishing releases so clients never see a partial release missing their architecture.
+          missing=()
+          require_file() {
+            local label="$1"
+            local glob_pat="$2"
+            if ! compgen -G "${glob_pat}" >/dev/null; then
+              missing+=("${label} (${glob_pat})")
+            fi
+          }
+
+          # Core daemon & CLI binaries (all 4 platforms)
+          require_file "core linux-x86_64 daemon"   "artifacts-raw/core-linux-x86_64/metrodeck-daemon-linux-x86_64"
+          require_file "core linux-aarch64 daemon"  "artifacts-raw/core-linux-aarch64/metrodeck-daemon-linux-aarch64"
+          require_file "core darwin-aarch64 daemon" "artifacts-raw/core-darwin-aarch64/metrodeck-daemon-darwin-aarch64"
+          require_file "core windows-x86_64 daemon" "artifacts-raw/core-windows-x86_64/metrodeck-daemon-windows-x86_64.exe"
+          require_file "core linux-x86_64 cli"      "artifacts-raw/core-linux-x86_64/metrodeck-linux-x86_64"
+          require_file "core linux-aarch64 cli"     "artifacts-raw/core-linux-aarch64/metrodeck-linux-aarch64"
+          require_file "core darwin-aarch64 cli"    "artifacts-raw/core-darwin-aarch64/metrodeck-darwin-aarch64"
+          require_file "core windows-x86_64 cli"    "artifacts-raw/core-windows-x86_64/metrodeck-windows-x86_64.exe"
+
+          # Desktop, Android, and Web UI bundles
+          require_file "ui web bundle"              "artifacts-raw/ui-web/metrodeck-ui-web.tar.gz"
+          require_file "ui desktop linux-x86_64"    "artifacts-raw/ui-desktop-linux-x86_64/*.AppImage"
+          require_file "ui desktop darwin-aarch64"  "artifacts-raw/ui-desktop-darwin-aarch64/*.dmg"
+          require_file "ui desktop windows-x86_64"  "artifacts-raw/ui-desktop-windows-x86_64/*-setup.exe"
+          require_file "ui android arm64 apk"       "artifacts-raw/ui-android/*.apk"
+
+          # Companion tools bundles (all 4 platforms)
+          require_file "tools linux-x86_64"         "artifacts-raw/tools-linux-x86_64/metrodeck-tools-linux-x86_64.tar.gz"
+          require_file "tools linux-aarch64"        "artifacts-raw/tools-linux-aarch64/metrodeck-tools-linux-aarch64.tar.gz"
+          require_file "tools darwin-aarch64"       "artifacts-raw/tools-darwin-aarch64/metrodeck-tools-darwin-aarch64.tar.gz"
+          require_file "tools windows-x86_64"       "artifacts-raw/tools-windows-x86_64/metrodeck-tools-windows-x86_64.zip"
+
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::Refusing to publish incomplete release ${TAG} — missing ${#missing[@]} required platform artifact(s):"
+            for item in "${missing[@]}"; do
+              echo "  - ${item}"
+            done
+            echo "Re-run the failed/cancelled platform build jobs (gh run rerun ${GITHUB_RUN_ID} --failed) so all platforms publish together."
+            exit 1
+          fi
+          echo "All required platform release artifacts verified for ${TAG} (Linux x86_64/arm64, macOS arm64, Windows x64, Android arm64, Web, Tools)."
+
       - name: Cut & push release tag (if releasing from main)
         if: "!startsWith(github.ref, 'refs/tags/v')"
         shell: bash
