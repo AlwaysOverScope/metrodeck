@@ -189,7 +189,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "sync_archive_path": {
                         "type": "string",
-                        "description": "Optional path to a caller-provided .tar.gz/.tgz/.tar archive inside the workspace or uploads directory to ship directly."
+                        "description": "Optional path to a caller-provided .tar.gz/.tgz/.tar archive OR a single regular file inside the workspace or uploads directory to ship directly to /workspace."
                     },
                     "priority": {
                         "type": "string",
@@ -214,7 +214,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "max_memory_mb": {
                         "type": "integer",
-                        "description": "Optional per-job memory limit in MiB (128..=1048576, clamped to host policy max_memory_mb if configured). Default when omitted: host policy max_memory_mb or 4096 MiB."
+                        "description": "Optional per-job memory limit in MiB (128..=1048576, clamped to host policy max_memory_mb if configured). Default when omitted: host policy max_memory_mb or 16384 MiB (16 GiB)."
                     },
                     "max_disk_mb": {
                         "type": "integer",
@@ -296,7 +296,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "memory_gb": {
                         "type": "integer",
-                        "description": "Optional memory allocation in GiB for the container VM (1..=256, default 8)."
+                        "description": "Optional memory allocation in GiB for the container VM (1..=256, default 16)."
                     },
                     "disk_gb": {
                         "type": "integer",
@@ -1632,7 +1632,9 @@ fn initialize_result(pipeline_mode: Option<&str>) -> Value {
     json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": {
-            "tools": {}
+            "tools": {
+                "listChanged": true
+            }
         },
         "serverInfo": {
             "name": "metrodeck",
@@ -5426,8 +5428,46 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
         endpoint.push_str(&query_parts.join("&"));
     }
 
+    let health_url = format!("{}/health", daemon_url.trim_end_matches('/'));
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
+    let stdout = std::sync::Arc::new(std::sync::Mutex::new(io::stdout()));
+
+    // Watch the live daemon's version/git_sha so when the daemon upgrades while a long-lived
+    // CLI session is open, we emit `notifications/tools/list_changed` and let the MCP client
+    // refresh its tool definitions automatically without restarting the session.
+    let watcher_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| client.clone());
+    let watcher_stdout = stdout.clone();
+    let watcher_handle = tokio::spawn(async move {
+        let mut last_sig: Option<String> = None;
+        loop {
+            if let Ok(resp) = watcher_client.get(&health_url).send().await {
+                if let Ok(body) = resp.json::<Value>().await {
+                    let ver = body.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                    let sha = body.get("git_sha").and_then(|v| v.as_str()).unwrap_or("");
+                    if !ver.is_empty() || !sha.is_empty() {
+                        let sig = format!("{ver}@{sha}");
+                        if let Some(ref prev) = last_sig {
+                            if prev != &sig {
+                                let notif = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/tools/list_changed"
+                                });
+                                if let Ok(mut out) = watcher_stdout.lock() {
+                                    let _ = writeln!(out, "{}", notif);
+                                    let _ = out.flush();
+                                }
+                            }
+                        }
+                        last_sig = Some(sig);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
 
     for line_res in stdin.lock().lines() {
         let line = match line_res {
@@ -5446,8 +5486,10 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("parse error: {e}") }
                 });
-                let _ = writeln!(stdout, "{}", err_resp);
-                let _ = stdout.flush();
+                if let Ok(mut out) = stdout.lock() {
+                    let _ = writeln!(out, "{}", err_resp);
+                    let _ = out.flush();
+                }
                 continue;
             }
         };
@@ -5460,7 +5502,9 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
             continue;
         }
 
-        // Fast-path initialize / ping / tools/list locally so MCP handshake works instantaneously
+        // Fast-path initialize / ping locally; forward `tools/list` to the live daemon (with a
+        // short fallback to compiled-in definitions if unreachable) so long-lived sessions pick
+        // up newly deployed daemon tools as soon as the daemon upgrades!
         let resp: Value = match method {
             "initialize" => {
                 let env_mode = detect_env_pipeline_mode();
@@ -5475,11 +5519,30 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
                 "id": msg["id"],
                 "result": {}
             }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "result": { "tools": mcp_tool_definitions() }
-            }),
+            "tools/list" => {
+                let mut req_builder = client
+                    .post(&endpoint)
+                    .timeout(std::time::Duration::from_secs(2))
+                    .json(&msg);
+                if let Some(ref tok) = mcp_token {
+                    req_builder = req_builder.header(MCP_SESSION_TOKEN_HEADER, tok.as_str());
+                }
+                let live_resp = match req_builder.send().await {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .filter(|v| v.get("result").and_then(|r| r.get("tools")).is_some()),
+                    _ => None,
+                };
+                live_resp.unwrap_or_else(|| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": { "tools": mcp_tool_definitions() }
+                    })
+                })
+            }
             _ => {
                 let mut req_builder = client.post(&endpoint).json(&msg);
                 if let Some(ref tok) = mcp_token {
@@ -5506,12 +5569,16 @@ pub async fn run_stdio_mcp_server() -> anyhow::Result<()> {
             }
         };
 
-        if writeln!(stdout, "{}", resp).is_err() {
+        let write_ok = stdout
+            .lock()
+            .map(|mut out| writeln!(out, "{}", resp).is_ok() && out.flush().is_ok())
+            .unwrap_or(false);
+        if !write_ok {
             break;
         }
-        let _ = stdout.flush();
     }
 
+    watcher_handle.abort();
     Ok(())
 }
 
