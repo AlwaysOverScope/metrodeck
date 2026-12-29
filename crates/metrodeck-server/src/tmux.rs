@@ -9877,6 +9877,7 @@ Do you want to proceed?
             hosts: vec![],
             auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
             configured_auth_mode: metrodeck_protocol::InfraAuthMode::Disabled,
+            oidc_issuer: None,
         };
         crate::peer_federation::record_remote_session_route(&agent_id, &peer);
 
