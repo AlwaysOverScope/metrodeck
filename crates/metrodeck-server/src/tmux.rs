@@ -2480,6 +2480,39 @@ mod tests {
             detect_interactive_prompt_in_pane(truncated_bg_drawer).is_none(),
             "truncated expanded bg-tasks drawer with prose above ❯ must NOT trigger permission prompt"
         );
+
+        // Regression: AGY actively streaming assistant prose mentioning `(1. Yes, 2. Always allow,
+        // [y/n], bypass-mode dialog)` (even mid-redraw with torn characters or without a footer)
+        // must NEVER trigger a false-positive permission prompt!
+        let agy_streaming_prose_with_prompt_terms = concat!(
+            "Code's expanded ↓ to manage background-tasks drawer (● main + ◯ general-purpose ... + ↓ 15 more) never pushes ❯ and\n",
+            "the footer out of the guard window.\n",
+            "• Filtered ◯ (U+25EF), ● main, ↓ to manage, /t           asubagents, and Waiting for N background agents to finish\n",
+            "in is_tui_chrome_noise.\n",
+            "• Tightened has_approval_option so numbered assistant prose mentioning \"approve\" mid-sentence (2. Tell me it's\n",
+            "running... and you approve it in MetroDeck.) no longer triggers a fake permission dialog, while real approval menus\n",
+            "(1. Yes, 2. Always allow, [y/n], bypas                   s-modto match cleanly.e\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "esc to cancel                                              auto · Gemini Neon · high\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(agy_streaming_prose_with_prompt_terms).is_none(),
+            "streaming AGY prose mentioning (1. Yes, [y/n]) above bare > + esc to cancel must NOT trigger permission prompt"
+        );
+
+        // Even with NO footer/prompt lines captured (mid-frame scroll tear), parenthetical prose
+        // `(1. Yes, 2. Always allow, [y/n], ...)` must NOT trigger a fake permission prompt.
+        let truncated_streaming_prose = concat!(
+            "• Tightened has_approval_option so numbered assistant prose mentioning \"approve\" mid-sentence (2. Tell me it's\n",
+            "running... and you approve it in MetroDeck.) no longer triggers a fake permission dialog, while real approval menus\n",
+            "(1. Yes, 2. Always allow, [y/n], bypas                   s-modto match cleanly.e\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(truncated_streaming_prose).is_none(),
+            "mid-sentence `(1. Yes, 2. Always allow, [y/n], ...)` prose must NOT trigger permission prompt"
+        );
     }
 
     #[test]
@@ -5140,6 +5173,23 @@ pub async fn relaunch_tmux_session_for_updated_spec(state: &AppState, agent_id: 
     ensure_tmux_session(state, agent_id).await.is_ok()
 }
 
+/// Return `true` only when a line actually *ends* with an interactive `[y/n]` / `(y/n)` /
+/// `[y/n/a]` / `[y/n/q]` confirmation prompt (allowing optional trailing `:`, `?`, whitespace,
+/// or box border characters) so assistant prose mentioning `[y/n]` mid-sentence like
+/// `(1. Yes, 2. Always allow, [y/n], bypass-mode dialog)` never triggers a false prompt.
+pub(crate) fn line_ends_with_yn_prompt(line: &str) -> bool {
+    let stripped = line
+        .trim()
+        .trim_end_matches(['│', '┃', '╮', '╯', '┤', ' ', '\t', '\u{00a0}', ':', '?'])
+        .to_ascii_lowercase();
+    stripped.ends_with("[y/n]")
+        || stripped.ends_with("(y/n)")
+        || stripped.ends_with("[y/n/a]")
+        || stripped.ends_with("(y/n/a)")
+        || stripped.ends_with("[y/n/q]")
+        || stripped.ends_with("(y/n/q)")
+}
+
 /// Detect live interactive approval / permission / choice dialogs in a captured tmux pane
 /// across Claude Code, AGY, and Codex CLIs, extracting prompt text, numbered options, and
 /// optional tool name.
@@ -5154,12 +5204,12 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
     }
 
     // Guard: if the bottom of the pane is clearly sitting at a normal CLI input box
-    // (bare `❯`/`>`/`›`/`»` prompt or `❯ Press up to edit queued messages` + normal bottom status
-    // bar, with no `[y/n]` below the prompt), there is NO active interactive permission prompt —
-    // scrolled-up prose mentioning words like "approve/deny" or numbered steps must never
-    // false-positive. Scan up to 24 non-empty lines so Claude Code's expanded `↓ to manage`
-    // background-tasks drawer (`● main` + `◯ general-purpose ...` + `↓ 15 more`) never pushes
-    // `❯` and the footer bar out of the guard window.
+    // (bare `❯`/`>`/`›`/`»` prompt or `❯ Press up to edit queued messages` + normal idle/working
+    // status bar or background-tasks drawer below it, with no end-of-line `[y/n]` below the
+    // prompt), there is NO active interactive permission prompt — real CLI permission dialogs
+    // replace the bare input box with a numbered choice selector (`❯ 1. Yes` / `> 1. Yes, ...`),
+    // so prose streaming or resting above the bare prompt (even prose mentioning `1. Yes`,
+    // `[y/n]`, `allow once`, or `approve`) must NEVER false-positive.
     let bottom_24_raw: Vec<&str> = non_empty[non_empty.len().saturating_sub(24)..]
         .iter()
         .copied()
@@ -5191,20 +5241,21 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || lower.contains("/tasks to see subagents")
             || lower.contains("type your message")
             || lower.contains("ask anything")
-    };
-    let is_inline_yn_line = |l: &str| -> bool {
-        let lower = l.to_ascii_lowercase();
-        lower.contains("[y/n]") || lower.contains("(y/n)") || lower.contains("[y/n/a]")
+            || lower.contains("esc to interrupt")
+            || lower.contains("ctrl+t hide steps")
+            || lower.contains("ctrl+t show steps")
+            || (lower.trim_start().starts_with("esc to cancel")
+                && (lower.contains("subagent(s)") || lower.contains(" · ")))
     };
     let bottom_raw: Vec<&str> = non_empty[non_empty.len().saturating_sub(6)..]
         .iter()
         .copied()
         .filter(|l| !is_tui_rule_line(l.trim()))
         .collect();
-    let bottom_has_inline_yn = bottom_raw.iter().any(|l| is_inline_yn_line(l));
+    let bottom_has_inline_yn = bottom_raw.iter().any(|l| line_ends_with_yn_prompt(l));
     if let Some(prompt_pos) = bottom_24_raw.iter().rposition(|l| is_cli_input_prompt_line(l)) {
         let below_prompt = &bottom_24_raw[prompt_pos..];
-        let has_idle_footer_below = below_prompt.iter().any(|l| is_normal_footer_chrome(l));
+        let has_cli_footer_below = below_prompt.iter().any(|l| is_normal_footer_chrome(l));
         let has_bg_drawer_below = below_prompt.iter().any(|l| {
             let t = l.trim();
             t.starts_with('\u{25ef}')
@@ -5213,8 +5264,8 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
                 || t.starts_with("● Agent(")
                 || t.starts_with("• Agent(")
         });
-        let yn_below_prompt = below_prompt.iter().any(|l| is_inline_yn_line(l));
-        if (has_idle_footer_below || has_bg_drawer_below) && !yn_below_prompt {
+        let yn_below_prompt = below_prompt.iter().any(|l| line_ends_with_yn_prompt(l));
+        if (has_cli_footer_below || has_bg_drawer_below) && !yn_below_prompt {
             return None;
         }
     }
@@ -5250,35 +5301,25 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || (lower.starts_with("esc to cancel")
                 && (lower.contains("subagent(s)") || lower.contains(" · ")))
     });
-    let has_bare_prompt_in_bottom_12 = bottom_12.iter().any(|l| {
-        let t = l
-            .trim()
-            .trim_matches('\u{00a0}')
-            .trim_start_matches(['│', '┃', ' '])
-            .trim_end_matches(['│', '┃', ' '])
-            .trim()
-            .trim_matches('\u{00a0}');
-        matches!(t, "❯" | ">" | "›" | "»")
-    });
-    let bottom_12_has_explicit_dialog = bottom_12.iter().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.contains("allow calling this tool")
-            || lower.contains("allow tool call")
-            || lower.contains("allow this tool")
-            || lower.contains("do you want to proceed")
-            || lower.contains("yes, allow")
-            || lower.contains("allow once")
-            || lower.contains("allow for this session")
-            || lower.contains("don't ask again")
-            || lower.contains("don\u{2019}t ask again")
-            || lower.contains("bypass permissions")
-            || lower.contains("yes, i accept")
-            || lower.contains("[y/n]")
-            || lower.contains("(y/n)")
-            || lower.contains("[y/n/a]")
-    });
-    if has_agy_working_chrome && has_bare_prompt_in_bottom_12 && !bottom_12_has_explicit_dialog {
-        return None;
+    if let Some(bare_pos) = bottom_12.iter().rposition(|l| is_cli_input_prompt_line(l)) {
+        let below_bare = &bottom_12[bare_pos..];
+        let below_has_explicit_dialog = below_bare.iter().any(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.contains("allow calling this tool")
+                || lower.contains("allow tool call")
+                || lower.contains("allow this tool")
+                || lower.contains("do you want to proceed")
+                || lower.contains("yes, allow")
+                || lower.contains("allow once")
+                || lower.contains("allow for this session")
+                || lower.contains("don't ask again")
+                || lower.contains("don\u{2019}t ask again")
+                || lower.contains("yes, i accept")
+                || line_ends_with_yn_prompt(l)
+        });
+        if has_agy_working_chrome && !below_has_explicit_dialog {
+            return None;
+        }
     }
 
     let tail_start = non_empty.len().saturating_sub(14);
@@ -5372,9 +5413,11 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || joined_lower.contains("bypass permissions mode")))
         || joined_lower.contains("yes, i accept");
 
-    let has_yn = joined_lower.contains("[y/n]")
-        || joined_lower.contains("(y/n)")
-        || joined_lower.contains("[y/n/a]");
+    let has_yn = clean_lines
+        .iter()
+        .rev()
+        .take(3)
+        .any(|l| line_ends_with_yn_prompt(l));
 
     // Extract numbered options like `❯ 1. Yes`, `2. Yes, and don't ask again`, `3. No`
     let mut options: Vec<String> = Vec::new();
@@ -5413,7 +5456,15 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || starts_with_word(&body, "accept")
     });
 
-    let has_explicit_trigger = joined_lower.contains("do you want to proceed")
+    let has_option_1_yes = options.iter().any(|opt| {
+        opt.strip_prefix("1.")
+            .or_else(|| opt.strip_prefix("1)"))
+            .is_some_and(|rest| {
+                starts_with_word(&rest.trim_start().to_ascii_lowercase(), "yes")
+            })
+    });
+
+    let has_menu_trigger_phrase = joined_lower.contains("do you want to proceed")
         || joined_lower.contains("allow calling this tool")
         || joined_lower.contains("allow tool call")
         || joined_lower.contains("allow this tool")
@@ -5421,8 +5472,10 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         || joined_lower.contains("don't ask again")
         || joined_lower.contains("don\u{2019}t ask again")
         || joined_lower.contains("allow once")
-        || joined_lower.contains("allow for this session")
-        || joined_lower.contains("1. yes")
+        || joined_lower.contains("allow for this session");
+
+    let has_explicit_trigger = (!options.is_empty() && has_menu_trigger_phrase)
+        || has_option_1_yes
         || has_yn
         || is_bypass_dialog
         || (joined_lower.contains("approve")
