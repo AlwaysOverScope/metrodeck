@@ -352,6 +352,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   let inflightOidcRefresh: Promise<string | null> | null = null;
+  const verifiedOriginInstanceIds = new Map<string, string>();
   const enrolledDeviceOrigins = new Set<string>();
 
   async function maybeEnrollDeviceSession(
@@ -392,12 +393,14 @@ export const useAppStore = defineStore('app', () => {
         ? 'Android Device'
         : 'MetroDeck Client';
     enrolledDeviceOrigins.add(origin);
+    const activeHealthInstanceId = verifiedOriginInstanceIds.get(origin);
     const rec = await enrollDeviceSession(
       base,
       oidcToken,
       settings.clientId,
       deviceName,
-      siblings
+      siblings,
+      activeHealthInstanceId
     ).catch(() => null);
     if (rec && rec.accessToken) {
       if (settings.serverUrl.trim().replace(/\/+$/, '').toLowerCase().startsWith(origin)) {
@@ -1003,11 +1006,16 @@ export const useAppStore = defineStore('app', () => {
 
   function loadDeviceSessionWithSiblings(
     targetUrl?: string | null,
-    extraUrls?: readonly string[]
+    extraUrls?: readonly string[],
+    expectedInstanceId?: string | null
   ): DeviceSessionRecord | null {
     const target = (targetUrl ?? settings.serverUrl).trim();
     if (!target) return null;
-    return loadDeviceSession(target, siblingDeviceSessionUrls(target, extraUrls));
+    return loadDeviceSession(
+      target,
+      siblingDeviceSessionUrls(target, extraUrls),
+      expectedInstanceId !== undefined ? { expectedInstanceId } : undefined
+    );
   }
 
   function revokeCurrentDeviceSession(): Promise<void> {
@@ -1588,13 +1596,22 @@ export const useAppStore = defineStore('app', () => {
       );
       if (race?.reachable && race.isDaemon && race.url !== settings.serverUrl) {
         const prevServerUrl = settings.serverUrl;
-        const siblingUrls = [
-          prevServerUrl,
+        const raceInstanceId =
+          typeof race.info?.instance_id === 'string' && race.info.instance_id.trim()
+            ? race.info.instance_id.trim()
+            : null;
+        const profileUrls = [
           profile.url,
           ...(profile.endpoints ?? []).map((e) => e.url),
         ];
+        // Only include prevServerUrl in sibling lookup when it belongs to this same profile!
+        const prevMatchesProfile = selectMatchingSavedProfiles([profile], prevServerUrl).length > 0;
+        const siblingUrls = prevMatchesProfile ? [prevServerUrl, ...profileUrls] : profileUrls;
+        const targetDev = loadDeviceSessionWithSiblings(race.url, siblingUrls, raceInstanceId);
+        if (!targetDev && !prevMatchesProfile && settings.authToken?.startsWith('mdk_ds_')) {
+          settings.clearAuthToken();
+        }
         settings.setServerUrl(race.url);
-        const targetDev = loadDeviceSessionWithSiblings(race.url, siblingUrls);
         if (targetDev && targetDev.accessExpiresAt > Date.now() + 30_000) {
           settings.authToken = targetDev.accessToken;
         } else if (profile.token && !settings.authToken) {
@@ -3885,6 +3902,14 @@ export const useAppStore = defineStore('app', () => {
     const start = performance.now();
     try {
       const h = await client.health();
+      const healthInstanceId =
+        typeof (h as { instance_id?: unknown }).instance_id === 'string'
+          ? ((h as { instance_id?: string }).instance_id ?? '').trim()
+          : '';
+      if (healthInstanceId) {
+        const originKey = normalizeOriginKey(targetUrl);
+        if (originKey) verifiedOriginInstanceIds.set(originKey, healthInstanceId);
+      }
       const activeTarget = settings.serverUrl.replace(/\/+$/, '');
       if (targetUrl === activeTarget) {
         if (typeof h.client_only === 'boolean') {
@@ -8687,15 +8712,29 @@ export const useAppStore = defineStore('app', () => {
       if (winner) {
         const { race, infra } = winner;
         const prevServerUrl = settings.serverUrl;
-        const siblingUrls = [
-          prevServerUrl,
+        const raceInstanceId =
+          typeof race.info?.instance_id === 'string' && race.info.instance_id.trim()
+            ? race.info.instance_id.trim()
+            : null;
+        const infraUrls = [
           infra.endpoint,
           ...(infra.endpoints ?? []).map((e) => e.url),
+          ...(infra.metadata?.daemon_endpoint ? [infra.metadata.daemon_endpoint] : []),
+          ...(infra.metadata?.daemon_endpoints
+            ? infra.metadata.daemon_endpoints.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean)
+            : []),
         ];
+        // Never unconditionally seed siblingUrls with an unverified prevServerUrl of a different
+        // origin — only include prevServerUrl when it matches this exact infra!
+        const prevMatchesInfra = infraMatchesServerUrl(infra, prevServerUrl);
+        const siblingUrls = prevMatchesInfra ? [prevServerUrl, ...infraUrls] : infraUrls;
+        const activeDev = loadDeviceSessionWithSiblings(race.url, siblingUrls, raceInstanceId);
+        if (!activeDev && !prevMatchesInfra && settings.authToken?.startsWith('mdk_ds_')) {
+          settings.clearAuthToken();
+        }
         settings.setServerUrl(race.url);
         // Never clobber an active 30-day rotating device session token (`mdk_ds_`) with a
         // shorter-lived or expired Google JWT during failover / attach!
-        const activeDev = loadDeviceSessionWithSiblings(race.url, siblingUrls);
         if (activeDev && activeDev.accessExpiresAt > Date.now() + 30_000) {
           settings.authToken = activeDev.accessToken;
         } else if (bearerToken && !settings.authToken?.startsWith('mdk_ds_')) {

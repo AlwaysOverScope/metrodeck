@@ -142,7 +142,9 @@ export function mergeSyncedManagedInfrasList(opts: {
 
   const isTombstoned = (inf: ManagedInfraSpec): boolean => {
     if (selfId && inf.id === selfId) return false;
-    const delAt = tombstones[inf.id];
+    const delAt = Object.prototype.hasOwnProperty.call(tombstones, inf.id)
+      ? tombstones[inf.id]
+      : undefined;
     if (!delAt) return false;
     return !inf.updated_at || delAt >= inf.updated_at;
   };
@@ -398,7 +400,10 @@ export function dedupeManagedInfrasWithAliases(
   const groups: Array<{ hostSet: Set<string>; items: ManagedInfraSpec[] }> = [];
 
   for (const inf of infras) {
-    const liveUrl = liveEndpoints?.[inf.id]?.url;
+    const liveUrl =
+      liveEndpoints && Object.prototype.hasOwnProperty.call(liveEndpoints, inf.id)
+        ? liveEndpoints[inf.id]?.url
+        : undefined;
     const hosts = extractMachineComparableHosts(inf, liveUrl ? [liveUrl] : undefined);
     if (hosts.length === 0) {
       groups.push({ hostSet: new Set(), items: [inf] });

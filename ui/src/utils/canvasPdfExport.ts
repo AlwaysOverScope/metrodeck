@@ -811,7 +811,12 @@ export function buildBoardPdfBytes(
   const metaW = estimateTextWidth(metaText, 9.5);
   drawPdfText(ops, metaText, Math.max(20, pageW - 20 - metaW), pageH - 24, 'F1', 9.5, palette.textMuted);
 
-  const colorFor = (c?: ExportBoardColor) => palette.colors[c ?? 'slate'] ?? palette.colors.slate;
+  const colorFor = (c?: ExportBoardColor) => {
+    const key = c ?? 'slate';
+    return Object.prototype.hasOwnProperty.call(palette.colors, key)
+      ? palette.colors[key]
+      : palette.colors.slate;
+  };
 
   // 3. Empty board notice
   if (bounds.isEmpty) {
@@ -1054,7 +1059,10 @@ export function buildBoardPdfBytes(
       const headerFs = Math.max(8, 10 * scale);
       drawPdfText(ops, headerLabel, tx(node.x + 10), ty(node.y + 16), 'F2', headerFs, palette.textMuted);
 
-      const embedded = opts.mermaidImages?.[node.id];
+      const embedded =
+        opts.mermaidImages && Object.prototype.hasOwnProperty.call(opts.mermaidImages, node.id)
+          ? opts.mermaidImages[node.id]
+          : undefined;
       if (embedded && embedded.bytes.length > 0 && embedded.width > 0 && embedded.height > 0) {
         const imgName = `Im${xObjects.length}`;
         xObjects.push({ name: imgName, img: embedded });
@@ -1795,7 +1803,12 @@ export function buildBoardSvgMarkup(
   const fontMono = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
   const els: string[] = [];
-  const colorFor = (c?: ExportBoardColor) => palette.colors[c ?? 'slate'] ?? palette.colors.slate;
+  const colorFor = (c?: ExportBoardColor) => {
+    const key = c ?? 'slate';
+    return Object.prototype.hasOwnProperty.call(palette.colors, key)
+      ? palette.colors[key]
+      : palette.colors.slate;
+  };
 
   // 1. Page background
   els.push(`<rect x="0" y="0" width="${pageW}" height="${pageH}" fill="${rgbCss(palette.pageBg)}" />`);
@@ -2017,7 +2030,10 @@ export function buildBoardSvgMarkup(
         `<text x="${fmt(tx(node.x + 10))}" y="${fmt(ty(node.y + 16))}" font-family="${fontSans}" font-size="${fmt(headerFs)}" font-weight="700" fill="${rgbCss(palette.textMuted)}">${escapeXml(`Mermaid · ${kindLabel}`)}</text>`
       );
 
-      const dataUrl = opts.mermaidDataUrls?.[node.id];
+      const dataUrl =
+        opts.mermaidDataUrls && Object.prototype.hasOwnProperty.call(opts.mermaidDataUrls, node.id)
+          ? opts.mermaidDataUrls[node.id]
+          : undefined;
       if (dataUrl) {
         const innerPad = 10;
         const innerTop = 24;

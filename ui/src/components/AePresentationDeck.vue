@@ -7,6 +7,8 @@ import {
   makeSlideId,
   parsePresentationDeck,
   PRESENTATION_THEME_LIST,
+  sanitizeSlideBackground,
+  sanitizeSlideColor,
   serializePresentationDeck,
   SLIDE_LAYOUT_OPTIONS,
   stripHtmlToPlainText,
@@ -109,10 +111,10 @@ const slideCanvasStyle = computed(() => {
     '--deck-border': t.border,
     '--deck-text': t.text,
     '--deck-muted': t.muted,
-    '--deck-accent': s.accent?.trim() || t.accent,
+    '--deck-accent': sanitizeSlideColor(s.accent) ?? t.accent,
     '--deck-accent-soft': t.accentSoft,
     '--deck-code-bg': t.codeBg,
-    background: s.background?.trim() || t.bgGradient,
+    background: sanitizeSlideBackground(s.background) ?? t.bgGradient,
     color: t.text,
   };
 });
@@ -694,12 +696,12 @@ defineExpose({
             <div
               class="deck-thumb-card"
               :style="{
-                background: slide.background || activeTheme.bgGradient,
+                background: sanitizeSlideBackground(slide.background) ?? activeTheme.bgGradient,
                 color: activeTheme.text,
                 borderColor: idx === activeSlideIdx ? activeTheme.accent : activeTheme.border,
               }"
             >
-              <div class="deck-thumb-bar" :style="{ background: slide.accent || activeTheme.accent }" />
+              <div class="deck-thumb-bar" :style="{ background: sanitizeSlideColor(slide.accent) ?? activeTheme.accent }" />
               <div class="deck-thumb-title">{{ slide.title || `Slide ${idx + 1}` }}</div>
               <div class="deck-thumb-sub" :style="{ color: activeTheme.muted }">
                 {{ slideThumbnailSummary(slide) }}

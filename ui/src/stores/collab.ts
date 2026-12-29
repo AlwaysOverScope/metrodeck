@@ -36,8 +36,10 @@ import {
 import { transformCursorRange } from '@/utils/collabTextOt';
 import {
   buildAutoCollabCandidates,
+  classifyCollabCandidateKind,
   computeAutoCollabCandidateSignature,
   electAutoCollabHub,
+  isCredentialSafeCollabUrl,
   type AutoCollabElectionResult,
 } from '@/utils/collabAutoPeer';
 import {
@@ -416,14 +418,22 @@ export const useCollabStore = defineStore('collab', () => {
     return ids;
   }
 
+  function isActiveRelayTarget(): boolean {
+    return (
+      settings.collabEndpointMode === 'relay' ||
+      (settings.collabEndpointMode === 'auto' && electedHub.value?.source === 'daemon_relay')
+    );
+  }
+
   function resolveTrustedSelfActor(incomingActor: CollabActor | null): CollabActor | null {
     if (!incomingActor) return null;
-    if (settings.collabEndpointMode !== 'relay') {
+    if (!isActiveRelayTarget()) {
       return incomingActor;
     }
-    // In relay mode, never trust an unverified relay `welcome.actor.user_id` to auto-overwrite
-    // local prompt drafts (`mirror_local`) unless the user explicitly opted in to draft sync AND
-    // the actor identity matches a locally verified account email/sub.
+    // In relay mode (including auto-elected daemon_relay), never trust an unverified relay
+    // `welcome.actor.user_id` to auto-overwrite local prompt drafts (`mirror_local`) unless
+    // the user explicitly opted in to draft sync AND the actor identity matches a locally
+    // verified account email/sub.
     if (!settings.collabDraftSync) {
       return null;
     }
@@ -442,23 +452,47 @@ export const useCollabStore = defineStore('collab', () => {
     if (!hub || !hub.isRemotePeer) {
       return settings.authToken;
     }
+    // Never transmit bearer tokens, device sessions, or OIDC JWTs to a daemon_relay target!
+    if (hub.source === 'daemon_relay') {
+      return '';
+    }
+    const targetSafe =
+      hub.credentialSafe !== undefined
+        ? hub.credentialSafe
+        : isCredentialSafeCollabUrl(hub.targetUrl);
     const targetNorm = hub.targetUrl.trim().replace(/\/+$/, '').toLowerCase();
+
+    // Never automatically transmit OIDC ID tokens, device sessions, or saved HTTPS/mesh tokens
+    // to plaintext LAN http:// peers!
+    if (!targetSafe) {
+      const exactPlaintextSaved = loadSavedInfras().find(
+        (p) =>
+          p.url.trim().replace(/\/+$/, '').toLowerCase() === targetNorm &&
+          p.authMode === 'pairing_token' &&
+          p.token?.trim() &&
+          !looksLikeJwt(p.token)
+      );
+      return exactPlaintextSaved?.token?.trim() ?? '';
+    }
+
     // 1. Prefer an enrolled 30-day rotating device session (`mdk_ds_...`) for this target hub
     const devSess = loadDeviceSession(hub.targetUrl);
     if (devSess?.accessToken?.trim()) {
       return devSess.accessToken.trim();
     }
-    // 2. Saved pairing/bearer token for this target hub (by URL or infraId)
+    // 2. Saved pairing/bearer token for this target hub (by exact URL, or by infraId ONLY
+    //    when the target URL itself is credential-safe — never downgrading an HTTPS/mesh profile
+    //    token onto plaintext http://)
     const saved = loadSavedInfras().find(
       (p) =>
         (p.url.trim().replace(/\/+$/, '').toLowerCase() === targetNorm ||
-          (hub.infraId && p.id === hub.infraId)) &&
+          (hub.infraId && p.id === hub.infraId && isCredentialSafeCollabUrl(hub.targetUrl))) &&
         p.token?.trim()
     );
     if (saved?.token) {
       return saved.token.trim();
     }
-    // 3. Shared Google OIDC ID token for same-account standalone peers & Homelab
+    // 3. Shared Google OIDC ID token for same-account standalone peers & Homelab (credential-safe only)
     const oidcId = app.cloudSession?.idToken?.trim();
     if (oidcId) {
       return oidcId;
@@ -506,17 +540,15 @@ export const useCollabStore = defineStore('collab', () => {
         candidates,
         raceCandidateUrls: async (urls) => {
           const epCands = urls.map((url, idx) => ({
-            kind: (url.includes('.ts.net') || /^https?:\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(url)
-              ? 'tailscale'
-              : url.includes('.netbird.')
-                ? 'netbird'
-                : url.startsWith('https://')
-                  ? 'public'
-                  : 'lan') as 'tailscale' | 'netbird' | 'public' | 'lan',
+            kind: classifyCollabCandidateKind(url),
             url,
             priority: idx + 1,
           }));
-          const race = await raceInfraEndpoints(epCands, undefined, 1500, { fastFailover: true });
+          const hasEncrypted = epCands.some((c) => c.kind !== 'lan');
+          const race = await raceInfraEndpoints(epCands, undefined, 1500, {
+            preferTailscale: hasEncrypted,
+            fastFailover: !hasEncrypted,
+          });
           return race.reachable && race.isDaemon ? race.url : null;
         },
         rankRoutes: async (urls) => {
@@ -561,12 +593,21 @@ export const useCollabStore = defineStore('collab', () => {
     getServerUrl: () => settings.serverUrl,
     getCustomRelayUrl: () => settings.collabRelayUrl,
     getResolvedAutoUrl: () => electedHub.value?.targetUrl ?? null,
+    isResolvedAutoRelay: () => electedHub.value?.source === 'daemon_relay',
     getAuthToken: () => settings.authToken,
     mintWsTicket: async (targetBaseUrl?: string, bearerToken?: string): Promise<CollabWsTicketResult> => {
+      if (isActiveRelayTarget()) {
+        return { status: 'error', error: 'Relay targets do not mint bearer WS tickets' };
+      }
       const cleanTarget = (targetBaseUrl ?? settings.serverUrl).trim().replace(/\/+$/, '');
       const cleanLocal = settings.serverUrl.trim().replace(/\/+$/, '');
       const isRemoteTarget =
         Boolean(cleanTarget) && cleanTarget.toLowerCase() !== cleanLocal.toLowerCase();
+      const isTargetCredentialSafe =
+        !isRemoteTarget ||
+        (electedHub.value?.credentialSafe !== undefined
+          ? electedHub.value.credentialSafe
+          : isCredentialSafeCollabUrl(cleanTarget));
 
       const refreshBearer = async (force: boolean, currentToken: string): Promise<string> => {
         if (!isRemoteTarget) {
@@ -581,6 +622,12 @@ export const useCollabStore = defineStore('collab', () => {
             }
           }
           return currentToken;
+        }
+        if (!isTargetCredentialSafe) {
+          // Never send/refresh OIDC ID tokens or device sessions onto a plaintext LAN http:// peer.
+          return looksLikeJwt(currentToken) || currentToken.startsWith('mdk_ds_')
+            ? ''
+            : currentToken;
         }
         const devSess = loadDeviceSession(cleanTarget);
         if (devSess) {
@@ -702,8 +749,13 @@ export const useCollabStore = defineStore('collab', () => {
             // Retry once after force-refreshing target device session or Google OIDC ID token
             let retryToken = await refreshBearer(true, effectiveToken);
             // If a stale device session or saved pairing token was rejected, fall back to a
-            // fresh Google OIDC ID token from cloudSession before escalating to the daemon broker.
-            if (isRemoteTarget && (!retryToken || retryToken === effectiveToken) && app.cloudSession) {
+            // fresh Google OIDC ID token from cloudSession ONLY when the target route is credential-safe.
+            if (
+              isRemoteTarget &&
+              isTargetCredentialSafe &&
+              (!retryToken || retryToken === effectiveToken) &&
+              app.cloudSession
+            ) {
               const updated = app.cloudSession.refreshToken
                 ? await getFreshCloudSession(true).catch(() => null)
                 : app.cloudSession;
@@ -743,10 +795,16 @@ export const useCollabStore = defineStore('collab', () => {
       }
     },
     onAuthError: () => {
+      if (isActiveRelayTarget()) return;
       // Refresh expired OIDC/device tokens once cleanly — both for remote auto-elected peers AND
       // for the active connected daemon (e.g. Homelab after laptop sleep/token rotation).
       const hub = electedHub.value;
       if (settings.collabEndpointMode === 'auto' && hub?.isRemotePeer) {
+        const targetSafe =
+          hub.credentialSafe !== undefined
+            ? hub.credentialSafe
+            : isCredentialSafeCollabUrl(hub.targetUrl);
+        if (!targetSafe) return;
         const devSess = loadDeviceSession(hub.targetUrl);
         if (devSess) {
           void refreshDeviceSession(hub.targetUrl, settings.clientId, true)
@@ -807,7 +865,9 @@ export const useCollabStore = defineStore('collab', () => {
       if (info?.actor !== undefined) {
         selfActor.value = resolveTrustedSelfActor(info.actor);
       }
-      if (info?.config !== undefined) daemonConfig.value = info.config;
+      // Security (UI-R7-H1): NEVER overwrite local `daemonConfig` (especially `relay_url`) from
+      // untrusted WebSocket `welcome.config` frames; only trust `GET /api/v1/collab/status` from
+      // the authenticated local/primary daemon.
       if (typeof info?.connectedPeers === 'number') {
         connectedPeers.value = info.connectedPeers;
       }
@@ -923,6 +983,9 @@ export const useCollabStore = defineStore('collab', () => {
       window.addEventListener('offline', handleNetworkChange);
     }
     client.start();
+    if (settings.collabEnabled && !isDeviceOffline()) {
+      void refreshDaemonCollabStatus().catch(() => null);
+    }
     if (settings.collabEnabled && settings.collabEndpointMode === 'auto') {
       scheduleAutoHubElection(false, 100);
     }
@@ -1007,7 +1070,7 @@ export const useCollabStore = defineStore('collab', () => {
   );
 
   watch(
-    [() => settings.collabDraftSync, () => app.accountProfile],
+    [() => settings.collabDraftSync, () => app.accountProfile, () => electedHub.value?.source],
     () => {
       selfActor.value = resolveTrustedSelfActor(client.getSelfActor());
     }
@@ -1300,7 +1363,7 @@ export const useCollabStore = defineStore('collab', () => {
    */
   async function refreshActiveHubCollabStatus(): Promise<CollabStatusResponse | null> {
     if (!settings.collabEnabled || isDeviceOffline()) return null;
-    if (settings.collabEndpointMode === 'relay') return null;
+    if (isActiveRelayTarget()) return null;
     const remoteHub =
       settings.collabEndpointMode === 'auto' && electedHub.value?.isRemotePeer
         ? electedHub.value
