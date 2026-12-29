@@ -5350,6 +5350,28 @@ async fn execute_mcp_tool_direct(
                         iid,
                     )
                 });
+            let auto_allowed_isolated = access_tier
+                == metrodeck_protocol::ComputeAccessTier::IsolatedBuild
+                && sandbox_dir_already_ok
+                && infra_id.as_deref().is_some_and(|iid| {
+                    crate::compute::infra_auto_allows_isolated_build(
+                        state,
+                        ctx.agent_id.as_deref(),
+                        pid.as_deref(),
+                        iid,
+                    )
+                });
+            if auto_allowed_isolated {
+                return mcp_tool_ok(json!({
+                    "ok": true,
+                    "already_authorized": true,
+                    "status": "approved",
+                    "access_tier": access_tier,
+                    "infra_id": infra_id,
+                    "auto_allowed_by_host_policy": true,
+                    "note": "This host has 'Ask before isolated builds' disabled in Machine Policy (no Inbox approval needed). Proceed directly with operator_fleet_run.",
+                }));
+            }
             if existing_auth.effect == metrodeck_protocol::PolicyEffect::Allow
                 && sandbox_dir_already_ok
             {
