@@ -3697,13 +3697,10 @@ fn filter_safe_probed_endpoints(
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| match ip {
                 std::net::IpAddr::V4(v4) => {
-                    let [a, b, _, _] = v4.octets();
-                    a == 100 && (64..=127).contains(&b)
+                    crate::net_routes::in_cgnat(v4)
+                        && !crate::net_security::is_metadata_or_special_v4(v4)
                 }
-                std::net::IpAddr::V6(v6) => {
-                    let s = v6.segments();
-                    s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
-                }
+                std::net::IpAddr::V6(v6) => crate::net_routes::in_tailscale_ula_v6(v6),
             });
         let allowed_cross_host_mesh_ip =
             !cfg_is_loopback && cfg_is_private_or_mesh && !cand_is_https && is_literal_mesh_ip;
