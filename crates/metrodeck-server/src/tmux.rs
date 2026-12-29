@@ -2437,6 +2437,49 @@ mod tests {
             detect_interactive_prompt_in_pane(agy_scroll_view).is_none(),
             "AGY scroll view must not trigger interactive permission prompt"
         );
+
+        // Regression: Claude Code session with numbered prose mentioning "approve" above `❯\u{a0}`
+        // AND an expanded `↓ to manage` background-tasks drawer (`● main` + `◯ general-purpose ...`
+        // + `↓ 15 more`) pushing `❯` and the footer > 6 lines above the bottom must NEVER trigger
+        // a false-positive permission prompt!
+        let claude_prose_plus_expanded_bg_drawer = concat!(
+            "  To get it going:\n",
+            "  1. Start Docker Desktop on WORKSTATION.\n",
+            "  2. Tell me it's running. I'll have the access request sent, and you approve it in MetroDeck.\n",
+            "  If you'd rather not do step 1 by hand, MetroDeck has its own setup for this.\n",
+            "✻ Waiting for 17 background agents to finish\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "❯\u{00a0}\n",
+            "──────────────────────────────────────────────────────────────────────────────\n",
+            "  ⏵⏵ bypass permissions on · 60 background tasks · ↓ to manage\n",
+            "  ● main\n",
+            "  ◯ general-purpose  Checking f.out.list for panic traces                  1d 12h 26m · ↓ 364.3k tokens\n",
+            "  ◯ general-purpose  Checking ore-land-30.out progress                     1d 12h 13m · ↓ 240.5k tokens\n",
+            "  ◯ general-purpose  waiting on 1 shell · Crew: run steps in your image · since Monday 8:24 PM\n",
+            "  ◯ general-purpose  Waiting on queued run log                             12h 29m 53s · ↓ 140.5k tokens\n",
+            "  ◯ general-purpose  Waiting for counters test run                         12h 31m 22s · ↓ 225.7k tokens\n",
+            "  ↓ 15 more\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(claude_prose_plus_expanded_bg_drawer).is_none(),
+            "numbered prose containing 'approve' above ❯ + expanded bg-tasks drawer must NOT trigger permission prompt"
+        );
+
+        // Even without the footer visible (e.g. truncated drawer or scrolled snippet), numbered
+        // assistant prose containing "approve" mid-sentence is NOT an approval option menu.
+        let truncated_bg_drawer = concat!(
+            "  To get it going:\n",
+            "  1. Start Docker Desktop.\n",
+            "  2. Tell me it's running and you approve it in MetroDeck.\n",
+            "❯\u{00a0}\n",
+            "  ● main\n",
+            "  ◯ general-purpose  Checking f.out.list for panic traces\n",
+            "  ◯ general-purpose  Checking ore-land-30.out progress\n"
+        );
+        assert!(
+            detect_interactive_prompt_in_pane(truncated_bg_drawer).is_none(),
+            "truncated expanded bg-tasks drawer with prose above ❯ must NOT trigger permission prompt"
+        );
     }
 
     #[test]
@@ -5110,24 +5153,19 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         return None;
     }
 
-    // Guard: if the bottom of the pane is clearly sitting at a normal idle CLI input box
-    // (empty `❯`/`>` prompt + normal bottom status bar, with no `[y/n]` in the last 6 lines),
-    // there is NO active interactive permission prompt — scrolled-up prose mentioning words
-    // like "approve/deny" must never false-positive.
-    let bottom_raw: Vec<&str> = non_empty[non_empty.len().saturating_sub(6)..]
+    // Guard: if the bottom of the pane is clearly sitting at a normal CLI input box
+    // (bare `❯`/`>`/`›`/`»` prompt or `❯ Press up to edit queued messages` + normal bottom status
+    // bar, with no `[y/n]` below the prompt), there is NO active interactive permission prompt —
+    // scrolled-up prose mentioning words like "approve/deny" or numbered steps must never
+    // false-positive. Scan up to 24 non-empty lines so Claude Code's expanded `↓ to manage`
+    // background-tasks drawer (`● main` + `◯ general-purpose ...` + `↓ 15 more`) never pushes
+    // `❯` and the footer bar out of the guard window.
+    let bottom_24_raw: Vec<&str> = non_empty[non_empty.len().saturating_sub(24)..]
         .iter()
         .copied()
         .filter(|l| !is_tui_rule_line(l.trim()))
         .collect();
-    let has_idle_footer_chrome = bottom_raw.iter().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.contains("shift+tab to cycle")
-            || lower.contains("? for shortcuts")
-            || lower.contains("bypass permissions on")
-            || lower.contains("type your message")
-            || lower.contains("ask anything")
-    });
-    let has_bare_idle_prompt = bottom_raw.iter().any(|l| {
+    let is_cli_input_prompt_line = |l: &str| -> bool {
         let t = l
             .trim()
             .trim_matches('\u{00a0}')
@@ -5135,14 +5173,50 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             .trim_end_matches(['│', '┃', ' '])
             .trim()
             .trim_matches('\u{00a0}');
-        matches!(t, "❯" | ">" | "›" | "»")
-    });
-    let bottom_has_inline_yn = bottom_raw.iter().any(|l| {
+        if matches!(t, "❯" | ">" | "›" | "»") {
+            return true;
+        }
+        let lower = t.to_ascii_lowercase();
+        (t.starts_with('❯') || t.starts_with('>') || t.starts_with('›'))
+            && (lower.contains("press up to edit queued messages")
+                || lower.contains("type your message")
+                || lower.contains("ask anything"))
+    };
+    let is_normal_footer_chrome = |l: &str| -> bool {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("shift+tab to cycle")
+            || lower.contains("? for shortcuts")
+            || lower.contains("bypass permissions on")
+            || lower.contains("↓ to manage")
+            || lower.contains("/tasks to see subagents")
+            || lower.contains("type your message")
+            || lower.contains("ask anything")
+    };
+    let is_inline_yn_line = |l: &str| -> bool {
         let lower = l.to_ascii_lowercase();
         lower.contains("[y/n]") || lower.contains("(y/n)") || lower.contains("[y/n/a]")
-    });
-    if has_idle_footer_chrome && has_bare_idle_prompt && !bottom_has_inline_yn {
-        return None;
+    };
+    let bottom_raw: Vec<&str> = non_empty[non_empty.len().saturating_sub(6)..]
+        .iter()
+        .copied()
+        .filter(|l| !is_tui_rule_line(l.trim()))
+        .collect();
+    let bottom_has_inline_yn = bottom_raw.iter().any(|l| is_inline_yn_line(l));
+    if let Some(prompt_pos) = bottom_24_raw.iter().rposition(|l| is_cli_input_prompt_line(l)) {
+        let below_prompt = &bottom_24_raw[prompt_pos..];
+        let has_idle_footer_below = below_prompt.iter().any(|l| is_normal_footer_chrome(l));
+        let has_bg_drawer_below = below_prompt.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with('\u{25ef}')
+                || t == "● main"
+                || t == "• main"
+                || t.starts_with("● Agent(")
+                || t.starts_with("• Agent(")
+        });
+        let yn_below_prompt = below_prompt.iter().any(|l| is_inline_yn_line(l));
+        if (has_idle_footer_below || has_bg_drawer_below) && !yn_below_prompt {
+            return None;
+        }
     }
 
     // Guard: full-screen AGY / Claude scroll views (`/usage`, `/artifact`, `/help`) show
@@ -5224,6 +5298,9 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
             || lower.contains("? for shortcuts")
             || lower.contains("esc to interrupt")
             || lower.contains("bypass permissions on")
+            || lower.contains("↓ to manage")
+            || lower.contains("/tasks to see subagents")
+            || (lower.contains("waiting for") && lower.contains("background agent"))
             || lower.contains("ctrl+o to expand")
             || lower.contains("ctrl+e to expand")
             || (lower.starts_with("esc to cancel")
@@ -5238,6 +5315,9 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         }
         let trimmed = line.trim_start();
         if trimmed.starts_with("○ ")
+            || trimmed.starts_with('\u{25ef}')
+            || trimmed == "● main"
+            || trimmed == "• main"
             || trimmed.starts_with("✔ ")
             || trimmed.starts_with("✓ ")
             || trimmed.starts_with("⎿ ")
@@ -5312,15 +5392,25 @@ pub fn detect_interactive_prompt_in_pane(pane_text: &str) -> Option<InteractiveP
         }
     }
 
+    let starts_with_word = |text: &str, word: &str| -> bool {
+        text.strip_prefix(word).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        })
+    };
     let has_approval_option = options.iter().any(|opt| {
-        let low = opt.to_ascii_lowercase();
-        low.contains("yes")
-            || low.contains("allow")
-            || low.contains("approve")
-            || low.contains("deny")
-            || low.contains("reject")
-            || low.contains("always")
-            || low.contains("once")
+        // Require the option body (after `N. ` / `N) `) to *start* with an approval choice word
+        // rather than matching the word "approve" buried inside a numbered prose paragraph like
+        // `2. Tell me it's running. I'll have the access request sent, and you approve it...`.
+        let body = opt.get(3..).unwrap_or("").trim_start().to_ascii_lowercase();
+        starts_with_word(&body, "yes")
+            || starts_with_word(&body, "allow")
+            || starts_with_word(&body, "approve")
+            || starts_with_word(&body, "deny")
+            || starts_with_word(&body, "reject")
+            || starts_with_word(&body, "always")
+            || starts_with_word(&body, "once")
+            || starts_with_word(&body, "accept")
     });
 
     let has_explicit_trigger = joined_lower.contains("do you want to proceed")
