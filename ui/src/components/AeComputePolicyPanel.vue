@@ -11,12 +11,14 @@ import {
   type HostJobBudgetUsage,
 } from '@/utils/computeBudget';
 import type {
+  ComputeCacheEntry,
   ComputeCapabilities,
   ComputeHostPolicy,
   ComputeIsolationMode,
   ComputeJobRecord,
   ComputeJobStatus,
   HostComputeMode,
+  PermissionRule,
 } from '@/types/protocol';
 
 const props = defineProps<{
@@ -70,6 +72,8 @@ const defaultPolicy = (): ComputeHostPolicy => ({
   max_direct_ssh_ttl_secs: 1800,
   allowed_toolchains: [],
   default_container_image: null,
+  preferred_container_runtime: null,
+  max_cache_mb: null,
   updated_at: null,
 });
 
@@ -79,11 +83,19 @@ const policy = reactive<ComputeHostPolicy>({
 });
 const capabilities = ref<ComputeCapabilities | null>(null);
 const jobs = ref<ComputeJobRecord[]>([]);
+const caches = ref<ComputeCacheEntry[]>([]);
+const hostGrants = ref<PermissionRule[]>([]);
 const loading = ref(false);
 const busy = ref(false);
 const showAdvanced = ref(false);
 const maxMemoryInput = ref<string>(
   props.initialPolicy?.max_memory_mb != null ? String(props.initialPolicy.max_memory_mb) : ''
+);
+const maxCacheInput = ref<string>(
+  props.initialPolicy?.max_cache_mb != null ? String(props.initialPolicy.max_cache_mb) : ''
+);
+const preferredRuntimeInput = ref<string>(
+  props.initialPolicy?.preferred_container_runtime || 'auto'
 );
 // Limits shared by all builds running at once; blank means no combined limit.
 const totalCpuInput = ref<string>('');
@@ -97,6 +109,8 @@ function applyPolicy(next: Partial<ComputeHostPolicy> | null | undefined) {
   if (!next) return;
   Object.assign(policy, defaultPolicy(), next);
   maxMemoryInput.value = policy.max_memory_mb != null ? String(policy.max_memory_mb) : '';
+  maxCacheInput.value = policy.max_cache_mb != null ? String(policy.max_cache_mb) : '';
+  preferredRuntimeInput.value = policy.preferred_container_runtime || 'auto';
   totalCpuInput.value = policy.total_cpu_pct != null ? String(policy.total_cpu_pct) : '';
   totalMemoryGibInput.value = mibToGibField(policy.total_memory_mb);
   totalDiskGibInput.value = mibToGibField(policy.total_disk_mb);
@@ -221,6 +235,31 @@ async function refreshComputeState() {
     if (jobsResp.ok) {
       const jData = (await jobsResp.json()) as { jobs?: ComputeJobRecord[] };
       jobs.value = Array.isArray(jData.jobs) ? jData.jobs.slice(0, 8) : [];
+    }
+
+    const cachesResp = await fetch(
+      `${apiBase()}/api/v1/compute/caches?infra_id=${encodeURIComponent(props.infraId)}`,
+      { headers: authHeaders() }
+    );
+    if (cachesResp.ok) {
+      const cData = (await cachesResp.json()) as { caches?: ComputeCacheEntry[] };
+      caches.value = Array.isArray(cData.caches) ? cData.caches : [];
+    }
+
+    const permResp = await fetch(`${apiBase()}/api/v1/permissions`, { headers: authHeaders() });
+    if (permResp.ok) {
+      const pData = (await permResp.json()) as { rules?: PermissionRule[] };
+      const nowMs = Date.now();
+      const targetSuffix = `.${props.infraId}`;
+      hostGrants.value = (Array.isArray(pData.rules) ? pData.rules : []).filter((r) => {
+        if (r.effect !== 'allow') return false;
+        if (r.expires_at && Date.parse(r.expires_at) <= nowMs) return false;
+        const cap = r.capability || '';
+        return (
+          cap.startsWith('compute.') &&
+          (cap.endsWith(targetSuffix) || (props.isLocal && cap.endsWith('.local-pc')))
+        );
+      });
     }
   } catch {
     // Non-fatal background refresh
@@ -353,8 +392,86 @@ async function killSingleJob(jobId: string) {
   }
 }
 
+async function clearBuildCache(entry?: ComputeCacheEntry) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const body = entry
+      ? { infra_id: props.infraId, scope: entry.scope, name: entry.name, clear_all: false }
+      : { infra_id: props.infraId, clear_all: true };
+    const resp = await fetch(`${apiBase()}/api/v1/compute/caches/clear`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    app.addToast(
+      'success',
+      entry ? `Cleared build cache '${entry.name}'` : `Cleared ${data.cleared_count ?? 0} build cache(s)`,
+      `Freed ${data.freed_mb ?? 0} MiB.`
+    );
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Failed to clear build cache', String(err));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function extendGrant(ruleId: string, extendSecs: number) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const resp = await fetch(`${apiBase()}/api/v1/permissions/${encodeURIComponent(ruleId)}/extend`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ extend_secs: extendSecs }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    const hours = Math.round(extendSecs / 3600);
+    app.addToast('success', `Extended access grant by +${hours}h`, ruleId);
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Failed to extend access grant', String(err));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function revokeGrant(ruleId: string) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const resp = await fetch(`${apiBase()}/api/v1/permissions/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE',
+      headers: authHeaders(),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    app.addToast('info', 'Revoked access grant', ruleId);
+    void refreshComputeState();
+  } catch (err) {
+    app.addToast('danger', 'Failed to revoke access grant', String(err));
+  } finally {
+    busy.value = false;
+  }
+}
+
+function formatGrantRemaining(expiresAt?: string | null): string {
+  if (!expiresAt) return 'No expiry';
+  const diffSec = Math.max(0, Math.floor((Date.parse(expiresAt) - Date.now()) / 1000));
+  if (diffSec < 60) return `${diffSec}s left`;
+  if (diffSec < 3600) return `${Math.round(diffSec / 60)}m left`;
+  const h = Math.floor(diffSec / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  return m > 0 ? `${h}h ${m}m left` : `${h}h left`;
+}
+
 async function saveAdvancedQuotas() {
   const parsedMem = maxMemoryInput.value.trim() ? Number(maxMemoryInput.value.trim()) : null;
+  const parsedCache = maxCacheInput.value.trim() ? Number(maxCacheInput.value.trim()) : null;
+  const prefRt = preferredRuntimeInput.value === 'auto' ? null : preferredRuntimeInput.value;
   await patchPolicy(
     {
       catalog_visible: policy.catalog_visible,
@@ -366,6 +483,8 @@ async function saveAdvancedQuotas() {
       max_cpu_pct: Number(policy.max_cpu_pct) || 75,
       max_concurrent_jobs: Number(policy.max_concurrent_jobs) || 2,
       max_memory_mb: parsedMem && Number.isFinite(parsedMem) ? parsedMem : null,
+      max_cache_mb: parsedCache && Number.isFinite(parsedCache) ? parsedCache : null,
+      preferred_container_runtime: prefRt,
       total_cpu_pct: parseOptionalLimit(totalCpuInput.value),
       total_memory_mb: gibFieldToMib(totalMemoryGibInput.value),
       total_disk_mb: gibFieldToMib(totalDiskGibInput.value),
@@ -585,9 +704,29 @@ onMounted(() => {
             v-model="maxMemoryInput"
             type="number"
             min="256"
-            placeholder="e.g. 8192"
+            placeholder="e.g. 16384"
             class="ae-input ae-input--sm mono"
           />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">Build Cache Limit (MiB)</label>
+          <input
+            v-model="maxCacheInput"
+            type="number"
+            min="256"
+            placeholder="e.g. 16384"
+            class="ae-input ae-input--sm mono"
+          />
+        </div>
+        <div class="ae-field">
+          <label class="ae-label">Container Engine</label>
+          <select v-model="preferredRuntimeInput" class="ae-input ae-input--sm">
+            <option value="auto">Auto (recommended)</option>
+            <option value="wsl_docker">WSL 2 Docker</option>
+            <option value="docker_desktop">Docker Desktop / Native</option>
+            <option value="podman">Podman</option>
+            <option value="colima">Colima (macOS)</option>
+          </select>
         </div>
       </div>
 
@@ -639,6 +778,84 @@ onMounted(() => {
             @click="saveAdvancedQuotas"
           >
             Save Machine Policy
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Active Access Grants (1-tap Extend / Revoke) -->
+    <div v-if="hostGrants.length > 0" class="compute-jobs-list">
+      <div class="compute-jobs-head">
+        <span class="overline">Active Access Grants ({{ hostGrants.length }})</span>
+      </div>
+      <div v-for="grant in hostGrants" :key="grant.id" class="compute-job-row mono">
+        <div class="compute-job-row__main">
+          <span class="ae-pill ae-pill--emerald">{{ formatGrantRemaining(grant.expires_at) }}</span>
+          <span class="compute-job-cmd" :title="grant.capability">
+            {{ grant.capability }}
+            <span v-if="grant.subject" class="muted">· {{ grant.subject }}</span>
+          </span>
+        </div>
+        <div class="compute-job-row__actions">
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="busy"
+            @click="extendGrant(grant.id, 7200)"
+          >
+            +2h
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="busy"
+            @click="extendGrant(grant.id, 28800)"
+          >
+            +8h
+          </button>
+          <button
+            type="button"
+            class="ae-btn ae-btn--sm compute-kill-btn"
+            :disabled="busy"
+            @click="revokeGrant(grant.id)"
+          >
+            Revoke
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Persistent Build Caches -->
+    <div v-if="caches.length > 0" class="compute-jobs-list">
+      <div class="compute-jobs-head">
+        <span class="overline">
+          Build Caches ({{ caches.length }} ·
+          {{ caches.reduce((acc, c) => acc + c.size_mb, 0) }} MiB total)
+        </span>
+        <button
+          type="button"
+          class="ae-btn ae-btn--ghost ae-btn--sm"
+          :disabled="busy"
+          @click="clearBuildCache()"
+        >
+          Clear All
+        </button>
+      </div>
+      <div v-for="c in caches" :key="`${c.scope}/${c.name}`" class="compute-job-row mono">
+        <div class="compute-job-row__main">
+          <span class="ae-pill">{{ c.size_mb }} MiB</span>
+          <span class="compute-job-cmd" :title="`${c.scope}/${c.name}`">
+            {{ c.name }} <span class="muted">({{ c.scope }} · {{ c.file_count }} files)</span>
+          </span>
+        </div>
+        <div class="compute-job-row__actions">
+          <button
+            type="button"
+            class="ae-btn ae-btn--ghost ae-btn--sm"
+            :disabled="busy"
+            @click="clearBuildCache(c)"
+          >
+            Clear
           </button>
         </div>
       </div>

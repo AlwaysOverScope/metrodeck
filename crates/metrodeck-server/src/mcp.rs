@@ -143,7 +143,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "ttl_seconds": {
                         "type": "integer",
-                        "description": "Requested grant duration in seconds (default 3600 for isolated_build, capped at host max_direct_ssh_ttl_secs for direct_ssh)."
+                        "description": "Requested grant duration in seconds (default 3600 for isolated_build; supports up to 28800 (8h) or 86400 (24h) for isolated_build, capped at host max_direct_ssh_ttl_secs for direct_ssh). Running jobs finish cleanly even if a grant expires mid-job; only the Kill Switch or explicit revocation aborts in-flight jobs."
                     },
                     "project_id": { "type": "string" }
                 },
@@ -189,7 +189,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "sync_archive_path": {
                         "type": "string",
-                        "description": "Optional path to a caller-provided .tar.gz/.tgz/.tar archive OR a single regular file inside the workspace or uploads directory to ship directly to /workspace."
+                        "description": "Optional path to a caller-provided .tar.gz/.tgz/.tar archive (up to 50 MiB) OR a single regular file inside the workspace or uploads directory to ship directly to /workspace."
                     },
                     "priority": {
                         "type": "string",
@@ -222,7 +222,7 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     },
                     "cache_volume": {
                         "type": "string",
-                        "description": "Optional named persistent volume (1..=64 chars: [a-zA-Z0-9][a-zA-Z0-9_.-]*) mounted at /cache (and exported via $METRODECK_CACHE_DIR) to preserve build caches and outputs across jobs."
+                        "description": "Optional named persistent per-project cache folder (1..=64 chars: [a-zA-Z0-9][a-zA-Z0-9_.-]*, e.g. 'cargo-target') mounted at /cache (and exported via $METRODECK_CACHE_DIR) that persists between jobs subject to the host's max_cache_mb / max_disk_mb cap and can be cleared anytime from Machine Policy."
                     },
                     "env": {
                         "type": "object",
@@ -232,11 +232,15 @@ fn compute_mcp_tool_definitions() -> Vec<Value> {
                     "fetch_artifacts": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional relative artifact paths to copy back to .metrodeck/artifacts/<job_id>/ on success."
+                        "description": "Optional relative file or directory paths inside /workspace to copy back to .metrodeck/artifacts/<job_id>/ on both local and remote hosts (collected on both succeeded and failed test runs)."
                     },
                     "wait": {
                         "type": "boolean",
-                        "description": "Wait for job completion before returning (default true; set false to run asynchronously and poll operator_fleet_job_status)."
+                        "description": "Wait for job completion before returning (default true; set false to return job_id immediately and poll operator_fleet_job_status). Long synchronous jobs automatically hand back the live job_id after wait_timeout_secs (default 45s) while continuing undisturbed in the background."
+                    },
+                    "wait_timeout_secs": {
+                        "type": "integer",
+                        "description": "Max seconds to wait synchronously when wait=true before returning the running job_id so long builds never hit MCP client timeouts (default 45, range 0..=600; 0 waits up to timeout_secs)."
                     },
                     "project_id": { "type": "string" }
                 },
@@ -5030,6 +5034,16 @@ async fn execute_mcp_tool_direct(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
             let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
+            let wait_timeout_secs = args
+                .get("wait_timeout_secs")
+                .and_then(|v| v.as_u64())
+                .map(|s| s.min(600))
+                .unwrap_or(45);
+            let max_sync_wait = if wait && wait_timeout_secs > 0 {
+                Some(std::time::Duration::from_secs(wait_timeout_secs))
+            } else {
+                None
+            };
             let pid = resolve_pid().ok();
 
             let req = metrodeck_protocol::ComputeExecRequest {
@@ -5077,11 +5091,33 @@ async fn execute_mcp_tool_direct(
                     Err(e) => mcp_tool_err(format!("workspace sync dry-run failed: {e}")),
                 };
             }
-            match crate::compute::start_compute_job(state, req, false).await {
-                Ok(job) => mcp_tool_ok(json!({
-                    "ok": true,
-                    "job": job,
-                })),
+            match crate::compute::start_compute_job_with_wait_cap(state, req, false, max_sync_wait)
+                .await
+            {
+                Ok(job) => {
+                    let still_running = matches!(
+                        job.status,
+                        metrodeck_protocol::ComputeJobStatus::Queued
+                            | metrodeck_protocol::ComputeJobStatus::Syncing
+                            | metrodeck_protocol::ComputeJobStatus::Running
+                    );
+                    if wait && still_running {
+                        mcp_tool_ok(json!({
+                            "ok": true,
+                            "still_running": true,
+                            "job": job,
+                            "note": format!(
+                                "Job '{}' is still running in the background after the {}s synchronous wait window; poll operator_fleet_job_status(job_id='{}') for final status, full output, exit_code, and fetched artifacts.",
+                                job.job_id, wait_timeout_secs, job.job_id
+                            ),
+                        }))
+                    } else {
+                        mcp_tool_ok(json!({
+                            "ok": true,
+                            "job": job,
+                        }))
+                    }
+                }
                 Err((status, err)) => mcp_tool_ok(json!({
                     "ok": false,
                     "status_code": status.as_u16(),
@@ -5096,7 +5132,7 @@ async fn execute_mcp_tool_direct(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                match state.compute.get_job(jid) {
+                match state.compute.get_job_and_mark_fetched(state, jid) {
                     Some(job) => {
                         // Security (SRV-R4-H4): Enforce project_id / requester_entity_id scoping
                         // so an agent in Project A cannot inspect Project B's compute jobs.
@@ -5130,7 +5166,9 @@ async fn execute_mcp_tool_direct(
                 } else {
                     ctx.project_id.clone().or_else(|| resolve_pid().ok())
                 };
-                let mut jobs = state.compute.list_jobs(infra_filter, pid.as_deref());
+                let mut jobs = state
+                    .compute
+                    .list_jobs_hydrated(state, infra_filter, pid.as_deref());
                 if !is_global_role {
                     if let Some(bound_pid) = ctx.project_id.as_deref() {
                         jobs.retain(|j| j.project_id.as_deref() == Some(bound_pid));
@@ -7220,6 +7258,7 @@ mod tests {
             stdout_tail: "SECRET_FROM_PROJ_B".into(),
             stderr_tail: String::new(),
             artifacts_fetched: vec![],
+            artifacts_archive_b64: None,
             error: None,
             kill_reason: None,
             created_at: now,

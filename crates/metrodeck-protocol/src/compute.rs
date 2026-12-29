@@ -145,6 +145,12 @@ pub struct ComputeLimitsEnforcement {
     pub memory: String,
     /// Disk enforcement posture: `"enforced"`, `"best_effort"`, or `"advisory_only"`.
     pub disk: String,
+    /// Explicit boolean indicating whether disk limits are actively enforced for this job.
+    #[serde(default)]
+    pub disk_enforced: bool,
+    /// Scope of disk enforcement (e.g. `"workspace_cache_and_tmpfs"`, `"sandbox_dir_and_rlimit_fsize"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_enforcement_scope: Option<String>,
     /// Scheduling priority enforcement posture: `"enforced"`, `"default"`, or `"advisory_only"`.
     pub priority: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -261,6 +267,12 @@ pub struct ComputeHostPolicy {
     /// Default container image for hardened container builds (e.g. `rust:latest`, `ubuntu:24.04`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_container_image: Option<String>,
+    /// Optional owner-selected container engine preference (`"auto"`, `"docker_desktop"`, `"wsl_docker"`, `"podman"`, `"colima"`, or `"wsl-docker:<distro>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_container_runtime: Option<String>,
+    /// Optional per-project persistent build cache size cap in MiB (e.g. 16384 for 16 GiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -309,6 +321,8 @@ impl Default for ComputeHostPolicy {
             max_direct_ssh_ttl_secs: default_direct_ssh_max_ttl_secs(),
             allowed_toolchains: Vec::new(),
             default_container_image: None,
+            preferred_container_runtime: None,
+            max_cache_mb: None,
             updated_at: None,
         }
     }
@@ -537,6 +551,10 @@ pub struct ComputeJobRecord {
     pub stderr_tail: String,
     #[serde(default)]
     pub artifacts_fetched: Vec<String>,
+    /// Internal wire-only base64 gzipped tar archive used to transfer `fetch_artifacts`
+    /// from a remote Operator Fleet host back to the coordinating daemon (stripped before storage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_archive_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -767,6 +785,35 @@ pub struct UpdateComputePolicyRequest {
     pub allowed_toolchains: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present_or_null")]
     pub default_container_image: Option<Option<String>>,
+    #[serde(default)]
+    pub preferred_container_runtime: Option<Option<String>>,
+    #[serde(default)]
+    pub max_cache_mb: Option<Option<u64>>,
+}
+
+/// Summary of a persistent per-project build cache directory stored on an Operator Fleet host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeCacheEntry {
+    pub scope: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub size_mb: u64,
+    pub file_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<DateTime<Utc>>,
+}
+
+/// Request to clear one or all persistent build caches on an Operator Fleet host.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClearComputeCacheRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infra_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub clear_all: bool,
 }
 
 /// Signal from a desktop/laptop client indicating whether the human owner is active or away.

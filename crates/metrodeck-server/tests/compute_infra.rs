@@ -2541,3 +2541,302 @@ async fn r8_wave2_sync_dry_run_and_container_engine_status_require_auth_and_cach
     srv_b.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn ore_feedback_remote_artifacts_extend_grant_caches_and_wait_cap() {
+    let tmp = std::env::temp_dir().join(format!("mdt-ore-e2e-{}", uuid::Uuid::now_v7().simple()));
+    let ws_a = tmp.join("ws-a");
+    std::fs::create_dir_all(&ws_a).unwrap();
+
+    // Start remote host B with sandbox_dir enabled (no container engine needed in unit test)
+    let cfg_b = AppConfig {
+        credentials_dir: tmp.join("creds-b"),
+        workspaces_dir: tmp.join("ws-b"),
+        db_path: tmp.join("b.db"),
+        ..AppConfig::default()
+    };
+    let state_b = AppState::new(cfg_b, Store::open_in_memory().unwrap());
+    let app_b = build_router(state_b.clone());
+    let (st_cfg, _) = json_request(
+        &app_b,
+        Method::PUT,
+        "/api/v1/local-infra/compute-policy",
+        Some(json!({
+            "compute_mode": "active",
+            "allow_isolated_builds": true
+        })),
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK);
+    let (st_en, en_body) = json_request(
+        &app_b,
+        Method::POST,
+        "/api/v1/local-infra",
+        Some(json!({
+            "enabled": true,
+            "auth_mode": "pairing_token"
+        })),
+    )
+    .await;
+    assert_eq!(st_en, StatusCode::OK);
+    let pairing_token = en_body["pairing_token"].as_str().unwrap().to_string();
+    let host_b_name = state_b.compute.probe_local_capabilities().hostname;
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let srv_b = tokio::spawn(async move {
+        let _ = axum::serve(listener_b, app_b).await;
+    });
+
+    // Coordinator A with project workspace + remote host B registered
+    let cfg_a = AppConfig {
+        credentials_dir: tmp.join("creds-a"),
+        workspaces_dir: tmp.join("ws-a-root"),
+        db_path: tmp.join("a.db"),
+        ..AppConfig::default()
+    };
+    let state_a = AppState::new(cfg_a, Store::open_in_memory().unwrap());
+    let now = Utc::now();
+    let app_a = build_router(state_a.clone());
+
+    let (proj_st, proj_body) = json_request(
+        &app_a,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({
+            "name": "ore",
+            "workspace_seed": ws_a.to_string_lossy().to_string(),
+        })),
+    )
+    .await;
+    assert_eq!(proj_st, StatusCode::OK, "create project failed: {proj_body}");
+    let proj_id = proj_body["project"]["id"].as_str().unwrap().to_string();
+
+    state_a
+        .store
+        .upsert_managed_infra(ManagedInfraSpec {
+            id: "host-remote-ore".into(),
+            name: host_b_name,
+            mode: ManagedInfraMode::HostNode,
+            endpoint: format!("http://{addr_b}"),
+            endpoints: vec![],
+            connectivity: InfraConnectivityMode::Tailscale,
+            auth_mode: InfraAuthMode::PairingToken,
+            oidc: None,
+            allocation_mode: SessionAllocationMode::SharedHost,
+            drivers: vec!["local".into()],
+            has_credentials: true,
+            health: HealthState::Healthy,
+            version: Some("0.3.30".into()),
+            last_seen_at: Some(now),
+            setup_state: None,
+            setup_error: None,
+            setup_steps: vec![],
+            last_setup_at: None,
+            strict_mode: false,
+            ssh_target: None,
+            ssh_port: None,
+            ssh_secret_id: None,
+            compute_policy: Default::default(),
+            tags: vec![],
+            metadata: BTreeMap::new(),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    metrodeck_server::infra_registry::save_infra_token(&state_a, "host-remote-ore", &pairing_token)
+        .unwrap();
+    // Approve isolated_build (and explicit sandbox_dir for this host) for ore-2 on host-remote-ore
+    state_a
+        .store
+        .upsert_permission_rule(PermissionRule {
+            id: "rule_ore_extend".into(),
+            subject: "ore-2".into(),
+            capability: "compute.exec.isolated.host-remote-ore".into(),
+            effect: PolicyEffect::Allow,
+            expires_at: Some(now + chrono::Duration::seconds(3600)),
+            reason: "Ore build approval".into(),
+        })
+        .unwrap();
+    state_a
+        .store
+        .upsert_permission_rule(PermissionRule {
+            id: "rule_ore_sbx".into(),
+            subject: "ore-2".into(),
+            capability: "compute.exec.sandbox_dir.host-remote-ore".into(),
+            effect: PolicyEffect::Allow,
+            expires_at: Some(now + chrono::Duration::seconds(3600)),
+            reason: "Explicit sandbox_dir approval".into(),
+        })
+        .unwrap();
+
+    // 1. 1-tap extend grant by +8h via POST /api/v1/permissions/{id}/extend
+    let (ext_st, ext_body) = json_request(
+        &app_a,
+        Method::POST,
+        "/api/v1/permissions/rule_ore_extend/extend",
+        Some(json!({ "extend_secs": 28800 })),
+    )
+    .await;
+    assert_eq!(ext_st, StatusCode::OK, "extend failed: {ext_body}");
+    let new_exp_str = ext_body["rule"]["expires_at"].as_str().unwrap();
+    let new_exp: chrono::DateTime<Utc> = new_exp_str.parse().unwrap();
+    assert!(
+        new_exp >= now + chrono::Duration::seconds(3600 + 28000),
+        "expected expiry extended by +8h, got {new_exp}"
+    );
+
+    // 2. Remote job with `fetch_artifacts` (file + dir) delivers real files to Coordinator A!
+    let job = metrodeck_server::compute::start_compute_job(
+        &state_a,
+        ComputeExecRequest {
+            infra_id: "host-remote-ore".into(),
+            command: "mkdir -p out && printf 'hello-artifact' > out/result.txt && printf 'top' > top.txt".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(30),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec!["out".into(), "top.txt".into()],
+            project_id: Some(proj_id.clone()),
+            requester_entity_id: Some("ore-2".into()),
+            workspace_patch: None,
+            wait: true,
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            priority: Default::default(),
+            cache_volume: Some("ore-cache".into()),
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        },
+        false,
+    )
+    .await
+    .expect("remote job with fetch_artifacts must succeed");
+    assert_eq!(job.status, ComputeJobStatus::Succeeded);
+    assert_eq!(
+        job.artifacts_fetched.len(),
+        2,
+        "remote fetch_artifacts must return both files: {:?}",
+        job.artifacts_fetched
+    );
+    assert!(job.artifacts_archive_b64.is_none());
+    let expected_res = ws_a
+        .join(".metrodeck/artifacts")
+        .join(&job.job_id)
+        .join("out/result.txt");
+    assert_eq!(
+        std::fs::read_to_string(&expected_res).unwrap(),
+        "hello-artifact"
+    );
+
+    // 3. Persistent build cache appears on remote host B via /api/v1/compute/caches and can be cleared!
+    let (c_st, c_body) = json_request(
+        &app_a,
+        Method::GET,
+        "/api/v1/compute/caches?infra_id=host-remote-ore",
+        None,
+    )
+    .await;
+    assert_eq!(c_st, StatusCode::OK, "list caches failed: {c_body}");
+    let caches = c_body["caches"].as_array().unwrap();
+    assert!(
+        caches.iter().any(|c| c["name"] == "ore-cache"),
+        "expected ore-cache in remote host caches: {c_body}"
+    );
+    let (clr_st, clr_body) = json_request(
+        &app_a,
+        Method::POST,
+        "/api/v1/compute/caches/clear",
+        Some(json!({ "infra_id": "host-remote-ore", "clear_all": true })),
+    )
+    .await;
+    assert_eq!(clr_st, StatusCode::OK, "clear caches failed: {clr_body}");
+    assert_eq!(clr_body["cleared_count"], 1);
+
+    // 4. `start_compute_job_with_wait_cap` hands back live job_id cleanly without cancelling long jobs
+    let slow_job = metrodeck_server::compute::start_compute_job_with_wait_cap(
+        &state_a,
+        ComputeExecRequest {
+            infra_id: "local-pc".into(),
+            command: "sleep 1 && echo finished-after-wait-cap".into(),
+            access_tier: ComputeAccessTier::IsolatedBuild,
+            isolation: ComputeIsolationMode::SandboxDir,
+            sync_workspace: ComputeWorkspaceSyncMode::None,
+            workdir: None,
+            container_image: None,
+            timeout_secs: Some(30),
+            env: BTreeMap::new(),
+            fetch_artifacts: vec![],
+            project_id: Some(proj_id.clone()),
+            requester_entity_id: Some("ore-2".into()),
+            workspace_patch: None,
+            wait: true,
+            max_cpus: None,
+            max_memory_mb: None,
+            max_disk_mb: None,
+            priority: Default::default(),
+            cache_volume: None,
+            sync_dry_run: false,
+            sync_commit: None,
+            sync_archive_path: None,
+            workspace_archive_b64: None,
+            delegated_grant: None,
+        },
+        true,
+        Some(std::time::Duration::from_millis(120)),
+    )
+    .await
+    .expect("wait-capped job must return running job_id");
+    assert!(
+        matches!(slow_job.status, ComputeJobStatus::Queued | ComputeJobStatus::Running),
+        "expected still-running status after short wait cap, got {:?}",
+        slow_job.status
+    );
+    // Poll until background job finishes cleanly and preserves full output + exit_code
+    let mut final_rec = None;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if let Some(rec) = state_a
+            .compute
+            .get_job_and_mark_fetched(&state_a, &slow_job.job_id)
+        {
+            if rec.status == ComputeJobStatus::Succeeded {
+                final_rec = Some(rec);
+                break;
+            }
+        }
+    }
+    let done = final_rec.expect("background job must complete after wait cap");
+    assert_eq!(done.exit_code, Some(0));
+    assert!(done.stdout_tail.contains("finished-after-wait-cap"));
+
+    // 5. > 2 MiB payload to /api/v1/compute/jobs is NOT rejected with 413 Payload Too Large!
+    let big_pad = "a".repeat(3 * 1024 * 1024);
+    let (big_st, _) = json_request(
+        &app_a,
+        Method::POST,
+        "/api/v1/compute/jobs",
+        Some(json!({
+            "infra_id": "local-pc",
+            "command": "echo ok",
+            "isolation": "sandbox_dir",
+            "workspace_patch": big_pad,
+            "wait": false
+        })),
+    )
+    .await;
+    assert_ne!(
+        big_st,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "3 MiB compute job body must never hit Axum's default 2 MiB 413 limit"
+    );
+
+    srv_b.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
