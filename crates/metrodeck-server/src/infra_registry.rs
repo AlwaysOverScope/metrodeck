@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use metrodeck_protocol::{
-    ComputeTelemetry, ConnectInfraRequest, HealthState, InfraAuthMode, InfraConnectivityMode,
-    InfraEndpointCandidate, InfraEndpointKind, InfraKind, InfraOidcSettings, InfraSetupState,
-    InfraTelemetryIngest, InstallInfraProviderRequest, InstallInfraSshRequest,
-    LocalHostInfraConfig, ManagedInfraMode, ManagedInfraSpec, SessionAllocationMode,
-    SetupNetbirdRequest, SetupNetbirdResponse, SetupTailscaleRequest, SetupTailscaleResponse,
-    SyncIdentityProvider,
+    ComputeTelemetry, ConnectInfraRequest, DiskTelemetry, HealthState, InfraAuthMode,
+    InfraConnectivityMode, InfraEndpointCandidate, InfraEndpointKind, InfraKind,
+    InfraOidcSettings, InfraSetupState, InfraTelemetryIngest, InstallInfraProviderRequest,
+    InstallInfraSshRequest, LocalHostInfraConfig, ManagedInfraMode, ManagedInfraSpec,
+    SessionAllocationMode, SetupNetbirdRequest, SetupNetbirdResponse, SetupTailscaleRequest,
+    SetupTailscaleResponse, SyncIdentityProvider,
 };
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -143,6 +143,306 @@ fn mask_token(token: &str) -> String {
 // Local Host Telemetry Probe (Linux /proc, Windows kernel32, macOS sysctl)
 // -----------------------------------------------------------------------------
 
+static RUNTIME_DB_PATH: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::OnceLock::new();
+/// `(peak_ms, observed_at)` decaying peak for recent SQLite probe latency (2-minute window).
+static DB_PROBE_LATENCY_STATE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(u64, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+/// `(peak_ms, observed_at)` decaying peak for Tokio event-loop wake lag (5-minute window).
+static EVENT_LOOP_STALL_STATE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(u64, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+
+pub fn register_runtime_db_path(path: PathBuf) {
+    let cell = RUNTIME_DB_PATH.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(path);
+    }
+}
+
+fn current_runtime_db_path() -> Option<PathBuf> {
+    RUNTIME_DB_PATH
+        .get()
+        .and_then(|c| c.lock().ok().and_then(|g| g.clone()))
+}
+
+pub fn record_db_probe_latency_ms(ms: u64) {
+    let now = std::time::Instant::now();
+    let cell = DB_PROBE_LATENCY_STATE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        let should_replace = match *guard {
+            None => true,
+            Some((prev_ms, prev_at)) => {
+                ms >= prev_ms || now.duration_since(prev_at) >= std::time::Duration::from_secs(120)
+            }
+        };
+        if should_replace {
+            *guard = Some((ms, now));
+        }
+    }
+}
+
+fn current_db_probe_latency_ms() -> Option<u64> {
+    let now = std::time::Instant::now();
+    let cell = DB_PROBE_LATENCY_STATE.get()?;
+    let guard = cell.lock().ok()?;
+    let (ms, at) = (*guard)?;
+    if now.duration_since(at) <= std::time::Duration::from_secs(180) {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+fn record_event_loop_lag_ms(lag_ms: u64) {
+    let now = std::time::Instant::now();
+    let cell = EVENT_LOOP_STALL_STATE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        let should_replace = match *guard {
+            None => true,
+            Some((prev_ms, prev_at)) => {
+                lag_ms >= prev_ms
+                    || now.duration_since(prev_at) >= std::time::Duration::from_secs(300)
+            }
+        };
+        if should_replace {
+            *guard = Some((lag_ms, now));
+        }
+    }
+}
+
+fn current_event_loop_stall_ms() -> Option<u64> {
+    let now = std::time::Instant::now();
+    let cell = EVENT_LOOP_STALL_STATE.get()?;
+    let guard = cell.lock().ok()?;
+    let (ms, at) = (*guard)?;
+    if now.duration_since(at) <= std::time::Duration::from_secs(360) {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+/// Spawn a lightweight 2s Tokio wake-lag watchdog that captures event-loop / disk-induced
+/// daemon stalls across all OSes (Linux, macOS, Windows) with a 5-minute decaying peak.
+pub fn spawn_event_loop_stall_watchdog() {
+    static WATCHDOG_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if WATCHDOG_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let step = std::time::Duration::from_secs(2);
+        loop {
+            let started = std::time::Instant::now();
+            tokio::time::sleep(step).await;
+            let elapsed = started.elapsed();
+            let lag_ms = elapsed
+                .saturating_sub(step)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            record_event_loop_lag_ms(lag_ms);
+            if lag_ms >= 5_000 {
+                tracing::warn!(
+                    lag_ms,
+                    "daemon event loop stalled (likely host disk or CPU saturation)"
+                );
+            }
+        }
+    });
+}
+
+fn current_db_size_mb() -> Option<f64> {
+    let db_path = current_runtime_db_path()?;
+    let main_bytes = std::fs::metadata(&db_path).ok()?.len();
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    let total_mb = (main_bytes.saturating_add(wal_bytes)) as f64 / (1024.0 * 1024.0);
+    Some((total_mb * 10.0).round() / 10.0)
+}
+
+/// Parse Linux `/proc/pressure/io` `some avg10=XX.XX` percentage.
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn parse_proc_pressure_io_avg10(raw: &str) -> Option<f64> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("some ") {
+            continue;
+        }
+        for tok in trimmed.split_whitespace().skip(1) {
+            if let Some(val) = tok.strip_prefix("avg10=") {
+                if let Ok(pct) = val.parse::<f64>() {
+                    if pct.is_finite() {
+                        return Some((pct.clamp(0.0, 100.0) * 10.0).round() / 10.0);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse Linux `/proc/diskstats` into `dev_name -> (sectors_read, sectors_written, ms_doing_io)`.
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn parse_proc_diskstats(raw: &str) -> std::collections::HashMap<String, (u64, u64, u64)> {
+    let mut out = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 13 {
+            continue;
+        }
+        let dev = cols[2];
+        if dev.starts_with("loop") || dev.starts_with("ram") {
+            continue;
+        }
+        let Ok(read_sectors) = cols[5].parse::<u64>() else {
+            continue;
+        };
+        let Ok(write_sectors) = cols[9].parse::<u64>() else {
+            continue;
+        };
+        let Ok(io_ms) = cols[12].parse::<u64>() else {
+            continue;
+        };
+        out.insert(dev.to_string(), (read_sectors, write_sectors, io_ms));
+    }
+    out
+}
+
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn unescape_proc_mount_field(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn parse_proc_mounts_local(raw: &str) -> Vec<(String, String, String)> {
+    const LOCAL_FS: &[&str] = &[
+        "ext4", "ext3", "ext2", "xfs", "btrfs", "zfs", "f2fs", "ntfs", "ntfs3", "vfat", "exfat",
+        "fuseblk", "apfs",
+    ];
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let dev = unescape_proc_mount_field(cols[0]);
+        let mount = unescape_proc_mount_field(cols[1]);
+        let fs = cols[2];
+        if !LOCAL_FS.contains(&fs) {
+            continue;
+        }
+        if !dev.starts_with("/dev/") || dev.starts_with("/dev/loop") {
+            continue;
+        }
+        if mount.starts_with("/boot")
+            || mount.starts_with("/snap/")
+            || mount.starts_with("/var/lib/docker/")
+            || mount.starts_with("/var/lib/containerd/")
+            || mount.starts_with("/run/")
+            || mount.starts_with("/sys/")
+            || mount.starts_with("/proc/")
+            || mount.starts_with("/dev/")
+        {
+            continue;
+        }
+        out.push((dev, mount, fs.to_string()));
+    }
+    out
+}
+
+#[cfg(any(not(any(target_os = "windows", target_os = "macos")), test))]
+fn parent_block_device(dev: &str) -> Option<String> {
+    if let Some(pos) = dev.rfind('p') {
+        if dev.starts_with("nvme") || dev.starts_with("mmcblk") {
+            let suffix = &dev[pos + 1..];
+            if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                return Some(dev[..pos].to_string());
+            }
+        }
+    }
+    let trimmed = dev.trim_end_matches(|c: char| c.is_ascii_digit());
+    if !trimmed.is_empty() && trimmed.len() < dev.len() && !trimmed.starts_with("dm-") {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_df_kl_disks(raw: &str, db_path: Option<&Path>) -> Vec<DiskTelemetry> {
+    let mut disks: Vec<DiskTelemetry> = Vec::new();
+    let mut seen_devs = std::collections::HashSet::new();
+    for line in raw.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 9 {
+            continue;
+        }
+        let dev = cols[0];
+        if !dev.starts_with("/dev/") {
+            continue;
+        }
+        let mount = cols[8..].join(" ");
+        if mount != "/" && !mount.starts_with("/Volumes/") {
+            continue;
+        }
+        if !seen_devs.insert(dev.to_string()) {
+            continue;
+        }
+        let Ok(total_kb) = cols[1].parse::<f64>() else {
+            continue;
+        };
+        let Ok(used_kb) = cols[2].parse::<f64>() else {
+            continue;
+        };
+        let to_gb = |kb: f64| ((kb / (1024.0 * 1024.0)) * 10.0).round() / 10.0;
+        let total_gb = to_gb(total_kb);
+        let used_gb = to_gb(used_kb);
+        if total_gb < 1.0 && mount != "/" {
+            continue;
+        }
+        let short_dev = dev.strip_prefix("/dev/").unwrap_or(dev).to_string();
+        disks.push(DiskTelemetry {
+            mount_point: mount,
+            device: Some(short_dev),
+            fs_type: Some("apfs".to_string()),
+            used_gb,
+            total_gb,
+            ..Default::default()
+        });
+    }
+    if let Some(db) = db_path {
+        let db_str = db.to_string_lossy();
+        let mut best_idx: Option<(usize, usize)> = None;
+        for (i, d) in disks.iter().enumerate() {
+            let matches = d.mount_point == "/"
+                || db_str.as_ref() == d.mount_point
+                || db_str.starts_with(&format!("{}/", d.mount_point));
+            if matches {
+                let len = d.mount_point.len();
+                if best_idx.map(|(_, l)| len > l).unwrap_or(true) {
+                    best_idx = Some((i, len));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_idx {
+            disks[idx].is_db_disk = true;
+        }
+    }
+    disks
+}
+
 /// Parse `df -k /` (POSIX 1024-byte blocks) into `(used_gb, total_gb)` rounded to 0.1 GB.
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
 fn parse_df_k_output(raw: &str) -> (Option<f64>, Option<f64>) {
@@ -262,6 +562,8 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
             lp_total_number_of_bytes: *mut u64,
             lp_total_number_of_free_bytes: *mut u64,
         ) -> i32;
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
     }
 
     fn read_win_system_times() -> Option<(u64, u64, u64)> {
@@ -339,29 +641,63 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
         }
     };
 
-    // Disk via GetDiskFreeSpaceExW on SystemDrive (e.g. C:\)
+    // All fixed local drives via GetLogicalDrives + GetDriveTypeW(DRIVE_FIXED=3) + GetDiskFreeSpaceExW
+    let sys_drive = std::env::var("SystemDrive")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "C:".to_string());
+    let sys_root = if sys_drive.ends_with('\\') {
+        sys_drive.to_ascii_uppercase()
+    } else {
+        format!("{}\\", sys_drive.to_ascii_uppercase())
+    };
+    let db_drive_prefix = current_runtime_db_path()
+        .and_then(|p| p.to_str().map(|s| s.to_ascii_uppercase()))
+        .and_then(|s| s.get(0..2).map(|p| format!("{p}\\")));
     let mut disk_total_gb = None;
     let mut disk_used_gb = None;
-    {
-        let drive = std::env::var("SystemDrive")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "C:".to_string());
-        let root = if drive.ends_with('\\') {
-            drive
-        } else {
-            format!("{drive}\\")
-        };
+    let mut disks: Vec<DiskTelemetry> = Vec::new();
+    let drive_mask = unsafe { GetLogicalDrives() };
+    let to_gb = |b: u64| (((b as f64) / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0;
+    for bit in 0..26u32 {
+        if (drive_mask & (1u32 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root = format!("{letter}:\\");
         let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        // DRIVE_FIXED == 3
+        if unsafe { GetDriveTypeW(wide.as_ptr()) } != 3 {
+            continue;
+        }
         let mut avail: u64 = 0;
         let mut total: u64 = 0;
         let mut free: u64 = 0;
         if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) } != 0
             && total > 0
         {
-            let to_gb = |b: u64| (((b as f64) / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0;
-            disk_total_gb = Some(to_gb(total));
-            disk_used_gb = Some(to_gb(total.saturating_sub(free)));
+            let total_gb = to_gb(total);
+            let used_gb = to_gb(total.saturating_sub(free));
+            let is_db_disk = db_drive_prefix.as_deref() == Some(root.as_str());
+            if root == sys_root {
+                disk_total_gb = Some(total_gb);
+                disk_used_gb = Some(used_gb);
+            }
+            disks.push(DiskTelemetry {
+                mount_point: root,
+                device: Some(format!("{letter}:")),
+                fs_type: None,
+                used_gb,
+                total_gb,
+                is_db_disk,
+                ..Default::default()
+            });
+        }
+    }
+    if disk_total_gb.is_none() {
+        if let Some(first) = disks.first() {
+            disk_total_gb = Some(first.total_gb);
+            disk_used_gb = Some(first.used_gb);
         }
     }
 
@@ -374,6 +710,11 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
         temperature_c: None,
         uptime_sec,
         active_vms: None,
+        disks,
+        io_pressure_avg10_pct: None,
+        db_latency_ms: current_db_probe_latency_ms(),
+        db_size_mb: current_db_size_mb(),
+        event_loop_stall_ms: current_event_loop_stall_ms(),
     }
 }
 
@@ -421,13 +762,29 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
             Some(now.saturating_sub(boot_sec) as u64)
         });
 
-    let (disk_used_gb, disk_total_gb) = std::process::Command::new("df")
-        .args(["-k", "/"])
+    let db_path = current_runtime_db_path();
+    let disks = std::process::Command::new("df")
+        .args(["-kl"])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| parse_df_k_output(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or((None, None));
+        .map(|o| parse_macos_df_kl_disks(&String::from_utf8_lossy(&o.stdout), db_path.as_deref()))
+        .unwrap_or_default();
+
+    let (disk_used_gb, disk_total_gb) = disks
+        .iter()
+        .find(|d| d.mount_point == "/")
+        .or_else(|| disks.first())
+        .map(|d| (Some(d.used_gb), Some(d.total_gb)))
+        .unwrap_or_else(|| {
+            std::process::Command::new("df")
+                .args(["-k", "/"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| parse_df_k_output(&String::from_utf8_lossy(&o.stdout)))
+                .unwrap_or((None, None))
+        });
 
     ComputeTelemetry {
         cpu_usage_pct,
@@ -438,6 +795,11 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
         temperature_c: None,
         uptime_sec,
         active_vms: None,
+        disks,
+        io_pressure_avg10_pct: None,
+        db_latency_ms: current_db_probe_latency_ms(),
+        db_size_mb: current_db_size_mb(),
+        event_loop_stall_ms: current_event_loop_stall_ms(),
     }
 }
 
@@ -475,35 +837,176 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
             (((load1 / cores) * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0
         });
 
-    let (disk_used_gb, disk_total_gb) = {
-        #[cfg(unix)]
-        {
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            let c_root = std::ffi::CString::new("/").unwrap();
-            let rc = unsafe { libc::statvfs(c_root.as_ptr(), &mut stat) };
-            if rc == 0 && stat.f_blocks > 0 {
-                let frsize = if stat.f_frsize > 0 {
-                    stat.f_frsize as u64
-                } else {
-                    stat.f_bsize as u64
-                };
-                let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
-                let avail_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
-                let used_bytes = total_bytes.saturating_sub(avail_bytes);
-                let gb = 1024.0 * 1024.0 * 1024.0;
-                (
-                    Some(((used_bytes as f64 / gb) * 10.0).round() / 10.0),
-                    Some(((total_bytes as f64 / gb) * 10.0).round() / 10.0),
-                )
-            } else {
-                (None, None)
+    let io_pressure_avg10_pct = std::fs::read_to_string("/proc/pressure/io")
+        .ok()
+        .and_then(|raw| parse_proc_pressure_io_avg10(&raw));
+
+    // Compute live per-device read/write MB/s and busy % from `/proc/diskstats` deltas.
+    type DiskRateMap = std::collections::HashMap<String, (f64, f64, f64)>;
+    type DiskSampleState = (
+        Option<(std::time::Instant, std::collections::HashMap<String, (u64, u64, u64)>)>,
+        DiskRateMap,
+    );
+    static LINUX_DISKSTATS_STATE: std::sync::OnceLock<std::sync::Mutex<DiskSampleState>> =
+        std::sync::OnceLock::new();
+    let disk_rates: DiskRateMap = if let Ok(raw) = std::fs::read_to_string("/proc/diskstats") {
+        let now = std::time::Instant::now();
+        let curr = parse_proc_diskstats(&raw);
+        let cell = LINUX_DISKSTATS_STATE
+            .get_or_init(|| std::sync::Mutex::new((None, std::collections::HashMap::new())));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let should_update = match &guard.0 {
+            None => true,
+            Some((prev_at, _)) => now.duration_since(*prev_at) >= std::time::Duration::from_secs(1),
+        };
+        if should_update {
+            if let Some((prev_at, prev)) = &guard.0 {
+                let dt = now.duration_since(*prev_at).as_secs_f64();
+                if dt >= 0.5 {
+                    let mut next_rates = std::collections::HashMap::new();
+                    for (dev, (r_cur, w_cur, io_cur)) in &curr {
+                        if let Some((r_prev, w_prev, io_prev)) = prev.get(dev) {
+                            let r_mb_s = ((r_cur.saturating_sub(*r_prev) as f64 * 512.0)
+                                / (1024.0 * 1024.0))
+                                / dt;
+                            let w_mb_s = ((w_cur.saturating_sub(*w_prev) as f64 * 512.0)
+                                / (1024.0 * 1024.0))
+                                / dt;
+                            let util_pct = ((io_cur.saturating_sub(*io_prev) as f64)
+                                / (dt * 1000.0)
+                                * 100.0)
+                                .clamp(0.0, 100.0);
+                            next_rates.insert(
+                                dev.clone(),
+                                (
+                                    (r_mb_s * 10.0).round() / 10.0,
+                                    (w_mb_s * 10.0).round() / 10.0,
+                                    (util_pct * 10.0).round() / 10.0,
+                                ),
+                            );
+                        }
+                    }
+                    guard.1 = next_rates;
+                }
             }
+            guard.0 = Some((now, curr));
         }
-        #[cfg(not(unix))]
-        {
-            (None, None)
-        }
+        guard.1.clone()
+    } else {
+        std::collections::HashMap::new()
     };
+
+    let mut disks: Vec<DiskTelemetry> = Vec::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let db_dev = current_runtime_db_path()
+            .and_then(|p| std::fs::metadata(&p).ok().or_else(|| p.parent().and_then(|d| std::fs::metadata(d).ok())))
+            .map(|m| m.dev());
+        let raw_mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        let mut candidates = parse_proc_mounts_local(&raw_mounts);
+        // Prefer root `/` and shortest mount points first when deduplicating bind mounts by `st_dev`.
+        candidates.sort_by(|a, b| {
+            let a_root = a.1 == "/";
+            let b_root = b.1 == "/";
+            b_root
+                .cmp(&a_root)
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let mut seen_st_devs = std::collections::HashSet::new();
+        let gb = 1024.0 * 1024.0 * 1024.0;
+        for (dev_path, mount_point, fs_type) in candidates {
+            let Ok(meta) = std::fs::metadata(&mount_point) else {
+                continue;
+            };
+            let st_dev = meta.dev();
+            if !seen_st_devs.insert(st_dev) {
+                continue;
+            }
+            let Ok(c_mount) = std::ffi::CString::new(mount_point.as_str()) else {
+                continue;
+            };
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::statvfs(c_mount.as_ptr(), &mut stat) };
+            if rc != 0 || stat.f_blocks == 0 {
+                continue;
+            }
+            let frsize = if stat.f_frsize > 0 {
+                stat.f_frsize as u64
+            } else {
+                stat.f_bsize as u64
+            };
+            let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
+            let avail_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
+            let used_bytes = total_bytes.saturating_sub(avail_bytes);
+            let total_gb = ((total_bytes as f64 / gb) * 10.0).round() / 10.0;
+            let used_gb = ((used_bytes as f64 / gb) * 10.0).round() / 10.0;
+            let is_db_disk = db_dev == Some(st_dev);
+            if total_gb < 1.0 && mount_point != "/" && !is_db_disk {
+                continue;
+            }
+            let canonical_dev = std::fs::canonicalize(&dev_path)
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+            let raw_dev_name = Path::new(&dev_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string());
+            let rate = canonical_dev
+                .as_deref()
+                .and_then(|d| disk_rates.get(d))
+                .or_else(|| {
+                    canonical_dev
+                        .as_deref()
+                        .and_then(parent_block_device)
+                        .and_then(|p| disk_rates.get(&p))
+                })
+                .or_else(|| raw_dev_name.as_deref().and_then(|d| disk_rates.get(d)))
+                .copied();
+            let display_dev = raw_dev_name.or(canonical_dev);
+            disks.push(DiskTelemetry {
+                mount_point,
+                device: display_dev,
+                fs_type: Some(fs_type),
+                used_gb,
+                total_gb,
+                read_mb_s: rate.map(|r| r.0),
+                write_mb_s: rate.map(|r| r.1),
+                io_util_pct: rate.map(|r| r.2),
+                is_db_disk,
+            });
+        }
+    }
+
+    let (disk_used_gb, disk_total_gb) = disks
+        .iter()
+        .find(|d| d.mount_point == "/")
+        .or_else(|| disks.first())
+        .map(|d| (Some(d.used_gb), Some(d.total_gb)))
+        .unwrap_or_else(|| {
+            #[cfg(unix)]
+            {
+                let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+                let c_root = std::ffi::CString::new("/").unwrap();
+                let rc = unsafe { libc::statvfs(c_root.as_ptr(), &mut stat) };
+                if rc == 0 && stat.f_blocks > 0 {
+                    let frsize = if stat.f_frsize > 0 {
+                        stat.f_frsize as u64
+                    } else {
+                        stat.f_bsize as u64
+                    };
+                    let total_bytes = (stat.f_blocks as u64).saturating_mul(frsize);
+                    let avail_bytes = (stat.f_bavail as u64).saturating_mul(frsize);
+                    let used_bytes = total_bytes.saturating_sub(avail_bytes);
+                    let gb = 1024.0 * 1024.0 * 1024.0;
+                    return (
+                        Some(((used_bytes as f64 / gb) * 10.0).round() / 10.0),
+                        Some(((total_bytes as f64 / gb) * 10.0).round() / 10.0),
+                    );
+                }
+            }
+            (None, None)
+        });
 
     ComputeTelemetry {
         cpu_usage_pct,
@@ -514,6 +1017,11 @@ pub fn collect_local_compute_telemetry() -> ComputeTelemetry {
         temperature_c: None,
         uptime_sec,
         active_vms: None,
+        disks,
+        io_pressure_avg10_pct,
+        db_latency_ms: current_db_probe_latency_ms(),
+        db_size_mb: current_db_size_mb(),
+        event_loop_stall_ms: current_event_loop_stall_ms(),
     }
 }
 
@@ -3293,16 +3801,7 @@ pub async fn infra_v1_telemetry(
     let tenant = check_local_infra_auth(&state, &headers).await?;
     let compute = tokio::task::spawn_blocking(collect_local_compute_telemetry)
         .await
-        .unwrap_or_else(|_| ComputeTelemetry {
-            cpu_usage_pct: None,
-            memory_used_mb: None,
-            memory_total_mb: None,
-            disk_used_gb: None,
-            disk_total_gb: None,
-            temperature_c: None,
-            uptime_sec: None,
-            active_vms: None,
-        });
+        .unwrap_or_default();
     let sessions = state.store.list_agent_sessions().unwrap_or_default();
     let update_signal = crate::updater::current_update_signal();
     Ok(Json(json!({
@@ -13185,5 +13684,59 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
         assert_eq!(put_err.0, StatusCode::FORBIDDEN);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_linux_disk_io_psi_and_local_mounts() {
+        let psi = "some avg10=42.75 avg60=18.20 avg300=9.10 total=123456\nfull avg10=12.00 avg60=5.00 avg300=2.00 total=4567\n";
+        assert_eq!(parse_proc_pressure_io_avg10(psi), Some(42.8));
+
+        let diskstats = "\
+   8       0 sda 100 0 2000 50 300 0 4000 80 0 1200 130
+   8       1 sda1 90 0 1800 45 250 0 3600 75 0 1100 120
+   7       0 loop0 10 0 20 1 0 0 0 0 0 5 1
+ 253       0 dm-0 500 0 8000 100 600 0 9000 150 0 250 250
+";
+        let parsed = parse_proc_diskstats(diskstats);
+        assert_eq!(parsed.get("sda1"), Some(&(1800, 3600, 1100)));
+        assert_eq!(parsed.get("dm-0"), Some(&(8000, 9000, 250)));
+        assert!(!parsed.contains_key("loop0"));
+
+        let mounts = "\
+/dev/mapper/ubuntu--vg-ubuntu--lv / ext4 rw,relatime 0 0
+/dev/sda1 /storage3 ext4 rw,relatime 0 0
+/dev/loop0 /snap/core22/123 squashfs ro 0 0
+/dev/sda2 /boot/efi vfat rw 0 0
+tmpfs /run tmpfs rw 0 0
+/dev/nvme0n1p2 /mnt/my\\040data xfs rw 0 0
+";
+        let local = parse_proc_mounts_local(mounts);
+        assert_eq!(local.len(), 3);
+        assert_eq!(local[0], ("/dev/mapper/ubuntu--vg-ubuntu--lv".into(), "/".into(), "ext4".into()));
+        assert_eq!(local[1], ("/dev/sda1".into(), "/storage3".into(), "ext4".into()));
+        assert_eq!(local[2], ("/dev/nvme0n1p2".into(), "/mnt/my data".into(), "xfs".into()));
+
+        assert_eq!(parent_block_device("sda1").as_deref(), Some("sda"));
+        assert_eq!(parent_block_device("nvme0n1p2").as_deref(), Some("nvme0n1"));
+        assert_eq!(parent_block_device("dm-0"), None);
+    }
+
+    #[test]
+    fn parses_macos_df_kl_disks_and_marks_db_mount() {
+        let df_out = "\
+Filesystem     1024-blocks      Used Available Capacity iused      ifree %iused  Mounted on
+/dev/disk3s1s1   971350180 420000000 500000000    46%  400000 4000000000    0%   /
+/dev/disk4s1    1953525164 900000000 950000000    49%   50000 1000000000    0%   /Volumes/Fast SSD
+devfs                  200       200         0   100%     700          0  100%   /dev
+";
+        let disks = parse_macos_df_kl_disks(
+            df_out,
+            Some(Path::new("/Volumes/Fast SSD/metrodeck/auto-entity.db")),
+        );
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].mount_point, "/");
+        assert!(!disks[0].is_db_disk);
+        assert_eq!(disks[1].mount_point, "/Volumes/Fast SSD");
+        assert!(disks[1].is_db_disk);
     }
 }

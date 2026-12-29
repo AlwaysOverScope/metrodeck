@@ -396,11 +396,13 @@ async fn main() -> anyhow::Result<()> {
     metrodeck_server::compute_cleanup::recover_local_jobs_after_restart(&state);
     metrodeck_server::peer_federation::spawn_peer_event_relay(state.clone());
     metrodeck_server::queue_supervisor::spawn_prompt_queue_supervisor(state.clone());
+    metrodeck_server::infra_registry::register_runtime_db_path(state.config.db_path.clone());
+    metrodeck_server::infra_registry::spawn_event_loop_stall_watchdog();
     metrodeck_server::infra_registry::spawn_infra_health_watcher(state.clone());
     {
         // Background SQLite WAL passive checkpointer & bounded `events` retention pruner:
-        // keeps WAL small off the hot HTTP write path and drains legacy ephemeral rows in small
-        // non-blocking batches so slow/contended SSDs never stall active requests.
+        // keeps WAL small off the hot HTTP write path, drains legacy ephemeral rows in small
+        // non-blocking batches, and records SQLite probe latency for machine disk-stall telemetry.
         let maint_store = state.store.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -420,7 +422,10 @@ async fn main() -> anyhow::Result<()> {
                             2_000,
                         );
                     }
+                    let probe_start = std::time::Instant::now();
                     let _ = store_bg.wal_checkpoint_passive();
+                    let probe_ms = probe_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    metrodeck_server::infra_registry::record_db_probe_latency_ms(probe_ms);
                 })
                 .await;
             }

@@ -62,7 +62,70 @@ pub fn tmux_session_name(agent_id: &str, _label: Option<&str>) -> String {
     }
 }
 
-#[cfg(test)]
+/// Returns `true` when `path` looks like a Cargo unit/integration test harness binary
+/// (classic `.../deps/<name>-<16hex>[.exe]` OR newer Cargo `.../build/<pkg>/<16hex>/out/<name>-<16hex>[.exe]`),
+/// and `false` for real `metrodeck-*` / `ae-*` production binaries (even when launched via `cargo run`).
+pub(crate) fn is_cargo_test_binary_path(path: &std::path::Path) -> bool {
+    let parent_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let parent_is_cargo_test_dir = parent_name.eq_ignore_ascii_case("deps")
+        || parent_name.eq_ignore_ascii_case("out");
+    if !parent_is_cargo_test_dir {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name);
+    let low = stem.to_ascii_lowercase();
+    if low == "metrodeck-daemon"
+        || low == "ae-daemon"
+        || low == "metrodeck-infra"
+        || low == "metrodeck-pty"
+        || low == "metrodeck-server"
+    {
+        return false;
+    }
+    let Some((_, suffix)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` when running inside `cargo test` (either unit tests compiled with `#[cfg(test)]`
+/// OR integration tests in `tests/*.rs` that link `metrodeck_server` without `#[cfg(test)]`).
+///
+/// Unless `METRODECK_ALLOW_LIVE_TERMINAL_IN_TESTS=1` is explicitly set, Cargo test processes are
+/// automatically isolated from the host's live `tmux` server and `metrodeck-pty` sidecar so
+/// tests can never inject messages or spawn/kill sessions in the operator's live sessions.
+pub(crate) fn is_cargo_test_binary() -> bool {
+    if std::env::var("METRODECK_ALLOW_LIVE_TERMINAL_IN_TESTS")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if cfg!(test) {
+        return true;
+    }
+    static IS_TEST_BIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_TEST_BIN.get_or_init(|| {
+        if std::env::var_os("CARGO_TARGET_TMPDIR").is_some() {
+            return true;
+        }
+        std::env::current_exe()
+            .map(|p| is_cargo_test_binary_path(&p))
+            .unwrap_or(false)
+    })
+}
+
 fn default_isolated_test_tmux_socket() -> String {
     static TEST_SOCK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEST_SOCK
@@ -92,9 +155,10 @@ fn default_isolated_test_tmux_socket() -> String {
 /// `CLAWTREE_TMUX_SOCKET` pattern) so integration tests & crash simulations run completely
 /// isolated from user tmux sessions.
 ///
-/// Under `#[cfg(test)]`, defaults to a per-process isolated socket (`metrodeck-test-<pid>`) with
-/// automatic `kill-server` cleanup on exit so `cargo test` can never leak sessions into the host's
-/// default live tmux server.
+/// Under `cargo test` (both `#[cfg(test)]` unit tests AND integration tests in `tests/*.rs`),
+/// defaults to a per-process isolated socket (`metrodeck-test-<pid>`) with automatic
+/// `kill-server` cleanup on exit so `cargo test` can never leak sessions or send keystrokes
+/// into the host's default live tmux server.
 pub fn tmux_socket_name() -> Option<String> {
     if let Some(explicit) = std::env::var("AE_TMUX_SOCKET")
         .ok()
@@ -103,14 +167,10 @@ pub fn tmux_socket_name() -> Option<String> {
     {
         return Some(explicit);
     }
-    #[cfg(test)]
-    {
+    if is_cargo_test_binary() {
         return Some(default_isolated_test_tmux_socket());
     }
-    #[cfg(not(test))]
-    {
-        None
-    }
+    None
 }
 
 /// Shorthand for a native `tmux` subprocess command honoring `AE_TMUX_SOCKET`.
@@ -10394,5 +10454,35 @@ Do you want to proceed?
         assert!(!ws_input_arrived_since(&sess, before));
         record_live_ws_input(&format!("={sess}:0.0"));
         assert!(ws_input_arrived_since(&sess, before));
+    }
+
+    #[test]
+    fn cargo_test_binary_path_matches_deps_harness_and_rejects_real_daemons() {
+        use std::path::Path;
+        assert!(super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/deps/compute_infra-0123456789abcdef"
+        )));
+        assert!(super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/build/metrodeck-server/6a4fe248c105dbad/out/compute_infra-6a4fe248c105dbad"
+        )));
+        assert!(super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/release/deps/metrodeck_server-fedcba9876543210.exe"
+        )));
+        assert!(!super::is_cargo_test_binary_path(Path::new(
+            "/usr/local/bin/metrodeck-daemon"
+        )));
+        assert!(!super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/metrodeck-daemon"
+        )));
+        assert!(!super::is_cargo_test_binary_path(Path::new(
+            "/repo/target/debug/deps/metrodeck-daemon"
+        )));
+        assert!(
+            super::tmux_socket_name()
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+            "unit tests must always use an isolated tmux socket"
+        );
     }
 }
