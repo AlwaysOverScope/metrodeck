@@ -354,12 +354,28 @@ fn looks_like_windows_drive_path(path: &str) -> bool {
     (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || path.trim().starts_with(r"\\")
 }
 
+enum PtyTermCtrl {
+    Input(Vec<u8>),
+    Resize(u16, u16),
+    Detach,
+}
+
+enum VmTerminalBackend {
+    LocalPty {
+        master: Mutex<Box<dyn MasterPty + Send>>,
+        writer: Mutex<Box<dyn Write + Send>>,
+        killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+        tmux_session: Option<String>,
+    },
+    MetroDeckPty {
+        session_id: String,
+        ctrl_tx: tokio::sync::mpsc::UnboundedSender<PtyTermCtrl>,
+    },
+}
+
 struct LiveVmTerminal {
     meta: Mutex<VmTerminalSession>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
-    killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
-    tmux_session: Option<String>,
+    backend: VmTerminalBackend,
     scrollback: Mutex<VecDeque<u8>>,
     tx: broadcast::Sender<Vec<u8>>,
 }
@@ -395,9 +411,16 @@ impl LiveVmTerminal {
     }
 
     fn write_input(&self, bytes: &[u8]) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
+        match &self.backend {
+            VmTerminalBackend::LocalPty { writer, .. } => {
+                if let Ok(mut w) = writer.lock() {
+                    let _ = w.write_all(bytes);
+                    let _ = w.flush();
+                }
+            }
+            VmTerminalBackend::MetroDeckPty { ctrl_tx, .. } => {
+                let _ = ctrl_tx.send(PtyTermCtrl::Input(bytes.to_vec()));
+            }
         }
     }
 
@@ -411,24 +434,65 @@ impl LiveVmTerminal {
             m.cols = c;
             m.rows = r;
         }
-        if let Ok(master) = self.master.lock() {
-            let _ = master.resize(PtySize {
-                rows: r,
-                cols: c,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+        match &self.backend {
+            VmTerminalBackend::LocalPty { master, .. } => {
+                if let Ok(master) = master.lock() {
+                    let _ = master.resize(PtySize {
+                        rows: r,
+                        cols: c,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
+            }
+            VmTerminalBackend::MetroDeckPty { ctrl_tx, .. } => {
+                let _ = ctrl_tx.send(PtyTermCtrl::Resize(c, r));
+            }
+        }
+    }
+
+    fn detach_for_shutdown(&self) {
+        if let VmTerminalBackend::MetroDeckPty { ctrl_tx, .. } = &self.backend {
+            let _ = ctrl_tx.send(PtyTermCtrl::Detach);
+        }
+    }
+
+    fn clear_local_killer(&self) {
+        if let VmTerminalBackend::LocalPty { killer, .. } = &self.backend {
+            if let Ok(mut k) = killer.lock() {
+                *k = None;
+            }
         }
     }
 
     fn kill(&self) {
-        if let Ok(mut k) = self.killer.lock() {
-            if let Some(mut killer) = k.take() {
-                let _ = killer.kill();
+        match &self.backend {
+            VmTerminalBackend::LocalPty {
+                killer,
+                tmux_session,
+                ..
+            } => {
+                if let Ok(mut k) = killer.lock() {
+                    if let Some(mut killer) = k.take() {
+                        let _ = killer.kill();
+                    }
+                }
+                if let Some(ts) = tmux_session {
+                    kill_tmux_session_sync(ts);
+                }
             }
-        }
-        if let Some(ref ts) = self.tmux_session {
-            kill_tmux_session_sync(ts);
+            VmTerminalBackend::MetroDeckPty {
+                session_id,
+                ctrl_tx,
+            } => {
+                let _ = ctrl_tx.send(PtyTermCtrl::Detach);
+                let sid = session_id.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = crate::pty_backend::PtyPool::global().kill(&sid).await;
+                    });
+                }
+            }
         }
     }
 }
@@ -505,10 +569,15 @@ impl VmTerminalManager {
         }
     }
 
-    /// Signal graceful daemon shutdown so detaching `tmux attach-session` clients never mark
+    /// Signal graceful daemon shutdown so detaching `metrodeck-pty` / `tmux` clients never mark
     /// persisted terminals as exited or wipe them from SQLite.
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        if let Ok(guard) = self.sessions.lock() {
+            for live in guard.values() {
+                live.detach_for_shutdown();
+            }
+        }
     }
 
     pub fn list(&self, project_id: Option<&str>) -> Vec<VmTerminalSession> {
@@ -539,13 +608,21 @@ impl VmTerminalManager {
         }
     }
 
-    /// Close & kill a terminal session AND delete its persisted SQLite record + detached tmux session.
+    /// Close & kill a terminal session AND delete its persisted SQLite record + persistent PTY/tmux session.
     pub fn close_with_store(&self, state: &AppState, id: &str) -> bool {
         let removed_live = self.close(id);
         let removed_persisted = remove_persisted_terminal(state, id);
         if let Some(ref rec) = removed_persisted {
             if let Some(ref ts) = rec.tmux_session {
                 kill_tmux_session_sync(ts);
+                if crate::pty_backend::is_pty_enabled_or_running() {
+                    let sid = ts.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = crate::pty_backend::PtyPool::global().kill(&sid).await;
+                        });
+                    }
+                }
             }
         }
         removed_live || removed_persisted.is_some()
@@ -586,6 +663,14 @@ impl VmTerminalManager {
         for rec in remove_persisted_terminals_for_project(state, project_id) {
             if let Some(ref ts) = rec.tmux_session {
                 kill_tmux_session_sync(ts);
+                if crate::pty_backend::is_pty_enabled_or_running() {
+                    let sid = ts.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = crate::pty_backend::PtyPool::global().kill(&sid).await;
+                        });
+                    }
+                }
             }
             if !closed.iter().any(|id| id == &rec.id) {
                 closed.push(rec.id);
@@ -1270,8 +1355,263 @@ impl VmTerminalManager {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("term_{}", &crate::short_id::random_hex(12)));
 
-        // Back Unix terminals with a detached tmux session (`ae-term-<id>`) whenever tmux is
-        // available so shells, running commands, and scrollback survive daemon restarts seamlessly.
+        let raw_label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                if let Some(ref sb) = req.sandbox_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    format!("{host_name} · {sb}")
+                } else {
+                    host_name.clone()
+                }
+            });
+        let project_id_opt = project.map(|p| p.id).or_else(|| {
+            req.project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+        let existing_labels: Vec<String> = {
+            let guard = self.sessions.lock().unwrap();
+            guard
+                .values()
+                .map(|s| s.snapshot_meta())
+                .filter(|m| m.id != id)
+                .filter(|m| match project_id_opt.as_deref() {
+                    Some(pid) => m.project_id.as_deref() == Some(pid),
+                    None => m.project_id.is_none(),
+                })
+                .map(|m| m.label)
+                .collect()
+        };
+        let label = crate::engine::deduplicate_session_name(&raw_label, &existing_labels);
+        let created_at = override_created_at.unwrap_or_else(Utc::now);
+        let final_host_id = host_spec
+            .as_ref()
+            .map(|h| h.id.clone())
+            .unwrap_or_else(|| requested_host_id.clone());
+
+        // Prefer persistent `metrodeck-pty` sidecar for regular terminals on Linux/macOS/Windows
+        // (zero nested PTYs, survives daemon restarts everywhere!), unless an existing legacy
+        // `tmux` session with the same name is already alive from a pre-upgrade daemon.
+        let pty_disabled = std::env::var("METRODECK_DISABLE_TMUX_VM_TERMINALS")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let candidate_sess_name = override_tmux_session
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| vm_terminal_tmux_session_name(&id));
+        let legacy_tmux_alive = tmux_session_exists_sync(&candidate_sess_name);
+        let can_use_metrodeck_pty = !pty_disabled
+            && !legacy_tmux_alive
+            && crate::pty_backend::is_pty_preferred_for_new_native_sessions()
+            && !matches!(
+                transport,
+                VmTerminalTransport::WindowsHost | VmTerminalTransport::WslDistro
+            );
+
+        if can_use_metrodeck_pty {
+            let pty_argv: Vec<String> = cmd
+                .get_argv()
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            if !pty_argv.is_empty() {
+                let pty_cwd = cmd
+                    .get_cwd()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty());
+                let mut pty_env = std::collections::BTreeMap::new();
+                for (k, v) in cmd.iter_extra_env_as_str() {
+                    if !k.eq_ignore_ascii_case("TMUX") {
+                        pty_env.insert(k.to_string(), v.to_string());
+                    }
+                }
+                pty_env
+                    .entry("TERM".into())
+                    .or_insert_with(|| "xterm-256color".into());
+
+                let pool = crate::pty_backend::PtyPool::global();
+                let ready_res = if pool.has_session(&candidate_sess_name).await {
+                    Ok(())
+                } else {
+                    pool.spawn_session(
+                        &candidate_sess_name,
+                        pty_argv,
+                        pty_cwd,
+                        pty_env,
+                        cols,
+                        rows,
+                        false,
+                    )
+                    .await
+                    .map(|_| ())
+                };
+
+                match ready_res {
+                    Ok(()) => match pool.attach_session(&candidate_sess_name, true).await {
+                        Ok(attached) => {
+                            let session_meta = VmTerminalSession {
+                                id: id.clone(),
+                                label: label.clone(),
+                                project_id: project_id_opt.clone(),
+                                host_id: final_host_id.clone(),
+                                host_name,
+                                provider,
+                                transport,
+                                target_summary,
+                                sandbox_id: req
+                                    .sandbox_id
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty()),
+                                cwd: resolved_cwd.clone(),
+                                status: VmTerminalStatus::Running,
+                                exit_code: None,
+                                cols,
+                                rows,
+                                created_at,
+                            };
+
+                            let (tx, _rx) = broadcast::channel::<Vec<u8>>(256);
+                            let (ctrl_tx, mut ctrl_rx) =
+                                tokio::sync::mpsc::unbounded_channel::<PtyTermCtrl>();
+                            let live = Arc::new(LiveVmTerminal {
+                                meta: Mutex::new(session_meta.clone()),
+                                backend: VmTerminalBackend::MetroDeckPty {
+                                    session_id: candidate_sess_name.clone(),
+                                    ctrl_tx,
+                                },
+                                scrollback: Mutex::new(VecDeque::with_capacity(16384)),
+                                tx,
+                            });
+
+                            self.sessions.lock().unwrap().insert(id.clone(), live.clone());
+
+                            upsert_persisted_terminal(
+                                state,
+                                PersistedVmTerminalRecord {
+                                    id: id.clone(),
+                                    label,
+                                    project_id: project_id_opt,
+                                    host_id: final_host_id,
+                                    sandbox_id: session_meta.sandbox_id.clone(),
+                                    cwd: resolved_cwd,
+                                    ssh_target: explicit_ssh,
+                                    cols,
+                                    rows,
+                                    tmux_session: Some(candidate_sess_name.clone()),
+                                    created_at,
+                                },
+                            );
+
+                            let live_bg = live.clone();
+                            let state_bg = state.clone();
+                            let shutting_down_bg = self.shutting_down.clone();
+                            let id_bg = id.clone();
+                            tokio::spawn(async move {
+                                let (mut rd, mut wr) = attached.split();
+                                let mut exit_code_opt: Option<Option<i32>> = None;
+                                loop {
+                                    tokio::select! {
+                                        ctrl = ctrl_rx.recv() => {
+                                            match ctrl {
+                                                Some(PtyTermCtrl::Input(bytes)) => {
+                                                    if wr.send_bytes(&bytes).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                Some(PtyTermCtrl::Resize(c, r)) => {
+                                                    let _ = wr.resize(c, r).await;
+                                                }
+                                                Some(PtyTermCtrl::Detach) | None => {
+                                                    let _ = wr.detach().await;
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        ev = rd.next_event() => {
+                                            match ev {
+                                                Ok(Some(metrodeck_pty::AttachedEvent::Snapshot { ansi, .. })) => {
+                                                    if !ansi.is_empty() {
+                                                        live_bg.push_output(&ansi);
+                                                    }
+                                                }
+                                                Ok(Some(metrodeck_pty::AttachedEvent::Output(bytes))) => {
+                                                    live_bg.push_output(&bytes);
+                                                }
+                                                Ok(Some(metrodeck_pty::AttachedEvent::SessionEvent(
+                                                    metrodeck_pty::SessionEvent::Exited { exit_code, .. },
+                                                ))) => {
+                                                    exit_code_opt = Some(exit_code);
+                                                    break;
+                                                }
+                                                Ok(Some(metrodeck_pty::AttachedEvent::SessionEvent(_))) => {}
+                                                Ok(None) | Err(_) => break,
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if shutting_down_bg.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let code = exit_code_opt.flatten();
+                                let exited_meta = {
+                                    let mut m = live_bg.meta.lock().unwrap();
+                                    m.status = VmTerminalStatus::Exited;
+                                    m.exit_code = code;
+                                    m.clone()
+                                };
+                                if let Some(key_path) = ephemeral_key_path {
+                                    let _ = std::fs::remove_file(key_path);
+                                }
+                                let _ = remove_persisted_terminal(&state_bg, &id_bg);
+                                let notice = match code {
+                                    Some(c) => format!("\r\n\x1b[2m[session exited (code {c})]\x1b[0m\r\n"),
+                                    None => "\r\n\x1b[2m[session closed]\x1b[0m\r\n".to_string(),
+                                };
+                                live_bg.push_output(notice.as_bytes());
+                                let _ = state_bg.store.append_event(
+                                    "terminal.updated",
+                                    Some(exited_meta.id.clone()),
+                                    exited_meta.project_id.clone(),
+                                    json!({ "terminal": exited_meta }),
+                                );
+                            });
+
+                            let _ = state.store.append_event(
+                                "terminal.created",
+                                Some(session_meta.id.clone()),
+                                session_meta.project_id.clone(),
+                                json!({ "terminal": session_meta }),
+                            );
+                            return Ok(session_meta);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                terminal_id = %id,
+                                error = %e,
+                                "metrodeck-pty attach failed for regular terminal; falling back"
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(
+                            terminal_id = %id,
+                            error = %e,
+                            "metrodeck-pty spawn failed for regular terminal; falling back"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Fallback: back Unix terminals with a detached tmux session (`ae-term-<id>`) when
+        // `metrodeck-pty` is disabled or reattaching to a surviving legacy tmux session.
         let can_use_tmux = tmux_available_for_vm_terminals()
             && !matches!(
                 transport,
@@ -1341,46 +1681,6 @@ impl VmTerminalManager {
             .map_err(|e| format!("take PTY writer failed: {e}"))?;
         let killer = child.clone_killer();
 
-        let raw_label = req
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| {
-                if let Some(ref sb) = req.sandbox_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                    format!("{host_name} · {sb}")
-                } else {
-                    host_name.clone()
-                }
-            });
-        let project_id_opt = project.map(|p| p.id).or_else(|| {
-            req.project_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        });
-        let existing_labels: Vec<String> = {
-            let guard = self.sessions.lock().unwrap();
-            guard
-                .values()
-                .map(|s| s.snapshot_meta())
-                .filter(|m| m.id != id)
-                .filter(|m| match project_id_opt.as_deref() {
-                    Some(pid) => m.project_id.as_deref() == Some(pid),
-                    None => m.project_id.is_none(),
-                })
-                .map(|m| m.label)
-                .collect()
-        };
-        let label = crate::engine::deduplicate_session_name(&raw_label, &existing_labels);
-        let created_at = override_created_at.unwrap_or_else(Utc::now);
-        let final_host_id = host_spec
-            .as_ref()
-            .map(|h| h.id.clone())
-            .unwrap_or_else(|| requested_host_id.clone());
-
         let session_meta = VmTerminalSession {
             id: id.clone(),
             label: label.clone(),
@@ -1411,10 +1711,12 @@ impl VmTerminalManager {
         let (tx, _rx) = broadcast::channel::<Vec<u8>>(256);
         let live = Arc::new(LiveVmTerminal {
             meta: Mutex::new(session_meta.clone()),
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
-            killer: Mutex::new(Some(killer)),
-            tmux_session: tmux_session_name.clone(),
+            backend: VmTerminalBackend::LocalPty {
+                master: Mutex::new(pair.master),
+                writer: Mutex::new(writer),
+                killer: Mutex::new(Some(killer)),
+                tmux_session: tmux_session_name.clone(),
+            },
             scrollback: Mutex::new(scrollback_buf),
             tx,
         });
@@ -1479,9 +1781,7 @@ impl VmTerminalManager {
                 m.exit_code = code;
                 m.clone()
             };
-            if let Ok(mut k) = live_wait.killer.lock() {
-                *k = None;
-            }
+            live_wait.clear_local_killer();
             if let Some(key_path) = ephemeral_key_path {
                 let _ = std::fs::remove_file(key_path);
             }

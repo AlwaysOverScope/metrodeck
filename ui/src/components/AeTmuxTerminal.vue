@@ -290,14 +290,14 @@ const tmuxHeaderStatus = computed<{
   spinning: boolean;
 }>(() => {
   if (rebuilding.value) {
-    return { label: 'rebuilding tmux history…', tone: 'sync', spinning: true };
+    return { label: 'rebuilding terminal history…', tone: 'sync', spinning: true };
   }
   if (connState.value === 'connecting' && waitingHost.value) {
     return { label: `waiting for ${waitingHost.value}…`, tone: 'warn', spinning: true };
   }
   if (connState.value === 'connecting') {
     return {
-      label: hasReceivedOutput.value ? 'reconnecting tmux…' : 'connecting tmux…',
+      label: hasReceivedOutput.value ? 'reconnecting terminal…' : 'connecting terminal…',
       tone: 'warn',
       spinning: true,
     };
@@ -306,15 +306,15 @@ const tmuxHeaderStatus = computed<{
     return { label: 'session ended', tone: 'off', spinning: false };
   }
   if (connState.value === 'disconnected') {
-    return { label: 'reconnecting tmux…', tone: 'off', spinning: false };
+    return { label: 'reconnecting terminal…', tone: 'off', spinning: false };
   }
   if (historyState.value === 'loading') {
-    return { label: 'loading tmux history…', tone: 'sync', spinning: true };
+    return { label: 'loading terminal history…', tone: 'sync', spinning: true };
   }
   if (historyState.value === 'reloading') {
-    return { label: 'reloading tmux history…', tone: 'sync', spinning: true };
+    return { label: 'reloading terminal history…', tone: 'sync', spinning: true };
   }
-  return { label: 'tmux attached', tone: 'ok', spinning: false };
+  return { label: 'terminal attached', tone: 'ok', spinning: false };
 });
 
 const tmuxCanvasBanner = computed<{
@@ -323,7 +323,7 @@ const tmuxCanvasBanner = computed<{
 } | null>(() => {
   if (!props.agentId) return null;
   if (rebuilding.value) {
-    return { label: 'Rebuilding tmux history…', centered: !hasReceivedOutput.value };
+    return { label: 'Rebuilding terminal history…', centered: !hasReceivedOutput.value };
   }
   if (connState.value === 'connecting' && waitingHost.value) {
     return {
@@ -333,7 +333,7 @@ const tmuxCanvasBanner = computed<{
   }
   if (connState.value === 'connecting') {
     return {
-      label: hasReceivedOutput.value ? 'Reconnecting to tmux…' : 'Connecting to tmux…',
+      label: hasReceivedOutput.value ? 'Reconnecting to terminal…' : 'Connecting to terminal…',
       centered: !hasReceivedOutput.value,
     };
   }
@@ -345,15 +345,15 @@ const tmuxCanvasBanner = computed<{
   }
   if (connState.value === 'disconnected') {
     return {
-      label: 'Reconnecting to tmux…',
+      label: 'Reconnecting to terminal…',
       centered: !hasReceivedOutput.value,
     };
   }
   if (historyState.value === 'loading') {
-    return { label: 'Loading tmux history…', centered: !hasReceivedOutput.value };
+    return { label: 'Loading terminal history…', centered: !hasReceivedOutput.value };
   }
   if (historyState.value === 'reloading') {
-    return { label: 'Reloading tmux history…', centered: !hasReceivedOutput.value };
+    return { label: 'Reloading terminal history…', centered: !hasReceivedOutput.value };
   }
   return null;
 });
@@ -1749,7 +1749,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="ae-btn ae-btn--ghost ae-btn--sm"
-          title="Clear local terminal glitches and force a clean full-width tmux redraw"
+          title="Clear local terminal glitches and force a clean full-width terminal redraw"
           @click="redrawActive"
         >
           Redraw
@@ -1757,7 +1757,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="ae-btn ae-btn--ghost ae-btn--sm"
-          title="Rebuild tmux session cleanly from its saved conversation transcript"
+          title="Rebuild terminal session cleanly from its saved conversation transcript"
           :disabled="rebuilding"
           @click="rebuildFromTranscript"
         >

@@ -926,7 +926,7 @@ const activeSecurityConversionNote = computed<string | null>(() => {
   if (spec?.transport === 'acp') {
     return 'Applies on this session’s next turn — the conversation is preserved.';
   }
-  return 'This tmux session keeps its launch-time permissions until it is restarted.';
+  return 'This terminal session keeps its launch-time permissions until it is restarted.';
 });
 
 async function submitSecurityChange() {
@@ -946,7 +946,7 @@ async function submitSecurityChange() {
       app.addToast(
         'warning',
         `${s.label} is now ${next.title}`,
-        'This tmux session keeps its current permissions until it is restarted.'
+        'This terminal session keeps its current permissions until it is restarted.'
       );
     }
   } catch (err) {
@@ -1071,7 +1071,7 @@ async function submitModelChange(restartTmux = false) {
       app.addToast(
         'success',
         `${s.label} restarted with ${label}`,
-        'Tmux session relaunched with the updated model and resumed your conversation.'
+        'Terminal session relaunched with the updated model and resumed your conversation.'
       );
     } else if (res.appliedLive) {
       app.addToast('success', `${s.label} switched to ${label}`, 'Applied live on the running ACP session.');
@@ -1081,7 +1081,7 @@ async function submitModelChange(restartTmux = false) {
       app.addToast(
         'info',
         `${s.label} saved as ${label}`,
-        'This tmux session keeps its current model until restarted.'
+        'This terminal session keeps its current model until restarted.'
       );
     }
   } catch (err) {
@@ -5706,7 +5706,7 @@ async function commitVoiceTranscript(text: string) {
         true
       );
     } catch {
-      app.addToast('warning', 'Voice → Tmux', 'Could not deliver voice input to tmux.');
+      app.addToast('warning', 'Voice → Terminal', 'Could not deliver voice input to terminal.');
     }
     return;
   }
@@ -13814,8 +13814,8 @@ async function quickApproveSessionReview(approvalId: string) {
               }"
               :title="
                 settings.voiceMode === 'hold'
-                  ? `Hold to speak into tmux (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
-                  : `Toggle voice to tmux (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
+                  ? `Hold to speak into terminal (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
+                  : `Toggle voice to terminal (${formatHotkeyLabel(settings.voiceHotkey)}) — Right-click for options`
               "
               @pointerdown="onMicPointerDown"
               @pointerup="onMicPointerUp"
@@ -13856,7 +13856,7 @@ async function quickApproveSessionReview(approvalId: string) {
           <div
             v-if="activeSession?.entityId && activeSessionTransport === 'acp'"
             class="stage-acp-pill mono"
-            title="Running over native Agent Client Protocol (JSON-RPC streaming, no tmux)"
+            title="Running over native Agent Client Protocol (JSON-RPC streaming, no terminal wrapper)"
           >
             <span class="stage-acp-pill__dot" aria-hidden="true" />
             <span>ACP</span>
@@ -13871,7 +13871,7 @@ async function quickApproveSessionReview(approvalId: string) {
               type="button"
               class="ae-segmented__btn"
               :class="{ 'ae-segmented__btn--active': workMode === 'chat' }"
-              title="Clean message view of this tmux session"
+              title="Clean message view of this terminal session"
               @click="workMode = 'chat'"
             >
               Chat
@@ -13880,25 +13880,25 @@ async function quickApproveSessionReview(approvalId: string) {
               type="button"
               class="ae-segmented__btn"
               :class="{ 'ae-segmented__btn--active': workMode === 'tmux' }"
-              title="Live interactive tmux terminal (same session)"
+              title="Live interactive terminal (same session)"
               @click="workMode = 'tmux'"
             >
-              Tmux
+              Terminal
             </button>
           </div>
 
-          <!-- Mobile: compact single-word Chat / Tmux mode swap button (hidden for ACP sessions) -->
+          <!-- Mobile: compact single-word Chat / Terminal mode swap button (hidden for ACP sessions) -->
           <button
             v-if="activeSession?.entityId && activeSessionTransport !== 'acp'"
             type="button"
             class="stage-mode-swap-btn stage-mobile-only"
             :class="{ 'stage-mode-swap-btn--tmux': workMode === 'tmux' }"
-            :title="workMode === 'chat' ? 'Switch to Tmux terminal' : 'Switch to Chat view'"
-            :aria-label="workMode === 'chat' ? 'Chat mode — tap to switch to Tmux' : 'Tmux mode — tap to switch to Chat'"
+            :title="workMode === 'chat' ? 'Switch to Terminal view' : 'Switch to Chat view'"
+            :aria-label="workMode === 'chat' ? 'Chat mode — tap to switch to Terminal' : 'Terminal mode — tap to switch to Chat'"
             @click="workMode = workMode === 'chat' ? 'tmux' : 'chat'"
           >
             <span class="stage-mode-swap-dot" />
-            <span>{{ workMode === 'chat' ? 'Chat' : 'Tmux' }}</span>
+            <span>{{ workMode === 'chat' ? 'Chat' : 'Terminal' }}</span>
           </button>
 
           <!-- Active session worktree badge -->
@@ -14033,8 +14033,8 @@ async function quickApproveSessionReview(approvalId: string) {
                 :aria-checked="activeSessionTransport === 'acp'"
                 :title="
                   activeSessionTransport === 'acp'
-                    ? 'ACP Mode active: click to hand off this conversation to tmux'
-                    : 'Tmux Mode active: click to hand off this conversation to native ACP'
+                    ? 'ACP Mode active: click to hand off this conversation to Terminal mode'
+                    : 'Terminal Mode active: click to hand off this conversation to native ACP'
                 "
                 @click="toggleActiveSessionTransport"
               >
@@ -14326,7 +14326,7 @@ async function quickApproveSessionReview(approvalId: string) {
               class="ae-btn ae-btn--ghost ae-btn--sm"
               @click="workMode = 'tmux'"
             >
-              Open in Tmux
+              Open Terminal
             </button>
             <button
               type="button"
@@ -14368,7 +14368,7 @@ async function quickApproveSessionReview(approvalId: string) {
                     class="ae-btn ae-btn--ghost ae-btn--xs"
                     @click="workMode = 'tmux'"
                   >
-                    Tmux
+                    Terminal
                   </button>
                 </div>
               </div>
@@ -14382,7 +14382,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   v-model="bgInputText"
                   type="text"
                   class="ae-input mono bg-input-field"
-                  placeholder="Send keys to tmux…"
+                  placeholder="Send keys to terminal…"
                 />
                 <button
                   type="submit"
@@ -14420,7 +14420,7 @@ async function quickApproveSessionReview(approvalId: string) {
                   class="ae-btn ae-btn--ghost ae-btn--xs"
                   @click="workMode = 'tmux'"
                 >
-                  Tmux
+                  Terminal
                 </button>
               </div>
               <div v-if="sa.summary" class="bg-item__summary">{{ sa.summary }}</div>
@@ -15175,7 +15175,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-btn ae-btn--ghost ae-btn--sm"
                 @click="workMode = 'tmux'"
               >
-                Open in Tmux
+                Open Terminal
               </button>
             </div>
           </div>
@@ -15240,7 +15240,7 @@ async function quickApproveSessionReview(approvalId: string) {
                 class="ae-btn ae-btn--ghost ae-btn--sm"
                 @click="workMode = 'tmux'"
               >
-                Open in Tmux
+                Open Terminal
               </button>
             </div>
           </div>
@@ -16105,7 +16105,7 @@ async function quickApproveSessionReview(approvalId: string) {
             class="ctx-item"
             @click="ctxOpenMode('tmux')"
           >
-            <span>Open in Tmux</span>
+            <span>Open Terminal</span>
           </button>
           <button
             v-if="sessionCtxMenu.session.entityId"
@@ -16214,12 +16214,12 @@ async function quickApproveSessionReview(approvalId: string) {
             class="ctx-item"
             @click="
               ctxCopyText(
-                'tmux attach',
-                `tmux attach -t ae-${sessionCtxMenu.session.entityId.toLowerCase()}`
+                'attach command',
+                `metrodeck attach ae-${sessionCtxMenu.session.entityId.toLowerCase()}`
               )
             "
           >
-            <span>Copy tmux attach</span>
+            <span>Copy attach command</span>
           </button>
           <button type="button" class="ctx-item" @click="ctxOpenAgentsConfig">
             <span>Inspect in Agents</span>
@@ -17474,7 +17474,7 @@ async function quickApproveSessionReview(approvalId: string) {
               }}
             </template>
             <template v-else>
-              Save updates this session for future restarts, or choose Save &amp; Restart to relaunch the tmux session immediately with the new model while resuming your conversation.
+              Save updates this session for future restarts, or choose Save &amp; Restart to relaunch the terminal session immediately with the new model while resuming your conversation.
             </template>
           </p>
 

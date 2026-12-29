@@ -1570,7 +1570,7 @@ def test_18_acp_mode_boolean_toggle_and_transport_handoff(page: Page, h: FlowHar
     agents_after = http_json(f"{h.daemon_url}/api/v1/agents").get("agents", [])
     updated_agent = next((a for a in agents_after if a.get("entity_id") == claude_id), None)
     assert updated_agent and updated_agent.get("transport") == "tmux", f"Expected tmux handoff, got {updated_agent}"
-    expect(page.get_by_role("button", name="Tmux", exact=True).first).to_be_visible(timeout=5_000)
+    expect(page.get_by_role("button", name="Terminal", exact=True).first).to_be_visible(timeout=5_000)
 
     # Navigate away from WorkView first so live transcript polling stops before test cleanup
     h.goto_hash(page, "/config/agents")

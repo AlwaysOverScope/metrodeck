@@ -88,21 +88,7 @@ async fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            #[cfg(unix)]
-            {
-                let srv = PtyServer::new();
-                srv.serve_unix(&sock).await?;
-            }
-            #[cfg(not(unix))]
-            {
-                // Per-launch 256-bit OS CSPRNG token for Windows loopback TCP auth.
-                let tok = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-                let srv = PtyServer::with_auth_token(Some(tok));
-                let mut rx = srv.shutdown_subscribe();
-                let addr = srv.serve_tcp("127.0.0.1:0", Some(&sock)).await?;
-                println!("metrodeck-pty listening on {addr}");
-                let _ = rx.changed().await;
-            }
+            metrodeck_pty::run_pty_sidecar_server(&sock).await?;
         }
         Commands::List => {
             let mut client = connect(&sock).await?;

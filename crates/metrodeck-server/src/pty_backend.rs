@@ -65,7 +65,7 @@ pub fn use_pty_for_native(tmux_installed: bool) -> bool {
             if has_explicit_tmux_socket_env() {
                 return false;
             }
-            if resolve_pty_binary().is_some() {
+            if resolve_pty_launch().is_some() {
                 return true;
             }
             cfg!(windows) || !tmux_installed
@@ -83,7 +83,7 @@ pub fn is_pty_preferred_for_new_native_sessions() -> bool {
             if has_explicit_tmux_socket_env() {
                 return false;
             }
-            resolve_pty_binary().is_some() || default_socket_path().exists()
+            resolve_pty_launch().is_some() || default_socket_path().exists()
         }
     }
 }
@@ -97,7 +97,7 @@ pub fn is_pty_enabled_or_running() -> bool {
             if has_explicit_tmux_socket_env() {
                 return false;
             }
-            default_socket_path().exists() || resolve_pty_binary().is_some()
+            default_socket_path().exists() || resolve_pty_launch().is_some()
         }
     }
 }
@@ -107,7 +107,68 @@ pub fn bare_session_name(raw: &str) -> &str {
     raw.trim().trim_start_matches('=').trim_end_matches(':')
 }
 
-/// Locate the sibling `metrodeck-pty` binary next to `metrodeck-daemon` (or on `PATH`).
+/// Command used to auto-spawn the detached persistent `metrodeck-pty` sidecar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtyLaunchSpec {
+    pub program: PathBuf,
+    pub pre_socket_args: Vec<String>,
+    pub builtin_daemon_mode: bool,
+}
+
+impl PtyLaunchSpec {
+    pub fn display_command(&self) -> String {
+        if self.builtin_daemon_mode {
+            format!("{} --pty-server", self.program.display())
+        } else {
+            self.program.to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Returns `true` when `path` is a real `metrodeck-daemon` / `ae-daemon` executable (including
+/// Tauri target-suffixed sidecars like `metrodeck-daemon-x86_64-pc-windows-msvc.exe`), and
+/// `false` for `cargo test` harness binaries (`metrodeck_server-<hash>`).
+pub(crate) fn is_daemon_binary_path(path: &std::path::Path) -> bool {
+    let raw = path.to_string_lossy();
+    let file_name = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name);
+    let low = stem.to_ascii_lowercase();
+    low == "metrodeck-daemon"
+        || low == "ae-daemon"
+        || low.starts_with("metrodeck-daemon-")
+        || low.starts_with("ae-daemon-")
+}
+
+/// Resolve how to launch the persistent `metrodeck-pty` sidecar:
+/// 1. Explicit `METRODECK_PTY_BIN` env override (`<bin> serve --socket <path>`)
+/// 2. Sibling `metrodeck-pty` binary next to the running daemon or on `PATH`
+/// 3. Built-in `<current_daemon_exe> --pty-server --socket <path>` — always available out of
+///    the box on every self-updated homelab and every Windows/macOS/Linux desktop install with
+///    zero separate binary required.
+pub fn resolve_pty_launch() -> Option<PtyLaunchSpec> {
+    if let Some(standalone) = resolve_pty_binary() {
+        return Some(PtyLaunchSpec {
+            program: standalone,
+            pre_socket_args: vec!["serve".into(), "--socket".into()],
+            builtin_daemon_mode: false,
+        });
+    }
+    let daemon_raw = crate::tmux::current_daemon_exe_path();
+    let daemon_path = PathBuf::from(&daemon_raw);
+    if daemon_path.is_file() && is_daemon_binary_path(&daemon_path) {
+        return Some(PtyLaunchSpec {
+            program: daemon_path,
+            pre_socket_args: vec!["--pty-server".into(), "--socket".into()],
+            builtin_daemon_mode: true,
+        });
+    }
+    None
+}
+
+/// Locate a standalone `metrodeck-pty` binary via `METRODECK_PTY_BIN`, sibling directory, or `PATH`.
 pub fn resolve_pty_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("METRODECK_PTY_BIN") {
         let p = PathBuf::from(explicit.trim());
@@ -294,10 +355,11 @@ impl PtyPool {
         if let Ok(c) = self.connect_existing_only().await {
             return Ok(c);
         }
-        let bin = resolve_pty_binary().ok_or_else(|| {
-            "metrodeck-pty binary not found next to daemon or in PATH".to_string()
+        let launch = resolve_pty_launch().ok_or_else(|| {
+            "metrodeck-pty sidecar unavailable (neither standalone metrodeck-pty nor daemon binary found)".to_string()
         })?;
-        PtyClient::connect_or_spawn(&self.socket_path, &bin)
+        let arg_refs: Vec<&str> = launch.pre_socket_args.iter().map(String::as_str).collect();
+        PtyClient::connect_or_spawn_command(&self.socket_path, &launch.program, &arg_refs)
             .await
             .map_err(|e| format!("failed to start/connect metrodeck-pty: {e}"))
     }
@@ -315,7 +377,7 @@ impl PtyPool {
 
     /// Inspect sidecar health without auto-spawning if not already running.
     pub async fn status(&self) -> PtySidecarStatus {
-        let binary_path = resolve_pty_binary().map(|p| p.to_string_lossy().into_owned());
+        let binary_path = resolve_pty_launch().map(|l| l.display_command());
         let mut sidecar_running = false;
         let mut sidecar_pid = None;
         let mut sidecar_started_at = None;
@@ -516,6 +578,21 @@ impl PtyPool {
             *guard = Some(fresh);
         }
         Ok(())
+    }
+
+    /// Open a dedicated live attached stream (`Snapshot` + raw `Output` + `SessionEvent`) to
+    /// an existing `metrodeck-pty` session (reused by both agent terminals and regular terminals).
+    pub async fn attach_session(
+        &self,
+        session_name: &str,
+        include_snapshot: bool,
+    ) -> Result<metrodeck_pty::AttachedSession, String> {
+        let bare = bare_session_name(session_name);
+        let client = self.connect_fresh().await?;
+        client
+            .attach(bare, include_snapshot)
+            .await
+            .map_err(|e| format!("metrodeck-pty attach failed: {e}"))
     }
 
     /// Bridge an Axum WebSocket directly to a live `metrodeck-pty` session stream
@@ -737,5 +814,28 @@ mod tests {
         assert_eq!(tmux_key_to_pty_bytes("Escape"), Some(b"\x1b".as_slice()));
         assert_eq!(tmux_key_to_pty_bytes("Down"), Some(b"\x1b[B".as_slice()));
         assert_eq!(tmux_key_to_pty_bytes("C-c"), Some(b"\x03".as_slice()));
+    }
+
+    #[test]
+    fn is_daemon_binary_path_matches_real_daemons_and_rejects_test_harnesses() {
+        assert!(is_daemon_binary_path(std::path::Path::new(
+            "/storage3/sorrer/auto-entity/bin/ae-daemon"
+        )));
+        assert!(is_daemon_binary_path(std::path::Path::new(
+            "/usr/local/bin/metrodeck-daemon"
+        )));
+        assert!(is_daemon_binary_path(std::path::Path::new(
+            r"C:\Program Files\MetroDeck\metrodeck-daemon.exe"
+        )));
+        assert!(is_daemon_binary_path(std::path::Path::new(
+            "/Applications/MetroDeck.app/Contents/MacOS/metrodeck-daemon-aarch64-apple-darwin"
+        )));
+        // Cargo test harnesses must never be spawned with `--pty-server`
+        assert!(!is_daemon_binary_path(std::path::Path::new(
+            "/tmp/target/debug/deps/metrodeck_server-9a3b12c4"
+        )));
+        assert!(!is_daemon_binary_path(std::path::Path::new(
+            "/usr/bin/bash"
+        )));
     }
 }
