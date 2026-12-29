@@ -2120,6 +2120,43 @@ async fn issue_7_mcp_token_revocation_and_key_rotation() {
         Store::open_in_memory().unwrap(),
     );
     let app = build_router(state.clone());
+    let now = chrono::Utc::now();
+    for (aid, name) in [("ore-2-44ddd920", "ore-2"), ("ore-7-999", "ore-7")] {
+        state
+            .store
+            .upsert_agent_session(metrodeck_protocol::AgentSessionSpec {
+                entity_id: aid.into(),
+                name: name.into(),
+                runtime: metrodeck_protocol::AgentRuntime::Claude,
+                transport: metrodeck_protocol::AgentTransport::Tmux,
+                role: "worker".into(),
+                host_id: "local".into(),
+                infra_id: None,
+                environment_id: None,
+                sandbox_id: format!("sbx_{aid}"),
+                lockai_session_id: None,
+                conversation_id: None,
+                project_id: Some("ore-proj".into()),
+                integration_id: None,
+                mcp_ids: vec![],
+                clawtree_session: Some(aid.into()),
+                worktree_mode: Default::default(),
+                worktree_path: None,
+                worktree_branch: None,
+                shared_worktree_agent_id: None,
+                execution_target: metrodeck_protocol::SessionExecutionTarget::Native,
+                execution_distro: None,
+                model: None,
+                effort: None,
+                yolo: false,
+                permission_mode: None,
+                active_goal: None,
+                status: metrodeck_protocol::EntityStatus::Idle,
+                created_at: Some(now),
+                updated_at: now,
+            })
+            .unwrap();
+    }
 
     let tok_ore2 = metrodeck_server::mcp::sign_mcp_session_token(
         &state,
