@@ -622,6 +622,19 @@ pub struct ComputeDelegatedGrant {
     pub issued_at: DateTime<Utc>,
     /// Mandatory UTC expiry timestamp (never permanent over the wire).
     pub expires_at: DateTime<Utc>,
+    /// Unique CSPRNG anti-replay nonce bound into the signature and checked against a bounded
+    /// replay cache on the target host so captured proofs cannot be replayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
+    /// Short-lived proof expiration timestamp (independent of the longer policy rule `expires_at`,
+    /// bounded to <= 300s from `issued_at`) preventing multi-day proof replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_expires_at: Option<DateTime<Utc>>,
+    /// Hex-encoded SHA-256 hash binding the exact dispatched request parameters (`command`,
+    /// `container_image`, `max_cpus`, `max_memory_mb`, `max_disk_mb`, `cache_volume`,
+    /// `action`, `profile`, `approved_isolation`) so a captured proof cannot be mutated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_binding_sha256: Option<String>,
     /// URL-safe base64 HMAC-SHA256 signature binding all fields above to the peer auth credential.
     pub signature: String,
 }

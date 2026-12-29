@@ -5073,6 +5073,15 @@ async fn execute_mcp_tool_direct(
                 delegated_grant: None,
             };
             if sync_dry_run {
+                if let Err((status, err)) =
+                    crate::compute::authorize_workspace_sync_preview(state, &req)
+                {
+                    return mcp_tool_ok(json!({
+                        "ok": false,
+                        "status_code": status.as_u16(),
+                        "error": err,
+                    }));
+                }
                 return match crate::compute::preview_workspace_sync(state, &req).await {
                     Ok(manifest) => mcp_tool_ok(json!({
                         "ok": true,
